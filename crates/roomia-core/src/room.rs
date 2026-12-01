@@ -45,12 +45,17 @@ impl Room {
         fs::create_dir_all(path.join("deliverables"))?;
         let lock = File::open(path)?;
         lock.lock()?;
+        let routing = crate::route::DEFAULT_CONFIG.replacen(
+            "[opencode]\n",
+            "[opencode]\nmodel = \"opencode/deepseek-v4.1-flash-free\"\n",
+            1,
+        );
         for (name, contents) in [
             ("minutes.md", ""),
             ("board.md", ""),
             ("costs.log", ""),
             ("sessions.json", "{}\n"),
-            ("routing.toml", crate::route::DEFAULT_CONFIG),
+            ("routing.toml", &routing),
         ] {
             let file = path.join(name);
             if !file.try_exists()? {
@@ -91,6 +96,7 @@ impl Room {
                 anyhow::ensure!(metadata.is_file(), "routing.toml must be a regular file")
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // Keep the CLI default when creating a sandbox policy for an existing room.
                 atomic_write(&path, crate::route::DEFAULT_CONFIG.as_bytes())?;
             }
             Err(error) => return Err(error.into()),

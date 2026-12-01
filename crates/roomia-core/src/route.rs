@@ -95,6 +95,7 @@ struct Strength {
     tiers: Vec<Tier>,
     enabled: bool,
     weight: i64,
+    model: Option<String>,
 }
 
 pub struct Settings(BTreeMap<String, Strength>, SandboxMode);
@@ -118,6 +119,7 @@ impl Default for Settings {
                         tiers,
                         enabled: true,
                         weight,
+                        model: None,
                     },
                 )
             })
@@ -135,6 +137,13 @@ impl Settings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    pub fn model(&self, agent: &str) -> Option<&str> {
+        self.0.get(agent)?.model.as_deref().or(match agent {
+            "local" => Some(crate::adapters::local::DEFAULT_MODEL),
+            _ => None,
+        })
     }
 
     pub(crate) fn opencode_sandbox(&self) -> SandboxMode {
@@ -172,6 +181,17 @@ impl Settings {
                             "\"off\"" | "'off'" => SandboxMode::Off,
                             _ => bail!("sandbox must be \"required\", \"best-effort\" or \"off\""),
                         };
+                    }
+                    "model" => {
+                        let model = if let Some(literal) =
+                            value.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                        {
+                            literal.to_owned()
+                        } else {
+                            serde_json::from_str::<String>(value)
+                                .context("expected a quoted model")?
+                        };
+                        strength.model = Some(model);
                     }
                     "enabled" => strength.enabled = value.parse()?,
                     "weight" => strength.weight = value.parse()?,
@@ -215,6 +235,7 @@ impl Settings {
 #[derive(Debug, Serialize)]
 pub struct Candidate {
     pub agent: String,
+    pub model: Option<String>,
     pub weight: i64,
     /// None: no weekly reading. Unlimited for free models, unknown (ranked last) for paid ones.
     pub headroom_per_day: Option<f64>,
@@ -246,6 +267,7 @@ impl Candidate {
 #[derive(Debug, Serialize)]
 pub struct Decision {
     pub agent: String,
+    pub model: Option<String>,
     pub reason: String,
     pub ranked: Vec<Candidate>,
 }
@@ -290,6 +312,7 @@ pub fn route(
             }
             Some(Candidate {
                 agent: quota.agent.clone(),
+                model: settings.model(&quota.agent).map(str::to_owned),
                 weight: strength.weight,
                 headroom_per_day: headroom,
                 free: matches!(quota.plan.as_deref(), Some("free" | "local")),
@@ -337,6 +360,7 @@ pub fn route(
     }
     Ok(Decision {
         agent: chosen.agent.clone(),
+        model: chosen.model.clone(),
         reason,
         ranked,
     })
@@ -479,9 +503,14 @@ mod tests {
     #[test]
     fn loads_defaults_and_preserves_room_overrides() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        assert_eq!(Settings::load(dir.path())?.model("opencode"), None);
         Room::init(dir.path())?;
-        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        let settings = Settings::load(dir.path())?;
+        assert_eq!(
+            settings.model("opencode"),
+            Some("opencode/deepseek-v4.1-flash-free")
+        );
+        assert_eq!(settings.model("codex"), None);
         fs::write(
             dir.path().join("routing.toml"),
             r#"
@@ -494,14 +523,21 @@ tiers = [
     'senior',
 ]
 weight = 5
+model = 'example/claude' # Model override
 "#,
         )?;
         Room::init(dir.path())?;
         let settings = Settings::load(dir.path())?;
         assert!(!settings.0["opencode"].enabled);
+        assert_eq!(settings.model("opencode"), None);
+        assert_eq!(settings.model("claude"), Some("example/claude"));
         assert_eq!(settings.0["claude"].weight, 5);
         assert_eq!(settings.0["claude"].tiers, [Tier::Junior, Tier::Senior]);
         assert_eq!(settings.0["codex"], Settings::default().0["codex"]);
+
+        fs::remove_file(dir.path().join("routing.toml"))?;
+        Room::open(dir.path())?.ensure_routing_config()?;
+        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
         Ok(())
     }
 }

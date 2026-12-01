@@ -289,13 +289,17 @@ fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nsandbox = 'off'\n",
+        "[opencode]\nsandbox = 'off'\nmodel = \"example/open\"\n[codex]\nmodel = \"example/codex\"\n",
     )?;
     for (name, script) in [
-        ("opencode", "#!/bin/sh\necho fixture failed >&2\nexit 1\n"),
+        (
+            "opencode",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> opencode-args\necho fixture failed >&2\nexit 1\n",
+        ),
         (
             "codex",
             r#"#!/bin/sh
+printf '%s\n' "$@" >> codex-args
 printf '%s\n' '{"type":"thread.started","thread_id":"fallback-thread"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}'
 "#,
@@ -316,6 +320,9 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
     )?;
     let route = data(&response[0]);
     assert_eq!(route["agent"], "opencode");
+    assert_eq!(route["model"], "example/open");
+    assert_eq!(route["ranked"][0]["model"], "example/open");
+    assert_eq!(route["ranked"][1]["model"], "example/codex");
     assert_eq!(route["ranked"][1]["agent"], "codex");
     assert_eq!(data(&response[1])["agent"], "codex");
     assert!(room.recent_minutes(20)?.is_empty());
@@ -327,7 +334,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"auto","tier":"junior","task":"Design a cache"}),
+                json!({"agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit"}),
             ),
         ],
         false,
@@ -336,6 +343,18 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
         assert_eq!(data(reply)["session_id"], "fallback-thread");
         assert_eq!(data(reply)["agent"], "codex");
     }
+    let opencode_args = fs::read_to_string(room.path().join("opencode-args"))?;
+    assert!(opencode_args.contains("--model\nexample/open\n"));
+    assert!(opencode_args.contains("--model\nexample/explicit\n"));
+    let codex_args = fs::read_to_string(room.path().join("codex-args"))?;
+    assert!(codex_args.contains("-m\nexample/codex\n"));
+    assert!(codex_args.contains("-m\nexample/explicit\n"));
+    let costs = || -> Result<Vec<Value>> {
+        Ok(fs::read_to_string(room.path().join("costs.log"))?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?)
+    };
     let minutes = room.recent_minutes(20)?;
     assert_eq!(minutes.matches("opencode failed:").count(), 2);
     assert_eq!(minutes.matches("fixture failed").count(), 2);
@@ -352,10 +371,31 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
     };
     let preview = cli(&["route", "Format files", "--tier", "senior"])?;
     assert!(preview.status.success());
-    assert!(String::from_utf8(preview.stdout)?.starts_with("codex: senior task"));
+    let preview = String::from_utf8(preview.stdout)?;
+    assert!(preview.starts_with("codex: senior task"));
+    assert!(preview.contains("codex (model example/codex,"));
     let turn = cli(&["call", "auto", "Design a cache"])?;
     assert!(turn.status.success());
     assert_eq!(String::from_utf8(turn.stdout)?.trim(), "Done");
+    assert!(
+        cli(&["call", "codex", "Format files", "--model", "example/cli"])?
+            .status
+            .success()
+    );
+    assert!(fs::read_to_string(room.path().join("codex-args"))?.contains("-m\nexample/cli\n"));
+
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    assert!(cli(&["call", "codex", "Format files"])?.status.success());
+    let costs = costs()?;
+    assert_eq!(costs.len(), 5);
+    assert_eq!(costs[0]["model"], "example/codex");
+    assert_eq!(costs[1]["model"], "example/explicit");
+    assert_eq!(costs[2]["model"], "example/codex");
+    assert_eq!(costs[3]["model"], "example/cli");
+    assert_eq!(costs[4]["model"], Value::Null);
 
     fs::write(
         dir.path().join("codex"),
