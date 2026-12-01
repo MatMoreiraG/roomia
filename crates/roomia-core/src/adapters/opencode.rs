@@ -33,6 +33,11 @@ impl Adapter for OpenCode {
             let mut cmd = command(self.name(), room.path());
             // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
             cmd.args(["run", "--standalone", "--format", "json"]);
+            // A fixed title skips OpenCode's extra title-generation request (one model call saved per turn; on a
+            // local thinking model that request alone took 180 s).
+            if session.is_none() {
+                cmd.args(["--title", "roomia"]);
+            }
             if let Some(id) = session {
                 cmd.args(["--session", id]);
             }
