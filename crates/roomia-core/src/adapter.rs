@@ -129,6 +129,26 @@ pub(crate) struct Output {
     pub stderr: Vec<u8>,
 }
 
+impl Output {
+    /// Fails with the CLI's own error text (last lines of stderr, or stdout if stderr is empty).
+    pub fn ensure_success(&self, cli: &str) -> Result<()> {
+        if self.status.success() {
+            return Ok(());
+        }
+        let source = if self.stderr.iter().any(|b| !b.is_ascii_whitespace()) {
+            &self.stderr
+        } else {
+            &self.stdout
+        };
+        let text = String::from_utf8_lossy(source);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let tail = lines[lines.len().saturating_sub(ERROR_LINES)..].join("\n");
+        bail!("{cli} CLI exited with {}:\n{tail}", self.status)
+    }
+}
+
+const ERROR_LINES: usize = 20;
+
 enum Message {
     Line(Vec<u8>),
     StdoutDone(std::io::Result<()>),
@@ -149,7 +169,7 @@ pub(crate) fn spawn(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().context("could not start CLI")?;
-    let deadline = Instant::now();
+    let started = Instant::now();
     let stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (send, recv) = mpsc::sync_channel(32);
@@ -184,7 +204,7 @@ pub(crate) fn spawn(
         let mut stdout = Vec::new();
         let mut stdout_done = false;
         let mut stderr = None;
-        while deadline.elapsed() < timeout {
+        while started.elapsed() < timeout {
             if stdout_done
                 && stderr.is_some()
                 && let Some(status) = child.try_wait()?
@@ -196,7 +216,7 @@ pub(crate) fn spawn(
                 });
             }
             let wait = timeout
-                .saturating_sub(deadline.elapsed())
+                .saturating_sub(started.elapsed())
                 .min(Duration::from_millis(20));
             match recv.recv_timeout(wait) {
                 Ok(Message::Line(line)) => {

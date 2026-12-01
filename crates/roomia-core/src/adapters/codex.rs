@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 
@@ -21,7 +21,8 @@ impl Adapter for Codex {
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, |session| {
             let mut cmd = command(self.name(), room.path());
-            cmd.arg("exec");
+            // The worker runs inside the room and must be able to write deliverables there.
+            cmd.args(["exec", "--sandbox", "workspace-write"]);
             if let Some(id) = session {
                 cmd.args(["resume", id]);
             }
@@ -29,11 +30,12 @@ impl Adapter for Codex {
             self.0.model_arg(&mut cmd, "-m");
             cmd.args(["--", prompt]);
             let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
-            ensure!(
-                output.status.success(),
-                "Codex CLI exited with {}",
-                output.status
-            );
+            if !output.status.success()
+                && let Some(message) = failure(&output.stdout)
+            {
+                anyhow::bail!("Codex reported a failed turn: {message}");
+            }
+            output.ensure_success("Codex")?;
             parse(&output.stdout)
         })
     }
@@ -48,6 +50,13 @@ impl Adapter for Codex {
     fn quota(&self, _room: &Room) -> Quota {
         read_codex(&self.0.home, Utc::now())
     }
+}
+
+/// The error message of a `turn.failed` event, if the run had one.
+fn failure(bytes: &[u8]) -> Option<String> {
+    json_lines(bytes)
+        .find(|event| event["type"] == "turn.failed")
+        .and_then(|event| event["error"]["message"].as_str().map(str::to_owned))
 }
 
 fn parse(bytes: &[u8]) -> Result<Turn> {
