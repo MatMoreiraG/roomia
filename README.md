@@ -1,0 +1,151 @@
+# sala — several AI agents working together, in a single room
+
+> **Status: PARKED for later** (idea from 2026-12-01). Nothing has been built yet.
+> Code is written by Claude. UI: GPUI (Zed-style). Requirement #1: **blazing fast** (like Zed/yazi).
+> To start: open Claude in `~/lab/sala/`, in a fresh session.
+
+*"sala"* is Portuguese for *room*.
+
+## The idea
+"I want all of you to be able to work together with you leading, sharing the same 'memory', looking at the 'same'
+screen, as if you were all in a room together while I'm talking — but without talking to all of you at once, obviously."
+
+A **meeting room**, not a panel of windows:
+- The user talks to **one** leader (Claude Code). The leader runs the show.
+- The others (Gemini via `agy`, Codex, a local model, whatever comes next) are "in the room": they know what was said
+  and see the same board and the same memory.
+- When the leader hands over the floor, the agent does its part **already holding the full context**, no re-explaining.
+- One at a time; the leader decides who.
+
+Differentiator: **get the most out of the subscriptions the user already pays for**: see how much is left on each,
+send the task to whoever has headroom and is good at it, warn before it runs out. (Agent orchestration by itself is a
+crowded space, see `REFERENCES.md`.)
+
+## Shared state (the "room")
+Workers don't listen live: "being in the room" = **read the minutes and the board before acting**.
+
+```
+room/
+  minutes.md     ← what the user said + the leader's decisions, in order
+  board.md       ← current state: goal, tasks, who does what, what's done
+  memory/        ← permanent facts (learnings, preferences, a manual for each agent)
+  deliverables/  ← what each agent produced (one file per deliverable)
+  costs.log      ← tokens/quota spent per call, per agent
+```
+
+Cycle:
+1. User talks to the leader → leader writes it in the minutes and updates the board.
+2. Leader calls an agent: "read the room; your task is X" → agent writes to `deliverables/`.
+3. The app notifies the leader that a deliverable arrived.
+4. Leader reviews, decides, updates the board. Whoever comes in next already sees everything.
+
+- The minutes must be **summarized automatically** as they grow: on Gemini input ALSO costs quota (corrected
+  2026-12-01: ~0.054%/1K input + ~0.35%/1K output), and Claude rereads everything on every reply.
+- **The room is already an Obsidian vault:** all markdown with `[[links]]` + a `.obsidian/` folder. An automatic linking
+  pass keeps the graph connected (deliverable → task → decision → minutes → files touched → agent). An in-app graph
+  can come later.
+
+## Usage model: ONE terminal; the others are subagents
+"the idea is to not need multiple terminals open, because the leader will call them as subagents; but if you open one
+(it's kind of minimized), the CLI has to be up to speed on what's going on"
+- **Default:** only the leader on screen. The others run headless (`agy -p`, `codex exec`, `claude -p`) when the
+  leader calls them.
+- **Each worker keeps ONE persistent session** (store the id): `agy --conversation <id>`, `codex exec resume <id>`,
+  `claude --resume <id>`. Every headless call continues the same session.
+- **Opening a worker's "little window"** = the app opens the interactive CLI RESUMING that session. The user can talk
+  to it directly there. Close/minimize = back to headless only.
+- **Watch without opening:** a panel shows the live output of headless calls (`stream-json` / `--output-format json`).
+- **Opening must be instant, like un-minimizing** (the leader runs out of quota first, so the user needs to jump to
+  any other CLI at any moment, without waiting). Idea: **pre-warmed, frozen terminal.**
+  - After each headless call, the app already starts the interactive CLI resuming the session (`--resume` /
+    `--conversation`) in a hidden PTY and freezes the process (`SIGSTOP`, no CPU). Opening = `SIGCONT` + show the
+    screen the app already holds in memory (the `alacritty_terminal` grid). Zero startup wait.
+  - **Caveat (decide at build time):** a frozen process holds the history from when it started. If another headless
+    call runs on the same session, it goes stale → discard and pre-warm again. And never two processes writing to the
+    same session at once: while the little window is open and active, the leader sends the task through it (or waits).
+  - Cost: each idle CLI takes memory (Node CLIs: ~200–400 MB each; measure). Cap how many stay pre-warmed.
+- (verify) that each CLI can resume interactively a session created headless.
+
+## Roles
+Each terminal has a **role**, which the user can change at any moment right there (menu/shortcut in the terminal).
+- **For now: just `leader` and `subagent`.** Always exactly one leader. E.g. Claude's quota ran out → the user promotes
+  Codex to leader and Claude becomes a subagent (or sits idle until its quota comes back).
+- **Switching leaders must lose nothing:** state lives in the room (minutes, board, memory), not in the leader's head.
+  The new leader reads the room and carries on. So every CLI must come ready to lead: the app configures the room's MCP
+  in it and injects the role instructions (e.g. `CLAUDE.md`/`AGENTS.md`/`GEMINI.md` or an initial prompt), with no
+  user fiddling.
+- **Future: more roles for the leader to prioritize** (junior, senior, reviewer, intern...). Each role says what that
+  participant should get: junior → grunt/mechanical work; senior → black-box problems, decisions, review. Routing
+  combines **role + quota headroom**: the leader picks the right role that still has quota. Roles live in room files
+  (`memory/roles/`), editable, with sensible defaults.
+- **The leader controls the others through the app's own MCP** ("send this task to Codex"), never by typing into the
+  others' TUIs (menus, confirmations = fragile).
+
+## Terminals inside the app
+- **The app stores no login/token for anything.** Each official CLI runs in an app terminal, logged in the official way.
+- **The app owns the PTY** of each terminal (attaching to a process the app didn't spawn is fragile: ptrace etc.).
+- **Detect the tool:** the PTY's foreground process (Linux: `/proc`).
+- **Measure from logs, not by scraping the screen:** agy in
+  `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript_full.jsonl`, Claude Code in
+  `~/.claude/projects/*/*.jsonl`, Codex in `~/.codex/sessions/`.
+
+## Reading each subscription's quota
+- **Claude Code:** with `--output-format stream-json`, a `rate_limit_event` with `five_hour.utilization` and
+  `resetsAt`. `isUsingOverage:true` = spending extra credit.
+- **Gemini/agy:** the `swarm{action:"models"}` trick, or an estimate from the tokens in the logs. Weekly quota; both
+  input and output count (see above).
+- **Codex:** every `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` carries `rate_limits` (`primary` = 5 h window,
+  `secondary` = weekly; `used_percent`, `resets_at`, `plan_type`). Headless sessions resume with
+  `codex exec resume <id>` (tested 2026-12-01).
+- **OpenRouter:** the key endpoint returns `free_model_daily_requests` (used/limit/remaining).
+- Risk: the differentiator depends on undocumented things (the Gemini trick). Isolate each reader in an adapter so it's
+  easy to swap when a provider changes.
+
+## Participants = adapters
+Each participant is an adapter: how to call it headless, how to resume a session, where its logs are, how to read its
+quota. Anything that runs in a terminal can join (tests, linters, scripts) as a non-AI participant.
+- **Routing:** cheap/reading tasks → Gemini; grunt coding → Codex; decisions/review → Claude. Refuse to call whoever
+  is close to their limit.
+- **One-click local model:** the app detects the GPU and VRAM/RAM → suggests the largest model that fits → installs
+  Ollama and downloads it on its own → it becomes a "light, no-rush tasks" participant: background queue, runs while
+  the PC is idle, never on the critical path.
+- Known limit: **the leader is the bottleneck** and usually runs out of quota first. Answer: switch leaders on the spot
+  (see "Roles") and open anyone's CLI instantly.
+
+## First launch (goal: "as simple as logging into each CLI")
+The app detects which CLIs are installed (claude, codex, agy, ollama...) → offers to install the missing ones → opens a
+terminal with each one's official login → done, it detects and measures on its own. No JSON editing, no manual MCP setup.
+
+## Stack (Rust)
+- **UI: GPUI** (Zed's engine), native and GPU-rendered. Outside Zed it's fragmented into pre-1.0 distributions
+  (gpui-box, xgpui, Longbridge's gpui-kit): pick ONE and use its crates everywhere.
+- **Terminal:** `alacritty_terminal` (Alacritty's engine as a library; Zed uses it) + PTY via `portable-pty` (WezTerm).
+- **Log watching:** inotify (the `notify` crate), never a polling loop.
+- **License:** (verify) Zed the editor = GPL, GPUI = Apache. Do NOT copy code from Zed's terminal; depending on GPUI
+  and `alacritty_terminal` is fine. This project is **GPL-3.0** (the Apache and MIT dependencies are compatible).
+- **Platforms:** Linux first; Windows later; macOS via community PR (welcome).
+  - GPUI, `alacritty_terminal`, `portable-pty` (ConPTY on Windows) and `notify` already work on all three.
+  - Whatever is Linux-only in the design is **isolated in a `platform/` module** from day 1 (one trait, one
+    implementation per OS): detecting the foreground process (`/proc` → much harder on Windows with ConPTY),
+    freeze/thaw (`SIGSTOP`/`SIGCONT` → Windows: suspend threads/`NtSuspendProcess`; macOS: same as Linux), each CLI's
+    log paths (`~/.claude`, `%APPDATA%`...).
+  - **Windows/macOS only once the app is mature on Linux.** Until then, Linux-only CI; no time spent on other OSes.
+    The only thing worth doing now is the `platform/` isolation (nearly free, avoids a rewrite later). When the time
+    comes: CI building Windows/macOS on GitHub Actions.
+- **Blazing fast, with targets measured from the start:** launch in < 200 ms; no perceptible typing latency in the
+  terminal; low memory with 6+ terminals. The app must never be the bottleneck; the only slowness left should be the
+  models'.
+
+## Build order
+1. **Core (Linux only, personal use):** library + CLI with no UI: room state, adapters (Claude + agy + Codex),
+   headless calls with persistent sessions, quota reading from logs, an MCP server for the leader to delegate.
+2. **GPUI interface:** leader terminal, worker little windows (pre-warmed/frozen), role switching (leader ↔ subagent)
+   in each terminal, live output panel, quota panel.
+3. **Useful to others:** guided first launch, routing by headroom, one-click local model, open source.
+4. **Windows** (official), only once the app is mature on Linux. macOS when someone sends a PR.
+5. **Bells and whistles, over time:** in-app graph, mobile (follow/approve remotely), voice, automations, plugins.
+
+## Repository
+`.gitignore` covers `.env`, tokens and keys BEFORE the first `git add` (a secret leaked into history must be revoked;
+deleting it isn't enough). License: **GPL-3.0** (nobody can ship a closed paid version on top of the code).
+README with a GIF. Everything in English: docs, commits, release notes, code comments.
