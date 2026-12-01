@@ -494,7 +494,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let queued = data(&mcp(
         "call_agent",
         json!({
-            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high",
+            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high", "estimate":2.5,
         }),
     )?);
     assert_eq!(queued["status"], "running");
@@ -509,6 +509,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         state["progress"]["text"] == "Waiting for release"
     })?;
     assert_eq!(running["id"], id);
+    assert_eq!(running["estimate"], 2.5);
+    assert_eq!(running["timeout_seconds"], 60.0);
     assert_eq!(running["progress"]["events"], 2);
     assert!(running.get("log").is_none());
     let pending = mcp("job_result", json!({"id":prefix}))?;
@@ -523,7 +525,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     );
     let raw = fs::read_to_string(room.path().join("jobs").join(format!("{id}.log")))?;
     assert!(raw.contains("log-21") && raw.contains("item.completed"));
+    assert!(done["seen_at"].is_null());
     let result = data(&mcp("job_result", json!({"id":prefix}))?);
+    assert!(status(id)?["seen_at"].is_string());
     assert_eq!(result["text"], "Job reply");
     assert_eq!(result["input_tokens"], 17);
     assert_eq!(result["cached_tokens"], 4);
@@ -565,7 +569,15 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         room.path().join("room.toml"),
         "[calls]\nmode = 'auto'\nsync_limit = '10ms'\n",
     )?;
-    let output = cli(&["call", "codex", "timeout-me", "--timeout", "100ms"])?;
+    let output = cli(&[
+        "call",
+        "codex",
+        "timeout-me",
+        "--timeout",
+        "100ms",
+        "--estimate",
+        "3",
+    ])?;
     assert!(
         output.status.success(),
         "{}",
@@ -573,7 +585,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     );
     let job: Value = serde_json::from_slice(&output.stdout)?;
     let timed_id = job["id"].as_str().unwrap();
-    until(timed_id, &|state| state["status"] == "timeout")?;
+    let timed = until(timed_id, &|state| state["status"] == "timeout")?;
+    assert_eq!(timed["estimate"], 3.0);
+    assert!(timed["seen_at"].is_null());
+    assert_eq!(
+        mcp("job_result", json!({"id":timed_id}))?["result"]["isError"],
+        true
+    );
+    assert!(status(timed_id)?["seen_at"].is_string());
     fs::write(room.path().join("room.toml"), "")?;
     let notice = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.";
     let last_prompt = room.path().join("last-prompt");
@@ -748,22 +767,24 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             .spawn()
     };
     // Statusline reads the marker directly without requiring an MCP or CLI refresh.
-    let rendered = |symbol: char| -> Result<()> {
+    let rendered = |color: u16| -> Result<()> {
         let mut process = Command::new(env!("CARGO_BIN_EXE_roomia"))
             .arg("--room")
             .arg(room.path())
-            .args(["statusline", "--no-color"])
+            .arg("statusline")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
         process.stdin.take().unwrap().write_all(b"{}")?;
         let output = process.wait_with_output()?;
-        assert!(String::from_utf8(output.stdout)?.starts_with(&format!("{symbol} agy {id} ")));
+        let text = String::from_utf8(output.stdout)?;
+        assert!(text.starts_with(&format!("\x1b[38;5;{color}m\u{f02ad}\x1b[0m")));
+        assert!(text.contains(id));
         Ok(())
     };
-    rendered('⚙')?;
+    rendered(75)?;
     fs::write(result, "Reviewed.")?;
-    rendered('✓')?;
+    rendered(107)?;
 
     let done = transcript(
         &room,

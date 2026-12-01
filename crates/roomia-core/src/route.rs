@@ -92,6 +92,13 @@ pub fn infer_tier(task: &str) -> Tier {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocalBackend {
+    #[default]
+    Llamacpp,
+    Lmstudio,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Strength {
     tiers: Vec<Tier>,
@@ -101,6 +108,8 @@ struct Strength {
     calls: Overrides,
     args: Vec<String>,
     effort: Option<Effort>,
+    icon: Option<String>,
+    backend: LocalBackend,
 }
 
 pub struct Settings(BTreeMap<String, Strength>, SandboxMode);
@@ -128,6 +137,8 @@ impl Default for Settings {
                         calls: Overrides::default(),
                         args: Vec::new(),
                         effort: None,
+                        icon: None,
+                        backend: LocalBackend::default(),
                     },
                 )
             })
@@ -152,6 +163,14 @@ impl Settings {
             "local" => Some(crate::adapters::local::DEFAULT_MODEL),
             _ => None,
         })
+    }
+
+    pub fn icon(&self, agent: &str) -> Option<&str> {
+        self.0.get(agent)?.icon.as_deref()
+    }
+
+    pub fn local_backend(&self) -> LocalBackend {
+        self.0["local"].backend
     }
 
     pub fn args(&self, agent: &str) -> &[String] {
@@ -203,6 +222,21 @@ impl Settings {
                             "\"best-effort\"" | "'best-effort'" => SandboxMode::BestEffort,
                             "\"off\"" | "'off'" => SandboxMode::Off,
                             _ => bail!("sandbox must be \"required\", \"best-effort\" or \"off\""),
+                        };
+                    }
+                    "icon" => {
+                        let icon = quoted(value)?;
+                        ensure!(
+                            !icon.trim().is_empty() && !icon.chars().any(char::is_control),
+                            "icon must be nonempty and contain no control characters"
+                        );
+                        strength.icon = Some(icon);
+                    }
+                    "backend" if name == "local" => {
+                        strength.backend = match quoted(value)?.as_str() {
+                            "llamacpp" => LocalBackend::Llamacpp,
+                            "lmstudio" => LocalBackend::Lmstudio,
+                            _ => bail!("local backend must be llamacpp or lmstudio"),
                         };
                     }
                     "model" => strength.model = Some(quoted(value)?),

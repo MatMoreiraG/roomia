@@ -1,0 +1,446 @@
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
+    path::Path,
+};
+
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{
+    call_policy::{DEFAULT_TIMEOUT, quoted, without_comment},
+    jobs::{JobSummary, Status},
+};
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub keep_prompts: usize,
+    pub keep_minutes: f64,
+    pub text_icons: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            keep_prompts: 5,
+            keep_minutes: 15.0,
+            text_icons: false,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(home: Option<&Path>, room: &Path) -> Self {
+        let mut config = Self::default();
+        if let Some(home) = home
+            && let Ok(text) = fs::read_to_string(home.join(".config/roomia/config.toml"))
+        {
+            config.apply(&text, true);
+        }
+        if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
+            config.apply(&text, false);
+        }
+        config
+    }
+
+    fn apply(&mut self, text: &str, user_defaults: bool) {
+        let mut applies = user_defaults;
+        for line in text.lines().map(without_comment).map(str::trim) {
+            if let Some(section) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                applies = section.trim() == "statusline";
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=').filter(|_| applies) else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "keep_prompts" => {
+                    if let Ok(value) = value.parse() {
+                        self.keep_prompts = value;
+                    }
+                }
+                "keep_minutes" => {
+                    if let Ok(value) = value.parse::<f64>()
+                        && value.is_finite()
+                        && value >= 0.0
+                    {
+                        self.keep_minutes = value;
+                    }
+                }
+                "icons" => match quoted(value).as_deref() {
+                    Ok("nerd") => self.text_icons = false,
+                    Ok("text") => self.text_icons = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+fn prompt_cutoff(job: &JobSummary) -> Option<DateTime<Utc>> {
+    let finished = job.finished?;
+    if job.status == Status::Done {
+        Some(finished)
+    } else if matches!(job.status, Status::Failed | Status::Timeout) {
+        job.seen_at.map(|seen| seen.max(finished))
+    } else {
+        None
+    }
+}
+
+pub fn visible_jobs(
+    jobs: &mut Vec<JobSummary>,
+    transcript: Option<&Path>,
+    now: DateTime<Utc>,
+    config: Config,
+) {
+    let Some(cutoff) = jobs.iter().filter_map(prompt_cutoff).min() else {
+        return;
+    };
+    let Some(prompts) = transcript
+        .and_then(|path| recent_prompts(path, cutoff, now, config.keep_prompts.max(1)).ok())
+    else {
+        return;
+    };
+    jobs.retain(|job| visible(job, &prompts, now, config));
+}
+
+fn visible(
+    job: &JobSummary,
+    prompts: &[DateTime<Utc>],
+    now: DateTime<Utc>,
+    config: Config,
+) -> bool {
+    let Some(finished) = job.finished.filter(|_| !job.status.pending()) else {
+        return true;
+    };
+    let after_seen = job
+        .seen_at
+        .is_some_and(|seen| prompts.iter().any(|&prompt| prompt > seen.max(finished)));
+    if after_seen {
+        return false;
+    }
+    if job.status != Status::Done {
+        return true;
+    }
+    let after_finish = prompts.iter().take_while(|&&prompt| prompt > finished);
+    let count = after_finish.clone().count();
+    let Some(first) = after_finish.last() else {
+        return true;
+    };
+    count < config.keep_prompts
+        && (now - first).num_milliseconds() as f64 / 60_000.0 < config.keep_minutes
+}
+
+pub fn medians(jobs: &[JobSummary], now: DateTime<Utc>) -> HashMap<String, f64> {
+    let mut samples: HashMap<String, Vec<f64>> = HashMap::new();
+    // The job reader orders completed jobs by finish time, newest first.
+    for job in jobs.iter().filter(|job| job.status == Status::Done) {
+        if let Some(finished) = job
+            .finished
+            .filter(|&finished| finished <= now && finished >= job.started)
+        {
+            let agent = samples.entry(job.agent.clone()).or_default();
+            if agent.len() < 10 {
+                agent.push((finished - job.started).num_milliseconds() as f64 / 1000.0);
+            }
+        }
+    }
+    samples
+        .into_iter()
+        .map(|(agent, mut seconds)| {
+            seconds.sort_unstable_by(f64::total_cmp);
+            let mid = seconds.len() / 2;
+            let median = (seconds[(seconds.len() - 1) / 2] + seconds[mid]) / 2.0;
+            (agent, median)
+        })
+        .collect()
+}
+
+pub fn overdue(job: &JobSummary, median: Option<f64>, now: DateTime<Utc>) -> bool {
+    let elapsed = (now - job.started).num_milliseconds() as f64 / 1000.0;
+    if let Some(limit) = job.estimate.map(|minutes| minutes * 60.0).or(median) {
+        elapsed > limit
+    } else {
+        job.status == Status::Running
+            && elapsed >= 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TranscriptUser {
+    #[serde(rename = "type")]
+    kind: String,
+    timestamp: DateTime<Utc>,
+    message: Option<Value>,
+    #[serde(default)]
+    is_meta: bool,
+    #[serde(default)]
+    is_sidechain: bool,
+    #[serde(default)]
+    is_compact_summary: bool,
+    #[serde(default)]
+    is_synthetic: bool,
+    tool_use_result: Option<serde::de::IgnoredAny>,
+    source_tool_assistant_uuid: Option<serde::de::IgnoredAny>,
+}
+
+impl TranscriptUser {
+    fn is_prompt(&self) -> bool {
+        if self.kind != "user"
+            || self.is_meta
+            || self.is_sidechain
+            || self.is_compact_summary
+            || self.is_synthetic
+            || self.tool_use_result.is_some()
+            || self.source_tool_assistant_uuid.is_some()
+        {
+            return false;
+        }
+        let Some(message) = &self.message else {
+            return false;
+        };
+        if message["role"].as_str().is_some_and(|role| role != "user") {
+            return false;
+        }
+        let real_text = |text: &str| {
+            let text = text.trim();
+            !text.is_empty()
+                && ![
+                    "<local-command-caveat>",
+                    "<local-command-stdout>",
+                    "<local-command-stderr>",
+                    "<task-notification>",
+                ]
+                .into_iter()
+                .any(|tag| text.starts_with(tag))
+        };
+        let content = &message["content"];
+        content.as_str().is_some_and(real_text)
+            || content.as_array().is_some_and(|blocks| {
+                !blocks.iter().any(|block| block["type"] == "tool_result")
+                    && blocks.iter().any(|block| {
+                        block["type"] == "text" && block["text"].as_str().is_some_and(real_text)
+                    })
+            })
+    }
+}
+
+#[derive(Deserialize)]
+struct TranscriptTime {
+    timestamp: DateTime<Utc>,
+}
+
+// A removed job needs no older prompts. If fewer than the limit follow a job,
+// all of its prompts (including the first) are in this suffix.
+fn recent_prompts(
+    path: &Path,
+    cutoff: DateTime<Utc>,
+    now: DateTime<Utc>,
+    limit: usize,
+) -> io::Result<Vec<DateTime<Utc>>> {
+    let mut file = File::open(path)?;
+    let mut offset = file.metadata()?.len();
+    let mut block = [0; 64 * 1024];
+    let mut carry = Vec::new();
+    let mut prompts = Vec::new();
+    while offset > 0 {
+        let size = offset.min(block.len() as u64) as usize;
+        offset -= size as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut block[..size])?;
+        let mut parts = block[..size].rsplit(|&byte| byte == b'\n').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() && offset != 0 {
+                carry.extend(part.iter().rev());
+                break;
+            }
+            let line = if carry.is_empty() {
+                part
+            } else {
+                carry.extend(part.iter().rev());
+                carry.reverse();
+                &carry
+            };
+            if let Ok(line) = str::from_utf8(line) {
+                if line.contains("\"user\"")
+                    && let Ok(entry) = serde_json::from_str::<TranscriptUser>(line)
+                    && entry.is_prompt()
+                {
+                    if entry.timestamp <= cutoff {
+                        return Ok(prompts);
+                    }
+                    if entry.timestamp <= now {
+                        prompts.push(entry.timestamp);
+                        if prompts.len() == limit {
+                            return Ok(prompts);
+                        }
+                    }
+                } else if let Some((_, value)) = line.rsplit_once("\"timestamp\"")
+                    && let Some((_, value)) = value.split_once(':')
+                    && let Some(Ok(time)) = serde_json::Deserializer::from_str(value)
+                        .into_iter::<DateTime<Utc>>()
+                        .next()
+                    && time <= cutoff
+                    && serde_json::from_str::<TranscriptTime>(line)
+                        .is_ok_and(|entry| entry.timestamp <= cutoff)
+                {
+                    return Ok(prompts);
+                }
+            }
+            carry.clear();
+        }
+    }
+    Ok(prompts)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn at(seconds_ago: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp_secs(NOW - seconds_ago).unwrap()
+    }
+
+    fn job(status: Status, started: i64, finished: Option<i64>) -> JobSummary {
+        JobSummary {
+            id: "test".into(),
+            agent: "codex".into(),
+            status,
+            started: at(started),
+            finished: finished.map(at),
+            seen_at: None,
+            estimate: None,
+            timeout_seconds: Some(100.0),
+        }
+    }
+
+    #[test]
+    fn hides_finished_jobs_after_prompts_or_the_first_prompt_timer() {
+        let config = Config::default();
+        let done = job(Status::Done, 3700, Some(3600));
+        assert!(visible(&done, &[], at(0), config)); // Overnight without a prompt.
+        assert!(visible(&done, &[at(899)], at(0), config));
+        assert!(!visible(&done, &[at(1), at(900)], at(0), config));
+        assert!(visible(
+            &done,
+            &[at(10), at(20), at(30), at(40)],
+            at(0),
+            config
+        ));
+        assert!(!visible(
+            &done,
+            &[at(10), at(20), at(30), at(40), at(50)],
+            at(0),
+            config
+        ));
+        assert!(visible(&done, &[at(3700)], at(0), config));
+    }
+
+    #[test]
+    fn failed_jobs_wait_for_the_first_prompt_after_their_result_is_read() {
+        let config = Config::default();
+        let prompts = [at(10), at(20), at(30), at(40), at(50)];
+        for status in [Status::Failed, Status::Timeout] {
+            let mut job = job(status, 5000, Some(4500));
+            assert!(visible(&job, &prompts, at(0), config));
+            job.seen_at = Some(at(9));
+            assert!(visible(&job, &prompts, at(0), config));
+            assert!(!visible(&job, &[at(2), at(10)], at(0), config));
+        }
+        let mut done = job(Status::Done, 100, Some(80));
+        done.seen_at = Some(at(25));
+        assert!(visible(&done, &[at(30)], at(0), config));
+        assert!(!visible(&done, &[at(20), at(30)], at(0), config));
+    }
+
+    #[test]
+    fn uses_estimate_median_then_eighty_percent_of_timeout() {
+        let mut running = job(Status::Running, 80, None);
+        let mut history = vec![job(Status::Failed, 3, Some(1))];
+        for finish in 2..=11 {
+            history.push(job(Status::Done, finish + 30 + finish, Some(finish)));
+        }
+        history.push(job(Status::Done, 999, Some(12)));
+        let median = medians(&history, at(0))["codex"];
+        assert_eq!(median, 36.5);
+        assert!(!overdue(
+            &job(Status::Running, 36, None),
+            Some(median),
+            at(0)
+        ));
+        assert!(overdue(
+            &job(Status::Running, 37, None),
+            Some(median),
+            at(0)
+        ));
+        running.estimate = Some(2.0);
+        assert!(!overdue(&running, Some(median), at(0)));
+        running.estimate = Some(1.0);
+        assert!(overdue(&running, None, at(0)));
+        running.estimate = None;
+        assert!(overdue(&running, None, at(0)));
+        running.started = at(79);
+        assert!(!overdue(&running, None, at(0)));
+        assert!(!overdue(&job(Status::Handoff, 1_000, None), None, at(0)));
+    }
+
+    #[test]
+    fn reads_real_user_prompts_from_a_jsonl_tail() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("transcript.jsonl");
+        let lines = [
+            json!({"type":"user","timestamp":at(600),"message":{"role":"user","content":"Old prompt"}}),
+            json!({"type":"user","timestamp":at(60),"message":{"role":"user","content":"First prompt"}}),
+            json!({"type":"user","timestamp":at(50),"toolUseResult":{"stdout":"x".repeat(70_000)},"message":{"role":"user","content":[{"type":"tool_result","content":"result"}]}}),
+            json!({"type":"user","timestamp":at(45),"message":{"role":"user","content":[{"type":"tool_result","content":"result"}]}}),
+            json!({"type":"user","timestamp":at(40),"isMeta":true,"message":{"role":"user","content":"Generated"}}),
+            json!({"type":"user","timestamp":at(32),"isCompactSummary":true,"message":{"role":"user","content":"Summary"}}),
+            json!({"type":"user","timestamp":at(25),"message":{"role":"user","content":[{"type":"image"},{"type":"text","text":"Second prompt"}]}}),
+            json!({"type":"assistant","timestamp":at(20),"message":{"content":[{"type":"text","text":"Reply"}]}}),
+            json!({"type":"user","timestamp":at(10),"isSidechain":true,"message":{"role":"user","content":"Subagent task"}}),
+        ];
+        let contents = lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&path, format!("{contents}\n{{broken"))?;
+        assert_eq!(recent_prompts(&path, at(100), at(0), 5)?, [at(25), at(60)]);
+        assert_eq!(recent_prompts(&path, at(100), at(0), 1)?, [at(25)]);
+        Ok(())
+    }
+
+    #[test]
+    fn room_settings_override_user_defaults_individually() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let user = home.path().join(".config/roomia");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("config.toml"),
+            "[statusline]\nkeep_prompts = 7\nkeep_minutes = 8.5\nicons = 'text'",
+        )?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[statusline]\nkeep_minutes = 25\nicons = 'nerd'\n[calls]\nkeep_prompts = 99",
+        )?;
+        let config = Config::load(Some(home.path()), room.path());
+        assert_eq!(config.keep_prompts, 7);
+        assert_eq!(config.keep_minutes, 25.0);
+        assert!(!config.text_icons);
+        Ok(())
+    }
+}
