@@ -19,8 +19,25 @@ fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
 
+/// The binary under test without roomia variables inherited from a job that runs the tests.
+fn roomia_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+    for name in [
+        "ROOMIA_ROLE",
+        "ROOMIA_CAN",
+        "ROOMIA_DELEGATE",
+        "ROOMIA_ROOM_WRITES",
+        "ROOMIA_LOCAL_CTL",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
 fn mcp(room: &Room, path: &Path) -> std::io::Result<std::process::Child> {
-    Command::new(env!("CARGO_BIN_EXE_roomia"))
+    roomia_command()
         .args(["--room"])
         .arg(room.path())
         .arg("mcp")
@@ -37,7 +54,7 @@ fn mcp(room: &Room, path: &Path) -> std::io::Result<std::process::Child> {
 }
 
 fn cli(room: &Room, fixture: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+    let mut command = roomia_command();
     command
         .arg("--room")
         .arg(room.path())
@@ -270,7 +287,7 @@ fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
     let workspace = dir.path().join("project");
     fs::create_dir(&workspace)?;
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_roomia"))
+        roomia_command()
             .current_dir(dir.path())
             .args(["--room", "room", "init", "--workspace", "./project"])
             .status()?
@@ -295,7 +312,7 @@ fn init_creates_missing_room_parents() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("x/y/room");
     assert!(
-        Command::new(env!("CARGO_BIN_EXE_roomia"))
+        roomia_command()
             .arg("--room")
             .arg(&path)
             .arg("init")
@@ -604,7 +621,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(third["steps"], 2);
 
     let cli = |args: &[&str]| -> Result<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        let output = roomia_command()
             .arg("--room")
             .arg(room.path())
             .args(args)
@@ -818,7 +835,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
     assert_eq!(minutes.matches("fixture failed").count(), 2);
     assert_eq!(minutes.matches("codex did:").count(), 2);
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_roomia"))
+        roomia_command()
             .arg("--room")
             .arg(room.path())
             .args(args)
@@ -932,7 +949,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_roomia"))
+        roomia_command()
             .arg("--room")
             .arg(room.path())
             .args(args)
@@ -1279,7 +1296,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     assert!(written.contains(result.to_str().unwrap()));
 
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_roomia"))
+        roomia_command()
             .arg("--room")
             .arg(room.path())
             .args(args)
@@ -1293,7 +1310,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     };
     // Statusline reads the marker directly without requiring an MCP or CLI refresh.
     let rendered = |color: u16| -> Result<()> {
-        let mut process = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        let mut process = roomia_command()
             .arg("--room")
             .arg(room.path())
             .arg("statusline")
@@ -1601,7 +1618,7 @@ fn quota_uses_codex_home_override() -> Result<()> {
         })
         .to_string(),
     )?;
-    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+    let output = roomia_command()
         .env_clear()
         .env("HOME", home)
         .env("CODEX_HOME", codex)
@@ -2015,7 +2032,7 @@ fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()>
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path())?;
     room.set_session("codex", "fixture")?;
-    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+    let output = roomia_command()
         .arg("--room")
         .arg(room.path())
         .args(["open", "codex"])
@@ -2566,5 +2583,231 @@ printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"2099-1
     }
     assert!(route()?.status.success());
     assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
+    Ok(())
+}
+
+#[test]
+fn quota_lists_unlinked_accounts_and_uses_routing_caps_per_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    let second = home.join("codex2");
+    let third = home.join("codex3");
+    fs::write(
+        config.join("accounts.json"),
+        json!({
+            "codex2": {"service":"codex", "dir": second, "scoped": true},
+            "codex3": {"service":"codex", "dir": third, "scoped": true}
+        })
+        .to_string(),
+    )?;
+    fs::write(
+        config.join("budgets"),
+        "# account weekly five_hour\ncodex2 50 80\ncodex3 45 70\n",
+    )?;
+    fs::write(
+        room.path().join("routing.toml"),
+        r#"
+[codex-review]
+adapter = "codex"
+config_dir = "~/codex2"
+limits = { five_hour = 75 }
+"#,
+    )?;
+    for (dir, weekly) in [(home.join(".codex"), 12), (second, 52), (third, 31)] {
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions)?;
+        fs::write(
+            sessions.join("rollout-quota.jsonl"),
+            json!({"rate_limits":{
+                "primary":{"used_percent": 20},
+                "secondary":{"used_percent": weekly}
+            }})
+            .to_string(),
+        )?;
+    }
+
+    let output = cli(&room, home).arg("quota").output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("codex2 "))
+            .count(),
+        1
+    );
+    assert!(text.contains("weekly 52% of your 50% share used (104%)"));
+    assert!(text.contains("5 h 20% of your 75% share"));
+    assert!(text.contains("weekly 31% of your 45% share"));
+    let outside = cli(&room, home).args(["quota", "codex3"]).output()?;
+    assert!(outside.status.success());
+    assert!(String::from_utf8(outside.stdout)?.contains("weekly 31% of your 45% share"));
+    let responses = transcript(
+        &room,
+        home,
+        &[
+            tool(1, "quota", json!({})),
+            tool(2, "quota", json!({"agent":"codex3"})),
+            tool(3, "room_status", json!({})),
+            tool(4, "agent_manual", json!({"agent":"codex-review"})),
+        ],
+        false,
+    )?;
+    for response in [&responses[0], &responses[2]] {
+        let data = data(response);
+        let quotas = data["quotas"].as_array().unwrap();
+        let second = quotas
+            .iter()
+            .find(|item| item["account"] == "codex2")
+            .unwrap();
+        assert!(
+            second["agents"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("codex-review"))
+        );
+        assert!(
+            second["windows"][1]["display"]
+                .as_str()
+                .unwrap()
+                .contains("limit reached (reserved for you)")
+        );
+        assert_eq!(second["windows"][1]["share_used_percent"], 104.0);
+        assert_eq!(second["windows"][0]["limit"]["percent"], 75);
+    }
+    assert_eq!(data(&responses[1])["quotas"][0]["account"], "codex3");
+    assert!(
+        data(&responses[3])["quota"]
+            .as_str()
+            .unwrap()
+            .contains("weekly 52% of your 50% share")
+    );
+    Ok(())
+}
+
+#[test]
+fn named_and_auto_calls_observe_account_caps_even_in_an_untrusted_room() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        r#"
+[codex]
+weight = 9
+limits = { weekly = 50 }
+
+[codex-review]
+adapter = "codex"
+"#,
+    )?;
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    fs::write(
+        sessions.join("rollout-cap.jsonl"),
+        r#"{"rate_limits":{"secondary":{"used_percent":50}}}"#,
+    )?;
+    let codex = home.join("codex");
+    fs::write(&codex, "#!/bin/sh\n: > \"$HOME/codex-was-run\"\nexit 1\n")?;
+    let claude = home.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback reply"}'
+"#,
+    )?;
+    for path in [codex, claude] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let output = cli(&room, home)
+        .args(["call", "codex", "review this"])
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("codex.limits.weekly") && error.contains("routing.toml"));
+    let responses = transcript(
+        &room,
+        home,
+        &[
+            tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex-review","task":"review this","role":"leader","background":true}),
+            ),
+            tool(
+                2,
+                "call_agent",
+                json!({"agent":"auto","task":"review the architecture"}),
+            ),
+        ],
+        false,
+    )?;
+    assert!(content(&responses[0]).contains("codex.limits.weekly"));
+    assert_eq!(data(&responses[1])["text"], "fallback reply");
+    assert_eq!(data(&responses[1])["account"], "claude");
+    assert!(!home.join("codex-was-run").exists());
+    let output = cli(&room, home)
+        .args(["call", "auto", "review the architecture"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout)?.trim(), "fallback reply");
+    Ok(())
+}
+
+#[test]
+fn senior_token_warning_preserves_the_result_and_the_hard_cap_is_configurable() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"big-job"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":4000000,"output_tokens":1000}}'
+"#,
+    )?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    let call = tool(
+        1,
+        "call_agent",
+        json!({"agent":"codex","task":"big job","background":true}),
+    );
+    let responses = transcript(&room, home, &[call], false)?;
+    let job = data(&responses[0]);
+    let id = job["id"].as_str().unwrap();
+    let result =
+        roomia_core::jobs::Jobs::new(&room).wait(id, Some(std::time::Duration::from_secs(5)))?;
+    assert_eq!(result["text"], "finished");
+    assert_eq!(result["account"], "codex");
+    assert!(
+        result["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("4001000 > 1000000")
+    );
+
+    fs::write(
+        room.path().join("room.toml"),
+        "[roles.senior]\nhard_max_tokens = 4000000\n",
+    )?;
+    let output = cli(&room, home)
+        .args(["call", "codex", "big job"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 4001000 > 4000000")
+    );
     Ok(())
 }

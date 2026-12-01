@@ -70,7 +70,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # chairs = false
 # max_time = "60m"
 # max_effort = "max"
-# max_tokens = 1000000
+# max_tokens = 1000000  # warning threshold
+# hard_max_tokens = 20000000
 # [roles.junior]
 # enabled = true
 # rank = 1
@@ -137,6 +138,7 @@ pub struct Capabilities {
     pub max_time: Duration,
     pub max_effort: Effort,
     pub max_tokens: u64,
+    pub hard_max_tokens: Option<u64>,
 }
 
 impl Capabilities {
@@ -168,6 +170,7 @@ impl Capabilities {
                 Effort::Max
             },
             max_tokens: if rank == 0 { 120_000 } else { 1_000_000 },
+            hard_max_tokens: (rank >= 1).then_some(20_000_000),
         }
     }
 
@@ -177,6 +180,10 @@ impl Capabilities {
         } else {
             EditScope::ReadOnly
         }
+    }
+
+    fn token_cap(&self) -> u64 {
+        self.hard_max_tokens.unwrap_or(self.max_tokens)
     }
 
     fn within(&self, ceiling: &Self) -> bool {
@@ -197,7 +204,7 @@ impl Capabilities {
                 .all(|item| self.protected_paths.contains(item))
             && self.max_time <= ceiling.max_time
             && self.max_effort <= ceiling.max_effort
-            && self.max_tokens <= ceiling.max_tokens
+            && self.token_cap() <= ceiling.token_cap()
     }
 
     fn apply(
@@ -236,6 +243,13 @@ impl Capabilities {
         apply!(room_writes, less);
         apply!(session_continue, less);
         apply!(chairs, less);
+        if let Some(cap) = field::<u64>(&mut table, "hard_max_tokens")? {
+            if trusted || cap <= self.token_cap() {
+                self.hard_max_tokens = Some(cap);
+            } else {
+                ignored.push(format!("roles.{name}.hard_max_tokens"));
+            }
+        }
         apply!(max_tokens, |new, old| new <= old);
         apply!(max_effort, |new, old| new <= old);
         if let Some(limit) = field::<String>(&mut table, "max_time")? {
@@ -325,13 +339,24 @@ pub(crate) struct Resolved {
 impl Resolved {
     pub(crate) fn check_usage(&self, usage: crate::adapter::Usage) -> Result<()> {
         let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        let cap = self.capabilities.token_cap();
         ensure!(
-            tokens <= self.capabilities.max_tokens,
-            "{} role token budget exceeded: {tokens} > {}",
+            tokens <= cap,
+            "{} role hard token cap exceeded: {tokens} > {cap}",
             self.name,
-            self.capabilities.max_tokens
         );
         Ok(())
+    }
+
+    pub(crate) fn usage_warning(&self, usage: crate::adapter::Usage) -> Option<String> {
+        let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        let threshold = self.capabilities.max_tokens;
+        (tokens > threshold).then(|| {
+            format!(
+                "{} role token warning threshold exceeded: {tokens} > {threshold}",
+                self.name
+            )
+        })
     }
 }
 

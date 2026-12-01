@@ -449,6 +449,7 @@ mod tests {
                 metrics: Default::default(),
                 session_totals: None,
                 warning: None,
+                token_warning: None,
                 cost_note: None,
             })
         }

@@ -319,6 +319,7 @@ fn call_tool(
             let mut permissions = agent_roles(room)?;
             let settings = Settings::load(room.path())?;
             let agents = instances::all(room, &settings)?;
+            let quota_agents = instances::quota_instances(room.path(), &settings, None)?;
             let installed: Vec<_> = agents
                 .iter()
                 .filter(|agent| agent.installed(room))
@@ -332,7 +333,7 @@ fn call_tool(
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
                 "jobs": Jobs::new(room).overview()?,
-                "quotas": quotas_json(room, &agents)
+                "quotas": quotas_json(room, &settings, &quota_agents)?
             }) else {
                 unreachable!()
             };
@@ -491,20 +492,10 @@ fn call_tool(
         ),
         "quota" => {
             let settings = Settings::load(room.path())?;
-            let agents = if args.get("agent").is_some() {
-                let selected = instances::Instance::resolve(room, &settings, string("agent")?)?;
-                let mut agents = instances::all(room, &settings)?;
-                let key = selected.quota_key();
-                agents.retain(|agent| agent.quota_key() == key);
-                if !agents.iter().any(|agent| agent.name == selected.name) {
-                    agents.push(selected);
-                }
-                agents
-            } else {
-                instances::all(room, &settings)?
-            };
-            instances::refresh_quotas(room, &agents);
-            Ok(json!({"quotas": quotas_json(room, &agents)}))
+            let name = args.get("agent").map(|_| string("agent")).transpose()?;
+            let agents = instances::quota_instances(room.path(), &settings, name)?;
+            instances::refresh_quotas(room.path(), &room.workspace(), &settings, &agents)?;
+            Ok(json!({"quotas": quotas_json(room, &settings, &agents)?}))
         }
         "append_minutes" => {
             ensure!(
@@ -561,16 +552,20 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     Ok(())
 }
 
-fn quotas_json(room: &Room, agents: &[instances::Instance]) -> Vec<Value> {
+fn quotas_json(
+    room: &Room,
+    settings: &Settings,
+    agents: &[instances::Instance],
+) -> Result<Vec<Value>> {
     let now = Utc::now();
-    instances::quotas(room, agents)
+    Ok(instances::quotas(room.path(), settings, agents)?
         .into_iter()
         .map(|group| {
             let mut value = quota_json(group.quota, now);
             value["agents"] = json!(group.agents);
             value
         })
-        .collect()
+        .collect())
 }
 
 fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
@@ -587,15 +582,21 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
                 Reading::Limited => json!({"kind": "limited", "used_percent": 100.0}),
                 Reading::Unknown => json!({"kind": "unknown"}),
             };
-            json!({
+            let mut value = json!({
                 "name": window.name, "used": used, "resets_at": window.resets_at,
-                "read_at": window.read_at, "display": window.label(&quota.agent, now),
+                "read_at": window.read_at, "display": quota.display(window, now),
                 "age_seconds": window.read_at.map(|time| (now - time).num_seconds().max(0)),
                 "note": window.note(&quota.agent, now)
-            })
+            });
+            if let Some(limit) = quota.limits.for_window(window) {
+                value["limit"] = json!(limit);
+                value["share_used_percent"] = json!(limit.share_used(window.used));
+                value["limit_reached"] = limit.reached(window.used).into();
+            }
+            value
         })
         .collect();
-    json!({"agent": quota.agent, "windows": windows, "plan": quota.plan, "error": quota.error})
+    json!({"account": quota.agent, "agent": quota.agent, "windows": windows, "plan": quota.plan, "error": quota.error})
 }
 
 #[cfg(test)]
@@ -614,6 +615,7 @@ mod tests {
                 resets_at: None,
                 read_at: Some(now),
             }],
+            limits: Default::default(),
             plan: None,
             error: None,
         };
@@ -633,6 +635,7 @@ mod tests {
                 resets_at: None,
                 read_at: None,
             }],
+            limits: Default::default(),
             plan: None,
             error: None,
         };

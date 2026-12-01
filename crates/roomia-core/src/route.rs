@@ -17,7 +17,7 @@ use crate::{
         parsed,
     },
     platform::SandboxMode,
-    quota::{Quota, Reading},
+    quota::{Budgets, Limit, Limits, Quota, Reading},
     roles::{self, AgentRoles},
     room::Room,
     workspace::Access,
@@ -31,6 +31,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # An omitted chairs setting adds no cap for the agent.
 # Add an instance with a new table and adapter = "codex" (or another adapter).
 # config_dir = "~/path/to/login" gives an instance a separate account.
+# limits caps account usage at the start of a call. Omitted windows have no cap.
 
 [opencode]
 # role = "junior"
@@ -73,6 +74,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # weight = 2
 
 [codex]
+# limits = { five_hour = 100, weekly = 100 }
 # roles = ["intern", "junior", "senior"]  # optional explicit lock
 # role = "senior"
 # default_role = "senior"
@@ -86,6 +88,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # weight = 2
 
 [agy]
+# limits = { weekly = 100 }
 # roles = ["intern", "junior", "senior"]  # optional explicit lock
 # role = "senior"
 # default_role = "senior"
@@ -99,6 +102,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # weight = 1
 
 [claude]
+# limits = { five_hour = 100, weekly = 100 }
 # roles = ["intern", "junior", "senior"]  # optional explicit lock
 # role = "senior"
 # default_role = "senior"
@@ -179,6 +183,7 @@ pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed: Google'
 struct Strength {
     adapter: String,
     config_dir: Option<PathBuf>,
+    limits: BTreeMap<String, u8>,
     label: Option<String>,
     tiers: Vec<Tier>,
     enabled: bool,
@@ -216,6 +221,7 @@ impl Default for Settings {
                     Strength {
                         adapter: name.into(),
                         config_dir: None,
+                        limits: BTreeMap::new(),
                         label: None,
                         tiers,
                         enabled: true,
@@ -260,6 +266,37 @@ impl Settings {
 
     pub fn config_dir(&self, agent: &str) -> Option<&Path> {
         self.0.get(agent)?.config_dir.as_deref()
+    }
+
+    pub fn account_limits(
+        &self,
+        room: &Path,
+        adapter: &str,
+        account: &str,
+        dir: Option<&Path>,
+        budgets: &Budgets,
+    ) -> Limits {
+        let default = crate::quota::account_dir(adapter, None);
+        let selected = dir.or(default.as_deref());
+        let entries = self.0.iter().filter(|(_, entry)| {
+            entry.adapter == adapter
+                && entry.config_dir.as_deref().or(default.as_deref()) == selected
+        });
+        Limits(
+            Limits::periods()
+                .filter(|period| period.supported(adapter))
+                .filter_map(|period| {
+                    let routing = entries
+                        .clone()
+                        .filter_map(|(name, entry)| Some((name, *entry.limits.get(period.key())?)));
+                    let limit = routing
+                        .min_by_key(|(_, percent)| *percent)
+                        .map(|(name, percent)| Limit::routing(room, name, period, percent))
+                        .or_else(|| budgets.limit(account, period))?;
+                    Some((period, limit))
+                })
+                .collect(),
+        )
     }
 
     pub fn label(&self, agent: &str) -> Option<&str> {
@@ -497,6 +534,21 @@ impl Settings {
                     }
                     strength.config_dir = Some(dir);
                 }
+                let limits: toml::Table = field(&mut table, "limits")?.unwrap_or_default();
+                for (key, value) in limits {
+                    ensure!(
+                        Limits::periods()
+                            .any(|period| period.key() == key && period.supported(&adapter)),
+                        "unknown limits.{key} window for {adapter}"
+                    );
+                    let percent = value
+                        .as_integer()
+                        .filter(|value| (0..=100).contains(value))
+                        .with_context(|| {
+                            format!("limits.{key} must be an integer from 0 to 100")
+                        })?;
+                    strength.limits.insert(key, percent as u8);
+                }
                 strength.label = field(&mut table, "label")?;
                 strength.sandbox = field(&mut table, "sandbox")?;
                 if adapter == "local" {
@@ -704,6 +756,7 @@ pub fn route(
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
     let tier = tier.unwrap_or_else(|| infer_tier(task));
+    let mut limited = Vec::new();
     let mut ranked: Vec<_> = quotas
         .iter()
         .filter_map(|quota| {
@@ -712,6 +765,10 @@ pub fn route(
                 return None;
             }
             if strength.adapter == "local" && !local_available() {
+                return None;
+            }
+            if let Err(error) = quota.check_limits() {
+                limited.push(error);
                 return None;
             }
             let mut headroom = None::<f64>;
@@ -723,6 +780,10 @@ pub fn route(
                     Reading::Limited => return None,
                     Reading::Unknown => continue,
                 };
+                let limit = quota
+                    .limits
+                    .for_window(window)
+                    .filter(|limit| limit.percent < 100);
                 let reset = window.resets_at.map(|reset| reset - now);
                 match window.name.as_str() {
                     "5 h" | "Free" if used >= 90.0 => return None,
@@ -730,7 +791,10 @@ pub fn route(
                     "Weekly" => {
                         let days =
                             reset.map_or(7.0, |duration| duration.as_seconds_f64() / 86400.0);
-                        let daily = (100.0 - used) / days.max(0.5);
+                        let share_used = limit
+                            .and_then(|cap| cap.share_used(window.used))
+                            .map_or(used, f64::from);
+                        let daily = (100.0 - share_used) / days.max(0.5);
                         headroom = Some(headroom.map_or(daily, |previous| previous.min(daily)));
                     }
                     _ => {}
@@ -757,9 +821,12 @@ pub fn route(
             .then_with(|| score(b).total_cmp(&score(a)))
             .then_with(|| a.agent.cmp(&b.agent))
     });
-    let chosen = ranked
-        .first()
-        .with_context(|| format!("no eligible installed adapter for a {} task", tier.name()))?;
+    let Some(chosen) = ranked.first() else {
+        if let Some(error) = limited.into_iter().next() {
+            return Err(error);
+        }
+        bail!("no eligible installed adapter for a {} task", tier.name());
+    };
     let details = if chosen.free {
         if chosen.agent == "local" {
             "local".into()
@@ -907,6 +974,7 @@ effort = "max"
         let quota = |agent: &str, windows, plan: Option<&str>| Quota {
             agent: agent.into(),
             windows,
+            limits: Limits::default(),
             plan: plan.map(str::to_owned),
             error: None,
         };

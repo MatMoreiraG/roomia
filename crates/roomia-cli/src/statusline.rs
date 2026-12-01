@@ -7,7 +7,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use roomia_core::{
     jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
-    quota::cache_claude_status,
+    quota::{Budgets, account_dir, cache_claude_status, read_claude_account},
     route::{LocalBackend, Settings},
     statusline::{Config, medians, overdue, visible_jobs},
 };
@@ -41,7 +41,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         .as_str()
         .filter(|path| !path.is_empty())
         .map(Path::new);
-    let line = render(
+    let jobs = render(
         statusline_jobs(&room),
         transcript,
         now,
@@ -49,9 +49,55 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         &settings,
         no_color,
     );
+    let quota = home
+        .as_deref()
+        .map(|home| claude_quota(home, &room, &settings, now))
+        .unwrap_or_default();
+    let line = [jobs, quota]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
     if !line.is_empty() {
         let _ = writeln!(io::stdout().lock(), "{line}");
     }
+}
+
+fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc>) -> String {
+    let Ok(budgets) = Budgets::load() else {
+        return String::new();
+    };
+    let dir = account_dir("claude", None);
+    let account = dir
+        .as_deref()
+        .and_then(|dir| crate::instances::registered_name("claude", dir))
+        .or_else(|| {
+            settings
+                .agents()
+                .find(|name| {
+                    settings.adapter(name) == Some("claude")
+                        && settings.config_dir(name).is_some()
+                        && settings.config_dir(name) == dir.as_deref()
+                })
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "claude".into());
+    let limits = settings.account_limits(room, "claude", &account, dir.as_deref(), &budgets);
+    if limits.is_empty() {
+        return String::new();
+    }
+    let quota = read_claude_account(home, room, dir.as_deref(), now).with_limits(limits);
+    let readings = quota
+        .windows
+        .iter()
+        .filter_map(|window| {
+            quota
+                .limits
+                .for_window(window)
+                .map(|limit| limit.display(window))
+        })
+        .collect::<Vec<_>>();
+    format!("{account} {}", readings.join(" · "))
 }
 
 fn discover(explicit: Option<&Path>, input: &Value) -> Option<PathBuf> {

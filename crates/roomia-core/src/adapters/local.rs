@@ -112,6 +112,7 @@ pub fn quota() -> Quota {
     Quota {
         agent: "local".into(),
         windows: Vec::new(),
+        limits: Default::default(),
         plan: Some("local".into()),
         error: None,
     }
