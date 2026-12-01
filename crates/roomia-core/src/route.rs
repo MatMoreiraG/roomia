@@ -4,7 +4,10 @@ use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-use crate::quota::{Quota, Reading};
+use crate::{
+    platform::SandboxMode,
+    quota::{Quota, Reading},
+};
 
 pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota headroom breaks weight ties.
 # Supported tiers are "junior" and "senior". Omitted settings use defaults.
@@ -13,6 +16,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 tiers = ["junior"]
 enabled = true
 weight = 3
+sandbox = "required"
 
 [codex]
 tiers = ["junior", "senior"]
@@ -89,7 +93,7 @@ struct Strength {
     weight: i64,
 }
 
-pub struct Settings(BTreeMap<String, Strength>);
+pub struct Settings(BTreeMap<String, Strength>, SandboxMode);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -113,6 +117,7 @@ impl Default for Settings {
                 )
             })
             .collect(),
+            SandboxMode::Required,
         )
     }
 }
@@ -125,6 +130,10 @@ impl Settings {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
+    }
+
+    pub(crate) fn opencode_sandbox(&self) -> SandboxMode {
+        self.1
     }
 
     // Parse the routing file's schema, including multiline tier arrays.
@@ -151,6 +160,14 @@ impl Settings {
                 let (key, value) = line.split_once('=').context("expected key = value")?;
                 let value = value.trim();
                 match key.trim() {
+                    "sandbox" if name == "opencode" => {
+                        settings.1 = match value {
+                            "\"required\"" | "'required'" => SandboxMode::Required,
+                            "\"best-effort\"" | "'best-effort'" => SandboxMode::BestEffort,
+                            "\"off\"" | "'off'" => SandboxMode::Off,
+                            _ => bail!("sandbox must be \"required\", \"best-effort\" or \"off\""),
+                        };
+                    }
                     "enabled" => strength.enabled = value.parse()?,
                     "weight" => strength.weight = value.parse()?,
                     "tiers" => {

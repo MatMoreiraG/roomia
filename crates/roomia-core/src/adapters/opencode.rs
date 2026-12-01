@@ -1,15 +1,21 @@
 //! OpenCode: the door to free models (DeepSeek, etc.). Suite v1 and v2 of the benchmark showed free models pass
 //! well-specified tasks, so this is where a leader routes junior work to save the paid quotas.
 
-use std::process::Command;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use anyhow::{Result, bail};
-use serde_json::Value;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Map, Value};
 
 use crate::{
     adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, turn},
+    platform,
     quota::Quota,
     room::Room,
+    route::Settings,
 };
 
 const ERROR_PREFIX: &str = "OpenCode reported an error";
@@ -33,7 +39,16 @@ impl Adapter for OpenCode {
             self.0.model_arg(&mut cmd, "--model");
             // OpenCode takes its project dir from $PWD, not the process cwd (found in the benchmark).
             cmd.env("PWD", room.path());
+            cmd.env(
+                "OPENCODE_CONFIG_CONTENT",
+                restricted_config(env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref()),
+            );
             cmd.arg(prompt);
+            let policy = room.ensure_routing_config()?;
+            let sandbox = Settings::load(room.path())?.opencode_sandbox();
+            let cmd = platform::sandbox(cmd, room.path(), &policy, sandbox, || {
+                state_dirs(&self.0.home)
+            })?;
             let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
             let parsed = parse(&output.stdout);
             // An error event is the most precise message; otherwise fall back to the CLI's stderr.
@@ -56,6 +71,62 @@ impl Adapter for OpenCode {
     fn quota(&self, _room: &Room) -> Quota {
         quota()
     }
+}
+
+fn restricted_config(existing: Option<&str>) -> String {
+    let mut config = existing
+        .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
+        .unwrap_or_default();
+    let permission = config
+        .entry("permission")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(rule) = permission.as_str() {
+        // OpenCode accepts a single action as shorthand for the wildcard rule.
+        *permission = serde_json::json!({"*": rule});
+    } else if !permission.is_object() {
+        *permission = Value::Object(Map::new());
+    }
+    permission["external_directory"] = "deny".into();
+    Value::Object(config).to_string()
+}
+
+fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+    let home = home
+        .canonicalize()
+        .context("could not resolve OpenCode home")?;
+    let mut dirs = Vec::new();
+    for relative in [
+        ".local/share/opencode",
+        ".cache/opencode",
+        ".local/state/opencode",
+        ".config/opencode",
+    ] {
+        let path = home.join(relative);
+        // Check each component before creating directories so an alias cannot widen the bind.
+        let mut component_path = home.clone();
+        for component in Path::new(relative).components() {
+            component_path.push(component);
+            match fs::symlink_metadata(&component_path) {
+                Ok(metadata) => ensure!(
+                    metadata.is_dir(),
+                    "OpenCode sandbox path must be a directory: {}",
+                    component_path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if relative == ".config/opencode" {
+                        break;
+                    }
+                    fs::create_dir_all(&component_path)?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if path.try_exists()? {
+            dirs.push(path.canonicalize()?);
+            ensure!(dirs.last() == Some(&path), "OpenCode sandbox path changed");
+        }
+    }
+    Ok(dirs)
 }
 
 /// Free models have no readable quota; a rate-limit error shows up as a failed call.
@@ -107,6 +178,35 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merges_external_directory_deny() {
+        for (existing, expected) in [
+            (
+                Some(
+                    r#"{"model":"example/model","permission":{"external_directory":"allow","bash":"ask"}}"#,
+                ),
+                serde_json::json!({"model":"example/model","permission":{"external_directory":"deny","bash":"ask"}}),
+            ),
+            (
+                Some(r#"{"permission":"ask"}"#),
+                serde_json::json!({"permission":{"*":"ask","external_directory":"deny"}}),
+            ),
+            (
+                Some("invalid JSON"),
+                serde_json::json!({"permission":{"external_directory":"deny"}}),
+            ),
+            (
+                None,
+                serde_json::json!({"permission":{"external_directory":"deny"}}),
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<Value>(&restricted_config(existing)).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn parses_reply_across_steps() -> Result<()> {
