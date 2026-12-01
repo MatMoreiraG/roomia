@@ -62,15 +62,25 @@ pub struct Pane {
     pub input: Input,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
+    pub eof: Arc<AtomicBool>,
+    pub spawned: std::time::Instant,
     size: Size,
 }
 impl Pane {
-    pub fn new(dirty: Arc<AtomicBool>) -> Self {
+    pub fn new(dirty: Arc<AtomicBool>, file: Option<&str>) -> Self {
         let size = Size(80, 24);
         let pair = native_pty_system().openpty(size.pty()).expect("open PTY");
-        let mut command =
-            CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
+        let mut command = if let Some(file) = file {
+            let mut cat = CommandBuilder::new("cat");
+            cat.cwd(std::env::current_dir().expect("benchmark working directory"));
+            cat.arg("--");
+            cat.arg(file);
+            cat
+        } else {
+            CommandBuilder::new(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()))
+        };
         command.env("TERM", "xterm-256color");
+        let spawned = std::time::Instant::now();
         let child = pair.slave.spawn_command(command).expect("spawn shell");
         drop(pair.slave);
         let input = Input(Arc::new(Mutex::new(pair.master.take_writer().unwrap())));
@@ -81,6 +91,8 @@ impl Pane {
         )));
         let state = term.clone();
         let mut reader = pair.master.try_clone_reader().unwrap();
+        let eof = Arc::new(AtomicBool::new(false));
+        let done = eof.clone();
         thread::spawn(move || {
             let mut parser: Processor = Processor::new();
             let mut buf = [0; 8192];
@@ -92,11 +104,16 @@ impl Pane {
                         dirty.store(true, Ordering::Release);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(err) if err.raw_os_error() == Some(5) => break, // Linux PTY hangup
+                    Err(err) => panic!("PTY read failed: {err}"),
                 }
             }
+            done.store(true, Ordering::Release);
+            dirty.store(true, Ordering::Release);
         });
         Self {
+            spawned,
+            eof,
             term,
             input,
             master: pair.master,
