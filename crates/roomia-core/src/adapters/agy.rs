@@ -40,11 +40,7 @@ impl Adapter for Agy {
                 atomic_write(&room.path().join(AGY_CACHE), &serde_json::to_vec(&record)?)?;
                 bail!("agy quota exhausted until {reset}");
             }
-            ensure!(
-                output.status.success(),
-                "agy CLI exited with {}",
-                output.status
-            );
+            output.ensure_success("agy")?;
             parsed.expect("successful status")
         })
     }

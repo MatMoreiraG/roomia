@@ -27,11 +27,7 @@ impl Adapter for Claude {
             }
             self.0.model_arg(&mut cmd, "--model");
             let output = spawn(cmd, self.0.timeout, |line| cache_rate_event(room, line))?;
-            ensure!(
-                output.status.success(),
-                "Claude CLI exited with {}",
-                output.status
-            );
+            output.ensure_success("Claude")?;
             parse(&output.stdout)
         })
     }
