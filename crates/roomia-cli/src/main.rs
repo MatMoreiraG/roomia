@@ -22,6 +22,7 @@ use roomia_core::{
 };
 
 mod calls;
+mod handoff;
 mod mcp;
 mod statusline;
 
@@ -36,6 +37,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Prepare a task for the user to paste into Gemini.
+    Handoff {
+        #[command(subcommand)]
+        command: HandoffAction,
+    },
     /// Show room jobs in a Claude Code status line.
     Statusline {
         #[arg(long)]
@@ -92,6 +98,11 @@ enum Action {
     Open {
         agent: Agent,
     },
+}
+
+#[derive(Subcommand)]
+enum HandoffAction {
+    Gemini { task: String },
 }
 
 #[derive(Subcommand)]
@@ -215,6 +226,11 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let room_path = cli.room.as_deref().unwrap_or_else(|| Path::new("./room"));
     match cli.command {
+        Action::Handoff {
+            command: HandoffAction::Gemini { task },
+        } => {
+            println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
+        }
         Action::Statusline { no_color } => statusline::run(cli.room.as_deref(), no_color),
         Action::Init { workspace } => {
             Room::init_with_workspace(room_path, workspace.as_deref())?;

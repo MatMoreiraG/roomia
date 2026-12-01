@@ -64,6 +64,10 @@ tool_timeout_sec = 660
 
 ### Gemini CLI and Antigravity
 
+Section 6 of the [Google Antigravity Terms of Service](https://antigravity.google/terms) permits using the unmodified Antigravity CLI headlessly through its supported interface. Keep Antigravity credentials and OAuth tokens inside its runtime. Do not modify or bypass the runtime or use it as a raw model proxy. Do not share one subscription across users.
+
+If you prefer to run Gemini yourself, use MCP `gemini_handoff` or `roomia handoff gemini "Describe the task"`. Open agy and paste the returned line. Roomia tracks the handoff until the result file appears under `deliverables/handoff/`.
+
 In `~/.gemini/settings.json`, set `timeout` in milliseconds.
 
 ```json
@@ -110,7 +114,7 @@ The v1 and v2 benchmarks support routing well-specified junior work to free mode
 
 Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. The host is read-only. Device, process and temp filesystems are private and network access stays on. The workspace, room and standard OpenCode data, cache, state and existing config directories are writable. Setup creates missing data, cache and state dirs and a default routing file for older rooms. It rejects symlinks in these paths. Custom XDG locations outside the mounts stay read-only. The routing file is read-only inside the sandbox. The live test rejected a shell write to `~/.cache/...` and allowed one in `deliverables/`.
 
-Set `sandbox` under `[opencode]` in `routing.toml` to `"off"`, `"best-effort"` (fall back if setup fails) or `"required"` (fail closed). A failed call is never retried unsandboxed. All modes set `permission.external_directory` in `OPENCODE_CONFIG_CONTENT` to deny external directories except for a separate room. `roomia open opencode` is interactive. Other adapters use their own permissions. Consider this wrapper for agy if it lacks one.
+Set `sandbox` under `[opencode]` in `routing.toml` to `"off"`, `"best-effort"` (fall back if setup fails) or `"required"` (fail closed). A failed call is never retried unsandboxed. All modes set `permission.external_directory` in `OPENCODE_CONFIG_CONTENT` to deny external directories except for a separate room. `roomia open opencode` is interactive. Other adapters use their own permissions.
 
 ## Local and backlog
 
