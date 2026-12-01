@@ -6,6 +6,8 @@ Run from the repo root with Cargo. For builds that keep compiler output under th
 ```sh
 cargo run -- init
 cargo run -- quota
+cargo run -- route "Review the architecture" --tier senior
+cargo run -- call auto "Format the board"
 cargo run -- call codex "Review the board" --model MODEL --timeout 600
 cargo run -- open codex
 ```
@@ -16,14 +18,35 @@ session map atomically under a separate lock and serializes cost and minutes app
 requested model when supplied. The leader owns the minutes.
 
 Quota percentages show usage. Codex searches rollout files newest by modification time and takes the final
-rate-limit record from the first matching file. Claude reads the latest observed rate-limit event from
-`claude-rate.json` in the room. agy estimates weekly usage from input and output counts using the spike's rates
-and weekly anchor. The reader uses the input count as reported. An active 429 in `agy-quota.json` overrides the
-estimate. No reader launches a provider.
+rate-limit record from the first matching file. Claude and agy share account-wide observations across rooms
+through `$XDG_CACHE_HOME/roomia` (with `~/.cache/roomia` as the fallback). Each reader compares the shared and
+legacy room records by observation time and prefers the shared record on ties. Legacy Claude records can use
+`written_at`. File modification time is used when a file has no explicit observation time. Expired Claude
+windows show zero usage, as with Codex. agy estimates weekly usage from the reported input and output counts
+using the spike's rates and weekly anchor. An active 429 in the newest agy record overrides the estimate.
+No quota reader launches a provider.
 
 Codex uses the exec transport. The app-server, UI, and PTY lifecycle are deferred. The open command
 prints a shell command for use from the room directory. Linux foreground lookup and group signaling are available
 through the platform trait. Tests use synthetic data and don't launch provider CLIs.
+
+## Routing
+
+Edit `routing.toml` in the room to set each adapter's tiers, enabled flag, and weight. Initialization
+writes a commented template and preserves edits. Existing rooms can use built-in defaults until the
+file is created. The parser supports the template's adapter tables, comments, booleans, decimal
+weights, and quoted tier arrays, including multiline arrays and trailing commas.
+
+Routing ranks installed, enabled adapters that match the requested or inferred tier. It uses the
+high end of each quota range, skips adapters with at least 90% used in the 5-hour window or 95%
+weekly, and sorts by descending weight, then descending weekly headroom per remaining day. When
+weekly usage is known but the reset is missing, routing assumes seven days. Unknown weekly usage
+gets unlimited headroom, represented by null in the MCP ranking. Complete ties sort by agent name.
+
+`roomia route` and MCP `route` only report a decision. `roomia call auto` calls the first pick.
+MCP auto calls retry the next ranked adapter after a junior call error, with at most two attempts.
+Senior auto calls make one attempt. Auto failures are recorded in the minutes. An explicitly
+requested MCP model is passed unchanged to each attempted adapter.
 
 ## MCP server
 
@@ -33,12 +56,15 @@ newline-delimited JSON-RPC over stdio and negotiates the initialize-based MCP re
 `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`.
 
 - `room_status {n?}` reads the board, last `n` minutes entries in chronological order (default 20),
-  installed adapters on PATH, and stored session IDs.
-- `call_agent {agent, task, model?}` runs a headless turn in the agent's persistent session, returns the
+  installed adapters on PATH, stored session IDs, and quotas.
+- `route {task, tier?}` returns the chosen agent, reason, and ranked candidates.
+- `call_agent {task, agent?, tier?, model?}` runs a headless turn in the agent's persistent session, returns the
   reply, session ID, token counts, and elapsed seconds, and appends a summary to the minutes.
-  It refuses calls when a 5-hour or weekly reading is at least 95% exact or starts at 95% or higher.
+  Omitting `agent` or passing `"auto"` uses routing. Named calls retain their quota guard, which
+  refuses a 5-hour or weekly reading of at least 95% exact or a range starting at 95% or higher.
 - `quota {agent?}` returns the CLI's quota readings with reset timestamps and age in seconds.
-  Omit `agent` to read all adapters.
+  Omit `agent` to read all adapters. This tool and `room_status` use `used_percent` for exact
+  readings and `used_percent_low` and `used_percent_high` for ranges, with values from 0 to 100.
 - `append_minutes {author, text}` records a decision under a single-line author name.
 - `write_board {text}` replaces the board.
 - `open_command {agent}` returns a shell command to run from the room directory.
@@ -98,8 +124,6 @@ TODO: Add Claude adapter awareness of background sessions before resuming a sess
   "MCP tool call requires approval, but approval policy is never". Also set `tool_timeout_sec` (call_agent is slow).
 - **Claude as leader** (`claude -p --mcp-config … --allowedTools mcp__roomia__room_status mcp__roomia__quota`):
   read the room and quotas correctly.
-- Follow-ups: quota JSON should say the unit (`used_percent`); the Claude rate-limit cache should be per user
-  (account-wide quota), not per room — a new room shows "no rate-limit data".
 
 ## OpenCode adapter (free models)
 

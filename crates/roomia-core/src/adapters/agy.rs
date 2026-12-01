@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::{
     adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, tokens, turn},
-    quota::{AGY_CACHE, Quota, read_agy},
-    room::{Room, atomic_write},
+    quota::{AGY_CACHE, Quota, cache_dir, read_agy, write_cache},
+    room::Room,
 };
 
 #[derive(Default)]
@@ -37,7 +37,7 @@ impl Adapter for Agy {
             }
             if let Some(reset) = quota_reset(&format!("{stderr}\n{stdout}"), now) {
                 let record = json!({"status": 429, "resets_at": reset, "read_at": now});
-                atomic_write(&room.path().join(AGY_CACHE), &serde_json::to_vec(&record)?)?;
+                write_cache(&cache_dir(&self.0.home), AGY_CACHE, &record)?;
                 bail!("agy quota exhausted until {reset}");
             }
             output.ensure_success("agy")?;

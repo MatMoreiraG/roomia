@@ -1,21 +1,16 @@
-use std::{
-    env, fs,
-    io::{BufRead, Write},
-    os::unix::fs::PermissionsExt,
-    path::Path,
-};
+use std::io::{BufRead, Write};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
-use clap::ValueEnum;
 use roomia_core::{
     adapter::Config,
     quota::{Quota, Reading},
     room::Room,
+    route::{Tier, infer_tier},
 };
 use serde_json::{Value, json};
 
-use crate::{Agent, open_command};
+use crate::{Agent, installed_agents, open_command, route_task};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
@@ -80,6 +75,11 @@ fn dispatch(room: &Room, request: Value) -> Option<Value> {
 
 fn tools() -> Vec<Value> {
     let agent = json!({"type": "string", "enum": Agent::ALL.map(Agent::name)});
+    let call_agent = json!({
+        "type": "string", "enum": ["auto", "codex", "claude", "agy", "opencode"],
+        "default": "auto"
+    });
+    let tier = json!({"type": "string", "enum": ["junior", "senior"]});
     let string = json!({"type": "string"});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
@@ -91,15 +91,21 @@ fn tools() -> Vec<Value> {
     vec![
         tool(
             "room_status",
-            "Read the board, recent minutes, installed agents and sessions.",
+            "Read the board, recent minutes, installed agents, sessions and quotas.",
             json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}}),
             &[],
         ),
         tool(
             "call_agent",
             "Delegate a task to an agent in its persistent room session.",
-            json!({"agent": agent, "task": string, "model": string}),
-            &["agent", "task"],
+            json!({"agent": call_agent, "task": string, "model": string, "tier": tier}),
+            &["task"],
+        ),
+        tool(
+            "route",
+            "Rank eligible installed agents without calling them.",
+            json!({"task": string, "tier": tier}),
+            &["task"],
         ),
         tool(
             "quota",
@@ -138,8 +144,11 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
             .as_str()
             .with_context(|| format!("{key} must be a string"))
     };
-    let agent = || -> Result<Agent> {
-        Agent::from_str(string("agent")?, false).map_err(anyhow::Error::msg)
+    let agent = || Agent::parse(string("agent")?);
+    let tier = || {
+        args.get("tier")
+            .map(|_| string("tier")?.parse::<Tier>())
+            .transpose()
     };
 
     match name {
@@ -151,16 +160,13 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                     .context("n must be a non-negative integer")?,
                 None => DEFAULT_MINUTES,
             };
-            let installed: Vec<_> = Agent::ALL
-                .into_iter()
-                .map(Agent::name)
-                .filter(|name| installed(room.path(), name))
-                .collect();
+            let installed: Vec<_> = installed_agents(room.path()).map(Agent::name).collect();
             Ok(json!({
                 "board": room.read_board()?,
                 "minutes": room.recent_minutes(n)?,
                 "installed_agents": installed,
-                "sessions": room.sessions()?
+                "sessions": room.sessions()?,
+                "quotas": quotas_json(room, Agent::ALL)
             }))
         }
         "call_agent" => {
@@ -168,23 +174,27 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 .get("model")
                 .map(|_| string("model").map(str::to_owned))
                 .transpose()?;
-            call_agent(room, agent()?, string("task")?, model)
+            let name = args.get("agent").map(|_| string("agent")).transpose()?;
+            call_agent(
+                room,
+                name.unwrap_or("auto"),
+                string("task")?,
+                tier()?,
+                model,
+            )
         }
+        "route" => Ok(serde_json::to_value(route_task(
+            room,
+            string("task")?,
+            tier()?,
+        )?)?),
         "quota" => {
             let agents = if args.get("agent").is_some() {
                 vec![agent()?]
             } else {
                 Agent::ALL.to_vec()
             };
-            let now = Utc::now();
-            let quotas: Vec<_> = agents
-                .into_iter()
-                .map(|agent| {
-                    let quota = agent.adapter(Config::default()).quota(room);
-                    quota_json(quota, now)
-                })
-                .collect();
-            Ok(json!({"quotas": quotas}))
+            Ok(json!({"quotas": quotas_json(room, agents)}))
         }
         "append_minutes" => {
             let author = string("author")?;
@@ -204,38 +214,65 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
     }
 }
 
-fn installed(room: &Path, name: &str) -> bool {
-    env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|dir| {
-            fs::metadata(room.join(dir).join(name))
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-    })
-}
-
-fn call_agent(room: &Room, agent: Agent, task: &str, model: Option<String>) -> Result<Value> {
-    let adapter = agent.adapter(Config {
+fn call_agent(
+    room: &Room,
+    name: &str,
+    task: &str,
+    tier: Option<Tier>,
+    model: Option<String>,
+) -> Result<Value> {
+    let auto = name == "auto";
+    let config = Config {
         model,
         ..Config::default()
-    });
-    check_quota(&adapter.quota(room))?;
+    };
+    let agents = if auto {
+        let tier = tier.unwrap_or_else(|| infer_tier(task));
+        let attempts = if tier == Tier::Junior { 2 } else { 1 };
+        route_task(room, task, Some(tier))?
+            .ranked
+            .into_iter()
+            .take(attempts)
+            .map(|candidate| Agent::parse(&candidate.agent))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        vec![Agent::parse(name)?]
+    };
     let prompt = format!(
         "You are a subagent in a roomia room at {}. Read board.md and the recent minutes.md first. \
          Write any file deliverable into deliverables/. Reply with a short summary.\n\n{task}",
         room.path().display(),
     );
-    let turn = adapter.call(room, &prompt)?;
     let first_line = task.lines().next().unwrap_or_default();
-    let summary: String = turn.text.chars().take(200).collect();
-    room.append_minutes(&format!("{} did: {first_line}", agent.name()), &summary)?;
-    Ok(json!({
-        "text": turn.text,
-        "session_id": turn.session_id,
-        "input_tokens": turn.usage.input_tokens,
-        "cached_tokens": turn.usage.cached_tokens,
-        "output_tokens": turn.usage.output_tokens,
-        "seconds": turn.seconds
-    }))
+    let mut failures = Vec::new();
+    for agent in agents {
+        let adapter = agent.adapter(config.clone());
+        if !auto {
+            check_quota(&adapter.quota(room))?;
+        }
+        let turn = match adapter.call(room, &prompt) {
+            Ok(turn) => turn,
+            Err(error) if auto => {
+                let failure = format!("{}: {error:#}", agent.name());
+                room.append_minutes(&format!("{} failed: {first_line}", agent.name()), &failure)?;
+                failures.push(failure);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let summary: String = turn.text.chars().take(200).collect();
+        room.append_minutes(&format!("{} did: {first_line}", agent.name()), &summary)?;
+        return Ok(json!({
+            "agent": agent.name(),
+            "text": turn.text,
+            "session_id": turn.session_id,
+            "input_tokens": turn.usage.input_tokens,
+            "cached_tokens": turn.usage.cached_tokens,
+            "output_tokens": turn.usage.output_tokens,
+            "seconds": turn.seconds
+        }));
+    }
+    bail!("{}", failures.join("\n"))
 }
 
 fn check_quota(quota: &Quota) -> Result<()> {
@@ -259,14 +296,24 @@ fn check_quota(quota: &Quota) -> Result<()> {
     Ok(())
 }
 
+fn quotas_json(room: &Room, agents: impl IntoIterator<Item = Agent>) -> Vec<Value> {
+    let now = Utc::now();
+    agents
+        .into_iter()
+        .map(|agent| quota_json(agent.adapter(Config::default()).quota(room), now))
+        .collect()
+}
+
 fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
     let windows: Vec<_> = quota
         .windows
         .iter()
         .map(|window| {
             let used = match window.used {
-                Reading::Exact(value) => json!({"kind": "exact", "value": value}),
-                Reading::Range(low, high) => json!({"kind": "range", "low": low, "high": high}),
+                Reading::Exact(value) => json!({"kind": "exact", "used_percent": value}),
+                Reading::Range(low, high) => {
+                    json!({"kind": "range", "used_percent_low": low, "used_percent_high": high})
+                }
                 Reading::Unknown => json!({"kind": "unknown"}),
             };
             json!({
@@ -283,6 +330,26 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
 mod tests {
     use super::*;
     use roomia_core::quota::Window;
+
+    #[test]
+    fn quota_json_names_range_units() {
+        let now = Utc::now();
+        let quota = Quota {
+            agent: "agy".into(),
+            windows: vec![Window {
+                name: "Weekly".into(),
+                used: Reading::Range(80.0, 90.0),
+                resets_at: None,
+                read_at: Some(now),
+            }],
+            plan: None,
+            error: None,
+        };
+        assert_eq!(
+            quota_json(quota, now)["windows"][0]["used"],
+            json!({"kind": "range", "used_percent_low": 80.0, "used_percent_high": 90.0})
+        );
+    }
 
     #[test]
     fn quota_range_uses_the_low_end() {

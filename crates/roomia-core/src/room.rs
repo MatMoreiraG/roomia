@@ -38,6 +38,7 @@ impl Room {
             ("board.md", ""),
             ("costs.log", ""),
             ("sessions.json", "{}\n"),
+            ("routing.toml", crate::route::DEFAULT_CONFIG),
         ] {
             let file = path.join(name);
             if !file.try_exists()? {

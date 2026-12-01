@@ -1,11 +1,12 @@
 use std::{
-    fmt,
+    env, fmt,
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
+use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
@@ -82,7 +83,9 @@ fn quota(agent: &str, windows: Vec<Window>, plan: Option<String>, error: Option<
 }
 
 fn exact(value: Option<f64>) -> Reading {
-    value.map_or(Reading::Unknown, |value| Reading::Exact(value as f32))
+    value.map_or(Reading::Unknown, |value| {
+        Reading::Exact(value.clamp(0.0, 100.0) as f32)
+    })
 }
 
 fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
@@ -197,12 +200,65 @@ pub(crate) fn claude_info(event: &Value) -> Option<&Value> {
         .then_some(&event["rate_limit_info"])
 }
 
-pub fn read_claude(_home: &Path, room: &Path, _now: DateTime<Utc>) -> Quota {
-    let path = room.join(CLAUDE_CACHE);
-    let Some(event) = events(&path)
-        .filter(|event| claude_info(event).is_some())
-        .last()
-    else {
+pub(crate) fn cache_dir(home: &Path) -> PathBuf {
+    env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".cache"))
+        .join("roomia")
+}
+
+fn read_at(event: &Value) -> Option<DateTime<Utc>> {
+    timestamp(&event["read_at"]).or_else(|| timestamp(&event["written_at"]))
+}
+
+fn latest_in(
+    path: &Path,
+    valid: impl Fn(&Value) -> bool,
+) -> Option<(Value, Option<DateTime<Utc>>)> {
+    let fallback = modified(path).map(Into::into);
+    events(path)
+        .filter(valid)
+        .map(|event| {
+            let time = read_at(&event);
+            (event, time)
+        })
+        .max_by_key(|(_, time)| *time)
+        .map(|(event, time)| (event, time.or(fallback)))
+}
+
+fn latest(
+    cache: &Path,
+    room: &Path,
+    name: &str,
+    valid: impl Fn(&Value) -> bool,
+) -> Option<(Value, Option<DateTime<Utc>>)> {
+    [room, cache]
+        .into_iter()
+        .filter_map(|dir| latest_in(&dir.join(name), &valid))
+        .max_by_key(|(_, time)| *time)
+}
+
+pub(crate) fn write_cache(cache: &Path, name: &str, event: &Value) -> Result<()> {
+    fs::create_dir_all(cache)?;
+    let lock = File::open(cache)?;
+    lock.lock()?;
+    let path = cache.join(name);
+    let time = read_at(event);
+    if latest_in(&path, |event| event.is_object()).is_none_or(|(_, old)| old <= time) {
+        crate::room::atomic_write(&path, &serde_json::to_vec(event)?)?;
+    }
+    Ok(())
+}
+
+pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
+    read_claude_cached(&cache_dir(home), room, now)
+}
+
+pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
+    let Some((event, read_at)) = latest(cache, room, CLAUDE_CACHE, |event| {
+        claude_info(event).is_some()
+    }) else {
         return quota(
             "claude",
             vec![],
@@ -211,7 +267,6 @@ pub fn read_claude(_home: &Path, room: &Path, _now: DateTime<Utc>) -> Quota {
         );
     };
     let info = &event["rate_limit_info"];
-    let read_at = timestamp(&event["written_at"]).or_else(|| modified(&path).map(Into::into));
     let windows: Vec<_> = [("five_hour", "5 h"), ("seven_day", "Weekly")]
         .into_iter()
         .filter_map(|(key, name)| {
@@ -223,10 +278,16 @@ pub fn read_claude(_home: &Path, room: &Path, _now: DateTime<Utc>) -> Quota {
             } else {
                 return None;
             };
+            let resets_at = timestamp(&data["resetsAt"]);
+            let used = if resets_at.is_some_and(|reset| reset <= now) {
+                Reading::Exact(0.0)
+            } else {
+                exact(data["utilization"].as_f64().map(|value| value * 100.0))
+            };
             Some(Window {
                 name: name.into(),
-                used: exact(data["utilization"].as_f64().map(|value| value * 100.0)),
-                resets_at: timestamp(&data["resetsAt"]),
+                used,
+                resets_at,
                 read_at,
             })
         })
@@ -238,15 +299,13 @@ pub fn read_claude(_home: &Path, room: &Path, _now: DateTime<Utc>) -> Quota {
 }
 
 pub fn read_agy(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    if let Some((reset, read_at)) = events(&room.join(AGY_CACHE))
-        .filter_map(|event| {
-            (event["status"].as_u64() == Some(429)).then_some(())?;
-            Some((
-                timestamp(&event["resets_at"])?,
-                timestamp(&event["read_at"]),
-            ))
-        })
-        .last()
+    read_agy_cached(home, &cache_dir(home), room, now)
+}
+
+fn read_agy_cached(home: &Path, cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
+    if let Some((event, read_at)) = latest(cache, room, AGY_CACHE, |event| {
+        event["status"].as_u64() == Some(429) && timestamp(&event["resets_at"]).is_some()
+    }) && let Some(reset) = timestamp(&event["resets_at"])
         && reset > now
     {
         return quota(
@@ -369,7 +428,11 @@ mod tests {
                 json!({"type":"result"}),
             ],
         )?;
-        let quota = read_claude(root.path(), root.path(), time("2026-12-01T07:00:00Z"));
+        let quota = read_claude_cached(
+            &root.path().join("cache"),
+            root.path(),
+            time("2026-12-01T07:00:00Z"),
+        );
         assert_eq!(quota.windows[0].used, Reading::Exact(42.0));
         assert_eq!(quota.windows[1].used, Reading::Exact(81.0));
         assert_eq!(quota.windows[1].read_at, Some(time("2026-12-01T03:48:00Z")));
@@ -377,6 +440,57 @@ mod tests {
             quota.windows[1].resets_at,
             DateTime::from_timestamp_secs(1796515200)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn migration_compares_shared_and_legacy_observation_times() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path().join("room");
+        let cache = dir.path().join("cache");
+        let now = time("2026-12-02T07:00:00Z");
+        let older = time("2026-12-02T05:00:00Z");
+        let newer = time("2026-12-02T06:00:00Z");
+        fixture(
+            &room,
+            CLAUDE_CACHE,
+            &[json!({
+                "type": "rate_limit_event", "written_at": newer,
+                "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.35}
+            })],
+        )?;
+        let claude = |read_at| {
+            json!({
+                "type": "rate_limit_event", "read_at": read_at,
+                "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.60}
+            })
+        };
+        write_cache(&cache, CLAUDE_CACHE, &claude(older))?;
+        assert_eq!(
+            read_claude_cached(&cache, &room, now).windows[0].used,
+            Reading::Exact(35.0)
+        );
+        write_cache(&cache, CLAUDE_CACHE, &claude(now))?;
+        write_cache(&cache, CLAUDE_CACHE, &claude(older))?;
+        for room in [&room, &dir.path().join("other")] {
+            let quota = read_claude_cached(&cache, room, now);
+            assert_eq!(quota.windows[0].used, Reading::Exact(60.0));
+            assert_eq!(quota.windows[0].read_at, Some(now));
+        }
+
+        let agy = |read_at, resets_at| {
+            json!({
+                "status": 429, "read_at": read_at, "resets_at": resets_at
+            })
+        };
+        let future = time("2026-12-02T08:00:00Z");
+        fixture(&room, AGY_CACHE, &[agy(newer, future)])?;
+        write_cache(&cache, AGY_CACHE, &agy(older, older))?;
+        let read = || read_agy_cached(dir.path(), &cache, &room, now);
+        assert_eq!(read().windows[0].read_at, Some(newer));
+        assert_eq!(read().windows[0].used, Reading::Exact(100.0));
+        write_cache(&cache, AGY_CACHE, &agy(now, now))?;
+        assert_eq!(read().windows[0].used, Reading::Unknown);
         Ok(())
     }
 
@@ -392,7 +506,7 @@ mod tests {
                 json!({"created_at":"2026-12-02T05:00:00Z","input_tokens":100000,"output_tokens":30000,"cache_read_tokens":9999}),
             ],
         )?;
-        let read = |now| read_agy(root.path(), root.path(), now);
+        let read = |now| read_agy_cached(root.path(), &root.path().join("cache"), root.path(), now);
         assert_eq!(read(now).windows[0].used, Reading::Range(10.9, 20.9));
         assert_eq!(Reading::Range(90.0, 95.0).to_string(), "90–95%");
         fixture(
