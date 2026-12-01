@@ -36,3 +36,22 @@ limit.
 4. Put the reference's added or changed files in `solution/` using paths
    relative to `repo/`. The runner overlays these files during dry-run.
 5. Run `python3 bench/run.py --dry-run --task NN`, then validate the full suite.
+
+## Suite v2
+
+These five tasks target skills the six v1 tasks did not distinguish. Difficulty
+estimates are hypotheses until models are measured on fresh copies.
+
+| Task | What a pass requires | Expected difficulty |
+|---|---|---|
+| 07 Unfamiliar feature | Integrate layered TOML with platform-specific path precedence, drop-ins and side-effect-free lookup. | High: multiple APIs in a roughly 3,800-line library. |
+| 08 Concurrency | Coalesce keyed futures through producer and shutdown races while retaining at least 3× sleep-bound speedup. | High: synchronization must hold across callbacks and close. |
+| 09 Performance | Sum weighted 2D rectangle coverage with exact edge handling and beat a same-input baseline by 20×. | High: dense overlap defeats simple candidate filtering. |
+| 10 Migration | Read framed legacy records, validate checksummed archives, and migrate mixed batches with atomic publication. | High: compatibility, partial failure and restart behavior interact. |
+| 11 Design review | Diagnose eight flaws in a repair-dispatch proposal. Six findings pass before excess-bullet deductions. | High: queue capacity and admission control fail independently. |
+
+Task 07 vendors the runtime modules of platformdirs 4.14.3 under the MIT license
+retained in `tasks/07-unfamiliar-feature/repo/LICENSE`. Its tests exercise the Unix
+backend. Task 10 exercises POSIX rename semantics. Tasks 07–10 use behavioral
+graders. Task 11 uses a deterministic synonym rubric, which can miss unusual
+phrasing. Dry-run validates grading mechanics, not model discrimination.
