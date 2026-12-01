@@ -69,7 +69,7 @@ newline-delimited JSON-RPC over stdio and negotiates the initialize-based MCP re
 - `write_board {text}` replaces the board.
 - `open_command {agent}` returns a shell command to run from the room directory.
 
-The supported agent names are `codex`, `claude`, `agy` and `opencode`. Data results are JSON in MCP text
+The supported agent names are `codex`, `claude`, `agy`, `opencode` and `local`. Data results are JSON in MCP text
 content. Commands and errors are plain text. `call_agent` can run for minutes and uses the adapter's
 600-second process timeout. Allow extra time in the leader's MCP tool timeout for room operations
 and any wait for the agent's session lock.
@@ -155,3 +155,35 @@ Codex, Claude and agy keep their existing permission systems. Apply the wrapper 
 it turns out to have no sandbox of its own.
 Live check 2026-12-01 (deepseek-v4.1-flash-free through `roomia call opencode`): a shell write to `~/.cache/...`
 failed with "read-only file system"; a write to `deliverables/` inside the room succeeded.
+
+## Local adapter and backlog worker
+
+`roomia call local` uses OpenCode with the default model `local/local`, the same headless sandbox
+settings, and a separate `local` session key. It checks `llm-local ok`, probes
+`http://127.0.0.1:8085/health`, and runs `llm-local start` when the server is unhealthy.
+Override the executable with `ROOMIA_LOCAL_CTL` or `Config::local_ctl`. During a headless local
+call the adapter rechecks the gate about once per second. If the gate closes it kills the
+OpenCode process group and asks the helper to stop the server. The helper manages the server
+between calls. Routing gives local unlimited headroom, skips it when the gate is closed, and
+defaults to junior weight 2. OpenCode remains at weight 3.
+
+```sh
+roomia backlog add "Review completed deliverables" --repeat
+roomia backlog add "Format the board" --agent auto --verify 'test -s board.md'
+roomia worker --max-hours 4
+```
+
+The worker processes regular `backlog/*.md` files in ascending filename order. Put any
+`agent:`, `verify:`, and `repeat:` headers before a blank line. Files without headers default
+to local. `backlog add` supplies timestamped names. Repeats get a fresh timestamp and keep a
+stable log file, including when manually named queue entries require an extra sort prefix.
+Verification runs in the room with `/bin/sh`, the worker's permissions, and a ten-minute timeout.
+A task succeeds when its agent succeeds and any verification exits zero. The outcome includes
+the last 40 lines of combined verification output. Each completed run adds a dated minutes
+entry and writes the same summary to stderr.
+
+The worker holds an exclusive room lock until exit. Empty queues and local tasks waiting for
+power are checked again every 60 seconds. `--once` runs at most one task, exits on an empty
+queue, and waits if the next task needs local power. `--max-hours` limits when new tasks can
+start. On Linux, SIGINT and SIGTERM stop further work and let an in-flight task finish and
+record its outcome. Agent and verification subprocess timeouts kill their process groups.

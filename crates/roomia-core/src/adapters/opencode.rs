@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
 use crate::{
-    adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, turn},
+    adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn_checked, turn},
     platform,
     quota::Quota,
     room::Room,
@@ -29,53 +29,70 @@ impl Adapter for OpenCode {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        adapter::call(self.name(), room, &self.0, |session| {
-            let mut cmd = command(self.name(), room.path());
-            // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
-            cmd.args(["run", "--standalone", "--format", "json"]);
-            // A fixed title skips OpenCode's extra title-generation request (one model call saved per turn; on a
-            // local thinking model that request alone took 180 s).
-            if session.is_none() {
-                cmd.args(["--title", "roomia"]);
-            }
-            if let Some(id) = session {
-                cmd.args(["--session", id]);
-            }
-            self.0.model_arg(&mut cmd, "--model");
-            // OpenCode takes its project dir from $PWD, not the process cwd (found in the benchmark).
-            cmd.env("PWD", room.path());
-            cmd.env(
-                "OPENCODE_CONFIG_CONTENT",
-                restricted_config(env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref()),
-            );
-            cmd.arg(prompt);
-            let policy = room.ensure_routing_config()?;
-            let sandbox = Settings::load(room.path())?.opencode_sandbox();
-            let cmd = platform::sandbox(cmd, room.path(), &policy, sandbox, || {
-                state_dirs(&self.0.home)
-            })?;
-            let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
-            let parsed = parse(&output.stdout);
-            // An error event is the most precise message; otherwise fall back to the CLI's stderr.
-            if let Err(error) = &parsed
-                && !error.to_string().starts_with(ERROR_PREFIX)
-            {
-                output.ensure_success("opencode")?;
-            }
-            parsed
-        })
+        call(self.name(), &self.0, room, prompt, || Ok(()), || Ok(()))
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
-        let id = room.session(self.name())?;
-        let mut cmd = command(self.name(), room.path());
-        cmd.args(["--session", &id]);
-        Some(cmd)
+        interactive_cmd(self.name(), &self.0, room)
     }
 
     fn quota(&self, _room: &Room) -> Quota {
         quota()
     }
+}
+
+pub(super) fn call(
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    prompt: &str,
+    prepare: impl FnOnce() -> Result<()>,
+    check: impl FnMut() -> Result<()>,
+) -> Result<Turn> {
+    adapter::call(agent, room, config, |session| {
+        let mut cmd = command("opencode", room.path());
+        // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
+        cmd.args(["run", "--standalone", "--format", "json"]);
+        // A fixed title skips OpenCode's extra title-generation request (one model call saved per turn; on a
+        // local thinking model that request alone took 180 s).
+        if session.is_none() {
+            cmd.args(["--title", "roomia"]);
+        }
+        if let Some(id) = session {
+            cmd.args(["--session", id]);
+        }
+        config.model_arg(&mut cmd, "--model");
+        // OpenCode takes its project dir from $PWD, not the process cwd (found in the benchmark).
+        cmd.env("PWD", room.path());
+        cmd.env(
+            "OPENCODE_CONFIG_CONTENT",
+            restricted_config(env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref()),
+        );
+        cmd.arg(prompt);
+        let policy = room.ensure_routing_config()?;
+        let sandbox = Settings::load(room.path())?.opencode_sandbox();
+        let cmd = platform::sandbox(cmd, room.path(), &policy, sandbox, || {
+            state_dirs(&config.home)
+        })?;
+        prepare()?;
+        let output = spawn_checked(cmd, config.timeout, |_| Ok(()), check)?;
+        let parsed = parse(&output.stdout);
+        // An error event is the most precise message; otherwise fall back to the CLI's stderr.
+        if let Err(error) = &parsed
+            && !error.to_string().starts_with(ERROR_PREFIX)
+        {
+            output.ensure_success("opencode")?;
+        }
+        parsed
+    })
+}
+
+pub(super) fn interactive_cmd(agent: &str, config: &Config, room: &Room) -> Option<Command> {
+    let id = room.session(agent)?;
+    let mut cmd = command("opencode", room.path());
+    cmd.args(["--session", &id]);
+    config.model_arg(&mut cmd, "--model");
+    Some(cmd)
 }
 
 fn restricted_config(existing: Option<&str>) -> String {

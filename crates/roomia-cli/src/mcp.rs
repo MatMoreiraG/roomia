@@ -76,7 +76,7 @@ fn dispatch(room: &Room, request: Value) -> Option<Value> {
 fn tools() -> Vec<Value> {
     let agent = json!({"type": "string", "enum": Agent::ALL.map(Agent::name)});
     let call_agent = json!({
-        "type": "string", "enum": ["auto", "codex", "claude", "agy", "opencode"],
+        "type": "string", "enum": ["auto", "codex", "claude", "agy", "opencode", "local"],
         "default": "auto"
     });
     let tier = json!({"type": "string", "enum": ["junior", "senior"]});
