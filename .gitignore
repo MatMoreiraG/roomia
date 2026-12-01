@@ -32,3 +32,8 @@ crates/codex-out*.txt
 bench/codex-out*.txt
 bench/results/
 bench/**/__pycache__/
+
+# Prompts written for the coding agents (kept locally, not part of the project)
+**/TASK*.md
+spikes/PROMPT.md
+spikes/run-overnight.sh
