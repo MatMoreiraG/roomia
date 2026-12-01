@@ -137,6 +137,13 @@ terminal with each one's official login → done, it detects and measures on its
   models'.
 
 ## Build order
+0. **Spikes (throwaway, in `spikes/`), before any real code:** answer the riskiest questions first.
+   - **Sessions:** call claude/agy/codex headless, continue the same session, then open it interactively with full
+     history; freeze (`SIGSTOP`) and thaw a pre-warmed CLI without breaking it. (Codex headless resume: already works.)
+   - **Quotas:** reliably read what's left on Claude, agy and Codex from logs/output only.
+   - **GPUI + terminal:** a GPUI window running a shell through `alacritty_terminal`: launch < 200 ms? typing latency?
+     memory? If it fails → fall back to Tauri/Electron for the shell only.
+   - Suggested: Opus `medium` for sessions/quotas, Opus `high` for GPUI (pre-1.0, poorly documented).
 1. **Core (Linux only, personal use):** library + CLI with no UI: room state, adapters (Claude + agy + Codex),
    headless calls with persistent sessions, quota reading from logs, an MCP server for the leader to delegate.
 2. **GPUI interface:** leader terminal, worker little windows (pre-warmed/frozen), role switching (leader ↔ subagent)
