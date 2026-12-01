@@ -27,3 +27,4 @@ spikes/overnight.log
 spikes/**/target/
 spikes/codex-appserver/schema/
 spikes/**/codex-out*.txt
+crates/**/codex-out*.txt

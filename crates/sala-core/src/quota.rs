@@ -1,0 +1,412 @@
+use std::{
+    fmt,
+    fs::{self, File},
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+pub(crate) const CLAUDE_CACHE: &str = "claude-rate.json";
+pub(crate) const AGY_CACHE: &str = "agy-quota.json";
+const WEEK: i64 = 7 * 24 * 3600;
+const AGY_ANCHOR: i64 = 1796692145;
+
+#[derive(Debug)]
+pub struct Quota {
+    pub agent: String,
+    pub windows: Vec<Window>,
+    pub plan: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Window {
+    pub name: String,
+    pub used: Reading,
+    pub resets_at: Option<DateTime<Utc>>,
+    pub read_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Reading {
+    Exact(f32),
+    Range(f32, f32),
+    Unknown,
+}
+
+impl fmt::Display for Reading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(value) => write!(f, "{}%", value.round()),
+            Self::Range(low, high) => write!(f, "{}–{}%", low.floor(), high.ceil()),
+            Self::Unknown => f.write_str("—"),
+        }
+    }
+}
+
+impl Window {
+    pub fn age(&self, now: DateTime<Utc>) -> String {
+        self.read_at.map_or_else(
+            || "age unknown".into(),
+            |read_at| {
+                let minutes = (now - read_at).num_minutes().max(0);
+                format!("{}h {}m ago", minutes / 60, minutes % 60)
+            },
+        )
+    }
+
+    pub fn note(&self, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
+        (agent == "codex"
+            && self.used == Reading::Exact(0.0)
+            && self.resets_at.is_some_and(|reset| reset <= now))
+        .then_some("window reset")
+    }
+}
+
+impl fmt::Display for Window {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.used, self.age(Utc::now()))
+    }
+}
+
+fn quota(agent: &str, windows: Vec<Window>, plan: Option<String>, error: Option<&str>) -> Quota {
+    Quota {
+        agent: agent.into(),
+        windows,
+        plan,
+        error: error.map(str::to_owned),
+    }
+}
+
+fn exact(value: Option<f64>) -> Reading {
+    value.map_or(Reading::Unknown, |value| Reading::Exact(value as f32))
+}
+
+fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+    if let Some(text) = value.as_str() {
+        return DateTime::parse_from_rfc3339(text)
+            .ok()
+            .map(|time| time.to_utc());
+    }
+    let secs = value.as_f64()?;
+    if !(0.0..253_402_214_400.0).contains(&secs) {
+        return None;
+    }
+    DateTime::from_timestamp(secs as i64, (secs.fract() * 1e9) as u32)
+}
+
+fn events(path: &Path) -> impl Iterator<Item = Value> {
+    File::open(path).into_iter().flat_map(|file| {
+        BufReader::new(file)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_slice(&line).ok())
+    })
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok()?.modified().ok()
+}
+
+fn children(path: &Path) -> impl Iterator<Item = (PathBuf, fs::FileType)> {
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            Some((entry.path(), entry.file_type().ok()?))
+        })
+}
+
+fn rollouts(root: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
+    for (path, kind) in children(root) {
+        if kind.is_dir() {
+            rollouts(&path, files);
+        } else if kind.is_file()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+            && let Some(time) = modified(&path)
+        {
+            files.push((time, path));
+        }
+    }
+}
+
+fn last_rates(event: &Value) -> Option<&Value> {
+    match event {
+        Value::Object(fields) => fields
+            .values()
+            .rev()
+            .find_map(last_rates)
+            .or_else(|| fields.get("rate_limits").filter(|rates| rates.is_object())),
+        Value::Array(items) => items.iter().rev().find_map(last_rates),
+        _ => None,
+    }
+}
+
+pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
+    let mut files = Vec::new();
+    rollouts(&home.join(".codex/sessions"), &mut files);
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, path) in files {
+        let Some((rates, read_at)) = events(&path)
+            .filter_map(|event| Some((last_rates(&event)?.clone(), timestamp(&event["timestamp"]))))
+            .last()
+        else {
+            continue;
+        };
+
+        let windows: Vec<_> = [("primary", "5 h"), ("secondary", "Weekly")]
+            .into_iter()
+            .filter(|(key, _)| rates[*key].is_object())
+            .map(|(key, name)| {
+                let resets_at = timestamp(&rates[key]["resets_at"]);
+                let used = if resets_at.is_some_and(|reset| reset <= now) {
+                    Reading::Exact(0.0)
+                } else {
+                    exact(rates[key]["used_percent"].as_f64())
+                };
+                Window {
+                    name: name.into(),
+                    used,
+                    resets_at,
+                    read_at,
+                }
+            })
+            .collect();
+        let error = windows
+            .is_empty()
+            .then_some("Rate-limit event has no windows");
+        return quota(
+            "codex",
+            windows,
+            rates["plan_type"].as_str().map(str::to_owned),
+            error,
+        );
+    }
+    quota("codex", vec![], None, Some("No rate-limit event found"))
+}
+
+pub(crate) fn claude_info(event: &Value) -> Option<&Value> {
+    (event["type"] == "rate_limit_event" && event["rate_limit_info"].is_object())
+        .then_some(&event["rate_limit_info"])
+}
+
+pub fn read_claude(_home: &Path, room: &Path, _now: DateTime<Utc>) -> Quota {
+    let path = room.join(CLAUDE_CACHE);
+    let Some(event) = events(&path)
+        .filter(|event| claude_info(event).is_some())
+        .last()
+    else {
+        return quota(
+            "claude",
+            vec![],
+            None,
+            Some("No Claude rate-limit event found"),
+        );
+    };
+    let info = &event["rate_limit_info"];
+    let read_at = timestamp(&event["written_at"]).or_else(|| modified(&path).map(Into::into));
+    let windows: Vec<_> = [("five_hour", "5 h"), ("seven_day", "Weekly")]
+        .into_iter()
+        .filter_map(|(key, name)| {
+            let unified = &info["unifiedWindows"][key];
+            let data = if unified.is_object() {
+                unified
+            } else if info["rateLimitType"] == key {
+                info
+            } else {
+                return None;
+            };
+            Some(Window {
+                name: name.into(),
+                used: exact(data["utilization"].as_f64().map(|value| value * 100.0)),
+                resets_at: timestamp(&data["resetsAt"]),
+                read_at,
+            })
+        })
+        .collect();
+    let error = windows
+        .is_empty()
+        .then_some("Rate-limit event has no supported windows");
+    quota("claude", windows, None, error)
+}
+
+pub fn read_agy(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
+    if let Some((reset, read_at)) = events(&room.join(AGY_CACHE))
+        .filter_map(|event| {
+            (event["status"].as_u64() == Some(429)).then_some(())?;
+            Some((
+                timestamp(&event["resets_at"])?,
+                timestamp(&event["read_at"]),
+            ))
+        })
+        .last()
+        && reset > now
+    {
+        return quota(
+            "agy",
+            vec![Window {
+                name: "Weekly".into(),
+                used: Reading::Exact(100.0),
+                resets_at: Some(reset),
+                read_at,
+            }],
+            None,
+            None,
+        );
+    }
+
+    let start = AGY_ANCHOR + (now.timestamp() - AGY_ANCHOR).div_euclid(WEEK) * WEEK;
+    let reset = start + WEEK;
+    let mut read_at = None;
+    let mut used = 0.0;
+    for (directory, kind) in children(&home.join(".gemini/antigravity-cli/brain")) {
+        if !kind.is_dir() {
+            continue;
+        }
+        let path = directory.join(".system_generated/logs/transcript_full.jsonl");
+        let fallback = modified(&path).map(Into::into);
+        for event in events(&path) {
+            let Some(observed) = timestamp(&event["created_at"]).or(fallback) else {
+                continue;
+            };
+            if !(start..reset).contains(&observed.timestamp()) {
+                continue;
+            }
+            let input = event["input_tokens"].as_u64();
+            let output = event["output_tokens"].as_u64();
+            if input.is_some() || output.is_some() || event["cache_read_tokens"].as_u64().is_some()
+            {
+                read_at = read_at.max(Some(observed));
+                used += 0.054 * (input.unwrap_or_default() as f64 / 1000.0)
+                    + 0.35 * (output.unwrap_or_default() as f64 / 1000.0);
+            }
+        }
+    }
+    let reading = if read_at.is_some() {
+        Reading::Range(
+            (used - 5.0).clamp(0.0, 100.0) as f32,
+            (used + 5.0).clamp(0.0, 100.0) as f32,
+        )
+    } else {
+        Reading::Unknown
+    };
+    quota(
+        "agy",
+        vec![Window {
+            name: "Weekly".into(),
+            used: reading,
+            resets_at: DateTime::from_timestamp_secs(reset),
+            read_at,
+        }],
+        None,
+        read_at
+            .is_none()
+            .then_some("No token records in the current window"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use serde_json::json;
+
+    fn time(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    fn fixture(root: &Path, name: &str, lines: &[Value]) -> Result<()> {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        fs::write(path, text)?;
+        Ok(())
+    }
+
+    #[test]
+    fn codex_reads_last_rates_and_applies_reset() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fixture(
+            home.path(),
+            ".codex/sessions/2026/12/01/rollout-test.jsonl",
+            &[
+                json!({"rate_limits":{"primary":{"used_percent":2}}}),
+                json!({"timestamp":"2026-12-01T03:48:00Z","payload":{"rate_limits":{
+                    "primary":{"used_percent":42,"resets_at": "2026-12-01T06:00:00Z"},
+                    "secondary":{"used_percent":81,"resets_at": "2026-12-07T06:00:00Z"},
+                    "plan_type":"fixture"
+                }}}),
+            ],
+        )?;
+        let now = time("2026-12-01T07:00:00Z");
+        let quota = read_codex(home.path(), now);
+        assert_eq!(quota.plan.as_deref(), Some("fixture"));
+        assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
+        assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
+        assert_eq!(quota.windows[1].used.to_string(), "81%");
+        assert_eq!(quota.windows[1].age(now), "3h 12m ago");
+        Ok(())
+    }
+
+    #[test]
+    fn claude_reads_latest_cached_event() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fixture(
+            root.path(),
+            CLAUDE_CACHE,
+            &[
+                json!({"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.12}}),
+                json!({"type":"rate_limit_event","written_at":"2026-12-01T03:48:00Z",
+                "rate_limit_info":{"rateLimitType":"five_hour","utilization":0.42,
+                "unifiedWindows":{"seven_day":{"utilization":0.81,"resetsAt":1796515200}}}}),
+                json!({"type":"result"}),
+            ],
+        )?;
+        let quota = read_claude(root.path(), root.path(), time("2026-12-01T07:00:00Z"));
+        assert_eq!(quota.windows[0].used, Reading::Exact(42.0));
+        assert_eq!(quota.windows[1].used, Reading::Exact(81.0));
+        assert_eq!(quota.windows[1].read_at, Some(time("2026-12-01T03:48:00Z")));
+        assert_eq!(
+            quota.windows[1].resets_at,
+            DateTime::from_timestamp_secs(1796515200)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agy_estimates_current_week_and_prefers_active_429() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let now = time("2026-12-02T07:00:00Z");
+        fixture(
+            root.path(),
+            ".gemini/antigravity-cli/brain/test/.system_generated/logs/transcript_full.jsonl",
+            &[
+                json!({"created_at":"2026-12-01T00:00:00Z","input_tokens":9999999}),
+                json!({"created_at":"2026-12-02T05:00:00Z","input_tokens":100000,"output_tokens":30000,"cache_read_tokens":9999}),
+            ],
+        )?;
+        let read = |now| read_agy(root.path(), root.path(), now);
+        assert_eq!(read(now).windows[0].used, Reading::Range(10.9, 20.9));
+        assert_eq!(Reading::Range(90.0, 95.0).to_string(), "90–95%");
+        fixture(
+            root.path(),
+            AGY_CACHE,
+            &[json!({
+                "status":429,"resets_at":"2026-12-02T08:00:00Z","read_at":"2026-12-02T06:00:00Z"
+            })],
+        )?;
+        assert_eq!(read(now).windows[0].used, Reading::Exact(100.0));
+        assert_eq!(
+            read(time("2026-12-02T08:00:00Z")).windows[0].used,
+            Reading::Range(10.9, 20.9)
+        );
+        Ok(())
+    }
+}

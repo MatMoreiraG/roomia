@@ -1,0 +1,234 @@
+use std::{
+    env,
+    fs::OpenOptions,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use serde_json::Value;
+
+use crate::{
+    quota::Quota,
+    room::{CostEntry, Room},
+};
+
+pub trait Adapter {
+    fn name(&self) -> &str;
+    fn call(&self, room: &Room, prompt: &str) -> Result<Turn>;
+    fn interactive_cmd(&self, room: &Room) -> Option<Command>;
+    fn quota(&self, room: &Room) -> Quota;
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+
+#[derive(Debug)]
+pub struct Turn {
+    pub session_id: String,
+    pub text: String,
+    pub usage: Usage,
+    pub seconds: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub home: PathBuf,
+    pub model: Option<String>,
+    pub timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            model: None,
+            timeout: Duration::from_secs(600),
+        }
+    }
+}
+
+impl Config {
+    pub(crate) fn model_arg(&self, cmd: &mut Command, flag: &str) {
+        if let Some(model) = &self.model {
+            cmd.args([flag, model]);
+        }
+    }
+}
+
+pub(crate) fn call(
+    agent: &str,
+    room: &Room,
+    config: &Config,
+    run: impl FnOnce(Option<&str>) -> Result<Turn>,
+) -> Result<Turn> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(room.path().join(format!(".{agent}.lock")))?;
+    lock.lock()?;
+    let session = room.read_session(agent)?;
+    let started = Instant::now();
+    let mut turn = run(session.as_deref())?;
+    turn.seconds = started.elapsed().as_secs_f64();
+    room.set_session(agent, &turn.session_id)?;
+    room.log_cost(CostEntry {
+        time: Utc::now(),
+        agent: agent.into(),
+        model: config.model.clone(),
+        input_tokens: turn.usage.input_tokens,
+        cached_tokens: turn.usage.cached_tokens,
+        output_tokens: turn.usage.output_tokens,
+        seconds: turn.seconds,
+        session: turn.session_id.clone(),
+    })?;
+    Ok(turn)
+}
+
+pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
+}
+
+pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> Result<Turn> {
+    Ok(Turn {
+        session_id: session
+            .filter(|id| !id.is_empty())
+            .context("CLI did not return a session ID")?
+            .into(),
+        text: text.context("CLI did not return a reply")?.into(),
+        usage,
+        seconds: 0.0,
+    })
+}
+
+pub(crate) fn tokens(usage: &Value, key: &str) -> u64 {
+    usage[key].as_u64().unwrap_or_default()
+}
+
+pub(crate) fn command(agent: &str, room: &Path) -> Command {
+    let mut cmd = Command::new(agent);
+    cmd.current_dir(room);
+    cmd
+}
+
+pub(crate) struct Output {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+enum Message {
+    Line(Vec<u8>),
+    StdoutDone(std::io::Result<()>),
+    StderrDone(std::io::Result<Vec<u8>>),
+}
+
+pub(crate) fn spawn(
+    mut cmd: Command,
+    timeout: Duration,
+    mut on_line: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().context("could not start CLI")?;
+    let deadline = Instant::now();
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (send, recv) = mpsc::sync_channel(32);
+    let send_err = send.clone();
+
+    let result = (|| {
+        thread::Builder::new().spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = Vec::new();
+                match reader.read_until(b'\n', &mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if send.send(Message::Line(line)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = send.send(Message::StdoutDone(Err(error)));
+                        return;
+                    }
+                }
+            }
+            let _ = send.send(Message::StdoutDone(Ok(())));
+        })?;
+        thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stderr.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = send_err.send(Message::StderrDone(result));
+        })?;
+
+        let mut stdout = Vec::new();
+        let mut stdout_done = false;
+        let mut stderr = None;
+        while deadline.elapsed() < timeout {
+            if stdout_done
+                && stderr.is_some()
+                && let Some(status) = child.try_wait()?
+            {
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr: stderr.take().unwrap_or_default(),
+                });
+            }
+            let wait = timeout
+                .saturating_sub(deadline.elapsed())
+                .min(Duration::from_millis(20));
+            match recv.recv_timeout(wait) {
+                Ok(Message::Line(line)) => {
+                    on_line(&line)?;
+                    stdout.extend(line);
+                }
+                Ok(Message::StdoutDone(result)) => {
+                    result?;
+                    stdout_done = true;
+                }
+                Ok(Message::StderrDone(result)) => stderr = Some(result?),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(wait),
+            }
+        }
+        bail!("CLI timed out after {} seconds", timeout.as_secs_f64());
+    })();
+    if result.is_err() {
+        terminate(&mut child);
+    }
+    result
+}
+
+fn terminate(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::Pid,
+        };
+        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
