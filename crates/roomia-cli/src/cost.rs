@@ -77,7 +77,10 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
             continue;
         }
         let key = match by {
-            By::Agent => (entry.agent.clone(), 0),
+            By::Agent => (
+                entry.account.clone().unwrap_or_else(|| entry.agent.clone()),
+                0,
+            ),
             By::Job => (
                 entry.job.clone().unwrap_or_else(|| "-".into()),
                 if entry.job.is_some() { 0 } else { index },

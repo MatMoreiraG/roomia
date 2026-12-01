@@ -173,6 +173,8 @@ pub struct Config {
     pub prompt: PromptOptions,
     /// Environment set only on the child process (account instances).
     pub env: Vec<(String, String)>,
+    /// Name of the extra account this call runs as, for cost reports.
+    pub account: Option<String>,
 }
 
 impl Default for Config {
@@ -192,6 +194,7 @@ impl Default for Config {
             sessions: SessionOptions::default(),
             prompt: PromptOptions::default(),
             env: Vec::new(),
+            account: None,
         }
     }
 }
@@ -496,6 +499,7 @@ pub(crate) fn call(
             room.log_cost(CostEntry {
                 time: Utc::now(),
                 agent: agent.into(),
+                account: config.account.clone(),
                 role: Some(role.name.clone()),
                 model: config.effective_model(agent),
                 effort: config.effort,
