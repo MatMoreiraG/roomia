@@ -1,9 +1,13 @@
-use std::{collections::BTreeMap, env, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, ensure};
+use chrono::Utc;
 use roomia_core::{
     adapter::{Config, SecretEnv},
-    quota::Quota,
+    quota::{self, Budgets, Quota},
     room::Room,
     route::{Settings, resolve_config_dir},
 };
@@ -19,16 +23,23 @@ pub struct Instance {
     pub adapter: Agent,
     pub dir: Option<PathBuf>,
     login: Option<String>,
+    account: String,
 }
 
 impl Instance {
     pub fn resolve(room: &Room, settings: &Settings, name: &str) -> Result<Self> {
+        Self::resolve_at(room.path(), settings, name)
+    }
+
+    fn resolve_at(path: &Path, settings: &Settings, name: &str) -> Result<Self> {
         if settings.adapter(name) == Some(name) {
+            let login = quota::account_dir(name, None).and_then(|dir| registered_name(name, &dir));
             return Ok(Self {
                 name: name.into(),
                 adapter: Agent::parse(name)?,
                 dir: None,
-                login: None,
+                account: login.as_deref().unwrap_or(name).to_owned(),
+                login,
             });
         }
         let registered = account::find(name)?;
@@ -62,52 +73,58 @@ impl Instance {
         } else {
             registered
                 .as_ref()
-                .map(|account| resolve_config_dir(room.path(), &account.dir))
+                .map(|account| resolve_config_dir(path, &account.dir))
                 .transpose()?
         };
         if let Some(account) = &registered {
             ensure!(
                 account.service == adapter.name()
-                    && dir.as_ref() == Some(&resolve_config_dir(room.path(), &account.dir)?),
+                    && dir.as_ref() == Some(&resolve_config_dir(path, &account.dir)?),
                 "routing.toml [{name}] does not match the registered account"
             );
         }
         let login = if let Some(account) = registered {
             Some(account.name)
-        } else if let Some(dir) = &dir {
-            account::all()
-                .into_iter()
-                .find(|account| {
-                    account.service == adapter.name()
-                        && account.dir.canonicalize().as_ref().ok() == Some(dir)
-                })
-                .map(|account| account.name)
         } else {
-            None
+            let selected = quota::account_dir(adapter.name(), dir.as_deref());
+            selected
+                .as_deref()
+                .and_then(|dir| registered_name(adapter.name(), dir))
         };
+        let account = login
+            .as_deref()
+            .unwrap_or_else(|| {
+                if let Some(dir) = dir.as_deref() {
+                    settings
+                        .agents()
+                        .find(|alias| {
+                            settings.adapter(alias) == Some(adapter.name())
+                                && settings.config_dir(alias) == Some(dir)
+                        })
+                        .unwrap_or(name)
+                } else {
+                    adapter.name()
+                }
+            })
+            .to_owned();
         Ok(Self {
             name: name.into(),
             adapter,
             dir,
             login,
+            account,
         })
     }
 
     pub fn configure(&self, config: &mut Config) {
         config.instance = (self.name != self.adapter.name()).then(|| self.name.clone());
         config.config_dir.clone_from(&self.dir);
-        config.account = if self.dir.is_some() {
-            Some(self.login.clone().unwrap_or_else(|| self.name.clone()))
-        } else {
-            config
-                .instance
-                .as_ref()
-                .map(|_| self.adapter.name().to_owned())
-        };
+        config.account = (config.instance.is_some() || self.login.is_some())
+            .then(|| self.account_name().to_owned());
     }
 
     pub fn bind_login(&self, config: &mut Config) -> Result<()> {
-        if let Some(name) = &self.login {
+        if let Some(name) = self.login.as_ref().filter(|_| self.dir.is_some()) {
             let mut account =
                 account::find(name)?.with_context(|| format!("account {name} no longer exists"))?;
             ensure!(
@@ -172,30 +189,57 @@ impl Instance {
         }
     }
 
-    pub fn quota(&self, room: &Room) -> Quota {
+    pub fn account_name(&self) -> &str {
+        &self.account
+    }
+
+    pub fn quota(&self, path: &Path, settings: &Settings, budgets: &Budgets) -> Quota {
         let mut config = Config::default();
         self.configure(&mut config);
-        let mut quota = self.adapter.adapter(config).quota(room);
-        quota.agent.clone_from(&self.name);
-        quota
+        let now = Utc::now();
+        let mut quota = match self.adapter {
+            Agent::Codex => quota::read_codex_account(&config.home, self.dir.as_deref(), now),
+            Agent::Claude => {
+                quota::read_claude_account(&config.home, path, self.dir.as_deref(), now)
+            }
+            Agent::Agy => quota::read_agy(&config.home, path, now),
+            Agent::Copilot => roomia_core::adapters::copilot::quota_path(path),
+            Agent::Local => roomia_core::adapters::local::quota(),
+            Agent::Opencode => quota::read_opencode(&config, now),
+        };
+        quota.agent = self.account_name().to_owned();
+        quota.with_limits(settings.account_limits(
+            path,
+            self.adapter.name(),
+            self.account_name(),
+            self.dir.as_deref(),
+            budgets,
+        ))
     }
 
     pub fn quota_key(&self) -> (&'static str, Option<PathBuf>) {
         let adapter = self.adapter.name();
-        let dir = self.dir.clone().or_else(|| {
-            let (variable, default) = match self.adapter {
-                Agent::Codex => ("CODEX_HOME", ".codex"),
-                Agent::Claude => ("CLAUDE_CONFIG_DIR", ".claude"),
-                _ => return None,
-            };
-            let dir = env::var_os(variable)
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(default)))?;
-            Some(dir.canonicalize().unwrap_or(dir))
-        });
-        (adapter, dir)
+        (adapter, quota::account_dir(adapter, self.dir.as_deref()))
     }
+
+    fn registered(path: &Path, account: Account) -> Result<Self> {
+        Ok(Self {
+            adapter: Agent::parse(&account.service)?,
+            dir: Some(resolve_config_dir(path, &account.dir)?),
+            login: Some(account.name.clone()),
+            account: account.name.clone(),
+            name: account.name,
+        })
+    }
+}
+
+pub fn registered_name(adapter: &str, dir: &Path) -> Option<String> {
+    account::all()
+        .into_iter()
+        .find(|account| {
+            account.service == adapter && account.dir.canonicalize().as_deref().ok() == Some(dir)
+        })
+        .map(|account| account.name)
 }
 
 // Keep the established order for built-in agents in CLI and MCP output.
@@ -221,36 +265,76 @@ pub struct AccountQuota {
     pub agents: Vec<String>,
 }
 
-pub fn refresh_quotas(room: &Room, instances: &[Instance]) {
-    if instances
-        .iter()
-        .any(|instance| instance.adapter == Agent::Agy)
-        && executable(&room.workspace(), "agy".as_ref())
-    {
-        roomia_core::quota::refresh_agy(&Config::default().home, room.path());
+pub fn quota_instances(
+    path: &Path,
+    settings: &Settings,
+    name: Option<&str>,
+) -> Result<Vec<Instance>> {
+    let mut instances = names(settings)
+        .map(|name| Instance::resolve_at(path, settings, name))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(name) = name {
+        let key = if let Some(selected) = instances.iter().find(|instance| instance.name == name) {
+            selected.quota_key()
+        } else {
+            let account = account::find(name)?.with_context(|| format!("unknown agent {name}"))?;
+            let selected = Instance::registered(path, account)?;
+            let key = selected.quota_key();
+            instances.push(selected);
+            key
+        };
+        instances.retain(|instance| instance.quota_key() == key);
+    } else {
+        for account in account::all() {
+            if !instances
+                .iter()
+                .any(|instance| instance.name == account.name)
+            {
+                instances.push(Instance::registered(path, account)?);
+            }
+        }
     }
+    Ok(instances)
 }
 
-pub fn quotas(room: &Room, instances: &[Instance]) -> Vec<AccountQuota> {
+pub fn refresh_quotas(
+    room: &Path,
+    workspace: &Path,
+    settings: &Settings,
+    instances: &[Instance],
+) -> Result<()> {
+    if let Some(agy) = instances
+        .iter()
+        .find(|instance| instance.adapter == Agent::Agy)
+        && executable(workspace, "agy".as_ref())
+        && agy
+            .quota(room, settings, &Budgets::load()?)
+            .check_limits()
+            .is_ok()
+    {
+        quota::refresh_agy(&Config::default().home, room);
+    }
+    Ok(())
+}
+
+pub fn quotas(
+    path: &Path,
+    settings: &Settings,
+    instances: &[Instance],
+) -> Result<Vec<AccountQuota>> {
+    let budgets = Budgets::load()?;
     let mut groups = Vec::<AccountQuota>::new();
     let mut indexes = BTreeMap::new();
     for instance in instances {
         let key = instance.quota_key();
         let index = *indexes.entry(key).or_insert_with(|| {
-            let mut quota = instance.quota(room);
-            quota.agent = if instance.dir.is_some() {
-                instance.login.as_deref().unwrap_or(&instance.name)
-            } else {
-                instance.adapter.name()
-            }
-            .to_owned();
             groups.push(AccountQuota {
-                quota,
+                quota: instance.quota(path, settings, &budgets),
                 agents: Vec::new(),
             });
             groups.len() - 1
         });
         groups[index].agents.push(instance.name.clone());
     }
-    groups
+    Ok(groups)
 }

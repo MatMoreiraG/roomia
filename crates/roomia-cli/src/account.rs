@@ -155,11 +155,7 @@ fn home() -> Result<PathBuf> {
 }
 
 fn config_root() -> Result<PathBuf> {
-    Ok(match env::var_os("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => home()?.join(".config"),
-    }
-    .join("roomia"))
+    roomia_core::quota::config_root().context("HOME is not set")
 }
 
 fn store() -> Result<PathBuf> {
@@ -494,8 +490,12 @@ pub fn remove(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn list() -> Result<()> {
+pub fn list(json_output: bool) -> Result<()> {
     let accounts = all();
+    if json_output {
+        println!("{}", json_list(&accounts)?);
+        return Ok(());
+    }
     if accounts.is_empty() {
         println!("no extra accounts. Add one with: roomia account add claude");
     }
@@ -509,6 +509,21 @@ pub fn list() -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn json_list(accounts: &[Account]) -> Result<String> {
+    let entries = accounts
+        .iter()
+        .map(|account| {
+            json!({
+                "name": account.name,
+                "service": account.service,
+                "auth": account.auth,
+                "dir": account.dir.display().to_string(),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::to_string_pretty(&entries)?)
 }
 
 #[cfg(test)]
@@ -545,6 +560,7 @@ mod tests {
             fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
             unsafe { env::set_var("ROOMIA_ACCOUNT_CLI_CLAUDE", &fake) };
+            let inherited = env::var_os("CLAUDE_CONFIG_DIR");
             let name = add("claude", None, Some("login"), true, false, None).unwrap();
             assert_eq!(name, "claude2");
             let account = resolve("claude2").unwrap();
@@ -563,7 +579,7 @@ mod tests {
             );
             remove("claude2").unwrap();
             assert!(resolve("claude2").is_none() && !account.dir.exists());
-            assert!(std::env::var_os("CLAUDE_CONFIG_DIR").is_none());
+            assert_eq!(env::var_os("CLAUDE_CONFIG_DIR"), inherited);
         });
     }
 
@@ -634,5 +650,33 @@ mod tests {
             assert!(link("main2", "claude", &home.join(".claude"), true).is_err());
             assert!(add("claude", Some("auto"), Some("login"), true, true, None).is_err());
         });
+    }
+
+    #[test]
+    fn json_list_contains_public_fields_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let account_dir = dir.path().join("account");
+        fs::create_dir(&account_dir).unwrap();
+        fs::write(account_dir.join(SECRET), "never-print-this-secret").unwrap();
+        let account = Account {
+            name: "claude2".into(),
+            service: "claude".into(),
+            dir: account_dir.clone(),
+            auth: "key".into(),
+            scoped: false,
+        };
+
+        let output = json_list(&[account]).unwrap();
+        let value: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            value,
+            json!([{
+                "name": "claude2",
+                "service": "claude",
+                "auth": "key",
+                "dir": account_dir.display().to_string(),
+            }])
+        );
+        assert!(!output.contains("never-print-this-secret"));
     }
 }

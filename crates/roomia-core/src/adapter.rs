@@ -24,7 +24,7 @@ use crate::{
     },
     jobs::{self, Jobs},
     platform::{self, HomeMounts, SandboxHome, SandboxPolicy},
-    quota::Quota,
+    quota::{self, Budgets, Quota},
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
     route::Settings,
@@ -93,6 +93,7 @@ pub struct Turn {
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
     pub(crate) warning: Option<String>,
+    pub(crate) token_warning: Option<String>,
     pub(crate) cost_note: Option<String>,
 }
 
@@ -110,9 +111,7 @@ impl Turn {
             "output_tokens": self.usage.output_tokens,
             "seconds": self.seconds,
         });
-        if let Some(account) = &config.account {
-            result["account"] = account.as_str().into();
-        }
+        result["account"] = config.account_name(agent).into();
         if let (Some(result), Value::Object(metrics)) =
             (result.as_object_mut(), json!(self.metrics))
         {
@@ -120,6 +119,14 @@ impl Turn {
         }
         if let Some(warning) = &self.warning {
             result["warning"] = warning.as_str().into();
+        }
+        let warnings = self
+            .warning
+            .iter()
+            .chain(&self.token_warning)
+            .collect::<Vec<_>>();
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
         }
         result
     }
@@ -191,7 +198,7 @@ pub struct Config {
     pub env: SecretEnv,
     /// Variables of the parent process the child must not inherit.
     pub env_remove: Vec<String>,
-    /// Name of the extra account this call runs as, for cost reports.
+    /// Name of the selected login when it differs from the primary adapter account.
     pub account: Option<String>,
     pub instance: Option<String>,
     pub config_dir: Option<PathBuf>,
@@ -227,6 +234,22 @@ impl Default for Config {
 impl Config {
     pub fn agent<'a>(&'a self, adapter: &'a str) -> &'a str {
         self.instance.as_deref().unwrap_or(adapter)
+    }
+
+    pub fn account_name<'a>(&'a self, adapter: &'a str) -> &'a str {
+        self.account.as_deref().unwrap_or(adapter)
+    }
+
+    pub fn account_dir(&self, adapter: &str) -> Option<PathBuf> {
+        quota::account_dir(adapter, self.config_dir.as_deref())
+    }
+
+    pub fn matches_account(&self, adapter: &str, job: &jobs::SessionJob) -> bool {
+        job.account.as_deref().unwrap_or(adapter) == self.account_name(adapter)
+            && job
+                .config_dir
+                .as_ref()
+                .is_none_or(|dir| Some(dir) == self.account_dir(adapter).as_ref())
     }
 
     pub(crate) fn cost_agent(&self, adapter: &str, entry: &CostEntry) -> bool {
@@ -430,6 +453,29 @@ pub(crate) fn call(
         configured == revision()? && role.trusted == crate::trust::is_trusted(room)?,
         "room settings or trust changed while waiting for the workspace; retry the call"
     );
+    let limits = settings.account_limits(
+        room.path(),
+        adapter,
+        config.account_name(adapter),
+        config.config_dir.as_deref(),
+        &Budgets::load()?,
+    );
+    if !limits.is_empty() {
+        let now = Utc::now();
+        let mut quota = match adapter {
+            "claude" => quota::read_claude_account(
+                &config.home,
+                room.path(),
+                config.config_dir.as_deref(),
+                now,
+            ),
+            "codex" => quota::read_codex_account(&config.home, config.config_dir.as_deref(), now),
+            "agy" => quota::read_agy(&config.home, room.path(), now),
+            _ => unreachable!("unsupported quota limits"),
+        };
+        quota.agent = config.account_name(adapter).to_owned();
+        quota.with_limits(limits).check_limits()?;
+    }
     let options = &config.sessions;
     let costs = if options.continuation == Continue::Latest(false) {
         Vec::new()
@@ -439,12 +485,17 @@ pub(crate) fn call(
     let resume = match &options.continuation {
         Continue::Latest(false) => None,
         Continue::Latest(true) => {
+            let dir = config.account_dir(adapter);
+            let account = config.account_name(adapter);
             let last_cost = costs
                 .iter()
                 .rev()
-                .find(|entry| config.cost_agent(adapter, entry))
+                .find(|entry| {
+                    config.cost_agent(adapter, entry)
+                        && jobs.cost_matches_account(entry.job.as_deref(), dir.as_deref())
+                })
                 .map(|entry| (entry.time, entry.session.clone()));
-            jobs.latest_session(agent, config.account.as_deref(), &costs)?
+            jobs.latest_session(agent, Some(account), dir.as_deref(), &costs)?
                 .into_iter()
                 .chain(last_cost)
                 .max()
@@ -453,16 +504,19 @@ pub(crate) fn call(
         Continue::Job(id) => {
             let past = jobs.session_job_with_costs(id, Some(agent), &costs)?;
             anyhow::ensure!(
-                past.account == config.account,
+                config.matches_account(adapter, &past),
                 "{} belongs to a different account",
                 past.label
             );
             Some(past.session)
         }
     };
+    let account_dir = config.account_dir(adapter);
     let previous = || {
         costs.iter().rev().filter(|entry| {
-            config.cost_agent(adapter, entry) && resume.as_deref() == Some(entry.session.as_str())
+            config.cost_agent(adapter, entry)
+                && resume.as_deref() == Some(entry.session.as_str())
+                && jobs.cost_matches_account(entry.job.as_deref(), account_dir.as_deref())
         })
     };
     let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
@@ -581,6 +635,9 @@ pub(crate) fn call(
     } else {
         session.measured
     };
+    if let Ok(turn) = &mut result {
+        turn.token_warning = role.usage_warning(turn.usage);
+    }
     let session_id = result
         .as_ref()
         .ok()
@@ -683,6 +740,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         metrics: CallMetrics::default(),
         session_totals: None,
         warning: None,
+        token_warning: None,
         cost_note: None,
     })
 }

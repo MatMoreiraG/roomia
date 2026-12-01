@@ -99,6 +99,8 @@ struct Job {
     agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    config_dir: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     model: Option<String>,
@@ -146,7 +148,8 @@ impl Job {
             vacated_chairs: BTreeMap::new(),
             stopping: false,
             agent: config.agent(agent).into(),
-            account: config.account.clone(),
+            account: Some(config.account_name(agent).to_owned()),
+            config_dir: config.account_dir(agent),
             role: config.role.clone(),
             model: config.effective_model(agent),
             effort: config.effort,
@@ -192,6 +195,7 @@ pub struct SessionJob {
     pub id: String,
     pub agent: String,
     pub account: Option<String>,
+    pub config_dir: Option<PathBuf>,
     pub session: String,
     pub label: String,
 }
@@ -200,10 +204,15 @@ pub struct SessionJob {
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
     if job.account.is_none()
         && let Some(account) = job
-            .plan
+            .result
             .as_ref()
-            .and_then(|plan| plan["attempts"][0]["account"].as_str())
+            .and_then(|result| result["account"].as_str())
             .or(cost_account)
+            .or_else(|| {
+                job.plan
+                    .as_ref()
+                    .and_then(|plan| plan["attempts"][0]["account"].as_str())
+            })
     {
         job.agent = account.to_owned();
         job.account = Some(account.to_owned());
@@ -700,6 +709,7 @@ impl Jobs {
             stopping: false,
             agent: "agy".into(),
             account: None,
+            config_dir: None,
             role: None,
             model: None,
             effort: None,
@@ -843,9 +853,15 @@ impl Jobs {
                 job.status = match error {
                     _ if job.violation.is_some() => Status::Failed,
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
-                    error if error.is::<crate::adapters::opencode::FreeLimit>() => Status::LimitHit,
+                    error
+                        if error.is::<crate::adapters::opencode::FreeLimit>()
+                            || error.is::<crate::quota::LimitReached>() =>
+                    {
+                        Status::LimitHit
+                    }
                     _ => Status::Failed,
                 };
+                job.limit_hit |= job.status == Status::LimitHit;
                 job.error = Some(format!("{error:#}"));
                 Ok(())
             }
@@ -908,6 +924,7 @@ impl Jobs {
             id: job.id,
             agent: job.agent,
             account: job.account,
+            config_dir: job.config_dir,
             session,
             label,
         })
@@ -927,6 +944,7 @@ impl Jobs {
         &self,
         agent: &str,
         account: Option<&str>,
+        dir: Option<&Path>,
         costs: &[crate::room::CostEntry],
     ) -> Result<Option<(DateTime<Utc>, String)>> {
         let accounts: HashMap<_, _> = costs
@@ -940,7 +958,11 @@ impl Jobs {
             };
             let job = session_owner(job, accounts.get(id.as_str()).copied());
             if job.agent == agent
-                && job.account.as_deref() == account
+                && job.account.as_deref().unwrap_or(agent) == account.unwrap_or(agent)
+                && job
+                    .config_dir
+                    .as_deref()
+                    .is_none_or(|recorded| Some(recorded) == dir)
                 && let Some(session) = job.session
             {
                 let time = job.session_at.or(job.finished).unwrap_or(job.started);
@@ -950,6 +972,12 @@ impl Jobs {
             }
         }
         Ok(latest)
+    }
+
+    pub(crate) fn cost_matches_account(&self, id: Option<&str>, dir: Option<&Path>) -> bool {
+        id.and_then(|id| self.read(id).ok())
+            .and_then(|job| job.config_dir)
+            .is_none_or(|recorded| Some(recorded.as_path()) == dir)
     }
 
     pub(crate) fn record_call(
@@ -1009,12 +1037,12 @@ impl Jobs {
         Ok(text)
     }
 
-    pub fn attempt(&self, id: &str, agent: &str, config: &Config) -> Result<Option<usize>> {
+    pub fn attempt(&self, id: &str, adapter: &str, config: &Config) -> Result<Option<usize>> {
         let lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status == Status::Running, "job cancelled");
-        let model = config.effective_model(agent);
-        let agent = config.agent(agent);
+        let model = config.effective_model(adapter);
+        let agent = config.agent(adapter);
         if job.agent != agent {
             let settings = Settings::load(self.0.parent().context("missing room")?)?;
             let mut active = 0;
@@ -1036,12 +1064,18 @@ impl Jobs {
                 job.started = Utc::now();
             }
         }
-        if job.agent != agent || job.account != config.account {
+        let account = config.account_name(adapter);
+        let config_dir = config.account_dir(adapter);
+        if job.agent != agent
+            || job.account.as_deref() != Some(account)
+            || job.config_dir != config_dir
+        {
             job.session = None;
             job.session_at = None;
         }
         job.agent = agent.into();
-        job.account.clone_from(&config.account);
+        job.account = Some(account.to_owned());
+        job.config_dir = config_dir;
         job.role.clone_from(&config.role);
         job.model = model;
         job.effort = config.effort;
@@ -1274,6 +1308,9 @@ impl Jobs {
             result["id"] = job.id.clone().into();
             result["chair"] = job.chair.into();
             result["label"] = job.label().into();
+            if result["account"].is_null() && !job.handoff {
+                result["account"] = job.account.as_deref().unwrap_or(&job.agent).into();
+            }
         }
         result
     }
@@ -1767,7 +1804,9 @@ mod tests {
         assert_eq!(jobs.status(None)?["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(statusline_jobs(room.path()).len(), 1);
         assert_eq!(
-            jobs.latest_session("codex", None, &[])?.unwrap().1,
+            jobs.latest_session("codex", None, config.account_dir("codex").as_deref(), &[])?
+                .unwrap()
+                .1,
             "session"
         );
         assert_eq!(

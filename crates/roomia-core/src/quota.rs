@@ -13,9 +13,13 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
 
 mod agy;
+mod limits;
+
+pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
 mod opencode;
 
-pub(crate) use opencode::{opencode_limited, read_opencode, record_opencode_limit};
+pub use opencode::read_opencode;
+pub(crate) use opencode::{opencode_limited, record_opencode_limit};
 
 pub(crate) use agy::record_agy;
 pub use agy::{read_agy, refresh_agy};
@@ -26,8 +30,43 @@ const CLAUDE_CACHE: &str = "claude-rate.json";
 pub struct Quota {
     pub agent: String,
     pub windows: Vec<Window>,
+    pub limits: Limits,
     pub plan: Option<String>,
     pub error: Option<String>,
+}
+
+impl Quota {
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.windows
+            .extend(limits.missing_windows(&self.windows).collect::<Vec<_>>());
+        self.limits = limits;
+        self
+    }
+
+    pub fn check_limits(&self) -> Result<()> {
+        for window in &self.windows {
+            if let Some(limit) = self.limits.for_window(window)
+                && limit.reached(window.used)
+            {
+                return Err(LimitReached(format!(
+                    "{}: {}. Edit {} in {} to change the limit.",
+                    self.agent,
+                    limit.display(window),
+                    limit.key,
+                    limit.path.display()
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn display(&self, window: &Window, now: DateTime<Utc>) -> String {
+        self.limits.for_window(window).map_or_else(
+            || window.label(&self.agent, now),
+            |limit| limit.display(window),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +84,16 @@ pub enum Reading {
     Estimate(f32),
     Limited,
     Unknown,
+}
+
+impl Reading {
+    fn minimum_used(self) -> Option<f32> {
+        match self {
+            Self::Exact(value) | Self::Estimate(value) | Self::Range(value, _) => Some(value),
+            Self::Limited => Some(100.0),
+            Self::Unknown => None,
+        }
+    }
 }
 
 impl fmt::Display for Reading {
@@ -123,6 +172,7 @@ fn quota(agent: &str, windows: Vec<Window>, plan: Option<String>, error: Option<
     Quota {
         agent: agent.into(),
         windows,
+        limits: Limits::default(),
         plan,
         error: error.map(str::to_owned),
     }
@@ -198,8 +248,32 @@ fn last_rates(event: &Value) -> Option<&Value> {
     }
 }
 
+pub fn account_dir(adapter: &str, selected: Option<&Path>) -> Option<PathBuf> {
+    let mut dir = selected.map(Path::to_owned);
+    if dir.is_none() {
+        let (variable, default) = match adapter {
+            "codex" => ("CODEX_HOME", ".codex"),
+            "claude" => ("CLAUDE_CONFIG_DIR", ".claude"),
+            _ => return None,
+        };
+        dir = env::var_os(variable)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(default)));
+    }
+    dir.map(|path| path.canonicalize().unwrap_or(path))
+}
+
+pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
+    let sessions = dir.map_or_else(|| codex_sessions(home), |dir| dir.join("sessions"));
+    read_codex_sessions(&sessions, now)
+}
+
 pub(crate) fn codex_sessions(home: &Path) -> PathBuf {
-    codex_sessions_for(home, env::var_os("CODEX_HOME"))
+    codex_sessions_for(
+        home,
+        env::var_os("CODEX_HOME").filter(|path| !path.is_empty()),
+    )
 }
 
 fn codex_sessions_for(home: &Path, codex_home: Option<OsString>) -> PathBuf {
@@ -209,7 +283,7 @@ fn codex_sessions_for(home: &Path, codex_home: Option<OsString>) -> PathBuf {
 }
 
 pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
-    read_codex_sessions(&codex_sessions(home), now)
+    read_codex_account(home, None, now)
 }
 
 pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
@@ -450,7 +524,7 @@ pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) 
     read_claude_windows(cache, Some(room), now)
 }
 
-pub(crate) fn read_claude_account(
+pub fn read_claude_account(
     home: &Path,
     room: &Path,
     dir: Option<&Path>,

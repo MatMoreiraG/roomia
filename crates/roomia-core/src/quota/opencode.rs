@@ -45,7 +45,7 @@ pub(crate) fn opencode_limited(config: &Config, now: DateTime<Utc>) -> Option<Da
         .filter(|until| *until > now)
 }
 
-pub(crate) fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
+pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
     let cache = read_json::<Cache>(&path(config)).unwrap_or_default();
     let mut window = Window {
         name: "Free".into(),

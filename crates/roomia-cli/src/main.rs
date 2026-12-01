@@ -17,7 +17,6 @@ use roomia_core::{
     adapters::{Agy, Claude, Codex, Copilot, Local, OpenCode},
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
-    quota::{read_agy, read_claude, read_codex, refresh_agy},
     roles,
     room::Room,
     route::{Decision, Settings, Tier, register_instance, route, unlink_instance},
@@ -209,7 +208,10 @@ enum AccountAction {
         no_login: bool,
     },
     /// List extra accounts.
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the login again for an account.
     Login { name: String },
     /// Remove an account and its config directory.
@@ -308,7 +310,7 @@ fn route_task(
         .into_iter()
         .filter(|instance| instance.installed(room))
         .collect();
-    let quotas: Vec<_> = instances::quotas(room, &installed)
+    let quotas: Vec<_> = instances::quotas(room.path(), settings, &installed)?
         .into_iter()
         .flat_map(|group| {
             group.agents.into_iter().map(move |agent| {
@@ -450,7 +452,7 @@ fn main() -> Result<()> {
                     )?;
                     println!("done. Use it with: roomia call {name} \"task\"");
                 }
-                AccountAction::List => account::list()?,
+                AccountAction::List { json } => account::list(json)?,
                 AccountAction::Login { name } => account::login(&name)?,
                 AccountAction::Remove { name } => {
                     let registered = account::find(&name)?
@@ -575,6 +577,13 @@ fn main() -> Result<()> {
                 }
                 if let Some(warning) = result["warning"].as_str() {
                     eprintln!("Warning: {warning}");
+                }
+                if let Some(warnings) = result["warnings"].as_array() {
+                    for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                        if Some(warning) != result["warning"].as_str() {
+                            eprintln!("Warning: {warning}");
+                        }
+                    }
                 }
                 println!("{text}");
             } else {
@@ -720,86 +729,53 @@ fn main() -> Result<()> {
             worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
         }
         Action::Quota { agent } => {
-            let home = Config::default().home;
-            println!(
-                "{:<8} {:<8} {:<14} {:<16} Details",
-                "Agent", "Window", "Quota", "Age"
-            );
-            let quotas = if room_path.join("sessions.json").is_file() || agent.is_some() {
-                let room = Room::open(room_path)?;
-                let settings = Settings::load(room.path())?;
-                let selected = if let Some(agent) = agent {
-                    vec![instances::Instance::resolve(&room, &settings, &agent)?]
-                } else {
-                    instances::all(&room, &settings)?
-                };
-                instances::refresh_quotas(&room, &selected);
-                instances::quotas(&room, &selected)
-            } else {
-                if executable(&env::current_dir()?, "agy".as_ref()) {
-                    refresh_agy(&home, room_path);
-                }
-                let now = Utc::now();
-                [
-                    read_codex(&home, now),
-                    read_claude(&home, room_path, now),
-                    read_agy(&home, room_path, now),
-                    roomia_core::adapters::opencode::quota(),
-                    roomia_core::adapters::copilot::quota_path(room_path),
-                    roomia_core::adapters::local::quota(),
-                ]
-                .into_iter()
-                .map(|quota| instances::AccountQuota {
-                    agents: vec![quota.agent.clone()],
-                    quota,
-                })
-                .collect()
-            };
+            let room = room_path
+                .join("sessions.json")
+                .is_file()
+                .then(|| Room::open(room_path))
+                .transpose()?;
+            let path = room.as_ref().map_or(room_path, Room::path);
+            let settings = Settings::load(path)?;
+            let selected = instances::quota_instances(path, &settings, agent.as_deref())?;
+            let workspace = room
+                .as_ref()
+                .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
+            instances::refresh_quotas(path, &workspace, &settings, &selected)?;
+            let quotas = instances::quotas(path, &settings, &selected)?;
             let now = Utc::now();
+            println!("{:<16} Quota", "Account");
             for instances::AccountQuota { quota, agents } in quotas {
-                let name = if agents.len() > 1 {
-                    format!(
-                        "{} ({})",
-                        quota.agent,
-                        agents
-                            .iter()
-                            .filter(|name| **name != quota.agent)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
+                let aliases = agents
+                    .iter()
+                    .filter(|name| **name != quota.agent)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let name = if aliases.is_empty() {
+                    quota.agent.clone()
                 } else {
-                    agents[0].clone()
+                    format!("{} ({})", quota.agent, aliases.join(", "))
                 };
-                if quota.windows.is_empty() {
-                    println!(
-                        "{:<8} {:<8} {:<14} {:<16} {}",
-                        name,
-                        "—",
-                        "—",
-                        "—",
-                        quota.error.as_deref().unwrap_or_default()
-                    );
+                let mut details = quota
+                    .windows
+                    .iter()
+                    .map(|window| {
+                        let mut display = quota.display(window, now);
+                        if quota.limits.for_window(window).is_none() {
+                            display = format!("{} {display}", window.name);
+                        }
+                        if quota.agent != "agy" && window.read_at.is_some() {
+                            display.push_str(&format!(" ({})", window.age(now)));
+                        }
+                        if let Some(note) = window.note(&quota.agent, now) {
+                            display.push_str(&format!(" ({note})"));
+                        }
+                        display
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(error) = &quota.error {
+                    details.push(error.clone());
                 }
-                for window in quota.windows {
-                    let age = if quota.agent == "agy" {
-                        String::new()
-                    } else {
-                        window.age(now)
-                    };
-                    let details = window
-                        .note(&quota.agent, now)
-                        .or(quota.error.as_deref())
-                        .unwrap_or_default();
-                    println!(
-                        "{:<8} {:<8} {:<14} {:<16} {}",
-                        name,
-                        window.name,
-                        window.label(&quota.agent, now),
-                        age,
-                        details
-                    );
-                }
+                println!("{name:<16} {}", details.join(" · "));
             }
         }
         Action::Open { agent, run } => {

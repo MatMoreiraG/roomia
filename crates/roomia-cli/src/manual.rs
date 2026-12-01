@@ -5,8 +5,9 @@ use std::{
 };
 
 use anyhow::Result;
+use chrono::Utc;
 use roomia_core::{
-    quota::Quota,
+    quota::{Budgets, Quota},
     roles,
     room::Room,
     route::{Settings, valid_agent_name},
@@ -44,7 +45,13 @@ fn quota_state(quota: &Quota) -> String {
     quota
         .windows
         .iter()
-        .map(|window| format!("{} {}", window.name, window.used))
+        .map(|window| {
+            if let Some(limit) = quota.limits.for_window(window) {
+                limit.display(window)
+            } else {
+                format!("{} {}", window.name, quota.display(window, Utc::now()))
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -72,7 +79,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
     let policy = roles::Policy::load(room)?;
     let Some(name) = name else {
         let agents = instances::all(room, &settings)?;
-        let quotas = instances::quotas(room, &agents);
+        let quotas = instances::quotas(room.path(), &settings, &agents)?;
         let entries = agents
             .iter()
             .map(|agent| {
@@ -93,15 +100,14 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
             .collect::<Vec<_>>();
         return Ok(json!({"agents": entries}));
     };
-    let Some(card) = (if valid_agent_name(name) {
-        Instance::resolve(room, &settings, name)
-            .ok()
-            .and_then(|agent| card(agent.adapter.name()))
-    } else {
-        None
-    }) else {
+    let agent = valid_agent_name(name)
+        .then(|| Instance::resolve(room, &settings, name).ok())
+        .flatten();
+    let Some(agent) = agent else {
         return Ok(json!({"agent": name, "card": summary("")}));
     };
+    let card = card(agent.adapter.name()).unwrap_or_default();
+    let quota = agent.quota(room.path(), &settings, &Budgets::load()?);
     let mut lines: Vec<_> = card
         .lines()
         .take(MAX_LINES - 3)
@@ -118,5 +124,8 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
             lines.extend(notes.take(MAX_LINES - lines.len()));
         }
     }
-    Ok(json!({"agent": name, "label": settings.label(name), "card": lines.join("\n")}))
+    Ok(json!({
+        "agent": name, "label": settings.label(name), "card": lines.join("\n"),
+        "quota": quota_state(&quota)
+    }))
 }

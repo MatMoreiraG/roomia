@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
@@ -6,6 +6,7 @@ use roomia_core::{
     adapters::opencode::FreeLimit,
     call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs},
+    quota::{Budgets, LimitReached},
     roles,
     room::Room,
     route::{Settings, Tier, infer_tier},
@@ -32,6 +33,7 @@ pub struct Options {
 struct Attempt {
     agent: Agent,
     config: Config,
+    account_dir: Option<PathBuf>,
     limit_only: bool,
 }
 
@@ -52,6 +54,7 @@ impl Attempt {
             "account": self.config.account,
             "instance": self.config.instance,
             "config_dir": self.config.config_dir,
+            "account_dir": self.account_dir,
             "limit_only": self.limit_only,
         })
     }
@@ -67,6 +70,7 @@ impl Attempt {
         Ok(Self {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             limit_only: value["limit_only"] == true,
+            account_dir: serde_json::from_value(value["account_dir"].clone())?,
             config: Config {
                 account: value["account"].as_str().map(str::to_owned),
                 instance: if value.get("instance").is_some() {
@@ -192,7 +196,7 @@ pub fn call(
         let mut identity = Config::default();
         instance.configure(&mut identity);
         ensure!(
-            job.account == identity.account,
+            identity.matches_account(instance.adapter.name(), &job),
             "{} belongs to a different account",
             job.label
         );
@@ -201,7 +205,7 @@ pub fn call(
     } else if auto {
         let decision = route_task(room, task, Some(tier), &settings)?;
         let primary = settings.adapter(&decision.agent);
-        let mut ranked = decision
+        let ranked = decision
             .ranked
             .into_iter()
             .enumerate()
@@ -210,20 +214,21 @@ pub fn call(
                     || policy.account_failover
                     || settings.adapter(&candidate.agent) != primary
             });
-        let mut candidates: Vec<_> = ranked.by_ref().take(count).collect();
-        if candidates
-            .last()
-            .is_some_and(|(_, candidate)| settings.adapter(&candidate.agent) == Some("opencode"))
-        {
-            candidates.extend(ranked.take(1));
-        }
-        candidates
-            .into_iter()
+        ranked
             .map(|(_, candidate)| Instance::resolve(room, &settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
     } else {
         vec![Instance::resolve(room, &settings, name)?]
     };
+    if !auto
+        && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy))
+    {
+        let quota = agents[0].quota(room.path(), &settings, &Budgets::load()?);
+        quota.check_limits()?;
+        if options.mcp {
+            check_quota(&quota)?;
+        }
+    }
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
@@ -246,10 +251,13 @@ pub fn call(
             Err(error) if index == 0 => return Err(error),
             Err(_) => continue,
         }
-        background |= policy.background(mode, config.hard_timeout);
-        total = total.saturating_add(config.hard_timeout);
+        if index < count {
+            background |= policy.background(mode, config.hard_timeout);
+            total = total.saturating_add(config.hard_timeout);
+        }
         attempts.push(Attempt {
             agent: instance.adapter,
+            account_dir: config.account_dir(instance.adapter.name()),
             config,
             limit_only: index >= count,
         });
@@ -263,9 +271,6 @@ pub fn call(
         .collect::<Vec<_>>()
         .join(" ");
     if options.mcp {
-        if !auto {
-            check_quota(&agents[0].quota(room))?;
-        }
         background |= policy.max_block.is_some_and(|limit| total > limit);
     }
     let result = if background {
@@ -341,7 +346,10 @@ fn execute(
     while let Some((
         _,
         Attempt {
-            agent, mut config, ..
+            agent,
+            mut config,
+            account_dir,
+            ..
         },
     )) = attempts.next()
     {
@@ -352,7 +360,10 @@ fn execute(
         ensure!(
             instance.adapter == agent
                 && config.account == current.account
-                && (legacy_plan || config.config_dir == current.config_dir),
+                && (legacy_plan || config.config_dir == current.config_dir)
+                && account_dir
+                    .as_ref()
+                    .is_none_or(|dir| Some(dir) == current.account_dir(agent.name()).as_ref()),
             "agent {} changed since the job was queued; submit the job again",
             instance.name
         );
@@ -363,7 +374,8 @@ fn execute(
         }
         let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
         let available = if mcp && auto && agent != Agent::Opencode {
-            check_quota(&instance.quota(room))
+            let quota = instance.quota(room.path(), &settings, &Budgets::load()?);
+            quota.check_limits().and_then(|()| check_quota(&quota))
         } else {
             Ok(())
         };
@@ -371,7 +383,12 @@ fn execute(
             Ok(()) => {
                 instance.bind_login(&mut config)?;
                 let adapter = agent.adapter(config.clone());
-                (adapter.call(room, task), jobs::fallback_allowed())
+                let result = adapter.call(room, task);
+                let retry_safe = result
+                    .as_ref()
+                    .is_err_and(|error| error.is::<LimitReached>())
+                    || jobs::fallback_allowed();
+                (result, retry_safe)
             }
             Err(error) => (Err(error), true),
         };
@@ -379,6 +396,7 @@ fn execute(
             Ok(turn) => turn,
             Err(error) => {
                 let limited = error.is::<FreeLimit>();
+                let reserved = error.is::<LimitReached>();
                 limit_hit |= limited;
                 let failure = format!("{name}: {error:#}");
                 if limited || (mcp && auto) || background {
@@ -398,7 +416,7 @@ fn execute(
                 }
                 if !attempts
                     .peek()
-                    .is_some_and(|(_, next)| limited || !next.limit_only)
+                    .is_some_and(|(_, next)| limited || reserved || !next.limit_only)
                 {
                     if !auto {
                         return Err(error);
@@ -454,6 +472,7 @@ mod tests {
         };
         let (config, _) = config("codex", &options, &settings, &policy);
         let attempt = Attempt {
+            account_dir: None,
             agent: Agent::Codex,
             config,
             limit_only: false,
@@ -515,6 +534,7 @@ mod tests {
             &room,
         );
         let attempt = Attempt {
+            account_dir: None,
             agent: Agent::Codex,
             config,
             limit_only: false,
