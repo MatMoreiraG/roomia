@@ -42,11 +42,12 @@ const BWRAP: &str = "/usr/bin/bwrap";
 
 pub(super) fn prepare_sandbox(
     room: &Path,
+    workspace: &Path,
     policy: &Path,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
     // Probe with identical mounts before handing bwrap any worker arguments.
-    let mounts = sandbox_command(room, policy, &writable_dirs()?)?;
+    let mounts = sandbox_command(room, workspace, policy, &writable_dirs()?)?;
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
     crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))?
@@ -55,7 +56,12 @@ pub(super) fn prepare_sandbox(
     Ok(move |cmd| wrap(mounts, cmd))
 }
 
-fn sandbox_command(room: &Path, policy: &Path, writable_dirs: &[PathBuf]) -> Result<Command> {
+fn sandbox_command(
+    room: &Path,
+    workspace: &Path,
+    policy: &Path,
+    writable_dirs: &[PathBuf],
+) -> Result<Command> {
     let mut wrapper = Command::new(BWRAP);
     wrapper.args([
         "--unshare-user",
@@ -72,7 +78,11 @@ fn sandbox_command(room: &Path, policy: &Path, writable_dirs: &[PathBuf]) -> Res
         "--tmpfs",
         "/tmp",
     ]);
-    for dir in std::iter::once(room).chain(writable_dirs.iter().map(PathBuf::as_path)) {
+    let dirs: std::collections::BTreeSet<_> = [room, workspace]
+        .into_iter()
+        .chain(writable_dirs.iter().map(PathBuf::as_path))
+        .collect();
+    for dir in dirs {
         anyhow::ensure!(
             dir.is_absolute()
                 && dir != Path::new("/")
@@ -86,7 +96,7 @@ fn sandbox_command(room: &Path, policy: &Path, writable_dirs: &[PathBuf]) -> Res
         wrapper.arg("--bind").arg(dir).arg(dir);
     }
     wrapper.arg("--ro-bind").arg(policy).arg(policy);
-    wrapper.arg("--chdir").arg(room).env("PWD", room);
+    wrapper.arg("--chdir").arg(workspace).env("PWD", workspace);
     Ok(wrapper)
 }
 
@@ -143,6 +153,7 @@ mod tests {
         let cmd = wrap(
             sandbox_command(
                 Path::new("/tmp/room"),
+                Path::new("/tmp/workspace"),
                 Path::new("/tmp/room/routing.toml"),
                 &[PathBuf::from("/home/test/.cache/opencode")],
             )?,
@@ -166,16 +177,19 @@ mod tests {
                 "--tmpfs",
                 "/tmp",
                 "--bind",
+                "/home/test/.cache/opencode",
+                "/home/test/.cache/opencode",
+                "--bind",
                 "/tmp/room",
                 "/tmp/room",
                 "--bind",
-                "/home/test/.cache/opencode",
-                "/home/test/.cache/opencode",
+                "/tmp/workspace",
+                "/tmp/workspace",
                 "--ro-bind",
                 "/tmp/room/routing.toml",
                 "/tmp/room/routing.toml",
                 "--chdir",
-                "/tmp/room",
+                "/tmp/workspace",
                 "--",
                 "opencode",
                 "run",
@@ -184,7 +198,7 @@ mod tests {
         );
         assert!(
             cmd.get_envs()
-                .any(|(key, value)| key == "PWD" && value.is_some_and(|v| v == "/tmp/room"))
+                .any(|(key, value)| key == "PWD" && value.is_some_and(|v| v == "/tmp/workspace"))
         );
         assert!(cmd.get_envs().any(
             |(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value.is_some_and(|v| v == "{}")
@@ -220,13 +234,14 @@ mod tests {
         fs::create_dir_all(&tool_cache)?;
         let outside = cache.join("roomia-sbx-test.txt");
         let temp = tempfile::tempdir()?;
-        let room = temp.path().join("room");
-        fs::create_dir(&room)?;
+        let workspace = temp.path().join("workspace");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room)?;
         let policy = room.join("routing.toml");
         fs::write(&policy, "trusted policy")?;
         fs::write(temp.path().join("host-only"), "")?;
         let wrap = |cmd| -> Result<_> {
-            Ok(prepare_sandbox(&room, &policy, || {
+            Ok(prepare_sandbox(&room, &workspace, &policy, || {
                 Ok(vec![tool_cache.clone()])
             })?(cmd))
         };
@@ -238,18 +253,21 @@ mod tests {
 test "$PWD" = "$1"
 test ! -e "$2"
 test -d "$HOME/.cache"
-if (echo changed > routing.toml); then exit 1; fi
+if (echo changed > .roomia/routing.toml); then exit 1; fi
 echo hi > inside.txt
+echo hi > .roomia/deliverable.txt
 echo hi > "$HOME/.cache/opencode/state"
 echo hi > "$HOME/.cache/roomia-sbx-test.txt""#,
                 "sh",
             ])
-            .arg(&room)
+            .arg(&workspace)
             .arg(temp.path().join("host-only"))
             .env("HOME", home.path());
         let output = spawn(wrap(shell)?, Duration::from_secs(5), |_| Ok(()))?;
         assert!(!output.status.success());
-        assert_eq!(fs::read_to_string(room.join("inside.txt"))?, "hi\n");
+        assert_eq!(fs::read_to_string(workspace.join("inside.txt"))?, "hi\n");
+        assert_eq!(fs::read_to_string(room.join("deliverable.txt"))?, "hi\n");
+        assert!(!room.join("inside.txt").exists());
         assert_eq!(fs::read_to_string(tool_cache.join("state"))?, "hi\n");
         assert!(!outside.exists());
         assert_eq!(fs::read_to_string(&policy)?, "trusted policy");
@@ -267,7 +285,7 @@ echo hi > "$HOME/.cache/roomia-sbx-test.txt""#,
         assert!(matches!(result, Err(error) if error.to_string().contains("timed out")));
         assert!(ready);
         std::thread::sleep(Duration::from_secs(2));
-        assert!(!room.join("escaped").exists());
+        assert!(!workspace.join("escaped").exists());
         Ok(())
     }
 }

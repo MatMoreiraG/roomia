@@ -24,10 +24,22 @@ pub struct CostEntry {
 
 pub struct Room {
     path: PathBuf,
+    workspace: PathBuf,
 }
 
 impl Room {
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
+        Self::init_with_workspace(path, None)
+    }
+
+    pub fn init_with_workspace(path: impl AsRef<Path>, workspace: Option<&Path>) -> Result<Self> {
+        let setting = workspace
+            .map(|dir| -> Result<String> {
+                let dir = dir.canonicalize().context("could not resolve workspace")?;
+                anyhow::ensure!(dir.is_dir(), "workspace path is not a directory");
+                Ok(format!("workspace = {}\n", serde_json::to_string(&dir)?))
+            })
+            .transpose()?;
         let path = path.as_ref();
         fs::create_dir_all(path.join("memory"))?;
         fs::create_dir_all(path.join("deliverables"))?;
@@ -45,6 +57,9 @@ impl Room {
                 atomic_write(&file, contents.as_bytes())?;
             }
         }
+        if let Some(setting) = setting {
+            atomic_write(&path.join("room.toml"), setting.as_bytes())?;
+        }
         Self::open(path)
     }
 
@@ -58,7 +73,13 @@ impl Room {
             path.join("sessions.json").is_file(),
             "room is not initialized"
         );
-        Ok(Self { path })
+        let workspace = match fs::read_to_string(path.join("room.toml")) {
+            Ok(text) => parse_workspace(&text).context("could not parse room.toml")?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let workspace = workspace.unwrap_or_else(|| path.clone());
+        Ok(Self { path, workspace })
     }
 
     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
@@ -79,6 +100,14 @@ impl Room {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn workspace(&self) -> PathBuf {
+        self.workspace.clone()
+    }
+
+    pub(crate) fn notes_dir(&self) -> Option<&Path> {
+        (self.workspace != self.path).then_some(&self.path)
     }
 
     pub fn append_minutes(&self, author: &str, text: &str) -> Result<()> {
@@ -159,6 +188,41 @@ impl Room {
     }
 }
 
+fn parse_workspace(text: &str) -> Result<Option<PathBuf>> {
+    let mut workspace = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            break; // Only a top-level workspace setting applies to the room.
+        }
+        let Some(("workspace", value)) = line
+            .split_once('=')
+            .map(|(key, value)| (key.trim(), value.trim()))
+        else {
+            continue;
+        };
+        anyhow::ensure!(workspace.is_none(), "duplicate workspace setting");
+        let (dir, rest) = if let Some(literal) = value.strip_prefix('\'') {
+            let (dir, rest) = literal
+                .split_once('\'')
+                .context("unclosed workspace string")?;
+            (PathBuf::from(dir), rest)
+        } else {
+            anyhow::ensure!(value.starts_with('"'), "expected a quoted workspace path");
+            let mut values = serde_json::Deserializer::from_str(value).into_iter::<PathBuf>();
+            let dir = values.next().context("missing workspace path")??;
+            (dir, &value[values.byte_offset()..])
+        };
+        let rest = rest.trim_start();
+        anyhow::ensure!(
+            rest.is_empty() || rest.starts_with('#'),
+            "unexpected text after workspace path"
+        );
+        anyhow::ensure!(dir.is_absolute(), "workspace path must be absolute");
+        workspace = Some(dir);
+    }
+    Ok(workspace)
+}
+
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("file has no parent directory")?;
@@ -191,6 +255,29 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_room_workspace_or_defaults_to_room() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        assert_eq!(room.workspace(), room.path());
+
+        let config = room.path().join("room.toml");
+        fs::write(&config, "# No workspace set\n")?;
+        assert_eq!(Room::open(room.path())?.workspace(), room.path());
+
+        let workspace = room.path().join("a # workspace");
+        fs::create_dir(&workspace)?;
+        fs::write(
+            &config,
+            format!(
+                "# Room config\nworkspace = {} # project\n",
+                serde_json::to_string(&workspace)?
+            ),
+        )?;
+        assert_eq!(Room::open(room.path())?.workspace(), workspace);
+        Ok(())
+    }
 
     #[test]
     fn init_preserves_state_and_sessions_round_trip() -> Result<()> {

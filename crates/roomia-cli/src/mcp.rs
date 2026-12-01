@@ -162,6 +162,7 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
             };
             let installed: Vec<_> = installed_agents(room.path()).map(Agent::name).collect();
             Ok(json!({
+                "workspace": room.workspace(),
                 "board": room.read_board()?,
                 "minutes": room.recent_minutes(n)?,
                 "installed_agents": installed,

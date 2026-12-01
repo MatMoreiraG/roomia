@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     env,
     fs::OpenOptions,
     io::{BufRead, BufReader, Read},
@@ -121,10 +122,21 @@ pub(crate) fn tokens(usage: &Value, key: &str) -> u64 {
     usage[key].as_u64().unwrap_or_default()
 }
 
-pub(crate) fn command(agent: &str, room: &Path) -> Command {
+pub(crate) fn command(agent: &str, workspace: &Path) -> Command {
     let mut cmd = Command::new(agent);
-    cmd.current_dir(room);
+    cmd.current_dir(workspace);
     cmd
+}
+
+pub(crate) fn workspace_prompt<'a>(room: &Room, prompt: &'a str) -> Cow<'a, str> {
+    match room.notes_dir() {
+        Some(dir) => format!(
+            "Room notes (minutes.md, board.md, memory/, deliverables/) are in {}.\n{prompt}",
+            dir.display()
+        )
+        .into(),
+        None => prompt.into(),
+    }
 }
 
 pub(crate) struct Output {
@@ -265,4 +277,27 @@ fn terminate(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_points_to_room_only_for_a_separate_workspace() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room_path = dir.path().join("room");
+        let room = Room::init(&room_path)?;
+        assert_eq!(workspace_prompt(&room, "Do the task"), "Do the task");
+
+        let room = Room::init_with_workspace(&room_path, Some(dir.path()))?;
+        assert_eq!(
+            workspace_prompt(&room, "Do the task"),
+            format!(
+                "Room notes (minutes.md, board.md, memory/, deliverables/) are in {}.\nDo the task",
+                room.path().display()
+            )
+        );
+        Ok(())
+    }
 }

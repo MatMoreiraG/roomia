@@ -171,6 +171,8 @@ pub fn run(
             thread::sleep(sleep.min(Duration::from_millis(200)));
         }
     }
+    // A concurrent fork can briefly retain a copy of the lock descriptor.
+    lock.unlock()?;
     Ok(())
 }
 
@@ -275,7 +277,7 @@ fn verify(room: &Room, script: &str) -> (bool, String) {
     // Merge streams before executing so the output tail keeps its original order.
     cmd.arg("-c")
         .arg(format!("exec 2>&1\n{script}"))
-        .current_dir(room.path());
+        .current_dir(room.workspace());
     let mut lines = VecDeque::new();
     let output = spawn(cmd, VERIFY_TIMEOUT, |line| {
         if lines.len() == 40 {
@@ -363,9 +365,10 @@ mod tests {
     #[test]
     fn runs_in_filename_order_and_records_done_and_failed() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let room = Room::init(dir.path())?;
-        let backlog = dir.path().join("backlog");
+        let room = Room::init_with_workspace(dir.path().join("room"), Some(dir.path()))?;
+        let backlog = room.path().join("backlog");
         fs::create_dir(&backlog)?;
+        fs::write(dir.path().join("project.txt"), "")?;
         fs::write(backlog.join("c.md"), "agent: fake\n\nerror")?;
         fs::write(
             backlog.join("b.md"),
@@ -373,7 +376,7 @@ mod tests {
         )?;
         fs::write(
             backlog.join("a.md"),
-            "agent: fake\nverify: test -f minutes.md && seq 1 50\n\nfirst",
+            "agent: fake\nverify: test -f project.txt && seq 1 50\n\nfirst",
         )?;
         once(&room)?;
         let done = fs::read_to_string(backlog.join("done/a.md"))?;

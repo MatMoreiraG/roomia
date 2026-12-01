@@ -19,9 +19,13 @@ impl Adapter for Agy {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
+        let prompt = adapter::workspace_prompt(room, prompt);
         adapter::call(self.name(), room, &self.0, |session| {
-            let mut cmd = command(self.name(), room.path());
-            cmd.args(["-p", prompt, "--output-format", "json"]);
+            let mut cmd = command(self.name(), &room.workspace());
+            if let Some(dir) = room.notes_dir() {
+                cmd.arg("--add-dir").arg(dir);
+            }
+            cmd.args(["-p", &prompt, "--output-format", "json"]);
             if let Some(id) = session {
                 cmd.args(["--conversation", id]);
             }
@@ -47,7 +51,10 @@ impl Adapter for Agy {
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
         let id = room.session(self.name())?;
-        let mut cmd = command(self.name(), room.path());
+        let mut cmd = command(self.name(), &room.workspace());
+        if let Some(dir) = room.notes_dir() {
+            cmd.arg("--add-dir").arg(dir);
+        }
         cmd.args(["--conversation", &id]);
         Some(cmd)
     }
