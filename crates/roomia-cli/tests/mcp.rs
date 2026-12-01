@@ -418,3 +418,185 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
     assert!(!minutes.contains("agy failed:"));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn detached_calls_stream_finish_timeout_and_cancel() -> Result<()> {
+    use std::{
+        thread,
+        time::{Duration as Wait, Instant},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo streaming-stderr >&2
+echo '{"type":"thread.started","thread_id":"job-thread"}'
+case "$*" in
+  *cancel-me*)
+    (/bin/sleep 2; echo survived > escaped) &
+    echo child-ready >&2
+    wait ;;
+  *timeout-me*) /bin/sleep 5 ;;
+  *queue-me*) echo started > queued-started ;;
+  *wait-for-release*)
+    until [ -f release ]; do /bin/sleep 0.02; done ;;
+esac
+i=0
+while [ "$i" -lt 22 ]; do echo "log-$i" >&2; i=$((i+1)); done
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Job reply"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":4,"output_tokens":3}}'
+"#,
+    )?;
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    let mcp = |name: &str, args: Value| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(room.path())
+            .args(args)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .output()
+    };
+    let status = |id: &str| -> Result<Value> {
+        let response = mcp("job_status", json!({"id": id}))?;
+        Ok(data(&response))
+    };
+    let until = |id: &str, accept: &dyn Fn(&Value) -> bool| -> Result<Value> {
+        let deadline = Instant::now() + Wait::from_secs(5);
+        loop {
+            let state = status(id)?;
+            if accept(&state) {
+                return Ok(state);
+            }
+            anyhow::ensure!(Instant::now() < deadline, "unexpected job state: {state}");
+            thread::sleep(Wait::from_millis(20));
+        }
+    };
+
+    // max_block overrides an explicit sync request. The transcript has already closed its MCP server.
+    fs::write(room.path().join("room.toml"), "[mcp]\nmax_block = '1s'\n")?;
+    let queued = data(&mcp(
+        "call_agent",
+        json!({
+            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m",
+        }),
+    )?);
+    assert_eq!(queued["status"], "running");
+    let id = queued["id"].as_str().unwrap();
+    until(id, &|state| {
+        state["log"].to_string().contains("streaming-stderr")
+    })?;
+    let pending = mcp("job_result", json!({"id":id}))?;
+    assert!(content(&pending).contains("still running"));
+    fs::write(room.path().join("release"), "")?;
+    let done = until(id, &|state| state["status"] == "done")?;
+    assert_eq!(done["session"], "job-thread");
+    assert_eq!(done["log"].as_array().unwrap().len(), 20);
+    assert!(done["log"].as_array().unwrap().contains(&json!("log-21")));
+    let result = data(&mcp("job_result", json!({"id":id}))?);
+    assert_eq!(result["text"], "Job reply");
+    assert_eq!(result["input_tokens"], 17);
+    assert_eq!(result["cached_tokens"], 4);
+    assert_eq!(result["output_tokens"], 3);
+    assert!(result["seconds"].is_number());
+    assert_eq!(room.session("codex").as_deref(), Some("job-thread"));
+    assert!(
+        room.recent_minutes(20)?
+            .contains("codex did: wait-for-release")
+    );
+    assert!(fs::read_to_string(room.path().join("costs.log"))?.contains("job-thread"));
+    assert_eq!(
+        fs::read_to_string(room.path().join("jobs").join(format!("{id}.md")))?,
+        "Job reply"
+    );
+    let output = cli(&["job", id])?;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["result"]["text"],
+        "Job reply"
+    );
+
+    let mut stale: Value = serde_json::from_slice(&fs::read(
+        room.path().join("jobs").join(format!("{id}.json")),
+    )?)?;
+    stale["id"] = "stale-fixture".into();
+    stale["status"] = "running".into();
+    stale["pid"] = 0.into();
+    stale["finished"] = Value::Null;
+    fs::write(
+        room.path().join("jobs/stale-fixture.json"),
+        serde_json::to_vec(&stale)?,
+    )?;
+    let stale = status("stale-fixture")?;
+    assert_eq!(stale["status"], "failed");
+    assert!(stale["error"].as_str().unwrap().contains("stale"));
+
+    fs::write(
+        room.path().join("room.toml"),
+        "[calls]\nmode = 'auto'\nsync_limit = '10ms'\n",
+    )?;
+    let output = cli(&["call", "codex", "timeout-me", "--timeout", "100ms"])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let job: Value = serde_json::from_slice(&output.stdout)?;
+    let timed_id = job["id"].as_str().unwrap();
+    until(timed_id, &|state| state["status"] == "timeout")?;
+
+    let output = cli(&[
+        "call",
+        "codex",
+        "cancel-me",
+        "--background",
+        "--timeout",
+        "1m",
+    ])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let job: Value = serde_json::from_slice(&output.stdout)?;
+    let cancel_id = job["id"].as_str().unwrap();
+    until(cancel_id, &|state| {
+        state["log"].to_string().contains("child-ready")
+    })?;
+    let output = cli(&["call", "codex", "queue-me", "--background"])?;
+    assert!(output.status.success());
+    let queued: Value = serde_json::from_slice(&output.stdout)?;
+    let queued_id = queued["id"].as_str().unwrap();
+    assert_eq!(status(queued_id)?["log"], json!([]));
+    let output = cli(&["job", "cancel", queued_id])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["error"],
+        "cancelled"
+    );
+    assert_eq!(
+        data(&mcp("job_cancel", json!({"id":cancel_id}))?)["status"],
+        "failed"
+    );
+    assert_eq!(status(cancel_id)?["error"], "cancelled");
+    assert!(!cli(&["job", "cancel", cancel_id])?.status.success());
+    let all = data(&mcp("job_status", json!({}))?);
+    assert_eq!(all["jobs"].as_array().unwrap().len(), 5);
+    assert!(cli(&["jobs"])?.status.success());
+    thread::sleep(Wait::from_millis(2100));
+    assert!(!room.path().join("escaped").exists());
+    assert!(!room.path().join("queued-started").exists());
+    Ok(())
+}

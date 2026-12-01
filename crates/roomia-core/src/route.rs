@@ -1,10 +1,11 @@
-use std::{collections::BTreeMap, fs, io, path::Path, str::FromStr};
+use std::{collections::BTreeMap, fs, io, path::Path, str::FromStr, time::Duration};
 
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::{
+    call_policy::{Mode, Overrides, RoomPolicy, parse_duration, quoted, without_comment},
     platform::SandboxMode,
     quota::{Quota, Reading},
 };
@@ -96,6 +97,7 @@ struct Strength {
     enabled: bool,
     weight: i64,
     model: Option<String>,
+    calls: Overrides,
 }
 
 pub struct Settings(BTreeMap<String, Strength>, SandboxMode);
@@ -120,6 +122,7 @@ impl Default for Settings {
                         enabled: true,
                         weight,
                         model: None,
+                        calls: Overrides::default(),
                     },
                 )
             })
@@ -146,6 +149,15 @@ impl Settings {
         })
     }
 
+    pub fn call_limits(&self, agent: &str, room: &RoomPolicy) -> (Duration, Mode) {
+        let agent = self.0.get(agent).map(|strength| &strength.calls);
+        let timeout = agent
+            .and_then(|rules| rules.timeout)
+            .unwrap_or(room.timeout);
+        let mode = agent.and_then(|rules| rules.mode).unwrap_or(room.mode);
+        (timeout, mode)
+    }
+
     pub(crate) fn opencode_sandbox(&self) -> SandboxMode {
         self.1
     }
@@ -157,23 +169,21 @@ impl Settings {
         let lines = text
             .lines()
             .enumerate()
-            .map(|(index, line)| (index + 1, line.split('#').next().unwrap_or_default().trim()));
+            .map(|(index, line)| (index + 1, without_comment(line).trim()));
         let mut lines = lines.filter(|(_, line)| !line.is_empty());
         while let Some((number, line)) = lines.next() {
             let mut apply = || -> Result<()> {
                 if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    ensure!(
-                        settings.0.contains_key(name.trim()),
-                        "unknown adapter {name}"
-                    );
-                    section = Some(name.trim());
+                    let name = name.trim();
+                    ensure!(settings.0.contains_key(name), "unknown adapter {name}");
+                    section = Some(name);
                     return Ok(());
                 }
+                let (key, value) = line.split_once('=').context("expected key = value")?;
+                let (key, value) = (key.trim(), value.trim());
                 let name = section.context("expected an adapter section")?;
                 let strength = settings.0.get_mut(name).context("unknown adapter")?;
-                let (key, value) = line.split_once('=').context("expected key = value")?;
-                let value = value.trim();
-                match key.trim() {
+                match key {
                     "sandbox" if name == "opencode" => {
                         settings.1 = match value {
                             "\"required\"" | "'required'" => SandboxMode::Required,
@@ -182,17 +192,9 @@ impl Settings {
                             _ => bail!("sandbox must be \"required\", \"best-effort\" or \"off\""),
                         };
                     }
-                    "model" => {
-                        let model = if let Some(literal) =
-                            value.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-                        {
-                            literal.to_owned()
-                        } else {
-                            serde_json::from_str::<String>(value)
-                                .context("expected a quoted model")?
-                        };
-                        strength.model = Some(model);
-                    }
+                    "model" => strength.model = Some(quoted(value)?),
+                    "timeout" => strength.calls.timeout = Some(parse_duration(&quoted(value)?)?),
+                    "mode" => strength.calls.mode = Some(quoted(value)?.parse()?),
                     "enabled" => strength.enabled = value.parse()?,
                     "weight" => strength.weight = value.parse()?,
                     "tiers" => {

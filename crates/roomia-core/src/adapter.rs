@@ -15,6 +15,8 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::{
+    call_policy::DEFAULT_TIMEOUT,
+    jobs,
     quota::Quota,
     room::{CostEntry, Room},
 };
@@ -57,7 +59,7 @@ impl Default for Config {
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
-            timeout: Duration::from_secs(600),
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 }
@@ -81,10 +83,24 @@ pub(crate) fn call(
         .create(true)
         .truncate(false)
         .open(room.path().join(format!(".{agent}.lock")))?;
-    lock.lock()?;
+    if jobs::active() {
+        loop {
+            jobs::check_cancelled()?;
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    } else {
+        lock.lock()?;
+    }
     let session = room.read_session(agent)?;
     let started = Instant::now();
     let mut turn = run(session.as_deref())?;
+    if jobs::active() {
+        jobs::check_cancelled()?;
+    }
     turn.seconds = started.elapsed().as_secs_f64();
     room.set_session(agent, &turn.session_id)?;
     room.log_cost(CostEntry {
@@ -165,10 +181,22 @@ impl Output {
 
 const ERROR_LINES: usize = 20;
 
+#[derive(Debug)]
+pub struct CallTimeout(Duration);
+
+impl std::fmt::Display for CallTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CLI timed out after {} seconds", self.0.as_secs_f64())
+    }
+}
+
+impl std::error::Error for CallTimeout {}
+
 enum Message {
     Line(Vec<u8>),
     StdoutDone(std::io::Result<()>),
-    StderrDone(std::io::Result<Vec<u8>>),
+    Stderr(Vec<u8>),
+    StderrDone(std::io::Result<()>),
 }
 
 pub(crate) fn spawn(
@@ -192,6 +220,9 @@ pub(crate) fn spawn_checked(
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    if jobs::active() {
+        jobs::check_cancelled()?;
     }
     let mut child = cmd.spawn().context("could not start CLI")?;
     let started = Instant::now();
@@ -221,24 +252,45 @@ pub(crate) fn spawn_checked(
             let _ = send.send(Message::StdoutDone(Ok(())));
         })?;
         thread::Builder::new().spawn(move || {
-            let mut bytes = Vec::new();
-            let result = stderr.read_to_end(&mut bytes).map(|_| bytes);
-            let _ = send_err.send(Message::StderrDone(result));
+            let mut buffer = [0; 8192];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(size) => {
+                        if send_err
+                            .send(Message::Stderr(buffer[..size].to_vec()))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = send_err.send(Message::StderrDone(Err(error)));
+                        return;
+                    }
+                }
+            }
+            let _ = send_err.send(Message::StderrDone(Ok(())));
         })?;
 
         let mut stdout = Vec::new();
         let mut stdout_done = false;
-        let mut stderr = None;
+        let mut stderr = Vec::new();
+        let mut stderr_done = false;
+        let log_output = jobs::active();
         while started.elapsed() < timeout {
+            if log_output {
+                jobs::check_cancelled()?;
+            }
             check()?;
             if stdout_done
-                && stderr.is_some()
+                && stderr_done
                 && let Some(status) = child.try_wait()?
             {
                 return Ok(Output {
                     status,
                     stdout,
-                    stderr: stderr.take().unwrap_or_default(),
+                    stderr,
                 });
             }
             let wait = timeout
@@ -246,6 +298,9 @@ pub(crate) fn spawn_checked(
                 .min(Duration::from_millis(20));
             match recv.recv_timeout(wait) {
                 Ok(Message::Line(line)) => {
+                    if log_output {
+                        jobs::output(&line)?;
+                    }
                     on_line(&line)?;
                     stdout.extend(line);
                 }
@@ -253,12 +308,21 @@ pub(crate) fn spawn_checked(
                     result?;
                     stdout_done = true;
                 }
-                Ok(Message::StderrDone(result)) => stderr = Some(result?),
+                Ok(Message::Stderr(bytes)) => {
+                    if log_output {
+                        jobs::output(&bytes)?;
+                    }
+                    stderr.extend(bytes);
+                }
+                Ok(Message::StderrDone(result)) => {
+                    result?;
+                    stderr_done = true;
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(wait),
             }
         }
-        bail!("CLI timed out after {} seconds", timeout.as_secs_f64());
+        Err(CallTimeout(timeout).into())
     })();
     if result.is_err() {
         terminate(&mut child);
