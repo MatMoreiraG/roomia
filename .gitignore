@@ -37,3 +37,4 @@ bench/**/__pycache__/
 **/TASK*.md
 spikes/PROMPT.md
 spikes/run-overnight.sh
+codex-out*.txt

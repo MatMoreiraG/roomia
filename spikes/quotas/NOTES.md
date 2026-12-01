@@ -1,26 +1,16 @@
 # Quota reader spike
 
-- Codex scans session rollouts by descending mtime and takes the last nested
-  rate-limit object from the first matching file. Age comes from its event.
-  An elapsed reset makes that window exact-but-stale and flags the displayed 0%.
-- Claude reads the last rate-limit event across supplied files in argument
-  order, or uses the probe cache by default. Utilization is a fraction.
-  Age comes from written_at, with file mtime as a fallback. An elapsed
-  reset marks the saved reading exact-but-stale. The live probe was left unrun.
-- AGY totals token counters in a seven-day window aligned to the known UTC
-  reset anchor. Missing timestamps use file mtime. Age is measured from the
-  latest counted record. Both percentages are estimates. If input includes
-  cache reads, the second estimate subtracts them. If input already excludes
-  them, use the main estimate. The real exhaustion signal is the AGY 429
-  “Individual quota reached” error with its reset countdown.
-- Malformed lines and unreadable files are skipped. Missing data is flagged.
-  AGY totals can undercount missing transcripts. The Claude probe reports
-  launch, timeout, missing-event, or cache-write failures.
+Codex checks rollouts newest by mtime and takes the last nested rate-limit object in the first match. Age comes from the event. An elapsed reset shows 0% and marks the exact value stale.
 
-## Default table
+Claude takes the last rate-limit event across files in argument order, or reads the probe cache. Utilization is a fraction. Age uses `written_at` or file mtime. Elapsed resets mark the reading stale. The live probe was left unrun here. It reports launch, timeout, missing-event and cache-write failures.
 
-Used and remaining percentages in window order, followed by AGY's cache
-read count and alternate used percentage. Claude's cache had no reading.
+agy counts tokens in a seven-day window aligned to the UTC reset anchor. Missing timestamps use mtime. Age comes from the latest counted record. Both percentages are estimates. The second subtracts cache reads and only applies if input includes them. A 429 "Individual quota reached" gives exhaustion and a reset countdown.
+
+Malformed lines and unreadable files are skipped. Missing data is flagged. Missing agy transcripts can lower the total.
+
+## Sample output
+
+Used and remaining percentages by window, then agy's cache read count and alternate estimate. The Claude cache was empty.
 
 ```text
 16.00 84.00
@@ -28,9 +18,8 @@ read count and alternate used percentage. Claude's cache had no reading.
 96.90 3.10 833462 51.89
 ```
 
-## Codex JSON and Claude file
+Codex JSON sample, then Claude file sample. Columns are used, remaining and reset epoch. Claude adds raw utilization.
 
-Codex used, remaining, reset epoch. Claude used, remaining, reset epoch, raw.
 ```text
 16.0 84.0 1796117390
 3.0 97.0 1796704190

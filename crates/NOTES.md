@@ -1,7 +1,6 @@
-# Phase 1 core
+# Core notes
 
-Run from the repo root with Cargo. For builds that keep compiler output under the allowed paths, set
-`CARGO_TARGET_DIR=crates/roomia-core/target`.
+Run from the repo root. Set `CARGO_TARGET_DIR=crates/roomia-core/target` to keep build output there.
 
 ```sh
 cargo run -- init
@@ -12,78 +11,43 @@ cargo run -- call codex "Review the board" --model MODEL --timeout 600
 cargo run -- open codex
 ```
 
-Use `--room DIR` to select the room directory. It defaults to `./room`. Headless commands run in that directory
-with stdin closed. Each adapter locks its room session for the duration of a call. The room replaces the
-session map atomically under a separate lock and serializes cost and minutes appends. Cost entries record the
-requested model when supplied. The leader owns the minutes.
+`--room DIR` defaults to `./room`. Headless commands run there with stdin closed and hold the adapter's session lock. A separate lock protects atomic session-map replacement. Cost and minutes appends are serialized. Costs include the requested model when supplied. The leader owns the minutes.
 
-Quota percentages show usage. Codex searches rollout files newest by modification time and takes the final
-rate-limit record from the first matching file. Claude and agy share account-wide observations across rooms
-through `$XDG_CACHE_HOME/roomia` (with `~/.cache/roomia` as the fallback). Each reader compares the shared and
-legacy room records by observation time and prefers the shared record on ties. Legacy Claude records can use
-`written_at`. File modification time is used when a file has no explicit observation time. Expired Claude
-windows show zero usage, as with Codex. agy estimates weekly usage from the reported input and output counts
-using the spike's rates and weekly anchor. An active 429 in the newest agy record overrides the estimate.
-No quota reader launches a provider.
+Quota percentages show usage. Codex takes the final rate-limit record from the newest matching rollout by mtime. Claude and agy limits belong to the account, not the room, so their last readings live in `$XDG_CACHE_HOME/roomia` (or `~/.cache/roomia`). Older rooms kept a copy inside the room; whichever reading is newer wins. Expired Claude and Codex windows show zero. agy estimates weekly use from input/output counts, the spike's rates and the weekly anchor. An active 429 in the newest record overrides the estimate. Readers and synthetic tests launch no provider CLIs.
 
-Codex uses the exec transport. The app-server, UI, and PTY lifecycle are deferred. The open command
-prints a shell command for use from the room directory. Linux foreground lookup and group signaling are available
-through the platform trait. Tests use synthetic data and don't launch provider CLIs.
+Codex uses exec. The app-server, UI and PTY lifecycle are deferred. `open` prints a command to run from the room. The platform trait provides Linux foreground lookup and group signaling.
 
 ## Routing
 
-Edit `routing.toml` in the room to set each adapter's tiers, enabled flag, and weight. Initialization
-writes a commented template and preserves edits. Existing rooms can use built-in defaults until the
-file is created. The parser supports the template's adapter tables, comments, booleans, decimal
-weights, and quoted tier arrays, including multiline arrays and trailing commas.
+Init writes a commented `routing.toml` and preserves edits. Rooms without it use built-in defaults. Adapter tables support comments, enabled booleans, decimal weights and quoted tier arrays, including multiline arrays and trailing commas.
 
-Routing ranks installed, enabled adapters that match the requested or inferred tier. It uses the
-high end of each quota range, skips adapters with at least 90% used in the 5-hour window or 95%
-weekly, and sorts by descending weight, then descending weekly headroom per remaining day. When
-weekly usage is known but the reset is missing, routing assumes seven days. Unknown weekly usage
-gets unlimited headroom, represented by null in the MCP ranking. Complete ties sort by agent name.
+Routing only looks at installed, enabled adapters that take the task's tier (given, or guessed from the task text). It skips anything at 90% of its 5 h window or 95% of the week, reading ranges by their high end, then sorts by weight and, for equal weights, by how much weekly quota is left per remaining day. If usage is known but the reset time isn't, it assumes seven days. With no reading at all, free and local models count as unlimited and paid ones go to the end of the list, since an unread quota could be nearly gone (headroom is null in MCP).
 
-`roomia route` and MCP `route` only report a decision. `roomia call auto` calls the first pick.
-MCP auto calls retry the next ranked adapter after a junior call error, with at most two attempts.
-Senior auto calls make one attempt. Auto failures are recorded in the minutes. An explicitly
-requested MCP model is passed unchanged to each attempted adapter.
+`roomia route` and MCP `route` report the pick. `roomia call auto` calls the first. Over MCP, a failed junior call on `auto` is retried once with the next candidate; senior calls aren't retried. Failures are written to the minutes, and an explicit `model` is passed unchanged to every attempt.
 
-## MCP server
+## MCP
 
-Initialize the room with `roomia --room <dir> init`, then configure the leader to launch
-`roomia --room <dir> mcp`. Use absolute paths in client configurations. The server speaks
-newline-delimited JSON-RPC over stdio and negotiates the initialize-based MCP revisions
-`2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`.
+Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with absolute paths. Stdio uses newline-delimited JSON-RPC. Supported revisions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`, negotiated at initialize.
 
-- `room_status {n?}` reads the board, last `n` minutes entries in chronological order (default 20),
-  installed adapters on PATH, stored session IDs, and quotas.
-- `route {task, tier?}` returns the chosen agent, reason, and ranked candidates.
-- `call_agent {task, agent?, tier?, model?}` runs a headless turn in the agent's persistent session, returns the
-  reply, session ID, token counts, and elapsed seconds, and appends a summary to the minutes.
-  Omitting `agent` or passing `"auto"` uses routing. Named calls retain their quota guard, which
-  refuses a 5-hour or weekly reading of at least 95% exact or a range starting at 95% or higher.
-- `quota {agent?}` returns the CLI's quota readings with reset timestamps and age in seconds.
-  Omit `agent` to read all adapters. This tool and `room_status` use `used_percent` for exact
-  readings and `used_percent_low` and `used_percent_high` for ranges, with values from 0 to 100.
-- `append_minutes {author, text}` records a decision under a single-line author name.
-- `write_board {text}` replaces the board.
-- `open_command {agent}` returns a shell command to run from the room directory.
+- `room_status {n?}` returns the board, last `n` minutes entries in order (default 20), adapters on PATH, stored session IDs and quotas.
+- `route {task, tier?}` returns the pick, reason and ranking.
+- `call_agent {task, agent?, tier?, model?}` returns reply, session ID, tokens and elapsed seconds, and appends a minutes summary. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
+- `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
+- `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run from the room.
 
-The supported agent names are `codex`, `claude`, `agy`, `opencode` and `local`. Data results are JSON in MCP text
-content. Commands and errors are plain text. `call_agent` can run for minutes and uses the adapter's
-600-second process timeout. Allow extra time in the leader's MCP tool timeout for room operations
-and any wait for the agent's session lock.
+Names are `codex`, `claude`, `agy`, `opencode` and `local`. Data is JSON inside MCP text content. Commands and errors are plain text. Allow more than the 600 s adapter timeout for room operations and lock waits.
 
-**Claude Code**
+### Claude Code
 
 ```sh
 claude mcp add roomia -- <abs path>/roomia --room <dir> mcp
 ```
 
-Replace the placeholders and quote paths containing spaces. Set `MCP_TOOL_TIMEOUT=660000` in the
-leader's environment to allow 11 minutes. [Claude Code environment variables](https://code.claude.com/docs/en/env-vars)
+Replace placeholders and quote paths with spaces. Set `MCP_TOOL_TIMEOUT=660000` for 11 min. [Environment variables](https://code.claude.com/docs/en/env-vars)
 
-**Codex** in `~/.codex/config.toml`
+### Codex
+
+In `~/.codex/config.toml`, set the timeout in seconds.
 
 ```toml
 [mcp_servers.roomia]
@@ -92,9 +56,11 @@ args = ["--room", "/absolute/path/to/room", "mcp"]
 tool_timeout_sec = 660
 ```
 
-`tool_timeout_sec` is in seconds. [Codex MCP configuration](https://developers.openai.com/codex/mcp)
+[Codex MCP configuration](https://developers.openai.com/codex/mcp)
 
-**Gemini CLI** in `~/.gemini/settings.json`
+### Gemini CLI and Antigravity
+
+In `~/.gemini/settings.json`, set `timeout` in milliseconds.
 
 ```json
 {
@@ -108,64 +74,23 @@ tool_timeout_sec = 660
 }
 ```
 
-Gemini CLI uses `timeout` in milliseconds. [Gemini CLI configuration](https://geminicli.com/docs/reference/configuration/#mcpservers)
+For agy, use the same structure in `~/.gemini/config/mcp_config.json` or `<workspace>/.agents/mcp_config.json` with `"timeoutSeconds": 660`. [Gemini CLI configuration](https://geminicli.com/docs/reference/configuration/#mcpservers), [Antigravity MCP configuration](https://antigravity.google/docs/mcp#antigravity-cli)
 
-For Antigravity CLI (`agy`), use the same `mcpServers` structure in
-`~/.gemini/config/mcp_config.json` or `<workspace>/.agents/mcp_config.json`, with
-`"timeoutSeconds": 660` as the timeout setting. [Antigravity MCP configuration](https://antigravity.google/docs/mcp#antigravity-cli)
+On 2026-12-01, `codex exec -m gpt-6-luna` with `-c mcp_servers.roomia.*` ran `room_status`, `call_agent` and `append_minutes` in 29 s. The worker wrote `deliverables/hello.md` and both minutes entries landed. Headless Codex needs `mcp_servers.roomia.default_tools_approval_mode="approve"` (options `auto`, `prompt`, `writes`, `approve`) to avoid "MCP tool call requires approval, but approval policy is never". Set `tool_timeout_sec` for slow calls.
 
-TODO: Add Claude adapter awareness of background sessions before resuming a session headlessly.
+`claude -p --mcp-config … --allowedTools mcp__roomia__room_status mcp__roomia__quota` read both successfully. Claude still needs to check for a background session before headless resume.
 
-## Live test (2026-12-01, by the leader)
-- **Codex as leader** (`codex exec -m gpt-6-luna`, server passed with `-c mcp_servers.roomia.*`): room_status →
-  call_agent (codex worker, luna) → append_minutes, all completed in 29 s; the worker wrote
-  `deliverables/hello.md`, minutes got both entries. Headless Codex needs
-  `mcp_servers.roomia.default_tools_approval_mode="approve"` (values: auto, prompt, writes, approve), otherwise:
-  "MCP tool call requires approval, but approval policy is never". Also set `tool_timeout_sec` (call_agent is slow).
-- **Claude as leader** (`claude -p --mcp-config … --allowedTools mcp__roomia__room_status mcp__roomia__quota`):
-  read the room and quotas correctly.
+## OpenCode
 
-## OpenCode adapter (free models)
+The v1 and v2 benchmarks support routing well-specified junior work to free models (`bench/RESULTS.md`). Run `opencode run --standalone --format json [--session ID] [--model provider/model]` with the room as `PWD`. Join `text` events and sum `step_finish` tokens, counting reasoning as output. An `error` event fails the call. Quota shows plan "free". In the 2026-12-01 test, `opencode/deepseek-v4.1-flash-free` recalled a word across two ~5 s calls and logged cache reads.
 
-Added after the benchmark showed free models pass well-specified tasks (bench/RESULTS.md, suites v1 and v2), so the
-leader can route junior work there and save paid quotas. `opencode run --standalone --format json [--session ID]
-[--model provider/model]`; the room dir is also passed as `PWD` because OpenCode reads its project dir from `$PWD`.
-Text = all `text` events joined; usage = sum of `step_finish` tokens (reasoning counted as output); an `error` event
-becomes the call error. No quota to read: shown as plan "free". Every headless call merges `permission.external_directory = "deny"` into `OPENCODE_CONFIG_CONTENT`. This denies access through OpenCode file tools. Bubblewrap also restricts direct filesystem writes by shell tools.
-Live test 2026-12-01 with `opencode/deepseek-v4.1-flash-free`: two calls kept the same session (it recalled a word
-from the first), ~5 s each, costs logged with cache reads.
+Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. The host is read-only. Device, process and temp filesystems are private and network access stays on. The room and standard OpenCode data, cache, state and existing config directories are writable. Setup creates missing data, cache and state dirs and a default routing file for older rooms. It rejects symlinks in these paths. Custom XDG locations outside the mounts stay read-only. The routing file is read-only inside the sandbox. The live test rejected a shell write to `~/.cache/...` and allowed one in `deliverables/`.
 
-### OpenCode worker sandbox
+Set `sandbox` under `[opencode]` in `routing.toml` to `"off"`, `"best-effort"` (fall back if setup fails) or `"required"` (fail closed). A failed call is never retried unsandboxed. All modes merge `permission.external_directory = "deny"` into `OPENCODE_CONFIG_CONTENT` for OpenCode file tools. `roomia open opencode` is interactive. Other adapters use their own permissions. Consider this wrapper for agy if it lacks one.
 
-Linux headless OpenCode calls require `/usr/bin/bwrap` with working user namespaces by default.
-Bubblewrap mounts the host filesystem read-only, provides private device, process and temporary
-filesystems, and keeps network access. The room and OpenCode's standard data, cache and state
-directories are writable. The routing file is mounted read-only inside the sandbox so the
-worker cannot change its sandbox mode. The adapter creates the default routing file in older
-rooms that lack it and creates missing data, cache and state directories.
-The standard config directory is writable when present. Symlinks within these OpenCode paths are
-rejected during setup. Custom XDG locations outside the writable mounts remain read-only.
+## Local and backlog
 
-Set `sandbox = "off"` under `[opencode]` in the room's `routing.toml` to disable bubblewrap.
-Use `sandbox = "best-effort"` to allow an unsandboxed call when the setup probe fails, or
-`sandbox = "required"` to fail closed. A failed worker call is never rerun without the sandbox.
-The OpenCode permission setting applies in all three modes. The sandbox applies to headless workers.
-The interactive command printed by `roomia open opencode` is intended for the human operator.
-Codex, Claude and agy keep their existing permission systems. Apply the wrapper to agy later if
-it turns out to have no sandbox of its own.
-Live check 2026-12-01 (deepseek-v4.1-flash-free through `roomia call opencode`): a shell write to `~/.cache/...`
-failed with "read-only file system"; a write to `deliverables/` inside the room succeeded.
-
-## Local adapter and backlog worker
-
-`roomia call local` uses OpenCode with the default model `local/local`, the same headless sandbox
-settings, and a separate `local` session key. It checks `llm-local ok`, probes
-`http://127.0.0.1:8085/health`, and runs `llm-local start` when the server is unhealthy.
-Override the executable with `ROOMIA_LOCAL_CTL` or `Config::local_ctl`. During a headless local
-call the adapter rechecks the gate about once per second. If the gate closes it kills the
-OpenCode process group and asks the helper to stop the server. The helper manages the server
-between calls. Routing gives local unlimited headroom, skips it when the gate is closed, and
-defaults to junior weight 2. OpenCode remains at weight 3.
+`roomia call local` uses OpenCode's sandbox, model `local/local` and a separate `local` session. It checks `llm-local ok` and `http://127.0.0.1:8085/health` before running `llm-local start` if unhealthy. Override the helper with `ROOMIA_LOCAL_CTL` or `Config::local_ctl`. The helper manages the server between calls. During calls the adapter checks the gate about once per second. If it closes, the adapter kills the OpenCode process group and asks the helper to stop the server. Routing skips local when gated and gives it unlimited headroom with junior weight 2 (OpenCode is 3).
 
 ```sh
 roomia backlog add "Review completed deliverables" --repeat
@@ -173,17 +98,8 @@ roomia backlog add "Format the board" --agent auto --verify 'test -s board.md'
 roomia worker --max-hours 4
 ```
 
-The worker processes regular `backlog/*.md` files in ascending filename order. Put any
-`agent:`, `verify:`, and `repeat:` headers before a blank line. Files without headers default
-to local. `backlog add` supplies timestamped names. Repeats get a fresh timestamp and keep a
-stable log file, including when manually named queue entries require an extra sort prefix.
-Verification runs in the room with `/bin/sh`, the worker's permissions, and a ten-minute timeout.
-A task succeeds when its agent succeeds and any verification exits zero. The outcome includes
-the last 40 lines of combined verification output. Each completed run adds a dated minutes
-entry and writes the same summary to stderr.
+The worker holds an exclusive room lock and processes regular `backlog/*.md` files by ascending filename. Put `agent:`, `verify:` and `repeat:` headers before a blank line. No headers defaults to local. `backlog add` timestamps names. Repeats get a fresh timestamp and keep a stable log, even when manual names need a sort prefix.
 
-The worker holds an exclusive room lock until exit. Empty queues and local tasks waiting for
-power are checked again every 60 seconds. `--once` runs at most one task, exits on an empty
-queue, and waits if the next task needs local power. `--max-hours` limits when new tasks can
-start. On Linux, SIGINT and SIGTERM stop further work and let an in-flight task finish and
-record its outcome. Agent and verification subprocess timeouts kill their process groups.
+Verification runs under the worker's permissions in the room with `/bin/sh` and a ten-minute timeout. Success requires agent success and any verification to exit zero. Keep the last 40 combined output lines. Each run writes a dated minutes summary and the same summary to stderr.
+
+Empty queues and local power waits recheck every 60 s. `--once` runs at most one task, exits on an empty queue and waits if the next task needs local power. `--max-hours` limits new starts. On Linux, SIGINT and SIGTERM let the current task finish and record its outcome before exit. Agent and verification timeouts kill the process group.
