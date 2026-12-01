@@ -31,3 +31,4 @@ crates/**/codex-out*.txt
 crates/codex-out*.txt
 bench/codex-out*.txt
 bench/results/
+bench/**/__pycache__/
