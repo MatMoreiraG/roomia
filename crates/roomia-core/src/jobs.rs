@@ -22,7 +22,7 @@ use crate::{
     adapter::{Config, Effort},
     adapters::{agy, claude, codex, opencode},
     call_policy::DEFAULT_PROGRESS_CHARS,
-    room::{Room, atomic_write},
+    room::{Room, atomic_write, warn_corrupt},
 };
 
 const RECENT: usize = 20;
@@ -58,6 +58,8 @@ impl Status {
 struct Job {
     id: String,
     agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
     model: Option<String>,
     effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +80,8 @@ struct Job {
     session_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     changes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    violation: Option<String>,
     error: Option<String>,
     #[serde(default)]
     birth: Option<u64>,
@@ -94,6 +98,7 @@ impl Job {
         Self {
             id,
             agent: agent.into(),
+            role: config.role.clone(),
             model: config.effective_model(agent),
             effort: config.effort,
             estimate: config.estimate,
@@ -108,6 +113,7 @@ impl Job {
             session: None,
             session_at: None,
             changes: None,
+            violation: None,
             error: None,
             birth: process_birth(pid),
             handoff: false,
@@ -137,6 +143,7 @@ struct PollSnapshot {
 pub struct JobSummary {
     pub id: String,
     pub agent: String,
+    pub role: Option<String>,
     pub status: Status,
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
@@ -163,8 +170,26 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
             entry.path().extension().is_some_and(|ext| ext == "json")
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
-        .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let read = || -> Result<JobSummary> {
+                let job: JobSummary = serde_json::from_slice(&fs::read(&path)?)?;
+                ensure!(
+                    path.file_stem() == Some(OsStr::new(&job.id)),
+                    "job record does not match filename"
+                );
+                Ok(job)
+            };
+            match read() {
+                Ok(job) => Some(job),
+                Err(_) => {
+                    warn_corrupt(&path, None, "invalid or unreadable job record");
+                    None
+                }
+            }
+        })
         .filter_map(|mut job: JobSummary| {
+            job.role = job.role.filter(|role| crate::roles::valid_name(role));
             let valid = !job.id.is_empty()
                 && job
                     .id
@@ -226,6 +251,10 @@ impl Jobs {
 
     fn read(&self, id: &str) -> Result<Job> {
         let path = self.path(id, "json")?;
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "job record must be a regular file"
+        );
         let job: Job =
             serde_json::from_slice(&fs::read(&path).with_context(|| format!("reading job {id}"))?)?;
         ensure!(job.id == id, "job record does not match {id}");
@@ -259,11 +288,28 @@ impl Jobs {
         Ok(ids)
     }
 
+    fn scanned(&self, id: &str) -> Option<Job> {
+        match self.read(id) {
+            Ok(job) => Some(job),
+            Err(_) => {
+                warn_corrupt(
+                    &self.0.join(format!("{id}.json")),
+                    None,
+                    "invalid or unreadable job record",
+                );
+                None
+            }
+        }
+    }
+
     fn resolve(&self, prefix: &str) -> Result<String> {
-        if self.path(prefix, "json")?.try_exists()? {
+        if self.path(prefix, "json")?.try_exists()? && self.scanned(prefix).is_some() {
             return Ok(prefix.into());
         }
-        let mut matches = self.ids()?.into_iter().filter(|id| id.starts_with(prefix));
+        let mut matches = self
+            .ids()?
+            .into_iter()
+            .filter(|id| id != prefix && id.starts_with(prefix) && self.scanned(id).is_some());
         let id = matches
             .next()
             .with_context(|| format!("no job matches {prefix}"))?;
@@ -311,6 +357,7 @@ impl Jobs {
         self.save(&Job {
             id,
             agent: "agy".into(),
+            role: None,
             model: None,
             effort: None,
             estimate: None,
@@ -325,6 +372,7 @@ impl Jobs {
             session: None,
             session_at: None,
             changes: None,
+            violation: None,
             error: None,
             birth: None,
             handoff: true,
@@ -368,7 +416,7 @@ impl Jobs {
         });
         result?;
         Ok(
-            json!({"id": job.id, "status": job.status, "agent": job.agent, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
+            json!({"id": job.id, "status": job.status, "agent": job.agent, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
         )
     }
 
@@ -417,8 +465,10 @@ impl Jobs {
             (id, log)
         };
         let run = with_output(&id, log, false, || execute(&id));
-        self.finish(&id, run.as_ref().map(job_result))?;
-        run
+        let finish = self.finish(&id, run.as_ref().map(job_result));
+        let result = run?;
+        finish?;
+        Ok(result)
     }
 
     fn finish(&self, id: &str, run: Result<Value, &anyhow::Error>) -> Result<()> {
@@ -451,7 +501,8 @@ impl Jobs {
                 job.status = Status::Done;
             }
             Err(error) => {
-                job.status = if error.is::<crate::adapter::CallTimeout>() {
+                job.status = if job.violation.is_none() && error.is::<crate::adapter::CallTimeout>()
+                {
                     Status::Timeout
                 } else {
                     Status::Failed
@@ -485,7 +536,9 @@ impl Jobs {
     pub(crate) fn latest_session(&self, agent: &str) -> Result<Option<(DateTime<Utc>, String)>> {
         let mut latest = None;
         for id in self.ids()? {
-            let job = self.read(&id)?;
+            let Some(job) = self.scanned(&id) else {
+                continue;
+            };
             if job.agent == agent
                 && let Some(session) = job.session
             {
@@ -501,23 +554,29 @@ impl Jobs {
     pub(crate) fn record_call(
         &self,
         id: &str,
-        session: &str,
-        reply: Option<&str>,
+        session: Option<&str>,
         changes: Option<String>,
+        violation: Option<String>,
     ) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        job.session = Some(session.into());
-        job.session_at = Some(Utc::now());
-        if let Some(text) = reply {
-            atomic_write(&self.path(id, "md")?, text.as_bytes())?;
+        if let Some(session) = session {
+            job.session = Some(session.into());
+            job.session_at = Some(Utc::now());
         }
         job.changes = changes;
+        job.violation = violation;
         self.save(&job)
     }
 
+    pub(crate) fn save_reply(&self, id: &str, text: &str) -> Result<()> {
+        atomic_write(&self.path(id, "md")?, text.as_bytes())
+    }
+
     pub(crate) fn previous_task(&self, id: &str, agent: &str, session: &str) -> Result<String> {
-        let job = self.read(id)?;
+        let Some(job) = self.scanned(id) else {
+            return Ok("Previous task and reply are unavailable.".into());
+        };
         let same_session = job.agent == agent && job.session.as_deref() == Some(session);
         let reply = if same_session {
             match fs::read_to_string(self.path(id, "md")?) {
@@ -556,12 +615,15 @@ impl Jobs {
             job.session_at = None;
         }
         job.agent = agent.into();
+        job.role.clone_from(&config.role);
         job.model = config.effective_model(agent);
         job.effort = config.effort;
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
         job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
-        self.save(&job)
+        self.save(&job)?;
+        update_cli(|cli| *cli = CliProgress::default());
+        Ok(())
     }
 
     fn handoff_result(&self, id: &str) -> PathBuf {
@@ -615,8 +677,8 @@ impl Jobs {
             let mut jobs = self
                 .ids()?
                 .iter()
-                .map(|id| self.read(id))
-                .collect::<Result<Vec<_>>>()?;
+                .filter_map(|id| self.scanned(id))
+                .collect::<Vec<_>>();
             jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.started));
             jobs.truncate(RECENT);
             for job in &mut jobs {
@@ -764,9 +826,8 @@ impl Jobs {
             json!({"text": text, "events": 0, "text_events": 0})
         } else {
             let path = self.path(&job.id, "log")?;
-            let reply = (job.status == Status::Done)
-                .then(|| self.path(&job.id, "md"))
-                .transpose()?;
+            let path_to_reply = self.path(&job.id, "md")?;
+            let reply = path_to_reply.is_file().then_some(path_to_reply);
             progress(&path, reply.as_deref(), progress_chars)?
         };
         Ok(json!({
@@ -776,7 +837,7 @@ impl Jobs {
             "hard_timeout_seconds": job.hard_timeout_seconds,
             "session": job.session, "error": job.error, "elapsed": elapsed,
             "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
-            "progress": progress,
+            "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
         }))
     }
 }
@@ -911,6 +972,61 @@ struct JobOutput {
     id: String,
     log: File,
     cancellable: bool,
+    cli: CliProgress,
+    log_error: Option<io::Error>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CliProgress {
+    pub spawned: bool,
+    pub succeeded: bool,
+    pub replied: bool,
+    pub retry_safe: bool,
+}
+
+pub(crate) fn update_cli(update: impl FnOnce(&mut CliProgress)) {
+    OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output {
+            update(&mut output.cli);
+        }
+    });
+}
+
+pub(crate) fn cli_progress() -> CliProgress {
+    OUTPUT.with_borrow(|output| {
+        output
+            .as_ref()
+            .map_or_else(CliProgress::default, |output| output.cli)
+    })
+}
+
+pub fn fallback_allowed() -> bool {
+    cli_progress().retry_safe
+}
+
+pub(crate) fn take_log_error() -> Result<()> {
+    OUTPUT.with_borrow_mut(|output| {
+        match output.as_mut().and_then(|output| output.log_error.take()) {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    })
+}
+
+pub(crate) fn observe_cli_output(line: &[u8]) {
+    let has_text = match serde_json::from_slice::<Value>(line) {
+        Ok(event) => claude::result_text(&event)
+            .or_else(|| codex::event_text(&event))
+            .or_else(|| opencode::event_text(&event))
+            .or_else(|| agy::event_text(&event))
+            .into_iter()
+            .chain(claude::assistant_text(&event))
+            .any(|text| !text.trim().is_empty()),
+        Err(_) => line.iter().any(|byte| !byte.is_ascii_whitespace()),
+    };
+    if has_text {
+        update_cli(|cli| cli.replied = true);
+    }
 }
 
 fn job_seed() -> u32 {
@@ -922,6 +1038,8 @@ fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> 
         id: id.into(),
         log,
         cancellable,
+        cli: CliProgress::default(),
+        log_error: None,
     }));
     let result = run();
     OUTPUT.set(None);
@@ -940,13 +1058,15 @@ pub(crate) fn cancellable() -> bool {
     OUTPUT.with_borrow(|current| current.as_ref().is_some_and(|job| job.cancellable))
 }
 
-pub(crate) fn output(bytes: &[u8]) -> Result<()> {
+pub(crate) fn output(bytes: &[u8]) {
     OUTPUT.with_borrow_mut(|output| {
-        if let Some(file) = output {
-            file.log.write_all(bytes)?;
+        if let Some(output) = output
+            && output.log_error.is_none()
+            && let Err(error) = output.log.write_all(bytes)
+        {
+            output.log_error = Some(error);
         }
-        Ok(())
-    })
+    });
 }
 
 pub fn check_cancelled() -> Result<()> {
@@ -959,7 +1079,7 @@ pub fn check_cancelled() -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn process_birth(pid: u32) -> Option<u64> {
+pub(crate) fn process_birth(pid: u32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
     if matches!(fields.next()?, "Z" | "X") {
@@ -969,7 +1089,7 @@ fn process_birth(pid: u32) -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn process_birth(_pid: u32) -> Option<u64> {
+pub(crate) fn process_birth(_pid: u32) -> Option<u64> {
     None
 }
 
@@ -1028,6 +1148,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scans_skip_corrupt_job_records_and_prefixes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let config = Config::default();
+        let mut job = Job::running("abcde".into(), "codex", &config, "fixture", process::id());
+        job.session = Some("session".into());
+        jobs.save(&job)?;
+        fs::write(jobs.path("abc", "json")?, "broken")?;
+        fs::write(jobs.path("abcf", "json")?, "{garbage")?;
+        assert_eq!(jobs.status(None)?["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(statusline_jobs(room.path()).len(), 1);
+        assert_eq!(jobs.latest_session("codex")?.unwrap().1, "session");
+        assert_eq!(jobs.session_job("abc", None)?.session, "session");
+        assert!(jobs.session_job("abcf", None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn resolves_replaced_executable_or_searches_path() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let replacement = dir.path().join("installed-roomia");
@@ -1060,9 +1200,18 @@ mod tests {
         let (id, _log) = jobs.reserve_id(0)?;
         assert_eq!(id, "00002");
 
-        fs::write(jobs.path("j7f3k", "json")?, "")?;
+        let save = |id: &str| {
+            jobs.save(&Job::running(
+                id.into(),
+                "codex",
+                &Config::default(),
+                "fixture",
+                process::id(),
+            ))
+        };
+        save("j7f3k")?;
         assert_eq!(jobs.resolve("j7f")?, "j7f3k");
-        fs::write(jobs.path("j7f4k", "json")?, "")?;
+        save("j7f4k")?;
         assert!(
             jobs.resolve("j7f")
                 .unwrap_err()

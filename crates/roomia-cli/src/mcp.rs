@@ -1,4 +1,12 @@
-use std::io::{BufRead, Write};
+use std::{
+    env,
+    io::{BufRead, Write},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -7,32 +15,105 @@ use roomia_core::{
     call_policy::{RoomPolicy, parse_duration},
     jobs::{JobPolls, Jobs},
     quota::{Quota, Reading},
+    roles,
     room::Room,
     route::{Settings, Tier},
+    trust, worker,
 };
 use serde_json::{Value, json};
 
-use crate::{Agent, calls, handoff, installed_agents, open_command, route_task};
+use crate::{
+    Agent, agent_roles, calls, can_delegate, handoff, human_command, installed_agents,
+    open_command, route_task, shell_quote,
+};
 
-const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+mod elicitation;
+use elicitation::Elicitation;
+
+const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 
-pub fn serve(room: &Room, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
-    let mut line = Vec::new();
-    let mut polls = JobPolls::default();
-    while input.read_until(b'\n', &mut line)? != 0 {
-        let response = match serde_json::from_slice(&line) {
-            Ok(request) => dispatch(room, request, &mut polls),
-            Err(_) => Some(rpc_error(&Value::Null, -32700, "Parse error")),
-        };
-        if let Some(response) = response {
-            serde_json::to_writer(&mut output, &response)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+#[derive(Default)]
+struct Connection {
+    polls: Mutex<JobPolls>,
+    elicitation: Elicitation,
+    asked_trust: Mutex<bool>,
+    sent_trust_notice: AtomicBool,
+}
+
+impl Connection {
+    fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {
+        if env::var_os("ROOMIA_ROLE").is_some() {
+            return None;
         }
-        line.clear();
+        self.elicitation.ask(message, write)
     }
+
+    fn ensure_trust(&self, room: &Room, write: &impl Fn(Option<Value>)) -> Result<bool> {
+        let mut asked = self.asked_trust.lock().unwrap();
+        if trust::is_trusted(room)? {
+            return Ok(true);
+        }
+        if !*asked {
+            *asked = true;
+            let workspace = room.workspace().canonicalize()?;
+            if self.ask(&trust::question(&workspace), write) == Some(true) {
+                trust::set(&workspace, true)?;
+                return trust::is_trusted(room);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) -> Result<()> {
+    let mut line = Vec::new();
+    let connection = Connection::default();
+    let writer = Mutex::new(Ok(output));
+    let write = |response: Option<Value>| {
+        if let Some(response) = response {
+            let mut writer = writer.lock().unwrap();
+            if let Ok(output) = writer.as_mut()
+                && let Err(error) = write_response(output, &response)
+            {
+                *writer = Err(error);
+            }
+        }
+    };
+    let read = thread::scope(|scope| -> Result<()> {
+        let read = (|| {
+            while input.read_until(b'\n', &mut line)? != 0 {
+                match serde_json::from_slice::<Value>(&line) {
+                    Ok(request) if request["method"] == "tools/call" => {
+                        let write = &write;
+                        let connection = &connection;
+                        scope.spawn(move || write(dispatch(room, request, connection, write)));
+                    }
+                    Ok(reply)
+                        if reply.get("method").is_none()
+                            && (reply.get("result").is_some() || reply.get("error").is_some()) =>
+                    {
+                        connection.elicitation.response(reply);
+                    }
+                    Ok(request) => write(dispatch(room, request, &connection, &write)),
+                    Err(_) => write(Some(rpc_error(&Value::Null, -32700, "Parse error"))),
+                }
+                line.clear();
+            }
+            Ok(())
+        })();
+        connection.elicitation.close();
+        read
+    });
+    read?;
+    writer.into_inner().unwrap().map(|_| ())
+}
+
+fn write_response(output: &mut impl Write, response: &Value) -> Result<()> {
+    serde_json::to_writer(&mut *output, response)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
     Ok(())
 }
 
@@ -40,7 +121,12 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn dispatch(room: &Room, request: Value, polls: &mut JobPolls) -> Option<Value> {
+fn dispatch(
+    room: &Room,
+    request: Value,
+    connection: &Connection,
+    write: &impl Fn(Option<Value>),
+) -> Option<Value> {
     let method = request["method"].as_str();
     let id = request.get("id");
     if request["jsonrpc"] != "2.0"
@@ -54,9 +140,12 @@ fn dispatch(room: &Room, request: Value, polls: &mut JobPolls) -> Option<Value> 
     let result = match method? {
         "initialize" => {
             let requested = params["protocolVersion"].as_str();
-            let version = requested.filter(|version| VERSIONS.contains(version));
+            let version = requested
+                .filter(|version| VERSIONS.contains(version))
+                .unwrap_or(VERSIONS[0]);
+            connection.elicitation.initialize(version, params);
             json!({
-                "protocolVersion": version.unwrap_or(VERSIONS[0]),
+                "protocolVersion": version,
                 "capabilities": {"tools": {}},
                 "instructions": INSTRUCTIONS,
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
@@ -66,7 +155,7 @@ fn dispatch(room: &Room, request: Value, polls: &mut JobPolls) -> Option<Value> 
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
-            let (text, is_error) = match call_tool(room, params, polls) {
+            let (text, is_error) = match call_tool(room, params, connection, write) {
                 Ok(Value::String(text)) => (text, false),
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (format!("{error:#}"), true),
@@ -104,8 +193,14 @@ fn tools() -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
             &["task"],
+        ),
+        tool(
+            "backlog_approve",
+            "Ask the user to approve the current contents of a queued backlog file. Use all for every currently queued file.",
+            json!({"file": string}),
+            &["file"],
         ),
         tool(
             "cost",
@@ -170,7 +265,12 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value> {
+fn call_tool(
+    room: &Room,
+    params: &Value,
+    connection: &Connection,
+    write: &impl Fn(Option<Value>),
+) -> Result<Value> {
     let name = params["name"].as_str().context("expected a tool name")?;
     let empty = json!({});
     let args = params.get("arguments").unwrap_or(&empty);
@@ -196,17 +296,27 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
                     .context("n must be a non-negative integer")?,
                 None => DEFAULT_MINUTES,
             };
+            connection.ensure_trust(room, write)?;
+            let mut permissions = agent_roles(room)?;
             let installed: Vec<_> = installed_agents(room.path()).map(Agent::name).collect();
-            Ok(json!({
+            let Value::Object(status) = json!({
                 "workspace": room.workspace(),
                 "board": room.read_board()?,
                 "minutes": room.recent_minutes(n)?,
                 "installed_agents": installed,
                 "sessions": room.sessions()?,
                 "quotas": quotas_json(room, Agent::ALL)
-            }))
+            }) else {
+                unreachable!()
+            };
+            permissions
+                .as_object_mut()
+                .expect("agent status is an object")
+                .extend(status);
+            Ok(permissions)
         }
         "call_agent" => {
+            can_delegate()?;
             let model = args
                 .get("model")
                 .map(|_| string("model").map(str::to_owned))
@@ -216,6 +326,10 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
                 .map(|_| string("effort")?.parse())
                 .transpose()?;
             let name = args.get("agent").map(|_| string("agent")).transpose()?;
+            let role = args
+                .get("role")
+                .map(|_| string("role").map(str::to_owned))
+                .transpose()?;
             let timeout = args
                 .get("timeout")
                 .map(|_| parse_duration(string("timeout")?))
@@ -241,12 +355,26 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
                         .context("continue must be a boolean or job ID")
                 })
                 .transpose()?;
-            calls::call(
+            if let (Some(name), Some(role)) = (name.filter(|name| *name != "auto"), role.as_deref())
+            {
+                let policy = roles::Policy::load(room)?;
+                let settings = Settings::load(room.path())?;
+                let rules = settings.agent_roles(Agent::parse(name)?.name(), &policy)?;
+                if rules.locked && !rules.allowed_roles.iter().any(|allowed| allowed == role) {
+                    bail!(
+                        "{name} role is locked; {role:?} is disallowed (allowed: {})",
+                        rules.allowed_roles.join(", ")
+                    );
+                }
+            }
+            let trusted = connection.ensure_trust(room, write)?;
+            let result = calls::call(
                 room,
                 name.unwrap_or("auto"),
                 string("task")?,
                 calls::Options {
                     model,
+                    role,
                     effort,
                     estimate,
                     tier: tier()?,
@@ -255,7 +383,41 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
                     mcp: true,
                     continuation,
                 },
-            )
+                |question| Ok(connection.ask(question, write)),
+            );
+            if trusted || connection.sent_trust_notice.swap(true, Ordering::Relaxed) {
+                return result;
+            }
+            let notice = trust::notice(room);
+            let mut result = result.with_context(|| notice.clone())?;
+            let permissions = agent_roles(room)?;
+            result["trust_notice"] = notice.into();
+            result["ignored_settings"] = permissions["ignored_settings"].clone();
+            Ok(result)
+        }
+        "backlog_approve" => {
+            human_command()?;
+            let file = string("file")?;
+            ensure!(
+                connection.ensure_trust(room, write)?,
+                "{}",
+                trust::notice(room)
+            );
+            let approved = worker::approve_with(room, file, |preview| {
+                let question = format!(
+                    "Approve these backlog tasks in {}?\n{preview}",
+                    room.workspace().display()
+                );
+                match connection.ask(&question, write) {
+                    Some(answer) => Ok(answer),
+                    None => bail!(
+                        "needs approval: run roomia --room {} backlog approve {}",
+                        shell_quote(&room.path().to_string_lossy()),
+                        shell_quote(file)
+                    ),
+                }
+            })?;
+            Ok(json!({"approved": approved}))
         }
         "cost" => {
             use crate::cost::{By, table};
@@ -271,11 +433,14 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
                 .unwrap_or(By::Job);
             Ok(table(room, since, by)?.into())
         }
-        "gemini_handoff" => Ok(json!(handoff::gemini(room, string("task")?)?)),
+        "gemini_handoff" => {
+            can_delegate()?;
+            Ok(json!(handoff::gemini(room, string("task")?)?))
+        }
         "job_status" => Jobs::new(room).poll_status(
             args.get("id").map(|_| string("id")).transpose()?,
             RoomPolicy::load(room.path())?.progress_chars,
-            polls,
+            &mut connection.polls.lock().unwrap(),
         ),
         "job_result" => Jobs::new(room).result(string("id")?),
         "job_cancel" => Jobs::new(room).cancel(string("id")?),
@@ -294,6 +459,11 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
             Ok(json!({"quotas": quotas_json(room, agents)}))
         }
         "append_minutes" => {
+            ensure!(
+                env::var_os("ROOMIA_ROLE").is_none()
+                    || env::var("ROOMIA_ROOM_WRITES").as_deref() == Ok("1"),
+                "the current role does not allow room writes"
+            );
             let author = string("author")?;
             ensure!(
                 !author.contains(['\r', '\n']),
@@ -303,6 +473,11 @@ fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value>
             Ok(json!({"ok": true}))
         }
         "write_board" => {
+            ensure!(
+                env::var_os("ROOMIA_ROLE").is_none()
+                    || env::var("ROOMIA_ROOM_WRITES").as_deref() == Ok("1"),
+                "the current role does not allow room writes"
+            );
             room.write_board(string("text")?)?;
             Ok(json!({"ok": true}))
         }
@@ -348,7 +523,7 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
             let used = match window.used {
                 Reading::Exact(value) => json!({"kind": "exact", "used_percent": value}),
                 Reading::Range(low, high) => {
-                    json!({"kind": "range", "used_percent_low": low, "used_percent_high": high})
+                    json!({"kind": "range", "used_percent_low": low, "used_percent_high": high, "estimate": true})
                 }
                 Reading::Unknown => json!({"kind": "unknown"}),
             };
@@ -383,7 +558,7 @@ mod tests {
         };
         assert_eq!(
             quota_json(quota, now)["windows"][0]["used"],
-            json!({"kind": "range", "used_percent_low": 80.0, "used_percent_high": 90.0})
+            json!({"kind": "range", "used_percent_low": 80.0, "used_percent_high": 90.0, "estimate": true})
         );
     }
 

@@ -125,8 +125,12 @@ fn render(
             } else {
                 format!("{elapsed}s")
             };
+            let role = job
+                .role
+                .as_deref()
+                .map_or_else(String::new, |role| format!(" ({role})"));
             format!(
-                "{} {} {}",
+                "{} {} {}{role}",
                 paint(agent_icon(&job.agent, config, settings), color),
                 paint(&job.id, 243),
                 duration

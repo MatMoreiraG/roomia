@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
-    call_policy::{DEFAULT_TIMEOUT, quoted, without_comment},
+    call_policy::{DEFAULT_TIMEOUT, field},
     jobs::{JobSummary, Status},
 };
 
@@ -46,40 +46,36 @@ impl Config {
     }
 
     fn apply(&mut self, text: &str, user_defaults: bool) {
-        let mut applies = user_defaults;
-        for line in text.lines().map(without_comment).map(str::trim) {
-            if let Some(section) = line
-                .strip_prefix('[')
-                .and_then(|line| line.strip_suffix(']'))
-            {
-                applies = section.trim() == "statusline";
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=').filter(|_| applies) else {
-                continue;
-            };
-            let value = value.trim();
-            match key.trim() {
-                "keep_prompts" => {
-                    if let Ok(value) = value.parse() {
-                        self.keep_prompts = value;
-                    }
-                }
-                "keep_minutes" => {
-                    if let Ok(value) = value.parse::<f64>()
-                        && value.is_finite()
-                        && value >= 0.0
-                    {
-                        self.keep_minutes = value;
-                    }
-                }
-                "icons" => match quoted(value).as_deref() {
-                    Ok("nerd") => self.text_icons = false,
-                    Ok("text") => self.text_icons = true,
-                    _ => {}
-                },
-                _ => {}
-            }
+        let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
+            return;
+        };
+        let section = root.remove("statusline");
+        if user_defaults {
+            self.apply_fields(root);
+        }
+        if let Some(toml::Value::Table(table)) = section {
+            self.apply_fields(table);
+        }
+    }
+
+    fn apply_fields(&mut self, mut table: toml::Table) {
+        if let Ok(Some(value)) = field(&mut table, "keep_prompts") {
+            self.keep_prompts = value;
+        }
+        if let Ok(Some(value)) = field::<f64>(&mut table, "keep_minutes")
+            && value.is_finite()
+            && value >= 0.0
+        {
+            self.keep_minutes = value;
+        }
+        match field::<String>(&mut table, "icons")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("nerd") => self.text_icons = false,
+            Some("text") => self.text_icons = true,
+            _ => {}
         }
     }
 }
@@ -316,6 +312,7 @@ mod tests {
 
     fn job(status: Status, started: i64, finished: Option<i64>) -> JobSummary {
         JobSummary {
+            role: None,
             id: "test".into(),
             agent: "codex".into(),
             status,

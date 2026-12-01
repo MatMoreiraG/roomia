@@ -1,7 +1,14 @@
-use std::{fs, io, path::Path, str::FromStr, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::{platform::SandboxHome, workspace::Access};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -65,7 +72,7 @@ impl FromStr for OnMaxContext {
 }
 
 pub(crate) fn parse_session(value: &str) -> Result<bool> {
-    match quoted(value)?.as_str() {
+    match value {
         "fresh" => Ok(false),
         "continue" => Ok(true),
         _ => bail!("session must be fresh or continue"),
@@ -141,6 +148,55 @@ pub(crate) struct Overrides {
     pub reply_lines: Option<usize>,
 }
 
+impl Overrides {
+    pub(crate) fn take(table: &mut toml::Table) -> Result<Self> {
+        Ok(Self {
+            timeout: duration(table, "timeout")?,
+            hard_timeout: duration(table, "hard_timeout")?,
+            mode: parsed(table, "mode")?,
+            resume: field::<String>(table, "session")?
+                .map(|value| parse_session(&value))
+                .transpose()?,
+            max_context: field(table, "max_context")?,
+            on_max_context: parsed(table, "on_max_context")?,
+            notes: parsed(table, "notes")?,
+            reply_lines: field(table, "reply_lines")?,
+        })
+    }
+}
+
+pub(crate) fn field<T: DeserializeOwned>(table: &mut toml::Table, key: &str) -> Result<Option<T>> {
+    table
+        .remove(key)
+        .map(toml::Value::try_into)
+        .transpose()
+        .with_context(|| format!("invalid {key}"))
+}
+
+pub(crate) fn parsed<T: FromStr<Err = anyhow::Error>>(
+    table: &mut toml::Table,
+    key: &str,
+) -> Result<Option<T>> {
+    field::<String>(table, key)?
+        .map(|value| value.parse())
+        .transpose()
+        .with_context(|| format!("invalid {key}"))
+}
+
+fn duration(table: &mut toml::Table, key: &str) -> Result<Option<Duration>> {
+    field::<String>(table, key)?
+        .map(|value| parse_duration(&value))
+        .transpose()
+        .with_context(|| format!("invalid {key}"))
+}
+
+pub(crate) fn known_fields(table: &toml::Table, section: &str) -> Result<()> {
+    if let Some(key) = table.keys().next() {
+        bail!("unknown setting {section}.{key}");
+    }
+    Ok(())
+}
+
 pub struct RoomPolicy {
     pub timeout: Duration,
     pub hard_timeout: Duration,
@@ -150,6 +206,9 @@ pub struct RoomPolicy {
     pub sessions: SessionOptions,
     pub prompt: PromptOptions,
     pub progress_chars: usize,
+    pub notes_path: Option<PathBuf>,
+    pub default_junior: Access,
+    pub default_senior: Access,
 }
 
 impl Default for RoomPolicy {
@@ -163,6 +222,9 @@ impl Default for RoomPolicy {
             sessions: SessionOptions::default(),
             prompt: PromptOptions::default(),
             progress_chars: DEFAULT_PROGRESS_CHARS,
+            notes_path: None,
+            default_junior: Access::Exclusive,
+            default_senior: Access::Shared,
         }
     }
 }
@@ -180,34 +242,37 @@ impl RoomPolicy {
 
     fn parse(text: &str) -> Result<Self> {
         let mut policy = Self::default();
-        let mut section = "";
-        for line in text.lines().map(without_comment).map(str::trim) {
-            if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                section = name.trim();
-                continue;
-            }
-            if line.is_empty() || !matches!(section, "calls" | "mcp") {
-                continue;
-            }
-            let (key, value) = line.split_once('=').context("expected key = value")?;
-            match (section, key.trim()) {
-                ("calls", "mode") => policy.mode = quoted(value)?.parse()?,
-                ("calls", "timeout") => policy.timeout = parse_duration(&quoted(value)?)?,
-                ("calls", "hard_timeout") => policy.hard_timeout = parse_duration(&quoted(value)?)?,
-                ("calls", "sync_limit") => policy.sync_limit = parse_duration(&quoted(value)?)?,
-                ("calls", "session") => {
-                    policy.sessions.continuation = Continue::Latest(parse_session(value)?);
-                }
-                ("calls", "max_context") => policy.sessions.max_context = value.trim().parse()?,
-                ("calls", "on_max_context") => {
-                    policy.sessions.on_max_context = quoted(value)?.parse()?;
-                }
-                ("calls", "notes") => policy.prompt.notes = quoted(value)?.parse()?,
-                ("calls", "reply_lines") => policy.prompt.reply_lines = value.trim().parse()?,
-                ("mcp", "max_block") => policy.max_block = Some(parse_duration(&quoted(value)?)?),
-                ("mcp", "progress_chars") => policy.progress_chars = value.trim().parse()?,
-                _ => bail!("unknown setting {section}.{}", key.trim()),
-            }
+        let mut root: toml::Table = toml::from_str(text)?;
+        let mut calls = field(&mut root, "calls")?.unwrap_or_default();
+        let opts = Overrides::take(&mut calls).context("[calls]")?;
+        policy.timeout = opts.timeout.unwrap_or(policy.timeout);
+        policy.hard_timeout = opts.hard_timeout.unwrap_or(policy.hard_timeout);
+        policy.mode = opts.mode.unwrap_or_default();
+        policy.sessions.continuation = Continue::Latest(opts.resume.unwrap_or(false));
+        policy.sessions.max_context = opts.max_context.unwrap_or(policy.sessions.max_context);
+        policy.sessions.on_max_context = opts.on_max_context.unwrap_or_default();
+        policy.prompt.notes = opts.notes.unwrap_or_default();
+        policy.prompt.reply_lines = opts.reply_lines.unwrap_or(policy.prompt.reply_lines);
+        policy.sync_limit = duration(&mut calls, "sync_limit")?.unwrap_or(policy.sync_limit);
+        policy.notes_path = field(&mut calls, "notes_path")?;
+        if let Some(path) = &policy.notes_path {
+            ensure!(
+                !path.as_os_str().is_empty() && !path.is_absolute(),
+                "notes_path must be relative to the workspace"
+            );
+        }
+        known_fields(&calls, "calls")?;
+        let mut mcp = field(&mut root, "mcp")?.unwrap_or_default();
+        policy.max_block = duration(&mut mcp, "max_block")?;
+        policy.progress_chars = field(&mut mcp, "progress_chars")?.unwrap_or(policy.progress_chars);
+        known_fields(&mcp, "mcp")?;
+        if let Some(toml::Value::Table(mut workspace)) = root.remove("workspace") {
+            let _: Option<PathBuf> = field(&mut workspace, "path")?;
+            policy.default_junior =
+                field(&mut workspace, "default_junior")?.unwrap_or(policy.default_junior);
+            policy.default_senior =
+                field(&mut workspace, "default_senior")?.unwrap_or(policy.default_senior);
+            known_fields(&workspace, "workspace")?;
         }
         Ok(policy)
     }
@@ -260,34 +325,60 @@ fn parse_duration_inner(mut value: &str) -> Result<Duration> {
     Ok(total)
 }
 
-pub(crate) fn quoted(value: &str) -> Result<String> {
-    let value = value.trim();
-    if let Some(literal) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        ensure!(!literal.contains('\''), "unexpected quote");
-        return Ok(literal.into());
-    }
-    serde_json::from_str::<String>(value).context("expected a quoted string")
-}
-
-pub(crate) fn without_comment(line: &str) -> &str {
-    let mut quote = None;
-    let mut escaped = false;
-    for (index, c) in line.char_indices() {
-        match quote {
-            Some('"') if escaped => escaped = false,
-            Some('"') if c == '\\' => escaped = true,
-            Some(open) if c == open => quote = None,
-            None if c == '#' => return &line[..index],
-            None if matches!(c, '\'' | '"') => quote = Some(c),
-            _ => {}
-        }
-    }
-    line
+pub(crate) fn sandbox_home(room: &Path) -> Result<(SandboxHome, Vec<PathBuf>)> {
+    let mut root: toml::Table = match fs::read_to_string(room.join("room.toml")) {
+        Ok(text) => toml::from_str(&text)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut sandbox = field(&mut root, "sandbox")?.unwrap_or_default();
+    let home = field(&mut sandbox, "home")?.unwrap_or_default();
+    let hide = field(&mut sandbox, "hide")?.unwrap_or_default();
+    known_fields(&sandbox, "sandbox")?;
+    Ok((home, hide))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_notes_and_sandbox_settings_as_toml() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let config = room.path().join("room.toml");
+        fs::write(
+            &config,
+            r#"
+[calls]
+notes_path = 'docs/project # notes.md' # filename includes a hash
+[sandbox]
+home = "private"
+hide = [
+    '~/.custom',
+    "/absolute/path",
+]
+"#,
+        )?;
+        assert_eq!(
+            RoomPolicy::load(room.path())?.notes_path,
+            Some("docs/project # notes.md".into())
+        );
+        let (home, hide) = sandbox_home(room.path())?;
+        assert_eq!(home, SandboxHome::Private);
+        assert_eq!(
+            hide,
+            [PathBuf::from("~/.custom"), PathBuf::from("/absolute/path")]
+        );
+        fs::write(&config, "[calls]\nnotes_path = '/outside'\n")?;
+        assert!(
+            format!("{:#}", RoomPolicy::load(room.path()).err().unwrap()).contains("notes_path")
+        );
+        fs::write(&config, "[calls]\nreply_lines = -1\n")?;
+        assert!(
+            format!("{:#}", RoomPolicy::load(room.path()).err().unwrap()).contains("reply_lines")
+        );
+        Ok(())
+    }
 
     #[test]
     fn parses_durations_and_auto_threshold() -> Result<()> {

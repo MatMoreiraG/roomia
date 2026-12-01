@@ -1,9 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -16,6 +19,8 @@ use crate::adapter::{CallMetrics, Effort, Usage};
 pub struct CostEntry {
     pub time: DateTime<Utc>,
     pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,11 +63,13 @@ impl Room {
             .map(|dir| -> Result<String> {
                 let dir = dir.canonicalize().context("could not resolve workspace")?;
                 anyhow::ensure!(dir.is_dir(), "workspace path is not a directory");
-                Ok(format!("workspace = {}\n", serde_json::to_string(&dir)?))
+                Ok(dir
+                    .to_str()
+                    .context("workspace path must be UTF-8")?
+                    .to_owned())
             })
             .transpose()?;
         let path = path.as_ref();
-        fs::create_dir_all(path.join("memory"))?;
         fs::create_dir_all(path.join("deliverables"))?;
         let lock = File::open(path)?;
         lock.lock()?;
@@ -77,32 +84,31 @@ impl Room {
             ("costs.log", ""),
             ("sessions.json", "{}\n"),
             ("routing.toml", &routing),
+            ("room.toml", crate::roles::ROOM_DEFAULTS),
         ] {
             let file = path.join(name);
             if !file.try_exists()? {
                 atomic_write(&file, contents.as_bytes())?;
             }
         }
-        if let Some(mut setting) = setting {
+        if let Some(setting) = setting {
             let config = path.join("room.toml");
-            match fs::read_to_string(&config) {
-                Ok(existing) => {
-                    let mut top_level = true;
-                    for line in existing.split_inclusive('\n') {
-                        top_level &= !line.trim_start().starts_with('[');
-                        if !top_level
-                            || !line
-                                .split_once('=')
-                                .is_some_and(|(key, _)| key.trim() == "workspace")
-                        {
-                            setting.push_str(line);
-                        }
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            let mut document = match fs::read_to_string(&config) {
+                Ok(existing) => existing
+                    .parse::<toml_edit::DocumentMut>()
+                    .context("could not parse room.toml")?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
                 Err(error) => return Err(error.into()),
+            };
+            if document
+                .get("workspace")
+                .is_some_and(|item| item.is_table_like())
+            {
+                document["workspace"]["path"] = toml_edit::value(setting);
+            } else {
+                document["workspace"] = toml_edit::value(setting);
             }
-            atomic_write(&config, setting.as_bytes())?;
+            atomic_write(&config, document.to_string().as_bytes())?;
         }
         Self::open(path)
     }
@@ -127,20 +133,25 @@ impl Room {
     }
 
     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
-        let path = self.path.join("routing.toml");
         let lock = File::open(&self.path)?;
         lock.lock()?;
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                anyhow::ensure!(metadata.is_file(), "routing.toml must be a regular file")
+        let _guard = crate::state::UnlockOnDrop(lock);
+        for (name, default) in [
+            ("routing.toml", crate::route::DEFAULT_CONFIG),
+            ("room.toml", crate::roles::ROOM_DEFAULTS),
+        ] {
+            let path = self.path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    anyhow::ensure!(metadata.is_file(), "{name} must be a regular file")
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    atomic_write(&path, default.as_bytes())?
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // Keep the CLI default when creating a sandbox policy for an existing room.
-                atomic_write(&path, crate::route::DEFAULT_CONFIG.as_bytes())?;
-            }
-            Err(error) => return Err(error.into()),
         }
-        Ok(path)
+        Ok(self.path.join("routing.toml"))
     }
 
     pub fn path(&self) -> &Path {
@@ -195,27 +206,42 @@ impl Room {
     }
 
     pub fn log_cost(&self, entry: CostEntry) -> Result<()> {
-        self.append(
-            "costs.log",
-            &format!("{}\n", serde_json::to_string(&entry)?),
-        )
+        use std::io::{Seek, SeekFrom};
+
+        let line = serde_json::to_string(&entry)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.path.join("costs.log"))?;
+        file.lock()?;
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                file.write_all(b"\n")?;
+            }
+        }
+        writeln!(file, "{line}")?;
+        Ok(())
     }
 
     pub(crate) fn costs(&self) -> Result<Vec<CostEntry>> {
-        let file = File::open(self.path.join("costs.log"))?;
+        let path = self.path.join("costs.log");
+        let file = File::open(&path)?;
         file.lock_shared()?;
-        BufReader::new(file)
-            .lines()
-            .enumerate()
-            .filter_map(|(index, line)| match line {
-                Ok(line) if line.trim().is_empty() => None,
-                Ok(line) => Some(
-                    serde_json::from_str(&line)
-                        .with_context(|| format!("reading costs.log line {}", index + 1)),
-                ),
-                Err(error) => Some(Err(error.into())),
-            })
-            .collect()
+        let mut costs = Vec::new();
+        for (index, line) in BufReader::new(file).split(b'\n').enumerate() {
+            let line = line?;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice(&line) {
+                Ok(entry) => costs.push(entry),
+                Err(_) => warn_corrupt(&path, Some(index + 1), "invalid cost record"),
+            }
+        }
+        Ok(costs)
     }
 
     pub fn cost_history(&self) -> Result<Vec<CostEntry>> {
@@ -269,38 +295,32 @@ impl Room {
 }
 
 fn parse_workspace(text: &str) -> Result<Option<PathBuf>> {
-    let mut workspace = None;
-    for line in text.lines().map(str::trim) {
-        if line.starts_with('[') {
-            break; // Only a top-level workspace setting applies to the room.
-        }
-        let Some(("workspace", value)) = line
-            .split_once('=')
-            .map(|(key, value)| (key.trim(), value.trim()))
-        else {
-            continue;
-        };
-        anyhow::ensure!(workspace.is_none(), "duplicate workspace setting");
-        let (dir, rest) = if let Some(literal) = value.strip_prefix('\'') {
-            let (dir, rest) = literal
-                .split_once('\'')
-                .context("unclosed workspace string")?;
-            (PathBuf::from(dir), rest)
-        } else {
-            anyhow::ensure!(value.starts_with('"'), "expected a quoted workspace path");
-            let mut values = serde_json::Deserializer::from_str(value).into_iter::<PathBuf>();
-            let dir = values.next().context("missing workspace path")??;
-            (dir, &value[values.byte_offset()..])
-        };
-        let rest = rest.trim_start();
-        anyhow::ensure!(
-            rest.is_empty() || rest.starts_with('#'),
-            "unexpected text after workspace path"
-        );
-        anyhow::ensure!(dir.is_absolute(), "workspace path must be absolute");
-        workspace = Some(dir);
+    use crate::call_policy::field;
+
+    let mut root: toml::Table = toml::from_str(text)?;
+    let path = if let Some(toml::Value::Table(table)) = root.get_mut("workspace") {
+        field(table, "path").context("[workspace]")?
+    } else {
+        field::<PathBuf>(&mut root, "workspace")?
+    };
+    if let Some(path) = &path {
+        anyhow::ensure!(path.is_absolute(), "workspace path must be absolute");
     }
-    Ok(workspace)
+    Ok(path)
+}
+
+pub(crate) fn warn_corrupt(path: &Path, line: Option<usize>, reason: &str) {
+    type RecordLocation = (PathBuf, Option<usize>);
+    static REPORTED: OnceLock<Mutex<HashSet<RecordLocation>>> = OnceLock::new();
+    if REPORTED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert((path.to_owned(), line))
+    {
+        let line = line.map_or_else(String::new, |line| format!(" line {line}"));
+        eprintln!("warning: skipping {}{line}: {reason}", path.display());
+    }
 }
 
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
@@ -369,11 +389,64 @@ mod tests {
     }
 
     #[test]
+    fn workspace_table_uses_the_same_path_as_init() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("project");
+        let room_dir = dir.path().join("room");
+        fs::create_dir(&project)?;
+        let room = Room::init(&room_dir)?;
+        let path = room.path().join("room.toml");
+        fs::write(
+            &path,
+            "# keep this\n[workspace]\ndefault_junior = 'shared'\n",
+        )?;
+        let room = Room::init_with_workspace(&room_dir, Some(&project))?;
+        assert_eq!(room.workspace(), project.canonicalize()?);
+        assert!(fs::read_to_string(path)?.starts_with("# keep this\n"));
+        assert_eq!(
+            crate::call_policy::RoomPolicy::load(room.path())?.default_junior,
+            crate::workspace::Access::Shared
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn costs_skip_torn_records_and_keep_later_appends() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let entry = || CostEntry {
+            role: None,
+            time: Utc::now(),
+            agent: "codex".into(),
+            model: None,
+            effort: None,
+            note: None,
+            input_tokens: 42,
+            cached_tokens: 0,
+            output_tokens: 3,
+            seconds: 0.25,
+            session: "session".into(),
+            job: Some("job".into()),
+            metrics: Default::default(),
+            session_totals: None,
+        };
+        room.log_cost(entry())?;
+        let mut log = OpenOptions::new()
+            .append(true)
+            .open(room.path().join("costs.log"))?;
+        log.write_all(b"{\"input_tokens\":")?;
+        assert_eq!(room.costs()?.len(), 1);
+        room.log_cost(entry())?;
+        assert_eq!(room.cost_history()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn init_preserves_state_and_sessions_round_trip() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("room");
         let room = Room::init(&path)?;
-        assert!(path.join("memory").is_dir());
+        assert!(!path.join("memory").exists());
         assert!(path.join("deliverables").is_dir());
         room.write_board("Fixture board")?;
         room.append_minutes("tester", "Fixture entry")?;

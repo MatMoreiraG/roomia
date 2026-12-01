@@ -14,38 +14,93 @@ pub trait Platform {
     fn thaw(&self, pid: u32) -> Result<()>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum SandboxMode {
     Required,
     BestEffort,
     Off,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SandboxHome {
+    #[default]
+    HideSecrets,
+    Private,
+    Real,
+}
+
+pub(crate) struct HomeMounts<'a> {
+    pub home: &'a Path,
+    pub mode: SandboxHome,
+    pub hide: &'a [PathBuf],
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SandboxPolicy<'a> {
+    pub routing: &'a Path,
+    pub role: Option<&'a crate::roles::Resolved>,
+    pub hooks: Option<&'a Path>,
+    pub native: bool,
+}
+
 pub(crate) fn sandbox(
     cmd: Command,
     room: &Path,
     workspace: &Path,
-    policy: &Path,
+    policy: SandboxPolicy<'_>,
     mode: SandboxMode,
+    home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
+    let mode = if policy.role.is_some_and(|role| {
+        role.capabilities.scope() != crate::roles::EditScope::Workspace
+            || !role.capabilities.network
+    }) {
+        SandboxMode::Required
+    } else {
+        mode
+    };
     if mode == SandboxMode::Off {
         return Ok(cmd);
     }
     #[cfg(target_os = "linux")]
-    let result = linux::prepare_sandbox(room, workspace, policy, writable_dirs);
+    let result = linux::prepare_sandbox(room, workspace, policy, home, writable_dirs);
     #[cfg(not(target_os = "linux"))]
     let result: Result<fn(Command) -> Command> = {
-        let _ = (room, workspace, policy, writable_dirs);
+        let _ = (room, workspace, policy, home, writable_dirs);
         Err(anyhow::anyhow!("the OpenCode sandbox requires Linux"))
     };
     match result {
         Ok(wrap) => Ok(wrap(cmd)),
         Err(_) if mode == SandboxMode::BestEffort => Ok(cmd),
-        Err(error) => Err(error.context(
-            "OpenCode sandbox unavailable (set sandbox = \"off\" in [opencode] in routing.toml to disable)",
-        )),
+        Err(error) if policy.native => Err(error.context("provider role sandbox unavailable")),
+        Err(error) => Err(error.context("OpenCode sandbox unavailable")),
     }
+}
+
+pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
+    use std::{env, io};
+    let paths = match agent {
+        "codex" => {
+            vec![env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from)]
+        }
+        "claude" => vec![
+            env::var_os("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), PathBuf::from),
+            home.join(".claude.json"),
+        ],
+        "agy" => vec![home.join(".gemini/antigravity-cli")],
+        _ => Vec::new(),
+    };
+    paths
+        .into_iter()
+        .filter_map(|path| match path.canonicalize() {
+            Ok(path) => Some(Ok(path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error.into())),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -61,8 +116,18 @@ mod tests {
             Command::new("opencode"),
             room,
             room,
-            &policy,
+            SandboxPolicy {
+                routing: &policy,
+                role: None,
+                hooks: None,
+                native: false,
+            },
             SandboxMode::Required,
+            HomeMounts {
+                home: room,
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
             unavailable,
         )
         .unwrap_err();
@@ -75,8 +140,18 @@ mod tests {
             Command::new("opencode"),
             room,
             room,
-            &policy,
+            SandboxPolicy {
+                routing: &policy,
+                role: None,
+                hooks: None,
+                native: false,
+            },
             SandboxMode::BestEffort,
+            HomeMounts {
+                home: room,
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
             unavailable,
         )?;
         assert_eq!(fallback.get_program(), "opencode");
@@ -84,8 +159,18 @@ mod tests {
             Command::new("opencode"),
             room,
             room,
-            &policy,
+            SandboxPolicy {
+                routing: &policy,
+                role: None,
+                hooks: None,
+                native: false,
+            },
             SandboxMode::Off,
+            HomeMounts {
+                home: room,
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
             || panic!("disabled sandbox attempted setup"),
         )?;
         assert_eq!(disabled.get_program(), "opencode");

@@ -64,7 +64,6 @@ impl Adapter for Local {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        self.check_power(room)?;
         let mut last_check = Instant::now();
         let mut power_lost = false;
         let result = opencode::call(

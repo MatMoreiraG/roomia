@@ -1,7 +1,7 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Command,
     thread,
@@ -15,7 +15,14 @@ use crate::{
     adapter::{Adapter, spawn},
     adapters::local::LocalPowerUnavailable,
     room::{Room, atomic_write},
+    state::UnlockOnDrop,
+    trust,
+    workspace::{Access, Workspace},
 };
+
+mod approvals;
+
+use approvals::Approval;
 
 const POLL: Duration = Duration::from_secs(60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
@@ -102,6 +109,10 @@ pub fn add(
             break path;
         }
     };
+    approvals::record(
+        &approvals::path(room)?,
+        [Approval::new(&path, contents.as_bytes())?],
+    )?;
     atomic_write(&path, contents.as_bytes())?;
     Ok(path)
 }
@@ -114,19 +125,98 @@ fn queued_path(backlog: &Path, id: &str) -> PathBuf {
     backlog.join(format!("{}--{id}", timestamp()))
 }
 
-fn queue_edge(backlog: &Path, prefer: impl Fn(&Path, &Path) -> bool) -> Result<Option<PathBuf>> {
-    let mut edge = None::<PathBuf>;
-    for entry in fs::read_dir(backlog)? {
+fn queued(backlog: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(backlog) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "md")
-            && entry.file_type()?.is_file()
-            && edge.as_ref().is_none_or(|current| prefer(&path, current))
-        {
-            edge = Some(path);
+        if path.extension().is_some_and(|ext| ext == "md") && entry.file_type()?.is_file() {
+            paths.push(path);
         }
     }
-    Ok(edge)
+    paths.sort_unstable();
+    Ok(paths)
+}
+
+pub fn list(room: &Room) -> Result<Vec<(PathBuf, bool)>> {
+    let approved = approvals::read(&approvals::path(room)?)?;
+    queued(&room.path().join("backlog"))?
+        .into_iter()
+        .map(|path| {
+            let bytes = fs::read(&path)?;
+            let approved = approved.contains(&Approval::new(&path, &bytes)?);
+            Ok((path, approved))
+        })
+        .collect()
+}
+
+pub fn approve(room: &Room, target: &str, mut output: impl Write) -> Result<()> {
+    approve_with(room, target, |preview| {
+        write!(output, "{preview}")?;
+        output.flush()?;
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+pub fn approve_with(
+    room: &Room,
+    target: &str,
+    confirm: impl FnOnce(&str) -> Result<bool>,
+) -> Result<bool> {
+    let backlog = room.path().join("backlog");
+    if !backlog.try_exists()? && target == "all" {
+        return Ok(false);
+    }
+    let lock = File::open(&backlog)?;
+    lock.lock()?;
+    let guard = UnlockOnDrop(lock);
+    let mut entries = Vec::new();
+    let mut preview = String::new();
+    for path in queued(&backlog)? {
+        let name = path.file_name().unwrap_or_default();
+        if target != "all" && name != target {
+            continue;
+        }
+        let content = fs::read_to_string(&path)?;
+        let task = Task::parse(&content).with_context(|| format!("reading {}", path.display()))?;
+        preview.push_str(&format!(
+            "{} — verify {}\n",
+            name.to_string_lossy(),
+            task.verify
+                .map_or_else(|| "none".into(), |command| format!("{command:?}"))
+        ));
+        entries.push((Approval::new(&path, content.as_bytes())?, path, content));
+    }
+    ensure!(
+        target == "all" || !entries.is_empty(),
+        "no backlog task named {target}"
+    );
+    drop(guard);
+    if entries.is_empty() || !confirm(&preview)? {
+        return Ok(false);
+    }
+
+    let lock = File::open(&backlog)?;
+    lock.lock()?;
+    let _guard = UnlockOnDrop(lock);
+    for (_, path, content) in &entries {
+        ensure!(
+            fs::read(path)? == content.as_bytes(),
+            "backlog task changed during approval: {}",
+            path.display()
+        );
+    }
+    approvals::record(
+        &approvals::path(room)?,
+        entries.into_iter().map(|(entry, _, _)| entry),
+    )?;
+    Ok(true)
 }
 
 pub fn run(
@@ -147,12 +237,35 @@ pub fn run(
         .open(backlog.join(".worker.lock"))?;
     lock.try_lock()
         .context("could not acquire room worker lock")?;
+    if !trust::is_trusted(room)? {
+        eprintln!("{}; ignoring backlog.verify", trust::notice(room));
+    }
     let started = Instant::now();
     let stopping = || stop() || max_duration.is_some_and(|limit| started.elapsed() >= limit);
+    let approval_file = approvals::path(room)?;
+    let mut pending = HashSet::new();
+    let pending_file = approval_file.with_extension("pending");
     while !stopping() {
-        match queue_edge(&backlog, |a, b| a < b)? {
-            Some(path) if !stopping() => {
-                if run_task(room, &backlog, &path, &resolve)? {
+        let approved = approvals::read(&approval_file)?;
+        let mut next = None;
+        for path in queued(&backlog)? {
+            let content = match fs::read(&path) {
+                Ok(content) => content,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let entry = Approval::new(&path, &content)?;
+            if approved.contains(&entry) {
+                next = Some((path, content));
+                break;
+            }
+            if pending.insert(entry.clone()) && approvals::record(&pending_file, [entry])? {
+                eprintln!("{}: pending approval", path.display());
+            }
+        }
+        match next {
+            Some((path, content)) if !stopping() => {
+                if run_task(room, &backlog, &approval_file, &path, &content, &resolve)? {
                     if once {
                         break;
                     }
@@ -179,13 +292,16 @@ pub fn run(
 fn run_task(
     room: &Room,
     backlog: &Path,
+    approval_file: &Path,
     path: &Path,
+    contents: &[u8],
     resolve: &impl Fn(&str, &str) -> Result<Box<dyn Adapter>>,
 ) -> Result<bool> {
     let started = Instant::now();
     let name = path.file_name().context("missing backlog filename")?;
-    let contents = fs::read_to_string(path)?;
-    let parsed = Task::parse(&contents);
+    let parsed = std::str::from_utf8(contents)
+        .context("backlog task must be UTF-8")
+        .and_then(Task::parse);
     let mut agent = "unknown".to_owned();
     let mut verification = String::from("skipped");
     let mut verified = true;
@@ -206,7 +322,15 @@ fn run_task(
                 return Ok(false);
             }
             if let Some(cmd) = task.verify {
-                (verified, verification) = verify(room, cmd);
+                if !trust::is_trusted(room)? {
+                    verification =
+                        format!("skipped (untrusted workspace): {}", trust::notice(room));
+                } else {
+                    let _workspace = Workspace::lock(room, Access::Exclusive)?;
+                    if fs::read(path).is_ok_and(|current| current == contents) {
+                        (verified, verification) = verify(room, cmd);
+                    }
+                }
             }
             reply
         }
@@ -219,15 +343,19 @@ fn run_task(
     let result = format!(
         "\n\n## {now} — {status} ({agent}, {seconds:.2} s)\n\n{reply}\n\n### Verification\n\n{verification}\n"
     );
+    let lock = File::open(backlog)?;
+    lock.lock()?;
+    if !fs::read(path).is_ok_and(|current| current == contents) {
+        // A replacement task will need approval for its own contents.
+        return Ok(true);
+    }
     if parsed.is_ok_and(|task| task.repeat) {
         let name = name
             .to_str()
             .context("repeat task filename must be UTF-8")?;
         let id = requeue_parts(name).map_or(name, |(_, id)| id);
-        let lock = File::open(backlog)?;
-        lock.lock()?;
         let mut destination = queued_path(backlog, id);
-        if let Some(latest) = queue_edge(backlog, |a, b| a > b)?.filter(|p| p >= &destination) {
+        if let Some(latest) = queued(backlog)?.pop().filter(|p| p >= &destination) {
             // Hand-named files can sort after timestamps. Extend their sort key when needed.
             let latest_name = latest
                 .file_name()
@@ -244,13 +372,17 @@ fn run_task(
             .append(true)
             .open(backlog.join("log").join(id))?;
         log.write_all(result.as_bytes())?;
+        approvals::record(approval_file, [Approval::new(&destination, contents)?])?;
         fs::rename(path, destination)?;
     } else {
         let mut destination = backlog.join(status).join(name);
         if destination.try_exists()? {
             destination = queued_path(&backlog.join(status), &name.to_string_lossy());
         }
-        atomic_write(path, format!("{contents}{result}").as_bytes())?;
+        atomic_write(
+            path,
+            format!("{}{result}", String::from_utf8_lossy(contents)).as_bytes(),
+        )?;
         fs::rename(path, destination)?;
     }
 
@@ -316,6 +448,7 @@ mod tests {
                 seconds: 0.0,
                 metrics: Default::default(),
                 session_totals: None,
+                warning: None,
             })
         }
         fn interactive_cmd(&self, _: &Room) -> Option<Command> {
@@ -368,6 +501,7 @@ mod tests {
     fn runs_in_filename_order_and_records_done_and_failed() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init_with_workspace(dir.path().join("room"), Some(dir.path()))?;
+        trust::set(&room.workspace(), true)?;
         let backlog = room.path().join("backlog");
         fs::create_dir(&backlog)?;
         fs::write(dir.path().join("project.txt"), "")?;
@@ -380,6 +514,7 @@ mod tests {
             backlog.join("a.md"),
             "agent: fake\nverify: test -f project.txt && seq 1 50\n\nfirst",
         )?;
+        approve(&room, "all", io::sink())?;
         once(&room)?;
         let done = fs::read_to_string(backlog.join("done/a.md"))?;
         assert!(done.contains("reply to first"));
@@ -399,6 +534,63 @@ mod tests {
     }
 
     #[test]
+    fn leaves_unapproved_and_modified_tasks_queued_without_executing_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        trust::set(&room.workspace(), true)?;
+        let approved = add(&room, "approved", Some("fake"), None, false)?;
+        let backlog = room.path().join("backlog");
+        let pending = backlog.join("000-pending.md");
+        fs::write(
+            &pending,
+            "agent: fake\nverify: touch ran-manual-verify\n\npending",
+        )?;
+        assert_eq!(
+            list(&room)?,
+            [(pending.clone(), false), (approved.clone(), true)]
+        );
+        once(&room)?;
+        assert!(pending.exists() && !approved.exists());
+        assert!(!room.path().join("ran-manual-verify").exists());
+
+        let mut shown = Vec::new();
+        approve(&room, "000-pending.md", &mut shown)?;
+        assert!(String::from_utf8(shown)?.contains("touch ran-manual-verify"));
+        fs::write(
+            &pending,
+            "agent: fake\nverify: touch ran-edited-verify\n\nedited",
+        )?;
+        assert_eq!(list(&room)?, [(pending.clone(), false)]);
+        once(&room)?;
+        assert!(pending.exists());
+        assert!(!room.path().join("ran-edited-verify").exists());
+        approve(&room, "all", io::sink())?;
+        once(&room)?;
+        assert!(!pending.exists());
+        assert!(room.path().join("ran-edited-verify").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn untrusted_worker_skips_even_an_approved_verify_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        add(
+            &room,
+            "fixture",
+            Some("fake"),
+            Some("touch verify-ran"),
+            false,
+        )?;
+        once(&room)?;
+        assert!(!room.path().join("verify-ran").exists());
+        let done = room.path().join("backlog/done");
+        let result = fs::read_to_string(fs::read_dir(done)?.next().unwrap()?.path())?;
+        assert!(result.contains("skipped (untrusted workspace)"));
+        Ok(())
+    }
+
+    #[test]
     fn requeues_repeat_at_end_and_uses_one_log() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
@@ -407,9 +599,10 @@ mod tests {
         let (_, id) = requeue_parts(first.file_name().unwrap().to_str().unwrap()).unwrap();
         let second = backlog.join("later.md");
         fs::write(&second, "agent: fake\n\nsecond")?;
+        approve(&room, "later.md", io::sink())?;
         once(&room)?;
         assert!(!first.exists());
-        assert_eq!(queue_edge(&backlog, |a, b| a < b)?, Some(second));
+        assert_eq!(queued(&backlog)?.into_iter().next(), Some(second));
         once(&room)?;
         once(&room)?;
         assert_eq!(

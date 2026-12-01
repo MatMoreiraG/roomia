@@ -18,6 +18,7 @@ pub enum By {
 #[derive(Default)]
 struct Totals {
     agents: BTreeSet<String>,
+    roles: BTreeSet<String>,
     read: u64,
     cached: u64,
     written: u64,
@@ -29,6 +30,9 @@ struct Totals {
 impl Totals {
     fn add(&mut self, entry: &CostEntry) {
         self.agents.insert(entry.agent.clone());
+        if let Some(role) = &entry.role {
+            self.roles.insert(role.clone());
+        }
         self.read = self.read.saturating_add(entry.input_tokens);
         self.cached = self.cached.saturating_add(entry.cached_tokens);
         self.written = self.written.saturating_add(entry.output_tokens);
@@ -84,7 +88,7 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
     }
 
     let label = match by {
-        By::Job => "Job / Agent",
+        By::Job => "Job / Agent (Role)",
         By::Agent => "Agent",
     };
     let mut output = format!(
@@ -92,7 +96,7 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
         "Read", "Cached", "Written", "Context start->end", "Steps"
     );
     for ((group, _), totals) in rows {
-        let name = match by {
+        let mut name = match by {
             By::Job => format!(
                 "{group} / {}",
                 totals
@@ -104,6 +108,12 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
             ),
             By::Agent => group,
         };
+        if !totals.roles.is_empty() {
+            name.push_str(&format!(
+                " ({})",
+                totals.roles.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
         totals.write(&mut output, &name, true)?;
     }
     total.write(&mut output, "TOTAL", false)?;

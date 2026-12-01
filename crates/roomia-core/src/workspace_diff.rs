@@ -1,145 +1,205 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString},
-    fs,
+    ffi::OsStr,
+    fs, io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
 
-#[derive(PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+
+pub(crate) type Paths = BTreeSet<Vec<u8>>;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Change {
     status: [u8; 2],
-    metadata: Option<(u64, i64, i64, u32)>,
+    metadata: Option<(u64, i64, i64, u32, u64)>,
 }
 
+impl Change {
+    fn new(status: [u8; 2], path: &Path) -> Self {
+        Self {
+            status,
+            metadata: fs::symlink_metadata(path).ok().map(|metadata| {
+                (
+                    metadata.len(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                    metadata.mode(),
+                    metadata.ino(),
+                )
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct WorkspaceDiff {
-    root: PathBuf,
     head: Option<String>,
-    before: BTreeMap<OsString, Change>,
+    files: Vec<(Vec<u8>, Change)>,
 }
 
 impl WorkspaceDiff {
-    pub(crate) fn capture(workspace: &Path) -> Option<Self> {
-        let root = output(git(workspace).args(["rev-parse", "--show-toplevel"]))?;
-        let root = root.strip_suffix(b"\n")?;
-        let root = PathBuf::from(OsStr::from_bytes(root));
-        Some(Self {
-            before: status(&root)?,
-            head: head(&root),
-            root,
-        })
-    }
-
-    pub(crate) fn changes(self) -> Option<String> {
-        let after = status(&self.root)?;
-        let current_head = head(&self.root);
-        let mut parts = Vec::new();
-        if let Some(head) = self.head.as_deref()
-            && self.head != current_head
+    pub(crate) fn capture(workspace: &Path, state: Option<&Path>) -> io::Result<Self> {
+        let mut files = Vec::new();
+        let head = if output(git(workspace).args(["rev-parse", "--is-inside-work-tree"]))
+            .is_some_and(|bytes| bytes == b"true\n")
         {
-            parts.push(stat(git(&self.root).args([
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--stat",
-                head,
-                "HEAD",
+            let prefix = output(git(workspace).args(["rev-parse", "--show-prefix"]))
+                .ok_or_else(|| io::Error::other("could not read workspace git prefix"))?;
+            let prefix = prefix.strip_suffix(b"\n").unwrap_or(&prefix);
+            let status = output(git(workspace).args([
+                "-c",
+                "core.fsmonitor=false",
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--untracked-files=all",
+                "-z",
                 "--",
-            ]))?);
-        }
-        let changed = self
-            .before
-            .keys()
-            .chain(after.keys())
-            .filter(|path| self.before.get(*path) != after.get(*path))
-            .collect::<BTreeSet<_>>();
-        let (tracked, other): (Vec<_>, Vec<_>) = changed.into_iter().partition(|path| {
-            after
-                .get(*path)
-                .is_some_and(|change| change.status != *b"??")
-                && current_head.is_some()
-        });
-        if !tracked.is_empty() {
-            let mut cmd = git(&self.root);
-            cmd.args([
-                "--literal-pathspecs",
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--stat",
-                "HEAD",
-                "--",
-            ]);
-            cmd.args(&tracked);
-            let diff = stat(&mut cmd)?;
-            if diff.is_empty() {
-                parts.extend(
-                    tracked
-                        .into_iter()
-                        .map(|path| path.to_string_lossy().into_owned()),
-                );
-            } else {
-                parts.push(diff);
+                ".",
+            ]))
+            .ok_or_else(|| io::Error::other("could not read workspace git status"))?;
+            for line in status.split(|byte| *byte == 0) {
+                if let [x, y, b' ', path @ ..] = line
+                    && let Some(path) = path.strip_prefix(prefix)
+                    && !ignored(workspace, Path::new(OsStr::from_bytes(path)), state)
+                {
+                    files.push((
+                        path.to_vec(),
+                        Change::new([*x, *y], &workspace.join(OsStr::from_bytes(path))),
+                    ));
+                }
             }
+            output(git(workspace).args(["rev-parse", "--verify", "HEAD"]))
+                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+        } else {
+            walk(workspace, workspace, state, &mut files)?;
+            None
+        };
+        Ok(Self { head, files })
+    }
+
+    pub(crate) fn changes(&self, after: &Self, workspace: &Path) -> Option<Paths> {
+        let before = self
+            .files
+            .iter()
+            .map(|(path, change)| (path, change))
+            .collect::<BTreeMap<_, _>>();
+        let after_files = after
+            .files
+            .iter()
+            .map(|(path, change)| (path, change))
+            .collect::<BTreeMap<_, _>>();
+        let mut changed = before
+            .keys()
+            .chain(after_files.keys())
+            .filter(|path| before.get(*path) != after_files.get(*path))
+            .map(|path| (*path).clone())
+            .collect::<Paths>();
+        if self.head != after.head {
+            let mut command = git(workspace);
+            if let (Some(before), Some(after)) = (&self.head, &after.head) {
+                command.args([
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "--relative",
+                    "-z",
+                    before,
+                    after,
+                    "--",
+                    ".",
+                ]);
+            } else {
+                command.args([
+                    "ls-tree",
+                    "-r",
+                    "--name-only",
+                    "-z",
+                    self.head.as_ref().or(after.head.as_ref())?,
+                ]);
+            }
+            changed.extend(
+                output(&mut command)?
+                    .split(|byte| *byte == 0)
+                    .filter(|path| {
+                        !path.is_empty()
+                            && !room_state(workspace, Path::new(OsStr::from_bytes(path)))
+                    })
+                    .map(<[u8]>::to_vec),
+            );
         }
-        parts.extend(
-            other
-                .into_iter()
-                .map(|path| path.to_string_lossy().into_owned()),
-        );
-        if parts.iter().all(String::is_empty) {
-            return None;
-        }
-        Some(parts.join("\n"))
+        Some(changed)
     }
 }
 
-fn head(root: &Path) -> Option<String> {
-    let bytes = output(git(root).args(["rev-parse", "--verify", "HEAD"]))?;
-    Some(String::from_utf8(bytes).ok()?.trim().into())
+pub(crate) fn display(paths: &Paths) -> String {
+    paths
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).replace(['\r', '\n'], " "))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn status(root: &Path) -> Option<BTreeMap<OsString, Change>> {
-    let bytes = output(git(root).args([
-        "-c",
-        "core.fsmonitor=false",
-        "status",
-        "--porcelain=v1",
-        "--no-renames",
-        "--untracked-files=all",
-        "-z",
-    ]))?;
-    Some(
-        bytes
-            .split(|byte| *byte == 0)
-            .filter_map(|line| {
-                let [x, y, b' ', path @ ..] = line else {
-                    return None;
-                };
-                let path = OsStr::from_bytes(path);
-                let metadata = fs::symlink_metadata(root.join(path)).ok().map(|metadata| {
-                    (
-                        metadata.len(),
-                        metadata.ctime(),
-                        metadata.ctime_nsec(),
-                        metadata.mode(),
-                    )
+fn walk(
+    workspace: &Path,
+    dir: &Path,
+    state: Option<&Path>,
+    files: &mut Vec<(Vec<u8>, Change)>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let relative = path.strip_prefix(workspace).expect("workspace entry");
+        if entry.file_name() == ".git" || ignored(workspace, relative, state) {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            walk(workspace, &path, state, files)?;
+        } else {
+            files.push((
+                relative.as_os_str().as_bytes().to_vec(),
+                Change::new(*b"??", &path),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ignored(workspace: &Path, relative: &Path, state: Option<&Path>) -> bool {
+    state.is_some_and(|state| relative.starts_with(state)) || room_state(workspace, relative)
+}
+
+fn room_state(workspace: &Path, relative: &Path) -> bool {
+    relative
+        .ancestors()
+        .take_while(|path| !path.as_os_str().is_empty())
+        .any(|path| {
+            let name = path.file_name().unwrap_or_default().as_bytes();
+            let internal = matches!(
+                name,
+                b"jobs" | b"costs.log" | b"sessions.json" | b"minutes.md"
+            ) || name.starts_with(b".roomia-") && name.ends_with(b".tmp")
+                || [
+                    b".codex".as_slice(),
+                    b".claude",
+                    b".agy",
+                    b".opencode",
+                    b".local",
+                ]
+                .iter()
+                .any(|agent| {
+                    name.strip_prefix(*agent)
+                        .is_some_and(|suffix| matches!(suffix, b".lock" | b".interrupted"))
                 });
-                Some((
-                    path.to_owned(),
-                    Change {
-                        status: [*x, *y],
-                        metadata,
-                    },
-                ))
-            })
-            .collect(),
-    )
-}
-
-fn stat(cmd: &mut Command) -> Option<String> {
-    Some(String::from_utf8_lossy(&output(cmd)?).trim_end().to_owned())
+            internal
+                && path
+                    .parent()
+                    .is_some_and(|dir| workspace.join(dir).join("sessions.json").is_file())
+        })
 }
 
 fn output(cmd: &mut Command) -> Option<Vec<u8>> {
