@@ -228,6 +228,7 @@ fn hidden_paths(
         ".gemini",
         ".config/gh",
         ".config/example",
+        ".config/roomia/accounts",
         ".aws",
         ".azure",
         ".config/gcloud",

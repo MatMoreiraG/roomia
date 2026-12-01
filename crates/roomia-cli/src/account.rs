@@ -19,16 +19,94 @@ pub struct Account {
     pub name: String,
     pub service: String,
     pub dir: PathBuf,
+    /// "login" (the CLI's own login), "token" (subscription token) or "key" (API key).
+    pub auth: String,
 }
 
+const SECRET: &str = ".roomia-secret";
+
 impl Account {
-    pub fn env(&self) -> Vec<(String, String)> {
-        let key = match self.service.as_str() {
+    /// Environment for the child process only. A token or key is read from the account's private
+    /// file at call time; it is never written to jobs, logs or accounts.json.
+    pub fn env(&self) -> Result<Vec<(String, String)>> {
+        let dir = match self.service.as_str() {
             "codex" => "CODEX_HOME",
             _ => "CLAUDE_CONFIG_DIR",
         };
-        vec![(key.into(), self.dir.display().to_string())]
+        let mut env = vec![(dir.to_owned(), self.dir.display().to_string())];
+        let names: &[&str] = match (self.service.as_str(), self.auth.as_str()) {
+            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
+            ("claude", "key") => &["ANTHROPIC_API_KEY"],
+            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+            _ => &[],
+        };
+        if !names.is_empty() {
+            let secret = fs::read_to_string(self.dir.join(SECRET))
+                .with_context(|| format!("account {} has no saved {}", self.name, self.auth))?;
+            for name in names {
+                env.push(((*name).to_owned(), secret.trim().to_owned()));
+            }
+        }
+        Ok(env)
     }
+}
+
+fn read_secret(prompt: &str) -> Result<String> {
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "a token or key must be typed in a terminal"
+    );
+    print!("{prompt}");
+    std::io::stdout().flush()?;
+    let hide = |on: bool| {
+        let _ = Command::new("stty")
+            .arg(if on { "-echo" } else { "echo" })
+            .status();
+    };
+    hide(true);
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    hide(false);
+    println!();
+    read?;
+    let secret = line.trim().to_owned();
+    ensure!(!secret.is_empty(), "nothing was entered");
+    Ok(secret)
+}
+
+fn save_secret(dir: &Path, secret: &str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dir.join(SECRET))?;
+    file.write_all(secret.as_bytes())?;
+    Ok(())
+}
+
+fn choose_method(service: &str) -> Result<&'static str> {
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "not a terminal: pass --method login|token|key"
+    );
+    println!("How should {service} sign in?");
+    println!("  1) Browser login (the CLI's own login)");
+    if service == "claude" {
+        println!("  2) Subscription token (claude setup-token, long-lived, no browser later)");
+    }
+    println!("  3) API key (pay per use)");
+    print!("Choice [1]: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(match line.trim() {
+        "" | "1" => "login",
+        "2" if service == "claude" => "token",
+        "3" => "key",
+        other => bail!("invalid choice {other:?}"),
+    })
 }
 
 fn home() -> Result<PathBuf> {
@@ -82,6 +160,7 @@ pub fn all() -> Vec<Account> {
                 name,
                 service: value["service"].as_str()?.to_owned(),
                 dir: PathBuf::from(value["dir"].as_str()?),
+                auth: value["auth"].as_str().unwrap_or("login").to_owned(),
             })
         })
         .collect()
@@ -151,6 +230,14 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
+fn login_cmd_token(account: &Account) -> Command {
+    let program = env::var("ROOMIA_ACCOUNT_CLI_CLAUDE").unwrap_or_else(|_| "claude".into());
+    let mut cmd = Command::new(program);
+    cmd.arg("setup-token")
+        .env("CLAUDE_CONFIG_DIR", &account.dir);
+    cmd
+}
+
 fn login_command(account: &Account) -> Command {
     let service = account.service.to_uppercase();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
@@ -160,14 +247,34 @@ fn login_command(account: &Account) -> Command {
         "codex" => cmd.arg("login"),
         _ => cmd.args(["auth", "login"]),
     };
-    for (key, value) in account.env() {
-        cmd.env(key, value);
-    }
+    // Login runs with the directory only; never with a stored secret.
+    cmd.env(
+        match account.service.as_str() {
+            "codex" => "CODEX_HOME",
+            _ => "CLAUDE_CONFIG_DIR",
+        },
+        &account.dir,
+    );
     cmd
 }
 
 pub fn login(name: &str) -> Result<()> {
     let account = resolve(name).with_context(|| format!("no account named {name}"))?;
+    match account.auth.as_str() {
+        "login" => {}
+        "token" => {
+            if account.service == "claude" {
+                println!("Generate a token (copy it from the output), then paste it below.");
+                let _ = login_cmd_token(&account).status();
+            }
+            save_secret(&account.dir, &read_secret("Paste the token (hidden): ")?)?;
+            return Ok(());
+        }
+        _ => {
+            save_secret(&account.dir, &read_secret("Paste the API key (hidden): ")?)?;
+            return Ok(());
+        }
+    }
     let status = login_command(&account)
         .status()
         .with_context(|| format!("could not start the {} CLI", account.service))?;
@@ -178,7 +285,13 @@ pub fn login(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn add(service: &str, name: Option<&str>, yes: bool, skip_login: bool) -> Result<String> {
+pub fn add(
+    service: &str,
+    name: Option<&str>,
+    method: Option<&str>,
+    yes: bool,
+    skip_login: bool,
+) -> Result<String> {
     check_service(service)?;
     let mut map = load()?;
     let name = name.map_or_else(|| next_name(service, &map), str::to_owned);
@@ -189,12 +302,25 @@ pub fn add(service: &str, name: Option<&str>, yes: bool, skip_login: bool) -> Re
     ensure!(!map.contains_key(&name), "account {name} already exists");
     let dir = config_root()?.join("accounts").join(&name);
     check_dir(&dir)?;
+    let auth = match method {
+        Some(m @ ("login" | "token" | "key")) => m,
+        Some(other) => bail!("unknown method {other}: use login, token or key"),
+        None if skip_login => "login",
+        None => choose_method(service)?,
+    };
+    ensure!(
+        auth != "token" || service == "claude",
+        "subscription tokens exist only for claude; use login or key"
+    );
     confirm(yes)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    map.insert(name.clone(), json!({"service": service, "dir": dir}));
+    map.insert(
+        name.clone(),
+        json!({"service": service, "dir": dir, "auth": auth}),
+    );
     save(&map)?;
     println!("created {name} ({service}) in {}", dir.display());
     if !skip_login {
@@ -213,7 +339,7 @@ pub fn link(name: &str, service: &str, dir: &Path, yes: bool) -> Result<()> {
     confirm(yes)?;
     map.insert(
         name.into(),
-        json!({"service": service, "dir": fs::canonicalize(dir)?}),
+        json!({"service": service, "dir": fs::canonicalize(dir)?, "auth": "login"}),
     );
     save(&map)
 }
@@ -284,7 +410,7 @@ mod tests {
             fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
             unsafe { env::set_var("ROOMIA_ACCOUNT_CLI_CLAUDE", &fake) };
-            let name = add("claude", None, true, false).unwrap();
+            let name = add("claude", None, Some("login"), true, false).unwrap();
             assert_eq!(name, "claude2");
             let account = resolve("claude2").unwrap();
             let mode = fs::metadata(&account.dir).unwrap().permissions();
@@ -295,8 +421,11 @@ mod tests {
             let line = fs::read_to_string(out).unwrap();
             assert!(line.starts_with(&account.dir.display().to_string()));
             assert!(line.contains("auth login"));
-            assert_eq!(account.env()[0].0, "CLAUDE_CONFIG_DIR");
-            assert_eq!(add("claude", None, true, true).unwrap(), "claude3");
+            assert_eq!(account.env().unwrap()[0].0, "CLAUDE_CONFIG_DIR");
+            assert_eq!(
+                add("claude", None, Some("login"), true, true).unwrap(),
+                "claude3"
+            );
             remove("claude2").unwrap();
             assert!(resolve("claude2").is_none() && !account.dir.exists());
             assert!(std::env::var_os("CLAUDE_CONFIG_DIR").is_none());
@@ -304,13 +433,38 @@ mod tests {
     }
 
     #[test]
+    fn token_account_passes_secret_only_in_env() {
+        with_home(|_| {
+            let name = add("claude", None, Some("token"), true, true).unwrap();
+            let account = resolve(&name).unwrap();
+            assert!(account.env().is_err(), "no secret saved yet");
+            save_secret(&account.dir, "tok-123\n").unwrap();
+            let env = account.env().unwrap();
+            assert!(env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "tok-123".into())));
+            let mode = fs::metadata(account.dir.join(SECRET))
+                .unwrap()
+                .permissions();
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+                0o600
+            );
+            assert!(
+                !fs::read_to_string(store().unwrap())
+                    .unwrap()
+                    .contains("tok-123")
+            );
+            assert!(add("codex", None, Some("token"), true, true).is_err());
+        });
+    }
+
+    #[test]
     fn refuses_agy_and_main_logins() {
         with_home(|home| {
-            let error = add("agy", None, true, true).unwrap_err().to_string();
+            let error = add("agy", None, None, true, true).unwrap_err().to_string();
             assert!(error.contains("Only one agy instance is allowed"));
             fs::create_dir_all(home.join(".claude")).unwrap();
             assert!(link("main2", "claude", &home.join(".claude"), true).is_err());
-            assert!(add("claude", Some("auto"), true, true).is_err());
+            assert!(add("claude", Some("auto"), Some("login"), true, true).is_err());
         });
     }
 }
