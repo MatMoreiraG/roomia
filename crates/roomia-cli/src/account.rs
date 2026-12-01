@@ -387,9 +387,10 @@ pub fn list() -> Result<()> {
     }
     for account in accounts {
         println!(
-            "{:<12} {:<8} {}",
+            "{:<12} {:<8} {:<6} {}",
             account.name,
             account.service,
+            account.auth,
             account.dir.display()
         );
     }
