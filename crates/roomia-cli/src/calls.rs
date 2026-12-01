@@ -28,6 +28,7 @@ pub struct Options {
 
 struct Attempt {
     agent: Agent,
+    account: Option<String>,
     config: Config,
 }
 
@@ -45,7 +46,7 @@ impl Attempt {
             "hard_timeout": self.config.hard_timeout,
             "sessions": self.config.sessions,
             "prompt": self.config.prompt,
-            "env": self.config.env,
+            "account": self.account,
         })
     }
 
@@ -59,12 +60,8 @@ impl Attempt {
         ensure!(nanos < 1_000_000_000, "invalid job timeout nanoseconds");
         Ok(Self {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
+            account: value["account"].as_str().map(str::to_owned),
             config: Config {
-                env: value
-                    .get("env")
-                    .map(|env| serde_json::from_value(env.clone()))
-                    .transpose()?
-                    .unwrap_or_default(),
                 role: value["role"].as_str().map(str::to_owned),
                 model: value["model"].as_str().map(str::to_owned),
                 args: value
@@ -202,9 +199,6 @@ pub fn call(
         let name =
             settings.authorize_role(room, &roles, agent.name(), options.role.as_deref(), request);
         let (mut config, mode) = config(agent, &options, &settings, &policy);
-        if let Some(account) = account.as_ref().filter(|_| index == 0) {
-            config.env = account.env();
-        }
         let grant = name.and_then(|name| config.apply_role(&name, roles.capabilities(&name)?));
         match grant {
             Ok(()) => {}
@@ -213,7 +207,14 @@ pub fn call(
         }
         background |= policy.background(mode, config.hard_timeout);
         total = total.saturating_add(config.hard_timeout);
-        attempts.push(Attempt { agent, config });
+        attempts.push(Attempt {
+            agent,
+            account: account
+                .as_ref()
+                .filter(|_| index == 0)
+                .map(|a| a.name.clone()),
+            config,
+        });
     }
     let first = attempts.first().context("no agent to call")?;
     let warning = attempts
@@ -287,7 +288,16 @@ fn execute(
     let first_line = task.lines().next().unwrap_or_default();
     let mut failures = Vec::new();
     let mut attempts = attempts.into_iter().peekable();
-    while let Some(Attempt { agent, config }) = attempts.next() {
+    while let Some(Attempt {
+        agent,
+        account,
+        mut config,
+    }) = attempts.next()
+    {
+        // The secret is read here, per call, and never written to the job record.
+        if let Some(account) = account.as_deref().and_then(crate::account::resolve) {
+            config.env = account.env()?;
+        }
         let name = agent.name();
         if background {
             jobs::check_cancelled()?;
@@ -371,6 +381,7 @@ mod tests {
         };
         let (config, _) = config(Agent::Codex, &options, &settings, &policy);
         let attempt = Attempt {
+            account: None,
             agent: Agent::Codex,
             config,
         };
@@ -431,6 +442,7 @@ mod tests {
             &room,
         );
         let attempt = Attempt {
+            account: None,
             agent: Agent::Codex,
             config,
         };

@@ -136,7 +136,10 @@ using the worker's own permissions.
 `roomia account add claude` creates an isolated config directory (mode 0700), runs that CLI's login with only
 `CLAUDE_CONFIG_DIR` (or `CODEX_HOME`) set for the child process, and registers `claude2`, so a Claude leader can call
 `roomia call claude2 "task"` on another subscription. `account list|login|remove|link` manage them. roomia never reads
-the credential files, edits no shell rc, and refuses `~/.claude` and `~/.codex`. Use accounts you own: only one agy
+the CLI's credential files. `account add` asks how to sign in: browser login, a Claude subscription token
+(`claude setup-token`) or an API key. A token or key is typed hidden and kept in a 0600 file inside the account's
+directory (never in accounts.json, jobs or logs) and is passed only to that account's child process; the sandbox hides the folder.
+It edits no shell rc, and refuses `~/.claude` and `~/.codex`. Use accounts you own: only one agy
 instance is allowed, because Google's terms prohibit pooling. Quota and routing still treat an account as its base
 agent for now; calls to an account are explicit.
 

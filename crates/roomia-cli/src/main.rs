@@ -178,6 +178,9 @@ enum AccountAction {
         /// Confirm that the account is yours (needed when not in a terminal).
         #[arg(long)]
         yes: bool,
+        /// How to sign in: login, token (claude subscription) or key (API key). Asked when omitted.
+        #[arg(long)]
+        method: Option<String>,
         /// Create the account without running the login.
         #[arg(long)]
         no_login: bool,
@@ -396,10 +399,12 @@ fn main() -> Result<()> {
                 AccountAction::Add {
                     service,
                     name,
+                    method,
                     yes,
                     no_login,
                 } => {
-                    let name = account::add(&service, name.as_deref(), yes, no_login)?;
+                    let name =
+                        account::add(&service, name.as_deref(), method.as_deref(), yes, no_login)?;
                     println!("done. Use it with: roomia call {name} \"task\"");
                 }
                 AccountAction::List => account::list()?,
