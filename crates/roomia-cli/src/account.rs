@@ -230,6 +230,18 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
+fn have_token() -> Result<bool> {
+    ensure!(
+        std::io::stdin().is_terminal(),
+        "a token must be typed in a terminal"
+    );
+    print!("Do you already have a token (sk-ant-oat...)? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+}
+
 fn login_cmd_token(account: &Account) -> Command {
     let program = env::var("ROOMIA_ACCOUNT_CLI_CLAUDE").unwrap_or_else(|_| "claude".into());
     let mut cmd = Command::new(program);
@@ -263,7 +275,7 @@ pub fn login(name: &str) -> Result<()> {
     match account.auth.as_str() {
         "login" => {}
         "token" => {
-            if account.service == "claude" {
+            if account.service == "claude" && !have_token()? {
                 println!(
                     "Generate a token (copy it from the output), then paste it below. If the \
                      browser opens on the wrong account, open the printed URL in a private window."
