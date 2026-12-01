@@ -247,7 +247,8 @@ fn main() -> Result<()> {
                 anyhow::ensure!(cancel_id.is_none(), "unexpected second job id");
                 let mut status = jobs.status(Some(&id))?;
                 if status["status"] == "done" {
-                    status["result"] = jobs.result(&id)?;
+                    let id = status["id"].as_str().context("missing job id")?;
+                    status["result"] = jobs.result(id)?;
                 }
                 println!("{status}");
             }

@@ -39,14 +39,15 @@ impl Local {
         config
     }
 
-    fn ctl(&self, room: &Room, action: &str, timeout: Duration) -> bool {
+    fn ctl(&self, room: &Room, action: &str, timeout: Duration) -> Result<bool> {
         let mut cmd = Command::new(&self.0.local_ctl);
         cmd.arg(action).current_dir(room.workspace());
-        spawn(cmd, timeout, |_| Ok(())).is_ok_and(|output| output.status.success())
+        Ok(spawn(cmd, timeout, |_| Ok(()))?.status.success())
     }
 
     pub fn available(&self, room: &Room) -> bool {
         self.ctl(room, "ok", Duration::from_secs(5))
+            .unwrap_or(false)
     }
 
     fn check_power(&self, room: &Room) -> Result<()> {
@@ -73,7 +74,7 @@ impl Adapter for Local {
             prompt,
             || {
                 self.check_power(room)?;
-                if !healthy().unwrap_or(false) && !self.ctl(room, "start", self.0.timeout) {
+                if !healthy().unwrap_or(false) && !self.ctl(room, "start", self.0.timeout)? {
                     self.check_power(room)?;
                     bail!("{UNAVAILABLE} (local control start failed)");
                 }
@@ -91,7 +92,7 @@ impl Adapter for Local {
             },
         );
         if power_lost {
-            self.ctl(room, "stop", Duration::from_secs(5));
+            let _ = self.ctl(room, "stop", Duration::from_secs(5));
         }
         result
     }
