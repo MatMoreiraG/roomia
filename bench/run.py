@@ -15,6 +15,17 @@ from runner_support import command, execute, initialize_room, quota, telemetry
 BENCH = Path(__file__).resolve().parent
 
 
+def tree_digest(root):
+    """Hash of every file's path, size and mtime under root (detects agents writing outside their copy)."""
+    import hashlib
+    digest = hashlib.sha256()
+    for path in sorted(Path(root).rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            stat = path.stat()
+            digest.update(f"{path}:{stat.st_size}:{stat.st_mtime_ns}".encode())
+    return digest.hexdigest()
+
+
 def grade(task, workdir):
     output, error = execute([sys.executable, str(task / "check.py"), str(workdir)],
                             workdir, 60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
@@ -61,8 +72,14 @@ def run(task, args, room, suite):
         before = quota(args.agent, room)
         started = datetime.now(timezone.utc).isoformat()
         clock = time.monotonic()
+        # Some CLIs (OpenCode) take the project dir from $PWD, not the process cwd: pin both to the copy.
+        env["PWD"] = str(workdir)
+        fingerprint = tree_digest(task)
         output, error = execute(command(args.agent, args.model, prompt), workdir,
                                 900, env=env)
+        if tree_digest(task) != fingerprint:
+            error = "agent escaped the workdir and modified bench/tasks (run `git checkout -- bench/tasks`)"
+            print(f"WARNING {task.name}: {error}", file=sys.stderr)
         seconds = round(time.monotonic() - clock, 3)
         tokens = telemetry(args.agent, output, room)
         after = quota(args.agent, room)
