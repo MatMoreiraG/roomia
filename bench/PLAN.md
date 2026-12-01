@@ -1,38 +1,16 @@
-# Benchmark: does the US$ 60 combo match one US$ 100 plan?
+# Can US$ 60 match US$ 100?
 
-Goal from the README: three US$ 20 plans + free + optional local ≈ one US$ 100 top-tier plan. This turns that into
-a number: **weekly capacity in "standard tasks"**, plus a quality check on the hardest ones.
+Compare three US$ 20 plans plus free and optional local models with one US$ 100 plan. Count suites per week and check which models pass the hard tasks.
 
-## Unit: the standard task suite
-A fixed set of tasks, versioned in `bench/tasks/`, each with a pass/fail check (tests or a script):
-1. **Small fix:** a failing unit test with an obvious bug (one file).
-2. **Feature:** add a CLI flag + its test in a small Rust crate.
-3. **Refactor:** split a 400-line module into 3 without behavior change (tests must stay green).
-4. **Review:** find the planted bugs in a diff (scored: bugs found / planted).
-5. **Black box:** a bug with no obvious cause across 3 files (the "senior" task).
-6. **Read & summarize:** condense a 50-file codebase into a 1-page architecture note (scored by a rubric).
+The six v1 tasks in `bench/tasks/` cover:
 
-## Measurement
-For each provider/model: run the suite on fresh copies, record pass/fail and the quota delta (5 h % and weekly %)
-from roomia's own quota readers (`roomia quota` before/after; Claude from the stream's `rate_limit_event`).
-- **Weekly capacity** = 100 / (weekly % per suite) → suites per week. Same for the 5 h window (burst capacity).
-- **Quality** = tasks passed, especially 4 and 5 (where top models matter).
-- Combo capacity = sum over providers, but only counting each provider on the tasks it passes; the hard tasks
-  (4, 5) only count providers that pass them.
-- Max (US$ 100) = 5 × Claude Pro (Anthropic's official multiplier: 5x Pro per 5 h and per week), so measuring Pro
-  is enough; no Max subscription needed.
+1. A one-file bug with a failing unit test.
+2. A CLI flag and test in a small Rust crate (original plan).
+3. A 400-line module split into three with tests still passing.
+4. A diff review scored by the share of planted bugs found.
+5. A bug across three files with no obvious cause.
+6. A one-page architecture note for a 50-file codebase, scored by rubric.
 
-## Gemini AI Pro (US$ 20) without the subscription: estimate
-We only have agy's free tier. Google publishes no numbers for agy; it says AI Pro has "a higher weekly rate limit"
-and refreshes every 5 h, and Ultra is 5x / 20x Pro. The last published Gemini CLI table had AI Pro at 1.5x the
-free login (1,500 vs 1,000 requests/day). **Working estimate: AI Pro ≈ 2–4× the free agy weekly quota**, shown
-as a range (roomia's own rule for estimates) and replaced if someone with AI Pro runs the suite.
+Run each model on fresh copies. Record passes and the change in 5 h and weekly usage with `roomia quota` before and after, using Claude's streamed `rate_limit_event`. Divide 100 by the percentage used per suite to get burst or weekly capacity. Add capacity across providers only for tasks they pass, especially 4 and 5. Estimate US$ 100 Claude Max at 5× Pro in both windows, using Anthropic's published multiplier. One suite should take a few percent of each weekly quota. Start with Codex and free models, then run Claude Pro once.
 
-## Data so far (2026-12-01, not yet the suite)
-- Codex Plus: four real tasks (core skeleton 1.4K lines, MCP server, GPUI rendering with astra, app-server test)
-  cost ~3 weekly points and ~23 points of one 5 h window. → order of magnitude: **dozens of real tasks per week**.
-- agy free: weekly quota ran out after the night's few test calls plus the earlier week's judge jobs.
-- Claude Pro: as leader (specs + review) a working session costs ~5–15 points of the 5 h window.
-
-## Cost of running it
-One suite per provider ≈ a few % of each weekly quota. Codex and free models first (cheap), Claude Pro once.
+Only agy free is available for testing. Use 2-4× its weekly quota as a working estimate for US$ 20 AI Pro until there's a Pro run. Google describes a higher weekly limit and a 5 h refresh for Pro, and Ultra tiers at 5× and 20× Pro. The last Gemini CLI table had 1,500 requests/day for paid login and 1,000 for free.

@@ -1,33 +1,19 @@
 # Codex app-server spike
 
-Generated `schema/` from Codex CLI 0.167.0. An offline handshake confirmed
-newline-delimited JSON-RPC on stdio. The daemon uses WebSocket over
-`app-server proxy`. The client upgrades over HTTP and masks outbound text frames.
+`schema/` comes from Codex CLI 0.167.0. Stdio uses newline-delimited JSON-RPC. The daemon uses WebSocket over `codex app-server proxy`. Upgrade over HTTP and mask outbound text frames.
 
-- `initialize` takes client info and optional capabilities. Send `initialized`
-  as a notification after the response.
-- `thread/start` creates a thread and returns its ID.
-- `thread/resume` loads or rejoins a thread by ID and returns live-resume state.
-- `thread/read` reads a snapshot. `thread/loaded/list` lists in-memory threads.
-- `thread/unsubscribe` drops the connection's subscription.
-- `turn/start` submits typed user input and returns a turn ID.
-- `turn/interrupt` requests interruption by thread and turn ID.
-- `item/agentMessage/delta` streams text. `item/completed` carries the final item.
-- `turn/completed` carries the final turn status and any error.
-- `thread/tokenUsage/updated` carries last and cumulative token counts.
-- `account/read` returns account info. `account/usage/read` exposes usage.
-- `account/rateLimits/read` returns `rateLimits` and optional per-limit
-  snapshots. `account/rateLimits/updated` sends sparse rolling updates.
+- `initialize` takes client info and optional capabilities. Send `initialized` after the reply.
+- `thread/start` creates a thread. `thread/resume` loads or rejoins by ID and returns live-resume state.
+- `thread/read` takes a snapshot. `thread/loaded/list` lists loaded threads. `thread/unsubscribe` drops the subscription.
+- `turn/start` takes typed input and returns a turn ID. `turn/interrupt` takes thread and turn IDs.
+- `item/agentMessage/delta` streams text. `item/completed` carries the final item. `turn/completed` carries status and errors.
+- `thread/tokenUsage/updated` carries last and cumulative counts.
+- `account/read` reports account info. `account/usage/read` reports usage.
+- `account/rateLimits/read` returns `rateLimits` and optional per-limit snapshots. `account/rateLimits/updated` sends sparse updates.
 
-The schema exposes no separate thread attach/subscribe or writer-handoff RPC.
-Resume plus unsubscribe is the subscription surface. Sharing one loaded thread
-via the daemon is the candidate for TUI and headless access through one writer.
-The schema does not establish second-client event fan-out or concurrent turn
-behavior. Test with an idle TUI first, leaving it open while the proxy sends a
-turn. A separate app-server process can still encounter the active writer lock.
+Resume and unsubscribe handle subscriptions. There is no separate attach or writer-handoff RPC. The schema leaves event fan-out and concurrent turns unspecified. The first shared-daemon test streamed one turn to an idle TUI (see `../RESULTS.md`).
 
-Run here using the printed or TUI thread ID for THREAD_ID. Add `--debug` before
-the subcommand to print raw inbound JSON to stderr on either transport.
+Use the printed or TUI thread ID for THREAD_ID. Put `--debug` before the subcommand to dump inbound JSON to stderr.
 
 ```sh
 python3 client.py new "Reply with hello."
@@ -39,33 +25,15 @@ python3 client.py --daemon resume THREAD_ID "Reply with hello from the proxy."
 python3 client.py --daemon ratelimits
 ```
 
+## Transport and writer lock
 
-## Stable transport (task 2)
+`codex app-server proxy --sock` relays bytes to the Unix socket unchanged. The mock below relayed a JSON line and a WebSocket frame. The proxy rejects `--stdio` and offers no framing flag. `codex app-server --stdio` runs a separate process.
 
-With CLI 0.167.0, `codex app-server proxy` copies stdin and stdout bytes
-unchanged between the client and the Unix control socket. The daemon
-connection recorded above performs an HTTP WebSocket upgrade and exchanges
-JSON-RPC in WebSocket frames. The proxy's `--sock` option selects the socket.
-Its help lists no framing mode, and it rejects `--stdio`. The parent
-`codex app-server --stdio` serves newline-delimited JSON-RPC on a separate
-process. The generated schema describes the RPC payloads, including
-`thread/resume` and `thread/loaded/list`. The local searches found the
-installed CLI and generated schema but no matching standalone Codex source
-or app-server transport documentation.
+The built-in `gpt-6-luna` model returned OK on new and sequential stdio resume. A second stdio process hit `-32600`, "already has an active writer", at `thread/resume` while the first held the thread. After that process exited, resume worked.
 
-A new thread and a subsequent stdio resume each returned `OK` using the
-client's built-in `gpt-6-luna` model. With a first stdio server holding the
-same thread open, a second process failed at `thread/resume` with RPC
-`-32600` and “already has an active writer,” before submitting a turn.
-The sequential resume succeeded after the first process exited.
+Two managed daemon starts and a fresh foreground Unix listener failed the socket-directory owner or mode check despite apparent current UID ownership and mode 0700. The daemon never became ready in this run. The earlier WebSocket result stands. No `--proxy-stdio` mode was added.
 
-Both managed daemon start attempts failed at the socket-directory ownership
-or mode check, even though the directory appeared owned by the current UID
-with mode 0700. A foreground Unix listener in a fresh workspace directory
-also failed the check. No daemon became ready, so no daemon was stopped.
-The mock-socket probe below verified byte transparency independently of the
-daemon. The earlier daemon WebSocket result was not rerun and no
-`--proxy-stdio` mode was added.
+Set the shell variable `THREAD_ID` to the thread created by the new call before running the lock probe.
 
 ```sh
 timeout 30s codex --version
@@ -78,11 +46,12 @@ timeout 30s codex app-server daemon version
 timeout 30s codex app-server daemon start
 timeout 30s bash -c 'set -eu; socket_dir=$(mktemp -d "$PWD/.task2-socket.XXXXXX"); printf "%s\n" "$socket_dir"; timeout 30s codex app-server --listen "unix://$socket_dir/control.sock"'
 timeout 110s python3 client.py new 'Reply with OK.'
-timeout 110s env PYTHONDONTWRITEBYTECODE=1 python3 - <<'LOCK'
+timeout 110s env PYTHONDONTWRITEBYTECODE=1 THREAD_ID="$THREAD_ID" python3 - <<'LOCK'
+import os
 import subprocess
 import client
 
-thread = "01a23170-378b-7071-bc8f-0e6c97a85a58"
+thread = os.environ["THREAD_ID"]
 with subprocess.Popen(["timeout", "100s", "codex", "app-server", "--stdio"],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8") as owner:
     server = client.AppServer(owner)
@@ -94,7 +63,7 @@ with subprocess.Popen(["timeout", "100s", "codex", "app-server", "--stdio"],
     owner.stdin.close()
     owner.wait(timeout=10)
 LOCK
-timeout 60s python3 client.py resume 01a23170-378b-7071-bc8f-0e6c97a85a58 'Reply with OK.'
+timeout 60s python3 client.py resume "$THREAD_ID" 'Reply with OK.'
 timeout 30s python3 - <<'RELAY'
 import socket
 import subprocess
@@ -125,9 +94,4 @@ print("Proxy relayed the JSON line and WebSocket frame byte for byte.")
 RELAY
 ```
 
-With a working daemon and an idle TUI on the throwaway thread, run
-`timeout 60s python3 client.py --daemon resume THREAD_ID 'Reply with OK.'`
-and check whether the prompt and reply appear live in the TUI. Run
-`timeout 60s python3 client.py resume THREAD_ID 'Reply with OK.'`
-while the same TUI is open to check whether its session holds the writer
-lock against a separate stdio server.
+With a working daemon and an idle TUI on the same thread, use `timeout 60s python3 client.py --daemon resume THREAD_ID 'Reply with OK.'` to check live fan-out. Use `timeout 60s python3 client.py resume THREAD_ID 'Reply with OK.'` to check the separate stdio writer lock.
