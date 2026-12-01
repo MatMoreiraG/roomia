@@ -27,8 +27,8 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, entry: CostEntry) {
-        self.agents.insert(entry.agent);
+    fn add(&mut self, entry: &CostEntry) {
+        self.agents.insert(entry.agent.clone());
         self.read = self.read.saturating_add(entry.input_tokens);
         self.cached = self.cached.saturating_add(entry.cached_tokens);
         self.written = self.written.saturating_add(entry.output_tokens);
@@ -38,6 +38,23 @@ impl Totals {
             let total = self.steps.get_or_insert(0);
             *total = total.saturating_add(steps);
         }
+    }
+
+    fn write(&self, output: &mut String, name: &str, show_context: bool) -> std::fmt::Result {
+        let number = |value: Option<u64>| value.map_or_else(|| "-".into(), |v| v.to_string());
+        let context = if show_context && (self.start.is_some() || self.end.is_some()) {
+            format!("{}->{}", number(self.start), number(self.end))
+        } else {
+            "-".into()
+        };
+        writeln!(
+            output,
+            "{name:<18} {:>12} {:>12} {:>10} {context:>21} {:>5}",
+            self.read,
+            self.cached,
+            self.written,
+            number(self.steps)
+        )
     }
 }
 
@@ -50,6 +67,7 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
         })
         .transpose()?;
     let mut rows = BTreeMap::<_, Totals>::new();
+    let mut total = Totals::default();
     for (index, entry) in room.cost_history()?.into_iter().enumerate() {
         if cutoff.is_some_and(|cutoff| entry.time < cutoff) {
             continue;
@@ -61,7 +79,8 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
                 if entry.job.is_some() { 0 } else { index },
             ),
         };
-        rows.entry(key).or_default().add(entry);
+        rows.entry(key).or_default().add(&entry);
+        total.add(&entry);
     }
 
     let label = match by {
@@ -72,24 +91,21 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
         "{label:<18} {:>12} {:>12} {:>10} {:>21} {:>5}\n",
         "Read", "Cached", "Written", "Context start->end", "Steps"
     );
-    let number = |value: Option<u64>| value.map_or_else(|| "-".into(), |v| v.to_string());
     for ((group, _), totals) in rows {
         let name = match by {
             By::Job => format!(
                 "{group} / {}",
-                totals.agents.into_iter().collect::<Vec<_>>().join(",")
+                totals
+                    .agents
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
             ),
             By::Agent => group,
         };
-        let context = format!("{}->{}", number(totals.start), number(totals.end));
-        writeln!(
-            output,
-            "{name:<18} {:>12} {:>12} {:>10} {context:>21} {:>5}",
-            totals.read,
-            totals.cached,
-            totals.written,
-            number(totals.steps)
-        )?;
+        totals.write(&mut output, &name, true)?;
     }
+    total.write(&mut output, "TOTAL", false)?;
     Ok(output)
 }

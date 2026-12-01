@@ -4,6 +4,45 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
+pub const DEFAULT_PROGRESS_CHARS: usize = 400;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Notes {
+    #[default]
+    Pointer,
+    Brief,
+    None,
+}
+
+impl FromStr for Notes {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "pointer" => Ok(Self::Pointer),
+            "brief" => Ok(Self::Brief),
+            "none" => Ok(Self::None),
+            _ => bail!("notes must be pointer, brief, or none"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptOptions {
+    pub notes: Notes,
+    pub reply_lines: usize,
+}
+
+impl Default for PromptOptions {
+    fn default() -> Self {
+        Self {
+            notes: Notes::Pointer,
+            reply_lines: 5,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,28 +132,37 @@ impl FromStr for Mode {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Overrides {
     pub timeout: Option<Duration>,
+    pub hard_timeout: Option<Duration>,
     pub mode: Option<Mode>,
     pub resume: Option<bool>,
     pub max_context: Option<u64>,
     pub on_max_context: Option<OnMaxContext>,
+    pub notes: Option<Notes>,
+    pub reply_lines: Option<usize>,
 }
 
 pub struct RoomPolicy {
     pub timeout: Duration,
+    pub hard_timeout: Duration,
     pub mode: Mode,
     pub sync_limit: Duration,
     pub max_block: Option<Duration>,
     pub sessions: SessionOptions,
+    pub prompt: PromptOptions,
+    pub progress_chars: usize,
 }
 
 impl Default for RoomPolicy {
     fn default() -> Self {
         Self {
             timeout: DEFAULT_TIMEOUT,
+            hard_timeout: DEFAULT_HARD_TIMEOUT,
             mode: Mode::Sync,
             sync_limit: Duration::from_secs(300),
             max_block: None,
             sessions: SessionOptions::default(),
+            prompt: PromptOptions::default(),
+            progress_chars: DEFAULT_PROGRESS_CHARS,
         }
     }
 }
@@ -145,6 +193,7 @@ impl RoomPolicy {
             match (section, key.trim()) {
                 ("calls", "mode") => policy.mode = quoted(value)?.parse()?,
                 ("calls", "timeout") => policy.timeout = parse_duration(&quoted(value)?)?,
+                ("calls", "hard_timeout") => policy.hard_timeout = parse_duration(&quoted(value)?)?,
                 ("calls", "sync_limit") => policy.sync_limit = parse_duration(&quoted(value)?)?,
                 ("calls", "session") => {
                     policy.sessions.continuation = Continue::Latest(parse_session(value)?);
@@ -153,18 +202,21 @@ impl RoomPolicy {
                 ("calls", "on_max_context") => {
                     policy.sessions.on_max_context = quoted(value)?.parse()?;
                 }
+                ("calls", "notes") => policy.prompt.notes = quoted(value)?.parse()?,
+                ("calls", "reply_lines") => policy.prompt.reply_lines = value.trim().parse()?,
                 ("mcp", "max_block") => policy.max_block = Some(parse_duration(&quoted(value)?)?),
+                ("mcp", "progress_chars") => policy.progress_chars = value.trim().parse()?,
                 _ => bail!("unknown setting {section}.{}", key.trim()),
             }
         }
         Ok(policy)
     }
 
-    pub fn background(&self, mode: Mode, timeout: Duration) -> bool {
+    pub fn background(&self, mode: Mode, hard_timeout: Duration) -> bool {
         match mode {
             Mode::Sync => false,
             Mode::Background => true,
-            Mode::Auto => timeout > self.sync_limit,
+            Mode::Auto => hard_timeout > self.sync_limit,
         }
     }
 }

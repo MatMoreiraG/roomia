@@ -230,6 +230,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
             call.clone(),
             call.clone(),
             tool(2, "room_status", json!({})),
+            tool(3, "cost", json!({"by":"agent"})),
         ],
         false,
     )?;
@@ -242,6 +243,15 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     assert!(result["seconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(data(&calls[1])["session_id"], "test-thread");
     assert_eq!(data(&calls[2])["installed_agents"], json!(["codex"]));
+    assert_eq!(
+        content(&calls[3])
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["codex", "28", "6", "16", "-", "-"]
+    );
     assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
     let invocation = room.path().join("invocation");
     let args = fs::read_to_string(&invocation)?;
@@ -253,9 +263,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
         assert_eq!(serde_json::from_str::<Value>(cost)?["effort"], "xhigh");
     }
     assert!(args.contains(&format!(
-        "You are a subagent in a roomia room at {}. Read board.md and the recent minutes.md first. Write any file deliverable into deliverables/. Reply with a short summary.\n\nFirst line\nDetails",
-        room.path().display()
+        "First line\nDetails\n\nSee {} for project notes, {} for the board, and {} for minutes.",
+        room.workspace().join("crates/NOTES.md").display(),
+        room.path().join("board.md").display(),
+        room.path().join("minutes.md").display(),
     )));
+    assert!(args.contains("Reply in at most 5 lines; put details in files."));
     let minutes = room.recent_minutes(20)?;
     assert_eq!(minutes.matches("codex did: First line").count(), 2);
     assert!(minutes.contains(&"é".repeat(200)));
@@ -416,7 +429,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     );
     assert!(prompt.contains("tracked.txt"));
     assert!(!prompt.contains("unrelated.txt"));
-    assert!(prompt.ends_with("Use the old job"));
+    assert!(prompt.contains("Current task\nUse the old job\n\nSee "));
     fs::write(
         room.path().join("routing.toml"),
         "[codex]\non_max_context = 'compact'\n",
@@ -446,10 +459,14 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     fs::write(cost_path, format!("{old}\n{rest}"))?;
     let cost = cli(&["cost", "--since", "1d", "--by", "agent"])?;
     let rows: Vec<_> = cost.lines().collect();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[1].split_whitespace().collect::<Vec<_>>(),
         ["codex", "1000", "120", "28", "100->150", "8"]
+    );
+    assert_eq!(
+        rows[2].split_whitespace().collect::<Vec<_>>(),
+        ["TOTAL", "1000", "120", "28", "-", "8"]
     );
     assert_eq!(
         content(&mcp("cost", json!({"since":"1d","by":"agent"}))?),
@@ -743,6 +760,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         }),
     )?);
     assert_eq!(queued["status"], "running");
+    assert!(
+        queued["warning"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds the codex idle timeout of 60s")
+    );
     let id = queued["id"].as_str().unwrap();
     assert_eq!(id.len(), 5);
     assert!(
@@ -756,11 +779,35 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert_eq!(running["id"], id);
     assert_eq!(running["estimate"], 2.5);
     assert_eq!(running["timeout_seconds"], 60.0);
+    assert_eq!(running["hard_timeout_seconds"], 3600.0);
     assert_eq!(running["progress"]["events"], 2);
     assert!(running.get("log").is_none());
     let pending = mcp("job_result", json!({"id":prefix}))?;
     assert!(content(&pending).contains("still running"));
-    fs::write(room.path().join("release"), "")?;
+    fs::write(room.path().join("room.toml"), "[mcp]\nprogress_chars = 7\n")?;
+    let polls = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "job_status", json!({"id":prefix})),
+            tool(2, "job_status", json!({"id":id})),
+        ],
+        false,
+    )?;
+    assert_eq!(data(&polls[0])["progress"]["text"], "release");
+    assert!(content(&polls[1]).ends_with(", no new output"));
+    fs::write(room.path().join("room.toml"), "")?;
+    let waiting = cli(&["job", "wait", prefix, "--timeout", "20ms"])?;
+    assert_eq!(waiting.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for job"));
+    assert_eq!(status(id)?["status"], "running");
+    let waited = thread::scope(|scope| -> Result<_> {
+        let waiting = scope.spawn(|| cli(&["job", "wait", prefix, "--timeout", "3s"]));
+        thread::sleep(Wait::from_millis(60));
+        fs::write(room.path().join("release"), "")?;
+        Ok(waiting.join().unwrap()?)
+    })?;
+    assert!(waited.status.success());
     let done = until(id, &|state| state["status"] == "done")?;
     assert_eq!(done["session"], "job-thread-1");
     assert_eq!(done["effort"], "high");
@@ -770,8 +817,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     );
     let raw = fs::read_to_string(room.path().join("jobs").join(format!("{id}.log")))?;
     assert!(raw.contains("log-21") && raw.contains("item.completed"));
-    assert!(done["seen_at"].is_null());
+    assert!(done["seen_at"].is_string());
     let result = data(&mcp("job_result", json!({"id":prefix}))?);
+    assert_eq!(serde_json::from_slice::<Value>(&waited.stdout)?, result);
     assert!(status(id)?["seen_at"].is_string());
     assert_eq!(result["text"], "Job reply");
     assert_eq!(result["input_tokens"], 17);
@@ -832,6 +880,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let timed_id = job["id"].as_str().unwrap();
     let timed = until(timed_id, &|state| state["status"] == "timeout")?;
     assert_eq!(timed["estimate"], 3.0);
+    assert_eq!(timed["session"], "job-thread-2");
+    assert!(timed["error"].as_str().unwrap().contains("without output"));
     let costs = room.cost_history()?;
     assert_eq!(costs[1].job.as_deref(), Some(timed_id));
     assert_eq!(costs[1].input_tokens, 11);
@@ -842,7 +892,13 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         true
     );
     assert!(status(timed_id)?["seen_at"].is_string());
-    fs::write(room.path().join("room.toml"), "")?;
+    let waited = cli(&["job", "wait", timed_id])?;
+    assert_eq!(waited.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&waited.stderr).contains("without output"));
+    fs::write(
+        room.path().join("room.toml"),
+        "[calls]\nnotes = 'none'\nreply_lines = 0\n",
+    )?;
     let notice = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.";
     let last_prompt = room.path().join("last-prompt");
     assert!(cli(&["call", "codex", "after timeout"])?.status.success());
@@ -901,6 +957,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
+    let waited = cli(&["job", "wait", cancel_id])?;
+    assert_eq!(waited.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&waited.stderr).contains("cancelled"));
     assert!(!cli(&["job", "cancel", cancel_id])?.status.success());
     let all = data(&mcp("job_status", json!({}))?);
     assert_eq!(all["jobs"].as_array().unwrap().len(), 8);
@@ -963,6 +1022,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "lead this room",
             "room_status",
             "call_agent",
+            "Don't poll job_status; wait for the estimate or use roomia job wait.",
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "gemini_handoff",

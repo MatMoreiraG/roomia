@@ -4,8 +4,8 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::{
     adapter::{Config, Effort},
-    call_policy::parse_duration,
-    jobs::Jobs,
+    call_policy::{RoomPolicy, parse_duration},
+    jobs::{JobPolls, Jobs},
     quota::{Quota, Reading},
     room::Room,
     route::{Settings, Tier},
@@ -14,15 +14,16 @@ use serde_json::{Value, json};
 
 use crate::{Agent, calls, handoff, installed_agents, open_command, route_task};
 
-const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_status and job_result for background work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 
 pub fn serve(room: &Room, mut input: impl BufRead, mut output: impl Write) -> Result<()> {
     let mut line = Vec::new();
+    let mut polls = JobPolls::default();
     while input.read_until(b'\n', &mut line)? != 0 {
         let response = match serde_json::from_slice(&line) {
-            Ok(request) => dispatch(room, request),
+            Ok(request) => dispatch(room, request, &mut polls),
             Err(_) => Some(rpc_error(&Value::Null, -32700, "Parse error")),
         };
         if let Some(response) = response {
@@ -39,7 +40,7 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn dispatch(room: &Room, request: Value) -> Option<Value> {
+fn dispatch(room: &Room, request: Value, polls: &mut JobPolls) -> Option<Value> {
     let method = request["method"].as_str();
     let id = request.get("id");
     if request["jsonrpc"] != "2.0"
@@ -65,7 +66,7 @@ fn dispatch(room: &Room, request: Value) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools()}),
         "tools/call" => {
-            let (text, is_error) = match call_tool(room, params) {
+            let (text, is_error) = match call_tool(room, params, polls) {
                 Ok(Value::String(text)) => (text, false),
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (format!("{error:#}"), true),
@@ -169,7 +170,7 @@ fn tools() -> Vec<Value> {
     ]
 }
 
-fn call_tool(room: &Room, params: &Value) -> Result<Value> {
+fn call_tool(room: &Room, params: &Value, polls: &mut JobPolls) -> Result<Value> {
     let name = params["name"].as_str().context("expected a tool name")?;
     let empty = json!({});
     let args = params.get("arguments").unwrap_or(&empty);
@@ -271,7 +272,11 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
             Ok(table(room, since, by)?.into())
         }
         "gemini_handoff" => Ok(json!(handoff::gemini(room, string("task")?)?)),
-        "job_status" => Jobs::new(room).status(args.get("id").map(|_| string("id")).transpose()?),
+        "job_status" => Jobs::new(room).poll_status(
+            args.get("id").map(|_| string("id")).transpose()?,
+            RoomPolicy::load(room.path())?.progress_chars,
+            polls,
+        ),
         "job_result" => Jobs::new(room).result(string("id")?),
         "job_cancel" => Jobs::new(room).cancel(string("id")?),
         "route" => Ok(serde_json::to_value(route_task(

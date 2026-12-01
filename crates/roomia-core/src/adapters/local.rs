@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 
 use super::opencode;
 use crate::{
-    adapter::{Adapter, Config, Turn, spawn},
+    adapter::{Adapter, Config, ProcessLimits, Turn, spawn},
     quota::Quota,
     room::Room,
 };
@@ -39,7 +39,7 @@ impl Local {
         config
     }
 
-    fn ctl(&self, room: &Room, action: &str, timeout: Duration) -> Result<bool> {
+    fn ctl(&self, room: &Room, action: &str, timeout: impl Into<ProcessLimits>) -> Result<bool> {
         let mut cmd = Command::new(&self.0.local_ctl);
         cmd.arg(action).current_dir(room.workspace());
         Ok(spawn(cmd, timeout, |_| Ok(()))?.status.success())
@@ -72,9 +72,12 @@ impl Adapter for Local {
             &self.config(),
             room,
             prompt,
-            || {
+            |limits| {
+                let began = Instant::now();
                 self.check_power(room)?;
-                if !healthy().unwrap_or(false) && !self.ctl(room, "start", self.0.timeout)? {
+                if !healthy().unwrap_or(false)
+                    && !self.ctl(room, "start", limits.remaining(began.elapsed())?)?
+                {
                     self.check_power(room)?;
                     bail!("{UNAVAILABLE} (local control start failed)");
                 }

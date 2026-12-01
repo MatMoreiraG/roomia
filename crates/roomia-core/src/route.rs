@@ -7,8 +7,8 @@ use serde::Serialize;
 use crate::{
     adapter::Effort,
     call_policy::{
-        Continue, Mode, Overrides, RoomPolicy, SessionOptions, parse_duration, parse_session,
-        quoted, without_comment,
+        Continue, Mode, Overrides, PromptOptions, RoomPolicy, SessionOptions, parse_duration,
+        parse_session, quoted, without_comment,
     },
     platform::SandboxMode,
     quota::{Quota, Reading},
@@ -184,13 +184,26 @@ impl Settings {
         self.0.get(agent)?.effort
     }
 
-    pub fn call_limits(&self, agent: &str, room: &RoomPolicy) -> (Duration, Mode) {
+    pub fn call_limits(&self, agent: &str, room: &RoomPolicy) -> (Duration, Duration, Mode) {
         let agent = self.0.get(agent).map(|strength| &strength.calls);
         let timeout = agent
             .and_then(|rules| rules.timeout)
             .unwrap_or(room.timeout);
         let mode = agent.and_then(|rules| rules.mode).unwrap_or(room.mode);
-        (timeout, mode)
+        let hard_timeout = agent
+            .and_then(|rules| rules.hard_timeout)
+            .unwrap_or(room.hard_timeout);
+        (timeout, hard_timeout, mode)
+    }
+
+    pub fn call_prompt(&self, agent: &str, room: &RoomPolicy) -> PromptOptions {
+        let Some(agent) = self.0.get(agent).map(|strength| &strength.calls) else {
+            return room.prompt;
+        };
+        PromptOptions {
+            notes: agent.notes.unwrap_or(room.prompt.notes),
+            reply_lines: agent.reply_lines.unwrap_or(room.prompt.reply_lines),
+        }
     }
 
     pub fn call_sessions(&self, agent: &str, room: &RoomPolicy) -> SessionOptions {
@@ -267,12 +280,17 @@ impl Settings {
                             parse_args(&array).context("args must be an array of strings")?;
                     }
                     "timeout" => strength.calls.timeout = Some(parse_duration(&quoted(value)?)?),
+                    "hard_timeout" => {
+                        strength.calls.hard_timeout = Some(parse_duration(&quoted(value)?)?)
+                    }
                     "mode" => strength.calls.mode = Some(quoted(value)?.parse()?),
                     "session" => strength.calls.resume = Some(parse_session(value)?),
                     "max_context" => strength.calls.max_context = Some(value.parse()?),
                     "on_max_context" => {
                         strength.calls.on_max_context = Some(quoted(value)?.parse()?)
                     }
+                    "notes" => strength.calls.notes = Some(quoted(value)?.parse()?),
+                    "reply_lines" => strength.calls.reply_lines = Some(value.parse()?),
                     "enabled" => strength.enabled = value.parse()?,
                     "weight" => strength.weight = value.parse()?,
                     "tiers" => {

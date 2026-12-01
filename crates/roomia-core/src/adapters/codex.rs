@@ -73,7 +73,7 @@ impl Adapter for Codex {
             });
             let cmd = self.headless_cmd(room, session, prompt);
             let mut requests = Requests::default();
-            let output = spawn(cmd, self.0.timeout, |line| {
+            let output = spawn(cmd, self.0.process_limits(), |line| {
                 if let Ok(event) = serde_json::from_slice(line) {
                     session.observe(&event, "thread_id");
                     requests.observe(&event);
