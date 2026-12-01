@@ -1,0 +1,21 @@
+# segredos (NUNCA versionar)
+.env
+.env.*
+*.token
+.token
+*.pem
+*.key
+credentials*.json
+secrets/
+
+# Rust
+/target/
+
+# editor / sistema
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Claude Code (config local)
+.claude/settings.local.json
