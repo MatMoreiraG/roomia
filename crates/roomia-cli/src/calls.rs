@@ -45,6 +45,7 @@ impl Attempt {
             "hard_timeout": self.config.hard_timeout,
             "sessions": self.config.sessions,
             "prompt": self.config.prompt,
+            "env": self.config.env,
         })
     }
 
@@ -59,6 +60,11 @@ impl Attempt {
         Ok(Self {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             config: Config {
+                env: value
+                    .get("env")
+                    .map(|env| serde_json::from_value(env.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 role: value["role"].as_str().map(str::to_owned),
                 model: value["model"].as_str().map(str::to_owned),
                 args: value
@@ -161,7 +167,11 @@ pub fn call(
     let jobs = Jobs::new(room);
     let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
     let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
-        let job = jobs.session_job(id, (name != "auto").then_some(name))?;
+        let kind = crate::account::resolve(name).map(|account| account.service);
+        let job = jobs.session_job(
+            id,
+            (name != "auto").then(|| kind.as_deref().unwrap_or(name)),
+        )?;
         *id = job.id;
         vec![Agent::parse(&job.agent)?]
     } else if auto {
@@ -177,9 +187,12 @@ pub fn call(
             .take(count)
             .map(|candidate| Agent::parse(&candidate.agent))
             .collect::<Result<Vec<_>>>()?
+    } else if let Some(account) = crate::account::resolve(name) {
+        vec![Agent::parse(&account.service)?]
     } else {
         vec![Agent::parse(name)?]
     };
+    let account = (!auto).then(|| crate::account::resolve(name)).flatten();
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
@@ -189,6 +202,9 @@ pub fn call(
         let name =
             settings.authorize_role(room, &roles, agent.name(), options.role.as_deref(), request);
         let (mut config, mode) = config(agent, &options, &settings, &policy);
+        if let Some(account) = account.as_ref().filter(|_| index == 0) {
+            config.env = account.env();
+        }
         let grant = name.and_then(|name| config.apply_role(&name, roles.capabilities(&name)?));
         match grant {
             Ok(()) => {}

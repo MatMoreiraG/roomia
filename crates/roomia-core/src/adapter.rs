@@ -171,6 +171,8 @@ pub struct Config {
     pub local_ctl: PathBuf,
     pub sessions: SessionOptions,
     pub prompt: PromptOptions,
+    /// Environment set only on the child process (account instances).
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -189,6 +191,7 @@ impl Default for Config {
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             sessions: SessionOptions::default(),
             prompt: PromptOptions::default(),
+            env: Vec::new(),
         }
     }
 }
@@ -239,6 +242,12 @@ impl Config {
             return Some(format!("{base}#{}", effort.name()));
         }
         Some(model.clone())
+    }
+
+    pub(crate) fn env_args(&self, cmd: &mut Command) {
+        for (key, value) in &self.env {
+            cmd.env(key, value);
+        }
     }
 
     pub(crate) fn model_arg(&self, cmd: &mut Command, flag: &str) {

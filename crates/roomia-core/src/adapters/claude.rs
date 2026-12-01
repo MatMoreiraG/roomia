@@ -29,6 +29,7 @@ impl Claude {
             cmd.args(["--resume", id]);
         }
         cmd.args(&self.0.args);
+        self.0.env_args(&mut cmd);
         self.0.model_arg(&mut cmd, "--model");
         self.0.effort_arg(&mut cmd);
         if let Some(limit) = session.compact {

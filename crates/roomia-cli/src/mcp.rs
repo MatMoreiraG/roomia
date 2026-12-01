@@ -169,10 +169,15 @@ fn dispatch(
 
 fn tools() -> Vec<Value> {
     let agent = json!({"type": "string", "enum": Agent::ALL.map(Agent::name)});
-    let call_agent = json!({
-        "type": "string", "enum": ["auto", "codex", "claude", "agy", "opencode", "local"],
-        "default": "auto"
-    });
+    let mut names: Vec<String> = ["auto", "codex", "claude", "agy", "opencode", "local"]
+        .map(String::from)
+        .into();
+    names.extend(
+        crate::account::all()
+            .into_iter()
+            .map(|account| account.name),
+    );
+    let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": ["junior", "senior"]});
     let string = json!({"type": "string"});
     let effort = json!({"type": "string", "enum": Effort::ALL.map(Effort::name)});
@@ -359,7 +364,14 @@ fn call_tool(
             {
                 let policy = roles::Policy::load(room)?;
                 let settings = Settings::load(room.path())?;
-                let rules = settings.agent_roles(Agent::parse(name)?.name(), &policy)?;
+                let rules = settings.agent_roles(
+                    Agent::parse(
+                        &crate::account::resolve(name)
+                            .map_or_else(|| name.to_owned(), |a| a.service),
+                    )?
+                    .name(),
+                    &policy,
+                )?;
                 if rules.locked && !rules.allowed_roles.iter().any(|allowed| allowed == role) {
                     bail!(
                         "{name} role is locked; {role:?} is disallowed (allowed: {})",
