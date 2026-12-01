@@ -9,6 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -16,7 +17,7 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
         json_lines, spawn_checked, tokens, turn,
     },
-    quota::Quota,
+    quota::{Quota, opencode_limited, read_opencode, record_opencode_limit},
     room::Room,
 };
 
@@ -39,7 +40,7 @@ impl Adapter for OpenCode {
     }
 
     fn quota(&self, _room: &Room) -> Quota {
-        quota()
+        read_opencode(&self.0, Utc::now())
     }
 }
 
@@ -57,6 +58,15 @@ pub(super) fn call(
         config,
         prompt,
         |config, role, session, prompt| {
+            if agent == "opencode"
+                && let Some(until) = opencode_limited(config, Utc::now())
+            {
+                return Err(FreeLimit {
+                    until: Some(until),
+                    before_work: true,
+                }
+                .into());
+            }
             let began = Instant::now();
             let limits = config.process_limits();
             prepare(limits.remaining(began.elapsed())?)?;
@@ -72,12 +82,27 @@ pub(super) fn call(
             let cmd =
                 adapter::role_command(cmd, agent, config, room, role, || state_dirs(&config.home))?;
             let mut steps = Steps::default();
+            let mut limit = None;
+            let mut tool_used = false;
             let output = spawn_checked(
                 cmd,
                 limits.remaining(began.elapsed())?.for_cli(),
                 |line| {
                     if let Ok(event) = serde_json::from_slice(line) {
+                        if agent == "opencode"
+                            && let Some(delay) = free_limit(&event)
+                        {
+                            limit.get_or_insert_with(|| {
+                                let now = Utc::now();
+                                let until = delay.and_then(|delay| now.checked_add_signed(delay));
+                                let sample =
+                                    record_opencode_limit(config, now, until).ok().flatten();
+                                (until, sample)
+                            });
+                            return Ok(());
+                        }
                         session.observe(&event, "sessionID");
+                        tool_used |= event["type"] == "tool_use";
                         steps.observe(&event);
                         role.check_usage(steps.usage)?;
                     }
@@ -91,6 +116,16 @@ pub(super) fn call(
                     metrics: steps.metrics,
                     totals: None,
                 });
+            }
+            if let Some((until, sample)) = limit {
+                if let Some(sample) = sample {
+                    let _ = sample.collect(config);
+                }
+                return Err(FreeLimit {
+                    until,
+                    before_work: !tool_used && steps.metrics.steps.is_none(),
+                }
+                .into());
             }
             let output = output?;
             let parsed = parse(&output.stdout);
@@ -180,7 +215,7 @@ fn headless_cmd(
 }
 
 pub(super) fn interactive_cmd(agent: &str, config: &Config, room: &Room) -> Option<Command> {
-    let id = room.session(agent)?;
+    let id = config.interactive_session(room, agent)?;
     let workspace = room.workspace();
     let mut cmd = command("opencode", &workspace);
     cmd.env("PWD", &workspace).args(["--session", &id]);
@@ -251,14 +286,40 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
-/// Free models have no readable quota; a rate-limit error shows up as a failed call.
 pub fn quota() -> Quota {
-    Quota {
-        agent: "opencode".into(),
-        windows: Vec::new(),
-        plan: Some("free".into()),
-        error: Some("free models: no quota to read".into()),
+    read_opencode(&Config::default(), Utc::now())
+}
+
+#[derive(Debug)]
+pub struct FreeLimit {
+    until: Option<DateTime<Utc>>,
+    pub(crate) before_work: bool,
+}
+
+impl std::fmt::Display for FreeLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OpenCode free usage limit reached")?;
+        if let Some(until) = self.until {
+            write!(
+                f,
+                " (limited until {})",
+                until.with_timezone(&chrono::Local).format("%H:%M")
+            )?;
+        }
+        Ok(())
     }
+}
+
+impl std::error::Error for FreeLimit {}
+
+fn free_limit(event: &Value) -> Option<Option<TimeDelta>> {
+    let error = &event["error"];
+    (event["type"] == "error" && error["type"] == "provider.free-limit").then(|| {
+        error["retryAfterMs"]
+            .as_i64()
+            .filter(|delay| *delay >= 0)
+            .and_then(TimeDelta::try_milliseconds)
+    })
 }
 
 pub(crate) fn event_text(event: &Value) -> Option<&str> {

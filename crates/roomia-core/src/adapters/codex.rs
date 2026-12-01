@@ -14,7 +14,7 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
         json_lines, spawn, tokens, turn,
     },
-    quota::{Quota, read_codex, rollouts},
+    quota::{Quota, codex_sessions, read_codex_sessions, rollouts},
     room::Room,
 };
 
@@ -22,6 +22,13 @@ use crate::{
 pub struct Codex(pub Config);
 
 impl Codex {
+    fn sessions(&self) -> PathBuf {
+        self.0
+            .config_dir
+            .as_ref()
+            .map_or_else(|| codex_sessions(&self.0.home), |dir| dir.join("sessions"))
+    }
+
     fn headless_cmd(
         &self,
         room: &Room,
@@ -43,7 +50,6 @@ impl Codex {
                 cmd.arg(arg);
             }
         }
-        self.0.env_args(&mut cmd);
         self.0.model_arg(&mut cmd, "-m");
         if let Some(effort) = self.0.effort {
             cmd.args([
@@ -87,7 +93,7 @@ impl Adapter for Codex {
             &self.0,
             prompt,
             |config, role, session, prompt| {
-                let sessions = crate::quota::codex_sessions(&config.home);
+                let sessions = self.sessions();
                 let before = session.resume.as_deref().and_then(|id| {
                     let path = rollout(&sessions, id)?;
                     let offset = path.metadata().ok()?.len();
@@ -151,7 +157,7 @@ impl Adapter for Codex {
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
-        let id = room.session(self.name())?;
+        let id = self.0.interactive_session(room, self.name())?;
         let mut cmd = command(self.name(), &room.workspace());
         cmd.args(&self.0.args).args(["resume", &id]);
         if let Some(dir) = room.notes_dir() {
@@ -161,7 +167,7 @@ impl Adapter for Codex {
     }
 
     fn quota(&self, _room: &Room) -> Quota {
-        read_codex(&self.0.home, Utc::now())
+        read_codex_sessions(&self.sessions(), Utc::now())
     }
 }
 

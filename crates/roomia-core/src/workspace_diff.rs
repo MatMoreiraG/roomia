@@ -42,13 +42,28 @@ pub(crate) struct WorkspaceDiff {
 
 impl WorkspaceDiff {
     pub(crate) fn capture(workspace: &Path, state: Option<&Path>) -> io::Result<Self> {
-        let mut files = Vec::new();
-        let head = if output(git(workspace).args(["rev-parse", "--is-inside-work-tree"]))
+        if output(git(workspace).args(["rev-parse", "--is-inside-work-tree"]))
             .is_some_and(|bytes| bytes == b"true\n")
         {
             let prefix = output(git(workspace).args(["rev-parse", "--show-prefix"]))
                 .ok_or_else(|| io::Error::other("could not read workspace git prefix"))?;
             let prefix = prefix.strip_suffix(b"\n").unwrap_or(&prefix);
+            return Self::capture_git(workspace, state, prefix, || git_head(workspace));
+        }
+        let mut files = Vec::new();
+        walk(workspace, workspace, state, &mut files)?;
+        Ok(Self { head: None, files })
+    }
+
+    fn capture_git(
+        workspace: &Path,
+        state: Option<&Path>,
+        prefix: &[u8],
+        mut read_head: impl FnMut() -> Option<String>,
+    ) -> io::Result<Self> {
+        let mut head = read_head();
+        for _ in 0..3 {
+            let mut files = Vec::new();
             let status = output(git(workspace).args([
                 "-c",
                 "core.fsmonitor=false",
@@ -72,13 +87,15 @@ impl WorkspaceDiff {
                     ));
                 }
             }
-            output(git(workspace).args(["rev-parse", "--verify", "HEAD"]))
-                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
-        } else {
-            walk(workspace, workspace, state, &mut files)?;
-            None
-        };
-        Ok(Self { head, files })
+            let after = read_head();
+            if head == after {
+                return Ok(Self { head, files });
+            }
+            head = after;
+        }
+        Err(io::Error::other(
+            "workspace HEAD kept changing during capture",
+        ))
     }
 
     pub(crate) fn changes(&self, after: &Self, workspace: &Path) -> Option<Paths> {
@@ -119,18 +136,25 @@ impl WorkspaceDiff {
                     "-r",
                     "--name-only",
                     "-z",
-                    self.head.as_ref().or(after.head.as_ref())?,
+                    self.head.as_ref().or(after.head.as_ref()).unwrap(),
+                    "--",
+                    ".",
                 ]);
             }
-            changed.extend(
-                output(&mut command)?
-                    .split(|byte| *byte == 0)
-                    .filter(|path| {
-                        !path.is_empty()
-                            && !room_state(workspace, Path::new(OsStr::from_bytes(path)))
-                    })
-                    .map(<[u8]>::to_vec),
-            );
+            // Keep paths seen in the filesystem if the repository or an object disappeared.
+            if let Some(output) = output(&mut command) {
+                changed.extend(
+                    output
+                        .split(|byte| *byte == 0)
+                        .filter(|path| {
+                            !path.is_empty()
+                                && !room_state(workspace, Path::new(OsStr::from_bytes(path)))
+                        })
+                        .map(<[u8]>::to_vec),
+                );
+            } else if changed.is_empty() {
+                return None;
+            }
         }
         Some(changed)
     }
@@ -207,10 +231,98 @@ fn output(cmd: &mut Command) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
+fn git_head(workspace: &Path) -> Option<String> {
+    output(git(workspace).args(["rev-parse", "--verify", "HEAD"]))
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+}
+
 fn git(workspace: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(workspace)
         .stdin(Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0");
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{Result, ensure};
+
+    fn run(path: &Path, args: &[&str]) -> Result<()> {
+        let output = git(path).args(args).output()?;
+        ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn repository(path: &Path) -> Result<()> {
+        fs::create_dir(path)?;
+        run(path, &["init", "-q"])?;
+        fs::write(path.join("tracked.txt"), "first")?;
+        run(path, &["add", "tracked.txt"])?;
+        commit(path)
+    }
+
+    fn commit(path: &Path) -> Result<()> {
+        run(
+            path,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                "snapshot",
+            ],
+        )
+    }
+
+    #[test]
+    fn retries_if_head_moves_during_status_capture() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("repo");
+        repository(&root)?;
+        let before = WorkspaceDiff::capture(&root, None)?;
+        fs::write(root.join("tracked.txt"), "second")?;
+        let mut reads = 0;
+        let after = WorkspaceDiff::capture_git(&root, None, b"", || {
+            reads += 1;
+            if reads == 2 {
+                commit(&root).unwrap();
+            }
+            git_head(&root)
+        })?;
+        assert_ne!(after.head, before.head);
+        assert!(after.files.is_empty());
+        assert_eq!(
+            before.changes(&after, &root),
+            Some(Paths::from([b"tracked.txt".to_vec()]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_filesystem_changes_if_git_disappears() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("repo");
+        repository(&root)?;
+        let before = WorkspaceDiff::capture(&root, None)?;
+        fs::rename(root.join(".git"), dir.path().join("removed-git"))?;
+        fs::write(root.join("new.txt"), "new")?;
+        let after = WorkspaceDiff::capture(&root, None)?;
+        assert!(
+            before
+                .changes(&after, &root)
+                .unwrap()
+                .contains(b"new.txt".as_slice())
+        );
+        Ok(())
+    }
 }

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
@@ -85,33 +85,32 @@ impl Workspace {
     }
 
     pub(crate) fn start(&self, room: &Room, id: &str) -> Result<Call<'_>> {
-        let key = format!("{}:{id}", state::path_digest(room.path()));
-        let before = if self.access == Access::Shared {
+        let (key, before) = if self.access == Access::Shared {
             self.update(true, |ledger, snapshot| {
-                let peers = ledger
-                    .calls
-                    .iter_mut()
-                    .filter(|call| !call.finished)
-                    .map(|call| {
-                        call.peers.insert(key.clone());
-                        call.key.clone()
-                    })
-                    .collect();
+                let snapshot =
+                    snapshot.context("could not capture workspace before shared call")?;
+                ledger.observe(&snapshot, &self.root);
+                let serial = ledger.next;
+                ledger.next = serial
+                    .checked_add(1)
+                    .context("workspace call counter overflow")?;
+                let key = format!("{}:{id}:{serial}", state::path_digest(room.path()));
+                if let Some(label) = jobs::Jobs::new(room).workspace_label(id, room) {
+                    ledger.labels.insert(id.into(), label);
+                }
                 ledger.calls.push(Participant {
                     key: key.clone(),
                     id: id.into(),
                     pid: process::id(),
                     birth: jobs::process_birth(process::id()),
                     finished: false,
-                    peers,
                     own: Paths::new(),
-                    observed: Paths::new(),
+                    ambiguous: BTreeMap::new(),
                 });
-                ledger.snapshot = snapshot.clone();
-                Ok(snapshot)
+                Ok((key, Some(snapshot)))
             })?
         } else {
-            self.capture()
+            (String::new(), self.capture().ok())
         };
         Ok(Call {
             workspace: self,
@@ -120,15 +119,15 @@ impl Workspace {
         })
     }
 
-    fn capture(&self) -> Option<WorkspaceDiff> {
+    fn capture(&self) -> io::Result<WorkspaceDiff> {
         let directory = self.state.parent().expect("workspace state directory");
-        WorkspaceDiff::capture(&self.root, directory.strip_prefix(&self.root).ok()).ok()
+        WorkspaceDiff::capture(&self.root, directory.strip_prefix(&self.root).ok())
     }
 
     fn update<T>(
         &self,
         cancellable: bool,
-        apply: impl FnOnce(&mut Ledger, Option<WorkspaceDiff>) -> Result<T>,
+        apply: impl FnOnce(&mut Ledger, io::Result<WorkspaceDiff>) -> Result<T>,
     ) -> Result<T> {
         let file = open_lock(&self.state.with_extension("tracking.lock"))?;
         if cancellable {
@@ -146,37 +145,12 @@ impl Workspace {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ledger::default(),
             Err(error) => return Err(error.into()),
         };
-        let snapshot = self.capture();
-        if let Some(paths) = ledger
-            .snapshot
-            .as_ref()
-            .zip(snapshot.as_ref())
-            .and_then(|(before, after)| before.changes(after, &self.root))
-        {
-            let active = ledger.calls.iter().filter(|call| !call.finished).count();
-            for call in ledger.calls.iter_mut().filter(|call| !call.finished) {
-                call.observed.extend(paths.iter().cloned());
-                if active == 1 {
-                    call.own.extend(paths.iter().cloned());
-                }
-            }
-        }
-        for call in &mut ledger.calls {
-            if !call.finished && call.birth != jobs::process_birth(call.pid) {
-                call.finished = true;
-            }
-        }
-        let result = apply(&mut ledger, snapshot)?;
-        let retained = ledger
-            .calls
-            .iter()
-            .filter(|call| !call.finished)
-            .flat_map(|call| call.peers.iter().chain(std::iter::once(&call.key)))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        ledger.calls.retain(|call| retained.contains(&call.key));
+        ledger.reap();
+        let result = apply(&mut ledger, self.capture())?;
         if ledger.calls.is_empty() {
             ledger.snapshot = None;
+            ledger.pending.clear();
+            ledger.labels.clear();
         }
         atomic_write(&path, &serde_json::to_vec(&ledger)?)?;
         Ok(result)
@@ -187,6 +161,13 @@ impl Workspace {
 struct Ledger {
     snapshot: Option<WorkspaceDiff>,
     calls: Vec<Participant>,
+    #[serde(default)]
+    next: u64,
+    // Calls that ended before a new snapshot could delimit their changes.
+    #[serde(default)]
+    pending: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -196,9 +177,56 @@ struct Participant {
     pid: u32,
     birth: Option<u64>,
     finished: bool,
-    peers: BTreeSet<String>,
     own: Paths,
-    observed: Paths,
+    #[serde(default)]
+    ambiguous: BTreeMap<String, Paths>,
+}
+
+impl Ledger {
+    fn reap(&mut self) {
+        self.calls.retain(|call| {
+            if call.finished {
+                return false;
+            }
+            if jobs::same_process(call.pid, call.birth) {
+                return true;
+            }
+            self.pending.insert(call.id.clone());
+            false
+        });
+    }
+
+    fn observe(&mut self, after: &WorkspaceDiff, root: &Path) {
+        let before = self.snapshot.replace(after.clone());
+        let pending = std::mem::take(&mut self.pending);
+        let Some(paths) = before.and_then(|before| before.changes(after, root)) else {
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let participants: Vec<_> = self.calls.iter().map(|call| call.id.clone()).collect();
+        if let [only] = self.calls.as_mut_slice()
+            && pending.is_empty()
+        {
+            only.own.extend(paths);
+            return;
+        }
+        for (index, call) in self.calls.iter_mut().enumerate() {
+            call.own.retain(|path| !paths.contains(path));
+            let peers = participants
+                .iter()
+                .enumerate()
+                .filter_map(|(peer, id)| (peer != index).then_some(id))
+                .chain(&pending);
+            for peer in peers {
+                call.ambiguous
+                    .entry(peer.clone())
+                    .or_default()
+                    .extend(paths.iter().cloned());
+            }
+        }
+    }
 }
 
 pub(crate) struct Call<'a> {
@@ -223,7 +251,7 @@ impl Call<'_> {
                 .and_then(|(before, after)| before.changes(after, &self.workspace.root))
         };
         if self.workspace.access == Access::Exclusive {
-            let paths = changes(self.workspace.capture().as_ref());
+            let paths = changes(self.workspace.capture().ok().as_ref());
             return Ok(Report {
                 unchanged: paths.as_ref().is_some_and(Paths::is_empty),
                 changes: paths
@@ -235,41 +263,181 @@ impl Call<'_> {
             });
         }
         self.workspace.update(false, |ledger, snapshot| {
-            let paths = changes(snapshot.as_ref());
-            let unchanged = paths.as_ref().is_some_and(Paths::is_empty);
-            ledger.snapshot = snapshot;
             let index = ledger
                 .calls
                 .iter()
                 .position(|call| call.key == self.key)
                 .context("workspace call tracking record is missing")?;
-            ledger.calls[index].finished = true;
-            let current = &ledger.calls[index];
             let mut warnings = Vec::new();
-            for peer in ledger
-                .calls
-                .iter()
-                .filter(|peer| current.peers.contains(&peer.key))
-            {
-                let common = current
-                    .observed
-                    .intersection(&peer.observed)
-                    .cloned()
-                    .collect::<Paths>();
-                if !common.is_empty() {
-                    let paths = workspace_diff::display(&common).replace('\n', ", ");
+            let paths = match snapshot {
+                Ok(snapshot) => {
+                    ledger.observe(&snapshot, &self.workspace.root);
+                    changes(Some(&snapshot))
+                }
+                Err(error) => {
+                    ledger.pending.insert(ledger.calls[index].id.clone());
+                    warnings.push(format!("Could not capture workspace at call end: {error}"));
+                    None
+                }
+            };
+            let current = ledger.calls.remove(index);
+            let own = paths.as_ref().map(|paths| intersection(&current.own, paths));
+            for (peer, observed) in &current.ambiguous {
+                let remaining = paths.as_ref().map_or_else(|| observed.clone(), |paths| intersection(observed, paths));
+                if !remaining.is_empty() {
+                    let paths = workspace_diff::display(&remaining).replace('\n', ", ");
+                    let peer = ledger.labels.get(peer).map_or("another job", String::as_str);
                     warnings.push(format!(
-                        "Workspace overlap with job {}. Possibly changed by both: {paths}",
-                        peer.id
+                        "Workspace changes between snapshots shared with {peer} (attribution uncertain): {paths}"
                     ));
                 }
             }
             Ok(Report {
-                unchanged: unchanged && current.observed.is_empty(),
-                changes: (!current.own.is_empty()).then(|| workspace_diff::display(&current.own)),
+                unchanged: paths.as_ref().is_some_and(Paths::is_empty),
+                changes: own.as_ref().filter(|paths| !paths.is_empty()).map(workspace_diff::display),
                 warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
                 paths,
             })
         })
+    }
+}
+
+fn intersection(a: &Paths, b: &Paths) -> Paths {
+    a.intersection(b).cloned().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaps_dead_writers_with_or_without_a_birth_time() -> Result<()> {
+        for has_birth in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let room = Room::init(dir.path())?;
+            let workspace = Workspace::lock(&room, Access::Shared)?;
+            let dead = workspace.start(&room, "dead")?;
+            let mut child = process::Command::new("/bin/sleep").arg("30").spawn()?;
+            let birth = has_birth.then(|| jobs::process_birth(child.id())).flatten();
+            workspace.update(false, |ledger, _| {
+                ledger.calls[0].pid = child.id();
+                ledger.calls[0].birth = birth;
+                Ok(())
+            })?;
+            child.kill()?;
+            child.wait()?;
+            fs::write(room.path().join("abandoned"), "")?;
+            let live = workspace.start(&room, "live")?;
+            fs::write(room.path().join("live"), "")?;
+            let report = live.finish()?;
+            assert_eq!(report.changes.as_deref(), Some("live"));
+            assert!(report.warning.is_none());
+            assert_eq!(
+                dead.finish().err().unwrap().to_string(),
+                "workspace call tracking record is missing"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reports_ambiguous_intervals_and_keeps_sole_writer_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let first = workspace.start(&room, "first")?;
+        fs::write(room.path().join("before-peer"), "")?;
+        let idle = workspace.start(&room, "idle")?;
+        assert!(idle.finish()?.unchanged);
+
+        let second = workspace.start(&room, "second")?;
+        fs::write(room.path().join("during-overlap"), "")?;
+        let report = second.finish()?;
+        assert!(report.changes.is_none());
+        assert!(!report.unchanged);
+        assert!(report.warning.unwrap().contains("during-overlap"));
+
+        fs::write(room.path().join("after-peer"), "")?;
+        let report = first.finish()?;
+        assert_eq!(report.changes.as_deref(), Some("after-peer\nbefore-peer"));
+        let warning = report.warning.unwrap();
+        assert!(warning.contains("another job") && warning.contains("during-overlap"));
+        assert!(!warning.contains("idle"));
+        assert!(!warning.contains("before-peer"));
+        Ok(())
+    }
+
+    #[test]
+    fn edits_to_the_same_file_outside_the_shared_interval_do_not_warn() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let first = workspace.start(&room, "first")?;
+        let path = room.path().join("same-path");
+        fs::write(&path, "first")?;
+        let second = workspace.start(&room, "second")?;
+        assert!(first.finish()?.warning.is_none());
+        fs::write(&path, "second")?;
+        let report = second.finish()?;
+        assert_eq!(report.changes.as_deref(), Some("same-path"));
+        assert!(report.warning.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn net_diff_drops_paths_that_were_reverted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let first = workspace.start(&room, "first")?;
+        let temporary = room.path().join("temporary");
+        fs::write(&temporary, "")?;
+        let peer = workspace.start(&room, "peer")?;
+        assert!(peer.finish()?.unchanged);
+        fs::remove_file(temporary)?;
+        let report = first.finish()?;
+        assert!(report.unchanged);
+        assert!(report.changes.is_none());
+        assert!(report.warning.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_job_id_gets_a_new_participant_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let first = workspace.start(&room, "same")?;
+        let peer = workspace.start(&room, "peer")?;
+        let key = first.key.clone();
+        fs::write(room.path().join("first"), "")?;
+        first.finish()?;
+        let second = workspace.start(&room, "same")?;
+        assert_ne!(second.key, key);
+        assert!(second.finish()?.unchanged);
+        peer.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_capture_keeps_baseline_for_surviving_calls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let first = workspace.start(&room, "first")?;
+        fs::write(room.path().join("solo"), "")?;
+        let second = workspace.start(&room, "second")?;
+        fs::write(room.path().join("overlap"), "")?;
+        let moved = dir.path().join("moved");
+        fs::rename(room.path(), &moved)?;
+        let report = second.finish()?;
+        assert!(!report.unchanged);
+        assert!(report.warning.unwrap().contains("Could not capture"));
+        assert!(workspace.start(&room, "failed-to-start").is_err());
+        fs::rename(moved, room.path())?;
+        let report = first.finish()?;
+        assert_eq!(report.changes.as_deref(), Some("solo"));
+        assert!(report.warning.unwrap().contains("overlap"));
+        Ok(())
     }
 }

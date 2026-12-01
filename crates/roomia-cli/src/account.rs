@@ -3,10 +3,14 @@
 //! An account is a name, a service and a config directory. roomia only points the child process at that
 //! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it.
 use anyhow::{Context, Result, bail, ensure};
+use roomia_core::{
+    room::Room,
+    route::{Settings, register_instance, resolve_config_dir},
+};
 use serde_json::{Map, Value, json};
 use std::{
     env, fs,
-    io::{IsTerminal, Write},
+    io::{IsTerminal, Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
@@ -21,6 +25,7 @@ pub struct Account {
     pub dir: PathBuf,
     /// "login" (the CLI's own login), "token" (subscription token) or "key" (API key).
     pub auth: String,
+    pub scoped: bool,
 }
 
 /// Permissions written into a new claude account so headless calls can edit and run dev tools without
@@ -28,6 +33,12 @@ pub struct Account {
 const CLAUDE_SETTINGS: &str = include_str!("claude-account-settings.json");
 
 const SECRET: &str = ".roomia-secret";
+pub const AUTH_VARS: &[&str] = &[
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+];
 
 impl Account {
     /// Environment for the child process only. A token or key is read from the account's private
@@ -84,7 +95,7 @@ fn libc_nofollow() -> i32 {
 
 fn read_saved_secret(path: &Path) -> Result<String> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let file = fs::OpenOptions::new()
+    let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc_nofollow())
         .open(path)?;
@@ -94,7 +105,9 @@ fn read_saved_secret(path: &Path) -> Result<String> {
         "{} must be a regular file readable only by you (chmod 600)",
         path.display()
     );
-    Ok(fs::read_to_string(path)?)
+    let mut secret = String::new();
+    file.read_to_string(&mut secret)?;
+    Ok(secret)
 }
 
 fn save_secret(dir: &Path, secret: &str) -> Result<()> {
@@ -181,49 +194,49 @@ pub fn all() -> Vec<Account> {
     load()
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(name, value)| {
-            Some(Account {
-                name,
-                service: value["service"].as_str()?.to_owned(),
-                dir: PathBuf::from(value["dir"].as_str()?),
-                auth: value["auth"].as_str().unwrap_or("login").to_owned(),
-            })
-        })
+        .filter_map(|(name, value)| decode(name, &value))
         .collect()
+}
+
+fn decode(name: String, value: &Value) -> Option<Account> {
+    Some(Account {
+        name,
+        service: value["service"].as_str()?.to_owned(),
+        dir: PathBuf::from(value["dir"].as_str()?),
+        auth: value["auth"].as_str().unwrap_or("login").to_owned(),
+        scoped: value["scoped"].as_bool().unwrap_or(false),
+    })
 }
 
 /// Like `resolve`, but a corrupt accounts file is an error instead of "no such account".
 pub fn find(name: &str) -> Result<Option<Account>> {
-    load()?;
-    Ok(resolve(name))
+    load()?
+        .get(name)
+        .map(|value| decode(name.into(), value).with_context(|| format!("invalid account {name}")))
+        .transpose()
 }
 
 /// Variables inherited from the parent that could override this account's sign-in.
+#[cfg(test)]
 pub fn env_remove(account: &Account) -> Vec<String> {
     let set = account.env().unwrap_or_default();
-    [
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-        "CODEX_API_KEY",
-    ]
-    .into_iter()
-    .filter(|name| !set.iter().any(|(key, _)| key == name))
-    .map(str::to_owned)
-    .collect()
+    AUTH_VARS
+        .iter()
+        .copied()
+        .filter(|name| !set.iter().any(|(key, _)| key == name))
+        .map(str::to_owned)
+        .collect()
 }
 
-pub fn resolve(name: &str) -> Option<Account> {
+#[cfg(test)]
+fn resolve(name: &str) -> Option<Account> {
     all().into_iter().find(|account| account.name == name)
 }
 
 fn check_service(service: &str) -> Result<()> {
     match service {
         "claude" | "codex" => Ok(()),
-        "agy" => bail!(
-            "Only one agy instance is allowed: Google's Antigravity terms prohibit pooling \
-             accounts or quota, so roomia does not create a second one."
-        ),
+        "agy" => bail!("{}", roomia_core::route::AGY_INSTANCE_NOTICE),
         other => bail!("accounts are supported for claude and codex, not {other}"),
     }
 }
@@ -231,10 +244,20 @@ fn check_service(service: &str) -> Result<()> {
 fn check_dir(dir: &Path) -> Result<()> {
     let home = home()?;
     let real = |path: PathBuf| fs::canonicalize(&path).unwrap_or(path);
-    let dir = real(dir.to_path_buf());
+    let absolute = std::path::absolute(dir)?;
+    let dir = absolute
+        .ancestors()
+        .find_map(|parent| {
+            parent
+                .canonicalize()
+                .ok()
+                .map(|real| real.join(absolute.strip_prefix(parent).expect("ancestor")))
+        })
+        .unwrap_or(absolute);
     for own in [".claude", ".codex"] {
+        let default = real(home.join(own));
         ensure!(
-            dir != real(home.join(own)),
+            !dir.starts_with(&default) && !default.starts_with(&dir),
             "{} is your main login; give the new account its own directory",
             home.join(own).display()
         );
@@ -243,22 +266,8 @@ fn check_dir(dir: &Path) -> Result<()> {
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 32
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && !matches!(
-            name,
-            "auto" | "claude" | "codex" | "agy" | "opencode" | "local"
-        )
-}
-
-fn next_name(service: &str, taken: &Map<String, Value>) -> String {
-    (2..)
-        .map(|n| format!("{service}{n}"))
-        .find(|name| !taken.contains_key(name))
-        .expect("an unused name exists")
+    roomia_core::route::valid_agent_name(name)
+        && !matches!(name, "claude" | "codex" | "agy" | "opencode" | "local")
 }
 
 fn confirm(yes: bool) -> Result<()> {
@@ -289,15 +298,17 @@ fn have_token() -> Result<bool> {
     Ok(!matches!(line.trim(), "n" | "N" | "no"))
 }
 
-fn login_cmd_token(account: &Account) -> Command {
+fn login_cmd_token(dir: &Path) -> Command {
     let program = env::var("ROOMIA_ACCOUNT_CLI_CLAUDE").unwrap_or_else(|_| "claude".into());
     let mut cmd = Command::new(program);
-    cmd.arg("setup-token")
-        .env("CLAUDE_CONFIG_DIR", &account.dir);
+    cmd.arg("setup-token").env("CLAUDE_CONFIG_DIR", dir);
+    for variable in AUTH_VARS {
+        cmd.env_remove(variable);
+    }
     cmd
 }
 
-fn login_command(account: &Account) -> Command {
+fn login_command(account: &Account, dir: PathBuf) -> Command {
     let service = account.service.to_uppercase();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
         .unwrap_or_else(|_| account.service.clone());
@@ -307,18 +318,26 @@ fn login_command(account: &Account) -> Command {
         _ => cmd.args(["auth", "login"]),
     };
     // Login runs with the directory only; never with a stored secret.
-    cmd.env(
-        match account.service.as_str() {
-            "codex" => "CODEX_HOME",
-            _ => "CLAUDE_CONFIG_DIR",
-        },
-        &account.dir,
-    );
+    roomia_core::adapter::Config {
+        config_dir: Some(dir),
+        env_remove: AUTH_VARS.iter().map(|key| (*key).into()).collect(),
+        ..Default::default()
+    }
+    .env_args(&mut cmd, &account.service);
     cmd
 }
 
 pub fn login(name: &str) -> Result<()> {
-    let account = resolve(name).with_context(|| format!("no account named {name}"))?;
+    let account = find(name)?.with_context(|| format!("no account named {name}"))?;
+    login_account(&account)
+}
+
+pub fn login_account(account: &Account) -> Result<()> {
+    let name = &account.name;
+    let dir = resolve_config_dir(Path::new("."), &account.dir)?;
+    if account.service != "opencode" {
+        check_service(&account.service)?;
+    }
     match account.auth.as_str() {
         "login" => {}
         "token" => {
@@ -327,13 +346,13 @@ pub fn login(name: &str) -> Result<()> {
                     "Generate a token (copy it from the output), then paste it below. If the \
                      browser opens on the wrong account, open the printed URL in a private window."
                 );
-                let _ = login_cmd_token(&account).status();
+                let _ = login_cmd_token(&dir).status();
             }
-            save_secret(&account.dir, &read_secret("Paste the token (hidden): ")?)?;
+            save_secret(&dir, &read_secret("Paste the token (hidden): ")?)?;
             return Ok(());
         }
         _ => {
-            save_secret(&account.dir, &read_secret("Paste the API key (hidden): ")?)?;
+            save_secret(&dir, &read_secret("Paste the API key (hidden): ")?)?;
             return Ok(());
         }
     }
@@ -342,7 +361,7 @@ pub fn login(name: &str) -> Result<()> {
          is the wrong one, copy the URL printed below into a private window (or another browser \
          profile) and sign in with the account you want."
     );
-    let status = login_command(&account)
+    let status = login_command(account, dir)
         .status()
         .with_context(|| format!("could not start the {} CLI", account.service))?;
     ensure!(
@@ -352,21 +371,57 @@ pub fn login(name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn login_manual(account: &Account, yes: bool) -> Result<()> {
+    let path = config_root()?.join("confirmed-logins").join(&account.name);
+    let identity = account.dir.display().to_string();
+    if fs::read_to_string(&path).ok().as_deref() != Some(&identity) {
+        confirm(yes)?;
+        fs::create_dir_all(path.parent().expect("confirmation directory"))?;
+        fs::write(path, identity)?;
+    }
+    login_account(account)
+}
+
+pub fn scope(name: &str) -> Result<()> {
+    let mut map = load()?;
+    let entry = map
+        .get_mut(name)
+        .with_context(|| format!("no account named {name}"))?;
+    entry["scoped"] = true.into();
+    save(&map)
+}
+
 pub fn add(
     service: &str,
     name: Option<&str>,
     method: Option<&str>,
     yes: bool,
     skip_login: bool,
+    room: Option<(&Room, Option<&str>)>,
 ) -> Result<String> {
     check_service(service)?;
+    let settings = room
+        .map(|(room, _)| Settings::load(room.path()))
+        .transpose()?;
     let mut map = load()?;
-    let name = name.map_or_else(|| next_name(service, &map), str::to_owned);
+    let taken = |name: &str| {
+        map.contains_key(name)
+            || settings
+                .as_ref()
+                .is_some_and(|settings| settings.adapter(name).is_some())
+    };
+    let name = match name {
+        Some(name) => name.to_owned(),
+        None => (2..)
+            .map(|number| format!("{service}{number}"))
+            .find(|name| !taken(name))
+            .expect("an unused name exists"),
+    };
     ensure!(
         valid_name(&name),
         "invalid account name {name}: use lowercase letters, digits and -"
     );
-    ensure!(!map.contains_key(&name), "account {name} already exists");
+    ensure!(!taken(&name), "account or instance {name} already exists");
     let dir = config_root()?.join("accounts").join(&name);
     check_dir(&dir)?;
     let auth = match method {
@@ -389,9 +444,13 @@ pub fn add(
     }
     map.insert(
         name.clone(),
-        json!({"service": service, "dir": dir, "auth": auth}),
+        json!({"service": service, "dir": dir, "auth": auth, "scoped": room.is_some()}),
     );
     save(&map)?;
+    if let Some((room, label)) = room {
+        let dir = resolve_config_dir(room.path(), &dir)?;
+        register_instance(room, &name, service, &dir, label)?;
+    }
     println!("created {name} ({service}) in {}", dir.display());
     if !skip_login {
         login(&name)?;
@@ -483,7 +542,7 @@ mod tests {
             fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
             unsafe { env::set_var("ROOMIA_ACCOUNT_CLI_CLAUDE", &fake) };
-            let name = add("claude", None, Some("login"), true, false).unwrap();
+            let name = add("claude", None, Some("login"), true, false, None).unwrap();
             assert_eq!(name, "claude2");
             let account = resolve("claude2").unwrap();
             let mode = fs::metadata(&account.dir).unwrap().permissions();
@@ -496,7 +555,7 @@ mod tests {
             assert!(line.contains("auth login"));
             assert_eq!(account.env().unwrap()[0].0, "CLAUDE_CONFIG_DIR");
             assert_eq!(
-                add("claude", None, Some("login"), true, true).unwrap(),
+                add("claude", None, Some("login"), true, true, None).unwrap(),
                 "claude3"
             );
             remove("claude2").unwrap();
@@ -508,7 +567,7 @@ mod tests {
     #[test]
     fn token_account_passes_secret_only_in_env() {
         with_home(|_| {
-            let name = add("claude", None, Some("token"), true, true).unwrap();
+            let name = add("claude", None, Some("token"), true, true, None).unwrap();
             let account = resolve(&name).unwrap();
             assert!(account.env().is_err(), "no secret saved yet");
             save_secret(&account.dir, "tok-123\n").unwrap();
@@ -526,14 +585,14 @@ mod tests {
                     .unwrap()
                     .contains("tok-123")
             );
-            assert!(add("codex", None, Some("token"), true, true).is_err());
+            assert!(add("codex", None, Some("token"), true, true, None).is_err());
         });
     }
 
     #[test]
     fn rejects_loose_or_linked_secret_and_clears_inherited_keys() {
         with_home(|home| {
-            let name = add("claude", None, Some("key"), true, true).unwrap();
+            let name = add("claude", None, Some("key"), true, true, None).unwrap();
             let account = resolve(&name).unwrap();
             save_secret(&account.dir, "k").unwrap();
             let path = account.dir.join(SECRET);
@@ -551,7 +610,7 @@ mod tests {
                 save_secret(&account.dir, "k").is_err(),
                 "symlink is not followed"
             );
-            let login = add("claude", None, Some("login"), true, true).unwrap();
+            let login = add("claude", None, Some("login"), true, true, None).unwrap();
             let removed = env_remove(&resolve(&login).unwrap());
             assert!(removed.contains(&"ANTHROPIC_API_KEY".to_string()));
             fs::remove_file(&path).unwrap();
@@ -564,11 +623,13 @@ mod tests {
     #[test]
     fn refuses_agy_and_main_logins() {
         with_home(|home| {
-            let error = add("agy", None, None, true, true).unwrap_err().to_string();
+            let error = add("agy", None, None, true, true, None)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("Only one agy instance is allowed"));
             fs::create_dir_all(home.join(".claude")).unwrap();
             assert!(link("main2", "claude", &home.join(".claude"), true).is_err());
-            assert!(add("claude", Some("auto"), Some("login"), true, true).is_err());
+            assert!(add("claude", Some("auto"), Some("login"), true, true, None).is_err());
         });
     }
 }

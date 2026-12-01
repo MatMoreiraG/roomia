@@ -6,4 +6,5 @@ summary: Gemini via Antigravity: ~10k tokens of fixed overhead per call (about 1
 - Quota: weekly, rolling window that starts at the first use after the previous one ends. The real figure comes from the CLI's own `swarm models` reading (what `agy-quota` does); each reading costs about 1%, so do not poll.
 - Use: few big calls, not many small ones. Pass the code inline in the prompt when no tools are needed.
 - Watch: Antigravity terms allow the unmodified CLI as a subagent; never touch its login or use it as a raw model proxy.
+Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.
 Measured 2026-12-01 from 2 real panel readings.

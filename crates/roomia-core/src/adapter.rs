@@ -98,7 +98,7 @@ pub struct Turn {
 impl Turn {
     pub fn result(&self, agent: &str, config: &Config) -> Value {
         let mut result = json!({
-            "agent": agent,
+            "agent": config.agent(agent),
             "role": config.role.as_deref().unwrap_or_else(|| roles::default_role(agent)),
             "model": config.effective_model(agent),
             "effort": config.effort,
@@ -109,6 +109,9 @@ impl Turn {
             "output_tokens": self.usage.output_tokens,
             "seconds": self.seconds,
         });
+        if let Some(account) = &config.account {
+            result["account"] = account.as_str().into();
+        }
         if let (Some(result), Value::Object(metrics)) =
             (result.as_object_mut(), json!(self.metrics))
         {
@@ -189,6 +192,9 @@ pub struct Config {
     pub env_remove: Vec<String>,
     /// Name of the extra account this call runs as, for cost reports.
     pub account: Option<String>,
+    pub instance: Option<String>,
+    pub config_dir: Option<PathBuf>,
+    pub hidden_account_dirs: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -210,11 +216,49 @@ impl Default for Config {
             env: SecretEnv::default(),
             env_remove: Vec::new(),
             account: None,
+            instance: None,
+            config_dir: None,
+            hidden_account_dirs: Vec::new(),
         }
     }
 }
 
 impl Config {
+    pub fn agent<'a>(&'a self, adapter: &'a str) -> &'a str {
+        self.instance.as_deref().unwrap_or(adapter)
+    }
+
+    pub(crate) fn cost_agent(&self, adapter: &str, entry: &CostEntry) -> bool {
+        entry.account == self.account
+            && (entry.agent == self.agent(adapter)
+                || self.account.as_deref() == self.instance.as_deref()
+                    && self.instance.is_some()
+                    && entry.agent == adapter)
+    }
+
+    pub(crate) fn interactive_session(&self, room: &Room, adapter: &str) -> Option<String> {
+        let agent = self.agent(adapter);
+        let session = room.session(agent);
+        if self.instance.is_some() && session.is_some() {
+            return session;
+        }
+        let costs = room.costs().ok()?;
+        if let Some(session) = session
+            && !costs
+                .iter()
+                .rev()
+                .find(|entry| entry.agent == adapter && entry.session == session)
+                .is_some_and(|entry| entry.account.is_some())
+        {
+            return Some(session);
+        }
+        costs
+            .iter()
+            .rev()
+            .find(|entry| self.cost_agent(adapter, entry))
+            .map(|entry| entry.session.clone())
+    }
+
     pub fn apply_role(&mut self, role: &str, capabilities: &roles::Capabilities) -> Result<()> {
         anyhow::ensure!(
             self.effort
@@ -240,6 +284,7 @@ impl Config {
             idle: Some(self.timeout),
             spent: Duration::ZERO,
             cli: false,
+            log: true,
         }
     }
 
@@ -262,12 +307,33 @@ impl Config {
         Some(model.clone())
     }
 
-    pub(crate) fn env_args(&self, cmd: &mut Command) {
+    pub fn env_args(&self, cmd: &mut Command, adapter: &str) {
         for key in &self.env_remove {
             cmd.env_remove(key);
         }
         for (key, value) in &self.env.0 {
             cmd.env(key, value);
+        }
+        if let Some(dir) = &self.config_dir {
+            match adapter {
+                "codex" => {
+                    cmd.env("CODEX_HOME", dir);
+                }
+                "claude" => {
+                    cmd.env("CLAUDE_CONFIG_DIR", dir);
+                }
+                "opencode" => {
+                    for (var, subdir) in [
+                        ("XDG_CONFIG_HOME", "config"),
+                        ("XDG_DATA_HOME", "data"),
+                        ("XDG_STATE_HOME", "state"),
+                        ("XDG_CACHE_HOME", "cache"),
+                    ] {
+                        cmd.env(var, dir.join(subdir));
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -303,7 +369,7 @@ impl SessionRun {
 }
 
 pub(crate) fn call(
-    agent: &str,
+    adapter: &str,
     room: &Room,
     config: &Config,
     prompt: &str,
@@ -322,9 +388,20 @@ pub(crate) fn call(
     let policy = RoomPolicy::load(room.path())?;
     let role_policy = roles::Policy::load(room)?;
     let settings = Settings::load(room.path())?;
-    let role = settings.resolve_role(room, &role_policy, agent, config.role.as_deref(), |_| {
-        Ok(None)
-    })?;
+    let agent = config.agent(adapter);
+    anyhow::ensure!(
+        crate::route::valid_agent_name(agent)
+            && settings.adapter(agent).is_none_or(|value| value == adapter),
+        "invalid instance {agent} for adapter {adapter}"
+    );
+    let role = settings.resolve_adapter_role(
+        room,
+        &role_policy,
+        agent,
+        adapter,
+        config.role.as_deref(),
+        |_| Ok(None),
+    )?;
     let mut config = config.clone();
     if !role_policy.trusted {
         config.args.clear();
@@ -332,11 +409,11 @@ pub(crate) fn call(
     config.apply_role(&role.name, &role.capabilities)?;
     let Some(job) = jobs::current_id() else {
         return jobs.run_sync(
-            agent,
+            adapter,
             &config,
             prompt,
-            |_| call(agent, room, &config, prompt, run),
-            |turn| turn.result(agent, &config),
+            |_| call(adapter, room, &config, prompt, run),
+            |turn| turn.result(adapter, &config),
         );
     };
     let lock = OpenOptions::new()
@@ -364,22 +441,30 @@ pub(crate) fn call(
             let last_cost = costs
                 .iter()
                 .rev()
-                .find(|entry| entry.agent == agent)
+                .find(|entry| config.cost_agent(adapter, entry))
                 .map(|entry| (entry.time, entry.session.clone()));
-            jobs.latest_session(agent)?
+            jobs.latest_session(agent, config.account.as_deref(), &costs)?
                 .into_iter()
                 .chain(last_cost)
                 .max()
                 .map(|(_, id)| id)
         }
-        Continue::Job(id) => Some(jobs.session_job(id, Some(agent))?.session),
+        Continue::Job(id) => {
+            let past = jobs.session_job_with_costs(id, Some(agent), &costs)?;
+            anyhow::ensure!(
+                past.account == config.account,
+                "{} belongs to a different account",
+                past.label
+            );
+            Some(past.session)
+        }
     };
     let previous = || {
         costs.iter().rev().filter(|entry| {
-            entry.agent == agent && resume.as_deref() == Some(entry.session.as_str())
+            config.cost_agent(adapter, entry) && resume.as_deref() == Some(entry.session.as_str())
         })
     };
-    let mut note = (agent == "opencode" && config.effort.is_some() && config.model.is_none())
+    let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
     let mut session = SessionRun::default();
     let mut prompt = workspace_prompt(room, prompt, config.prompt, policy.notes_path.as_deref())?;
@@ -389,9 +474,9 @@ pub(crate) fn call(
             .is_some_and(|size| size > options.max_context)
     {
         if options.on_max_context == OnMaxContext::Compact {
-            if agent == "codex"
-                || agent == "claude"
-                    && crate::adapters::claude::supports_compact(room, options.max_context)
+            if adapter == "codex"
+                || adapter == "claude"
+                    && crate::adapters::claude::supports_compact(room, options.max_context, &config)
             {
                 session.compact = Some(options.max_context);
             } else {
@@ -404,7 +489,7 @@ pub(crate) fn call(
             if let Some((id, previous_session)) =
                 previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
             {
-                let summary = jobs.previous_task(id, agent, previous_session)?;
+                let summary = jobs.previous_task(id, previous_session)?;
                 prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
             }
         } else {
@@ -429,13 +514,19 @@ pub(crate) fn call(
     } else {
         prompt
     };
-    Jobs::new(room).attempt(&job, agent, &config)?;
+    Jobs::new(room).attempt(&job, adapter, &config)?;
     let before = Audit::capture(&role.protection)?;
     let workspace = workspace.start(room, &job)?;
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
     let mut result = run(&config, &role, &mut session, &prompt);
     let seconds = started.elapsed().as_secs_f64();
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<crate::adapters::opencode::FreeLimit>())
+    {
+        jobs.record_limit_hit(&job)?;
+    }
     let report = workspace.finish();
     if let Ok(turn) = &mut result {
         jobs.save_reply(&job, &turn.text)?;
@@ -497,8 +588,18 @@ pub(crate) fn call(
             None => error.to_string(),
         });
     }
-    if session_id.is_some() || report.changes.is_some() || violation.is_some() {
-        jobs.record_call(&job, session_id, report.changes, violation.clone())?;
+    if session_id.is_some()
+        || report.changes.is_some()
+        || report.warning.is_some()
+        || violation.is_some()
+    {
+        jobs.record_call(
+            &job,
+            session_id,
+            report.changes,
+            report.warning,
+            violation.clone(),
+        )?;
     }
     if let Some(id) = session_id {
         let changed =
@@ -519,7 +620,7 @@ pub(crate) fn call(
                 agent: agent.into(),
                 account: config.account.clone(),
                 role: Some(role.name.clone()),
-                model: config.effective_model(agent),
+                model: config.effective_model(adapter),
                 effort: config.effort,
                 note,
                 input_tokens: measurement.usage.input_tokens,
@@ -545,8 +646,13 @@ pub(crate) fn call(
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
             || error.is::<crate::adapters::agy::QuotaRefused>();
         jobs::update_cli(|cli| {
-            cli.retry_safe =
-                report.unchanged && !cli.succeeded && (!cli.spawned || !cli.replied || refused);
+            let can_retry =
+                if let Some(limit) = error.downcast_ref::<crate::adapters::opencode::FreeLimit>() {
+                    limit.before_work && !cli.replied
+                } else {
+                    !cli.succeeded && (!cli.spawned || !cli.replied || refused)
+                };
+            cli.retry_safe = report.unchanged && can_retry;
         });
     }
     result
@@ -593,8 +699,16 @@ pub(crate) fn role_command(
 ) -> Result<Command> {
     let routing = room.path().join("routing.toml");
     let workspace = room.workspace().canonicalize()?;
-    let sandbox = Settings::load(room.path())?.sandbox_mode(agent, role.trusted);
-    let (mut mode, hide) = crate::call_policy::sandbox_home(room.path())?;
+    let settings = Settings::load(room.path())?;
+    let sandbox = settings.sandbox_mode(config.agent(agent), role.trusted);
+    let (mut mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
+    hide.extend(
+        settings
+            .agents()
+            .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
+    );
+    hide.extend(config.hidden_account_dirs.iter().cloned());
+    config.env_args(&mut cmd, agent);
     if !role.trusted {
         mode = SandboxHome::HideSecrets;
     }
@@ -615,7 +729,10 @@ pub(crate) fn role_command(
             mode,
             hide: &hide,
         },
-        writable,
+        || match &config.config_dir {
+            Some(dir) => Ok(vec![dir.clone()]),
+            None => writable(),
+        },
     )
 }
 
@@ -751,6 +868,7 @@ pub(crate) struct ProcessLimits {
     idle: Option<Duration>,
     spent: Duration,
     cli: bool,
+    log: bool,
 }
 
 impl From<Duration> for ProcessLimits {
@@ -760,6 +878,7 @@ impl From<Duration> for ProcessLimits {
             idle: None,
             spent: Duration::ZERO,
             cli: false,
+            log: true,
         }
     }
 }
@@ -784,6 +903,17 @@ pub(crate) fn spawn(
     on_line: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Output> {
     spawn_checked(cmd, limits, on_line, || Ok(()))
+}
+
+pub(crate) fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
+    spawn(
+        cmd,
+        ProcessLimits {
+            log: false,
+            ..timeout.into()
+        },
+        |_| Ok(()),
+    )
 }
 
 pub(crate) fn spawn_checked(
@@ -861,7 +991,7 @@ pub(crate) fn spawn_checked(
         let mut stdout_done = false;
         let mut stderr = Vec::new();
         let mut stderr_done = false;
-        let log_output = jobs::active();
+        let log_output = limits.log && jobs::active();
         let mut stdout_line = |line: &[u8]| {
             if log_output {
                 jobs::output(line);

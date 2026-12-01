@@ -43,6 +43,8 @@ fn cli(room: &Room, fixture: &Path) -> Command {
         .arg(room.path())
         .current_dir(fixture)
         .env("HOME", fixture)
+        .env("XDG_CONFIG_HOME", fixture.join(".config"))
+        .env("XDG_CACHE_HOME", fixture.join("cache"))
         .env("XDG_STATE_HOME", fixture.join("state"))
         .env("PATH", fixture);
     command
@@ -97,6 +99,169 @@ fn content(reply: &Value) -> &str {
 fn data(reply: &Value) -> Value {
     assert_eq!(reply["result"]["isError"], false, "{}", content(reply));
     serde_json::from_str(content(reply)).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let fixture = dir.path();
+    let room = Room::init(fixture.join("room"))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[calls]\nnotes = 'none'\nreply_lines = 0\n",
+    )?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nchairs = 1\n[codex2]\nadapter = 'codex'\n[codex3]\nadapter = 'codex'\n[codex4]\nadapter = 'codex'\n[codex5]\nadapter = 'codex'\n[codex6]\nadapter = 'codex'\n",
+    )?;
+    let fake = fixture.join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+for task do :; done
+: > "started-$task"
+until [ -f "release-$task" ]; do /bin/sleep 0.02; done
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$task"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let tool_data = |name, args| -> Result<Value> {
+        Ok(data(
+            &transcript(&room, fixture, &[tool(1, name, args)], false)?[0],
+        ))
+    };
+    let call = |agent: &str, task: &str| {
+        tool_data(
+            "call_agent",
+            json!({"agent":agent, "task":task, "background":true, "timeout":"10s"}),
+        )
+    };
+    let release = |task: &str| fs::write(room.path().join(format!("release-{task}")), "");
+    let wait_for = |task: &str| -> Result<()> {
+        let start = Instant::now();
+        while !room.path().join(format!("started-{task}")).exists() {
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "{task} did not start"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let mut running = Vec::new();
+    for (index, agent) in ["codex", "codex2", "codex3", "codex4"].iter().enumerate() {
+        let task = format!("task{}", index + 1);
+        let reply = call(agent, task.as_str())?;
+        assert_eq!(reply["chair"], index + 1);
+        assert_eq!(reply["status"], "running");
+        wait_for(task.as_str())?;
+        running.push(reply["id"].as_str().unwrap().to_owned());
+    }
+    let fifth = call("codex5", "fifth")?;
+    let sixth = call("codex6", "sixth")?;
+    let cancelled = call("codex", "cancel")?;
+    for waiting in [&fifth, &sixth, &cancelled] {
+        assert_eq!(waiting["status"], "queued");
+        assert!(waiting["chair"].is_null());
+    }
+    let snapshot = tool_data("room_status", json!({"n": 0}))?;
+    assert_eq!(snapshot["chairs"], 4);
+    assert_eq!(snapshot["jobs"].as_array().unwrap().len(), 7);
+    assert_eq!(snapshot["jobs"][4]["id"], fifth["id"]);
+    let listing = cli(&room, fixture).arg("jobs").output()?;
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout)?;
+    assert!(listing.contains("chair 1") && listing.contains("queued"));
+    for id in &running {
+        assert!(!listing.contains(id));
+    }
+    assert_eq!(tool_data("job_status", json!({"id": 2}))?["id"], running[1]);
+    let removed = tool_data("job_cancel", json!({"id":cancelled["id"]}))?;
+    assert_eq!(removed["error"], "cancelled");
+    assert_eq!(
+        tool_data("room_status", json!({"n": 0}))?["jobs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6
+    );
+
+    release("task2")?;
+    wait_for("fifth")?;
+    assert_eq!(jobs.status(Some("2"))?["id"], fifth["id"]);
+    assert_eq!(jobs.status(sixth["id"].as_str())?["status"], "queued");
+    assert!(!room.path().join("started-sixth").exists());
+    assert!(
+        jobs.status(Some("2F"))
+            .unwrap_err()
+            .to_string()
+            .contains("use 2")
+    );
+    release("task3")?;
+    wait_for("sixth")?;
+    assert_eq!(jobs.status(Some("3"))?["id"], sixth["id"]);
+    assert!(!room.path().join("started-cancel").exists());
+
+    for (task, id) in [
+        ("task1", running[0].as_str()),
+        ("task4", running[3].as_str()),
+        ("fifth", fifth["id"].as_str().unwrap()),
+        ("sixth", sixth["id"].as_str().unwrap()),
+    ] {
+        release(task)?;
+        assert_eq!(
+            jobs.wait(id, Some(Duration::from_secs(5)))?["text"],
+            "finished"
+        );
+    }
+    assert_eq!(
+        tool_data("job_result", json!({"id":"1F"}))?["id"],
+        running[0]
+    );
+    let cli_result = cli(&room, fixture).args(["job", "1F"]).output()?;
+    assert!(cli_result.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli_result.stdout)?["result"]["chair"],
+        1
+    );
+
+    let replacement = call("codex", "replacement")?;
+    assert_eq!(replacement["chair"], 1);
+    assert_eq!(jobs.status(Some("1"))?["id"], replacement["id"]);
+    assert!(
+        jobs.status(Some("1F"))
+            .unwrap_err()
+            .to_string()
+            .contains("use 1")
+    );
+    assert_eq!(jobs.result(&running[0])?["chair"], 1);
+    release("replacement")?;
+    jobs.wait(
+        replacement["id"].as_str().unwrap(),
+        Some(Duration::from_secs(5)),
+    )?;
+
+    let legacy = room
+        .path()
+        .join("jobs")
+        .join(format!("{}.json", running[3]));
+    let mut record: Value = serde_json::from_slice(&fs::read(&legacy)?)?;
+    record.as_object_mut().unwrap().remove("chair");
+    fs::write(legacy, serde_json::to_vec(&record)?)?;
+    assert!(jobs.status(Some(&running[3]))?["chair"].is_null());
+    assert_eq!(jobs.result(&running[3])?["text"], "finished");
+    let empty = jobs.status(Some("4")).unwrap_err().to_string();
+    assert!(empty.contains("chair 4 is empty") && empty.contains("1F"));
+    Ok(())
 }
 
 #[test]
@@ -834,11 +999,16 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         false,
     )?;
     assert_eq!(data(&polls[0])["progress"]["text"], "release");
-    assert!(content(&polls[1]).ends_with(", no new output"));
+    assert!(
+        data(&polls[1])["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(", no new output")
+    );
     fs::write(room.path().join("room.toml"), "[mcp]\nmax_block = '1s'\n")?;
     let waiting = cli(&["job", "wait", prefix, "--timeout", "20ms"])?;
     assert_eq!(waiting.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for job"));
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for chair 1"));
     assert_eq!(status(id)?["status"], "running");
     let waited = thread::scope(|scope| -> Result<_> {
         let waiting = scope.spawn(|| cli(&["job", "wait", prefix, "--timeout", "3s"]));
@@ -891,6 +1061,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         room.path().join("jobs").join(format!("{id}.json")),
     )?)?;
     stale["id"] = "stale-fixture".into();
+    stale["chair"] = Value::Null;
     stale["status"] = "running".into();
     stale["pid"] = 0.into();
     stale["finished"] = Value::Null;
@@ -985,6 +1156,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(output.status.success());
     let queued: Value = serde_json::from_slice(&output.stdout)?;
     let queued_id = queued["id"].as_str().unwrap();
+    assert_eq!(queued["status"], "queued");
+    assert!(queued["chair"].is_null());
     assert_eq!(status(queued_id)?["progress"]["events"], 0);
     let output = cli(&["job", "cancel", queued_id])?;
     assert!(
@@ -1006,8 +1179,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(String::from_utf8_lossy(&waited.stderr).contains("cancelled"));
     assert!(!cli(&["job", "cancel", cancel_id])?.status.success());
     let all = data(&mcp("job_status", json!({}))?);
-    assert_eq!(all["jobs"].as_array().unwrap().len(), 8);
-    let jobs = cli(&["jobs"])?;
+    assert_eq!(all["jobs"].as_array().unwrap().len(), 1);
+    let jobs = cli(&["jobs", "--json"])?;
     assert!(jobs.status.success());
     assert!(
         serde_json::from_slice::<Value>(&jobs.stdout)?["jobs"][0]
@@ -1129,7 +1302,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         let output = process.wait_with_output()?;
         let text = String::from_utf8(output.stdout)?;
         assert!(text.starts_with(&format!("\x1b[38;5;{color}m\u{f02ad}\x1b[0m")));
-        assert!(text.contains(id));
+        assert!(text.contains(if color == 75 { "handoff" } else { "done" }));
+        assert!(!text.contains(id));
         Ok(())
     };
     rendered(75)?;
@@ -1148,7 +1322,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     assert_eq!(data(&done[0])["status"], "done");
     assert_eq!(data(&done[1])["text"], "Reviewed.");
     assert!(
-        String::from_utf8(run(&["jobs"])?.wait_with_output()?.stdout)?
+        String::from_utf8(run(&["jobs", "--json"])?.wait_with_output()?.stdout)?
             .contains("\"status\":\"done\"")
     );
     let cli = run(&["handoff", "gemini", "Second task"])?.wait_with_output()?;
@@ -1393,8 +1567,9 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
     fs::write(dir.path().join("release"), "")?;
     let result = data(&response(&mut first_output)?);
     let warning = result["warning"].as_str().unwrap();
-    assert!(warning.contains(second[0]["id"].as_str().unwrap()) && warning.contains("common"));
+    assert!(warning.contains("chair 1") && warning.contains("common"));
     let status = roomia_core::jobs::Jobs::new(&a).status(result["id"].as_str())?;
+    assert_eq!(status["workspace_warning"], warning);
     let changes = status["changes"].as_str().unwrap();
     assert!(changes.contains("solo-a") && changes.contains("tail-a"));
     assert!(!changes.contains("solo-b"));
@@ -1437,6 +1612,399 @@ fn quota_uses_codex_home_override() -> Result<()> {
             .lines()
             .any(|line| line.starts_with("codex") && line.contains("48%"))
     );
+    Ok(())
+}
+
+#[test]
+fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    for name in ["codex2", "codex3"] {
+        fs::create_dir(home.join(name))?;
+    }
+    for (name, used) in [(".codex", 12), ("codex2", 32), ("codex3", 63)] {
+        let sessions = home.join(name).join("sessions");
+        fs::create_dir_all(&sessions)?;
+        fs::write(
+            sessions.join("rollout-fixture.jsonl"),
+            json!({
+                "timestamp": Utc::now(), "rate_limits": {"primary": {"used_percent": used}}
+            })
+            .to_string(),
+        )?;
+    }
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nmodel = 'second-model'\nsandbox = 'off'\n\
+         [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\n",
+    )?;
+    let fake = home.join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+case "$CODEX_HOME" in
+    "$HOME/codex2") name=codex2 ;;
+    "$HOME/codex3") name=codex3 ;;
+    *) exit 2 ;;
+esac
+test "$ROOMIA_DELEGATE" = "0" || exit 3
+printf '%s\n' "$@" > "$CODEX_HOME/args"
+: > "$CODEX_HOME/started"
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -f "$HOME/codex2/started" ] && [ -f "$HOME/codex3/started" ]; then
+        printf '{"type":"thread.started","thread_id":"session-%s"}\n' "$name"
+        printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$name"
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_tokens":4}}'
+        exit 0
+    fi
+    /bin/sleep 0.1
+done
+exit 4
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let start = cli(&room, home)
+        .args(["call", "codex2", "second", "--background"])
+        .output()?;
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let background: Value = serde_json::from_slice(&start.stdout)?;
+    assert_eq!(background["agent"], "codex2");
+    assert_eq!(background["account"], "codex2");
+    let id = background["id"].as_str().unwrap();
+    let result = cli(&room, home)
+        .args(["call", "codex3", "third"])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result = cli(&room, home)
+        .args(["job", "wait", id, "--timeout", "5s"])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(room.session("codex2").as_deref(), Some("session-codex2"));
+    assert_eq!(room.session("codex3").as_deref(), Some("session-codex3"));
+    assert_eq!(room.session("codex"), None);
+    for name in ["codex2", "codex3"] {
+        assert!(room.path().join(format!(".{name}.lock")).is_file());
+        let entry = room
+            .cost_history()?
+            .into_iter()
+            .find(|entry| entry.agent == name)
+            .unwrap();
+        assert_eq!(entry.account.as_deref(), Some(name));
+        let job: Value = serde_json::from_slice(&fs::read(
+            room.path()
+                .join("jobs")
+                .join(format!("{}.json", entry.job.unwrap())),
+        )?)?;
+        assert_eq!(job["account"], name);
+        assert_eq!(job["agent"], name);
+    }
+    assert!(!room.path().join(".codex.lock").exists());
+    assert!(fs::read_to_string(home.join("codex2/args"))?.contains("-m\nsecond-model\n"));
+    let mismatch = cli(&room, home)
+        .args(["call", "codex3", "wrong instance", "--continue", id])
+        .output()?;
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("belongs to codex2"));
+    let resumed = cli(&room, home)
+        .args(["call", "auto", "same instance", "--continue", id])
+        .output()?;
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(fs::read_to_string(home.join("codex2/args"))?.contains("resume\nsession-codex2\n"));
+    let readings = transcript(&room, home, &[tool(1, "quota", json!({}))], false)?;
+    let readings = data(&readings[0]);
+    let quotas = readings["quotas"].as_array().unwrap();
+    for (name, used) in [("codex", 12.0), ("codex2", 32.0), ("codex3", 63.0)] {
+        let quota = quotas.iter().find(|quota| quota["agent"] == name).unwrap();
+        assert_eq!(quota["windows"][0]["used"]["used_percent"], used);
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    for name in [".claude", ".codex", "claude2", "codex2"] {
+        fs::create_dir(home.join(name))?;
+    }
+    let originals = [
+        (".claude/settings.json", b"{\"main\":true}\n".as_slice()),
+        (".claude.json", b"{\"main\":true}\r\n"),
+        (".codex/config.toml", b"main = true\r\n"),
+        (".bashrc", b"# main bash config\n"),
+        (".zshrc", b"# main zsh config\n"),
+    ];
+    for (path, contents) in originals {
+        fs::write(home.join(path), contents)?;
+    }
+    let config = room.path().join("routing.toml");
+    fs::write(
+        &config,
+        "\
+        [codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\n\
+        [claude2]\nadapter = 'claude'\nconfig_dir = '~/claude2'\nsandbox = 'off'\n",
+    )?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+test "$CODEX_HOME" = "$HOME/codex2" || exit 2
+test -z "$OPENAI_API_KEY" || exit 3
+if [ "$1" = "login" ]; then
+    printf 'login\n' > "$CODEX_HOME/config.toml"
+else
+    printf 'call\n' >> "$CODEX_HOME/config.toml"
+    printf '%s\n' '{"type":"thread.started","thread_id":"second-codex"}'
+    printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+fi
+"#,
+    )?;
+    let claude = home.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+test "$CLAUDE_CONFIG_DIR" = "$HOME/claude2" || exit 2
+test -z "$CLAUDE_CODE_OAUTH_TOKEN" || exit 3
+if [ "$1" = "auth" ]; then
+    printf 'login\n' > "$CLAUDE_CONFIG_DIR/settings.json"
+else
+    printf 'call\n' >> "$CLAUDE_CONFIG_DIR/settings.json"
+    printf '%s\n' '{"type":"result","session_id":"second-claude","result":"ok"}'
+fi
+"#,
+    )?;
+    for path in [codex, claude] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    for (instance, file) in [("codex2", "config.toml"), ("claude2", "settings.json")] {
+        let command = || {
+            let mut command = cli(&room, home);
+            command
+                .env("CODEX_HOME", home.join(".codex"))
+                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
+                .env("OPENAI_API_KEY", "inherited")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "inherited");
+            command
+        };
+        for args in [["login", instance, "--yes"], ["call", instance, "say ok"]] {
+            let output = command().args(args).output()?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert_eq!(fs::read(home.join(instance).join(file))?, b"login\ncall\n");
+    }
+    for (path, contents) in originals {
+        assert_eq!(fs::read(home.join(path))?, contents);
+    }
+    for (adapter, path) in [
+        ("codex", "~/.codex"),
+        ("claude", "~/.claude"),
+        ("codex", "~/linked-main"),
+    ] {
+        if path == "~/linked-main" {
+            std::os::unix::fs::symlink(home.join(".codex"), home.join("linked-main"))?;
+        }
+        fs::write(
+            &config,
+            format!("[second]\nadapter = '{adapter}'\nconfig_dir = '{path}'\n"),
+        )?;
+        let output = cli(&room, home)
+            .args(["login", "second", "--yes"])
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("overlaps the main login"));
+    }
+    Ok(())
+}
+
+#[test]
+fn routes_instances_and_requires_opt_in_for_sibling_failover() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::create_dir(home.join("second"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "\
+        [codex]\nsandbox = 'off'\n\
+        [codex2]\nadapter = 'codex'\nconfig_dir = '~/second'\nlabel = 'Work'\nweight = 10\nsandbox = 'off'\n\
+        [codex-review]\nadapter = 'codex'\ntiers = ['senior']\n",
+    )?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+if [ "$CODEX_HOME" = "$HOME/second" ]; then
+    printf '%s\n' '{"type":"turn.failed","error":{"message":"quota exceeded"}}'
+    exit 1
+fi
+: > "$HOME/primary-ran"
+printf '%s\n' '{"type":"thread.started","thread_id":"primary"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"primary reply"}}'
+"#,
+    )?;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir(room.path().join("agents"))?;
+    fs::write(
+        room.path().join("agents/codex2.md"),
+        "A note for this instance.\n",
+    )?;
+    fs::write(home.join("outside-card"), "outside the room")?;
+    std::os::unix::fs::symlink(
+        home.join("outside-card"),
+        room.path().join("agents/codex.md"),
+    )?;
+    let call = tool(
+        1,
+        "call_agent",
+        json!({"agent":"auto","task":"Format files"}),
+    );
+    let responses = transcript(
+        &room,
+        home,
+        &[
+            call.clone(),
+            tool(2, "room_status", json!({})),
+            tool(3, "agent_manual", json!({"agent":"codex2"})),
+            tool(
+                4,
+                "call_agent",
+                json!({"agent":"claude9","task":"Format files"}),
+            ),
+            tool(5, "agent_manual", json!({"agent":"codex"})),
+        ],
+        false,
+    )?;
+    assert!(content(&responses[0]).contains("quota exceeded"));
+    assert!(!home.join("primary-ran").exists());
+    let status = data(&responses[1]);
+    let codex_quota = &status["quotas"][0];
+    assert_eq!(codex_quota["agents"], json!(["codex", "codex-review"]));
+    let second = status["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["agent"] == "codex2")
+        .unwrap();
+    assert_eq!(second["adapter"], "codex");
+    assert_eq!(second["label"], "Work");
+    let card = data(&responses[2])["card"].as_str().unwrap().to_owned();
+    assert!(card.contains("Best tokens-per-task") && card.contains("A note for this instance."));
+    assert!(content(&responses[3]).contains("Run `roomia account add claude` in a terminal."));
+    assert!(!content(&responses[4]).contains("outside the room"));
+    let manual = cli(&room, home).args(["agents", "--manual"]).output()?;
+    assert!(
+        manual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&manual.stderr)
+    );
+    let index: Value = serde_json::from_slice(&manual.stdout)?;
+    assert!(
+        index["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["agent"] == "codex2")
+    );
+    fs::write(
+        room.path().join("room.toml"),
+        "[accounts]\nfailover = true\n",
+    )?;
+    let responses = transcript(&room, home, &[call], false)?;
+    let result = data(&responses[0]);
+    assert_eq!(result["agent"], "codex");
+    assert!(
+        result["warning"]
+            .as_str()
+            .unwrap()
+            .contains("OpenAI forbids circumventing rate limits")
+    );
+    assert!(home.join("primary-ran").exists());
+    fs::write(
+        room.path().join("routing.toml"),
+        "[agy2]\nadapter = 'agy'\n",
+    )?;
+    let output = cli(&room, home).arg("agents").output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Only one agy instance is allowed"));
+    Ok(())
+}
+
+#[test]
+fn account_setup_registers_only_the_current_room_until_linked() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let first = Room::init(home.join("first"))?;
+    let second = Room::init(home.join("second"))?;
+    let routing = first.path().join("routing.toml");
+    fs::write(
+        &routing,
+        "# Keep this comment.\n[codex2]\nadapter = 'codex'\n",
+    )?;
+    let output = cli(&first, home)
+        .args([
+            "account",
+            "add",
+            "codex",
+            "--yes",
+            "--no-login",
+            "--label",
+            "Work",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = fs::read_to_string(&routing)?;
+    assert!(text.starts_with("# Keep this comment."));
+    assert!(text.contains("[codex3]") && text.contains("label = \"Work\""));
+    let output = cli(&second, home)
+        .args(["call", "codex3", "unlinked"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("account link codex3"));
+    let run = |args: &[&str]| -> Result<()> {
+        let output = cli(&second, home).args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    run(&["account", "link", "codex3"])?;
+    let second_config = second.path().join("routing.toml");
+    assert!(fs::read_to_string(&second_config)?.contains("[codex3]"));
+    run(&["account", "remove", "codex3"])?;
+    assert!(!fs::read_to_string(second_config)?.contains("[codex3]"));
+    assert!(home.join(".config/roomia/accounts/codex3").is_dir());
+    assert_eq!(fs::read_to_string(routing)?, text);
     Ok(())
 }
 
@@ -1817,5 +2385,184 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
         "after"
     );
     assert_ne!(git(&["rev-parse", "HEAD"])?, before);
+    Ok(())
+}
+
+#[test]
+fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nweight = 10\nsandbox = 'off'\n[codex]\nweight = 1\ntiers = ['junior', 'senior']\n",
+    )?;
+    let opencode = home.join("opencode");
+    fs::write(
+        &opencode,
+        r#"#!/bin/sh
+if test "$1" = stats; then
+    test "$2" = --json && test "$3" = --days && test "$4" -ge 1 || exit 10
+    /bin/cat "$HOME/stats.json"
+    exit
+fi
+printf 'run\n' >> "$HOME/opencode-runs"
+case "$*" in
+  *partial*) /bin/cp "$HOME/hit-stats.json" "$HOME/stats.json"; printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}' ;;
+esac
+printf '%s\n' '{"type":"error","sessionID":"open","error":{"type":"provider.free-limit","status":429,"retryAfterMs":13250000}}'
+"#,
+    )?;
+    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf 'run\n' >> "$HOME/codex-runs"
+printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.completed","item":{"type":"agent_message","text":"fallback completed"}}'
+"#,
+    )?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    let stats = |input| {
+        fs::write(
+            home.join("stats.json"),
+            json!({
+                "tokens": {"input": input, "output": 75, "reasoning": 25}
+            })
+            .to_string(),
+        )
+    };
+    stats(900)?;
+
+    let output = cli(&room, home)
+        .args(["call", "auto", "format this"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8(output.stdout)?.contains("fallback completed"));
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let list = jobs.status(None)?;
+    let completed = &list["jobs"][0];
+    assert_eq!(completed["status"], "done");
+    assert_eq!(completed["agent"], "codex");
+    assert_eq!(completed["limit_hit"], true);
+
+    let quota = |expected: &str| -> Result<()> {
+        let result = cli(&room, home).args(["quota", "opencode"]).output()?;
+        assert!(result.status.success());
+        let result = String::from_utf8(result.stdout)?;
+        assert!(result.contains(expected), "{result}");
+        Ok(())
+    };
+    quota("limited until")?;
+    let route = |agent: &str| -> Result<()> {
+        let output = cli(&room, home).args(["route", "format this"]).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8(output.stdout)?.starts_with(agent));
+        Ok(())
+    };
+    route("codex:")?;
+
+    let cache_path = home.join("cache/roomia/opencode-quota.json");
+    let expire = || -> Result<()> {
+        let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path)?)?;
+        cache["limited_until"] = json!(Utc::now() - Duration::minutes(1));
+        fs::write(&cache_path, cache.to_string())?;
+        Ok(())
+    };
+    expire()?;
+    stats(1350)?;
+    quota("~45% (estimate)")?;
+    route("opencode:")?;
+
+    fs::write(
+        home.join("hit-stats.json"),
+        json!({
+            "tokens": {"input": 2100, "output": 75, "reasoning": 25}
+        })
+        .to_string(),
+    )?;
+    let output = cli(&room, home)
+        .args(["call", "auto", "format partial task"])
+        .output()?;
+    assert!(!output.status.success());
+    let limit = jobs.status(None)?["jobs"][0].clone();
+    assert_eq!(limit["status"], "limit_hit");
+    assert_eq!(limit["limit_hit"], true);
+    assert_eq!(
+        fs::read_to_string(home.join("codex-runs"))?.lines().count(),
+        1
+    );
+
+    expire()?;
+    stats(2650)?;
+    quota("~50% (estimate)")?;
+    route("opencode:")?;
+    stats(3150)?;
+    quota("~95% (estimate)")?;
+    route("codex:")?;
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path)?)?;
+    cache["limited_until"] = json!(Utc::now() - Duration::days(2));
+    fs::write(&cache_path, cache.to_string())?;
+    quota("window may have reset")?;
+    route("opencode:")?;
+
+    let reply = transcript(
+        &room,
+        home,
+        &[tool(
+            1,
+            "call_agent",
+            json!({"agent":"auto", "task":"format this"}),
+        )],
+        false,
+    )?;
+    let reply = data(&reply[0]);
+    assert_eq!(reply["agent"], "codex");
+    assert_eq!(reply["limit_hit"], true);
+    Ok(())
+}
+
+#[test]
+fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    let agy = home.join("agy");
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+test "$#" -eq 4 && test "$1" = -p && test "$3" = --effort && test "$4" = low || exit 11
+case "$2" in
+    *'swarm tool with action "models"'*) ;;
+    *) exit 12 ;;
+esac
+printf 'probe\n' >> "$HOME/agy-probes"
+printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"2099-12-08T20:07:57Z"}}}\n'
+"#,
+    )?;
+    fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
+    let route = || {
+        cli(&room, home)
+            .args(["route", "--tier", "senior", "review this"])
+            .output()
+    };
+    assert!(route()?.status.success());
+    assert!(!home.join("agy-probes").exists());
+    for _ in 0..2 {
+        let output = cli(&room, home).args(["quota", "agy"]).output()?;
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)?.contains("94% (read "));
+    }
+    assert!(route()?.status.success());
+    assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
     Ok(())
 }

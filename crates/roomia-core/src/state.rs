@@ -47,7 +47,12 @@ pub(crate) fn edit_json<T: serde::Serialize + serde::de::DeserializeOwned + Defa
     path: &Path,
     edit: impl FnOnce(&mut T) -> Result<R>,
 ) -> Result<R> {
-    let lock = fs::File::open(path.parent().expect("state file parent"))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let lock = fs::File::open(parent)?;
     lock.lock()?;
     let _guard = UnlockOnDrop(lock);
     let mut value = read_json(path)?;
@@ -95,6 +100,30 @@ fn root() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_state_creates_a_missing_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("missing/parent/state.json");
+        edit_json(&file, |value: &mut Vec<u64>| {
+            value.push(42);
+            Ok(())
+        })?;
+        assert_eq!(read_json::<Vec<u64>>(&file)?, vec![42]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_state_inside_a_room_opened_through_a_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = crate::room::Room::init(dir.path().join("room"))?;
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(room.path(), &alias)?;
+        let alias = crate::room::Room::open(alias)?;
+        assert_eq!(alias.path(), room.path());
+        assert!(external(&room.path().join("state"), &alias).is_err());
+        Ok(())
+    }
 
     #[test]
     fn explicit_unlock_releases_the_lock_with_an_inherited_descriptor() -> Result<()> {

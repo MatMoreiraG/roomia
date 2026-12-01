@@ -9,7 +9,7 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
         json_lines, spawn, tokens, turn,
     },
-    quota::{CLAUDE_CACHE, Quota, cache_dir, claude_info, read_claude, write_cache},
+    quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
     room::Room,
 };
 
@@ -29,7 +29,6 @@ impl Claude {
             cmd.args(["--resume", id]);
         }
         cmd.args(&self.0.args);
-        self.0.env_args(&mut cmd);
         self.0.model_arg(&mut cmd, "--model");
         self.0.effort_arg(&mut cmd);
         if let Some(limit) = session.compact {
@@ -64,7 +63,7 @@ impl Adapter for Claude {
             &self.0,
             prompt,
             |config, role, session, prompt| {
-                let cache = cache_dir(&config.home);
+                let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
                 let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     crate::platform::native_state(self.name(), &config.home)
@@ -93,22 +92,28 @@ impl Adapter for Claude {
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
-        let id = room.session(self.name())?;
+        let id = self.0.interactive_session(room, self.name())?;
         let mut cmd = claude_command(room);
         cmd.args(&self.0.args).args(["--resume", &id]);
         Some(cmd)
     }
 
     fn quota(&self, room: &Room) -> Quota {
-        read_claude(&self.0.home, room.path(), Utc::now())
+        read_claude_account(
+            &self.0.home,
+            room.path(),
+            self.0.config_dir.as_deref(),
+            Utc::now(),
+        )
     }
 }
 
-pub(crate) fn supports_compact(room: &Room, limit: u64) -> bool {
+pub(crate) fn supports_compact(room: &Room, limit: u64, config: &Config) -> bool {
     if limit < 100_000 {
         return false;
     }
     let mut cmd = claude_command(room);
+    config.env_args(&mut cmd, "claude");
     cmd.arg("--help");
     spawn(cmd, Duration::from_secs(3), |_| Ok(())).is_ok_and(|output| {
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("--autocompact")
@@ -169,7 +174,7 @@ fn cache_rate_event(cache: &Path, event: &Value) -> Result<()> {
         "rate_limit_info": clean,
         "read_at": Utc::now(),
     });
-    write_cache(cache, CLAUDE_CACHE, &event)
+    write_claude_cache(cache, &event)
 }
 
 pub(crate) fn result_text(event: &Value) -> Option<&str> {

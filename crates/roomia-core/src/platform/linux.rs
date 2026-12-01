@@ -219,27 +219,8 @@ fn hidden_paths(
     agent_dirs: &[PathBuf],
 ) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
     let base = home.home.canonicalize()?;
-    let defaults = [
-        ".ssh",
-        ".gnupg",
-        ".codex",
-        ".claude",
-        ".claude.json",
-        ".gemini",
-        ".config/gh",
-        ".config/example",
-        ".config/roomia/accounts",
-        ".aws",
-        ".azure",
-        ".config/gcloud",
-        ".kube",
-        ".docker",
-        ".netrc",
-        ".git-credentials",
-        ".password-store",
-    ];
     let mut paths = std::collections::BTreeMap::new();
-    for path in defaults
+    for path in super::SECRET_PATHS
         .iter()
         .map(|path| base.join(path))
         .chain(home.hide.iter().map(|path| {
@@ -508,6 +489,64 @@ mod tests {
     }
 
     #[test]
+    fn hides_instance_config_dirs_and_binds_only_the_selected_login() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().join("home");
+        let room = fixture.path().join("room");
+        let workspace = fixture.path().join("project");
+        let selected = fixture.path().join("selected");
+        let sibling = fixture.path().join("sibling");
+        let default = home.join(".claude");
+        for dir in [&room, &workspace, &selected, &sibling, &default] {
+            fs::create_dir_all(dir)?;
+        }
+        let routing = room.join("routing.toml");
+        fs::write(
+            &routing,
+            format!(
+                "[claude2]\nadapter = 'claude'\nconfig_dir = '{}'\n[claude3]\nadapter = 'claude'\nconfig_dir = '{}'\n",
+                selected.display(),
+                sibling.display()
+            ),
+        )?;
+        let settings = crate::route::Settings::load(&room)?;
+        let hide: Vec<_> = settings
+            .agents()
+            .filter_map(|name| settings.config_dir(name).map(Path::to_owned))
+            .collect();
+        let command = sandbox_command(
+            &room,
+            &workspace,
+            SandboxPolicy {
+                routing: &routing,
+                role: None,
+                hooks: None,
+                native: true,
+            },
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &hide,
+            },
+            std::slice::from_ref(&selected),
+        )?;
+        let args: Vec<_> = command.get_args().collect();
+        for masked in [&default, &sibling] {
+            assert!(
+                args.windows(2)
+                    .any(|args| args == ["--tmpfs", masked.to_str().unwrap()])
+            );
+        }
+        let selected = selected.to_str().unwrap();
+        assert!(!args.windows(2).any(|args| args == ["--tmpfs", selected]));
+        assert!(
+            args.windows(3)
+                .any(|args| args == ["--bind", selected, selected])
+        );
+        Ok(())
+    }
+
+    #[test]
     fn sandbox_prevents_changes_to_role_mounts() -> Result<()> {
         use crate::{adapter::Config, roles, room::Room, route::Settings};
         let temp = tempfile::tempdir()?;
@@ -535,8 +574,14 @@ mod tests {
 
         let settings = Settings::load(root)?;
         let policy = roles::Policy::load(&room)?;
-        let role =
-            settings.resolve_role(&room, &policy, "opencode", Some("intern"), |_| Ok(None))?;
+        let role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "opencode",
+            "opencode",
+            Some("intern"),
+            |_| Ok(None),
+        )?;
         let config = Config {
             home: temp.path().to_owned(),
             ..Config::default()

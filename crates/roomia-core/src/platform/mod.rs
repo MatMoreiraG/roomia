@@ -8,6 +8,26 @@ use anyhow::Result;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+pub(crate) const SECRET_PATHS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".codex",
+    ".claude",
+    ".claude.json",
+    ".gemini",
+    ".config/gh",
+    ".config/example",
+    ".config/roomia/accounts",
+    ".aws",
+    ".azure",
+    ".config/gcloud",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".git-credentials",
+    ".password-store",
+];
+
 pub trait Platform {
     fn foreground_pid(&self, pty_leader_pid: u32) -> Option<u32>;
     fn freeze(&self, pid: u32) -> Result<()>;
