@@ -168,7 +168,7 @@ free one, e.g. OpenCode with a free model) is a valid room.
    - **Quotas:** reliably read what's left on Claude, agy and Codex from logs/output only.
    - **GPUI + terminal:** a GPUI window running a shell through `alacritty_terminal`: launch < 200 ms? typing latency?
      memory?
-   - **Done 2026-12-01, all three work** (details and numbers: `spikes/RESULTS.md`). GPUI: first frame 125–170 ms,
+   - **Done 2026-12-01, all three work** (details and numbers: `spikes/RESULTS.md`). GPUI: first frame 125–216 ms, typing latency judged instant by the user,
      ~165 MB with 6 terminals. Next GPUI step: render shaped text runs per row instead of one div per cell.
 1. **Core (Linux only, personal use):** library + CLI with no UI: room state, adapters (Claude + agy + Codex),
    headless calls with persistent sessions, quota reading from logs, an MCP server for the leader to delegate.
