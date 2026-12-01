@@ -297,6 +297,7 @@ fn execute(
         // The secret is read here, per call, and never written to the job record.
         if let Some(account) = account.as_deref().and_then(crate::account::resolve) {
             config.env = account.env()?;
+            config.account = Some(account.name.clone());
         }
         let name = agent.name();
         if background {
