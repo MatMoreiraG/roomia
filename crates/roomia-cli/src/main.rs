@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use sala_core::{
+use roomia_core::{
     adapter::{Adapter, Config},
     adapters::{Agy, Claude, Codex},
     quota::{read_agy, read_claude, read_codex},

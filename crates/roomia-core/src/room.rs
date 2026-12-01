@@ -123,7 +123,7 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path.parent().context("file has no parent directory")?;
     let (temporary, mut file) = loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".sala-{}-{serial}.tmp", std::process::id()));
+        let temporary = parent.join(format!(".roomia-{}-{serial}.tmp", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)

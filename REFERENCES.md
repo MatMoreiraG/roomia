@@ -22,7 +22,7 @@
 routing by each subscription's **remaining quota**, in a fast native app.
 
 ## Audience and risks
-- **Who'd pick sala over a Claude Max plan:** people outside the US (a US$ 100–200 Max hurts), people who keep hitting
+- **Who'd pick roomia over a Claude Max plan:** people outside the US (a US$ 100–200 Max hurts), people who keep hitting
   limits, people who want a second opinion from another lab, privacy (local model).
   "lots of people starting out can't afford a Max and would rather pay for 3 small ones."
 - **Who'd pick Max:** heavy use (the leader is the bottleneck), people who want simplicity.
@@ -31,7 +31,7 @@ routing by each subscription's **remaining quota**, in a fast native app.
 - **Validate without marketing:** personal use → open source → watch for stars/issues/requests.
 
 ## Free sources that "add up" (researched 2026-12-01)
-Each one becomes a sala adapter (machine-readable quota = great for the panel).
+Each one becomes a roomia adapter (machine-readable quota = great for the panel).
 - **Ollama (local):** unlimited; summarize, classify, draft, private stuff; background queue.
 - **Groq:** ~1,000 requests/day, very fast; free account, no card.
 - **OpenCode + Zen free models:** `opencode run`, rotating free models, no account.

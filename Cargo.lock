@@ -371,6 +371,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "roomia-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "roomia-core",
+]
+
+[[package]]
+name = "roomia-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "rustix"
 version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -388,27 +409,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "sala-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "sala-core",
-]
-
-[[package]]
-name = "sala-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "nix",
- "serde",
- "serde_json",
- "tempfile",
-]
 
 [[package]]
 name = "serde"

@@ -1,10 +1,10 @@
-# sala — several AI agents working together, in a single room
+# roomia — several AI agents working together, in a single room
 
-> **Status:** phase 0 (spikes) done 2026-12-01; next: phase 1 (core).
+> **Status:** phase 0 (spikes) done 2026-12-01; phase 1 (core) started: `crates/` (Rust workspace, `roomia` CLI).
 > Code is written by Claude. UI: GPUI (Zed-style). Requirement #1: **blazing fast** (like Zed/yazi).
-> To start: open Claude in `~/lab/project/`, in a fresh session.
+> To start: open Claude in `~/lab/project/` (local folder keeps the old name), in a fresh session.
 
-*"sala"* is Portuguese for *room*.
+*"roomia"* = *room* + *IA* (Portuguese for AI). Working name; previously "sala" (Portuguese for *room*).
 
 ## The idea
 "I want all of you to be able to work together with you leading, sharing the same 'memory', looking at the 'same'
@@ -12,7 +12,7 @@ screen, as if you were all in a room together while I'm talking — but without 
 
 A **meeting room**, not a panel of windows:
 - The user talks to **one** leader, **whichever CLI the user prefers** (Claude Code, Codex, Gemini via `agy`, OpenCode
-  with a free model...). The leader runs the show. No participant is special or required: sala works with whatever
+  with a free model...). The leader runs the show. No participant is special or required: roomia works with whatever
   subset is installed, even a single CLI, and never assumes Claude Code is there.
 - The others (whatever else is installed: another subscription, a free model, a local model, whatever comes next)
   are "in the room": they know what was said and see the same board and the same memory.
@@ -72,7 +72,7 @@ Cycle:
       **background sessions** do: the window = `claude --bg --resume <id>` + `claude attach` (history on screen in
       0.2 s); while it runs, headless resume is refused with a clear error; closing = `claude stop`. Status for free
       via `claude agents --json`.
-    - **agy and others:** no lock known → sala enforces it (while the window is open, the leader's tasks wait or go
+    - **agy and others:** no lock known → roomia enforces it (while the window is open, the leader's tasks wait or go
       to another participant).
 - Verified in phase 0: claude, agy and codex all resume interactively a session created headless, with full history,
   and turns typed in the TUI are visible to later headless calls.
