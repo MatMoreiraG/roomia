@@ -1,0 +1,37 @@
+
+ ▄▀▀▄        Antigravity CLI 1.5.20
+▀▀▀▀▀▀       user@example.com
+▀▀▀▀▀▀▀▀      /tmp/sala-sess-agy
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Remember the codeword HERON-31. Reply only: noted.
+
+  noted.
+
+────────────────────────────────────────────────────────────
+> Also remember the color MAUVE. Reply only: noted.
+
+  noted.
+
+────────────────────────────────────────────────────────────
+> What codeword and what color did I ask you to remember? Answer in one line.
+
+  Codeword: HERON-31; Color: MAUVE.
+
+────────────────────────────────────────────────────────────
+> What is 123 + 321? Digits only.
+
+  444
+
+────────────────────────────────────────────────────────────
+> What arithmetic question did I ask most recently and your answer? One line.
+
+⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 163h36m53s.
+Error ID: b4f9dfcd-de09-4e07-8362-cb64aabce4b3-12
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts

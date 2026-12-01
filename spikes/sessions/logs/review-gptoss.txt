@@ -1,0 +1,7 @@
+[0m
+> build · @cf/openai/gpt-oss-120b
+1. The cleanup kills the whole tree with SIGTERM then immediately SIGKILL after a fixed 1 s sleep, without waiting for children to exit or reaping each PID, which can leave zombies or kill processes that haven’t terminated yet.  
+2. `pump()` only keeps the last 16 bytes (`tail = bytes(buf[-16:]) + data`) when scanning for reply sequences, so escape codes longer than 16 bytes are missed and the driver may block waiting for a reply that was never detected.  
+3. Any `OSError` from `os.read(fd, …)` is treated as EOF (`return None`), so transient errors like `EAGAIN` or interrupted system calls cause the driver to think the child died prematurely.  
+4. Regexes in “wait” and “if” are compiled without validation; an invalid pattern raises `re.error` and aborts the script instead of recording a step error.  
+5. The “send” mode iterates over each **byte** of the UTF‑8 encoded string, inserting a delay per byte; multibyte Unicode characters are split, corrupting the input sent to the PTY.
