@@ -23,6 +23,8 @@ Init writes a commented `routing.toml` and preserves edits. Rooms without it use
 
 Calls use the explicit model first, then the agent model in `routing.toml`, then the adapter default. New rooms set OpenCode to `opencode/deepseek-v4.1-flash-free`, and route output shows the model for each candidate.
 
+Set `args = ["--search"]` or `effort = "high"` under an agent in `routing.toml`. Extra arguments also apply to `open`, so use flags that work in both modes if you use both. The CLI `--effort` and MCP `effort` override the agent setting. Choose `low`, `medium`, `high`, `xhigh`, or `max`. Codex, Claude, and agy pass effort to the CLI. OpenCode and local select a model variant. OpenCode without a selected model keeps its CLI default and records why effort was ignored in `costs.log`. Jobs and cost entries record the requested effort.
+
 Routing only looks at installed, enabled adapters that take the task's tier (given, or guessed from the task text). It skips anything at 90% of its 5 h window or 95% of the week, reading ranges by their high end, then sorts by weight and, for equal weights, by how much weekly quota is left per remaining day. If usage is known but the reset time isn't, it assumes seven days. With no reading at all, free and local models count as unlimited and paid ones go to the end of the list, since an unread quota could be nearly gone (headroom is null in MCP).
 
 `roomia route` and MCP `route` report the pick. `roomia call auto` calls the first. Over MCP, a failed junior call on `auto` is retried once with the next candidate; senior calls aren't retried. Failures are written to the minutes, and an explicit `model` is passed unchanged to every attempt.
@@ -33,7 +35,7 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
 
 - `room_status {n?}` returns the workspace path, board, last `n` minutes entries in order (default 20), adapters on PATH, stored session IDs and quotas.
 - `route {task, tier?}` returns the pick, reason and ranking.
-- `call_agent {task, agent?, tier?, model?, timeout?, background?}` returns a reply with session ID and usage, or a background job ID. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
+- `call_agent {task, agent?, tier?, model?, effort?, timeout?, background?}` returns a reply with session ID and usage, or a background job ID. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
 - `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run in the workspace.
 

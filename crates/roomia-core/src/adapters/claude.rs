@@ -13,6 +13,20 @@ use crate::{
 #[derive(Default)]
 pub struct Claude(pub Config);
 
+impl Claude {
+    fn headless_cmd(&self, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+        let mut cmd = claude_command(room);
+        if let Some(id) = session {
+            cmd.args(["--resume", id]);
+        }
+        cmd.args(&self.0.args);
+        self.0.model_arg(&mut cmd, "--model");
+        self.0.effort_arg(&mut cmd);
+        cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
+        cmd
+    }
+}
+
 impl Adapter for Claude {
     fn name(&self) -> &str {
         "claude"
@@ -20,13 +34,8 @@ impl Adapter for Claude {
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let mut cmd = claude_command(room);
-            cmd.args(["-p", prompt, "--output-format", "stream-json", "--verbose"]);
-            if let Some(id) = session {
-                cmd.args(["--resume", id]);
-            }
-            self.0.model_arg(&mut cmd, "--model");
             let cache = cache_dir(&self.0.home);
+            let cmd = self.headless_cmd(room, session, prompt);
             let output = spawn(cmd, self.0.timeout, |line| cache_rate_event(&cache, line))?;
             output.ensure_success("Claude")?;
             parse(&output.stdout)
@@ -36,7 +45,7 @@ impl Adapter for Claude {
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
         let id = room.session(self.name())?;
         let mut cmd = claude_command(room);
-        cmd.args(["--resume", &id]);
+        cmd.args(&self.0.args).args(["--resume", &id]);
         Some(cmd)
     }
 
@@ -153,6 +162,35 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
 mod tests {
     use super::*;
     use crate::quota::{Reading, read_claude_cached};
+
+    #[test]
+    fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            args: vec!["--add-dir".into(), "some folder".into()],
+            model: Some("provider/model".into()),
+            effort: Some(crate::adapter::Effort::Xhigh),
+            ..Config::default()
+        };
+        let cmd = Claude(config).headless_cmd(&room, Some("session"), "prompt");
+        let args: Vec<_> = cmd.get_args().collect();
+        let expected = &[
+            "--add-dir",
+            "some folder",
+            "--model",
+            "provider/model",
+            "--effort",
+            "xhigh",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "-p",
+            "prompt",
+        ];
+        assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
 
     #[test]
     fn parses_result_and_caches_rate_event() -> Result<()> {

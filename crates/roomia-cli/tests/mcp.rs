@@ -221,7 +221,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     let call = tool(
         1,
         "call_agent",
-        json!({"agent":"codex","task":"First line\nDetails","model":"fixture"}),
+        json!({"agent":"codex","task":"First line\nDetails","model":"fixture","effort":"xhigh"}),
     );
     let calls = transcript(
         &room,
@@ -247,6 +247,11 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     let args = fs::read_to_string(&invocation)?;
     assert!(args.contains("resume\ntest-thread\n"));
     assert!(args.contains("-m\nfixture\n"));
+    assert!(args.contains("model_reasoning_effort=\"xhigh\"\n"));
+    let cost_log = fs::read_to_string(room.path().join("costs.log"))?;
+    for cost in cost_log.lines() {
+        assert_eq!(serde_json::from_str::<Value>(cost)?["effort"], "xhigh");
+    }
     assert!(args.contains(&format!(
         "You are a subagent in a roomia room at {}. Read board.md and the recent minutes.md first. Write any file deliverable into deliverables/. Reply with a short summary.\n\nFirst line\nDetails",
         room.path().display()
@@ -489,7 +494,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let queued = data(&mcp(
         "call_agent",
         json!({
-            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m",
+            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high",
         }),
     )?);
     assert_eq!(queued["status"], "running");
@@ -511,6 +516,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     fs::write(room.path().join("release"), "")?;
     let done = until(id, &|state| state["status"] == "done")?;
     assert_eq!(done["session"], "job-thread");
+    assert_eq!(done["effort"], "high");
     assert_eq!(
         done["progress"],
         json!({"text":"Waiting for release\nJob reply","events":4,"text_events":2})

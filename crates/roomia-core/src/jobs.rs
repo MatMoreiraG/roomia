@@ -1,8 +1,11 @@
 use std::{
     cell::RefCell,
+    env,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     hash::{BuildHasher, RandomState},
     io::{self, BufRead, BufReader, Write},
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    adapter::{Config, Effort},
     adapters::{agy, claude, codex, opencode},
     room::{Room, atomic_write},
 };
@@ -45,6 +49,7 @@ struct Job {
     id: String,
     agent: String,
     model: Option<String>,
+    effort: Option<Effort>,
     task: String,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
@@ -208,15 +213,18 @@ impl Jobs {
         &self,
         room: &Room,
         agent: &str,
-        model: Option<&str>,
+        config: &Config,
         task: &str,
         plan: Value,
     ) -> Result<Value> {
+        let current = env::current_exe().ok();
+        let runner = runner_path(current.as_deref(), env::var_os("PATH"))
+            .context("cannot find an executable roomia job runner")?;
         let _lock = self.lock()?;
         let started = Utc::now();
         let seed = RandomState::new().hash_one(started) as u32 % ID_SPACE;
         let (id, log) = self.reserve_id(seed)?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(runner);
         command
             .arg("--room")
             .arg(room.path())
@@ -229,7 +237,8 @@ impl Jobs {
         let job = Job {
             id,
             agent: agent.into(),
-            model: model.map(str::to_owned),
+            model: config.effective_model(agent),
+            effort: config.effort,
             task: task.into(),
             started,
             finished: None,
@@ -249,7 +258,9 @@ impl Jobs {
             let _ = child.wait();
         });
         result?;
-        Ok(json!({"id": job.id, "status": job.status, "agent": job.agent, "model": job.model}))
+        Ok(
+            json!({"id": job.id, "status": job.status, "agent": job.agent, "model": job.model, "effort": job.effort}),
+        )
     }
 
     pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
@@ -295,6 +306,7 @@ impl Jobs {
                     job.agent = agent.into();
                 }
                 job.model = result["model"].as_str().map(str::to_owned);
+                job.effort = serde_json::from_value(result["effort"].clone())?;
                 job.result = Some(result);
                 job.status = Status::Done;
             }
@@ -310,12 +322,13 @@ impl Jobs {
         self.save(&job)
     }
 
-    pub fn attempt(&self, id: &str, agent: &str, model: Option<&str>) -> Result<()> {
+    pub fn attempt(&self, id: &str, agent: &str, config: &Config) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status == Status::Running, "job cancelled");
         job.agent = agent.into();
-        job.model = model.map(str::to_owned);
+        job.model = config.effective_model(agent);
+        job.effort = config.effort;
         self.save(&job)
     }
 
@@ -402,12 +415,39 @@ impl Jobs {
             .transpose()?;
         let progress = progress(&path, reply.as_deref())?;
         Ok(json!({
-            "id": job.id, "agent": job.agent, "model": job.model, "task": job.task,
+            "id": job.id, "agent": job.agent, "model": job.model, "effort": job.effort, "task": job.task,
             "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "session": job.session, "error": job.error, "elapsed": elapsed,
             "progress": progress,
         }))
     }
+}
+
+fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {
+    let executable = |path: &Path| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if let Some(current) = current {
+        let current = current.as_os_str();
+        let real = current
+            .as_bytes()
+            .strip_suffix(b" (deleted)")
+            .map_or(current, OsStr::from_bytes);
+        let real = Path::new(real);
+        if executable(real) {
+            return Some(real.to_owned());
+        }
+    }
+    let cwd = env::current_dir().ok();
+    env::split_paths(&path?).find_map(|dir| {
+        let roomia = if dir.is_absolute() {
+            dir.join("roomia")
+        } else {
+            cwd.as_ref()?.join(dir).join("roomia")
+        };
+        executable(&roomia).then_some(roomia)
+    })
 }
 
 fn push_text(text: &mut String, part: &str) {
@@ -570,6 +610,29 @@ fn interrupt(_job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_replaced_executable_or_searches_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replacement = dir.path().join("installed-roomia");
+        let deleted = dir.path().join("installed-roomia (deleted)");
+        let fallback_dir = dir.path().join("bin");
+        fs::create_dir(&fallback_dir)?;
+        let fallback = fallback_dir.join("roomia");
+        fs::write(&fallback, "")?;
+        let path = Some(fallback_dir.into_os_string());
+        assert_eq!(runner_path(Some(&deleted), path.clone()), None);
+        fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(
+            runner_path(Some(&deleted), path.clone()),
+            Some(fallback.clone())
+        );
+        assert_eq!(runner_path(None, path.clone()), Some(fallback));
+        fs::write(&replacement, "")?;
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(runner_path(Some(&deleted), path), Some(replacement));
+        Ok(())
+    }
 
     #[test]
     fn reserves_short_ids_and_resolves_only_unique_prefixes() -> Result<()> {

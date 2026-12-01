@@ -5,6 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
+    str::FromStr,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -12,6 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -43,10 +45,49 @@ pub struct Turn {
     pub seconds: f64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Self; 5] = [Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl FromStr for Effort {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|level| level.name() == value)
+            .with_context(|| {
+                format!("unsupported effort {value:?}; expected low, medium, high, xhigh, or max")
+            })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub home: PathBuf,
     pub model: Option<String>,
+    pub args: Vec<String>,
+    pub effort: Option<Effort>,
     pub timeout: Duration,
     pub local_ctl: PathBuf,
 }
@@ -56,6 +97,8 @@ impl Default for Config {
         Self {
             home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             model: None,
+            args: Vec::new(),
+            effort: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
@@ -65,6 +108,25 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn effort_arg(&self, cmd: &mut Command) {
+        if let Some(effort) = self.effort {
+            cmd.args(["--effort", effort.name()]);
+        }
+    }
+
+    pub fn effective_model(&self, agent: &str) -> Option<String> {
+        let model = self.model.as_ref()?;
+        if matches!(agent, "opencode" | "local")
+            && let Some(effort) = self.effort
+        {
+            let base = model
+                .split_once('#')
+                .map_or(model.as_str(), |(base, _)| base);
+            return Some(format!("{base}#{}", effort.name()));
+        }
+        Some(model.clone())
+    }
+
     pub(crate) fn model_arg(&self, cmd: &mut Command, flag: &str) {
         if let Some(model) = &self.model {
             cmd.args([flag, model]);
@@ -131,7 +193,10 @@ pub(crate) fn call(
     room.log_cost(CostEntry {
         time: Utc::now(),
         agent: agent.into(),
-        model: config.model.clone(),
+        model: config.effective_model(agent),
+        effort: config.effort,
+        note: (agent == "opencode" && config.effort.is_some() && config.model.is_none())
+            .then(|| "Effort ignored: OpenCode needs a model to select a variant.".into()),
         input_tokens: turn.usage.input_tokens,
         cached_tokens: turn.usage.cached_tokens,
         output_tokens: turn.usage.output_tokens,

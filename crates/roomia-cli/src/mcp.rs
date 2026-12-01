@@ -3,7 +3,7 @@ use std::io::{BufRead, Write};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::{
-    adapter::Config,
+    adapter::{Config, Effort},
     call_policy::parse_duration,
     jobs::Jobs,
     quota::{Quota, Reading},
@@ -83,6 +83,7 @@ fn tools() -> Vec<Value> {
     });
     let tier = json!({"type": "string", "enum": ["junior", "senior"]});
     let string = json!({"type": "string"});
+    let effort = json!({"type": "string", "enum": Effort::ALL.map(Effort::name)});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -100,7 +101,7 @@ fn tools() -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent in its persistent room session.",
-            json!({"agent": call_agent, "task": string, "model": string, "tier": tier, "timeout": string, "background": {"type": "boolean"}}),
+            json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "tier": tier, "timeout": string, "background": {"type": "boolean"}}),
             &["task"],
         ),
         tool(
@@ -195,6 +196,10 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 .get("model")
                 .map(|_| string("model").map(str::to_owned))
                 .transpose()?;
+            let effort = args
+                .get("effort")
+                .map(|_| string("effort")?.parse())
+                .transpose()?;
             let name = args.get("agent").map(|_| string("agent")).transpose()?;
             let timeout = args
                 .get("timeout")
@@ -210,6 +215,7 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 string("task")?,
                 calls::Options {
                     model,
+                    effort,
                     tier: tier()?,
                     timeout,
                     background,

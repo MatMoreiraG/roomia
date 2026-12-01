@@ -51,28 +51,7 @@ pub(super) fn call(
 ) -> Result<Turn> {
     adapter::call(agent, room, config, prompt, |session, prompt| {
         let workspace = room.workspace();
-        let mut cmd = command("opencode", &workspace);
-        // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
-        cmd.args(["run", "--standalone", "--format", "json"]);
-        // A fixed title skips OpenCode's extra title-generation request (one model call saved per turn; on a
-        // local thinking model that request alone took 180 s).
-        if session.is_none() {
-            cmd.args(["--title", "roomia"]);
-        }
-        if let Some(id) = session {
-            cmd.args(["--session", id]);
-        }
-        config.model_arg(&mut cmd, "--model");
-        // OpenCode takes its project dir from $PWD, not the process cwd (found in the benchmark).
-        cmd.env("PWD", &workspace);
-        cmd.env(
-            "OPENCODE_CONFIG_CONTENT",
-            restricted_config(
-                env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
-                room.notes_dir(),
-            ),
-        );
-        cmd.arg(prompt);
+        let cmd = headless_cmd(agent, config, room, session, prompt);
         let policy = room.ensure_routing_config()?;
         let sandbox = Settings::load(room.path())?.opencode_sandbox();
         let cmd = platform::sandbox(cmd, room.path(), &workspace, &policy, sandbox, || {
@@ -91,12 +70,48 @@ pub(super) fn call(
     })
 }
 
+fn headless_cmd(
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    session: Option<&str>,
+    prompt: &str,
+) -> Command {
+    let workspace = room.workspace();
+    let mut cmd = command("opencode", &workspace);
+    // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
+    cmd.args(["run", "--standalone", "--format", "json"]);
+    // A fixed title skips OpenCode's extra title-generation request (one model call saved per turn; on a
+    // local thinking model that request alone took 180 s).
+    if session.is_none() {
+        cmd.args(["--title", "roomia"]);
+    }
+    if let Some(id) = session {
+        cmd.args(["--session", id]);
+    }
+    cmd.args(&config.args);
+    if let Some(model) = config.effective_model(agent) {
+        cmd.args(["--model", &model]);
+    }
+    // OpenCode takes its project dir from $PWD, not the process cwd (found in the benchmark).
+    cmd.env("PWD", &workspace);
+    cmd.env(
+        "OPENCODE_CONFIG_CONTENT",
+        restricted_config(
+            env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+            room.notes_dir(),
+        ),
+    );
+    cmd.args(["--", prompt]);
+    cmd
+}
+
 pub(super) fn interactive_cmd(agent: &str, config: &Config, room: &Room) -> Option<Command> {
     let id = room.session(agent)?;
     let workspace = room.workspace();
     let mut cmd = command("opencode", &workspace);
     cmd.env("PWD", &workspace).args(["--session", &id]);
-    config.model_arg(&mut cmd, "--model");
+    cmd.args(&config.args);
     Some(cmd)
 }
 
@@ -218,6 +233,30 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            args: vec!["--agent".into(), "fixture".into()],
+            model: Some("provider/model".into()),
+            effort: Some(crate::adapter::Effort::Xhigh),
+            ..Config::default()
+        };
+        let cmd = headless_cmd("opencode", &config, &room, Some("session"), "prompt");
+        let args: Vec<_> = cmd.get_args().collect();
+        let expected = &[
+            "--agent",
+            "fixture",
+            "--model",
+            "provider/model#xhigh",
+            "--",
+            "prompt",
+        ];
+        assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
 
     #[test]
     fn merges_external_directory_deny() {

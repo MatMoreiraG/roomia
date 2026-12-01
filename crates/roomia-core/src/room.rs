@@ -10,11 +10,16 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::Effort;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CostEntry {
     pub time: DateTime<Utc>,
     pub agent: String,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
