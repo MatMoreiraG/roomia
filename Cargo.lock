@@ -525,6 +525,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "libc",
  "roomia-core",
  "serde_json",
  "tempfile",

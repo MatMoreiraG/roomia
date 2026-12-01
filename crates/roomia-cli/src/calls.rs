@@ -295,9 +295,12 @@ fn execute(
     }) = attempts.next()
     {
         // The secret is read here, per call, and never written to the job record.
-        if let Some(account) = account.as_deref().and_then(crate::account::resolve) {
-            config.env = account.env()?;
-            config.account = Some(account.name.clone());
+        if let Some(name) = account.as_deref() {
+            let account = crate::account::find(name)?
+                .with_context(|| format!("account {name} no longer exists"))?;
+            config.env = roomia_core::adapter::SecretEnv(account.env()?);
+            config.env_remove = crate::account::env_remove(&account);
+            config.account = Some(account.name);
         }
         let name = agent.name();
         if background {
