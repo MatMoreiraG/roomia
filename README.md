@@ -1,6 +1,6 @@
 # sala — several AI agents working together, in a single room
 
-> **Status: PARKED for later** (idea from 2026-12-01). Nothing has been built yet.
+> **Status:** phase 0 (spikes) done 2026-12-01; next: phase 1 (core).
 > Code is written by Claude. UI: GPUI (Zed-style). Requirement #1: **blazing fast** (like Zed/yazi).
 > To start: open Claude in `~/lab/project/`, in a fresh session.
 
@@ -56,15 +56,18 @@ Cycle:
   to it directly there. Close/minimize = back to headless only.
 - **Watch without opening:** a panel shows the live output of headless calls (`stream-json` / `--output-format json`).
 - **Opening must be instant, like un-minimizing** (the leader runs out of quota first, so the user needs to jump to
-  any other CLI at any moment, without waiting). Idea: **pre-warmed, frozen terminal.**
-  - After each headless call, the app already starts the interactive CLI resuming the session (`--resume` /
-    `--conversation`) in a hidden PTY and freezes the process (`SIGSTOP`, no CPU). Opening = `SIGCONT` + show the
-    screen the app already holds in memory (the `alacritty_terminal` grid). Zero startup wait.
-  - **Caveat (decide at build time):** a frozen process holds the history from when it started. If another headless
-    call runs on the same session, it goes stale → discard and pre-warm again. And never two processes writing to the
-    same session at once: while the little window is open and active, the leader sends the task through it (or waits).
-  - Cost: each idle CLI takes memory (Node CLIs: ~200–400 MB each; measure). Cap how many stay pre-warmed.
-- (verify) that each CLI can resume interactively a session created headless.
+  any other CLI at any moment, without waiting).
+  - **Decided 2026-12-01 (phase-0 data): spawn on open, no freezing in the core.** Resuming a session interactively
+    takes 0.33 s (claude) and 0.13 s (agy): the app shows the window immediately and the CLI is live in < 0.4 s.
+  - Pre-warming (start the TUI in a hidden PTY, `SIGSTOP`, `SIGCONT` on open) works but costs ~300 MB per CLI
+    (freezing frees no memory) and goes stale when a headless call runs on the same session. It stays an **optional
+    optimization, only for codex** (1.3–2 s to open), capped at 2–3.
+  - **One writer per session.** Codex enforces it (its app-server daemon holds a writer lock). Claude does not: a
+    headless turn while the TUI is open silently forks the session and the TUI goes stale (measured). Plan: phase 1
+    tests a long-lived Claude process (`--input-format stream-json` / Agent SDK) as the single writer, like Codex's
+    daemon; fallback: while a worker's window is open, the leader sends tasks through it (or waits). Same check for agy.
+- Verified in phase 0: claude, agy and codex all resume interactively a session created headless, with full history,
+  and turns typed in the TUI are visible to later headless calls.
 
 ## Roles
 Each terminal has a **role**, which the user can change at any moment right there (menu/shortcut in the terminal).
@@ -95,8 +98,11 @@ Each terminal has a **role**, which the user can change at any moment right ther
 - **Gemini/agy:** the `swarm{action:"models"}` trick, or an estimate from the tokens in the logs. Weekly quota; both
   input and output count (see above).
 - **Codex:** every `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` carries `rate_limits` (`primary` = 5 h window,
-  `secondary` = weekly; `used_percent`, `resets_at`, `plan_type`). Headless sessions resume with
-  `codex exec resume <id>` (tested 2026-12-01).
+  `secondary` = weekly; `used_percent`, `resets_at`, `plan_type`); the app-server also returns the exact quota
+  without calling the model.
+- **Show confidence honestly:** exact readings (Codex, Claude) as a number; estimates (agy) as a **range**, e.g.
+  `90–95%`. As soon as a real data point arrives (e.g. a 429 "quota exhausted" error = 100%, or an exact reading),
+  it replaces the estimate. Every reading shows its age.
 - **OpenRouter:** the key endpoint returns `free_model_daily_requests` (used/limit/remaining).
 - Risk: the differentiator depends on undocumented things (the Gemini trick). Isolate each reader in an adapter so it's
   easy to swap when a provider changes.
@@ -117,8 +123,14 @@ The app detects which CLIs are installed (claude, codex, agy, ollama...) → off
 terminal with each one's official login → done, it detects and measures on its own. No JSON editing, no manual MCP setup.
 
 ## Stack (Rust)
-- **UI: GPUI** (Zed's engine), native and GPU-rendered. Outside Zed it's fragmented into pre-1.0 distributions
-  (gpui-box, xgpui, Longbridge's gpui-kit): pick ONE and use its crates everywhere.
+- **UI: GPUI** (Zed's engine), native and GPU-rendered. **Decided: upstream `gpui` + `gpui_platform` from the Zed
+  repo as a git dependency pinned to a commit** (phase 0: rev `48293a7`), bumped deliberately. It's a library
+  dependency, not a fork of Zed; no community distribution, no Tauri/Electron fallback.
+- **Codex adapter: the app-server** (the JSON-RPC protocol behind Codex's VS Code extension) instead of
+  `codex exec resume`: headless turns, live streaming, exact quota, and the user can open `codex resume <id>` on the
+  same thread with no lock fight. Use the stable stdio transport (phase 1: test `codex app-server proxy` to reach the
+  TUI's daemon over stdio); the WebSocket transport (worked in phase 0, officially experimental) only as a fallback,
+  isolated in the adapter.
 - **Terminal:** `alacritty_terminal` (Alacritty's engine as a library; Zed uses it) + PTY via `portable-pty` (WezTerm).
 - **Log watching:** inotify (the `notify` crate), never a polling loop.
 - **License:** (verify) Zed the editor = GPL, GPUI = Apache. Do NOT copy code from Zed's terminal; depending on GPUI
@@ -142,8 +154,9 @@ terminal with each one's official login → done, it detects and measures on its
      history; freeze (`SIGSTOP`) and thaw a pre-warmed CLI without breaking it. (Codex headless resume: already works.)
    - **Quotas:** reliably read what's left on Claude, agy and Codex from logs/output only.
    - **GPUI + terminal:** a GPUI window running a shell through `alacritty_terminal`: launch < 200 ms? typing latency?
-     memory? If it fails → fall back to Tauri/Electron for the shell only.
-   - Suggested: Opus `medium` for sessions/quotas, Opus `high` for GPUI (pre-1.0, poorly documented).
+     memory?
+   - **Done 2026-12-01, all three work** (details and numbers: `spikes/RESULTS.md`). GPUI: first frame 125–170 ms,
+     ~165 MB with 6 terminals. Next GPUI step: render shaped text runs per row instead of one div per cell.
 1. **Core (Linux only, personal use):** library + CLI with no UI: room state, adapters (Claude + agy + Codex),
    headless calls with persistent sessions, quota reading from logs, an MCP server for the leader to delegate.
 2. **GPUI interface:** leader terminal, worker little windows (pre-warmed/frozen), role switching (leader ↔ subagent)
