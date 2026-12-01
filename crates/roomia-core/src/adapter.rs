@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     env,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
@@ -18,7 +18,7 @@ use crate::{
     call_policy::DEFAULT_TIMEOUT,
     jobs,
     quota::Quota,
-    room::{CostEntry, Room},
+    room::{CostEntry, Room, atomic_write},
 };
 
 pub trait Adapter {
@@ -76,7 +76,8 @@ pub(crate) fn call(
     agent: &str,
     room: &Room,
     config: &Config,
-    run: impl FnOnce(Option<&str>) -> Result<Turn>,
+    prompt: &str,
+    run: impl FnOnce(Option<&str>, &str) -> Result<Turn>,
 ) -> Result<Turn> {
     let lock = OpenOptions::new()
         .write(true)
@@ -95,12 +96,36 @@ pub(crate) fn call(
     } else {
         lock.lock()?;
     }
-    let session = room.read_session(agent)?;
-    let started = Instant::now();
-    let mut turn = run(session.as_deref())?;
     if jobs::active() {
         jobs::check_cancelled()?;
     }
+    let session = room.read_session(agent)?;
+    let marker = room.path().join(format!(".{agent}.interrupted"));
+    let had_interruption = marker.try_exists()?;
+    let prompt = workspace_prompt(room, prompt);
+    let prompt = if had_interruption {
+        format!("Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n{prompt}").into()
+    } else {
+        prompt
+    };
+    let started = Instant::now();
+    let result = run(session.as_deref(), &prompt);
+    let cancelled = if jobs::active() {
+        jobs::check_cancelled()
+    } else {
+        Ok(())
+    };
+    if cancelled.is_err()
+        || result
+            .as_ref()
+            .is_err_and(|error| error.is::<CallTimeout>())
+    {
+        atomic_write(&marker, b"")?;
+    } else if had_interruption {
+        fs::remove_file(&marker)?;
+    }
+    cancelled?;
+    let mut turn = result?;
     turn.seconds = started.elapsed().as_secs_f64();
     room.set_session(agent, &turn.session_id)?;
     room.log_cost(CostEntry {
@@ -173,7 +198,17 @@ impl Output {
             &self.stdout
         };
         let text = String::from_utf8_lossy(source);
-        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let background = jobs::active();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                !line.trim().is_empty()
+                    && !(background && serde_json::from_str::<Value>(line).is_ok())
+            })
+            .collect();
+        if background && lines.is_empty() {
+            bail!("{cli} CLI exited with {}; see the job log", self.status);
+        }
         let tail = lines[lines.len().saturating_sub(ERROR_LINES)..].join("\n");
         bail!("{cli} CLI exited with {}:\n{tail}", self.status)
     }

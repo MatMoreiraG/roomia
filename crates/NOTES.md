@@ -90,7 +90,7 @@ Set `mode` and `timeout` under `[calls]` in `room.toml` or under an agent such a
 
 Set `[mcp].max_block` in `room.toml` to move calls above that timeout to the background even in sync mode. The limit includes the potential retry budget. Keep it below your client’s tool timeout (`MCP_TOOL_TIMEOUT` in Claude Code) and leave time for setup and session lock waits.
 
-Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job ID`, and `roomia job cancel ID`. Status includes the last 20 log lines. The room’s `jobs/` directory stores each record, raw output log and completed reply.
+Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job ID`, and `roomia job cancel ID`. Use a full job ID or a unique prefix. Status shows up to 1,500 characters of agent text and event counts. The room’s `jobs/` directory stores each record, raw output log and completed reply. After a cancellation or timeout, the agent’s next call includes a notice to ignore the interrupted request.
 
 ## OpenCode
 

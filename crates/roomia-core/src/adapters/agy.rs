@@ -19,13 +19,12 @@ impl Adapter for Agy {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        let prompt = adapter::workspace_prompt(room, prompt);
-        adapter::call(self.name(), room, &self.0, |session| {
+        adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
             let mut cmd = command(self.name(), &room.workspace());
             if let Some(dir) = room.notes_dir() {
                 cmd.arg("--add-dir").arg(dir);
             }
-            cmd.args(["-p", &prompt, "--output-format", "json"]);
+            cmd.args(["-p", prompt, "--output-format", "json"]);
             if let Some(id) = session {
                 cmd.args(["--conversation", id]);
             }
@@ -64,6 +63,15 @@ impl Adapter for Agy {
     }
 }
 
+pub(crate) fn event_text(event: &Value) -> Option<&str> {
+    (event["conversation_id"].is_string()
+        && event["status"]
+            .as_str()
+            .is_none_or(|status| status.eq_ignore_ascii_case("SUCCESS")))
+    .then(|| event["response"].as_str())
+    .flatten()
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let response = serde_json::from_slice::<Value>(bytes)
         .ok()
@@ -82,7 +90,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     let usage = &response["usage"];
     turn(
         response["conversation_id"].as_str(),
-        response["response"].as_str(),
+        event_text(&response),
         Usage {
             input_tokens: tokens(usage, "input_tokens"),
             cached_tokens: tokens(usage, "cache_read_tokens"),

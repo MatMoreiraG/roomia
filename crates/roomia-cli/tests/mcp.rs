@@ -433,16 +433,19 @@ fn detached_calls_stream_finish_timeout_and_cancel() -> Result<()> {
     fs::write(
         &fake,
         r#"#!/bin/sh
+for prompt do :; done
+printf '%s' "$prompt" > last-prompt
 echo streaming-stderr >&2
 echo '{"type":"thread.started","thread_id":"job-thread"}'
 case "$*" in
   *cancel-me*)
     (/bin/sleep 2; echo survived > escaped) &
-    echo child-ready >&2
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Child ready"}}'
     wait ;;
   *timeout-me*) /bin/sleep 5 ;;
   *queue-me*) echo started > queued-started ;;
   *wait-for-release*)
+    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Waiting for release"}}'
     until [ -f release ]; do /bin/sleep 0.02; done ;;
 esac
 i=0
@@ -491,17 +494,30 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     )?);
     assert_eq!(queued["status"], "running");
     let id = queued["id"].as_str().unwrap();
-    until(id, &|state| {
-        state["log"].to_string().contains("streaming-stderr")
+    assert_eq!(id.len(), 5);
+    assert!(
+        id.bytes()
+            .all(|byte| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&byte))
+    );
+    let prefix = &id[..4];
+    let running = until(prefix, &|state| {
+        state["progress"]["text"] == "Waiting for release"
     })?;
-    let pending = mcp("job_result", json!({"id":id}))?;
+    assert_eq!(running["id"], id);
+    assert_eq!(running["progress"]["events"], 2);
+    assert!(running.get("log").is_none());
+    let pending = mcp("job_result", json!({"id":prefix}))?;
     assert!(content(&pending).contains("still running"));
     fs::write(room.path().join("release"), "")?;
     let done = until(id, &|state| state["status"] == "done")?;
     assert_eq!(done["session"], "job-thread");
-    assert_eq!(done["log"].as_array().unwrap().len(), 20);
-    assert!(done["log"].as_array().unwrap().contains(&json!("log-21")));
-    let result = data(&mcp("job_result", json!({"id":id}))?);
+    assert_eq!(
+        done["progress"],
+        json!({"text":"Waiting for release\nJob reply","events":4,"text_events":2})
+    );
+    let raw = fs::read_to_string(room.path().join("jobs").join(format!("{id}.log")))?;
+    assert!(raw.contains("log-21") && raw.contains("item.completed"));
+    let result = data(&mcp("job_result", json!({"id":prefix}))?);
     assert_eq!(result["text"], "Job reply");
     assert_eq!(result["input_tokens"], 17);
     assert_eq!(result["cached_tokens"], 4);
@@ -517,12 +533,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         fs::read_to_string(room.path().join("jobs").join(format!("{id}.md")))?,
         "Job reply"
     );
-    let output = cli(&["job", id])?;
+    let output = cli(&["job", prefix])?;
     assert!(output.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout)?["result"]["text"],
-        "Job reply"
-    );
+    let details: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(details["result"]["text"], "Job reply");
+    assert_eq!(details["progress"], done["progress"]);
+    assert!(details.get("log").is_none());
 
     let mut stale: Value = serde_json::from_slice(&fs::read(
         room.path().join("jobs").join(format!("{id}.json")),
@@ -552,6 +568,20 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let job: Value = serde_json::from_slice(&output.stdout)?;
     let timed_id = job["id"].as_str().unwrap();
     until(timed_id, &|state| state["status"] == "timeout")?;
+    fs::write(room.path().join("room.toml"), "")?;
+    let notice = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.";
+    let last_prompt = room.path().join("last-prompt");
+    assert!(cli(&["call", "codex", "after timeout"])?.status.success());
+    assert_eq!(
+        fs::read_to_string(&last_prompt)?,
+        format!("{notice}\nafter timeout")
+    );
+    assert!(
+        cli(&["call", "codex", "second after timeout"])?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(&last_prompt)?, "second after timeout");
 
     let output = cli(&[
         "call",
@@ -569,13 +599,13 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let job: Value = serde_json::from_slice(&output.stdout)?;
     let cancel_id = job["id"].as_str().unwrap();
     until(cancel_id, &|state| {
-        state["log"].to_string().contains("child-ready")
+        state["progress"]["text"] == "Child ready"
     })?;
     let output = cli(&["call", "codex", "queue-me", "--background"])?;
     assert!(output.status.success());
     let queued: Value = serde_json::from_slice(&output.stdout)?;
     let queued_id = queued["id"].as_str().unwrap();
-    assert_eq!(status(queued_id)?["log"], json!([]));
+    assert_eq!(status(queued_id)?["progress"]["events"], 0);
     let output = cli(&["job", "cancel", queued_id])?;
     assert!(
         output.status.success(),
@@ -586,15 +616,42 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         serde_json::from_slice::<Value>(&output.stdout)?["error"],
         "cancelled"
     );
+    // Pick a unique prefix even if two random IDs share their first four characters.
+    let cancel_prefix = [&cancel_id[..4], cancel_id]
+        .into_iter()
+        .find(|prefix| {
+            ![id, timed_id, queued_id, "stale-fixture"]
+                .iter()
+                .any(|other| other.starts_with(prefix))
+        })
+        .unwrap();
     assert_eq!(
-        data(&mcp("job_cancel", json!({"id":cancel_id}))?)["status"],
+        data(&mcp("job_cancel", json!({"id":cancel_prefix}))?)["status"],
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
     assert!(!cli(&["job", "cancel", cancel_id])?.status.success());
     let all = data(&mcp("job_status", json!({}))?);
     assert_eq!(all["jobs"].as_array().unwrap().len(), 5);
-    assert!(cli(&["jobs"])?.status.success());
+    let jobs = cli(&["jobs"])?;
+    assert!(jobs.status.success());
+    assert!(
+        serde_json::from_slice::<Value>(&jobs.stdout)?["jobs"][0]
+            .get("progress")
+            .is_some()
+    );
+
+    assert!(
+        cli(&["call", "codex", "after cancellation"])?
+            .status
+            .success()
+    );
+    assert_eq!(
+        fs::read_to_string(&last_prompt)?,
+        format!("{notice}\nafter cancellation")
+    );
+    assert!(cli(&["call", "codex", "ordinary call"])?.status.success());
+    assert_eq!(fs::read_to_string(last_prompt)?, "ordinary call");
     thread::sleep(Wait::from_millis(2100));
     assert!(!room.path().join("escaped").exists());
     assert!(!room.path().join("queued-started").exists());

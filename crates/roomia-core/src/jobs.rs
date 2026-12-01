@@ -1,10 +1,10 @@
 use std::{
     cell::RefCell,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
+    hash::{BuildHasher, RandomState},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
 };
 
@@ -13,9 +13,23 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{room::Room, room::atomic_write};
+use crate::{
+    adapters::{agy, claude, codex, opencode},
+    room::{Room, atomic_write},
+};
 
 const RECENT: usize = 20;
+const ID_SPACE: u32 = 32_u32.pow(5);
+
+fn short_id(mut number: u32) -> String {
+    let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let mut id = ['0'; 5];
+    for digit in id.iter_mut().rev() {
+        *digit = alphabet[(number % 32) as usize] as char;
+        number /= 32;
+    }
+    id.into_iter().collect()
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -87,6 +101,52 @@ impl Jobs {
         )
     }
 
+    fn ids(&self) -> Result<Vec<String>> {
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&self.0)? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
+    fn resolve(&self, prefix: &str) -> Result<String> {
+        if self.path(prefix, "json")?.try_exists()? {
+            return Ok(prefix.into());
+        }
+        let mut matches = self.ids()?.into_iter().filter(|id| id.starts_with(prefix));
+        let id = matches
+            .next()
+            .with_context(|| format!("no job matches {prefix}"))?;
+        ensure!(matches.next().is_none(), "ambiguous job prefix {prefix}");
+        Ok(id)
+    }
+
+    fn reserve_id(&self, start: u32) -> Result<(String, File)> {
+        for offset in 0..ID_SPACE {
+            let id = short_id((start + offset) % ID_SPACE);
+            if self.path(&id, "json")?.try_exists()? {
+                continue;
+            }
+            match OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(self.path(&id, "log")?)
+            {
+                Ok(log) => return Ok((id, log)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        bail!("no available job IDs")
+    }
+
     pub fn start(
         &self,
         room: &Room,
@@ -95,19 +155,10 @@ impl Jobs {
         task: &str,
         plan: Value,
     ) -> Result<Value> {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let _lock = self.lock()?;
         let started = Utc::now();
-        let id = format!(
-            "{}-{}-{}",
-            started.timestamp_micros(),
-            process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        );
-        let log = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .open(self.path(&id, "log")?)?;
+        let seed = RandomState::new().hash_one(started) as u32 % ID_SPACE;
+        let (id, log) = self.reserve_id(seed)?;
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg("--room")
@@ -225,44 +276,40 @@ impl Jobs {
     }
 
     pub fn status(&self, id: Option<&str>) -> Result<Value> {
-        let _lock = self.lock()?;
-        if let Some(id) = id {
-            let mut job = self.read(id)?;
-            self.refresh(&mut job)?;
-            return self.view(&job);
-        }
-        let mut ids = Vec::new();
-        for entry in fs::read_dir(&self.0)? {
-            let path = entry?.path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension == "json")
-                && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
-            {
-                ids.push(id.to_owned());
+        let lock = self.lock()?;
+        let Some(id) = id else {
+            let mut jobs = self
+                .ids()?
+                .iter()
+                .map(|id| self.read(id))
+                .collect::<Result<Vec<_>>>()?;
+            jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.started));
+            jobs.truncate(RECENT);
+            for job in &mut jobs {
+                self.refresh(job)?;
             }
-        }
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        let jobs = ids
-            .iter()
-            .take(RECENT)
-            .map(|id| {
-                let mut job = self.read(id)?;
-                self.refresh(&mut job)?;
-                self.view(&job)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"jobs": jobs}))
+            drop(lock);
+            let jobs = jobs
+                .iter()
+                .map(|job| self.view(job))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(json!({"jobs": jobs}));
+        };
+        let mut job = self.read(&self.resolve(id)?)?;
+        self.refresh(&mut job)?;
+        drop(lock);
+        self.view(&job)
     }
 
     pub fn result(&self, id: &str) -> Result<Value> {
         let _lock = self.lock()?;
-        let mut job = self.read(id)?;
+        let id = self.resolve(id)?;
+        let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         match job.status {
             Status::Done => {
                 let mut result = job.result.context("missing job result")?;
-                result["text"] = fs::read_to_string(self.path(id, "md")?)?.into();
+                result["text"] = fs::read_to_string(self.path(&id, "md")?)?.into();
                 Ok(result)
             }
             Status::Running => bail!("job {id} is still running"),
@@ -271,8 +318,9 @@ impl Jobs {
     }
 
     pub fn cancel(&self, id: &str) -> Result<Value> {
-        let _lock = self.lock()?;
-        let mut job = self.read(id)?;
+        let lock = self.lock()?;
+        let id = self.resolve(id)?;
+        let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(
             job.status == Status::Running,
@@ -284,56 +332,84 @@ impl Jobs {
         job.finished = Some(Utc::now());
         job.plan = None;
         self.save(&job)?;
+        drop(lock);
         self.view(&job)
     }
 
     fn view(&self, job: &Job) -> Result<Value> {
         let finished = job.finished.unwrap_or_else(Utc::now);
         let elapsed = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
+        let path = self.path(&job.id, "log")?;
+        let reply = (job.status == Status::Done)
+            .then(|| self.path(&job.id, "md"))
+            .transpose()?;
+        let progress = progress(&path, reply.as_deref())?;
         Ok(json!({
             "id": job.id, "agent": job.agent, "model": job.model, "task": job.task,
             "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "session": job.session, "error": job.error, "elapsed": elapsed,
-            "log": tail(&self.path(&job.id, "log")?)?,
+            "progress": progress,
         }))
     }
 }
 
-fn tail(path: &Path) -> Result<Vec<String>> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
-    };
-    let end = file.metadata()?.len();
-    let mut offset = end;
-    let mut buffer = [0; 8192];
-    let mut breaks = 0;
-    let start = 'scan: loop {
-        if offset == 0 {
-            break 0;
-        }
-        let size = offset.min(buffer.len() as u64) as usize;
-        offset -= size as u64;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut buffer[..size])?;
-        for index in (0..size).rev() {
-            let position = offset + index as u64;
-            if buffer[index] == b'\n' && position + 1 != end {
-                breaks += 1;
-                if breaks == 20 {
-                    break 'scan position + 1;
+fn push_text(text: &mut String, part: &str) {
+    const LIMIT: usize = 1500;
+    if part.is_empty() {
+        return;
+    }
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(part);
+    if let Some((index, _)) = text.char_indices().rev().nth(LIMIT) {
+        let start = index + text[index..].chars().next().unwrap().len_utf8();
+        text.drain(..start);
+    }
+}
+
+fn progress(path: &Path, completed_reply: Option<&Path>) -> Result<Value> {
+    let mut text = String::new();
+    let mut events = 0;
+    let mut text_events = 0;
+    match File::open(path) {
+        Ok(file) => {
+            let mut reader = BufReader::new(file);
+            let mut line = Vec::new();
+            while reader.read_until(b'\n', &mut line)? != 0 {
+                if let Ok(event) = serde_json::from_slice::<Value>(&line)
+                    && (event["type"].is_string() || event["conversation_id"].is_string())
+                {
+                    events += 1;
+                    let mut has_text = false;
+                    if let Some(part) = claude::result_text(&event) {
+                        // Claude repeats the streamed answer in its result.
+                        text.clear();
+                        push_text(&mut text, part);
+                        has_text = !part.is_empty();
+                    } else {
+                        let part = codex::event_text(&event)
+                            .or_else(|| opencode::event_text(&event))
+                            .or_else(|| agy::event_text(&event));
+                        for part in part.into_iter().chain(claude::assistant_text(&event)) {
+                            push_text(&mut text, part);
+                            has_text |= !part.is_empty();
+                        }
+                    }
+                    text_events += usize::from(has_text);
                 }
+                line.clear();
             }
         }
-    };
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(end - start).read_to_end(&mut bytes)?;
-    Ok(String::from_utf8_lossy(&bytes)
-        .lines()
-        .map(str::to_owned)
-        .collect())
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if text.is_empty()
+        && let Some(path) = completed_reply
+    {
+        push_text(&mut text, &fs::read_to_string(path)?);
+    }
+    Ok(json!({"text": text, "events": events, "text_events": text_events}))
 }
 
 thread_local! {
@@ -432,4 +508,68 @@ fn interrupt(job: &Job) -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn interrupt(_job: &Job) -> Result<()> {
     bail!("background jobs require Linux")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserves_short_ids_and_resolves_only_unique_prefixes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jobs = Jobs(dir.path().into());
+        fs::write(jobs.path("00000", "json")?, "")?;
+        let (id, _log) = jobs.reserve_id(0)?;
+        assert_eq!(id, "00001");
+        let (id, _log) = jobs.reserve_id(0)?;
+        assert_eq!(id, "00002");
+
+        fs::write(jobs.path("j7f3k", "json")?, "")?;
+        assert_eq!(jobs.resolve("j7f")?, "j7f3k");
+        fs::write(jobs.path("j7f4k", "json")?, "")?;
+        assert!(
+            jobs.resolve("j7f")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        assert_eq!(jobs.resolve("j7f3k")?, "j7f3k");
+        assert!(jobs.resolve("missing").is_err());
+        assert!(jobs.resolve("../job").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn counts_events_and_limits_extracted_text_by_characters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("job.log");
+        fs::write(
+            &path,
+            format!(
+                "{}\n{}\n{}\n{}\n{}\n{}\nplain stderr\n",
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"Claude"},{"type":"tool_use","id":"tool payload"}]}}),
+                json!({"type":"result","result":"Claude result"}),
+                json!({"conversation_id":"agy-id","response":"Agy"}),
+                json!({"type":"text","part":{"text":"OpenCode"}}),
+                json!({"type":"item.completed","item":{"type":"agent_message","text":"Codex"}}),
+                json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"command payload"}}),
+            ),
+        )?;
+        let view = progress(&path, None)?;
+        assert_eq!(
+            view,
+            json!({"text":"Claude result\nAgy\nOpenCode\nCodex","events":6,"text_events":5})
+        );
+        let large = format!("discarded{}", "é".repeat(1499));
+        let mut log = OpenOptions::new().append(true).open(&path)?;
+        writeln!(
+            log,
+            "{}",
+            json!({"type":"text","part":{"text":format!("{large}✓")}})
+        )?;
+        let view = progress(&path, None)?;
+        assert_eq!(view["text"], format!("{}✓", "é".repeat(1499)));
+        assert_eq!(view["events"], 7);
+        Ok(())
+    }
 }

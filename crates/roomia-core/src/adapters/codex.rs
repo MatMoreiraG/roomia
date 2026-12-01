@@ -19,8 +19,7 @@ impl Adapter for Codex {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        let prompt = adapter::workspace_prompt(room, prompt);
-        adapter::call(self.name(), room, &self.0, |session| {
+        adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
             let mut cmd = command(self.name(), &room.workspace());
             cmd.args(["exec", "--sandbox", "workspace-write"]);
             cmd.arg("--cd").arg(room.workspace());
@@ -32,7 +31,7 @@ impl Adapter for Codex {
             }
             cmd.args(["--skip-git-repo-check", "--json"]);
             self.0.model_arg(&mut cmd, "-m");
-            cmd.args(["--", &prompt]);
+            cmd.args(["--", prompt]);
             let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
             if !output.status.success()
                 && let Some(message) = failure(&output.stdout)
@@ -66,6 +65,12 @@ fn failure(bytes: &[u8]) -> Option<String> {
         .and_then(|event| event["error"]["message"].as_str().map(str::to_owned))
 }
 
+pub(crate) fn event_text(event: &Value) -> Option<&str> {
+    (event["type"] == "item.completed" && event["item"]["type"] == "agent_message")
+        .then(|| event["item"]["text"].as_str())
+        .flatten()
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut text = None;
@@ -74,7 +79,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         match event["type"].as_str() {
             Some("thread.started") => session = event["thread_id"].as_str().map(str::to_owned),
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
-                text = event["item"]["text"].as_str().map(str::to_owned);
+                text = event_text(&event).map(str::to_owned);
             }
             Some("turn.completed") => {
                 let counts: &Value = &event["usage"];

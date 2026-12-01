@@ -49,7 +49,7 @@ pub(super) fn call(
     prepare: impl FnOnce() -> Result<()>,
     check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
-    adapter::call(agent, room, config, |session| {
+    adapter::call(agent, room, config, prompt, |session, prompt| {
         let workspace = room.workspace();
         let mut cmd = command("opencode", &workspace);
         // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
@@ -72,7 +72,7 @@ pub(super) fn call(
                 room.notes_dir(),
             ),
         );
-        cmd.arg(adapter::workspace_prompt(room, prompt).as_ref());
+        cmd.arg(prompt);
         let policy = room.ensure_routing_config()?;
         let sandbox = Settings::load(room.path())?.opencode_sandbox();
         let cmd = platform::sandbox(cmd, room.path(), &workspace, &policy, sandbox, || {
@@ -173,6 +173,12 @@ pub fn quota() -> Quota {
     }
 }
 
+pub(crate) fn event_text(event: &Value) -> Option<&str> {
+    (event["type"] == "text")
+        .then(|| event["part"]["text"].as_str())
+        .flatten()
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut text = Vec::new();
@@ -191,7 +197,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
                 bail!("{ERROR_PREFIX}: {message}");
             }
             Some("text") => {
-                if let Some(part) = event["part"]["text"].as_str() {
+                if let Some(part) = event_text(&event) {
                     text.push(part.to_owned());
                 }
             }

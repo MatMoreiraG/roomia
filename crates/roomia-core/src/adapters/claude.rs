@@ -19,10 +19,9 @@ impl Adapter for Claude {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        let prompt = adapter::workspace_prompt(room, prompt);
-        adapter::call(self.name(), room, &self.0, |session| {
+        adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
             let mut cmd = claude_command(room);
-            cmd.args(["-p", &prompt, "--output-format", "stream-json", "--verbose"]);
+            cmd.args(["-p", prompt, "--output-format", "stream-json", "--verbose"]);
             if let Some(id) = session {
                 cmd.args(["--resume", id]);
             }
@@ -106,6 +105,21 @@ fn cache_rate_event(cache: &Path, line: &[u8]) -> Result<()> {
     write_cache(cache, CLAUDE_CACHE, &event)
 }
 
+pub(crate) fn result_text(event: &Value) -> Option<&str> {
+    (event["type"] == "result" && event["is_error"].as_bool() != Some(true))
+        .then(|| event["result"].as_str())
+        .flatten()
+}
+
+pub(crate) fn assistant_text(event: &Value) -> impl Iterator<Item = &str> {
+    event["message"]["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| event["type"] == "assistant" && block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+}
+
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut result = None;
@@ -126,7 +140,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     let usage = &result["usage"];
     turn(
         session.as_deref().or_else(|| result["session_id"].as_str()),
-        result["result"].as_str(),
+        result_text(&result),
         Usage {
             input_tokens: tokens(usage, "input_tokens"),
             cached_tokens: tokens(usage, "cache_read_input_tokens"),
