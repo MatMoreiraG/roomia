@@ -250,7 +250,7 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !matches!(
             name,
-            "auto" | "claude" | "codex" | "agy" | "opencode" | "local"
+            "auto" | "claude" | "codex" | "agy" | "opencode" | "copilot" | "local"
         )
 }
 

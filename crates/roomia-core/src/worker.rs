@@ -449,6 +449,7 @@ mod tests {
                 metrics: Default::default(),
                 session_totals: None,
                 warning: None,
+                cost_note: None,
             })
         }
         fn interactive_cmd(&self, _: &Room) -> Option<Command> {
