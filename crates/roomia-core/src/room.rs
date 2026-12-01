@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -71,6 +71,30 @@ impl Room {
         )
     }
 
+    pub fn recent_minutes(&self, n: usize) -> Result<String> {
+        if n == 0 {
+            return Ok(String::new());
+        }
+
+        let mut file = File::open(self.path.join("minutes.md"))?;
+        file.lock_shared()?;
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+
+        let start = text
+            .rmatch_indices("\n## ")
+            .filter(|&(index, heading)| {
+                text[index + heading.len()..]
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_once(" — "))
+                    .is_some_and(|(time, _)| DateTime::parse_from_rfc3339(time).is_ok())
+            })
+            .nth(n - 1)
+            .map_or(0, |(index, _)| index + 1);
+        Ok(text[start..].trim_start_matches('\n').to_owned())
+    }
+
     pub fn read_board(&self) -> Result<String> {
         Ok(fs::read_to_string(self.path.join("board.md"))?)
     }
@@ -105,7 +129,7 @@ impl Room {
         )
     }
 
-    fn sessions(&self) -> Result<BTreeMap<String, String>> {
+    pub fn sessions(&self) -> Result<BTreeMap<String, String>> {
         let file = File::open(self.path.join("sessions.json"))?;
         serde_json::from_reader(file).context("could not parse sessions.json")
     }

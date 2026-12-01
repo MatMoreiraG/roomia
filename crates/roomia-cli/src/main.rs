@@ -1,4 +1,4 @@
-use std::{path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -8,6 +8,8 @@ use roomia_core::{
     quota::{read_agy, read_claude, read_codex},
     room::Room,
 };
+
+mod mcp;
 
 #[derive(Parser)]
 #[command(about = "Run AI agents in a shared room")]
@@ -31,6 +33,7 @@ enum Action {
         timeout: u64,
     },
     Quota,
+    Mcp,
     Open {
         agent: Agent,
     },
@@ -44,6 +47,16 @@ enum Agent {
 }
 
 impl Agent {
+    const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Agy];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
     fn adapter(self, config: Config) -> Box<dyn Adapter> {
         match self {
             Self::Codex => Box::new(Codex(config)),
@@ -126,26 +139,34 @@ fn main() -> Result<()> {
         }
         Action::Open { agent } => {
             let room = Room::open(cli.room)?;
-            let adapter = agent.adapter(Config::default());
-            let cmd = adapter
-                .interactive_cmd(&room)
-                .with_context(|| format!("no stored {} session", adapter.name()))?;
-            let mut parts = Vec::new();
-            for (key, value) in cmd.get_envs() {
-                if value.is_none() {
-                    if parts.is_empty() {
-                        parts.push("env".into());
-                    }
-                    parts.extend(["-u".into(), shell_quote(&key.to_string_lossy())]);
-                }
-            }
-            parts.extend(
-                std::iter::once(cmd.get_program())
-                    .chain(cmd.get_args())
-                    .map(|arg| shell_quote(&arg.to_string_lossy())),
-            );
-            println!("{}", parts.join(" "));
+            println!("{}", open_command(agent, &room)?);
+        }
+        Action::Mcp => {
+            let room = Room::open(cli.room)?;
+            mcp::serve(&room, io::stdin().lock(), io::stdout().lock())?;
         }
     }
     Ok(())
+}
+
+fn open_command(agent: Agent, room: &Room) -> Result<String> {
+    let adapter = agent.adapter(Config::default());
+    let cmd = adapter
+        .interactive_cmd(room)
+        .with_context(|| format!("no stored {} session", adapter.name()))?;
+    let mut parts = Vec::new();
+    for (key, value) in cmd.get_envs() {
+        if value.is_none() {
+            if parts.is_empty() {
+                parts.push("env".into());
+            }
+            parts.extend(["-u".into(), shell_quote(&key.to_string_lossy())]);
+        }
+    }
+    parts.extend(
+        std::iter::once(cmd.get_program())
+            .chain(cmd.get_args())
+            .map(|arg| shell_quote(&arg.to_string_lossy())),
+    );
+    Ok(parts.join(" "))
 }
