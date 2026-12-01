@@ -23,6 +23,11 @@ Differentiator: **get the most out of the subscriptions the user already pays fo
 send the task to whoever has headroom and is good at it, warn before it runs out. (Agent orchestration by itself is a
 crowded space, see `REFERENCES.md`.)
 
+**Goal (v1):** instead of one US$ 100 top-tier plan (e.g. Claude Max), the user pays for **three US$ 20 plans**
+(e.g. Claude Pro + ChatGPT Plus + Google AI Pro) **+ free models + an optional local model**, and roomia makes that
+combo work as well as the single US$ 100 plan — **a "Max plan" for ~US$ 60**. That's the bar every feature is judged
+against. If we can't reach it, roomia still has to bring something else worth using; but this is the starting goal.
+
 ## Shared state (the "room")
 Workers don't listen live: "being in the room" = **read the minutes and the board before acting**.
 
