@@ -110,6 +110,8 @@ enum Action {
         #[arg(long = "continue", num_args = 0..=1, default_missing_value = "true", value_name = "JOB|true|false")]
         continuation: Option<Continue>,
     },
+    /// Show how long jobs take per agent and role, and the margin learned from overruns.
+    Estimates,
     /// Show recorded model usage in this room.
     Cost {
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
@@ -589,6 +591,12 @@ fn main() -> Result<()> {
             } else {
                 println!("{result}");
             }
+        }
+        Action::Estimates => {
+            print!(
+                "{}",
+                roomia_core::estimates::table(Room::open(room_path)?.path())
+            );
         }
         Action::Cost { since, by } => {
             print!("{}", cost::table(&Room::open(room_path)?, since, by)?);

@@ -17,7 +17,7 @@ use crate::{
         parsed,
     },
     platform::SandboxMode,
-    quota::{Budgets, Limit, Limits, Quota, Reading},
+    quota::{Budgets, Limit, Limits, Quota, Reading, copilot, copilot::CopilotSettings},
     roles::{self, AgentRoles},
     room::Room,
     workspace::Access,
@@ -58,6 +58,11 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # enabled = true
 # weight = 2
 # sandbox = "required"
+# Quota is read from `gh api copilot_internal/user` (needs gh logged in) and counted in AI credits.
+# plan = "auto"        # auto, free, pro, pro+, max, business, enterprise or custom (for the local estimate)
+# monthly_cap = 200    # AI credits per month; overrides the plan table in the local estimate
+# pace_credits = 9.6   # credits per day: while remaining / days left is above this, auto routing prefers copilot for large tasks
+# overage = false      # true if you set a budget on GitHub: usage past 100% keeps counting instead of counting as spent
 
 [local]
 # chairs = 1
@@ -179,8 +184,9 @@ pub enum LocalBackend {
 
 pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Strength {
+    copilot: CopilotSettings,
     adapter: String,
     config_dir: Option<PathBuf>,
     limits: BTreeMap<String, u8>,
@@ -219,6 +225,7 @@ impl Default for Settings {
                 (
                     name.into(),
                     Strength {
+                        copilot: CopilotSettings::default(),
                         adapter: name.into(),
                         config_dir: None,
                         limits: BTreeMap::new(),
@@ -301,6 +308,11 @@ impl Settings {
 
     pub fn label(&self, agent: &str) -> Option<&str> {
         self.0.get(agent)?.label.as_deref()
+    }
+
+    /// The `[copilot]` plan, cap, pace and overage settings.
+    pub fn copilot(&self) -> &CopilotSettings {
+        &self.0["copilot"].copilot
     }
 
     pub fn model(&self, agent: &str) -> Option<&str> {
@@ -554,6 +566,9 @@ impl Settings {
                 if adapter == "local" {
                     strength.backend = field(&mut table, "backend")?.unwrap_or_default();
                 }
+                if adapter == "copilot" {
+                    strength.copilot = CopilotSettings::take(&mut table)?;
+                }
                 strength.calls = Overrides::take(&mut table)?;
                 strength.icon = field::<String>(&mut table, "icon")?;
                 strength.chairs = field(&mut table, "chairs")?;
@@ -715,6 +730,23 @@ pub struct Candidate {
     /// None: no weekly reading. Unlimited for free models, unknown (ranked last) for paid ones.
     pub headroom_per_day: Option<f64>,
     pub free: bool,
+    /// Copilot only: AI credits left per day until the monthly reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pace_credits_per_day: Option<f64>,
+    /// Copilot only: the pace is above the threshold and the task is large, so it ranks first.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preferred: bool,
+    /// Copilot only: the surplus is kept, so it ranks last.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub demoted: bool,
+}
+
+/// A long, written-out task: the only kind worth spending Copilot credits on.
+pub fn is_large_task(task: &str) -> bool {
+    const CHARS: usize = 500;
+    const LINES: usize = 6;
+    task.chars().count() >= CHARS
+        || task.lines().filter(|line| !line.trim().is_empty()).count() >= LINES
 }
 
 impl Candidate {
@@ -756,6 +788,7 @@ pub fn route(
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
     let tier = tier.unwrap_or_else(|| infer_tier(task));
+    let large = is_large_task(task);
     let mut limited = Vec::new();
     let mut ranked: Vec<_> = quotas
         .iter()
@@ -800,12 +833,25 @@ pub fn route(
                     _ => {}
                 }
             }
+            // Pace: credits left / days left. Above the threshold a large task prefers copilot; at or below, keep the surplus.
+            let pace = (strength.adapter == "copilot")
+                .then(|| {
+                    quota
+                        .windows
+                        .iter()
+                        .find_map(|window| copilot::pace(window, now))
+                })
+                .flatten();
+            let preferred = pace.is_some_and(|pace| large && pace > strength.copilot.pace_credits);
             Some(Candidate {
                 agent: quota.agent.clone(),
                 model: settings.model(&quota.agent).map(str::to_owned),
                 weight: strength.weight,
                 headroom_per_day: headroom,
                 free: matches!(quota.plan.as_deref(), Some("free" | "local")),
+                pace_credits_per_day: pace,
+                preferred,
+                demoted: pace.is_some() && !preferred,
             })
         })
         .collect();
@@ -815,9 +861,15 @@ pub fn route(
         None if candidate.free => f64::INFINITY,
         None => -1.0,
     };
+    let class = |candidate: &Candidate| match (candidate.preferred, candidate.demoted) {
+        (true, _) => 0,
+        (_, true) => 2,
+        _ => 1,
+    };
     ranked.sort_by(|a, b| {
-        b.weight
-            .cmp(&a.weight)
+        class(a)
+            .cmp(&class(b))
+            .then_with(|| b.weight.cmp(&a.weight))
             .then_with(|| score(b).total_cmp(&score(a)))
             .then_with(|| a.agent.cmp(&b.agent))
     });
@@ -837,7 +889,12 @@ pub fn route(
         chosen.headroom_description()
     };
     let mut reason = format!("{}: {} task, {details}", chosen.agent, tier.name());
-    if let Some(next) = ranked.get(1) {
+    if let (true, Some(pace)) = (chosen.preferred, chosen.pace_credits_per_day) {
+        reason.push_str(&format!(
+            "; large task and pace {pace:.1} credits/day is above {:.1}",
+            settings.0[&chosen.agent].copilot.pace_credits
+        ));
+    } else if let Some(next) = ranked.get(1) {
         if chosen.weight > next.weight {
             reason.push_str(&format!(
                 "; weight {} vs {} {}",
@@ -970,6 +1027,7 @@ effort = "max"
             used,
             resets_at: DateTime::from_timestamp_secs(seconds),
             read_at: Some(now),
+            credits: None,
         };
         let quota = |agent: &str, windows, plan: Option<&str>| Quota {
             agent: agent.into(),
@@ -1049,6 +1107,97 @@ effort = "max"
                 .headroom_description()
                 .contains("unknown")
         );
+        Ok(())
+    }
+
+    fn copilot_quota(cap: f64, used: f64, reading: Reading, now: DateTime<Utc>) -> Quota {
+        Quota {
+            agent: "copilot".into(),
+            windows: vec![Window {
+                name: "Month".into(),
+                used: reading,
+                resets_at: Some(now + chrono::Duration::days(10)),
+                read_at: Some(now),
+                credits: Some(crate::quota::Credits { cap, used }),
+            }],
+            limits: Limits::default(),
+            plan: Some("free".into()),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn copilot_is_preferred_for_large_tasks_only_while_the_pace_is_above_the_threshold()
+    -> Result<()> {
+        let now = DateTime::from_timestamp_secs(0).unwrap();
+        let settings = Settings::parse("[copilot]\npace_credits = 10\nweight = 1")?;
+        assert_eq!(settings.copilot().pace_credits, 10.0);
+        let large = "Implement the feature.\n".repeat(30);
+        let opencode = crate::adapters::opencode::quota();
+        let ranking = |quota: Quota, task: &str| -> Result<Vec<String>> {
+            let decision = route(
+                task,
+                None,
+                &[opencode.clone(), quota],
+                &settings,
+                now,
+                || true,
+            )?;
+            Ok(decision.ranked.iter().map(|c| c.agent.clone()).collect())
+        };
+        // 120 credits left over 10 days: 12 a day, above 10.
+        let rich = copilot_quota(200.0, 80.0, Reading::Exact(40.0), now);
+        assert_eq!(ranking(rich.clone(), &large)?, ["copilot", "opencode"]);
+        let decision = route(
+            &large,
+            None,
+            &[opencode.clone(), rich.clone()],
+            &settings,
+            now,
+            || true,
+        )?;
+        assert!(
+            decision
+                .reason
+                .contains("pace 12.0 credits/day is above 10.0")
+        );
+        assert_eq!(decision.ranked[0].pace_credits_per_day, Some(12.0));
+        // A small task keeps the surplus, and so does a pace at or below the threshold.
+        assert_eq!(ranking(rich, "Format the board")?, ["opencode", "copilot"]);
+        let poor = copilot_quota(200.0, 100.0, Reading::Exact(50.0), now);
+        assert_eq!(ranking(poor, &large)?, ["opencode", "copilot"]);
+        // Spent or limited: never a candidate or never preferred.
+        let spent = copilot_quota(200.0, 250.0, Reading::Estimate(125.0), now);
+        assert_eq!(ranking(spent, &large)?, ["opencode", "copilot"]);
+        let limited = copilot_quota(200.0, 200.0, Reading::Limited, now);
+        assert_eq!(ranking(limited, &large)?, ["opencode"]);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_copilot_settings_from_routing_toml() -> Result<()> {
+        let settings = Settings::parse(
+            "[copilot]\nplan = 'pro'\nmonthly_cap = 1000\npace_credits = 3.5\noverage = true",
+        )?;
+        assert_eq!(
+            settings.copilot(),
+            &CopilotSettings {
+                plan: "pro".into(),
+                monthly_cap: Some(1000.0),
+                pace_credits: 3.5,
+                overage: true
+            }
+        );
+        assert_eq!(Settings::default().copilot(), &CopilotSettings::default());
+        let error = format!(
+            "{:#}",
+            Settings::parse("[copilot]\nplan = 'gold'").err().unwrap()
+        );
+        assert!(
+            error.contains("[copilot]") && error.contains("plan must be"),
+            "{error}"
+        );
+        assert!(Settings::parse("[codex]\npace_credits = 1").is_err());
         Ok(())
     }
 

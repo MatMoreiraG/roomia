@@ -13,6 +13,7 @@
 - [Call prompts](#call-prompts)
 - [Call sessions and cost](#call-sessions-and-cost)
 - [OpenCode](#opencode)
+- [Copilot](#copilot)
 - [Local and backlog](#local-and-backlog)
 
 Run from the repo root. Set `CARGO_TARGET_DIR=crates/roomia-core/target` to keep build output there.
@@ -253,6 +254,22 @@ In the 2026-12-01 test, `opencode/deepseek-v4.1-flash-free` recalled a word acro
 Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. The host is read-only. Device, process and temp filesystems are private and network access stays on. The workspace, room and standard OpenCode data, cache, state and existing config directories are writable. Setup creates missing data, cache and state dirs and a default routing file for older rooms. It rejects symlinks in these paths. Custom XDG locations outside the mounts stay read-only. The role determines writable paths; room and routing configs, external approval state and existing protected paths are read-only. Under `[sandbox]` in `room.toml`, `home = "hide-secrets"` (the default) masks common credential paths and any extra paths listed in `hide`. Extra paths can be absolute, home-relative, or start with `~/`. OpenCode’s own directories stay visible. `"private"` mounts an empty home and binds back the room, workspace, and OpenCode directories. Use a separate project directory when HOME itself is the workspace. `"real"` keeps the ordinary home visible. The rest of the read-only host remains readable, and inherited environment variables and network access remain available.
 
 Set `sandbox` in an agent routing table in a trusted room to `"off"`, `"best-effort"` (fallback on setup failure) or `"required"` (the default). The native Claude, Codex and agy wrappers keep their own tool sandboxes and bind role-protected paths and Git metadata as needed. OpenCode also applies role tool rules and limits access to external directories through `OPENCODE_CONFIG_CONTENT`. `roomia open opencode` is interactive.
+
+## Copilot
+
+Copilot bills AI credits by token (1 credit = US$ 0.01); the Free account measured 200 a month, Pro 1500, Pro+ 7000, Max 20000. `roomia quota` and routing read the live counter with `gh api copilot_internal/user` (undocumented, uses the gh login; roomia keeps only the plan and quota fields, `premium_interactions` when it has quota, else `chat`). The reading is cached in `$XDG_CACHE_HOME/roomia/copilot-quota.json` and refreshed at most every 5 minutes, even after a failed attempt. The counter lags about a minute, so calls made since the reading are added from the ledger and shown as an estimate. Plan comes from `access_type_sku`, the reset from `quota_reset_date`. An account with overage permitted shows 101%, 102%… from `overage_count`; without overage, an empty counter is `limited` until the reset.
+
+Without gh or the endpoint, quota falls back to the ledger, `$XDG_STATE_HOME/roomia/copilot.jsonl`: one line per call with `time, session, model, premium_requests, nano_aiu, api_ms, exit_code, limit_hit`, taken from the CLI's `result` event (`totalNanoAiu`, else the last `session.usage_checkpoint`). The cap is `monthly_cap`, then the table for an explicit `plan`, then the credits used up to the last limit error of a past month, then 200 (Free). With `plan = "auto"` a month's sum past the cap raises it to the next plan allowance and the quota line says `looks like Pro: 1500 credits/month`. The result is labelled an estimate. A limit error (`exceeded … allowance`, out of credits) is written to the ledger, ends the call with a limit error that lets auto fall back, and marks copilot limited until the next reset even when `overage = true`.
+
+```toml
+[copilot]
+# plan = "auto"       # auto, free, pro, pro+, max, business, enterprise, custom (local estimate only)
+# monthly_cap = 200   # AI credits; overrides the plan table in the local estimate
+# pace_credits = 9.6  # credits per day, about two big jobs
+# overage = false     # true when you set a budget on GitHub: past 100% keeps counting
+```
+
+Pace is credits left divided by days left until the reset (at least one day). Above `pace_credits`, auto routing ranks copilot first for a large task (500 characters or six non-empty lines). At or below it, or for a small task, copilot ranks last, still available if nothing else is. The settings only change preference and display, not permissions. A failed call reports the CLI's last `Error:` line from stderr instead of `CLI exited with code N`. Every field name read from the CLI events and the `gh` response (`totalNanoAiu`, `totalApiDurationMs`, `quota_snapshots.*`) is parsed tolerantly and was not verified against a live run in tests.
 
 ## Local and backlog
 

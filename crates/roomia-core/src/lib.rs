@@ -1,6 +1,7 @@
 pub mod adapter;
 pub mod adapters;
 pub mod call_policy;
+pub mod estimates;
 pub mod jobs;
 pub mod platform;
 pub mod quota;

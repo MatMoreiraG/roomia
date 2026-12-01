@@ -82,6 +82,7 @@ impl Cache {
                 used,
                 resets_at,
                 read_at,
+                credits: None,
             }],
             None,
             (used == Reading::Unknown).then_some("No current agy quota reading"),

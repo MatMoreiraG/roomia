@@ -6,10 +6,11 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use roomia_core::{
+    estimates::Estimates,
     jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
     quota::{Budgets, account_dir, cache_claude_status, read_claude_account},
     route::{LocalBackend, Settings},
-    statusline::{Config, medians, overdue, visible_jobs},
+    statusline::{Config, limit_for, medians, overdue, visible_jobs},
 };
 use serde_json::Value;
 
@@ -42,6 +43,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         .filter(|path| !path.is_empty())
         .map(Path::new);
     let jobs = render(
+        &room,
         statusline_jobs(&room),
         transcript,
         now,
@@ -163,6 +165,7 @@ fn agent_icon(agent: &str, config: Config, settings: &Settings) -> String {
 }
 
 fn render(
+    room: &Path,
     mut jobs: Vec<JobSummary>,
     transcript: Option<&Path>,
     now: DateTime<Utc>,
@@ -171,6 +174,7 @@ fn render(
     no_color: bool,
 ) -> String {
     let medians = medians(&jobs, now);
+    let estimates = Estimates::load(room);
     retain_chair_markers(&mut jobs);
     visible_jobs(&mut jobs, transcript, now, config);
     let paint = |text: &str, color: u16| {
@@ -189,7 +193,7 @@ fn render(
             let color = match job.status {
                 Status::Queued => 243,
                 Status::Running | Status::Handoff => {
-                    if overdue(job, medians.get(&job.agent).copied(), now) {
+                    if overdue(job, limit_for(job, &medians, &estimates), now) {
                         214
                     } else {
                         75
@@ -266,6 +270,7 @@ mod tests {
         let settings = Settings::default();
         let line = |no_color| {
             render(
+                room.path(),
                 statusline_jobs(room.path()),
                 None,
                 now,

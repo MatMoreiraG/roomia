@@ -235,8 +235,8 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_result",
-            "Read a completed job reply and usage.",
-            json!({"id": job}),
+            "Read a completed job reply and usage. If the job ran past its estimate, the result says whether it counted as an estimating mistake or an error; an optional note says why it was slow.",
+            json!({"id": job, "note": string}),
             &["id"],
         ),
         tool(
@@ -478,7 +478,10 @@ fn call_tool(
             RoomPolicy::load(room.path())?.progress_chars,
             &mut connection.polls.lock().unwrap(),
         ),
-        "job_result" => Jobs::new(room).result(&job()?),
+        "job_result" => Jobs::new(room).result_with_note(
+            &job()?,
+            args.get("note").map(|_| string("note")).transpose()?,
+        ),
         "job_cancel" => Jobs::new(room).cancel(&job()?),
         "route" => Ok(serde_json::to_value(route_task(
             room,
@@ -588,6 +591,9 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
                 "age_seconds": window.read_at.map(|time| (now - time).num_seconds().max(0)),
                 "note": window.note(&quota.agent, now)
             });
+            if let Some(credits) = window.credits {
+                value["credits"] = json!({"used": credits.used, "cap": credits.cap});
+            }
             if let Some(limit) = quota.limits.for_window(window) {
                 value["limit"] = json!(limit);
                 value["share_used_percent"] = json!(limit.share_used(window.used));
@@ -614,6 +620,7 @@ mod tests {
                 used: Reading::Range(80.0, 90.0),
                 resets_at: None,
                 read_at: Some(now),
+                credits: None,
             }],
             limits: Default::default(),
             plan: None,
@@ -634,6 +641,7 @@ mod tests {
                 used: Reading::Range(94.9, 100.0),
                 resets_at: None,
                 read_at: None,
+                credits: None,
             }],
             limits: Default::default(),
             plan: None,

@@ -13,6 +13,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
 
 mod agy;
+pub mod copilot;
 mod limits;
 
 pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
@@ -75,6 +76,14 @@ pub struct Window {
     pub used: Reading,
     pub resets_at: Option<DateTime<Utc>>,
     pub read_at: Option<DateTime<Utc>>,
+    /// Used and total AI credits when the window is counted in credits (Copilot).
+    pub credits: Option<Credits>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Credits {
+    pub cap: f64,
+    pub used: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,9 +132,24 @@ impl Window {
         if self.used == Reading::Limited
             && let Some(reset) = self.resets_at
         {
+            // A monthly window ends days away: a clock time alone would be ambiguous.
+            let format = if reset - now > chrono::Duration::days(1) {
+                "%Y-%m-%d %H:%M"
+            } else {
+                "%H:%M"
+            };
             return format!(
                 "limited until {}",
-                reset.with_timezone(&Local).format("%H:%M")
+                reset.with_timezone(&Local).format(format)
+            );
+        }
+        if let Some(credits) = self.credits {
+            let reset = self.resets_at.map_or_else(String::new, |reset| {
+                format!(", resets {}", reset.format("%Y-%m-%d %H:%M UTC"))
+            });
+            return format!(
+                "{} ({:.1}/{:.0} credits{reset})",
+                self.used, credits.used, credits.cap
             );
         }
         if agent == "agy"
@@ -313,6 +337,7 @@ pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota 
                     used,
                     resets_at,
                     read_at,
+                    credits: None,
                 }
             })
             .collect();
@@ -566,6 +591,7 @@ fn read_claude_windows(cache: &Path, room: Option<&Path>, now: DateTime<Utc>) ->
                 used,
                 resets_at,
                 read_at: window.observed,
+                credits: None,
             })
         })
         .collect();

@@ -4,15 +4,19 @@ use std::{
     process::Command,
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use chrono::{Datelike, Utc};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use chrono::Utc;
 
 use crate::{
     adapter::{
         self, Adapter, Config, Effort, Turn, Usage, command, json_lines, spawn_checked, turn,
     },
-    quota::Quota,
+    quota::{
+        LimitReached, Quota,
+        copilot::{self as ledger, CopilotSettings},
+    },
     room::Room,
+    route::Settings,
 };
 
 const ERROR_PREFIX: &str = "Copilot reported an error";
@@ -54,7 +58,36 @@ impl Adapter for Copilot {
                     },
                     || Ok(()),
                 )?;
-                let parsed = parse(&output.stdout);
+                let mut parsed = parse(&output.stdout);
+                // The result event only says "CLI exited with code N"; the reason is on stderr.
+                let stderr_line = stderr_error(&output.stderr);
+                if let (Err(error), Some(line)) = (&parsed, &stderr_line)
+                    && error.to_string().contains("CLI exited with code")
+                {
+                    parsed = Err(anyhow!("{ERROR_PREFIX}: {line}"));
+                }
+                let limit_text = (parsed.is_err() || !output.status.success())
+                    .then(|| {
+                        let reported = parsed.as_ref().err().map(ToString::to_string);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        format!("{} {stderr}", reported.unwrap_or_default())
+                    })
+                    .filter(|text| ledger::is_limit_text(text));
+                let mut entry = ledger_entry(&output.stdout, config, limit_text.is_some());
+                entry.exit_code = i64::from(output.status.code().unwrap_or(-1));
+                if entry.session.is_empty() {
+                    entry.session = session.observed.clone().unwrap_or_default();
+                }
+                ledger::record(&entry);
+                if limit_text.is_some() {
+                    let reason = stderr_line
+                        .or_else(|| parsed.as_ref().err().map(ToString::to_string))
+                        .unwrap_or_else(|| "limit error".into());
+                    return Err(LimitReached(format!(
+                        "copilot: AI credits are spent ({reason}). Auto routing skips copilot until the monthly reset."
+                    ))
+                    .into());
+                }
                 if let Err(error) = &parsed
                     && !error.to_string().starts_with(ERROR_PREFIX)
                 {
@@ -129,49 +162,90 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
 }
 
 pub fn quota(room: &Room) -> Quota {
-    quota_costs(room.costs().ok().as_deref())
+    let settings = Settings::load(room.path())
+        .map(|settings| settings.copilot().clone())
+        .unwrap_or_default();
+    quota_with(&settings)
 }
 
-pub fn quota_path(path: &Path) -> Quota {
-    let room_costs = fs::read_to_string(path.join("costs.log")).ok().map(|text| {
-        text.lines()
-            .filter_map(|line| serde_json::from_str::<crate::room::CostEntry>(line).ok())
-            .collect::<Vec<_>>()
-    });
-    quota_costs(room_costs.as_deref())
+pub fn quota_with(settings: &CopilotSettings) -> Quota {
+    ledger::read(settings, &Config::default().home, Utc::now())
 }
 
-fn quota_costs(costs: Option<&[crate::room::CostEntry]>) -> Quota {
-    let now = Utc::now();
-    let mut total = 0_u64;
-    if let Some(costs) = costs {
-        for entry in costs
-            .iter()
-            .filter(|entry| entry.agent == "copilot")
-            .filter(|entry| entry.time.year() == now.year() && entry.time.month() == now.month())
-        {
-            if let Some(note) = &entry.note
-                && let Some(value) = premium_requests(note)
-            {
-                total = total.saturating_add(value);
+/// The last `Error:` line the CLI printed on stderr, without colors.
+fn stderr_error(stderr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let mut plain = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            plain.push(c);
+        } else if chars.clone().next() == Some('[') {
+            // Skip a color sequence: ESC [ ... letter.
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
             }
         }
     }
-    Quota {
-        agent: "copilot".into(),
-        windows: Vec::new(),
-        limits: Default::default(),
-        plan: Some("free".into()),
-        error: Some(format!(
-            "Copilot Free balance is unknown; {total} premium requests this month"
-        )),
-    }
+    let line = plain
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("Error:"))?
+        .trim();
+    (!line.is_empty()).then(|| line.chars().take(400).collect())
 }
 
-fn premium_requests(note: &str) -> Option<u64> {
-    note.rsplit_once("premium requests: ")
-        .and_then(|(_, rest)| rest.split_whitespace().next())
-        .and_then(|value| value.parse().ok())
+/// One ledger line from the CLI's final `result` event, falling back to the last usage checkpoint.
+fn ledger_entry(stdout: &[u8], config: &Config, limit_hit: bool) -> ledger::Entry {
+    let mut entry = ledger::Entry {
+        time: Utc::now(),
+        model: config
+            .effective_model("copilot")
+            .unwrap_or_else(|| "auto".into()),
+        limit_hit,
+        ..ledger::Entry::default()
+    };
+    let (mut checkpoint_premium, mut checkpoint_nano) = (None, None);
+    for event in json_lines(stdout) {
+        match event["type"].as_str() {
+            Some("session.start") => {
+                if let Some(id) = event["data"]["sessionId"].as_str() {
+                    id.clone_into(&mut entry.session);
+                }
+            }
+            Some("session.usage_checkpoint") => {
+                checkpoint_premium = event["data"]["totalPremiumRequests"]
+                    .as_f64()
+                    .or(checkpoint_premium);
+                checkpoint_nano =
+                    ledger::find_number(&event, &["totalNanoAiu"]).or(checkpoint_nano);
+            }
+            Some("result") => {
+                if let (true, Some(id)) = (entry.session.is_empty(), event["sessionId"].as_str()) {
+                    id.clone_into(&mut entry.session);
+                }
+                entry.premium_requests = event["usage"]["premiumRequests"]
+                    .as_f64()
+                    .unwrap_or_default();
+                entry.nano_aiu =
+                    ledger::find_number(&event, &["totalNanoAiu"]).map_or(0, |value| value as u64);
+                entry.api_ms =
+                    ledger::find_number(&event, &["totalApiDurationMs", "apiDurationMs"])
+                        .map_or(0, |value| value as u64);
+            }
+            _ => {}
+        }
+    }
+    if entry.premium_requests == 0.0 {
+        entry.premium_requests = checkpoint_premium.unwrap_or_default();
+    }
+    if entry.nano_aiu == 0 {
+        entry.nano_aiu = checkpoint_nano.map_or(0, |value| value as u64);
+    }
+    entry
 }
 
 fn parse(bytes: &[u8]) -> Result<Turn> {
@@ -227,7 +301,11 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     let premium = result_premium.or(premium).unwrap_or(0);
     let text = (!text.is_empty()).then(|| text.join("\n"));
     let mut reply = turn(session.as_deref(), text.as_deref(), Usage::default())?;
-    reply.cost_note = Some(format!("premium requests: {premium}"));
+    let nano = ledger_entry(bytes, &Config::default(), false).nano_aiu;
+    reply.cost_note = Some(format!(
+        "premium requests: {premium}, AI credits: {:.2}",
+        nano as f64 / 1e9
+    ));
     Ok(reply)
 }
 
@@ -281,8 +359,49 @@ mod tests {
         assert_eq!(reply.session_id, "copilot-1");
         assert_eq!(reply.text, "Done");
         assert_eq!(reply.usage, Usage::default());
-        assert_eq!(reply.cost_note.as_deref(), Some("premium requests: 1"));
+        assert_eq!(
+            reply.cost_note.as_deref(),
+            Some("premium requests: 1, AI credits: 0.00")
+        );
         Ok(())
+    }
+
+    #[test]
+    fn ledger_entry_reads_credits_from_the_result_and_the_checkpoint() {
+        let config = Config::default();
+        let out = br#"{"type":"session.start","data":{"sessionId":"s1"}}
+{"type":"session.usage_checkpoint","data":{"totalPremiumRequests":2,"totalNanoAiu":1000000000}}
+{"type":"result","sessionId":"s1","exitCode":0,"usage":{"premiumRequests":1,"totalNanoAiu":4760000000,"totalApiDurationMs":390000}}
+"#;
+        let entry = ledger_entry(out, &config, false);
+        assert_eq!(
+            (entry.session.as_str(), entry.nano_aiu, entry.api_ms),
+            ("s1", 4_760_000_000, 390_000)
+        );
+        assert_eq!(entry.premium_requests, 1.0);
+        assert_eq!(entry.model, "auto");
+        // Without totals in the result, the last checkpoint is used.
+        let out = br#"{"type":"session.usage_checkpoint","data":{"totalPremiumRequests":2,"totalNanoAiu":1500000000}}
+{"type":"result","sessionId":"s2","exitCode":1,"usage":{}}
+"#;
+        let entry = ledger_entry(out, &config, true);
+        assert_eq!(
+            (entry.nano_aiu, entry.premium_requests),
+            (1_500_000_000, 2.0)
+        );
+        assert!(entry.limit_hit);
+        assert_eq!(entry.session, "s2");
+    }
+
+    #[test]
+    fn stderr_error_line_replaces_the_generic_exit_code() {
+        let stderr = b"\x1b[31mwarning\x1b[0m\n  \x1b[1;31mError:\x1b[0m Reasoning effort is not supported for this model\n";
+        assert_eq!(
+            stderr_error(stderr).as_deref(),
+            Some("Reasoning effort is not supported for this model")
+        );
+        assert_eq!(stderr_error(b"just logs\n"), None);
+        assert_eq!(stderr_error(b"Error:   \n"), None);
     }
 
     #[test]
