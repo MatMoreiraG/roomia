@@ -1,0 +1,1 @@
+The museum's quote workflow sometimes shows an incorrect final total after staff edit a booking draft. Reproduce the issue using the integration suite (`python3 -m unittest discover`) and fix the underlying cause. Preserve the public booking and quote APIs and the existing pricing rules.

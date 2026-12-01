@@ -29,3 +29,5 @@ spikes/codex-appserver/schema/
 spikes/**/codex-out*.txt
 crates/**/codex-out*.txt
 crates/codex-out*.txt
+bench/codex-out*.txt
+bench/results/
