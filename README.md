@@ -131,6 +131,15 @@ or MCP `backlog_approve {file: "FILE"}` with a client that supports elicitation.
 room and workspace. The worker only runs a verify command for an approved file in a trusted workspace,
 using the worker's own permissions.
 
+### Extra accounts
+
+`roomia account add claude` creates an isolated config directory (mode 0700), runs that CLI's login with only
+`CLAUDE_CONFIG_DIR` (or `CODEX_HOME`) set for the child process, and registers `claude2`, so a Claude leader can call
+`roomia call claude2 "task"` on another subscription. `account list|login|remove|link` manage them. roomia never reads
+the credential files, edits no shell rc, and refuses `~/.claude` and `~/.codex`. Use accounts you own: only one agy
+instance is allowed, because Google's terms prohibit pooling. Quota and routing still treat an account as its base
+agent for now; calls to an account are explicit.
+
 ## Benchmarks
 
 `bench/` holds a small suite I use to check the "US$ 60 vs US$ 100" claim. So far the surprise is that a free

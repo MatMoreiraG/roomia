@@ -43,6 +43,7 @@ impl Codex {
                 cmd.arg(arg);
             }
         }
+        self.0.env_args(&mut cmd);
         self.0.model_arg(&mut cmd, "-m");
         if let Some(effort) = self.0.effort {
             cmd.args([

@@ -23,6 +23,7 @@ use roomia_core::{
     trust, worker,
 };
 
+mod account;
 mod calls;
 mod cost;
 mod handoff;
@@ -56,6 +57,11 @@ enum Action {
     },
     /// Show agent roles and allowed actions.
     Agents,
+    /// Add and manage extra accounts of a service (claude2, codex2, ...).
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
     /// Trust a workspace or list trusted workspaces.
     Trust {
         #[arg(conflicts_with = "list")]
@@ -72,7 +78,7 @@ enum Action {
         id: String,
     },
     Call {
-        #[arg(value_parser = ["auto", "codex", "claude", "agy", "opencode", "local"])]
+        #[arg(value_parser = parse_agent_name)]
         agent: String,
         #[arg(allow_hyphen_values = true)]
         task: String,
@@ -162,6 +168,36 @@ enum BacklogAction {
     },
 }
 
+#[derive(Subcommand)]
+enum AccountAction {
+    /// Create an isolated config directory for a new account and log in.
+    Add {
+        service: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Confirm that the account is yours (needed when not in a terminal).
+        #[arg(long)]
+        yes: bool,
+        /// Create the account without running the login.
+        #[arg(long)]
+        no_login: bool,
+    },
+    /// List extra accounts.
+    List,
+    /// Run the login again for an account.
+    Login { name: String },
+    /// Remove an account and its config directory.
+    Remove { name: String },
+    /// Use an existing config directory as an account.
+    Link {
+        name: String,
+        service: String,
+        dir: PathBuf,
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Agent {
     Codex,
@@ -203,6 +239,16 @@ impl Agent {
             Self::Opencode => Box::new(OpenCode(config)),
             Self::Local => Box::new(Local(config)),
         }
+    }
+}
+
+fn parse_agent_name(name: &str) -> Result<String, String> {
+    if name == "auto" || Agent::parse(name).is_ok() || account::resolve(name).is_some() {
+        Ok(name.to_owned())
+    } else {
+        Err(format!(
+            "unknown agent {name}; use auto, a built-in agent or a name from `roomia account list`"
+        ))
     }
 }
 
@@ -341,6 +387,31 @@ fn main() -> Result<()> {
                 }
                 if !trust::is_trusted(&room)? {
                     eprintln!("{}", trust::notice(&room));
+                }
+            }
+        }
+        Action::Account { action } => {
+            human_command()?;
+            match action {
+                AccountAction::Add {
+                    service,
+                    name,
+                    yes,
+                    no_login,
+                } => {
+                    let name = account::add(&service, name.as_deref(), yes, no_login)?;
+                    println!("done. Use it with: roomia call {name} \"task\"");
+                }
+                AccountAction::List => account::list()?,
+                AccountAction::Login { name } => account::login(&name)?,
+                AccountAction::Remove { name } => account::remove(&name)?,
+                AccountAction::Link {
+                    name,
+                    service,
+                    dir,
+                    yes,
+                } => {
+                    account::link(&name, &service, &dir, yes)?;
                 }
             }
         }
