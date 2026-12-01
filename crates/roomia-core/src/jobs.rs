@@ -1,9 +1,9 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     ffi::{OsStr, OsString},
-    fs::{self, File, OpenOptions},
+    fs::{self, File, OpenOptions, TryLockError},
     hash::{BuildHasher, RandomState},
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
@@ -21,12 +21,15 @@ use serde_json::{Value, json};
 use crate::{
     adapter::{Config, Effort},
     adapters::{agy, claude, codex, opencode},
-    call_policy::DEFAULT_PROGRESS_CHARS,
+    call_policy::{DEFAULT_PROGRESS_CHARS, RoomPolicy},
     room::{Room, atomic_write, warn_corrupt},
+    route::{Settings, valid_agent_name},
+    state::UnlockOnDrop,
 };
 
-const RECENT: usize = 20;
+const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
+const QUEUE_INTERVAL: Duration = Duration::from_millis(50);
 
 fn short_id(mut number: u32) -> String {
     let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -39,25 +42,63 @@ fn short_id(mut number: u32) -> String {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
+    Queued,
     Running,
     Handoff,
     Done,
     Failed,
     Timeout,
+    LimitHit,
 }
 
 impl Status {
     pub fn pending(self) -> bool {
-        matches!(self, Self::Running | Self::Handoff)
+        matches!(self, Self::Queued | Self::Running | Self::Handoff)
+    }
+
+    pub fn label(self, chair: Option<usize>) -> String {
+        match (self, chair) {
+            (Self::Queued, _) => "queued".into(),
+            (Self::Running, Some(chair)) => format!("chair {chair}"),
+            (Self::Done, Some(chair)) => format!("chair {chair} (done)"),
+            (_, Some(chair)) => format!("chair {chair} (failed)"),
+            (Self::Running, None) => "running".into(),
+            (Self::Handoff, None) => "handoff".into(),
+            (Self::Done, None) => "done".into(),
+            _ => "failed".into(),
+        }
+    }
+
+    fn display_order(self) -> u8 {
+        match self {
+            Self::Running | Self::Handoff => 0,
+            Self::Queued => 1,
+            _ => 2,
+        }
+    }
+
+    fn marker(self, chair: usize) -> String {
+        match self {
+            Self::Running => chair.to_string(),
+            Self::Done => format!("{chair}F"),
+            _ => format!("{chair}X"),
+        }
     }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Job {
     id: String,
+    chair: Option<usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stopping: bool,
     agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     model: Option<String>,
@@ -80,6 +121,10 @@ struct Job {
     session_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     changes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    limit_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     violation: Option<String>,
     error: Option<String>,
@@ -97,7 +142,11 @@ impl Job {
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
         Self {
             id,
-            agent: agent.into(),
+            chair: None,
+            vacated_chairs: BTreeMap::new(),
+            stopping: false,
+            agent: config.agent(agent).into(),
+            account: config.account.clone(),
             role: config.role.clone(),
             model: config.effective_model(agent),
             effort: config.effort,
@@ -113,6 +162,8 @@ impl Job {
             session: None,
             session_at: None,
             changes: None,
+            workspace_warning: None,
+            limit_hit: false,
             violation: None,
             error: None,
             birth: process_birth(pid),
@@ -121,12 +172,43 @@ impl Job {
             result: None,
         }
     }
+
+    fn queued(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
+        let mut job = Self::running(id, agent, config, task, pid);
+        job.status = Status::Queued;
+        job
+    }
+
+    fn occupies_chair(&self) -> bool {
+        self.status == Status::Running || self.stopping
+    }
+
+    fn label(&self) -> String {
+        self.status.label(self.chair)
+    }
 }
 
 pub struct SessionJob {
     pub id: String,
     pub agent: String,
+    pub account: Option<String>,
     pub session: String,
+    pub label: String,
+}
+
+// Older jobs recorded the adapter in "agent" and the account only in their plan or cost row.
+fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
+    if job.account.is_none()
+        && let Some(account) = job
+            .plan
+            .as_ref()
+            .and_then(|plan| plan["attempts"][0]["account"].as_str())
+            .or(cost_account)
+    {
+        job.agent = account.to_owned();
+        job.account = Some(account.to_owned());
+    }
+    job
 }
 
 #[derive(Default)]
@@ -136,12 +218,16 @@ pub struct JobPolls(HashMap<String, PollSnapshot>);
 struct PollSnapshot {
     log: Option<(u64, Option<SystemTime>)>,
     agent: String,
+    chair: Option<usize>,
     progress_chars: usize,
 }
 
 #[derive(Deserialize)]
 pub struct JobSummary {
     pub id: String,
+    pub chair: Option<usize>,
+    #[serde(default)]
+    pub(crate) vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
     pub agent: String,
     pub role: Option<String>,
     pub status: Status,
@@ -150,6 +236,10 @@ pub struct JobSummary {
     pub seen_at: Option<DateTime<Utc>>,
     pub estimate: Option<f64>,
     pub timeout_seconds: Option<f64>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) birth: Option<u64>,
+    #[serde(default)]
+    pub(crate) handoff: bool,
 }
 
 impl JobSummary {
@@ -158,6 +248,65 @@ impl JobSummary {
             .num_seconds()
             .max(0)
     }
+
+    pub fn marker(&self) -> String {
+        match (self.chair, self.status) {
+            (_, Status::Queued) => "Q".into(),
+            (Some(chair), status) => status.marker(chair),
+            (None, status) => status.label(None),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ChairAssignments<'a>(HashMap<usize, (DateTime<Utc>, &'a str, bool)>);
+
+impl<'a> ChairAssignments<'a> {
+    fn record(
+        &mut self,
+        id: &'a str,
+        chair: Option<usize>,
+        started: DateTime<Utc>,
+        vacated: &BTreeMap<usize, DateTime<Utc>>,
+    ) {
+        for (&chair, &started) in vacated {
+            self.update(chair, (started, id, false));
+        }
+        if let Some(chair) = chair {
+            self.update(chair, (started, id, true));
+        }
+    }
+
+    fn update(&mut self, chair: usize, assignment: (DateTime<Utc>, &'a str, bool)) {
+        let current = self.0.entry(chair).or_insert(assignment);
+        *current = (*current).max(assignment);
+    }
+
+    fn current(&self, chair: usize) -> Option<&'a str> {
+        self.0
+            .get(&chair)
+            .and_then(|&(_, id, current)| current.then_some(id))
+    }
+
+    fn shows(&self, id: &str, chair: Option<usize>, status: Status, handoff: bool) -> bool {
+        match chair {
+            Some(chair) => self.current(chair) == Some(id),
+            None => status.pending() || handoff,
+        }
+    }
+}
+
+pub fn retain_chair_markers(jobs: &mut Vec<JobSummary>) {
+    let mut assignments = ChairAssignments::default();
+    for job in jobs.iter() {
+        assignments.record(&job.id, job.chair, job.started, &job.vacated_chairs);
+    }
+    let hidden: HashSet<_> = jobs
+        .iter()
+        .filter(|job| !assignments.shows(&job.id, job.chair, job.status, job.handoff))
+        .map(|job| job.id.clone())
+        .collect();
+    jobs.retain(|job| !hidden.contains(&job.id));
 }
 
 /// Read the records without locking jobs or opening their logs.
@@ -195,29 +344,32 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
                     .id
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && !job.agent.is_empty()
-                && job.agent.bytes().all(|byte| byte.is_ascii_lowercase());
+                && valid_agent_name(&job.agent);
             if !valid {
                 return None;
             }
-            if job.status == Status::Handoff
-                && let Some(finished) =
+            if job.status == Status::Handoff {
+                job.handoff = true;
+                if let Some(finished) =
                     handoff_finished(&handoff_path(room, &job.id, "result.md"), job.started)
+                {
+                    job.finished = Some(finished);
+                    job.status = Status::Done;
+                }
+            } else if matches!(job.status, Status::Running | Status::Queued)
+                && job.pid.is_some_and(|pid| !same_process(pid, job.birth))
             {
-                job.finished = Some(finished);
-                job.status = Status::Done;
+                job.finished = Some(Utc::now());
+                job.status = Status::Failed;
             }
             Some(job)
         })
         .collect();
     jobs.sort_unstable_by_key(|job| {
         (
-            !job.status.pending(),
-            std::cmp::Reverse(if job.status.pending() {
-                job.started
-            } else {
-                job.finished.unwrap_or(job.started)
-            }),
+            job.status.display_order(),
+            (job.status == Status::Queued).then_some(job.started),
+            std::cmp::Reverse(job.finished.unwrap_or(job.started)),
         )
     });
     jobs
@@ -230,11 +382,11 @@ impl Jobs {
         Self(room.path().join("jobs"))
     }
 
-    fn lock(&self) -> Result<File> {
+    fn lock(&self) -> Result<UnlockOnDrop> {
         fs::create_dir_all(&self.0)?;
         let lock = File::open(&self.0)?;
         lock.lock()?;
-        Ok(lock)
+        Ok(UnlockOnDrop(lock))
     }
 
     fn path(&self, id: &str, extension: &str) -> Result<PathBuf> {
@@ -302,7 +454,7 @@ impl Jobs {
         }
     }
 
-    fn resolve(&self, prefix: &str) -> Result<String> {
+    fn resolve_id(&self, prefix: &str) -> Result<String> {
         if self.path(prefix, "json")?.try_exists()? && self.scanned(prefix).is_some() {
             return Ok(prefix.into());
         }
@@ -315,6 +467,193 @@ impl Jobs {
             .with_context(|| format!("no job matches {prefix}"))?;
         ensure!(matches.next().is_none(), "ambiguous job prefix {prefix}");
         Ok(id)
+    }
+
+    fn records(&self) -> Result<Vec<Job>> {
+        self.ids()
+            .map(|ids| ids.iter().filter_map(|id| self.scanned(id)).collect())
+    }
+
+    fn assignments(jobs: &[Job]) -> ChairAssignments<'_> {
+        let mut assignments = ChairAssignments::default();
+        for job in jobs {
+            assignments.record(&job.id, job.chair, job.started, &job.vacated_chairs);
+        }
+        assignments
+    }
+
+    // Chair selections are resolved while holding the jobs lock. Callers that
+    // subsequently wait keep the selected job ID across chair changes.
+    fn resolve(&self, selector: &str) -> Result<String> {
+        if let Some(id) = selector.strip_prefix("id ") {
+            return self.resolve_id(id);
+        }
+        let explicit = selector.strip_prefix("chair ");
+        let number = explicit.unwrap_or(selector);
+        let (digits, suffix) = match number.as_bytes().last() {
+            Some(b'F' | b'f') => (&number[..number.len() - 1], Some('F')),
+            Some(b'X' | b'x') => (&number[..number.len() - 1], Some('X')),
+            _ => (number, None),
+        };
+        let Some(chair) = digits
+            .parse::<usize>()
+            .ok()
+            .filter(|_| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        else {
+            ensure!(explicit.is_none(), "invalid chair reference {selector}");
+            return self.resolve_id(selector);
+        };
+        let exact_id = explicit.is_none() && self.scanned_if_present(selector)?;
+        ensure!(chair > 0 || exact_id, "chair numbers start at 1");
+        let mut jobs = self.records()?;
+        for job in &mut jobs {
+            self.refresh(job)?;
+        }
+        let assignments = Self::assignments(&jobs);
+        let current = assignments
+            .current(chair)
+            .and_then(|id| jobs.iter().find(|job| job.id == id));
+        let selected = current.filter(|job| match suffix {
+            Some('F') => !job.status.pending(),
+            Some('X') => !job.status.pending() && job.status != Status::Done,
+            _ => job.status == Status::Running,
+        });
+        if let Some(job) = selected {
+            let competing: Vec<_> = jobs
+                .iter()
+                .filter(|other| other.chair == Some(chair) && other.status == Status::Running)
+                .collect();
+            if competing.len() > 1 {
+                let choices = competing
+                    .iter()
+                    .map(|job| format!("{} (id {})", job.agent, job.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("chair {chair} is ambiguous; choose {choices}");
+            }
+            ensure!(
+                !exact_id || job.id == selector,
+                "{selector} is ambiguous; use 'chair {number}' or 'id {selector}'"
+            );
+            return Ok(job.id.clone());
+        }
+        if exact_id {
+            return Ok(selector.into());
+        }
+        if let Some(job) = current {
+            let choice = job.status.marker(chair);
+            bail!("{}; use {choice}", job.label());
+        }
+        let mut choices: Vec<_> = jobs
+            .iter()
+            .filter_map(|job| {
+                let chair = job.chair?;
+                (assignments.current(chair) == Some(&job.id)).then_some((chair, job.status))
+            })
+            .collect();
+        choices.sort_unstable_by_key(|&(chair, _)| chair);
+        let choices = choices
+            .into_iter()
+            .map(|(chair, status)| status.marker(chair))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if choices.is_empty() {
+            bail!("chair {chair} is empty; use a job ID to look up history or queued calls");
+        }
+        bail!("chair {chair} is empty; available chairs: {choices}");
+    }
+
+    fn scanned_if_present(&self, id: &str) -> Result<bool> {
+        Ok(self.path(id, "json")?.try_exists()? && self.scanned(id).is_some())
+    }
+
+    fn agent_available(&self, agent: &str, active: usize, settings: &Settings) -> Result<bool> {
+        if settings.chairs(agent).is_some_and(|cap| active >= cap) {
+            return Ok(false);
+        }
+        if active > 0 {
+            // A running job reserves the session lock before entering the adapter.
+            return Ok(false);
+        }
+        ensure!(valid_agent_name(agent), "invalid job agent {agent}");
+        let path = self.0.with_file_name(format!(".{agent}.lock"));
+        let lock = match File::open(path) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        match lock.try_lock() {
+            Ok(()) => {
+                lock.unlock()?;
+                Ok(true)
+            }
+            Err(TryLockError::WouldBlock) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn schedule(&self, capacity: usize, settings: &Settings) -> Result<()> {
+        let mut jobs = self.records()?;
+        let mut occupied = HashSet::new();
+        let mut active_agents = HashMap::new();
+        for job in &mut jobs {
+            self.refresh(job)?;
+            if job.occupies_chair() {
+                occupied.extend(job.chair);
+                *active_agents.entry(job.agent.clone()).or_insert(0) += 1;
+            }
+        }
+
+        let mut queue: Vec<_> = jobs
+            .iter_mut()
+            .filter(|job| job.status == Status::Queued)
+            .collect();
+        queue.sort_unstable_by(|left, right| {
+            (left.started, &left.id).cmp(&(right.started, &right.id))
+        });
+        let mut free = (1..=capacity).filter(|chair| !occupied.contains(chair));
+        let mut chair = free.next();
+        // Older runners with no assigned chair still count against the room limit.
+        let running = active_agents.values().sum::<usize>();
+        let mut remaining = capacity.saturating_sub(running);
+        for job in queue {
+            let Some(seat) = chair.filter(|_| remaining > 0) else {
+                break;
+            };
+            let active = active_agents.entry(job.agent.clone()).or_default();
+            if !self.agent_available(&job.agent, *active, settings)? {
+                continue;
+            }
+            job.chair = Some(seat);
+            job.started = Utc::now();
+            job.status = Status::Running;
+            self.save(job)?;
+            *active += 1;
+            remaining -= 1;
+            chair = free.next();
+        }
+        Ok(())
+    }
+
+    fn await_chair(&self, id: &str) -> Result<()> {
+        loop {
+            check_cancelled()?;
+            {
+                let _lock = self.lock()?;
+                let mut status = self.read(id)?.status;
+                if status == Status::Queued {
+                    let room = self.0.parent().context("missing room")?;
+                    self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)?;
+                    status = self.read(id)?.status;
+                }
+                match status {
+                    Status::Running => return Ok(()),
+                    Status::Queued => {}
+                    _ => bail!("queued job cancelled"),
+                }
+            }
+            thread::sleep(QUEUE_INTERVAL);
+        }
     }
 
     fn reserve_id(&self, start: u32) -> Result<(String, File)> {
@@ -356,7 +695,11 @@ impl Jobs {
         )?;
         self.save(&Job {
             id,
+            chair: None,
+            vacated_chairs: BTreeMap::new(),
+            stopping: false,
             agent: "agy".into(),
+            account: None,
             role: None,
             model: None,
             effort: None,
@@ -372,6 +715,8 @@ impl Jobs {
             session: None,
             session_at: None,
             changes: None,
+            workspace_warning: None,
+            limit_hit: false,
             violation: None,
             error: None,
             birth: None,
@@ -390,6 +735,8 @@ impl Jobs {
         task: &str,
         plan: Value,
     ) -> Result<Value> {
+        let capacity = RoomPolicy::load(room.path())?.chairs;
+        let settings = Settings::load(room.path())?;
         let current = env::current_exe().ok();
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
@@ -405,9 +752,11 @@ impl Jobs {
             .stderr(log);
         detach(&mut command)?;
         let mut child = command.spawn().context("could not start job runner")?;
-        let mut job = Job::running(id, agent, config, task, child.id());
+        let mut job = Job::queued(id, agent, config, task, child.id());
         job.plan = Some(plan);
-        let result = self.save(&job);
+        let result = self
+            .save(&job)
+            .and_then(|()| self.schedule(capacity, &settings));
         if result.is_err() {
             let _ = child.kill();
         }
@@ -415,8 +764,9 @@ impl Jobs {
             let _ = child.wait();
         });
         result?;
+        let job = self.read(&job.id)?;
         Ok(
-            json!({"id": job.id, "status": job.status, "agent": job.agent, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
+            json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
         )
     }
 
@@ -425,7 +775,7 @@ impl Jobs {
         let (task, plan) = {
             let _lock = self.lock()?;
             let job = self.read(id)?;
-            if job.status != Status::Running {
+            if !matches!(job.status, Status::Running | Status::Queued) {
                 return Ok(());
             }
             ensure!(
@@ -438,7 +788,7 @@ impl Jobs {
             .append(true)
             .open(self.path(id, "log")?)?;
         let run = with_output(id, log, true, || {
-            check_cancelled()?;
+            self.await_chair(id)?;
             execute(&task, plan)
         });
         self.finish(id, run.as_ref().map(Value::clone))
@@ -452,19 +802,23 @@ impl Jobs {
         execute: impl FnOnce(&str) -> Result<T>,
         job_result: impl FnOnce(&T) -> Value,
     ) -> Result<T> {
+        let room = self.0.parent().context("missing room")?;
+        let capacity = RoomPolicy::load(room)?.chairs;
+        let settings = Settings::load(room)?;
         let (id, log) = {
             let _lock = self.lock()?;
             let (id, log) = self.reserve_id(job_seed())?;
-            self.save(&Job::running(
-                id.clone(),
-                agent,
-                config,
-                task,
-                process::id(),
-            ))?;
+            self.save(&Job::queued(id.clone(), agent, config, task, process::id()))?;
+            if let Err(error) = self.schedule(capacity, &settings) {
+                fs::remove_file(self.path(&id, "json")?)?;
+                return Err(error);
+            }
             (id, log)
         };
-        let run = with_output(&id, log, false, || execute(&id));
+        let run = with_output(&id, log, false, || {
+            self.await_chair(&id)?;
+            execute(&id)
+        });
         let finish = self.finish(&id, run.as_ref().map(job_result));
         let result = run?;
         finish?;
@@ -474,72 +828,119 @@ impl Jobs {
     fn finish(&self, id: &str, run: Result<Value, &anyhow::Error>) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
-        if job.status != Status::Running {
+        if job.stopping {
+            job.stopping = false;
+            return self.save(&job);
+        }
+        if !matches!(job.status, Status::Running | Status::Queued) {
             return Ok(());
         }
         job.finished = Some(Utc::now());
         job.plan = None;
-        match run {
-            Ok(mut result) => {
-                let reply = result
-                    .as_object_mut()
-                    .and_then(|value| value.remove("text"));
-                let reply = reply
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .context("missing job reply")?;
-                atomic_write(&self.path(id, "md")?, reply.as_bytes())?;
-                if let Some(session) = result["session_id"].as_str() {
-                    job.session = Some(session.into());
-                }
-                if let Some(agent) = result["agent"].as_str() {
-                    job.agent = agent.into();
-                }
-                job.model = result["model"].as_str().map(str::to_owned);
-                job.effort = serde_json::from_value(result["effort"].clone())?;
-                job.result = Some(result);
-                job.status = Status::Done;
-            }
+        let recorded = match run {
+            Ok(result) => self.complete(&mut job, result),
             Err(error) => {
-                job.status = if job.violation.is_none() && error.is::<crate::adapter::CallTimeout>()
-                {
-                    Status::Timeout
-                } else {
-                    Status::Failed
+                job.status = match error {
+                    _ if job.violation.is_some() => Status::Failed,
+                    error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
+                    error if error.is::<crate::adapters::opencode::FreeLimit>() => Status::LimitHit,
+                    _ => Status::Failed,
                 };
                 job.error = Some(format!("{error:#}"));
+                Ok(())
             }
+        };
+        if let Err(error) = &recorded {
+            job.status = Status::Failed;
+            job.error = Some(format!("could not save job result: {error:#}"));
         }
-        self.save(&job)
+        self.save(&job)?;
+        recorded
     }
 
-    pub fn session_job(&self, prefix: &str, agent: Option<&str>) -> Result<SessionJob> {
-        let job = self.read(&self.resolve(prefix)?)?;
+    fn complete(&self, job: &mut Job, mut result: Value) -> Result<()> {
+        let reply = result
+            .as_object_mut()
+            .and_then(|value| value.remove("text"));
+        let reply = reply
+            .as_ref()
+            .and_then(Value::as_str)
+            .context("missing job reply")?;
+        atomic_write(&self.path(&job.id, "md")?, reply.as_bytes())?;
+        if let Some(session) = result["session_id"].as_str() {
+            job.session = Some(session.into());
+        }
+        if let Some(agent) = result["agent"].as_str() {
+            job.agent = agent.into();
+        }
+        job.model = result["model"].as_str().map(str::to_owned);
+        job.effort = serde_json::from_value(result["effort"].clone())?;
+        job.result = Some(result);
+        job.status = Status::Done;
+        Ok(())
+    }
+
+    pub fn session_job_with_costs(
+        &self,
+        prefix: &str,
+        agent: Option<&str>,
+        costs: &[crate::room::CostEntry],
+    ) -> Result<SessionJob> {
+        let id = self.resolve_id(prefix)?;
+        let account = costs
+            .iter()
+            .rev()
+            .find(|entry| entry.job.as_deref() == Some(&id))
+            .and_then(|entry| entry.account.as_deref());
+        let job = session_owner(self.read(&id)?, account);
+        let label = job.label();
         if let Some(agent) = agent {
             ensure!(
                 job.agent == agent,
-                "job {} belongs to {}, expected {agent}",
-                job.id,
+                "{label} belongs to {}, expected {agent}",
                 job.agent
             );
         }
         let session = job
             .session
-            .with_context(|| format!("job {} has no session", job.id))?;
+            .with_context(|| format!("{label} has no session"))?;
         Ok(SessionJob {
             id: job.id,
             agent: job.agent,
+            account: job.account,
             session,
+            label,
         })
     }
 
-    pub(crate) fn latest_session(&self, agent: &str) -> Result<Option<(DateTime<Utc>, String)>> {
+    pub(crate) fn workspace_label(&self, id: &str, room: &Room) -> Option<String> {
+        let job = self.read(id).ok()?;
+        let chair = job.chair?;
+        Some(format!(
+            "chair {chair} in {} ({})",
+            room.path().display(),
+            job.agent
+        ))
+    }
+
+    pub(crate) fn latest_session(
+        &self,
+        agent: &str,
+        account: Option<&str>,
+        costs: &[crate::room::CostEntry],
+    ) -> Result<Option<(DateTime<Utc>, String)>> {
+        let accounts: HashMap<_, _> = costs
+            .iter()
+            .filter_map(|entry| Some((entry.job.as_deref()?, entry.account.as_deref()?)))
+            .collect();
         let mut latest = None;
         for id in self.ids()? {
             let Some(job) = self.scanned(&id) else {
                 continue;
             };
+            let job = session_owner(job, accounts.get(id.as_str()).copied());
             if job.agent == agent
+                && job.account.as_deref() == account
                 && let Some(session) = job.session
             {
                 let time = job.session_at.or(job.finished).unwrap_or(job.started);
@@ -556,6 +957,7 @@ impl Jobs {
         id: &str,
         session: Option<&str>,
         changes: Option<String>,
+        workspace_warning: Option<String>,
         violation: Option<String>,
     ) -> Result<()> {
         let _lock = self.lock()?;
@@ -565,6 +967,7 @@ impl Jobs {
             job.session_at = Some(Utc::now());
         }
         job.changes = changes;
+        job.workspace_warning = workspace_warning;
         job.violation = violation;
         self.save(&job)
     }
@@ -573,11 +976,11 @@ impl Jobs {
         atomic_write(&self.path(id, "md")?, text.as_bytes())
     }
 
-    pub(crate) fn previous_task(&self, id: &str, agent: &str, session: &str) -> Result<String> {
+    pub(crate) fn previous_task(&self, id: &str, session: &str) -> Result<String> {
         let Some(job) = self.scanned(id) else {
             return Ok("Previous task and reply are unavailable.".into());
         };
-        let same_session = job.agent == agent && job.session.as_deref() == Some(session);
+        let same_session = job.session.as_deref() == Some(session);
         let reply = if same_session {
             match fs::read_to_string(self.path(id, "md")?) {
                 Ok(text) => Some(text),
@@ -606,24 +1009,60 @@ impl Jobs {
         Ok(text)
     }
 
-    pub fn attempt(&self, id: &str, agent: &str, config: &Config) -> Result<()> {
-        let _lock = self.lock()?;
+    pub fn attempt(&self, id: &str, agent: &str, config: &Config) -> Result<Option<usize>> {
+        let lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status == Status::Running, "job cancelled");
+        let model = config.effective_model(agent);
+        let agent = config.agent(agent);
         if job.agent != agent {
+            let settings = Settings::load(self.0.parent().context("missing room")?)?;
+            let mut active = 0;
+            let mut waiting = false;
+            for mut other in self
+                .records()?
+                .into_iter()
+                .filter(|other| other.agent == agent)
+            {
+                self.refresh(&mut other)?;
+                active += usize::from(other.occupies_chair());
+                waiting |= other.status == Status::Queued;
+            }
+            if waiting || !self.agent_available(agent, active, &settings)? {
+                if let Some(chair) = job.chair.take() {
+                    job.vacated_chairs.insert(chair, job.started);
+                }
+                job.status = Status::Queued;
+                job.started = Utc::now();
+            }
+        }
+        if job.agent != agent || job.account != config.account {
             job.session = None;
             job.session_at = None;
         }
         job.agent = agent.into();
+        job.account.clone_from(&config.account);
         job.role.clone_from(&config.role);
-        job.model = config.effective_model(agent);
+        job.model = model;
         job.effort = config.effort;
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
         job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
         self.save(&job)?;
+        drop(lock);
+        if job.status == Status::Queued {
+            self.await_chair(id)?;
+            job = self.read(id)?;
+        }
         update_cli(|cli| *cli = CliProgress::default());
-        Ok(())
+        Ok(job.chair)
+    }
+
+    pub(crate) fn record_limit_hit(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.limit_hit = true;
+        self.save(&job)
     }
 
     fn handoff_result(&self, id: &str) -> PathBuf {
@@ -641,13 +1080,17 @@ impl Jobs {
             job.finished = Some(finished);
             self.save(job)?;
         }
-        if job.status == Status::Running
-            && (job.birth.is_none() || process_birth(job.pid) != job.birth)
+        if (matches!(job.status, Status::Running | Status::Queued) || job.stopping)
+            && !same_process(job.pid, job.birth)
         {
-            job.status = Status::Failed;
-            job.error = Some("stale job: runner exited without recording a result".into());
-            job.finished = Some(Utc::now());
-            job.plan = None;
+            if job.stopping {
+                job.stopping = false;
+            } else {
+                job.status = Status::Failed;
+                job.error = Some("stale job: runner exited without recording a result".into());
+                job.finished = Some(Utc::now());
+                job.plan = None;
+            }
             self.save(job)?;
         }
         Ok(())
@@ -674,27 +1117,58 @@ impl Jobs {
     ) -> Result<Value> {
         let lock = self.lock()?;
         let Some(id) = id else {
-            let mut jobs = self
-                .ids()?
-                .iter()
-                .filter_map(|id| self.scanned(id))
-                .collect::<Vec<_>>();
-            jobs.sort_unstable_by_key(|job| std::cmp::Reverse(job.started));
-            jobs.truncate(RECENT);
-            for job in &mut jobs {
-                self.refresh(job)?;
-            }
+            let jobs = self.listed()?;
             drop(lock);
             let jobs = jobs
                 .iter()
-                .map(|job| self.poll_view(job, progress_chars, polls.as_deref_mut(), true))
+                .map(|job| self.poll_view(job, progress_chars, polls.as_deref_mut()))
                 .collect::<Result<Vec<_>>>()?;
             return Ok(json!({"jobs": jobs}));
         };
         let mut job = self.read(&self.resolve(id)?)?;
         self.refresh(&mut job)?;
         drop(lock);
-        self.poll_view(&job, progress_chars, polls, false)
+        self.poll_view(&job, progress_chars, polls)
+    }
+
+    fn listed(&self) -> Result<Vec<Job>> {
+        let mut jobs = self.records()?;
+        for job in &mut jobs {
+            self.refresh(job)?;
+        }
+        let assignments = Self::assignments(&jobs);
+        let hidden: HashSet<_> = jobs
+            .iter()
+            .filter(|job| !assignments.shows(&job.id, job.chair, job.status, job.handoff))
+            .map(|job| job.id.clone())
+            .collect();
+        jobs.retain(|job| !hidden.contains(&job.id));
+        jobs.sort_unstable_by_key(|job| {
+            (
+                job.status.display_order(),
+                (job.status == Status::Queued).then_some(job.started),
+                std::cmp::Reverse(job.finished.unwrap_or(job.started)),
+            )
+        });
+        let mut handoffs = 0;
+        jobs.retain(|job| {
+            if job.handoff && !job.status.pending() {
+                handoffs += 1;
+                handoffs <= RECENT_HANDOFFS
+            } else {
+                true
+            }
+        });
+        Ok(jobs)
+    }
+
+    pub fn overview(&self) -> Result<Vec<Value>> {
+        let _lock = self.lock()?;
+        self.listed().map(|jobs| jobs.iter().map(|job| json!({
+            "id": job.id, "chair": job.chair, "label": job.label(),
+            "agent": job.agent, "status": job.status,
+            "task": job.task.lines().next().unwrap_or_default().chars().take(100).collect::<String>(),
+        })).collect())
     }
 
     fn poll_view(
@@ -702,7 +1176,6 @@ impl Jobs {
         job: &Job,
         progress_chars: usize,
         polls: Option<&mut JobPolls>,
-        list: bool,
     ) -> Result<Value> {
         if let Some(polls) = polls {
             if job.status == Status::Running {
@@ -712,6 +1185,7 @@ impl Jobs {
                 let current = PollSnapshot {
                     log,
                     agent: job.agent.clone(),
+                    chair: job.chair,
                     progress_chars,
                 };
                 if polls.0.get(&job.id) == Some(&current) {
@@ -721,12 +1195,13 @@ impl Jobs {
                     } else {
                         format!("{seconds}s")
                     };
-                    let message = format!("running {elapsed}, no new output");
-                    return Ok(if list {
-                        json!({"id": job.id, "status": job.status, "message": message})
-                    } else {
-                        message.into()
-                    });
+                    let message = match job.chair {
+                        Some(chair) => format!("chair {chair} running {elapsed}, no new output"),
+                        None => format!("running {elapsed}, no new output"),
+                    };
+                    return Ok(
+                        json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "message": message}),
+                    );
                 }
                 let view = self.view(job, progress_chars)?;
                 polls.0.insert(job.id.clone(), current);
@@ -738,23 +1213,26 @@ impl Jobs {
     }
 
     pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
-        let id = self.resolve(prefix)?;
+        let id = {
+            let _lock = self.lock()?;
+            self.resolve(prefix)?
+        };
         let started = Instant::now();
         loop {
-            let pending = {
+            let (pending, label) = {
                 let _lock = self.lock()?;
                 let mut job = self.read(&id)?;
                 self.refresh(&mut job)?;
-                job.status.pending()
+                (job.status.pending(), job.label())
             };
             if !pending {
-                return self.result(&id);
+                return self.result(&format!("id {id}"));
             }
             let interval = Duration::from_millis(50);
             let sleep = match timeout {
                 Some(timeout) => {
                     let remaining = timeout.saturating_sub(started.elapsed());
-                    ensure!(!remaining.is_zero(), "timed out waiting for job {id}");
+                    ensure!(!remaining.is_zero(), "timed out waiting for {label}");
                     interval.min(remaining)
                 }
                 None => interval,
@@ -768,7 +1246,7 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
-        let result = match job.status {
+        let mut result = match job.status {
             Status::Done if job.handoff => Ok(json!({
                 "agent": job.agent,
                 "text": read_handoff_reply(&self.handoff_result(&id))?,
@@ -779,15 +1257,23 @@ impl Jobs {
                 result["text"] = fs::read_to_string(self.path(&id, "md")?)?.into();
                 Ok(result)
             }
-            Status::Running | Status::Handoff => bail!("job {id} is still running"),
+            Status::Queued => bail!("job is queued"),
+            Status::Running => bail!("{} is still running", job.label()),
+            Status::Handoff => bail!("handoff is still running"),
             _ => Err(anyhow::anyhow!(
-                "job {id}: {}",
+                "{}: {}",
+                job.label(),
                 job.error.as_deref().unwrap_or("failed")
             )),
         };
         if job.seen_at.is_none() {
             job.seen_at = Some(Utc::now());
             self.save(&job)?;
+        }
+        if let Ok(result) = &mut result {
+            result["id"] = job.id.clone().into();
+            result["chair"] = job.chair.into();
+            result["label"] = job.label().into();
         }
         result
     }
@@ -797,10 +1283,11 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
-        ensure!(job.status.pending(), "job {id} is no longer running");
+        ensure!(job.status.pending(), "{} is no longer running", job.label());
         if job.status == Status::Running {
             ensure!(job.plan.is_some(), "only background jobs can be cancelled");
             interrupt(&job)?;
+            job.stopping = true;
         }
         job.status = Status::Failed;
         job.error = Some("cancelled".into());
@@ -831,13 +1318,14 @@ impl Jobs {
             progress(&path, reply.as_deref(), progress_chars)?
         };
         Ok(json!({
-            "id": job.id, "agent": job.agent, "model": job.model, "effort": job.effort, "task": job.task,
+            "id": job.id, "chair": job.chair, "label": job.label(), "agent": job.agent, "account": job.account, "model": job.model, "effort": job.effort, "task": job.task,
             "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
             "hard_timeout_seconds": job.hard_timeout_seconds,
             "session": job.session, "error": job.error, "elapsed": elapsed,
             "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
             "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
+            "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
         }))
     }
 }
@@ -1093,6 +1581,44 @@ pub(crate) fn process_birth(_pid: u32) -> Option<u64> {
     None
 }
 
+pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
+    if let Some(current) = process_birth(pid) {
+        return birth.is_none_or(|birth| birth == current);
+    }
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+        if fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                Some(
+                    stat.rsplit_once(')')?
+                        .1
+                        .split_whitespace()
+                        .next()?
+                        .to_owned(),
+                )
+            })
+            .is_some_and(|state| matches!(state.as_str(), "Z" | "X"))
+        {
+            return false;
+        }
+        i32::try_from(pid).is_ok_and(|pid| kill(Pid::from_raw(pid), None) != Err(Errno::ESRCH))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Command::new("ps")
+            .args(["-p", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn detach(command: &mut Command) -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -1148,6 +1674,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacing_chair_six_removes_its_marker_and_preserves_job_history() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("room.toml"), "[room]\nchairs = 6\n")?;
+        let capacity = RoomPolicy::load(room.path())?.chairs;
+        let jobs = Jobs::new(&room);
+        let _lock = jobs.lock()?;
+        let config = Config::default();
+        let mut done = Job::running("old06".into(), "claude", &config, "", process::id());
+        done.chair = Some(6);
+        done.started -= chrono::TimeDelta::minutes(1);
+        done.finished = Some(Utc::now());
+        done.status = Status::Done;
+        jobs.save(&done)?;
+        assert_eq!(jobs.resolve("6F")?, "old06");
+
+        for chair in 1..=5 {
+            let name = format!("codex{chair}");
+            let mut job = Job::running(name.clone(), &name, &config, "", process::id());
+            job.chair = Some(chair);
+            jobs.save(&job)?;
+        }
+        let next = Job::queued("new06".into(), "claude", &config, "", process::id());
+        jobs.save(&next)?;
+        jobs.schedule(capacity, &Settings::default())?;
+        assert_eq!(jobs.resolve("6")?, "new06");
+        assert!(
+            jobs.resolve("6F")
+                .unwrap_err()
+                .to_string()
+                .contains("use 6")
+        );
+        assert_eq!(jobs.resolve("old06")?, "old06");
+        assert!(!jobs.listed()?.iter().any(|job| job.id == "old06"));
+
+        let mut numeric = Job::running("00006".into(), "agy", &config, "", process::id());
+        numeric.status = Status::Failed;
+        jobs.save(&numeric)?;
+        let ambiguous = jobs.resolve("00006").unwrap_err().to_string();
+        assert!(ambiguous.contains("chair 00006") && ambiguous.contains("id 00006"));
+        assert_eq!(jobs.resolve("chair 00006")?, "new06");
+        assert_eq!(jobs.resolve("id 00006")?, "00006");
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_waiting_for_an_agent_lock_leave_chairs_free() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let _lock = jobs.lock()?;
+        let agent_lock = File::create(room.path().join(".codex.lock"))?;
+        agent_lock.lock()?;
+        let config = Config::default();
+        let settings = Settings::default();
+        jobs.save(&Job::queued(
+            "first".into(),
+            "codex",
+            &config,
+            "",
+            process::id(),
+        ))?;
+        jobs.save(&Job::queued(
+            "second".into(),
+            "claude",
+            &config,
+            "",
+            process::id(),
+        ))?;
+        jobs.schedule(4, &settings)?;
+        assert_eq!(jobs.read("first")?.status, Status::Queued);
+        assert_eq!(jobs.read("second")?.chair, Some(1));
+        agent_lock.unlock()?;
+        jobs.schedule(4, &settings)?;
+        assert_eq!(jobs.read("first")?.chair, Some(2));
+        Ok(())
+    }
+
+    #[test]
     fn scans_skip_corrupt_job_records_and_prefixes() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
@@ -1161,9 +1766,15 @@ mod tests {
         fs::write(jobs.path("abcf", "json")?, "{garbage")?;
         assert_eq!(jobs.status(None)?["jobs"].as_array().unwrap().len(), 1);
         assert_eq!(statusline_jobs(room.path()).len(), 1);
-        assert_eq!(jobs.latest_session("codex")?.unwrap().1, "session");
-        assert_eq!(jobs.session_job("abc", None)?.session, "session");
-        assert!(jobs.session_job("abcf", None).is_err());
+        assert_eq!(
+            jobs.latest_session("codex", None, &[])?.unwrap().1,
+            "session"
+        );
+        assert_eq!(
+            jobs.session_job_with_costs("abc", None, &[])?.session,
+            "session"
+        );
+        assert!(jobs.session_job_with_costs("abcf", None, &[]).is_err());
         Ok(())
     }
 
@@ -1280,7 +1891,7 @@ mod tests {
             ""
         );
         assert_eq!(
-            jobs.poll_status(Some("test1"), 5, &mut polls)?,
+            jobs.poll_status(Some("test1"), 5, &mut polls)?["message"],
             "running 4m, no new output"
         );
         fs::write(
@@ -1293,7 +1904,8 @@ mod tests {
         );
         assert_eq!(
             jobs.poll_status(None, 5, &mut polls)?["jobs"][0],
-            json!({"id": "test1", "status": "running", "message": "running 4m, no new output"})
+            json!({"id": "test1", "chair": null, "label": "running",
+                "status": "running", "message": "running 4m, no new output"})
         );
         assert_eq!(
             jobs.poll_status(Some("test1"), 6, &mut polls)?["progress"]["text"],

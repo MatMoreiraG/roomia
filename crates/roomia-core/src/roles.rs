@@ -20,6 +20,9 @@ mod audit;
 pub(crate) use audit::{Audit, Protection, git_hooks};
 
 pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
+
+# [room]
+# chairs = 4
 # [workspace]
 # path = "/absolute/project"  # defaults to room directory
 # default_junior = "exclusive"
@@ -38,6 +41,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [mcp]
 # max_block = "5m"  # no separate budget when omitted
 # progress_chars = 400
+# [accounts]
+# failover = false
 # [statusline]
 # keep_prompts = 5
 # keep_minutes = 15
@@ -246,7 +251,7 @@ impl Capabilities {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Assignment {
     role: Option<String>,
     default_role: Option<String>,
@@ -266,25 +271,25 @@ impl Assignment {
         })
     }
 
-    pub(crate) fn ignored(&self, agent: &str, out: &mut Vec<String>) {
+    pub(crate) fn ignored(&self, agent: &str, adapter: &str, out: &mut Vec<String>) {
         for (key, set) in [
             (
                 "role",
                 self.role
                     .as_deref()
-                    .is_some_and(|role| role != default_role(agent)),
+                    .is_some_and(|role| role != default_role(adapter)),
             ),
             (
                 "default_role",
                 self.default_role
                     .as_deref()
-                    .is_some_and(|role| role != default_role(agent)),
+                    .is_some_and(|role| role != default_role(adapter)),
             ),
             (
                 "max_role",
                 self.max_role
                     .as_deref()
-                    .is_some_and(|role| role != default_role(agent)),
+                    .is_some_and(|role| role != default_role(adapter)),
             ),
         ] {
             if set {
@@ -493,11 +498,12 @@ impl Policy {
         &self,
         room: &Room,
         agent: &str,
+        adapter: &str,
         assignment: &Assignment,
         requested: Option<&str>,
         ask: impl FnOnce(&str) -> Result<Option<bool>>,
     ) -> Result<Resolved> {
-        let rules = self.agent(agent, assignment)?;
+        let rules = self.agent(adapter, assignment)?;
         let name = requested.unwrap_or(&rules.default_role);
         if !rules.allowed_roles.iter().any(|role| role == name) {
             ensure!(
@@ -513,7 +519,10 @@ impl Policy {
             );
             self.approve_elevation(room, agent, name, ask)?;
         }
-        let capabilities = self.capabilities(name)?.clone();
+        let mut capabilities = self.capabilities(name)?.clone();
+        if agent != adapter {
+            capabilities.delegate = false;
+        }
         let protection = Protection::new(room, &self.protected, &capabilities)?;
         Ok(Resolved {
             name: name.into(),

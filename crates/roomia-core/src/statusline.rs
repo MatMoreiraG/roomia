@@ -314,6 +314,8 @@ mod tests {
         JobSummary {
             role: None,
             id: "test".into(),
+            chair: None,
+            vacated_chairs: Default::default(),
             agent: "codex".into(),
             status,
             started: at(started),
@@ -321,6 +323,9 @@ mod tests {
             seen_at: None,
             estimate: None,
             timeout_seconds: Some(100.0),
+            pid: None,
+            birth: None,
+            handoff: false,
         }
     }
 

@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, fs, io, path::Path, str::FromStr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    env, fs, io,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, Utc};
@@ -22,6 +28,9 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # Agents inherit calls settings from room.toml unless overridden here.
 # An omitted model or effort uses the provider default unless noted.
 # An omitted icon uses the provider's built-in status line icon.
+# An omitted chairs setting adds no cap for the agent.
+# Add an instance with a new table and adapter = "codex" (or another adapter).
+# config_dir = "~/path/to/login" gives an instance a separate account.
 
 [opencode]
 # role = "junior"
@@ -37,6 +46,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # sandbox = "required"
 
 [local]
+# chairs = 1
 # roles = ["intern"]  # optional explicit lock
 # role = "intern"
 # default_role = "intern"
@@ -150,8 +160,13 @@ pub enum LocalBackend {
     Lmstudio,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Strength {
+    adapter: String,
+    config_dir: Option<PathBuf>,
+    label: Option<String>,
     tiers: Vec<Tier>,
     enabled: bool,
     weight: i64,
@@ -160,6 +175,7 @@ struct Strength {
     args: Vec<String>,
     effort: Option<Effort>,
     icon: Option<String>,
+    chairs: Option<usize>,
     backend: LocalBackend,
     workspace: Option<Access>,
     role: roles::Assignment,
@@ -184,6 +200,9 @@ impl Default for Settings {
                 (
                     name.into(),
                     Strength {
+                        adapter: name.into(),
+                        config_dir: None,
+                        label: None,
                         tiers,
                         enabled: true,
                         weight,
@@ -192,6 +211,7 @@ impl Default for Settings {
                         args: Vec::new(),
                         effort: None,
                         icon: None,
+                        chairs: None,
                         backend: LocalBackend::default(),
                         workspace: None,
                         role: roles::Assignment::default(),
@@ -208,21 +228,44 @@ impl Settings {
     pub fn load(room: &Path) -> Result<Self> {
         let path = room.join("routing.toml");
         match fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text).with_context(|| format!("reading {}", path.display())),
+            Ok(text) => {
+                Self::parse_at(&text, room).with_context(|| format!("reading {}", path.display()))
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
     }
 
+    pub fn agents(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    pub fn adapter(&self, agent: &str) -> Option<&str> {
+        Some(&self.0.get(agent)?.adapter)
+    }
+
+    pub fn config_dir(&self, agent: &str) -> Option<&Path> {
+        self.0.get(agent)?.config_dir.as_deref()
+    }
+
+    pub fn label(&self, agent: &str) -> Option<&str> {
+        self.0.get(agent)?.label.as_deref()
+    }
+
     pub fn model(&self, agent: &str) -> Option<&str> {
-        self.0.get(agent)?.model.as_deref().or(match agent {
-            "local" => Some(crate::adapters::local::DEFAULT_MODEL),
-            _ => None,
-        })
+        let entry = self.0.get(agent)?;
+        entry
+            .model
+            .as_deref()
+            .or_else(|| (entry.adapter == "local").then_some(crate::adapters::local::DEFAULT_MODEL))
     }
 
     pub fn icon(&self, agent: &str) -> Option<&str> {
         self.0.get(agent)?.icon.as_deref()
+    }
+
+    pub fn chairs(&self, agent: &str) -> Option<usize> {
+        self.0.get(agent)?.chairs
     }
 
     pub fn local_backend(&self) -> LocalBackend {
@@ -281,7 +324,7 @@ impl Settings {
             .get(agent)
             .and_then(|entry| entry.sandbox)
             .or_else(|| {
-                (agent == "local")
+                (self.adapter(agent) == Some("local"))
                     .then_some(self.0["opencode"].sandbox)
                     .flatten()
             })
@@ -291,7 +334,7 @@ impl Settings {
     pub fn agent_roles(&self, agent: &str, policy: &roles::Policy) -> Result<AgentRoles> {
         let default = roles::Assignment::default();
         policy.agent(
-            agent,
+            self.adapter(agent).unwrap_or(agent),
             self.0.get(agent).map_or(&default, |entry| &entry.role),
         )
     }
@@ -301,18 +344,22 @@ impl Settings {
         room: &Room,
         policy: &roles::Policy,
         agent: &str,
+        adapter: &str,
         requested: Option<&str>,
         ask: impl FnOnce(&str) -> Result<Option<bool>>,
     ) -> Result<String> {
         // Only resolve the assignment here. The execution path rechecks the live policy.
-        Ok(self.resolve_role(room, policy, agent, requested, ask)?.name)
+        Ok(self
+            .resolve_adapter_role(room, policy, agent, adapter, requested, ask)?
+            .name)
     }
 
-    pub(crate) fn resolve_role(
+    pub(crate) fn resolve_adapter_role(
         &self,
         room: &Room,
         policy: &roles::Policy,
         agent: &str,
+        adapter: &str,
         requested: Option<&str>,
         ask: impl FnOnce(&str) -> Result<Option<bool>>,
     ) -> Result<roles::Resolved> {
@@ -320,6 +367,7 @@ impl Settings {
         policy.resolve(
             room,
             agent,
+            adapter,
             self.0.get(agent).map_or(&default, |entry| &entry.role),
             requested,
             ask,
@@ -332,7 +380,7 @@ impl Settings {
         }
         let mut ignored = roles.ignored.clone();
         for (agent, entry) in &self.0 {
-            entry.role.ignored(agent, &mut ignored);
+            entry.role.ignored(agent, &entry.adapter, &mut ignored);
             if !entry.args.is_empty() {
                 ignored.push(format!("{agent}.args"));
             }
@@ -342,7 +390,9 @@ impl Settings {
             {
                 ignored.push(format!("{agent}.sandbox"));
             }
-            if roles::default_role(agent) != "senior" && entry.workspace == Some(Access::Shared) {
+            if roles::default_role(&entry.adapter) != "senior"
+                && entry.workspace == Some(Access::Shared)
+            {
                 ignored.push(format!("{agent}.workspace"));
             }
         }
@@ -390,22 +440,58 @@ impl Settings {
             })
     }
 
+    #[cfg(test)]
     fn parse(text: &str) -> Result<Self> {
+        Self::parse_at(text, Path::new("."))
+    }
+
+    fn parse_at(text: &str, room: &Path) -> Result<Self> {
+        let defaults = Self::default();
         let mut settings = Self::default();
         let root: toml::Table = toml::from_str(text)?;
         for (name, value) in root {
-            let strength = settings
-                .0
-                .get_mut(&name)
-                .with_context(|| format!("unknown adapter {name}"))?;
             let apply = || -> Result<()> {
                 let mut table: toml::Table = value.try_into()?;
+                let adapter =
+                    field::<String>(&mut table, "adapter")?.unwrap_or_else(|| name.clone());
+                let mut strength = defaults
+                    .0
+                    .get(&adapter)
+                    .cloned()
+                    .with_context(|| format!("unknown adapter {adapter}"))?;
+                ensure!(
+                    name == adapter || !defaults.0.contains_key(&name),
+                    "built-in agent {name} must use its own adapter"
+                );
+                ensure!(valid_agent_name(&name), "invalid agent name {name:?}");
+                ensure!(adapter != "agy" || name == "agy", "{AGY_INSTANCE_NOTICE}");
+                if let Some(dir) = field::<PathBuf>(&mut table, "config_dir")? {
+                    ensure!(
+                        name != adapter
+                            && matches!(adapter.as_str(), "claude" | "codex" | "opencode"),
+                        "config_dir requires a named claude, codex or opencode instance"
+                    );
+                    let dir = resolve_config_dir(room, &dir)?;
+                    for (sibling, entry) in &settings.0 {
+                        if let Some(other) = entry.config_dir.as_deref() {
+                            ensure!(
+                                (dir == other && adapter == entry.adapter)
+                                    || (!dir.starts_with(other) && !other.starts_with(&dir)),
+                                "config_dir overlaps [{sibling}].config_dir"
+                            );
+                        }
+                    }
+                    strength.config_dir = Some(dir);
+                }
+                strength.label = field(&mut table, "label")?;
                 strength.sandbox = field(&mut table, "sandbox")?;
-                if name == "local" {
+                if adapter == "local" {
                     strength.backend = field(&mut table, "backend")?.unwrap_or_default();
                 }
                 strength.calls = Overrides::take(&mut table)?;
                 strength.icon = field::<String>(&mut table, "icon")?;
+                strength.chairs = field(&mut table, "chairs")?;
+                ensure!(strength.chairs != Some(0), "chairs must be positive");
                 if let Some(icon) = &strength.icon {
                     ensure!(
                         !icon.trim().is_empty() && !icon.chars().any(char::is_control),
@@ -428,12 +514,131 @@ impl Settings {
                 if let Some(tiers) = field(&mut table, "tiers")? {
                     strength.tiers = tiers;
                 }
-                known_fields(&table, &name)
+                known_fields(&table, &name)?;
+                settings.0.insert(name.clone(), strength);
+                Ok(())
             };
             apply().with_context(|| format!("[{name}]"))?;
         }
         Ok(settings)
     }
+}
+
+pub fn valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name != "auto"
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+pub fn resolve_config_dir(room: &Path, dir: &Path) -> Result<PathBuf> {
+    ensure!(!dir.as_os_str().is_empty(), "config_dir is empty");
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let path = if let Ok(relative) = dir.strip_prefix("~") {
+        home.as_ref().context("HOME is not set")?.join(relative)
+    } else {
+        room.join(dir)
+    };
+    let path = path.canonicalize().with_context(|| {
+        format!(
+            "config_dir must be an existing directory: {}",
+            path.display()
+        )
+    })?;
+    ensure!(
+        path.is_dir(),
+        "config_dir must be a directory: {}",
+        path.display()
+    );
+    if let Some(home) = home {
+        for name in crate::platform::SECRET_PATHS {
+            let default = home.join(name);
+            let default = default.canonicalize().unwrap_or(default);
+            if *name == ".config/roomia/accounts" && path != default && path.starts_with(&default) {
+                continue;
+            }
+            let kind = if matches!(*name, ".claude" | ".codex") {
+                "the main login"
+            } else {
+                "a protected path"
+            };
+            ensure!(
+                !path.starts_with(&default) && !default.starts_with(&path),
+                "config_dir {} overlaps {kind} at {}",
+                path.display(),
+                default.display()
+            );
+        }
+    }
+    Ok(path)
+}
+
+pub fn register_instance(
+    room: &Room,
+    name: &str,
+    adapter: &str,
+    dir: &Path,
+    label: Option<&str>,
+) -> Result<()> {
+    edit_routing(room, |document| {
+        let section = document
+            .entry(name)
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+        let table = section
+            .as_table_like_mut()
+            .context("instance must be a table")?;
+        for (key, expected) in [
+            ("adapter", adapter),
+            (
+                "config_dir",
+                dir.to_str().context("config_dir is not UTF-8")?,
+            ),
+        ] {
+            if let Some(previous) = table.get(key) {
+                let same = if key == "config_dir" {
+                    previous
+                        .as_str()
+                        .and_then(|path| resolve_config_dir(room.path(), Path::new(path)).ok())
+                        .as_deref()
+                        == Some(dir)
+                } else {
+                    previous.as_str() == Some(expected)
+                };
+                ensure!(same, "routing.toml [{name}].{key} already points elsewhere");
+            } else {
+                table.insert(key, toml_edit::value(expected));
+            }
+        }
+        if let Some(label) = label {
+            table.insert("label", toml_edit::value(label));
+        }
+        Ok(true)
+    })?;
+    Ok(())
+}
+
+pub fn unlink_instance(room: &Room, name: &str) -> Result<bool> {
+    edit_routing(room, |document| Ok(document.remove(name).is_some()))
+}
+
+fn edit_routing(
+    room: &Room,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<bool>,
+) -> Result<bool> {
+    let path = room.ensure_routing_config()?;
+    let lock = fs::File::open(room.path())?;
+    lock.lock()?;
+    let _lock = crate::state::UnlockOnDrop(lock);
+    let mut document = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+    let changed = edit(&mut document)?;
+    if changed {
+        let text = document.to_string();
+        Settings::parse_at(&text, room.path())?;
+        crate::room::atomic_write(&path, text.as_bytes())?;
+    }
+    Ok(changed)
 }
 
 #[derive(Debug, Serialize)]
@@ -492,18 +697,21 @@ pub fn route(
             if !strength.enabled || !strength.tiers.contains(&tier) {
                 return None;
             }
-            if quota.agent == "local" && !local_available() {
+            if strength.adapter == "local" && !local_available() {
                 return None;
             }
             let mut headroom = None::<f64>;
             for window in &quota.windows {
                 let used = match window.used {
-                    Reading::Exact(used) | Reading::Range(_, used) => f64::from(used),
+                    Reading::Exact(used) | Reading::Estimate(used) | Reading::Range(_, used) => {
+                        f64::from(used)
+                    }
+                    Reading::Limited => return None,
                     Reading::Unknown => continue,
                 };
                 let reset = window.resets_at.map(|reset| reset - now);
                 match window.name.as_str() {
-                    "5 h" if used >= 90.0 => return None,
+                    "5 h" | "Free" if used >= 90.0 => return None,
                     "Weekly" if used >= 95.0 => return None,
                     "Weekly" => {
                         let days =

@@ -9,15 +9,20 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde_json::{Value, json};
 
-pub(crate) const CLAUDE_CACHE: &str = "claude-rate.json";
-pub(crate) const AGY_CACHE: &str = "agy-quota.json";
-const WEEK: i64 = 7 * 24 * 3600;
-const AGY_ANCHOR: i64 = 1796692145;
+mod agy;
+mod opencode;
 
-#[derive(Debug)]
+pub(crate) use opencode::{opencode_limited, read_opencode, record_opencode_limit};
+
+pub(crate) use agy::record_agy;
+pub use agy::{read_agy, refresh_agy};
+
+const CLAUDE_CACHE: &str = "claude-rate.json";
+
+#[derive(Clone, Debug)]
 pub struct Quota {
     pub agent: String,
     pub windows: Vec<Window>,
@@ -25,7 +30,7 @@ pub struct Quota {
     pub error: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Window {
     pub name: String,
     pub used: Reading,
@@ -37,6 +42,8 @@ pub struct Window {
 pub enum Reading {
     Exact(f32),
     Range(f32, f32),
+    Estimate(f32),
+    Limited,
     Unknown,
 }
 
@@ -45,6 +52,8 @@ impl fmt::Display for Reading {
         match self {
             Self::Exact(value) => write!(f, "{}%", value.round()),
             Self::Range(low, high) => write!(f, "~{}–{}% (estimate)", low.floor(), high.ceil()),
+            Self::Estimate(value) => write!(f, "~{}% (estimate)", value.round()),
+            Self::Limited => f.write_str("limited"),
             Self::Unknown => f.write_str("—"),
         }
     }
@@ -59,6 +68,41 @@ impl Window {
                 format!("{}h {}m ago", minutes / 60, minutes % 60)
             },
         )
+    }
+
+    pub fn label(&self, agent: &str, now: DateTime<Utc>) -> String {
+        if self.used == Reading::Limited
+            && let Some(reset) = self.resets_at
+        {
+            return format!(
+                "limited until {}",
+                reset.with_timezone(&Local).format("%H:%M")
+            );
+        }
+        if agent == "agy"
+            && let Some(read) = self.read_at
+        {
+            match self.used {
+                Reading::Exact(used) => {
+                    return format!(
+                        "{:.0}% (read {})",
+                        100.0 - used,
+                        read.with_timezone(&Local).format("%H:%M")
+                    );
+                }
+                Reading::Estimate(used) => {
+                    let minutes = (now - read).num_minutes().max(0);
+                    let age = if minutes >= 60 {
+                        format!("{} h", minutes / 60)
+                    } else {
+                        format!("{minutes} min")
+                    };
+                    return format!("~{:.0}% (estimated, last read {age} ago)", 100.0 - used);
+                }
+                _ => {}
+            }
+        }
+        self.used.to_string()
     }
 
     pub fn note(&self, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
@@ -168,7 +212,7 @@ pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
     read_codex_sessions(&codex_sessions(home), now)
 }
 
-fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
+pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
     let mut files = Vec::new();
     rollouts(sessions, &mut files);
     files.sort_unstable_by(|a, b| b.cmp(a));
@@ -224,6 +268,26 @@ pub(crate) fn cache_dir(home: &Path) -> PathBuf {
         .join("roomia")
 }
 
+pub(crate) fn claude_cache_dir(home: &Path, config_dir: Option<&Path>) -> PathBuf {
+    let cache = cache_dir(home);
+    let selected = config_dir.map(Path::to_owned).or_else(|| {
+        env::var_os("CLAUDE_CONFIG_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    });
+    let Some(selected) = selected else {
+        return cache;
+    };
+    let selected = selected.canonicalize().unwrap_or(selected);
+    let default = home.join(".claude");
+    if selected == default.canonicalize().unwrap_or(default) {
+        return cache;
+    }
+    cache
+        .join("accounts")
+        .join(crate::state::path_digest(&selected))
+}
+
 fn read_at(event: &Value) -> Option<DateTime<Utc>> {
     timestamp(&event["read_at"]).or_else(|| timestamp(&event["written_at"]))
 }
@@ -243,34 +307,15 @@ fn latest_in(
         .map(|(event, time)| (event, time.or(fallback)))
 }
 
-fn latest(
-    cache: &Path,
-    room: &Path,
-    name: &str,
-    valid: impl Fn(&Value) -> bool,
-) -> Option<(Value, Option<DateTime<Utc>>)> {
-    [room, cache]
-        .into_iter()
-        .filter_map(|dir| latest_in(&dir.join(name), &valid))
-        .max_by_key(|(_, time)| *time)
-}
-
-pub(crate) fn write_cache(cache: &Path, name: &str, event: &Value) -> Result<()> {
+pub(crate) fn write_claude_cache(cache: &Path, event: &Value) -> Result<()> {
     fs::create_dir_all(cache)?;
     let lock = File::open(cache)?;
     lock.lock()?;
     let _guard = crate::state::UnlockOnDrop(lock);
-    let path = cache.join(name);
-    if name == CLAUDE_CACHE {
-        let mut windows = claude_windows(&path);
-        merge_claude(&mut windows, event);
-        return save_claude_windows(&path, &windows);
-    }
-    let time = read_at(event);
-    if latest_in(&path, |event| event.is_object()).is_none_or(|(_, old)| old <= time) {
-        crate::room::atomic_write(&path, &serde_json::to_vec(event)?)?;
-    }
-    Ok(())
+    let path = cache.join(CLAUDE_CACHE);
+    let mut windows = claude_windows(&path);
+    merge_claude(&mut windows, event);
+    save_claude_windows(&path, &windows)
 }
 
 const CLAUDE_WINDOWS: [(&str, &str); 2] = [("five_hour", "5 h"), ("seven_day", "Weekly")];
@@ -338,7 +383,7 @@ fn save_claude_windows(path: &Path, windows: &[Option<ClaudeWindow>; 2]) -> Resu
 }
 
 pub fn cache_claude_status(home: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
-    cache_claude_status_in(&cache_dir(home), limits, now)
+    cache_claude_status_in(&claude_cache_dir(home, None), limits, now)
 }
 
 fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
@@ -398,11 +443,31 @@ fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> R
 }
 
 pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    read_claude_cached(&cache_dir(home), room, now)
+    read_claude_account(home, room, None, now)
 }
 
 pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    let room = claude_windows(&room.join(CLAUDE_CACHE));
+    read_claude_windows(cache, Some(room), now)
+}
+
+pub(crate) fn read_claude_account(
+    home: &Path,
+    room: &Path,
+    dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> Quota {
+    let cache = claude_cache_dir(home, dir);
+    if cache == cache_dir(home) {
+        read_claude_cached(&cache, room, now)
+    } else {
+        read_claude_windows(&cache, None, now)
+    }
+}
+
+fn read_claude_windows(cache: &Path, room: Option<&Path>, now: DateTime<Utc>) -> Quota {
+    let room = room
+        .map(|room| claude_windows(&room.join(CLAUDE_CACHE)))
+        .unwrap_or_default();
     let cache = claude_windows(&cache.join(CLAUDE_CACHE));
     let windows: Vec<_> = CLAUDE_WINDOWS
         .into_iter()
@@ -434,85 +499,6 @@ pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) 
         .is_empty()
         .then_some("No Claude rate-limit windows found");
     quota("claude", windows, None, error)
-}
-
-pub fn read_agy(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    read_agy_cached(home, &cache_dir(home), room, now)
-}
-
-fn read_agy_cached(home: &Path, cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    let observed = latest(cache, room, AGY_CACHE, |event| {
-        timestamp(&event["resets_at"]).is_some()
-    });
-    if let Some((event, read_at)) = &observed
-        && event["status"].as_u64() == Some(429)
-        && let Some(reset) = timestamp(&event["resets_at"])
-        && reset > now
-    {
-        return quota(
-            "agy",
-            vec![Window {
-                name: "Weekly".into(),
-                used: Reading::Exact(100.0),
-                resets_at: Some(reset),
-                read_at: *read_at,
-            }],
-            None,
-            None,
-        );
-    }
-
-    let anchor = observed
-        .and_then(|(event, _)| timestamp(&event["resets_at"]))
-        .map_or(AGY_ANCHOR, |reset| reset.timestamp());
-    let start = anchor + (now.timestamp() - anchor).div_euclid(WEEK) * WEEK;
-    let reset = start + WEEK;
-    let mut read_at = None;
-    let mut used = 0.0;
-    for (directory, kind) in children(&home.join(".gemini/antigravity-cli/brain")) {
-        if !kind.is_dir() {
-            continue;
-        }
-        let path = directory.join(".system_generated/logs/transcript_full.jsonl");
-        let fallback = modified(&path).map(Into::into);
-        for event in events(&path) {
-            let Some(observed) = timestamp(&event["created_at"]).or(fallback) else {
-                continue;
-            };
-            if !(start..reset).contains(&observed.timestamp()) {
-                continue;
-            }
-            let input = event["input_tokens"].as_u64();
-            let output = event["output_tokens"].as_u64();
-            if input.is_some() || output.is_some() || event["cache_read_tokens"].as_u64().is_some()
-            {
-                read_at = read_at.max(Some(observed));
-                used += 0.054 * (input.unwrap_or_default() as f64 / 1000.0)
-                    + 0.35 * (output.unwrap_or_default() as f64 / 1000.0);
-            }
-        }
-    }
-    let reading = if read_at.is_some() {
-        Reading::Range(
-            (used - 5.0).clamp(0.0, 100.0) as f32,
-            (used + 5.0).clamp(0.0, 100.0) as f32,
-        )
-    } else {
-        Reading::Unknown
-    };
-    quota(
-        "agy",
-        vec![Window {
-            name: "Weekly".into(),
-            used: reading,
-            resets_at: DateTime::from_timestamp_secs(reset),
-            read_at,
-        }],
-        None,
-        read_at
-            .is_none()
-            .then_some("No token records in the current window"),
-    )
 }
 
 #[cfg(test)]
@@ -583,9 +569,8 @@ mod tests {
         assert_eq!(quota.windows[1].resets_at, Some(seven));
         assert_eq!(quota.windows[1].read_at, Some(now));
 
-        write_cache(
+        write_claude_cache(
             &cache,
-            CLAUDE_CACHE,
             &json!({
                 "type":"rate_limit_event", "read_at":minute,
                 "rate_limit_info":{"rateLimitType":"five_hour","utilization":0.43}
@@ -648,64 +633,19 @@ mod tests {
                 "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.60}
             })
         };
-        write_cache(&cache, CLAUDE_CACHE, &claude(older))?;
+        write_claude_cache(&cache, &claude(older))?;
         assert_eq!(
             read_claude_cached(&cache, &room, now).windows[0].used,
             Reading::Exact(35.0)
         );
-        write_cache(&cache, CLAUDE_CACHE, &claude(now))?;
-        write_cache(&cache, CLAUDE_CACHE, &claude(older))?;
+        write_claude_cache(&cache, &claude(now))?;
+        write_claude_cache(&cache, &claude(older))?;
         for room in [&room, &dir.path().join("other")] {
             let quota = read_claude_cached(&cache, room, now);
             assert_eq!(quota.windows[0].used, Reading::Exact(60.0));
             assert_eq!(quota.windows[0].read_at, Some(now));
         }
 
-        let agy = |read_at, resets_at| {
-            json!({
-                "status": 429, "read_at": read_at, "resets_at": resets_at
-            })
-        };
-        let future = time("2026-12-02T08:00:00Z");
-        fixture(&room, AGY_CACHE, &[agy(newer, future)])?;
-        write_cache(&cache, AGY_CACHE, &agy(older, older))?;
-        let read = || read_agy_cached(dir.path(), &cache, &room, now);
-        assert_eq!(read().windows[0].read_at, Some(newer));
-        assert_eq!(read().windows[0].used, Reading::Exact(100.0));
-        write_cache(&cache, AGY_CACHE, &agy(now, now))?;
-        assert_eq!(read().windows[0].used, Reading::Unknown);
-        Ok(())
-    }
-
-    #[test]
-    fn agy_estimates_current_week_and_prefers_active_429() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let now = time("2026-12-02T07:00:00Z");
-        fixture(
-            root.path(),
-            ".gemini/antigravity-cli/brain/test/.system_generated/logs/transcript_full.jsonl",
-            &[
-                json!({"created_at":"2026-12-01T00:00:00Z","input_tokens":9999999}),
-                json!({"created_at":"2026-12-02T05:00:00Z","input_tokens":100000,"output_tokens":30000,"cache_read_tokens":9999}),
-            ],
-        )?;
-        let read = |now| read_agy_cached(root.path(), &root.path().join("cache"), root.path(), now);
-        assert_eq!(read(now).windows[0].used, Reading::Range(10.9, 20.9));
-        assert_eq!(Reading::Range(90.0, 95.0).to_string(), "~90–95% (estimate)");
-        fixture(
-            root.path(),
-            AGY_CACHE,
-            &[json!({
-                "status":429,"resets_at":"2026-12-02T08:00:00Z","read_at":"2026-12-02T06:00:00Z"
-            })],
-        )?;
-        assert_eq!(read(now).windows[0].used, Reading::Exact(100.0));
-        let after = time("2026-12-02T08:00:00Z");
-        assert_eq!(read(after).windows[0].used, Reading::Unknown);
-        assert_eq!(
-            read(after).windows[0].resets_at,
-            Some(after + chrono::TimeDelta::days(7))
-        );
         Ok(())
     }
 }

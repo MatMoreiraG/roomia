@@ -1,6 +1,7 @@
 # Core notes
 
 - [Routing](#routing)
+- [Agent instances](#agent-instances)
 - [Roles and folder trust](#roles-and-folder-trust)
 - [Workspace locks](#workspace-locks)
 - [MCP](#mcp)
@@ -8,7 +9,7 @@
   - [Codex](#codex)
   - [Gemini CLI and Antigravity](#gemini-cli-and-antigravity)
     - [Status line](#status-line)
-- [Background calls](#background-calls)
+- [Chairs and background calls](#chairs-and-background-calls)
 - [Call prompts](#call-prompts)
 - [Call sessions and cost](#call-sessions-and-cost)
 - [OpenCode](#opencode)
@@ -25,9 +26,11 @@ cargo run -- call codex "Review the board" --model MODEL --timeout 600
 cargo run -- open codex
 ```
 
-`--room DIR` defaults to `./room`. Use `init --workspace W` to store a separate project directory in `room.toml`. Headless commands run in the workspace, which defaults to the room, with stdin closed and hold the adapter's session lock. A separate lock protects atomic session-map replacement. Cost and minutes appends are serialized. Costs include the requested model when supplied. The leader owns the minutes.
+`--room DIR` defaults to `./room`. Use `init --workspace W` to store a separate project directory in `room.toml`. Headless commands run in the workspace with stdin closed and hold the named agent's session lock. The workspace defaults to the room. A separate lock protects atomic session-map replacement. Cost and minutes appends are serialized. Costs include the requested model when supplied. The leader owns the minutes.
 
-Quota percentages show usage. Codex takes the final rate-limit record from the newest matching rollout by mtime under `CODEX_HOME` (default `~/.codex`). Claude and agy limits belong to the account, not the room, so their last readings live in `$XDG_CACHE_HOME/roomia` (or `~/.cache/roomia`). Older rooms kept a copy inside the room; whichever reading is newer wins. Expired Claude and Codex windows show zero. agy labels weekly estimates and calculates them from input/output counts, the spike's rates and the last observed reset. It uses the built-in weekly anchor until a reset is available. An active 429 in the newest record overrides the estimate. Readers and synthetic tests launch no provider CLIs.
+Quota percentages show usage except for agy, whose display shows weekly quota remaining. Codex takes the final rate-limit record from the newest matching rollout by mtime under `CODEX_HOME` (default `~/.codex`). Expired Claude and Codex windows show zero. Account quota caches live in `$XDG_CACHE_HOME/roomia` (or `~/.cache/roomia`). Roomia still reads older room-local Claude events and agy refusals.
+
+agy reads quota through its own `swarm models` tool using `agy -p` with low effort. Roomia uses the lowest reported remaining percentage and its reset time when several models are returned. A probe costs about 1% of weekly quota. An explicit CLI or MCP quota query can refresh an absent reading or one at least six hours old. Roomia also refreshes after eight calls and on a 429, with a ten-minute retry interval after a failed probe. Routing and MCP room status use the cache. Between readings, estimates subtract 0.10 percentage points per 1,000 input tokens and 0.22 per 1,000 output tokens reported by Roomia calls. An expired or missing reading without an active refusal leaves agy eligible. The quota command displays readings such as `94% (read 17:20)` and estimates such as `~91% (estimated, last read 2 h ago)`.
 
 Codex uses exec. The app-server, UI and PTY lifecycle are deferred. `open` prints a command to run in the workspace. The platform trait provides Linux foreground lookup and group signaling.
 
@@ -39,9 +42,53 @@ Calls use the explicit model first, then the agent model in `routing.toml`, then
 
 Set `args = ["--search"]` or `effort = "high"` under an agent in `routing.toml`. Trusted rooms pass extra arguments to both headless calls and `open`. Use flags that work in both modes if you use both. The CLI `--effort` and MCP `effort` override the agent setting. Choose `low`, `medium`, `high`, `xhigh`, or `max`. Codex, Claude, and agy pass effort to the CLI. OpenCode and local select a model variant. OpenCode without a selected model keeps its CLI default and records why effort was ignored in `costs.log`. Jobs and cost entries record the requested effort.
 
-Routing only looks at installed, enabled adapters that take the task's tier (given, or guessed from the task text). It skips anything at 90% of its 5 h window or 95% of the week, reading ranges by their high end, then sorts by weight and, for equal weights, by how much weekly quota is left per remaining day. If usage is known but the reset time isn't, it assumes seven days. With no reading at all, free and local models count as unlimited and paid ones go to the end of the list, since an unread quota could be nearly gone (headroom is null in MCP).
+Routing only looks at installed, enabled adapters that take the task's tier (given, or guessed from the task text). It skips active limits, usage at 90% of a 5 h window or OpenCode’s estimated free allowance, and usage at 95% of a weekly window. It reads ranges by their high end, then sorts by weight and uses quota headroom to break ties. If usage is known but the reset time isn't, it assumes seven days. Unknown quota leaves agents eligible. On a weight tie, unknown free or local usage ranks first and unknown paid usage ranks last.
 
-`roomia route` and MCP `route` report the pick. `roomia call auto` calls the first. MCP can try the next candidate for a junior call after a spawn failure, quota or power refusal, or a failure without a reply. A successful CLI exit or detected workspace changes stop fallback. A reply survives later bookkeeping errors. Failures are written to the minutes, and an explicit `model` is passed unchanged to every attempt.
+`roomia route` and MCP `route` report the pick. `roomia call auto` calls the first. MCP can try the next candidate for a junior call after a spawn failure, quota or power refusal, or a failure without a reply. A successful CLI exit or detected workspace changes normally stop fallback. A structured OpenCode free-limit refusal before work starts permits fallback in both CLI and MCP auto calls, even if OpenCode exits successfully. A reply survives later bookkeeping errors. Failures are written to the minutes, and an explicit `model` is passed unchanged to every attempt.
+
+## Agent instances
+
+Use `roomia account add claude --label "Work"` in an initialized room to create an isolated login and
+add it to that room. Use `roomia account link claude2` in other rooms that need the account. Removing the
+link from a room keeps the login available for other rooms. Accounts created with older versions can
+still be called by name and can be linked to appear in routing, quota and the manual index.
+
+```toml
+[claude-review]
+adapter = "claude"
+model = "haiku"
+effort = "low"
+role = "intern"
+
+[codex2]
+adapter = "codex"
+config_dir = "~/.config/roomia/accounts/codex2"
+label = "Work"
+```
+
+Each instance starts with its adapter's defaults. It has its own model, effort, role, routing weight,
+tiers, icon, session lock and session history. Extra arguments follow workspace trust. Called instances
+cannot delegate. Job records and cost entries include the instance name and, for named instances, the
+account name. Continue a job with the same instance or use
+`roomia call auto "follow-up" --continue JOB` to select it.
+
+Without `config_dir`, an instance shares the adapter's default login. An isolated instance uses an
+existing directory. Paths may be absolute, relative to the room, or start with `~/`. Roomia resolves
+symlinks and rejects paths that overlap the default Claude or Codex login. `roomia login NAME` opens
+the provider CLI with the selected directory in its child environment. OpenCode variants with a separate
+directory use separate XDG config, data, state and cache directories. In `hide-secrets` mode, Roomia
+masks other instance directories and mounts the selected provider's state for the call.
+
+Codex quota and usage fallback read rollouts under the selected directory. Claude's stream events and
+status line readings use a cache keyed by the canonical config directory. Legacy room readings apply
+to the default Claude login. `roomia quota` and MCP `quota` show one reading per account, including
+the agent names that share it. Automatic routing ranks eligible instances independently. MCP automatic
+retries skip other instances of the same adapter unless `[accounts] failover = true` is set in
+`room.toml`. Explicit calls stay on the named agent.
+
+Read the bundled cards in `crates/roomia-core/agents/` via `roomia agents --manual [agent]` or MCP
+`agent_manual {agent?}`. Instances inherit the adapter's card and can append room notes from
+`agents/<name>.md`. Date measured numbers and use `roomia cost` or the benchmark data.
 
 ## Roles and folder trust
 
@@ -65,7 +112,6 @@ the call has incurred them. `session_continue` controls whether a call can resum
 OpenCode applies shell patterns from `shell`. Claude, Codex and agy disable their native shell tool
 when a role specifies a restricted list. `delegate` controls Roomia delegation, with additional native subagent controls
 where supported. `room_writes` covers the board, minutes and backlog; Roomia itself still records jobs.
-`chairs` is stored for the future chairs feature.
 
 Git and file checks separate hook and mount prevention from snapshot detection. Git commands in a
 violation describe ref restoration and conditional path recovery. If the pre-call file differed from
@@ -76,15 +122,15 @@ role, including calls made by a detached runner. Claude’s text status line dis
 
 Headless calls use one lock per canonical workspace under `$XDG_STATE_HOME/roomia/workspaces/` (default `~/.local/state/roomia/workspaces/`). Senior roles use `shared` by default and other roles use `exclusive`. Override this per agent with `workspace = "shared"` or `"exclusive"` in `routing.toml`, or change the room defaults under `[workspace]` with `default_junior` and `default_senior`. For a separate project, use `path = "/absolute/project"` inside the table. The original top-level `workspace = "/absolute/project"` still works for rooms without the table.
 
-Shared calls can run together and get warnings that name other jobs and paths with possible overlapping changes. Roomia uses snapshots at call boundaries. It credits changes observed while a call was the only active writer and reports ambiguous overlap separately. Background jobs can be cancelled while waiting. `roomia open` prints a command for an interactive session, which runs outside the locks.
+Shared calls use snapshots at call boundaries. Roomia credits net changes observed while a call was the only active writer. When several calls could have produced a change, a warning names the paths and other jobs. Roomia keeps the last good snapshot if a later capture fails and accounts for jobs that ended during the gap. Background jobs can be cancelled while waiting. `roomia open` prints a command for an interactive session, which runs outside the locks.
 
 ## MCP
 
 Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with absolute paths. Stdio uses newline-delimited JSON-RPC. Tool calls run concurrently and replies can arrive in any order. Match them by JSON-RPC ID. Supported revisions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`, negotiated at initialize.
 
-- `room_status {n?}` returns the workspace path, board, last `n` minutes entries in order (default 20), adapters on PATH, stored session IDs and quotas.
+- `room_status {n?}` returns the workspace path, board, last `n` minutes entries in order (default 20), chairs and queued jobs, adapters on PATH, stored session IDs and quotas.
 - `route {task, tier?}` returns the pick, reason and ranking.
-- `call_agent {task, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?}` returns a reply with job ID, session ID and usage, or a background job ID. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
+- `call_agent {task, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?}` returns a chair, job ID, session ID and usage, or a background job's chair, ID and state. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `cost {since?, by?}` shows recorded usage and roles by job or agent.
 - `backlog_approve {file}` presents the selected queued files and verify commands for human approval. Use `"all"` to select the current queue.
 - `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
@@ -149,23 +195,40 @@ Add this to Claude Code’s `settings.json` to show recent room jobs and share t
 
 To append jobs to an existing script, read stdin once with `input=$(cat)`. Pipe `printf '%s\n' "$input"` to the existing renderer and then pipe it again to `roomia statusline`. Remove `exec` from the first renderer so the shell can run both. Use `--no-color` for plain text or `--room PATH` to specify the room explicitly.
 
-The line shows up to four jobs and a `+N` count. Blue means working, orange means past the estimate, green means done, and red means failed or timed out. Set the estimate in minutes with `--estimate` or MCP `estimate`. Roomia falls back to the median of the agent’s last ten successful jobs, then to 80% of the configured timeout when there is one.
+The line shows up to four jobs and a `+N` count. The agent icon accompanies the chair number, with `F` for done, `X` for an unsuccessful result and `Q` for a job still standing. Blue means working, orange means past the estimate, green means done, amber marks a free-limit refusal, and red means failed or timed out. Set the estimate in minutes with `--estimate` or MCP `estimate`. Roomia falls back to the median of the agent’s last ten successful jobs, then to 80% of the configured timeout when there is one.
 
 Set `keep_prompts` (default 5), `keep_minutes` (default 15), and `icons = "nerd"` or `"text"` under `[statusline]` in `~/.config/roomia/config.toml` or `room.toml`. The room wins per field. Completed jobs stay until either the prompt count or the timer from the first subsequent user prompt runs out. Failed jobs stay until their result is read, and a seen job disappears on the next user prompt. With no prompts, finished jobs stay visible.
 
 The Nerd Font icons are OpenAI U+EC81 for Codex, Claude U+EC82, Google U+F02AD for Gemini, terminal U+F120 for OpenCode, desktop U+F108 for LM Studio, and microchip U+F2DB for llama.cpp. Text mode uses `cx`, `cl`, `gm`, `oc`, `lm`, and `ll`. Set `icon` under any agent to override its symbol. Set `[local] backend = "lmstudio"` in `routing.toml` to identify an LM Studio backend. The default is `"llamacpp"`.
 
-## Background calls
+## Chairs and background calls
 
-On Linux, use `roomia call codex "Review the board" --background` or pass `background: true` to MCP `call_agent`. The runner survives MCP server exit. Calls to a busy agent wait for its session lock, including background jobs.
+Set `chairs = 4` under `[room]` in `room.toml` to configure the room's capacity. Individual agent tables in
+`routing.toml` accept a positive `chairs` cap, such as `[local]` with `chairs = 1`. The room defaults to
+four chairs and agents have no additional cap by default. The existing session lock still allows one
+active call per agent instance. Calls take the lowest free chair in arrival order among eligible
+jobs. A busy agent leaves its next job standing so other agents can take free chairs. The workspace
+lock still applies after admission. If a retry changes to a busy agent, the job rejoins the queue.
+
+On Linux, use `roomia call codex "Review the board" --background` or pass `background: true` to MCP
+`call_agent`. The runner survives MCP server exit and the reply gives the chair when seated or
+`"chair": null` while queued. Cancel a standing job by ID to remove it from the queue.
 
 Set `mode`, `timeout`, and `hard_timeout` under `[calls]` in `room.toml` or under an agent such as `[codex]` in `routing.toml`. The default mode is `"sync"`. Output resets the idle `timeout`, which defaults to `"10m"` and can be overridden with `--timeout` or MCP `timeout`. The `hard_timeout` defaults to `"60m"` and still applies while the CLI is producing output. The estimate sets the status line color, and the call reply warns when it exceeds either timeout. When the CLI reports a session ID before a timeout, the job keeps it for `--continue`.
 
 In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
 
-Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job ID`, and `roomia job cancel ID`. Status shows the last 400 characters of progress by default. Set `[mcp].progress_chars` to change the limit for MCP or set it to zero to hide progress text. When a running job has produced no new output since its last status check in the same MCP connection, the reply gives only its elapsed time and reports no new output.
+Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job 3`,
+and `roomia job cancel 3`. Use `3` for the current call, `3F` for the last terminal call and `3X` for
+an unsuccessful marker. Seating another job clears that marker. Use the job ID to look up older records
+and jobs with no chair. Use `id PREFIX` for a numeric ID prefix or `chair 3` to force a chair lookup.
+Status shows the last 400 characters of progress by default. Set `[mcp].progress_chars` to change the
+limit for MCP or set it to zero to hide progress text. Repeating a status query without new output
+returns the chair, job ID and elapsed time. `roomia jobs --json` includes progress and stable IDs.
 
-Run `roomia job wait ID [--timeout D]` with a full job ID or a unique prefix. It waits for the result and exits 0 on completion or 1 on failure, cancellation, or timeout. A wait timeout leaves the job running. The room’s `jobs/` directory stores the record, raw output, and completed reply.
+Run `roomia job wait 3 [--timeout D]` with a chair, full job ID or unique prefix. It follows the selected
+job through completion and exits 0 on success or 1 on failure, cancellation, or timeout. A wait timeout
+leaves the job running. The room’s `jobs/` directory stores the record, raw output, and completed reply.
 
 ## Call prompts
 
@@ -181,7 +244,11 @@ Set `session` to `"fresh"` or `"continue"`, `max_context` to a token count (defa
 
 ## OpenCode
 
-The v1 and v2 benchmarks support routing well-specified junior work to free models (`bench/RESULTS.md`). Run `opencode run --standalone --format json [--session ID] [--model provider/model]` with the workspace as `PWD`. Join `text` events and sum `step_finish` tokens, counting reasoning as output. An `error` event fails the call. Quota shows plan "free". In the 2026-12-01 test, `opencode/deepseek-v4.1-flash-free` recalled a word across two ~5 s calls and logged cache reads.
+The v1 and v2 benchmarks support routing well-specified junior work to free models (`bench/RESULTS.md`). Run `opencode run --standalone --format json [--session ID] [--model provider/model]` with the workspace as `PWD`. Join `text` events and sum `step_finish` tokens, counting reasoning as output. A `provider.free-limit` event records `limit_hit` and a cooldown from `retryAfterMs`. Other error events fail the call. An automatic call can try the next agent if OpenCode produced no reply, tool use, completed step or workspace changes.
+
+During the cooldown, quota shows `limited until HH:MM` and routing skips OpenCode. Roomia samples input, output and reasoning totals with `opencode stats --json --days N` against the selected OpenCode installation. The first hit uses the available day-level stats as a seed. Later hits subtract the total seen at the previous hit, when free use stopped. Roomia keeps the last five positive allowance samples and displays current usage over their median as `~NN% (estimate)`. The estimate uses local totals, which can also include usage of other OpenCode models. After the likely next reset, inferred from observed reset spacing or the first cooldown, usage returns to unknown so a stale estimate cannot indefinitely exclude OpenCode.
+
+In the 2026-12-01 test, `opencode/deepseek-v4.1-flash-free` recalled a word across two ~5 s calls and logged cache reads.
 
 Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. The host is read-only. Device, process and temp filesystems are private and network access stays on. The workspace, room and standard OpenCode data, cache, state and existing config directories are writable. Setup creates missing data, cache and state dirs and a default routing file for older rooms. It rejects symlinks in these paths. Custom XDG locations outside the mounts stay read-only. The role determines writable paths; room and routing configs, external approval state and existing protected paths are read-only. Under `[sandbox]` in `room.toml`, `home = "hide-secrets"` (the default) masks common credential paths and any extra paths listed in `hide`. Extra paths can be absolute, home-relative, or start with `~/`. OpenCode’s own directories stay visible. `"private"` mounts an empty home and binds back the room, workspace, and OpenCode directories. Use a separate project directory when HOME itself is the workspace. `"real"` keeps the ordinary home visible. The rest of the read-only host remains readable, and inherited environment variables and network access remain available.
 

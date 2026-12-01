@@ -77,10 +77,15 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
             continue;
         }
         let key = match by {
-            By::Agent => (
-                entry.account.clone().unwrap_or_else(|| entry.agent.clone()),
-                0,
-            ),
+            By::Agent => {
+                // Historical account rows used the adapter as the agent.
+                let name = if crate::Agent::parse(&entry.agent).is_ok() {
+                    entry.account.as_ref().unwrap_or(&entry.agent)
+                } else {
+                    &entry.agent
+                };
+                (name.clone(), 0)
+            }
             By::Job => (
                 entry.job.clone().unwrap_or_else(|| "-".into()),
                 if entry.job.is_some() { 0 } else { index },

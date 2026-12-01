@@ -4,6 +4,7 @@ use std::{
     fs,
     io::{self, IsTerminal},
     os::unix::fs::PermissionsExt,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -16,10 +17,10 @@ use roomia_core::{
     adapters::{Agy, Claude, Codex, Local, OpenCode},
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
-    quota::{read_agy, read_claude, read_codex},
+    quota::{read_agy, read_claude, read_codex, refresh_agy},
     roles,
     room::Room,
-    route::{Decision, Settings, Tier, route},
+    route::{Decision, Settings, Tier, register_instance, route, unlink_instance},
     trust, worker,
 };
 
@@ -27,6 +28,8 @@ mod account;
 mod calls;
 mod cost;
 mod handoff;
+mod instances;
+mod manual;
 mod mcp;
 mod statusline;
 
@@ -56,11 +59,20 @@ enum Action {
         workspace: Option<PathBuf>,
     },
     /// Show agent roles and allowed actions.
-    Agents,
+    Agents {
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        manual: Option<String>,
+    },
     /// Add and manage extra accounts of a service (claude2, codex2, ...).
     Account {
         #[command(subcommand)]
         action: AccountAction,
+    },
+    /// Log in to the provider for an isolated instance.
+    Login {
+        agent: String,
+        #[arg(long)]
+        yes: bool,
     },
     /// Trust a workspace or list trusted workspaces.
     Trust {
@@ -123,12 +135,16 @@ enum Action {
         #[command(subcommand)]
         command: BacklogAction,
     },
-    Jobs,
+    /// List occupied chairs, finished markers, and queued jobs.
+    Jobs {
+        #[arg(long)]
+        json: bool,
+    },
     /// Inspect a job, cancel it, or wait for its result.
     Job {
-        #[arg(value_name = "ID|cancel|wait")]
+        #[arg(value_name = "CHAIR|ID|cancel|wait")]
         id: String,
-        #[arg(value_name = "ID", required_if_eq_any([("id", "cancel"), ("id", "wait")]))]
+        #[arg(value_name = "CHAIR|ID", required_if_eq_any([("id", "cancel"), ("id", "wait")]))]
         target: Option<String>,
         /// Limit how long to wait for a job.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
@@ -138,10 +154,15 @@ enum Action {
     JobRun {
         id: String,
     },
-    Quota,
+    Quota {
+        agent: Option<String>,
+    },
     Mcp,
     Open {
-        agent: Agent,
+        #[arg(value_parser = parse_agent_name)]
+        agent: String,
+        #[arg(long, hide = true)]
+        run: bool,
     },
 }
 
@@ -175,6 +196,8 @@ enum AccountAction {
         service: String,
         #[arg(long)]
         name: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
         /// Confirm that the account is yours (needed when not in a terminal).
         #[arg(long)]
         yes: bool,
@@ -194,14 +217,16 @@ enum AccountAction {
     /// Use an existing config directory as an account.
     Link {
         name: String,
-        service: String,
-        dir: PathBuf,
+        #[arg(requires = "dir")]
+        service: Option<String>,
+        #[arg(requires = "service")]
+        dir: Option<PathBuf>,
         #[arg(long)]
         yes: bool,
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Agent {
     Codex,
     Claude,
@@ -246,25 +271,13 @@ impl Agent {
 }
 
 fn parse_agent_name(name: &str) -> Result<String, String> {
-    if name == "auto" || Agent::parse(name).is_ok() || account::resolve(name).is_some() {
+    if name == "auto" || roomia_core::route::valid_agent_name(name) {
         Ok(name.to_owned())
     } else {
         Err(format!(
-            "unknown agent {name}; use auto, a built-in agent or a name from `roomia account list`"
+            "invalid agent name {name}; use lowercase letters, digits and -"
         ))
     }
-}
-
-fn installed_agents(room: &Path) -> impl Iterator<Item = Agent> + '_ {
-    let config = Config::default();
-    Agent::ALL.into_iter().filter(move |agent| {
-        if matches!(agent, Agent::Local) {
-            executable(room, OsStr::new("opencode"))
-                && executable(room, config.local_ctl.as_os_str())
-        } else {
-            executable(room, OsStr::new(agent.name()))
-        }
-    })
 }
 
 fn executable(room: &Path, name: &OsStr) -> bool {
@@ -286,8 +299,19 @@ fn route_task(
     tier: Option<Tier>,
     settings: &Settings,
 ) -> Result<Decision> {
-    let quotas: Vec<_> = installed_agents(room.path())
-        .map(|agent| agent.adapter(Config::default()).quota(room))
+    let installed: Vec<_> = instances::all(room, settings)?
+        .into_iter()
+        .filter(|instance| instance.installed(room))
+        .collect();
+    let quotas: Vec<_> = instances::quotas(room, &installed)
+        .into_iter()
+        .flat_map(|group| {
+            group.agents.into_iter().map(move |agent| {
+                let mut quota = group.quota.clone();
+                quota.agent = agent;
+                quota
+            })
+        })
         .collect();
     route(task, tier, &quotas, settings, Utc::now(), || {
         Local::default().available(room)
@@ -342,15 +366,17 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
-    let agents = Agent::ALL
-        .into_iter()
-        .map(|agent| {
-            let name = agent.name();
+    let agents = instances::names(&settings)
+        .map(|name| {
             let mut value = match settings.agent_roles(name, &roles) {
                 Ok(rules) => serde_json::to_value(rules)?,
                 Err(error) => serde_json::json!({"permission_error": error.to_string()}),
             };
             value["agent"] = name.into();
+            value["adapter"] = settings.adapter(name).into();
+            if let Some(label) = settings.label(name) {
+                value["label"] = label.into();
+            }
             Ok(value)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -399,28 +425,83 @@ fn main() -> Result<()> {
                 AccountAction::Add {
                     service,
                     name,
+                    label,
                     method,
                     yes,
                     no_login,
                 } => {
-                    let name =
-                        account::add(&service, name.as_deref(), method.as_deref(), yes, no_login)?;
+                    let room = room_path
+                        .join("sessions.json")
+                        .is_file()
+                        .then(|| Room::open(room_path))
+                        .transpose()?;
+                    let name = account::add(
+                        &service,
+                        name.as_deref(),
+                        method.as_deref(),
+                        yes,
+                        no_login,
+                        room.as_ref().map(|room| (room, label.as_deref())),
+                    )?;
                     println!("done. Use it with: roomia call {name} \"task\"");
                 }
                 AccountAction::List => account::list()?,
                 AccountAction::Login { name } => account::login(&name)?,
-                AccountAction::Remove { name } => account::remove(&name)?,
+                AccountAction::Remove { name } => {
+                    let registered = account::find(&name)?
+                        .with_context(|| format!("no account named {name}"))?;
+                    if room_path.join("sessions.json").is_file() {
+                        let room = Room::open(room_path)?;
+                        if unlink_instance(&room, &name)? {
+                            println!("unlinked {name} from this room");
+                        } else if !registered.scoped {
+                            account::remove(&name)?;
+                        } else {
+                            anyhow::bail!("account {name} is not linked to this room");
+                        }
+                    } else if registered.scoped {
+                        anyhow::bail!("open the room to remove its link to {name}");
+                    } else {
+                        account::remove(&name)?;
+                    }
+                }
                 AccountAction::Link {
                     name,
                     service,
                     dir,
                     yes,
                 } => {
-                    account::link(&name, &service, &dir, yes)?;
+                    if let (Some(service), Some(dir)) = (&service, dir) {
+                        account::link(&name, service, &dir, yes)?;
+                        if room_path.join("sessions.json").is_file() {
+                            link_account(&Room::open(room_path)?, &name, None)?;
+                            account::scope(&name)?;
+                        }
+                    } else {
+                        link_account(&Room::open(room_path)?, &name, None)?;
+                    }
                 }
             }
         }
-        Action::Agents => println!(
+        Action::Login { agent, yes } => {
+            human_command()?;
+            if account::find(&agent)?.is_some() {
+                account::login(&agent)?;
+            } else {
+                let room = Room::open(room_path)?;
+                let instance =
+                    instances::Instance::resolve(&room, &Settings::load(room.path())?, &agent)?;
+                instance.login(yes)?;
+            }
+        }
+        Action::Agents { manual: Some(name) } => println!(
+            "{}",
+            serde_json::to_string_pretty(&manual::read(
+                &Room::open(room_path)?,
+                (!name.is_empty()).then_some(name.as_str())
+            )?)?
+        ),
+        Action::Agents { manual: None } => println!(
             "{}",
             serde_json::to_string_pretty(&agent_roles(&Room::open(room_path)?)?)?
         ),
@@ -498,8 +579,21 @@ fn main() -> Result<()> {
         Action::Cost { since, by } => {
             print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
         }
-        Action::Jobs => {
-            println!("{}", Jobs::new(&Room::open(room_path)?).status(None)?);
+        Action::Jobs { json } => {
+            let room = Room::open(room_path)?;
+            let jobs = Jobs::new(&room);
+            if json {
+                println!("{}", jobs.status(None)?);
+            } else {
+                for job in jobs.overview()? {
+                    println!(
+                        "{}  {}  {}",
+                        job["label"].as_str().unwrap_or_default(),
+                        job["agent"].as_str().unwrap_or_default(),
+                        job["task"].as_str().unwrap_or_default()
+                    );
+                }
+            }
         }
         Action::Job {
             id,
@@ -529,7 +623,7 @@ fn main() -> Result<()> {
                     let mut status = jobs.status(Some(&id))?;
                     if status["status"] == "done" {
                         let id = status["id"].as_str().context("missing job id")?;
-                        status["result"] = jobs.result(id)?;
+                        status["result"] = jobs.result(&format!("id {id}"))?;
                     }
                     println!("{status}");
                 }
@@ -567,14 +661,18 @@ fn main() -> Result<()> {
                 worker_stop_requested,
                 |agent, prompt| {
                     let settings = Settings::load(room.path())?;
-                    let agent = if agent == "auto" {
-                        Agent::parse(&route_task(&room, prompt, None, &settings)?.agent)?
+                    let name = if agent == "auto" {
+                        route_task(&room, prompt, None, &settings)?.agent
                     } else {
-                        Agent::parse(agent)?
+                        agent.to_owned()
                     };
+                    let instance = instances::Instance::resolve(&room, &settings, &name)?;
                     let policy = RoomPolicy::load(room.path())?;
-                    let (config, _) = calls::config(agent, &Default::default(), &settings, &policy);
-                    Ok(agent.adapter(config))
+                    let (mut config, _) =
+                        calls::config(&name, &Default::default(), &settings, &policy);
+                    instance.configure(&mut config);
+                    instance.bind_login(&mut config)?;
+                    Ok(instance.adapter.adapter(config))
                 },
             )?;
         }
@@ -590,7 +688,7 @@ fn main() -> Result<()> {
             human_command()?;
             let room = Room::open(room_path)?;
             if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
-                Agent::parse(agent)?;
+                instances::Instance::resolve(&room, &Settings::load(room.path())?, agent)?;
             }
             let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
             println!("{}", path.display());
@@ -616,24 +714,61 @@ fn main() -> Result<()> {
             human_command()?;
             worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
         }
-        Action::Quota => {
+        Action::Quota { agent } => {
             let home = Config::default().home;
-            let now = std::time::SystemTime::now().into();
             println!(
                 "{:<8} {:<8} {:<14} {:<16} Details",
-                "Agent", "Window", "Used", "Age"
+                "Agent", "Window", "Quota", "Age"
             );
-            for quota in [
-                read_codex(&home, now),
-                read_claude(&home, room_path, now),
-                read_agy(&home, room_path, now),
-                roomia_core::adapters::opencode::quota(),
-                roomia_core::adapters::local::quota(),
-            ] {
+            let quotas = if room_path.join("sessions.json").is_file() || agent.is_some() {
+                let room = Room::open(room_path)?;
+                let settings = Settings::load(room.path())?;
+                let selected = if let Some(agent) = agent {
+                    vec![instances::Instance::resolve(&room, &settings, &agent)?]
+                } else {
+                    instances::all(&room, &settings)?
+                };
+                instances::refresh_quotas(&room, &selected);
+                instances::quotas(&room, &selected)
+            } else {
+                if executable(&env::current_dir()?, "agy".as_ref()) {
+                    refresh_agy(&home, room_path);
+                }
+                let now = Utc::now();
+                [
+                    read_codex(&home, now),
+                    read_claude(&home, room_path, now),
+                    read_agy(&home, room_path, now),
+                    roomia_core::adapters::opencode::quota(),
+                    roomia_core::adapters::local::quota(),
+                ]
+                .into_iter()
+                .map(|quota| instances::AccountQuota {
+                    agents: vec![quota.agent.clone()],
+                    quota,
+                })
+                .collect()
+            };
+            let now = Utc::now();
+            for instances::AccountQuota { quota, agents } in quotas {
+                let name = if agents.len() > 1 {
+                    format!(
+                        "{} ({})",
+                        quota.agent,
+                        agents
+                            .iter()
+                            .filter(|name| **name != quota.agent)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                } else {
+                    agents[0].clone()
+                };
                 if quota.windows.is_empty() {
                     println!(
                         "{:<8} {:<8} {:<14} {:<16} {}",
-                        quota.agent,
+                        name,
                         "—",
                         "—",
                         "—",
@@ -641,24 +776,37 @@ fn main() -> Result<()> {
                     );
                 }
                 for window in quota.windows {
+                    let age = if quota.agent == "agy" {
+                        String::new()
+                    } else {
+                        window.age(now)
+                    };
                     let details = window
                         .note(&quota.agent, now)
                         .or(quota.error.as_deref())
                         .unwrap_or_default();
                     println!(
                         "{:<8} {:<8} {:<14} {:<16} {}",
-                        quota.agent,
+                        name,
                         window.name,
-                        window.used.to_string(),
-                        window.age(now),
+                        window.label(&quota.agent, now),
+                        age,
                         details
                     );
                 }
             }
         }
-        Action::Open { agent } => {
+        Action::Open { agent, run } => {
             let room = Room::open(room_path)?;
-            let command = open_command(agent, &room)?;
+            if run {
+                human_command()?;
+                let (instance, mut config) = interactive_instance(&agent, &room)?;
+                instance.bind_login(&mut config)?;
+                let mut command = interactive_command(&instance, &config, &room)?;
+                config.env_args(&mut command, instance.adapter.name());
+                return Err(command.exec().into());
+            }
+            let command = open_command(&agent, &room)?;
             eprintln!("Interactive sessions do not take workspace locks.");
             println!("{command}");
         }
@@ -670,19 +818,50 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn open_command(agent: Agent, room: &Room) -> Result<String> {
+fn link_account(room: &Room, name: &str, label: Option<&str>) -> Result<()> {
+    let account = account::find(name)?.with_context(|| format!("no account named {name}"))?;
+    let dir = roomia_core::route::resolve_config_dir(room.path(), &account.dir)?;
+    register_instance(room, name, &account.service, &dir, label)
+}
+
+fn interactive_instance(agent: &str, room: &Room) -> Result<(instances::Instance, Config)> {
     let settings = Settings::load(room.path())?;
-    let adapter = agent.adapter(Config {
+    let instance = instances::Instance::resolve(room, &settings, agent)?;
+    let mut config = Config {
         args: if trust::is_trusted(room)? {
-            settings.args(agent.name()).to_vec()
+            settings.args(agent).to_vec()
         } else {
             Vec::new()
         },
         ..Config::default()
-    });
-    let cmd = adapter
+    };
+    instance.configure(&mut config);
+    Ok((instance, config))
+}
+
+fn interactive_command(
+    instance: &instances::Instance,
+    config: &Config,
+    room: &Room,
+) -> Result<std::process::Command> {
+    instance
+        .adapter
+        .adapter(config.clone())
         .interactive_cmd(room)
-        .with_context(|| format!("no stored {} session", adapter.name()))?;
+        .with_context(|| format!("no stored {} session", instance.name))
+}
+
+fn open_command(agent: &str, room: &Room) -> Result<String> {
+    let (instance, config) = interactive_instance(agent, room)?;
+    let cmd = interactive_command(&instance, &config, room)?;
+    if instance.dir.is_some() {
+        return Ok(format!(
+            "{} --room {} open {} --run",
+            shell_quote(&env::current_exe()?.to_string_lossy()),
+            shell_quote(&room.path().to_string_lossy()),
+            shell_quote(agent)
+        ));
+    }
     let mut parts = Vec::new();
     for (key, value) in cmd.get_envs() {
         if value.is_none() {

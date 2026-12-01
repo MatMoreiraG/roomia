@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use crate::{
     adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, tokens, turn},
-    quota::{AGY_CACHE, Quota, cache_dir, read_agy, write_cache},
+    quota::{Quota, read_agy, record_agy},
     room::Room,
 };
 
@@ -55,7 +55,9 @@ impl Adapter for Agy {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        adapter::call(
+        let mut usage = None;
+        let mut refused = None;
+        let result = adapter::call(
             self.name(),
             room,
             &self.0,
@@ -75,24 +77,32 @@ impl Adapter for Agy {
                         session.observe(&event, "conversation_id");
                     }
                     Ok(())
-                })?;
+                });
+                usage = crate::jobs::cli_progress().spawned.then(Usage::default);
+                let output = output?;
                 let now = Utc::now();
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 // A successful reply can quote an error as ordinary conversation text.
                 let parsed = output.status.success().then(|| parse(&output.stdout));
                 if let Some(Ok(turn)) = parsed {
+                    usage = Some(turn.usage);
                     return Ok(turn);
                 }
-                if let Some(reset) = quota_reset(&format!("{stderr}\n{stdout}"), now) {
-                    let record = json!({"status": 429, "resets_at": reset, "read_at": now});
-                    write_cache(&cache_dir(&self.0.home), AGY_CACHE, &record)?;
+                let message = format!("{stderr}\n{stdout}");
+                if is_429(&message) {
+                    let reset = quota_reset(&message, now);
+                    refused = Some(reset);
                     return Err(QuotaRefused(reset).into());
                 }
                 output.ensure_success("agy")?;
                 parsed.expect("successful status")
             },
-        )
+        );
+        if let Some(usage) = usage {
+            record_agy(&self.0.home, room.path(), usage, refused);
+        }
+        result
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -111,11 +121,14 @@ impl Adapter for Agy {
 }
 
 #[derive(Debug)]
-pub(crate) struct QuotaRefused(chrono::DateTime<Utc>);
+pub(crate) struct QuotaRefused(Option<DateTime<Utc>>);
 
 impl std::fmt::Display for QuotaRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "agy quota exhausted until {}", self.0)
+        if let Some(reset) = self.0 {
+            return write!(f, "agy quota exhausted until {reset}");
+        }
+        f.write_str("agy quota exhausted (429)")
     }
 }
 
@@ -157,17 +170,35 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     )
 }
 
-fn quota_reset(message: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+fn is_429(message: &str) -> bool {
+    fn status_429(event: &Value) -> bool {
+        ["status", "statusCode", "code"]
+            .iter()
+            .any(|key| event[*key].as_u64() == Some(429) || event[*key].as_str() == Some("429"))
+    }
+    if json_lines(message.as_bytes()).any(|event| {
+        status_429(&event) || status_429(&event["error"]) || status_429(&event["error"]["data"])
+    }) {
+        return true;
+    }
     let lower = message.to_ascii_lowercase();
-    let is_429 = lower
+    let status = lower
         .split(|ch: char| !ch.is_ascii_digit())
         .any(|part| part == "429");
-    let exhausted = ["quota exhausted", "resource_exhausted", "quota reached"]
+    status
+        && [
+            "quota",
+            "resource_exhausted",
+            "rate limit",
+            "too many requests",
+            "http 429",
+        ]
         .iter()
-        .any(|reason| lower.contains(reason));
-    if !is_429 || !exhausted {
-        return None;
-    }
+        .any(|reason| lower.contains(reason))
+}
+
+fn quota_reset(message: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lower = message.to_ascii_lowercase();
     if let Some((_, suffix)) = lower.split_once("resets in ") {
         let duration = suffix
             .trim_start()

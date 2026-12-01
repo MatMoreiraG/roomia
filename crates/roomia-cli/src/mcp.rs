@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::{
-    adapter::{Config, Effort},
+    adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     jobs::{JobPolls, Jobs},
     quota::{Quota, Reading},
@@ -23,14 +23,14 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    Agent, agent_roles, calls, can_delegate, handoff, human_command, installed_agents,
-    open_command, route_task, shell_quote,
+    agent_roles, calls, can_delegate, handoff, human_command, instances, manual, open_command,
+    route_task, shell_quote,
 };
 
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 
@@ -153,7 +153,7 @@ fn dispatch(
         }
         "notifications/initialized" => return None,
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools()}),
+        "tools/list" => json!({"tools": tools(room)}),
         "tools/call" => {
             let (text, is_error) = match call_tool(room, params, connection, write) {
                 Ok(Value::String(text)) => (text, false),
@@ -167,19 +167,21 @@ fn dispatch(
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
 
-fn tools() -> Vec<Value> {
-    let agent = json!({"type": "string", "enum": Agent::ALL.map(Agent::name)});
-    let mut names: Vec<String> = ["auto", "codex", "claude", "agy", "opencode", "local"]
-        .map(String::from)
-        .into();
+fn tools(room: &Room) -> Vec<Value> {
+    let settings = Settings::load(room.path()).unwrap_or_default();
+    let mut names: Vec<String> = instances::names(&settings).map(str::to_owned).collect();
     names.extend(
         crate::account::all()
             .into_iter()
+            .filter(|account| !account.scoped && settings.adapter(&account.name).is_none())
             .map(|account| account.name),
     );
+    let agent = json!({"type": "string", "enum": names});
+    names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": ["junior", "senior"]});
     let string = json!({"type": "string"});
+    let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
     let effort = json!({"type": "string", "enum": Effort::ALL.map(Effort::name)});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
@@ -191,7 +193,7 @@ fn tools() -> Vec<Value> {
     vec![
         tool(
             "room_status",
-            "Read the board, recent minutes, installed agents, sessions and quotas.",
+            "Read the board, recent minutes, chairs, queued jobs, installed agents, sessions and quotas.",
             json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}}),
             &[],
         ),
@@ -200,6 +202,12 @@ fn tools() -> Vec<Value> {
             "Delegate a task. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
             json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
             &["task"],
+        ),
+        tool(
+            "agent_manual",
+            "Read the agent manual index or one agent's card.",
+            json!({"agent": string}),
+            &[],
         ),
         tool(
             "backlog_approve",
@@ -222,19 +230,19 @@ fn tools() -> Vec<Value> {
         tool(
             "job_status",
             "Read job status and recent output.",
-            json!({"id": string}),
+            json!({"id": job}),
             &[],
         ),
         tool(
             "job_result",
             "Read a completed job reply and usage.",
-            json!({"id": string}),
+            json!({"id": job}),
             &["id"],
         ),
         tool(
             "job_cancel",
-            "Cancel a running job.",
-            json!({"id": string}),
+            "Cancel a queued or running job.",
+            json!({"id": job}),
             &["id"],
         ),
         tool(
@@ -285,11 +293,17 @@ fn call_tool(
             .as_str()
             .with_context(|| format!("{key} must be a string"))
     };
-    let agent = || Agent::parse(string("agent")?);
     let tier = || {
         args.get("tier")
             .map(|_| string("tier")?.parse::<Tier>())
             .transpose()
+    };
+    let job = || {
+        if let Some(chair) = args["id"].as_u64() {
+            Ok(chair.to_string())
+        } else {
+            string("id").map(str::to_owned)
+        }
     };
 
     match name {
@@ -303,14 +317,22 @@ fn call_tool(
             };
             connection.ensure_trust(room, write)?;
             let mut permissions = agent_roles(room)?;
-            let installed: Vec<_> = installed_agents(room.path()).map(Agent::name).collect();
+            let settings = Settings::load(room.path())?;
+            let agents = instances::all(room, &settings)?;
+            let installed: Vec<_> = agents
+                .iter()
+                .filter(|agent| agent.installed(room))
+                .map(|agent| &agent.name)
+                .collect();
             let Value::Object(status) = json!({
                 "workspace": room.workspace(),
                 "board": room.read_board()?,
                 "minutes": room.recent_minutes(n)?,
                 "installed_agents": installed,
                 "sessions": room.sessions()?,
-                "quotas": quotas_json(room, Agent::ALL)
+                "chairs": RoomPolicy::load(room.path())?.chairs,
+                "jobs": Jobs::new(room).overview()?,
+                "quotas": quotas_json(room, &agents)
             }) else {
                 unreachable!()
             };
@@ -364,12 +386,13 @@ fn call_tool(
             {
                 let policy = roles::Policy::load(room)?;
                 let settings = Settings::load(room.path())?;
+                let instance = instances::Instance::resolve(room, &settings, name)?;
                 let rules = settings.agent_roles(
-                    Agent::parse(
-                        &crate::account::resolve(name)
-                            .map_or_else(|| name.to_owned(), |a| a.service),
-                    )?
-                    .name(),
+                    if settings.adapter(name).is_some() {
+                        name
+                    } else {
+                        instance.adapter.name()
+                    },
                     &policy,
                 )?;
                 if rules.locked && !rules.allowed_roles.iter().any(|allowed| allowed == role) {
@@ -450,25 +473,38 @@ fn call_tool(
             Ok(json!(handoff::gemini(room, string("task")?)?))
         }
         "job_status" => Jobs::new(room).poll_status(
-            args.get("id").map(|_| string("id")).transpose()?,
+            args.get("id").map(|_| job()).transpose()?.as_deref(),
             RoomPolicy::load(room.path())?.progress_chars,
             &mut connection.polls.lock().unwrap(),
         ),
-        "job_result" => Jobs::new(room).result(string("id")?),
-        "job_cancel" => Jobs::new(room).cancel(string("id")?),
+        "job_result" => Jobs::new(room).result(&job()?),
+        "job_cancel" => Jobs::new(room).cancel(&job()?),
         "route" => Ok(serde_json::to_value(route_task(
             room,
             string("task")?,
             tier()?,
             &Settings::load(room.path())?,
         )?)?),
+        "agent_manual" => manual::read(
+            room,
+            args.get("agent").map(|_| string("agent")).transpose()?,
+        ),
         "quota" => {
+            let settings = Settings::load(room.path())?;
             let agents = if args.get("agent").is_some() {
-                vec![agent()?]
+                let selected = instances::Instance::resolve(room, &settings, string("agent")?)?;
+                let mut agents = instances::all(room, &settings)?;
+                let key = selected.quota_key();
+                agents.retain(|agent| agent.quota_key() == key);
+                if !agents.iter().any(|agent| agent.name == selected.name) {
+                    agents.push(selected);
+                }
+                agents
             } else {
-                Agent::ALL.to_vec()
+                instances::all(room, &settings)?
             };
-            Ok(json!({"quotas": quotas_json(room, agents)}))
+            instances::refresh_quotas(room, &agents);
+            Ok(json!({"quotas": quotas_json(room, &agents)}))
         }
         "append_minutes" => {
             ensure!(
@@ -493,7 +529,7 @@ fn call_tool(
             room.write_board(string("text")?)?;
             Ok(json!({"ok": true}))
         }
-        "open_command" => Ok(json!(open_command(agent()?, room)?)),
+        "open_command" => Ok(json!(open_command(string("agent")?, room)?)),
         _ => bail!("Unknown tool: {name}"),
     }
 }
@@ -501,7 +537,13 @@ fn call_tool(
 pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     for window in &quota.windows {
         let used = match window.used {
-            Reading::Exact(value) | Reading::Range(value, _) => value,
+            Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(value, _) => value,
+            Reading::Limited => bail!(
+                "{} {} quota is {}",
+                quota.agent,
+                window.name,
+                window.label(&quota.agent, Utc::now())
+            ),
             Reading::Unknown => continue,
         };
         if matches!(window.name.as_str(), "5 h" | "Weekly") && used >= 95.0 {
@@ -519,11 +561,15 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     Ok(())
 }
 
-fn quotas_json(room: &Room, agents: impl IntoIterator<Item = Agent>) -> Vec<Value> {
+fn quotas_json(room: &Room, agents: &[instances::Instance]) -> Vec<Value> {
     let now = Utc::now();
-    agents
+    instances::quotas(room, agents)
         .into_iter()
-        .map(|agent| quota_json(agent.adapter(Config::default()).quota(room), now))
+        .map(|group| {
+            let mut value = quota_json(group.quota, now);
+            value["agents"] = json!(group.agents);
+            value
+        })
         .collect()
 }
 
@@ -537,10 +583,13 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
                 Reading::Range(low, high) => {
                     json!({"kind": "range", "used_percent_low": low, "used_percent_high": high, "estimate": true})
                 }
+                Reading::Estimate(value) => json!({"kind": "estimate", "used_percent": value, "estimate": true}),
+                Reading::Limited => json!({"kind": "limited", "used_percent": 100.0}),
                 Reading::Unknown => json!({"kind": "unknown"}),
             };
             json!({
                 "name": window.name, "used": used, "resets_at": window.resets_at,
+                "read_at": window.read_at, "display": window.label(&quota.agent, now),
                 "age_seconds": window.read_at.map(|time| (now - time).num_seconds().max(0)),
                 "note": window.note(&quota.agent, now)
             })

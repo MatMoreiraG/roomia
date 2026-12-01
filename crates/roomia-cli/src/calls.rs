@@ -3,6 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
     adapter::{Config, Effort},
+    adapters::opencode::FreeLimit,
     call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs},
     roles,
@@ -11,7 +12,9 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{Agent, mcp::check_quota, route_task};
+use crate::{Agent, instances::Instance, mcp::check_quota, route_task};
+
+const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
 
 #[derive(Default)]
 pub struct Options {
@@ -28,8 +31,8 @@ pub struct Options {
 
 struct Attempt {
     agent: Agent,
-    account: Option<String>,
     config: Config,
+    limit_only: bool,
 }
 
 impl Attempt {
@@ -46,7 +49,10 @@ impl Attempt {
             "hard_timeout": self.config.hard_timeout,
             "sessions": self.config.sessions,
             "prompt": self.config.prompt,
-            "account": self.account,
+            "account": self.config.account,
+            "instance": self.config.instance,
+            "config_dir": self.config.config_dir,
+            "limit_only": self.limit_only,
         })
     }
 
@@ -60,8 +66,15 @@ impl Attempt {
         ensure!(nanos < 1_000_000_000, "invalid job timeout nanoseconds");
         Ok(Self {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
-            account: value["account"].as_str().map(str::to_owned),
+            limit_only: value["limit_only"] == true,
             config: Config {
+                account: value["account"].as_str().map(str::to_owned),
+                instance: if value.get("instance").is_some() {
+                    value["instance"].as_str().map(str::to_owned)
+                } else {
+                    value["account"].as_str().map(str::to_owned)
+                },
+                config_dir: serde_json::from_value(value["config_dir"].clone())?,
                 role: value["role"].as_str().map(str::to_owned),
                 model: value["model"].as_str().map(str::to_owned),
                 args: value
@@ -102,7 +115,7 @@ impl Attempt {
         (minutes * 60.0 > limit.as_secs_f64()).then(|| {
             format!(
                 "Estimate of {minutes}m exceeds the {} {kind} timeout of {}s.",
-                self.agent.name(),
+                self.config.agent(self.agent.name()),
                 limit.as_secs_f64()
             )
         })
@@ -118,7 +131,7 @@ pub fn validate_estimate(minutes: f64) -> Result<f64> {
 }
 
 pub fn config(
-    agent: Agent,
+    agent: &str,
     options: &Options,
     settings: &Settings,
     policy: &RoomPolicy,
@@ -126,21 +139,21 @@ pub fn config(
     let model = options
         .model
         .clone()
-        .or_else(|| settings.model(agent.name()).map(str::to_owned));
-    let (timeout, hard_timeout, mode) = settings.call_limits(agent.name(), policy);
-    let mut sessions = settings.call_sessions(agent.name(), policy);
+        .or_else(|| settings.model(agent).map(str::to_owned));
+    let (timeout, hard_timeout, mode) = settings.call_limits(agent, policy);
+    let mut sessions = settings.call_sessions(agent, policy);
     if let Some(continuation) = &options.continuation {
         sessions.continuation = continuation.clone();
     }
     let config = Config {
         model,
-        args: settings.args(agent.name()).to_vec(),
-        effort: options.effort.or_else(|| settings.effort(agent.name())),
+        args: settings.args(agent).to_vec(),
+        effort: options.effort.or_else(|| settings.effort(agent)),
         estimate: options.estimate,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
-        prompt: settings.call_prompt(agent.name(), policy),
+        prompt: settings.call_prompt(agent, policy),
         ..Config::default()
     };
     let mode = match options.background {
@@ -163,42 +176,70 @@ pub fn call(
     let roles = roles::Policy::load(room)?;
     let jobs = Jobs::new(room);
     let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
+    let tier = options.tier.unwrap_or_else(|| infer_tier(task));
+    let count = if options.mcp && tier == Tier::Junior {
+        2
+    } else {
+        1
+    };
     let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
-        let kind = crate::account::resolve(name).map(|account| account.service);
-        let job = jobs.session_job(
+        let job = jobs.session_job_with_costs(
             id,
-            (name != "auto").then(|| kind.as_deref().unwrap_or(name)),
+            (name != "auto").then_some(name),
+            &room.cost_history()?,
         )?;
+        let instance = Instance::resolve(room, &settings, &job.agent)?;
+        let mut identity = Config::default();
+        instance.configure(&mut identity);
+        ensure!(
+            job.account == identity.account,
+            "{} belongs to a different account",
+            job.label
+        );
         *id = job.id;
-        vec![Agent::parse(&job.agent)?]
+        vec![instance]
     } else if auto {
-        let tier = options.tier.unwrap_or_else(|| infer_tier(task));
-        let count = if options.mcp && tier == Tier::Junior {
-            2
-        } else {
-            1
-        };
-        route_task(room, task, Some(tier), &settings)?
+        let decision = route_task(room, task, Some(tier), &settings)?;
+        let primary = settings.adapter(&decision.agent);
+        let mut ranked = decision
             .ranked
             .into_iter()
-            .take(count)
-            .map(|candidate| Agent::parse(&candidate.agent))
+            .enumerate()
+            .filter(|(index, candidate)| {
+                *index == 0
+                    || policy.account_failover
+                    || settings.adapter(&candidate.agent) != primary
+            });
+        let mut candidates: Vec<_> = ranked.by_ref().take(count).collect();
+        if candidates
+            .last()
+            .is_some_and(|(_, candidate)| settings.adapter(&candidate.agent) == Some("opencode"))
+        {
+            candidates.extend(ranked.take(1));
+        }
+        candidates
+            .into_iter()
+            .map(|(_, candidate)| Instance::resolve(room, &settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
-    } else if let Some(account) = crate::account::resolve(name) {
-        vec![Agent::parse(&account.service)?]
     } else {
-        vec![Agent::parse(name)?]
+        vec![Instance::resolve(room, &settings, name)?]
     };
-    let account = (!auto).then(|| crate::account::resolve(name)).flatten();
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
-    for (index, agent) in agents.into_iter().enumerate() {
+    for (index, instance) in agents.iter().enumerate() {
         // A fallback must already qualify for the requested role. Ask only for the primary.
         let request = |message: &str| if index == 0 { ask(message) } else { Ok(None) };
-        let name =
-            settings.authorize_role(room, &roles, agent.name(), options.role.as_deref(), request);
-        let (mut config, mode) = config(agent, &options, &settings, &policy);
+        let name = settings.authorize_role(
+            room,
+            &roles,
+            &instance.name,
+            instance.adapter.name(),
+            options.role.as_deref(),
+            request,
+        );
+        let (mut config, mode) = config(&instance.name, &options, &settings, &policy);
+        instance.configure(&mut config);
         let grant = name.and_then(|name| config.apply_role(&name, roles.capabilities(&name)?));
         match grant {
             Ok(()) => {}
@@ -208,23 +249,22 @@ pub fn call(
         background |= policy.background(mode, config.hard_timeout);
         total = total.saturating_add(config.hard_timeout);
         attempts.push(Attempt {
-            agent,
-            account: account
-                .as_ref()
-                .filter(|_| index == 0)
-                .map(|a| a.name.clone()),
+            agent: instance.adapter,
             config,
+            limit_only: index >= count,
         });
     }
     let first = attempts.first().context("no agent to call")?;
-    let warning = attempts
-        .iter()
-        .filter_map(Attempt::estimate_warning)
+    let warning = policy
+        .account_failover
+        .then_some(FAILOVER_WARNING.to_owned())
+        .into_iter()
+        .chain(attempts.iter().filter_map(Attempt::estimate_warning))
         .collect::<Vec<_>>()
         .join(" ");
     if options.mcp {
         if !auto {
-            check_quota(&first.agent.adapter(first.config.clone()).quota(room))?;
+            check_quota(&agents[0].quota(room))?;
         }
         background |= policy.max_block.is_some_and(|limit| total > limit);
     }
@@ -286,47 +326,68 @@ fn execute(
     id: &str,
 ) -> Result<Value> {
     let first_line = task.lines().next().unwrap_or_default();
+    let settings = Settings::load(room.path())?;
+    let policy = RoomPolicy::load(room.path())?;
+    let primary = attempts.first().map(|attempt| attempt.agent);
     let mut failures = Vec::new();
-    let mut attempts = attempts.into_iter().peekable();
-    while let Some(Attempt {
-        agent,
-        account,
-        mut config,
-    }) = attempts.next()
+    let mut limit_hit = false;
+    let mut attempts = attempts
+        .into_iter()
+        .enumerate()
+        .filter(|(index, attempt)| {
+            *index == 0 || policy.account_failover || Some(attempt.agent) != primary
+        })
+        .peekable();
+    while let Some((
+        _,
+        Attempt {
+            agent, mut config, ..
+        },
+    )) = attempts.next()
     {
-        // The secret is read here, per call, and never written to the job record.
-        if let Some(name) = account.as_deref() {
-            let account = crate::account::find(name)?
-                .with_context(|| format!("account {name} no longer exists"))?;
-            config.env = roomia_core::adapter::SecretEnv(account.env()?);
-            config.env_remove = crate::account::env_remove(&account);
-            config.account = Some(account.name);
-        }
-        let name = agent.name();
+        let instance = Instance::resolve(room, &settings, config.agent(agent.name()))?;
+        let mut current = Config::default();
+        instance.configure(&mut current);
+        let legacy_plan = config.config_dir.is_none() && config.account.is_some();
+        ensure!(
+            instance.adapter == agent
+                && config.account == current.account
+                && (legacy_plan || config.config_dir == current.config_dir),
+            "agent {} changed since the job was queued; submit the job again",
+            instance.name
+        );
+        instance.configure(&mut config);
+        let name = instance.name.as_str();
         if background {
             jobs::check_cancelled()?;
         }
-        Jobs::new(room).attempt(id, name, &config)?;
-        let adapter = agent.adapter(config.clone());
-        let available = if mcp && auto {
-            check_quota(&adapter.quota(room))
+        let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
+        let available = if mcp && auto && agent != Agent::Opencode {
+            check_quota(&instance.quota(room))
         } else {
             Ok(())
         };
         let (result, retry_safe) = match available {
-            Ok(()) => (adapter.call(room, task), jobs::fallback_allowed()),
+            Ok(()) => {
+                instance.bind_login(&mut config)?;
+                let adapter = agent.adapter(config.clone());
+                (adapter.call(room, task), jobs::fallback_allowed())
+            }
             Err(error) => (Err(error), true),
         };
         let turn = match result {
             Ok(turn) => turn,
             Err(error) => {
+                let limited = error.is::<FreeLimit>();
+                limit_hit |= limited;
                 let failure = format!("{name}: {error:#}");
-                if (mcp && auto) || background {
+                if limited || (mcp && auto) || background {
+                    let outcome = if limited { "limit hit" } else { "failed" };
                     if retry_safe {
-                        room.append_minutes(&format!("{name} failed: {first_line}"), &failure)?;
+                        room.append_minutes(&format!("{name} {outcome}: {first_line}"), &failure)?;
                     } else {
-                        let _ =
-                            room.append_minutes(&format!("{name} failed: {first_line}"), &failure);
+                        let _ = room
+                            .append_minutes(&format!("{name} {outcome}: {first_line}"), &failure);
                     }
                 }
                 if background {
@@ -335,7 +396,10 @@ fn execute(
                 if !retry_safe {
                     return Err(error);
                 }
-                if attempts.peek().is_none() {
+                if !attempts
+                    .peek()
+                    .is_some_and(|(_, next)| limited || !next.limit_only)
+                {
                     if !auto {
                         return Err(error);
                     }
@@ -350,8 +414,13 @@ fn execute(
             let summary: String = turn.text.chars().take(200).collect();
             room.append_minutes(&format!("{name} did: {first_line}"), &summary)?;
         }
-        let mut result = turn.result(name, &config);
+        let mut result = turn.result(agent.name(), &config);
         result["id"] = id.into();
+        result["chair"] = chair.into();
+        result["label"] = jobs::Status::Done.label(chair).into();
+        if limit_hit {
+            result["limit_hit"] = true.into();
+        }
         return Ok(result);
     }
     anyhow::bail!("no job attempts")
@@ -375,19 +444,19 @@ mod tests {
         let settings = Settings::load(dir.path())?;
         let policy = RoomPolicy::default();
         let options = Options::default();
-        let (defaults, _) = config(Agent::Agy, &options, &settings, &policy);
+        let (defaults, _) = config("agy", &options, &settings, &policy);
         assert_eq!(defaults.effort, None);
-        let (agent, _) = config(Agent::Codex, &options, &settings, &policy);
+        let (agent, _) = config("codex", &options, &settings, &policy);
         assert_eq!(agent.effort, Some(Effort::Medium));
         let options = Options {
             effort: Some(Effort::Max),
             ..options
         };
-        let (config, _) = config(Agent::Codex, &options, &settings, &policy);
+        let (config, _) = config("codex", &options, &settings, &policy);
         let attempt = Attempt {
-            account: None,
             agent: Agent::Codex,
             config,
+            limit_only: false,
         };
         let decoded = Attempt::from_json(&attempt.to_json())?;
         assert_eq!(decoded.config.args, ["--search"]);
@@ -419,9 +488,9 @@ mod tests {
         let room = RoomPolicy::load(dir.path())?;
         let options = Options::default();
         let session = |agent| config(agent, &options, &settings, &room).0.sessions;
-        assert_eq!(session(Agent::Agy), room.sessions);
+        assert_eq!(session("agy"), room.sessions);
         assert_eq!(
-            session(Agent::Claude),
+            session("claude"),
             SessionOptions {
                 continuation: Continue::Latest(true),
                 max_context: 125_000,
@@ -429,7 +498,7 @@ mod tests {
             }
         );
         assert_eq!(
-            session(Agent::Codex),
+            session("codex"),
             SessionOptions {
                 continuation: Continue::Latest(false),
                 max_context: 0,
@@ -437,7 +506,7 @@ mod tests {
             }
         );
         let (config, _) = config(
-            Agent::Codex,
+            "codex",
             &Options {
                 continuation: Some(Continue::Latest(true)),
                 ..Options::default()
@@ -446,9 +515,9 @@ mod tests {
             &room,
         );
         let attempt = Attempt {
-            account: None,
             agent: Agent::Codex,
             config,
+            limit_only: false,
         };
         let restored = Attempt::from_json(&attempt.to_json())?;
         assert_eq!(
@@ -476,7 +545,7 @@ mod tests {
                     &RoomPolicy::load(dir.path())?,
                 ))
             };
-        let (defaults, mode) = config_for(Agent::Codex, None, None, None)?;
+        let (defaults, mode) = config_for("codex", None, None, None)?;
         assert_eq!(defaults.timeout, parse_duration("10m")?);
         assert_eq!(defaults.hard_timeout, parse_duration("60m")?);
         assert_eq!(mode, Mode::Sync);
@@ -498,7 +567,7 @@ hard_timeout = "21h"
 reply_lines = 6
 "#,
         )?;
-        let (room, mode) = config_for(Agent::Agy, None, None, None)?;
+        let (room, mode) = config_for("agy", None, None, None)?;
         assert_eq!(room.timeout, parse_duration("30m")?);
         assert_eq!(room.hard_timeout, parse_duration("90m")?);
         assert_eq!(
@@ -509,15 +578,15 @@ reply_lines = 6
             }
         );
         assert_eq!(mode, Mode::Auto);
-        let (agent, mode) = config_for(Agent::Codex, None, None, None)?;
+        let (agent, mode) = config_for("codex", None, None, None)?;
         assert_eq!(agent.timeout, parse_duration("40m")?);
         assert_eq!(agent.hard_timeout, parse_duration("3h")?);
         assert_eq!(mode, Mode::Background);
-        let (override_model, override_mode) = config_for(Agent::Codex, Some("other"), None, None)?;
+        let (override_model, override_mode) = config_for("codex", Some("other"), None, None)?;
         assert_eq!(override_model.model.as_deref(), Some("other"));
         assert_eq!(override_model.timeout, agent.timeout);
         assert_eq!(override_mode, mode);
-        let (local, _) = config_for(Agent::Local, None, None, None)?;
+        let (local, _) = config_for("local", None, None, None)?;
         assert_eq!(local.timeout, parse_duration("20h")?);
         assert_eq!(local.hard_timeout, parse_duration("21h")?);
         assert_eq!(
@@ -528,7 +597,7 @@ reply_lines = 6
             }
         );
         let timeout = parse_duration("90s")?;
-        let (explicit, mode) = config_for(Agent::Codex, None, Some(timeout), Some(false))?;
+        let (explicit, mode) = config_for("codex", None, Some(timeout), Some(false))?;
         assert_eq!(explicit.timeout, timeout);
         assert_eq!(mode, Mode::Sync);
         fs::write(dir.path().join("routing.toml"), "[codex]\ntimeout = 'bad'")?;

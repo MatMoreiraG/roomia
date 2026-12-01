@@ -1,29 +1,34 @@
 # roomia
 
-Put the AI coding CLIs you already pay for in the same room and let one of them run the show.
+A shared room for the AI coding CLIs you already use. One of them leads, the others take jobs, and everything
+they say and produce lands in plain files that any of them can read.
 
-I have Claude Code, Codex and Gemini (`agy`) on cheap plans, plus free models through OpenCode and a small model
-on my laptop GPU. Each one runs out at a different time and each is good at different things. roomia lets me
-talk to one of them (the leader, any of them) and have it hand work to the others, with everyone reading the same
-notes so nobody needs the whole story re-explained.
+roomia does not call model APIs. It drives the CLIs (`claude`, `codex`, `agy`, `opencode`, a local llama.cpp
+model) the way you would from a terminal, keeps one room of notes and results between them, and keeps track of
+what each call cost and how much quota is left. It runs as a command line tool and as an MCP server, so you can
+use it from a terminal, from a leader CLI, or both.
 
-The bet: three US$ 20 plans, free models and a local model, used together, should do about as much as one
-US$ 100 plan. If it can't get there, it isn't worth much.
+Status: early. The core works on Linux. The desktop app is only a prototype in `spikes/gpui-term`.
 
-Status: early. The core works as a CLI and an MCP server on Linux. The desktop app (GPUI) is still a prototype in
-`spikes/gpui-term`.
+## What it does
 
-## What works today
-
-- Headless calls to `claude`, `codex`, `agy`, `opencode` and a local llama.cpp model. Calls start fresh by
-  default. Use `--continue` to resume.
-- Quota reading: Codex and Claude from their own logs and rate-limit events, Gemini as an estimated range until
-  a real number shows up (a 429 means 100%).
-- Routing: `roomia route` picks an agent from the task, a junior/senior hint, what each agent is good at
-  (`room/routing.toml`) and how much weekly quota is left per remaining day.
-- MCP server (`roomia mcp`) with concurrent tool calls, so status and quota queries can finish during a delegation.
-- A background queue (`roomia worker`) that feeds approved tasks to the local model while power and temperature allow it.
-- Role-based permissions, workspace trust and bubblewrap protection for headless calls on Linux.
+- Headless calls to each agent, with a fresh session per call by default and `--continue` to resume one.
+- A room of files: minutes, a board, deliverables, a backlog, a cost log and the session ids. Switching leaders
+  means the new one reads the room.
+- Jobs: a call can run in the background, with an idle timeout and a hard cap per agent. `roomia job wait ID`
+  blocks on one. A job that times out keeps its session, so you can resume it.
+- Codex and Claude read quota from their logs and rate-limit events. agy shows its weekly quota remaining and
+  estimates it between readings. OpenCode tracks free-tier cooldowns and estimates usage from local stats.
+  `roomia cost` prints tokens per call, job or agent.
+- `roomia route` and `call auto` use task tier and skip agents near or at a known limit. Weights in
+  `routing.toml` set the order, with quota headroom breaking ties. If OpenCode refuses a call before work starts
+  because of its free limit, automatic calls try the next eligible agent.
+- Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a
+  bubblewrap sandbox. See "Safety" below for what each layer does and does not do.
+- Extra accounts of the same service, so a second Claude or Codex subscription can be a separate agent.
+- A background worker that feeds approved backlog tasks to the local model while power and temperature allow.
+- An MCP server (`roomia mcp`) with concurrent tool calls, so status and quota queries answer while a delegation
+  runs, plus a status line for Claude Code (`roomia statusline`).
 
 ## Try it
 
@@ -47,10 +52,10 @@ target/release/roomia --room ./room call auto "write unit tests for parse_header
 target/release/roomia --room ./room backlog add "summarize today's minutes" --agent local --repeat
 ```
 
-To use it from a leader CLI, register `roomia mcp --room <path>` as an MCP server in that CLI.
-`crates/NOTES.md` has the setup for each one and the details of every adapter.
+`--room` defaults to `./room`. To use roomia from a leader CLI, register `roomia mcp --room <path>` as an MCP
+server there. `crates/NOTES.md` has the setup for each CLI and the details of every adapter.
 
-## How it works
+## The room
 
 A room is a folder:
 
@@ -62,105 +67,123 @@ room/
   backlog/        queued tasks for the worker
   costs.log       tokens and time per call
   sessions.json   one session id per agent
-  room.toml       workspace, roles and protected paths
-  routing.toml    routing tiers and per-agent role assignments
+  room.toml       workspace, roles, protected paths, call and sandbox settings
+  routing.toml    tiers, weights and per-agent settings
 ```
 
-Workers don't listen in real time. Before a task they read the minutes and the board, do the work, and leave the
-result in `deliverables/`. The leader reads it and moves on. Since everything lives in the room and not in the
-leader's head, you can switch leaders when one runs out of quota and the new one just reads the room.
+Workers don't listen in real time. Before a task they read the minutes and the board, do the work and leave the
+result in `deliverables/`. The leader reads it and moves on. Since the state lives in the room and not in the
+leader's head, you can change leaders when one runs out of quota.
 
-Headless calls lock the workspace across rooms. Senior roles share the lock by default and other roles take it
-exclusively. Shared calls can report overlapping changes. `roomia open` prints a command to resume a session
-interactively as the leader, outside the headless locks and role controls.
+Calls keep context cheap: a short prompt that points at the notes, bounded status replies, an optional
+`max_context` with `on_max_context`, and per-call usage in `roomia cost`.
 
-### Folder trust and roles
+Headless jobs take the lowest free chair. Rooms have four chairs by default. Set `chairs` under `[room]`
+in `room.toml` to change capacity, or under an agent such as `[local]` in `routing.toml` to cap that
+agent. A call waits in the queue if the room is full or its agent is busy.
 
-`roomia init` asks whether to trust the workspace when stdin is a terminal. Existing rooms start untrusted.
-Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. Trust follows the canonical workspace
-path and lives in `$XDG_STATE_HOME/roomia/trusted.json` (default `~/.local/state/roomia/trusted.json`).
-Untrusted folders get safe defaults. Roomia ignores extra CLI args, wider sandbox or role settings, removal
-of default protections, shared locks for juniors and backlog verification. `roomia agents` and MCP
-`room_status` list ignored settings and effective roles.
+`roomia jobs` lists chairs and queued jobs. Use `roomia job 3` for the running call in chair 3,
+`roomia job 3F` for its latest finished call, or `roomia job 3X` for a failure or cancellation.
+When the chair fills again, use the job ID to retrieve the earlier result. `roomia jobs --json` gives
+scripts the job ID and the chair number. The status line shows the agent's icon with `3`, `3F`, `3X`,
+or `Q` for a queued call.
 
-The leader and user are unrestricted. Roles for called agents are independent of routing tiers.
+Headless calls lock the workspace across rooms. Senior roles share the lock by default, other roles take it
+exclusively, and shared calls can report overlapping changes. `roomia open` prints a command to resume a session
+by hand as the leader, outside the locks and the role controls.
 
-| Role | Shipped permissions | Default assignment |
+## Extra accounts
+
+`roomia account add claude` makes a second Claude agent (`claude2`). It creates a private config directory
+(mode 0700), asks how to sign in (the CLI's own browser login, a subscription token from `claude setup-token`, or
+an API key) and registers the name. Then `roomia call claude2 "task"` runs on that account. `codex` works the same
+way. Run the command from an initialized room to add the instance to its `routing.toml`. Use
+`roomia account link claude2` to make that login available in another room.
+
+Only the child process sees the account: roomia sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` and, for a token or
+key, the matching variable, and removes variables it inherited that could pick the wrong account. A token or key
+is typed hidden and kept in a 0600 file inside the account directory. It never goes into `accounts.json`, job
+records or logs. roomia does not read the CLIs' own credential files and refuses `~/.claude` and `~/.codex` as
+account directories. New Claude accounts start with a permission profile for headless work (edit, build and test
+tools, local git; no sudo, no push, no network tools).
+
+Instances have their own job records, session histories and routing settings. An instance table such as
+`[claude-review]` with `adapter = "claude"` and its own model or role shares the default Claude account.
+Add a separate `config_dir` for a separate login. `roomia quota` shows one reading per account and lists
+the agents that share it. Automatic routing can pick any eligible instance. By default, a retry skips
+other instances of the same service. Setting `failover = true` under `[accounts]` in `room.toml` enables
+those retries and displays a warning about provider terms.
+
+Use accounts you own. Only one agy instance is allowed: Google's Antigravity terms prohibit pooling
+entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.
+
+Use `roomia agents --manual [agent]` or the MCP `agent_manual` tool to read the bundled cards. Instances
+inherit their adapter's card. Add `agents/<name>.md` inside the room to include notes for that agent.
+
+## Safety
+
+The leader and the user are not restricted. Everything below applies to agents roomia calls.
+
+Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use
+`roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`; trust lives in
+`$XDG_STATE_HOME/roomia/trusted.json`. An untrusted folder gets safe defaults and roomia ignores extra CLI
+args, wider sandbox or role settings, removed protections, shared locks for juniors and backlog verification.
+`roomia agents` and MCP `room_status` list what was ignored.
+
+Roles are separate from routing tiers:
+
+| Role | What it can do | Default for |
 | --- | --- | --- |
-| `senior` | Edit and make local commits or change refs | Claude, Codex, agy |
+| `senior` | Edit, make local commits, change refs | Claude, Codex, agy |
 | `junior` | Edit the workspace | OpenCode |
-| `intern` | Read the workspace and write deliverables, with shell, Git writes and session continuation disabled | Local |
+| `intern` | Read the workspace and write deliverables; no shell, no Git writes, no session continuation | local |
 
-`room.toml` has commented defaults for each preset, including limits. Customize a role under `[roles.NAME]`,
-add a role, or disable a preset with `enabled = false`. Assign a fixed `role` in `routing.toml` or use
-`role = "auto"` with `default_role` and `max_role` (which defaults to `default_role`). Pass `--role junior`
-or MCP `call_agent {role: "junior"}` to select a role. A request above the ceiling needs human approval.
-Answer the MCP form when your client offers one, or run `roomia approve-role ID` and retry the call.
-Roomia saves the decision for that room, workspace, agent and role. `lock_role = true` permits only the
-default role. An explicit `roles = ["intern", "junior"]` list locks the agent to those roles. Locks apply
-in untrusted folders and take precedence over prior approvals. Calls report the role used in the reply,
-job records, cost reports and status line.
+Customize them under `[roles.NAME]` in `room.toml`. Per agent in `routing.toml`, set a fixed `role`, or
+`role = "auto"` with `default_role` and `max_role` so the leader can choose with `--role` or MCP
+`call_agent {role}`. A request above the ceiling needs a human to approve it (an MCP form, or
+`roomia approve-role ID`). `lock_role = true` or `roles = [...]` locks an agent to specific roles, even in
+untrusted folders. `[protect].paths` lists globs no called agent may change; `.env*` is protected by default.
 
-`[protect].paths` lists workspace-relative globs shared by all called roles. The default protects
-`.env*` at any depth. A trusted workspace can set its own paths. Role-specific `protected_paths` add
-protection. `dependencies = false` also protects common dependency manifests and lockfiles.
+What enforces this, and how strongly:
 
-### Prevention and detection
+- Prevention with bubblewrap. Headless calls need it by default. It mounts protected paths, the room and routing
+  configs and the approvals state read-only, makes Git metadata read-only for roles that cannot commit, and gives
+  interns a read-only workspace with writable `deliverables/`. OpenCode and the local model also get a read-only
+  host and private temp and process filesystems. Paid CLIs keep their own permission system and their own
+  writable state. Network stays on, because the models are remote.
+- Prevention with Git hooks. Calls set `core.hooksPath` so `pre-commit`, `pre-rebase` and `pre-push` check the
+  role. `--no-verify` bypasses hooks, and these replace project hooks for the call.
+- Detection. roomia compares HEAD, refs and protected file hashes before and after each call. A violation fails
+  the job, fills `violation` and shows the Git commands to review before undoing. Nothing is reverted for you.
+  Push detection looks at local remote-tracking refs, so a push that leaves them unchanged can go unnoticed.
 
-- **Bubblewrap prevention.** Headless calls require bubblewrap by default. It mounts existing protected
-  paths, room and routing configs, and external approval state read-only. Roles without `commit` get
-  read-only Git metadata, including linked worktree metadata. Interns get a read-only workspace with
-  writable `deliverables/` mounts. OpenCode and local also get a read-only host and private temp and process
-  filesystems. Paid adapters retain their native CLI permissions and writable provider state.
-- **Git hook prevention.** Every headless call sets `core.hooksPath` through environment overrides.
-  Roomia's `pre-commit`, `pre-rebase` and `pre-push` hooks check the role’s allowed actions.
-  Git's `--no-verify` bypasses hooks where Git supports that flag. The hooks replace project hooks for the call.
-- **Detection.** Roomia compares HEAD, refs and protected file hashes at call boundaries. Violations
-  fail the job, populate `violation` and show Git commands for review before undoing. Changes remain
-  in place. Concurrent local activity can affect attribution. Push detection uses local remote-tracking refs.
-  A push that leaves them unchanged can go undetected, and a fetch that moves them can trigger a violation.
+`[sandbox] home` in `room.toml` is `hide-secrets` (default; hides SSH, GPG, cloud and CLI credential folders),
+`private` (empty home plus the provider's own state) or `real`. A trusted room can set `sandbox = "best-effort"`
+or `"off"` per agent; roles that need isolation still require bubblewrap.
 
-Trusted rooms can set `sandbox = "best-effort"` or `"off"` per agent. An unwrapped call relies on
-provider permissions, hooks and detection. Deliverables-only, read-only and network-off roles still
-require bubblewrap. `[sandbox] home = "hide-secrets"` masks common credential paths by default, including
-SSH and GitHub CLI paths. `"private"` mounts an empty home with the provider’s state restored.
-`"real"` leaves the ordinary home visible. Role network access defaults to on so providers can connect.
+`backlog add` approves the exact task text. Edit a task by hand and you must approve it again with
+`roomia backlog approve FILE`. Approvals live outside the room. The worker runs a task's `verify` command only
+for an approved file in a trusted workspace, with the worker's own permissions.
 
-`backlog add` approves the exact task contents. For a hand-added or edited file, use `backlog approve FILE`
-or MCP `backlog_approve {file: "FILE"}` with a client that supports elicitation. Approvals live outside the
-room and workspace. The worker only runs a verify command for an approved file in a trusted workspace,
-using the worker's own permissions.
-
-### Extra accounts
-
-`roomia account add claude` creates an isolated config directory (mode 0700), runs that CLI's login with only
-`CLAUDE_CONFIG_DIR` (or `CODEX_HOME`) set for the child process, and registers `claude2`, so a Claude leader can call
-`roomia call claude2 "task"` on another subscription. `account list|login|remove|link` manage them. roomia never reads
-the CLI's credential files. `account add` asks how to sign in: browser login, a Claude subscription token
-(`claude setup-token`) or an API key. A token or key is typed hidden and kept in a 0600 file inside the account's
-directory (never in accounts.json, jobs or logs) and is passed only to that account's child process; the sandbox hides the folder.
-It edits no shell rc, and refuses `~/.claude` and `~/.codex`. Use accounts you own: only one agy
-instance is allowed, because Google's terms prohibit pooling. Quota and routing still treat an account as its base
-agent for now; calls to an account are explicit.
+This is a guard against mistakes and prompt injection from a model, not a security boundary against a hostile
+program running as you.
 
 ## Benchmarks
 
-`bench/` holds a small suite I use to check the "US$ 60 vs US$ 100" claim. So far the surprise is that a free
-DeepSeek model passed every well-specified task, including the hard set. Where paid models still win is speed and
-vaguer work. Results in `bench/RESULTS.md`.
+`bench/` has a small suite that compares agents on tasks with a hidden check. The results are narrow: tasks were
+well specified puzzles, and the first round had a check an agent could see. In it a free DeepSeek model through
+OpenCode passed every well-specified task, 2 to 5 times slower than the paid CLIs. It says nothing yet about
+vague specs, long sessions or how much a bigger plan is worth. Results are in `bench/RESULTS.md`.
 
 ## Plans
 
-1. Core on Linux (in progress).
-2. The GPUI app: the leader's terminal, the other agents a click away, a live output panel, quota at a glance.
-3. Make it usable by someone who isn't me: guided first launch, one-click local model.
-4. Windows once Linux is solid. macOS if someone sends a PR.
+- Usage limits (for example, use at most half of an account's weekly window).
+- The GPUI app: the leader's terminal, the other agents a click away, a live output panel.
+- Windows once Linux is solid.
 
-Platform-specific code lives behind `crates/roomia-core/src/platform/` so this doesn't need a rewrite later.
+Platform-specific code lives behind `crates/roomia-core/src/platform/`.
 
 ## Notes
 
-Design notes and measurements from the early experiments are in `spikes/`. Related projects are listed in
-`REFERENCES.md`.
-
-License: GPL-3.0.
+- `crates/NOTES.md` has setup and adapter details. `REFERENCES.md` lists the projects this learned from.
+- Linux only for now. Bubblewrap and systemd are optional but recommended.

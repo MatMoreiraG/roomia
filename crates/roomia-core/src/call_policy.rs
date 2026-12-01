@@ -136,7 +136,7 @@ impl FromStr for Mode {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Overrides {
     pub timeout: Option<Duration>,
     pub hard_timeout: Option<Duration>,
@@ -198,6 +198,8 @@ pub(crate) fn known_fields(table: &toml::Table, section: &str) -> Result<()> {
 }
 
 pub struct RoomPolicy {
+    pub chairs: usize,
+    pub account_failover: bool,
     pub timeout: Duration,
     pub hard_timeout: Duration,
     pub mode: Mode,
@@ -214,6 +216,8 @@ pub struct RoomPolicy {
 impl Default for RoomPolicy {
     fn default() -> Self {
         Self {
+            chairs: 4,
+            account_failover: false,
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             mode: Mode::Sync,
@@ -243,6 +247,12 @@ impl RoomPolicy {
     fn parse(text: &str) -> Result<Self> {
         let mut policy = Self::default();
         let mut root: toml::Table = toml::from_str(text)?;
+        let mut room = field(&mut root, "room")?.unwrap_or_default();
+        policy.chairs = field(&mut room, "chairs")?.unwrap_or(policy.chairs);
+        ensure!(policy.chairs > 0, "[room].chairs must be positive");
+        let mut accounts = field(&mut root, "accounts")?.unwrap_or_default();
+        policy.account_failover = field(&mut accounts, "failover")?.unwrap_or(false);
+        known_fields(&accounts, "accounts")?;
         let mut calls = field(&mut root, "calls")?.unwrap_or_default();
         let opts = Overrides::take(&mut calls).context("[calls]")?;
         policy.timeout = opts.timeout.unwrap_or(policy.timeout);

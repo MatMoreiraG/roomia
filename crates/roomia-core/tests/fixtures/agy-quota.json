@@ -1,0 +1,7 @@
+{
+  "quotas": {
+    "gemini-pro": {"quota_remaining": "94%", "quota_resets": "2026-12-08T20:07:57Z"},
+    "gemini-flash": {"quota_remaining": 100, "quota_resets": "2026-12-09T20:07:57Z"},
+    "unavailable": {"quota_remaining": "n/a", "quota_resets": null}
+  }
+}

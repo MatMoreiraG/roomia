@@ -34,13 +34,13 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
     let other = home.join("elsewhere");
     fs::create_dir_all(room.join("jobs"))?;
     fs::create_dir_all(other.join("jobs"))?;
-    let entry = |id: &str| {
+    let entry = |id: &str, chair| {
         serde_json::to_vec(&json!({
-            "id":id, "agent":"codex", "started":Utc::now(), "status":"running",
+            "id":id, "chair":chair, "agent":"codex", "started":Utc::now(), "status":"running",
         }))
     };
-    fs::write(room.join("jobs/prj01.json"), entry("prj01")?)?;
-    fs::write(other.join("jobs/oth01.json"), entry("oth01")?)?;
+    fs::write(room.join("jobs/prj01.json"), entry("prj01", 1)?)?;
+    fs::write(other.join("jobs/oth01.json"), entry("oth01", 2)?)?;
     let input = serde_json::to_vec(&json!({
         "workspace":{"project_dir":home.join("project")},"cwd":home
     }))?;
@@ -50,13 +50,13 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
     assert!(
         statusline(home, &args, &input)?
             .stdout
-            .starts_with("\u{ec81} prj01 ".as_bytes())
+            .starts_with("\u{ec81} 1 ".as_bytes())
     );
     let cwd = serde_json::to_vec(&json!({"cwd":home.join("project")}))?;
     assert!(
         statusline(home, &args, &cwd)?
             .stdout
-            .starts_with("\u{ec81} prj01 ".as_bytes())
+            .starts_with("\u{ec81} 1 ".as_bytes())
     );
     let explicit = [
         "statusline",
@@ -67,7 +67,7 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
     assert!(
         statusline(home, &explicit, &input)?
             .stdout
-            .starts_with("\u{ec81} oth01 ".as_bytes())
+            .starts_with("\u{ec81} 2 ".as_bytes())
     );
     assert!(statusline(home, &explicit, b"{garbage")?.stdout.is_empty());
     Ok(())
@@ -117,5 +117,57 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
     assert_eq!(original.iter().filter(|&&byte| byte == b'\n').count(), 2);
     statusline(home, &["statusline"], &payload)?;
     assert_eq!(fs::read(cache)?, original);
+    Ok(())
+}
+
+#[test]
+fn caches_claude_statusline_readings_per_account() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path();
+    let room = roomia_core::room::Room::init(home.join(".roomia"))?;
+    let second = home.join("second");
+    fs::create_dir(&second)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude2]\nadapter = 'claude'\nconfig_dir = '~/second'\n\
+         [claude-review]\nadapter = 'claude'\n",
+    )?;
+    let reading = |used| {
+        serde_json::to_vec(&json!({
+            "cwd": home,
+            "rate_limits": {"five_hour": {
+                "used_percentage": used, "resets_at": (Utc::now() + TimeDelta::hours(4)).timestamp()
+            }}
+        }))
+    };
+    statusline(home, &["statusline"], &reading(21)?)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .arg("statusline")
+        .env_clear()
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", &second)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&reading(66)?)?;
+    assert!(child.wait()?.success());
+    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .arg("--room")
+        .arg(room.path())
+        .arg("quota")
+        .env_clear()
+        .env("HOME", home)
+        .output()?;
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout)?;
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("claude (claude-review)") && line.contains("21%"))
+    );
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("claude2 ") && line.contains("66%"))
+    );
     Ok(())
 }
