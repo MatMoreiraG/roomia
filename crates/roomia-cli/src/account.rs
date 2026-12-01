@@ -23,6 +23,10 @@ pub struct Account {
     pub auth: String,
 }
 
+/// Permissions written into a new claude account so headless calls can edit and run dev tools without
+/// prompts. No sudo, no push, no network tools, no credential folders.
+const CLAUDE_SETTINGS: &str = include_str!("claude-account-settings.json");
+
 const SECRET: &str = ".roomia-secret";
 
 impl Account {
@@ -380,6 +384,9 @@ pub fn add(
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
+    if service == "claude" && !dir.join("settings.json").exists() {
+        fs::write(dir.join("settings.json"), CLAUDE_SETTINGS)?;
+    }
     map.insert(
         name.clone(),
         json!({"service": service, "dir": dir, "auth": auth}),
