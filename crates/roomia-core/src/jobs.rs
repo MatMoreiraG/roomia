@@ -33,7 +33,7 @@ fn short_id(mut number: u32) -> String {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Status {
+pub enum Status {
     Running,
     Done,
     Failed,
@@ -58,6 +58,63 @@ struct Job {
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
+}
+
+#[derive(Deserialize)]
+pub struct JobSummary {
+    pub id: String,
+    pub agent: String,
+    pub status: Status,
+    started: DateTime<Utc>,
+    finished: Option<DateTime<Utc>>,
+}
+
+impl JobSummary {
+    pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
+        (self.finished.unwrap_or(now) - self.started)
+            .num_seconds()
+            .max(0)
+    }
+}
+
+/// Read the records without locking jobs or opening their logs.
+pub fn statusline_jobs(room: &Path, now: DateTime<Utc>) -> Vec<JobSummary> {
+    let mut jobs: Vec<JobSummary> = fs::read_dir(room.join("jobs"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "json")
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+        })
+        .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
+        .filter(|job: &JobSummary| {
+            !job.id.is_empty()
+                && job
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !job.agent.is_empty()
+                && job.agent.bytes().all(|byte| byte.is_ascii_lowercase())
+                && (job.status == Status::Running
+                    || job.finished.is_some_and(|finished| {
+                        let age = now - finished;
+                        age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::minutes(10)
+                    }))
+        })
+        .collect();
+    jobs.sort_unstable_by_key(|job| {
+        (
+            job.status != Status::Running,
+            std::cmp::Reverse(if job.status == Status::Running {
+                job.started
+            } else {
+                job.finished.unwrap_or(job.started)
+            }),
+        )
+    });
+    jobs.truncate(4);
+    jobs
 }
 
 pub struct Jobs(PathBuf);

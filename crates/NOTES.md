@@ -82,6 +82,16 @@ On 2026-12-01, `codex exec -m gpt-6-luna` with `-c mcp_servers.roomia.*` ran `ro
 
 `claude -p --mcp-config … --allowedTools mcp__roomia__room_status mcp__roomia__quota` read both successfully. Claude still needs to check for a background session before headless resume.
 
+#### Status line
+
+Add this to Claude Code’s `settings.json` to show recent room jobs and share the leader’s rate limits with Roomia.
+
+```json
+{"statusLine":{"type":"command","command":"roomia statusline","refreshInterval":5}}
+```
+
+To append jobs to an existing script, read stdin once with `input=$(cat)`. Pipe `printf '%s\n' "$input"` to the existing renderer and then pipe it again to `roomia statusline`. Remove `exec` from the first renderer so the shell can run both. Use `--no-color` for plain text or `--room PATH` to specify the room explicitly.
+
 ## Background calls
 
 On Linux, use `roomia call codex "Review the board" --background --timeout 30m` or pass `background: true` to MCP `call_agent`. The runner survives MCP server exit. Calls to a busy agent wait for its session lock, including background jobs.

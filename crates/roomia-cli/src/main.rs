@@ -23,18 +23,24 @@ use roomia_core::{
 
 mod calls;
 mod mcp;
+mod statusline;
 
 #[derive(Parser)]
 #[command(about = "Run AI agents in a shared room")]
 struct Cli {
-    #[arg(long, global = true, default_value = "./room")]
-    room: PathBuf,
+    #[arg(long, global = true)]
+    room: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Show room jobs in a Claude Code status line.
+    Statusline {
+        #[arg(long)]
+        no_color: bool,
+    },
     Init {
         #[arg(long)]
         workspace: Option<PathBuf>,
@@ -205,9 +211,11 @@ fn parse_cli_timeout(value: &str) -> Result<Duration> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let room_path = cli.room.as_deref().unwrap_or_else(|| Path::new("./room"));
     match cli.command {
+        Action::Statusline { no_color } => statusline::run(cli.room.as_deref(), no_color),
         Action::Init { workspace } => {
-            Room::init_with_workspace(cli.room, workspace.as_deref())?;
+            Room::init_with_workspace(room_path, workspace.as_deref())?;
         }
         Action::Call {
             agent,
@@ -216,7 +224,7 @@ fn main() -> Result<()> {
             timeout,
             background,
         } => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             let result = calls::call(
                 &room,
                 &agent,
@@ -235,10 +243,10 @@ fn main() -> Result<()> {
             }
         }
         Action::Jobs => {
-            println!("{}", Jobs::new(&Room::open(cli.room)?).status(None)?);
+            println!("{}", Jobs::new(&Room::open(room_path)?).status(None)?);
         }
         Action::Job { id, cancel_id } => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             let jobs = Jobs::new(&room);
             if id == "cancel" {
                 let id = cancel_id.as_deref().context("missing job id to cancel")?;
@@ -253,9 +261,9 @@ fn main() -> Result<()> {
                 println!("{status}");
             }
         }
-        Action::JobRun { id } => calls::run_job(&Room::open(cli.room)?, &id)?,
+        Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
         Action::Route { task, tier } => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             let decision = route_task(&room, &task, tier, &Settings::load(room.path())?)?;
             println!("{}", decision.reason);
             for candidate in decision.ranked {
@@ -270,7 +278,7 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         Action::Worker { once, max_hours } => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             let max_duration = max_hours
                 .map(|hours| Duration::try_from_secs_f64(hours * 3600.0))
                 .transpose()
@@ -304,7 +312,7 @@ fn main() -> Result<()> {
                     repeat,
                 },
         } => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
                 Agent::parse(agent)?;
             }
@@ -320,8 +328,8 @@ fn main() -> Result<()> {
             );
             for quota in [
                 read_codex(&home, now),
-                read_claude(&home, &cli.room, now),
-                read_agy(&home, &cli.room, now),
+                read_claude(&home, room_path, now),
+                read_agy(&home, room_path, now),
                 roomia_core::adapters::opencode::quota(),
                 roomia_core::adapters::local::quota(),
             ] {
@@ -352,11 +360,11 @@ fn main() -> Result<()> {
             }
         }
         Action::Open { agent } => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             println!("{}", open_command(agent, &room)?);
         }
         Action::Mcp => {
-            let room = Room::open(cli.room)?;
+            let room = Room::open(room_path)?;
             mcp::serve(&room, io::stdin().lock(), io::stdout().lock())?;
         }
     }
