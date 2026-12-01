@@ -131,7 +131,27 @@ Added after the benchmark showed free models pass well-specified tasks (bench/RE
 leader can route junior work there and save paid quotas. `opencode run --standalone --format json [--session ID]
 [--model provider/model]`; the room dir is also passed as `PWD` because OpenCode reads its project dir from `$PWD`.
 Text = all `text` events joined; usage = sum of `step_finish` tokens (reasoning counted as output); an `error` event
-becomes the call error. No quota to read: shown as plan "free". No `--auto`, so a permission request outside the room
-is not auto-approved (not yet checked whether OpenCode refuses it or waits until the timeout).
+becomes the call error. No quota to read: shown as plan "free". Every headless call merges `permission.external_directory = "deny"` into `OPENCODE_CONFIG_CONTENT`. This denies access through OpenCode file tools. Bubblewrap also restricts direct filesystem writes by shell tools.
 Live test 2026-12-01 with `opencode/deepseek-v4.1-flash-free`: two calls kept the same session (it recalled a word
 from the first), ~5 s each, costs logged with cache reads.
+
+### OpenCode worker sandbox
+
+Linux headless OpenCode calls require `/usr/bin/bwrap` with working user namespaces by default.
+Bubblewrap mounts the host filesystem read-only, provides private device, process and temporary
+filesystems, and keeps network access. The room and OpenCode's standard data, cache and state
+directories are writable. The routing file is mounted read-only inside the sandbox so the
+worker cannot change its sandbox mode. The adapter creates the default routing file in older
+rooms that lack it and creates missing data, cache and state directories.
+The standard config directory is writable when present. Symlinks within these OpenCode paths are
+rejected during setup. Custom XDG locations outside the writable mounts remain read-only.
+
+Set `sandbox = "off"` under `[opencode]` in the room's `routing.toml` to disable bubblewrap.
+Use `sandbox = "best-effort"` to allow an unsandboxed call when the setup probe fails, or
+`sandbox = "required"` to fail closed. A failed worker call is never rerun without the sandbox.
+The OpenCode permission setting applies in all three modes. The sandbox applies to headless workers.
+The interactive command printed by `roomia open opencode` is intended for the human operator.
+Codex, Claude and agy keep their existing permission systems. Apply the wrapper to agy later if
+it turns out to have no sandbox of its own.
+Live check 2026-12-01 (deepseek-v4.1-flash-free through `roomia call opencode`): a shell write to `~/.cache/...`
+failed with "read-only file system"; a write to `deliverables/` inside the room succeeded.

@@ -1,4 +1,9 @@
-use std::fs;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use anyhow::Result;
 use nix::{
@@ -31,4 +36,212 @@ fn signal_group(pid: u32, signal: Signal) -> Result<()> {
     anyhow::ensure!(pid > 0, "process group must be positive");
     killpg(Pid::from_raw(i32::try_from(pid)?), signal)?;
     Ok(())
+}
+
+const BWRAP: &str = "/usr/bin/bwrap";
+
+pub(super) fn prepare_sandbox(
+    room: &Path,
+    policy: &Path,
+    writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<impl FnOnce(Command) -> Command> {
+    // Probe with identical mounts before handing bwrap any worker arguments.
+    let mounts = sandbox_command(room, policy, &writable_dirs()?)?;
+    let mut probe = Command::new(BWRAP);
+    probe.args(mounts.get_args()).args(["--", "/bin/true"]);
+    crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))?
+        .ensure_success("bubblewrap")?;
+
+    Ok(move |cmd| wrap(mounts, cmd))
+}
+
+fn sandbox_command(room: &Path, policy: &Path, writable_dirs: &[PathBuf]) -> Result<Command> {
+    let mut wrapper = Command::new(BWRAP);
+    wrapper.args([
+        "--unshare-user",
+        "--disable-userns",
+        "--unshare-pid",
+        "--die-with-parent",
+        "--ro-bind",
+        "/",
+        "/",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    for dir in std::iter::once(room).chain(writable_dirs.iter().map(PathBuf::as_path)) {
+        anyhow::ensure!(
+            dir.is_absolute()
+                && dir != Path::new("/")
+                && dir != Path::new("/tmp")
+                && !dir.starts_with("/dev")
+                && !dir.starts_with("/proc")
+                && !dir.starts_with("/sys"),
+            "invalid writable sandbox directory: {}",
+            dir.display()
+        );
+        wrapper.arg("--bind").arg(dir).arg(dir);
+    }
+    wrapper.arg("--ro-bind").arg(policy).arg(policy);
+    wrapper.arg("--chdir").arg(room).env("PWD", room);
+    Ok(wrapper)
+}
+
+fn wrap(mut wrapper: Command, cmd: Command) -> Command {
+    for (key, value) in cmd.get_envs() {
+        match value {
+            Some(value) => wrapper.env(key, value),
+            None => wrapper.env_remove(key),
+        };
+    }
+    wrapper
+        .arg("--")
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    wrapper
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::spawn;
+
+    #[test]
+    fn builds_bwrap_arguments() -> Result<()> {
+        let mut cmd = Command::new("opencode");
+        cmd.args(["run", "a prompt"])
+            .env("OPENCODE_CONFIG_CONTENT", "{}");
+        let cmd = wrap(
+            sandbox_command(
+                Path::new("/tmp/room"),
+                Path::new("/tmp/room/routing.toml"),
+                &[PathBuf::from("/home/test/.cache/opencode")],
+            )?,
+            cmd,
+        );
+        assert_eq!(cmd.get_program(), BWRAP);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            [
+                "--unshare-user",
+                "--disable-userns",
+                "--unshare-pid",
+                "--die-with-parent",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--tmpfs",
+                "/tmp",
+                "--bind",
+                "/tmp/room",
+                "/tmp/room",
+                "--bind",
+                "/home/test/.cache/opencode",
+                "/home/test/.cache/opencode",
+                "--ro-bind",
+                "/tmp/room/routing.toml",
+                "/tmp/room/routing.toml",
+                "--chdir",
+                "/tmp/room",
+                "--",
+                "opencode",
+                "run",
+                "a prompt",
+            ]
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "PWD" && value.is_some_and(|v| v == "/tmp/room"))
+        );
+        assert!(cmd.get_envs().any(
+            |(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value.is_some_and(|v| v == "{}")
+        ));
+        Ok(())
+    }
+
+    // Exercise the wrapper and the production timeout together.
+    #[test]
+    fn sandbox_limits_writes_and_kills_descendants_on_timeout() -> Result<()> {
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--disable-userns",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if let Err(error) = spawn(probe, Duration::from_secs(5), |_| Ok(()))
+            .and_then(|output| output.ensure_success("bubblewrap"))
+        {
+            eprintln!("skipping bubblewrap integration test: {error:#}");
+            return Ok(());
+        }
+
+        // Keep the fake home outside the private /tmp so its cache is visible read-only.
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let cache = home.path().join(".cache");
+        let tool_cache = cache.join("opencode");
+        fs::create_dir_all(&tool_cache)?;
+        let outside = cache.join("roomia-sbx-test.txt");
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join("room");
+        fs::create_dir(&room)?;
+        let policy = room.join("routing.toml");
+        fs::write(&policy, "trusted policy")?;
+        fs::write(temp.path().join("host-only"), "")?;
+        let wrap = |cmd| -> Result<_> {
+            Ok(prepare_sandbox(&room, &policy, || {
+                Ok(vec![tool_cache.clone()])
+            })?(cmd))
+        };
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args([
+                "-c",
+                r#"set -e
+test "$PWD" = "$1"
+test ! -e "$2"
+test -d "$HOME/.cache"
+if (echo changed > routing.toml); then exit 1; fi
+echo hi > inside.txt
+echo hi > "$HOME/.cache/opencode/state"
+echo hi > "$HOME/.cache/roomia-sbx-test.txt""#,
+                "sh",
+            ])
+            .arg(&room)
+            .arg(temp.path().join("host-only"))
+            .env("HOME", home.path());
+        let output = spawn(wrap(shell)?, Duration::from_secs(5), |_| Ok(()))?;
+        assert!(!output.status.success());
+        assert_eq!(fs::read_to_string(room.join("inside.txt"))?, "hi\n");
+        assert_eq!(fs::read_to_string(tool_cache.join("state"))?, "hi\n");
+        assert!(!outside.exists());
+        assert_eq!(fs::read_to_string(&policy)?, "trusted policy");
+
+        let mut shell = Command::new("/bin/sh");
+        shell.args([
+            "-c",
+            r#"(sleep 2; echo survived > escaped) & echo ready; wait"#,
+        ]);
+        let mut ready = false;
+        let result = spawn(wrap(shell)?, Duration::from_secs(1), |line| {
+            ready |= line == b"ready\n";
+            Ok(())
+        });
+        assert!(matches!(result, Err(error) if error.to_string().contains("timed out")));
+        assert!(ready);
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!room.join("escaped").exists());
+        Ok(())
+    }
 }

@@ -61,6 +61,22 @@ impl Room {
         Ok(Self { path })
     }
 
+    pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
+        let path = self.path.join("routing.toml");
+        let lock = File::open(&self.path)?;
+        lock.lock()?;
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                anyhow::ensure!(metadata.is_file(), "routing.toml must be a regular file")
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                atomic_write(&path, crate::route::DEFAULT_CONFIG.as_bytes())?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(path)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

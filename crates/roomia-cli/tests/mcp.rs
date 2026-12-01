@@ -241,6 +241,10 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
 fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
     for (name, script) in [
         ("opencode", "#!/bin/sh\necho fixture failed >&2\nexit 1\n"),
         (
