@@ -32,7 +32,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    Init,
+    Init {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     Call {
         #[arg(value_parser = ["auto", "codex", "claude", "agy", "opencode", "local"])]
         agent: String,
@@ -175,8 +178,8 @@ fn shell_quote(arg: &str) -> String {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Action::Init => {
-            Room::init(cli.room)?;
+        Action::Init { workspace } => {
+            Room::init_with_workspace(cli.room, workspace.as_deref())?;
         }
         Action::Call {
             agent,
@@ -322,5 +325,12 @@ fn open_command(agent: Agent, room: &Room) -> Result<String> {
             .chain(cmd.get_args())
             .map(|arg| shell_quote(&arg.to_string_lossy())),
     );
-    Ok(parts.join(" "))
+    let command = parts.join(" ");
+    if let Some(dir) = cmd.get_current_dir().filter(|dir| *dir != room.path()) {
+        return Ok(format!(
+            "cd {} && {command}",
+            shell_quote(&dir.to_string_lossy())
+        ));
+    }
+    Ok(command)
 }

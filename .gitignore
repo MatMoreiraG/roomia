@@ -38,3 +38,4 @@ bench/**/__pycache__/
 spikes/PROMPT.md
 spikes/run-overnight.sh
 codex-out*.txt
+/.roomia/

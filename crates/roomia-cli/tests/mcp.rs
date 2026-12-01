@@ -61,6 +61,49 @@ fn data(reply: &Value) -> Value {
 }
 
 #[test]
+fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("project");
+    fs::create_dir(&workspace)?;
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .current_dir(dir.path())
+            .args(["--room", "room", "init", "--workspace", "./project"])
+            .status()?
+            .success()
+    );
+
+    let room = Room::open(dir.path().join("room"))?;
+    assert_eq!(room.workspace(), workspace.canonicalize()?);
+    assert!(room.path().join("room.toml").is_file());
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "room_status", json!({}))],
+        false,
+    )?;
+    assert_eq!(data(&response[0])["workspace"], json!(room.workspace()));
+    Ok(())
+}
+
+#[test]
+fn init_creates_missing_room_parents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("x/y/room");
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(&path)
+            .arg("init")
+            .status()?
+            .success()
+    );
+    let room = Room::open(path)?;
+    assert_eq!(room.workspace(), room.path());
+    Ok(())
+}
+
+#[test]
 fn scripted_conversation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;

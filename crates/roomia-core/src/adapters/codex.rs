@@ -19,16 +19,20 @@ impl Adapter for Codex {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
+        let prompt = adapter::workspace_prompt(room, prompt);
         adapter::call(self.name(), room, &self.0, |session| {
-            let mut cmd = command(self.name(), room.path());
-            // The worker runs inside the room and must be able to write deliverables there.
+            let mut cmd = command(self.name(), &room.workspace());
             cmd.args(["exec", "--sandbox", "workspace-write"]);
+            cmd.arg("--cd").arg(room.workspace());
+            if let Some(dir) = room.notes_dir() {
+                cmd.arg("--add-dir").arg(dir);
+            }
             if let Some(id) = session {
                 cmd.args(["resume", id]);
             }
             cmd.args(["--skip-git-repo-check", "--json"]);
             self.0.model_arg(&mut cmd, "-m");
-            cmd.args(["--", prompt]);
+            cmd.args(["--", &prompt]);
             let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
             if !output.status.success()
                 && let Some(message) = failure(&output.stdout)
@@ -42,8 +46,11 @@ impl Adapter for Codex {
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
         let id = room.session(self.name())?;
-        let mut cmd = command(self.name(), room.path());
+        let mut cmd = command(self.name(), &room.workspace());
         cmd.args(["resume", &id]);
+        if let Some(dir) = room.notes_dir() {
+            cmd.arg("--add-dir").arg(dir);
+        }
         Some(cmd)
     }
 

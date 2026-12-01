@@ -19,9 +19,10 @@ impl Adapter for Claude {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
+        let prompt = adapter::workspace_prompt(room, prompt);
         adapter::call(self.name(), room, &self.0, |session| {
             let mut cmd = claude_command(room);
-            cmd.args(["-p", prompt, "--output-format", "stream-json", "--verbose"]);
+            cmd.args(["-p", &prompt, "--output-format", "stream-json", "--verbose"]);
             if let Some(id) = session {
                 cmd.args(["--resume", id]);
             }
@@ -46,7 +47,10 @@ impl Adapter for Claude {
 }
 
 fn claude_command(room: &Room) -> Command {
-    let mut cmd = command("claude", room.path());
+    let mut cmd = command("claude", &room.workspace());
+    if let Some(dir) = room.notes_dir() {
+        cmd.arg("--add-dir").arg(dir);
+    }
     for (key, _) in env::vars_os() {
         if key == "CLAUDECODE" || key.to_string_lossy().starts_with("CLAUDE_CODE_") {
             cmd.env_remove(key);

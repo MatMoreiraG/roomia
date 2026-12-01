@@ -24,6 +24,7 @@ pub(crate) enum SandboxMode {
 pub(crate) fn sandbox(
     cmd: Command,
     room: &Path,
+    workspace: &Path,
     policy: &Path,
     mode: SandboxMode,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
@@ -32,10 +33,10 @@ pub(crate) fn sandbox(
         return Ok(cmd);
     }
     #[cfg(target_os = "linux")]
-    let result = linux::prepare_sandbox(room, policy, writable_dirs);
+    let result = linux::prepare_sandbox(room, workspace, policy, writable_dirs);
     #[cfg(not(target_os = "linux"))]
     let result: Result<fn(Command) -> Command> = {
-        let _ = (room, policy, writable_dirs);
+        let _ = (room, workspace, policy, writable_dirs);
         Err(anyhow::anyhow!("the OpenCode sandbox requires Linux"))
     };
     match result {
@@ -59,6 +60,7 @@ mod tests {
         let required = sandbox(
             Command::new("opencode"),
             room,
+            room,
             &policy,
             SandboxMode::Required,
             unavailable,
@@ -72,6 +74,7 @@ mod tests {
         let fallback = sandbox(
             Command::new("opencode"),
             room,
+            room,
             &policy,
             SandboxMode::BestEffort,
             unavailable,
@@ -79,6 +82,7 @@ mod tests {
         assert_eq!(fallback.get_program(), "opencode");
         let disabled = sandbox(
             Command::new("opencode"),
+            room,
             room,
             &policy,
             SandboxMode::Off,

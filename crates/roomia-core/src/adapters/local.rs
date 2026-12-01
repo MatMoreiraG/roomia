@@ -39,7 +39,7 @@ impl Local {
 
     fn ctl(&self, room: &Room, action: &str, timeout: Duration) -> bool {
         let mut cmd = Command::new(&self.0.local_ctl);
-        cmd.arg(action).current_dir(room.path());
+        cmd.arg(action).current_dir(room.workspace());
         spawn(cmd, timeout, |_| Ok(())).is_ok_and(|output| output.status.success())
     }
 

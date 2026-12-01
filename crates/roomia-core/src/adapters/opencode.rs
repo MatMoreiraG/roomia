@@ -50,7 +50,8 @@ pub(super) fn call(
     check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
     adapter::call(agent, room, config, |session| {
-        let mut cmd = command("opencode", room.path());
+        let workspace = room.workspace();
+        let mut cmd = command("opencode", &workspace);
         // `--standalone`: a private server, so a call never depends on (or disturbs) the user's TUI service.
         cmd.args(["run", "--standalone", "--format", "json"]);
         // A fixed title skips OpenCode's extra title-generation request (one model call saved per turn; on a
@@ -63,15 +64,18 @@ pub(super) fn call(
         }
         config.model_arg(&mut cmd, "--model");
         // OpenCode takes its project dir from $PWD, not the process cwd (found in the benchmark).
-        cmd.env("PWD", room.path());
+        cmd.env("PWD", &workspace);
         cmd.env(
             "OPENCODE_CONFIG_CONTENT",
-            restricted_config(env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref()),
+            restricted_config(
+                env::var("OPENCODE_CONFIG_CONTENT").ok().as_deref(),
+                room.notes_dir(),
+            ),
         );
-        cmd.arg(prompt);
+        cmd.arg(adapter::workspace_prompt(room, prompt).as_ref());
         let policy = room.ensure_routing_config()?;
         let sandbox = Settings::load(room.path())?.opencode_sandbox();
-        let cmd = platform::sandbox(cmd, room.path(), &policy, sandbox, || {
+        let cmd = platform::sandbox(cmd, room.path(), &workspace, &policy, sandbox, || {
             state_dirs(&config.home)
         })?;
         prepare()?;
@@ -89,13 +93,14 @@ pub(super) fn call(
 
 pub(super) fn interactive_cmd(agent: &str, config: &Config, room: &Room) -> Option<Command> {
     let id = room.session(agent)?;
-    let mut cmd = command("opencode", room.path());
-    cmd.args(["--session", &id]);
+    let workspace = room.workspace();
+    let mut cmd = command("opencode", &workspace);
+    cmd.env("PWD", &workspace).args(["--session", &id]);
     config.model_arg(&mut cmd, "--model");
     Some(cmd)
 }
 
-fn restricted_config(existing: Option<&str>) -> String {
+fn restricted_config(existing: Option<&str>, notes_dir: Option<&Path>) -> String {
     let mut config = existing
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
         .unwrap_or_default();
@@ -108,7 +113,14 @@ fn restricted_config(existing: Option<&str>) -> String {
     } else if !permission.is_object() {
         *permission = Value::Object(Map::new());
     }
-    permission["external_directory"] = "deny".into();
+    permission["external_directory"] = match notes_dir {
+        Some(dir) => serde_json::json!({
+            "*": "deny",
+            dir.display().to_string(): "allow",
+            format!("{}/*", dir.display()): "allow",
+        }),
+        None => "deny".into(),
+    };
     Value::Object(config).to_string()
 }
 
@@ -224,10 +236,21 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                serde_json::from_str::<Value>(&restricted_config(existing)).unwrap(),
+                serde_json::from_str::<Value>(&restricted_config(existing, None)).unwrap(),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn allows_external_access_to_the_room() -> Result<()> {
+        let config: Value =
+            serde_json::from_str(&restricted_config(None, Some(Path::new("/tmp/room"))))?;
+        assert_eq!(
+            config["permission"]["external_directory"],
+            serde_json::json!({"*": "deny", "/tmp/room": "allow", "/tmp/room/*": "allow"})
+        );
+        Ok(())
     }
 
     #[test]
