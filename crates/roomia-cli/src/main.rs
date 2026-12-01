@@ -13,12 +13,15 @@ use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config},
     adapters::{Agy, Claude, Codex, Local, OpenCode},
+    call_policy::{RoomPolicy, parse_duration},
+    jobs::Jobs,
     quota::{read_agy, read_claude, read_codex},
     room::Room,
     route::{Decision, Settings, Tier, route},
     worker,
 };
 
+mod calls;
 mod mcp;
 
 #[derive(Parser)]
@@ -43,8 +46,10 @@ enum Action {
         task: String,
         #[arg(long)]
         model: Option<String>,
-        #[arg(long = "timeout", value_name = "SECONDS", default_value_t = 600)]
-        timeout: u64,
+        #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
+        timeout: Option<Duration>,
+        #[arg(long)]
+        background: bool,
     },
     Route {
         #[arg(allow_hyphen_values = true)]
@@ -62,6 +67,17 @@ enum Action {
     Backlog {
         #[command(subcommand)]
         command: BacklogAction,
+    },
+    Jobs,
+    Job {
+        #[arg(value_name = "ID|cancel")]
+        id: String,
+        #[arg(value_name = "ID", required_if_eq("id", "cancel"))]
+        cancel_id: Option<String>,
+    },
+    #[command(hide = true)]
+    JobRun {
+        id: String,
     },
     Quota,
     Mcp,
@@ -115,13 +131,6 @@ impl Agent {
             Self::Opencode => "opencode",
             Self::Local => "local",
         }
-    }
-
-    fn call_adapter(self, mut config: Config, settings: &Settings) -> Box<dyn Adapter> {
-        config.model = config
-            .model
-            .or_else(|| settings.model(self.name()).map(str::to_owned));
-        self.adapter(config)
     }
 
     fn adapter(self, config: Config) -> Box<dyn Adapter> {
@@ -186,6 +195,14 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+fn parse_cli_timeout(value: &str) -> Result<Duration> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        anyhow::ensure!(seconds > 0, "timeout must be positive");
+        return Ok(Duration::from_secs(seconds));
+    }
+    parse_duration(value)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -197,24 +214,45 @@ fn main() -> Result<()> {
             task,
             model,
             timeout,
+            background,
         } => {
             let room = Room::open(cli.room)?;
-            let config = Config {
-                model,
-                timeout: Duration::from_secs(timeout),
-                ..Config::default()
-            };
-            let settings = Settings::load(room.path())?;
-            let agent = if agent == "auto" {
-                route_task(&room, &task, None, &settings)?.agent
+            let result = calls::call(
+                &room,
+                &agent,
+                &task,
+                calls::Options {
+                    model,
+                    timeout,
+                    background: background.then_some(true),
+                    ..Default::default()
+                },
+            )?;
+            if let Some(text) = result["text"].as_str() {
+                println!("{text}");
             } else {
-                agent
-            };
-            let turn = Agent::parse(&agent)?
-                .call_adapter(config, &settings)
-                .call(&room, &task)?;
-            println!("{}", turn.text);
+                println!("{result}");
+            }
         }
+        Action::Jobs => {
+            println!("{}", Jobs::new(&Room::open(cli.room)?).status(None)?);
+        }
+        Action::Job { id, cancel_id } => {
+            let room = Room::open(cli.room)?;
+            let jobs = Jobs::new(&room);
+            if id == "cancel" {
+                let id = cancel_id.as_deref().context("missing job id to cancel")?;
+                println!("{}", jobs.cancel(id)?);
+            } else {
+                anyhow::ensure!(cancel_id.is_none(), "unexpected second job id");
+                let mut status = jobs.status(Some(&id))?;
+                if status["status"] == "done" {
+                    status["result"] = jobs.result(&id)?;
+                }
+                println!("{status}");
+            }
+        }
+        Action::JobRun { id } => calls::run_job(&Room::open(cli.room)?, &id)?,
         Action::Route { task, tier } => {
             let room = Room::open(cli.room)?;
             let decision = route_task(&room, &task, tier, &Settings::load(room.path())?)?;
@@ -250,7 +288,9 @@ fn main() -> Result<()> {
                     } else {
                         Agent::parse(agent)?
                     };
-                    Ok(agent.call_adapter(Config::default(), &settings))
+                    let policy = RoomPolicy::load(room.path())?;
+                    let (config, _) = calls::config(agent, &Default::default(), &settings, &policy);
+                    Ok(agent.adapter(config))
                 },
             )?;
         }

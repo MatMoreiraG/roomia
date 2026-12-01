@@ -62,8 +62,26 @@ impl Room {
                 atomic_write(&file, contents.as_bytes())?;
             }
         }
-        if let Some(setting) = setting {
-            atomic_write(&path.join("room.toml"), setting.as_bytes())?;
+        if let Some(mut setting) = setting {
+            let config = path.join("room.toml");
+            match fs::read_to_string(&config) {
+                Ok(existing) => {
+                    let mut top_level = true;
+                    for line in existing.split_inclusive('\n') {
+                        top_level &= !line.trim_start().starts_with('[');
+                        if !top_level
+                            || !line
+                                .split_once('=')
+                                .is_some_and(|(key, _)| key.trim() == "workspace")
+                        {
+                            setting.push_str(line);
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            atomic_write(&config, setting.as_bytes())?;
         }
         Self::open(path)
     }
@@ -282,6 +300,15 @@ mod tests {
             ),
         )?;
         assert_eq!(Room::open(room.path())?.workspace(), workspace);
+        let mut existing = fs::read_to_string(&config)?;
+        existing.push_str("[calls]\ntimeout = '30m'\n");
+        fs::write(&config, existing)?;
+        let room = Room::init_with_workspace(room.path(), Some(dir.path()))?;
+        assert_eq!(room.workspace(), dir.path().canonicalize()?);
+        assert_eq!(
+            crate::call_policy::RoomPolicy::load(room.path())?.timeout,
+            std::time::Duration::from_secs(1800)
+        );
         Ok(())
     }
 

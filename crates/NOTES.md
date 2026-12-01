@@ -33,11 +33,11 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
 
 - `room_status {n?}` returns the workspace path, board, last `n` minutes entries in order (default 20), adapters on PATH, stored session IDs and quotas.
 - `route {task, tier?}` returns the pick, reason and ranking.
-- `call_agent {task, agent?, tier?, model?}` returns reply, session ID, tokens and elapsed seconds, and appends a minutes summary. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
+- `call_agent {task, agent?, tier?, model?, timeout?, background?}` returns a reply with session ID and usage, or a background job ID. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
 - `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run in the workspace.
 
-Names are `codex`, `claude`, `agy`, `opencode` and `local`. Data is JSON inside MCP text content. Commands and errors are plain text. Allow more than the 600 s adapter timeout for room operations and lock waits.
+Names are `codex`, `claude`, `agy`, `opencode` and `local`. Data is JSON inside MCP text content. Commands and errors are plain text.
 
 ### Claude Code
 
@@ -81,6 +81,16 @@ For agy, use the same structure in `~/.gemini/config/mcp_config.json` or `<works
 On 2026-12-01, `codex exec -m gpt-6-luna` with `-c mcp_servers.roomia.*` ran `room_status`, `call_agent` and `append_minutes` in 29 s. The worker wrote `deliverables/hello.md` and both minutes entries landed. Headless Codex needs `mcp_servers.roomia.default_tools_approval_mode="approve"` (options `auto`, `prompt`, `writes`, `approve`) to avoid "MCP tool call requires approval, but approval policy is never". Set `tool_timeout_sec` for slow calls.
 
 `claude -p --mcp-config … --allowedTools mcp__roomia__room_status mcp__roomia__quota` read both successfully. Claude still needs to check for a background session before headless resume.
+
+## Background calls
+
+On Linux, use `roomia call codex "Review the board" --background --timeout 30m` or pass `background: true` to MCP `call_agent`. The runner survives MCP server exit. Calls to a busy agent wait for its session lock, including background jobs.
+
+Set `mode` and `timeout` under `[calls]` in `room.toml` or under an agent such as `[codex]` in `routing.toml`. Settings apply in this order: per-call, agent, room, built-in defaults. The defaults are `"sync"` and `"10m"`. In `"auto"` mode, a timeout above `[calls].sync_limit` (default `"5m"`) runs in the background.
+
+Set `[mcp].max_block` in `room.toml` to move calls above that timeout to the background even in sync mode. The limit includes the potential retry budget. Keep it below your client’s tool timeout (`MCP_TOOL_TIMEOUT` in Claude Code) and leave time for setup and session lock waits.
+
+Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job ID`, and `roomia job cancel ID`. Status includes the last 20 log lines. The room’s `jobs/` directory stores each record, raw output log and completed reply.
 
 ## OpenCode
 
