@@ -88,6 +88,7 @@ pub struct Config {
     pub model: Option<String>,
     pub args: Vec<String>,
     pub effort: Option<Effort>,
+    pub estimate: Option<f64>,
     pub timeout: Duration,
     pub local_ctl: PathBuf,
 }
@@ -99,6 +100,7 @@ impl Default for Config {
             model: None,
             args: Vec::new(),
             effort: None,
+            estimate: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),

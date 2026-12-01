@@ -16,6 +16,7 @@ use crate::{Agent, mcp::check_quota, route_task};
 pub struct Options {
     pub model: Option<String>,
     pub effort: Option<Effort>,
+    pub estimate: Option<f64>,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -34,6 +35,7 @@ impl Attempt {
             "model": self.config.model,
             "args": self.config.args,
             "effort": self.config.effort,
+            "estimate": self.config.estimate,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
         })
@@ -57,11 +59,20 @@ impl Attempt {
                     .transpose()?
                     .unwrap_or_default(),
                 effort: serde_json::from_value(value["effort"].clone())?,
+                estimate: value["estimate"].as_f64(),
                 timeout: Duration::new(seconds, nanos as u32),
                 ..Config::default()
             },
         })
     }
+}
+
+pub fn validate_estimate(minutes: f64) -> Result<f64> {
+    ensure!(
+        minutes.is_finite() && minutes > 0.0 && (minutes * 60.0).is_finite(),
+        "estimate must be a positive number of minutes"
+    );
+    Ok(minutes)
 }
 
 pub fn config(
@@ -79,6 +90,7 @@ pub fn config(
         model,
         args: settings.args(agent.name()).to_vec(),
         effort: options.effort.or_else(|| settings.effort(agent.name())),
+        estimate: options.estimate,
         timeout: options.timeout.unwrap_or(timeout),
         ..Config::default()
     };

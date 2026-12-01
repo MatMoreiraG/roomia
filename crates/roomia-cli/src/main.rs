@@ -60,6 +60,8 @@ enum Action {
         model: Option<String>,
         #[arg(long)]
         effort: Option<Effort>,
+        #[arg(long, value_name = "MINUTES")]
+        estimate: Option<f64>,
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
         #[arg(long)]
@@ -240,6 +242,7 @@ fn main() -> Result<()> {
             task,
             model,
             effort,
+            estimate,
             timeout,
             background,
         } => {
@@ -251,6 +254,7 @@ fn main() -> Result<()> {
                 calls::Options {
                     model,
                     effort,
+                    estimate: estimate.map(calls::validate_estimate).transpose()?,
                     timeout,
                     background: background.then_some(true),
                     ..Default::default()

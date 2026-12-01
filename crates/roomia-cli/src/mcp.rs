@@ -103,7 +103,7 @@ fn tools() -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent in its persistent room session. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "tier": tier, "timeout": string, "background": {"type": "boolean"}}),
+            json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}}),
             &["task"],
         ),
         tool(
@@ -213,6 +213,16 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 .get("timeout")
                 .map(|_| parse_duration(string("timeout")?))
                 .transpose()?;
+            let estimate = args
+                .get("estimate")
+                .map(|value| {
+                    calls::validate_estimate(
+                        value
+                            .as_f64()
+                            .context("estimate must be a number of minutes")?,
+                    )
+                })
+                .transpose()?;
             let background = args
                 .get("background")
                 .map(|value| value.as_bool().context("background must be a boolean"))
@@ -224,6 +234,7 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 calls::Options {
                     model,
                     effort,
+                    estimate,
                     tier: tier()?,
                     timeout,
                     background,

@@ -35,7 +35,7 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
 
 - `room_status {n?}` returns the workspace path, board, last `n` minutes entries in order (default 20), adapters on PATH, stored session IDs and quotas.
 - `route {task, tier?}` returns the pick, reason and ranking.
-- `call_agent {task, agent?, tier?, model?, effort?, timeout?, background?}` returns a reply with session ID and usage, or a background job ID. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
+- `call_agent {task, agent?, tier?, model?, effort?, timeout?, estimate?, background?}` returns a reply with session ID and usage, or a background job ID. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
 - `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run in the workspace.
 
@@ -97,6 +97,12 @@ Add this to Claude Code’s `settings.json` to show recent room jobs and share t
 ```
 
 To append jobs to an existing script, read stdin once with `input=$(cat)`. Pipe `printf '%s\n' "$input"` to the existing renderer and then pipe it again to `roomia statusline`. Remove `exec` from the first renderer so the shell can run both. Use `--no-color` for plain text or `--room PATH` to specify the room explicitly.
+
+The line shows up to four jobs and a `+N` count. Blue means working, orange means past the estimate, green means done, and red means failed or timed out. Set the estimate in minutes with `--estimate` or MCP `estimate`. Roomia falls back to the median of the agent’s last ten successful jobs, then to 80% of the configured timeout when there is one.
+
+Set `keep_prompts` (default 5), `keep_minutes` (default 15), and `icons = "nerd"` or `"text"` under `[statusline]` in `~/.config/roomia/config.toml` or `room.toml`. The room wins per field. Completed jobs stay until either the prompt count or the timer from the first subsequent user prompt runs out. Failed jobs stay until their result is read, and a seen job disappears on the next user prompt. With no prompts, finished jobs stay visible.
+
+The Nerd Font icons are OpenAI U+EC81 for Codex, Claude U+EC82, Google U+F02AD for Gemini, terminal U+F120 for OpenCode, desktop U+F108 for LM Studio, and microchip U+F2DB for llama.cpp. Text mode uses `cx`, `cl`, `gm`, `oc`, `lm`, and `ll`. Set `icon` under any agent to override its symbol. Set `[local] backend = "lmstudio"` in `routing.toml` to identify an LM Studio backend. The default is `"llamacpp"`.
 
 ## Background calls
 

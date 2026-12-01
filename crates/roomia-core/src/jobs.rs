@@ -46,7 +46,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn pending(self) -> bool {
+    pub fn pending(self) -> bool {
         matches!(self, Self::Running | Self::Handoff)
     }
 }
@@ -57,6 +57,12 @@ struct Job {
     agent: String,
     model: Option<String>,
     effort: Option<Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seen_at: Option<DateTime<Utc>>,
     task: String,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
@@ -79,8 +85,11 @@ pub struct JobSummary {
     pub id: String,
     pub agent: String,
     pub status: Status,
-    started: DateTime<Utc>,
-    finished: Option<DateTime<Utc>>,
+    pub started: DateTime<Utc>,
+    pub finished: Option<DateTime<Utc>>,
+    pub seen_at: Option<DateTime<Utc>>,
+    pub estimate: Option<f64>,
+    pub timeout_seconds: Option<f64>,
 }
 
 impl JobSummary {
@@ -92,7 +101,7 @@ impl JobSummary {
 }
 
 /// Read the records without locking jobs or opening their logs.
-pub fn statusline_jobs(room: &Path, now: DateTime<Utc>) -> Vec<JobSummary> {
+pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
     let mut jobs: Vec<JobSummary> = fs::read_dir(room.join("jobs"))
         .into_iter()
         .flatten()
@@ -120,12 +129,7 @@ pub fn statusline_jobs(room: &Path, now: DateTime<Utc>) -> Vec<JobSummary> {
                 job.finished = Some(finished);
                 job.status = Status::Done;
             }
-            (job.status.pending()
-                || job.finished.is_some_and(|finished| {
-                    let age = now - finished;
-                    age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::minutes(10)
-                }))
-            .then_some(job)
+            Some(job)
         })
         .collect();
     jobs.sort_unstable_by_key(|job| {
@@ -138,7 +142,6 @@ pub fn statusline_jobs(room: &Path, now: DateTime<Utc>) -> Vec<JobSummary> {
             }),
         )
     });
-    jobs.truncate(4);
     jobs
 }
 
@@ -252,6 +255,9 @@ impl Jobs {
             agent: "agy".into(),
             model: None,
             effort: None,
+            estimate: None,
+            timeout_seconds: None,
+            seen_at: None,
             task: task.into(),
             started,
             finished: None,
@@ -297,6 +303,9 @@ impl Jobs {
             agent: agent.into(),
             model: config.effective_model(agent),
             effort: config.effort,
+            estimate: config.estimate,
+            timeout_seconds: Some(config.timeout.as_secs_f64()),
+            seen_at: None,
             task: task.into(),
             started,
             finished: None,
@@ -318,7 +327,7 @@ impl Jobs {
         });
         result?;
         Ok(
-            json!({"id": job.id, "status": job.status, "agent": job.agent, "model": job.model, "effort": job.effort}),
+            json!({"id": job.id, "status": job.status, "agent": job.agent, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
         )
     }
 
@@ -388,6 +397,8 @@ impl Jobs {
         job.agent = agent.into();
         job.model = config.effective_model(agent);
         job.effort = config.effort;
+        job.estimate = config.estimate;
+        job.timeout_seconds = Some(config.timeout.as_secs_f64());
         self.save(&job)
     }
 
@@ -449,22 +460,28 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
-        match job.status {
+        let result = match job.status {
+            Status::Done if job.handoff => Ok(json!({
+                "agent": job.agent,
+                "text": read_handoff_reply(&self.handoff_result(&id))?,
+                "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
+            })),
             Status::Done => {
-                if job.handoff {
-                    return Ok(json!({
-                        "agent": job.agent,
-                        "text": read_handoff_reply(&self.handoff_result(&id))?,
-                        "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
-                    }));
-                }
-                let mut result = job.result.context("missing job result")?;
+                let mut result = job.result.clone().context("missing job result")?;
                 result["text"] = fs::read_to_string(self.path(&id, "md")?)?.into();
                 Ok(result)
             }
             Status::Running | Status::Handoff => bail!("job {id} is still running"),
-            _ => bail!("job {id}: {}", job.error.as_deref().unwrap_or("failed")),
+            _ => Err(anyhow::anyhow!(
+                "job {id}: {}",
+                job.error.as_deref().unwrap_or("failed")
+            )),
+        };
+        if job.seen_at.is_none() {
+            job.seen_at = Some(Utc::now());
+            self.save(&job)?;
         }
+        result
     }
 
     pub fn cancel(&self, id: &str) -> Result<Value> {
@@ -507,6 +524,7 @@ impl Jobs {
         Ok(json!({
             "id": job.id, "agent": job.agent, "model": job.model, "effort": job.effort, "task": job.task,
             "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
+            "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
             "session": job.session, "error": job.error, "elapsed": elapsed,
             "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
             "progress": progress,

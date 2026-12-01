@@ -8,6 +8,8 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     jobs::{JobSummary, Status, statusline_jobs},
     quota::cache_claude_status,
+    route::{LocalBackend, Settings},
+    statusline::{Config, medians, overdue, visible_jobs},
 };
 use serde_json::Value;
 
@@ -22,21 +24,33 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         return;
     };
     let now = Utc::now();
-    if let Some(limits) = input.get("rate_limits") {
-        let home = env::var_os("HOME").map(PathBuf::from);
-        if home.is_some()
-            || env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute())
-        {
-            let _ = cache_claude_status(
-                home.as_deref().unwrap_or_else(|| Path::new("")),
-                limits,
-                now,
-            );
-        }
+    let home = env::var_os("HOME").map(PathBuf::from);
+    if let Some(limits) = input.get("rate_limits")
+        && (home.is_some()
+            || env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute()))
+    {
+        let _ = cache_claude_status(
+            home.as_deref().unwrap_or_else(|| Path::new("")),
+            limits,
+            now,
+        );
     }
-    let jobs = statusline_jobs(&room, now);
-    if !jobs.is_empty() {
-        let _ = writeln!(io::stdout().lock(), "{}", render(&jobs, now, no_color));
+    let config = Config::load(home.as_deref(), &room);
+    let settings = Settings::load(&room).unwrap_or_default();
+    let transcript = input["transcript_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(Path::new);
+    let line = render(
+        statusline_jobs(&room),
+        transcript,
+        now,
+        config,
+        &settings,
+        no_color,
+    );
+    if !line.is_empty() {
+        let _ = writeln!(io::stdout().lock(), "{line}");
     }
 }
 
@@ -55,7 +69,32 @@ fn discover(explicit: Option<&Path>, input: &Value) -> Option<PathBuf> {
         .then_some(room)
 }
 
-fn render(jobs: &[JobSummary], now: DateTime<Utc>, no_color: bool) -> String {
+fn agent_icon<'a>(agent: &str, config: Config, settings: &'a Settings) -> &'a str {
+    if let Some(icon) = settings.icon(agent) {
+        return icon;
+    }
+    let (nerd, text) = match agent {
+        "codex" => ("\u{ec81}", "cx"),
+        "claude" => ("\u{ec82}", "cl"),
+        "agy" => ("\u{f02ad}", "gm"),
+        "opencode" => ("\u{f120}", "oc"),
+        "local" if settings.local_backend() == LocalBackend::Lmstudio => ("\u{f108}", "lm"),
+        "local" => ("\u{f2db}", "ll"),
+        _ => ("?", "?"),
+    };
+    if config.text_icons { text } else { nerd }
+}
+
+fn render(
+    mut jobs: Vec<JobSummary>,
+    transcript: Option<&Path>,
+    now: DateTime<Utc>,
+    config: Config,
+    settings: &Settings,
+    no_color: bool,
+) -> String {
+    let medians = medians(&jobs, now);
+    visible_jobs(&mut jobs, transcript, now, config);
     let paint = |text: &str, color: u16| {
         if no_color {
             text.to_owned()
@@ -64,12 +103,21 @@ fn render(jobs: &[JobSummary], now: DateTime<Utc>, no_color: bool) -> String {
         }
     };
     let separator = format!(" {} ", paint("·", 243));
-    jobs.iter()
+    let hidden = jobs.len().saturating_sub(4);
+    let mut entries = jobs
+        .iter()
+        .take(4)
         .map(|job| {
-            let (symbol, color) = match job.status {
-                Status::Running | Status::Handoff => ("⚙", 214),
-                Status::Done => ("✓", 107),
-                Status::Failed | Status::Timeout => ("✗", 203),
+            let color = match job.status {
+                Status::Running | Status::Handoff => {
+                    if overdue(job, medians.get(&job.agent).copied(), now) {
+                        214
+                    } else {
+                        75
+                    }
+                }
+                Status::Done => 107,
+                Status::Failed | Status::Timeout => 203,
             };
             let elapsed = job.elapsed(now);
             let duration = if elapsed >= 60 {
@@ -79,13 +127,16 @@ fn render(jobs: &[JobSummary], now: DateTime<Utc>, no_color: bool) -> String {
             };
             format!(
                 "{} {} {}",
-                paint(&format!("{symbol} {}", job.agent), color),
+                paint(agent_icon(&job.agent, config, settings), color),
                 paint(&job.id, 243),
                 duration
             )
         })
-        .collect::<Vec<_>>()
-        .join(&separator)
+        .collect::<Vec<_>>();
+    if hidden > 0 {
+        entries.push(paint(&format!("+{hidden}"), 243));
+    }
+    entries.join(&separator)
 }
 
 #[cfg(test)]
@@ -115,6 +166,7 @@ mod tests {
                 jobs.join(format!("{id}.json")),
                 serde_json::to_vec(&json!({
                     "id": id, "agent": agent, "status": status,
+                    "estimate": (id == "older").then_some(1.0),
                     "started": now - TimeDelta::seconds(started),
                     "finished": finished.map(|age| now - TimeDelta::seconds(age)),
                 }))?,
@@ -122,20 +174,58 @@ mod tests {
         }
         fs::write(jobs.join("bad.json"), "incomplete")?;
         fs::write(jobs.join("newer.log"), "raw content")?;
-        let jobs = statusline_jobs(room.path(), now);
+        let config = Config {
+            text_icons: true,
+            ..Config::default()
+        };
+        let settings = Settings::default();
+        let line = |no_color| {
+            render(
+                statusline_jobs(room.path()),
+                None,
+                now,
+                config,
+                &settings,
+                no_color,
+            )
+        };
         assert_eq!(
-            render(&jobs, now, true),
-            "⚙ codex newer 10s · ⚙ agy older 1m14s · ✓ claude done 2m08s · ✗ local fail 15s"
+            line(true),
+            "cx newer 10s · gm older 1m14s · cl done 2m08s · ll fail 15s · +2"
         );
-        let ansi = render(&jobs, now, false);
+        let ansi = line(false);
         for (color, text) in [
-            (214, "⚙ codex"),
+            (75, "cx"),
+            (214, "gm"),
             (243, "newer"),
-            (107, "✓ claude"),
-            (203, "✗ local"),
+            (107, "cl"),
+            (203, "ll"),
         ] {
             assert!(ansi.contains(&format!("\x1b[38;5;{color}m{text}\x1b[0m")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn uses_agent_icons_and_the_configured_local_backend() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nerd = Config::default();
+        let text = Config {
+            text_icons: true,
+            ..nerd
+        };
+        let settings = Settings::default();
+        assert_eq!(agent_icon("local", text, &settings), "ll");
+        assert_eq!(agent_icon("local", nerd, &settings), "\u{f2db}");
+        fs::write(
+            dir.path().join("routing.toml"),
+            "[local]\nbackend = 'lmstudio'\n[agy]\nicon = 'G'",
+        )?;
+        let settings = Settings::load(dir.path())?;
+        assert_eq!(agent_icon("local", text, &settings), "lm");
+        assert_eq!(agent_icon("local", nerd, &settings), "\u{f108}");
+        assert_eq!(agent_icon("agy", nerd, &settings), "G");
+        assert_eq!(agent_icon("agy", text, &settings), "G");
         Ok(())
     }
 }
