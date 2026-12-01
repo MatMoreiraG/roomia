@@ -1,11 +1,14 @@
-use std::{env, path::Path, process::Command};
+use std::{collections::HashSet, env, path::Path, process::Command, time::Duration};
 
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, tokens, turn},
+    adapter::{
+        self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
+        json_lines, spawn, tokens, turn,
+    },
     quota::{CLAUDE_CACHE, Quota, cache_dir, claude_info, read_claude, write_cache},
     room::Room,
 };
@@ -14,14 +17,17 @@ use crate::{
 pub struct Claude(pub Config);
 
 impl Claude {
-    fn headless_cmd(&self, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+    fn headless_cmd(&self, room: &Room, session: &SessionRun, prompt: &str) -> Command {
         let mut cmd = claude_command(room);
-        if let Some(id) = session {
+        if let Some(id) = &session.resume {
             cmd.args(["--resume", id]);
         }
         cmd.args(&self.0.args);
         self.0.model_arg(&mut cmd, "--model");
         self.0.effort_arg(&mut cmd);
+        if let Some(limit) = session.compact {
+            cmd.args(["--autocompact", &limit.to_string()]);
+        }
         cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
         cmd
     }
@@ -36,7 +42,17 @@ impl Adapter for Claude {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
             let cache = cache_dir(&self.0.home);
             let cmd = self.headless_cmd(room, session, prompt);
-            let output = spawn(cmd, self.0.timeout, |line| cache_rate_event(&cache, line))?;
+            let mut requests = Requests::default();
+            let output = spawn(cmd, self.0.timeout, |line| {
+                let Ok(event) = serde_json::from_slice(line) else {
+                    return Ok(());
+                };
+                session.observe(&event, "session_id");
+                requests.observe(&event);
+                cache_rate_event(&cache, &event)
+            });
+            session.measured = requests.measurement();
+            let output = output?;
             output.ensure_success("Claude")?;
             parse(&output.stdout)
         })
@@ -52,6 +68,17 @@ impl Adapter for Claude {
     fn quota(&self, room: &Room) -> Quota {
         read_claude(&self.0.home, room.path(), Utc::now())
     }
+}
+
+pub(crate) fn supports_compact(room: &Room, limit: u64) -> bool {
+    if limit < 100_000 {
+        return false;
+    }
+    let mut cmd = claude_command(room);
+    cmd.arg("--help");
+    spawn(cmd, Duration::from_secs(3), |_| Ok(())).is_ok_and(|output| {
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("--autocompact")
+    })
 }
 
 fn claude_command(room: &Room) -> Command {
@@ -76,11 +103,8 @@ fn fields(value: &Value, keys: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
-fn cache_rate_event(cache: &Path, line: &[u8]) -> Result<()> {
-    let Ok(event) = serde_json::from_slice::<Value>(line) else {
-        return Ok(());
-    };
-    let Some(info) = claude_info(&event) else {
+fn cache_rate_event(cache: &Path, event: &Value) -> Result<()> {
+    let Some(info) = claude_info(event) else {
         return Ok(());
     };
     let mut clean = fields(
@@ -132,7 +156,9 @@ pub(crate) fn assistant_text(event: &Value) -> impl Iterator<Item = &str> {
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut result = None;
+    let mut requests = Requests::default();
     for event in json_lines(bytes) {
+        requests.observe(&event);
         match event["type"].as_str() {
             Some("system") if event["subtype"] == "init" => {
                 session = event["session_id"].as_str().map(str::to_owned);
@@ -146,22 +172,103 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         result["is_error"].as_bool() != Some(true),
         "Claude reported a failed turn"
     );
-    let usage = &result["usage"];
-    turn(
+    let mut reply = turn(
         session.as_deref().or_else(|| result["session_id"].as_str()),
         result_text(&result),
-        Usage {
-            input_tokens: tokens(usage, "input_tokens"),
-            cached_tokens: tokens(usage, "cache_read_input_tokens"),
-            output_tokens: tokens(usage, "output_tokens"),
-        },
-    )
+        requests.result.unwrap_or(requests.assistant),
+    )?;
+    reply.metrics = requests.metrics;
+    Ok(reply)
+}
+
+#[derive(Default)]
+struct Requests {
+    messages: HashSet<String>,
+    metrics: CallMetrics,
+    assistant: Usage,
+    result: Option<Usage>,
+}
+
+impl Requests {
+    fn observe(&mut self, event: &Value) {
+        if event["type"] == "result" {
+            let usage = &event["usage"];
+            if usage.is_object() {
+                self.result = Some(counts(usage));
+            }
+            if self.metrics.steps.is_none()
+                && let Some(iterations) = usage["iterations"].as_array()
+            {
+                for usage in iterations
+                    .iter()
+                    .filter(|usage| usage["input_tokens"].is_u64())
+                {
+                    self.metrics.request(Some(counts(usage).input_tokens));
+                }
+            }
+            return;
+        }
+        let message = &event["message"];
+        let usage = &message["usage"];
+        if event["type"] == "assistant"
+            && usage["input_tokens"].is_u64()
+            && message["model"] != "<synthetic>"
+            && message["id"]
+                .as_str()
+                .is_none_or(|id| self.messages.insert(id.to_owned()))
+        {
+            let usage = counts(usage);
+            self.metrics.request(Some(usage.input_tokens));
+            self.assistant.add(usage);
+        }
+    }
+
+    fn measurement(&self) -> Option<MeasuredUsage> {
+        (self.result.is_some() || self.metrics.steps.is_some()).then(|| MeasuredUsage {
+            usage: self.result.unwrap_or(self.assistant),
+            metrics: self.metrics,
+            totals: None,
+        })
+    }
+}
+
+fn counts(usage: &Value) -> Usage {
+    let cached = tokens(usage, "cache_read_input_tokens");
+    Usage {
+        input_tokens: tokens(usage, "input_tokens")
+            .saturating_add(tokens(usage, "cache_creation_input_tokens"))
+            .saturating_add(cached),
+        cached_tokens: cached,
+        output_tokens: tokens(usage, "output_tokens"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::quota::{Reading, read_claude_cached};
+
+    #[test]
+    fn counts_distinct_model_messages_with_cached_and_new_input() -> Result<()> {
+        let reply = parse(br#"{"type":"system","subtype":"init","session_id":"session-1"}
+{"type":"assistant","message":{"id":"msg-1","usage":{"input_tokens":2,"cache_read_input_tokens":9444,"cache_creation_input_tokens":16763}}}
+{"type":"assistant","message":{"id":"msg-1","usage":{"input_tokens":2,"cache_read_input_tokens":9444,"cache_creation_input_tokens":16763}}}
+{"type":"assistant","message":{"id":"synthetic","model":"<synthetic>","usage":{"input_tokens":0}}}
+{"type":"assistant","message":{"id":"msg-2","usage":{"input_tokens":2,"cache_read_input_tokens":17557,"cache_creation_input_tokens":8699}}}
+{"type":"result","result":"Done","num_turns":2,"usage":{"input_tokens":4,"cache_read_input_tokens":27001,"cache_creation_input_tokens":25462,"output_tokens":8}}
+"#)?;
+        assert_eq!(
+            reply.metrics,
+            CallMetrics {
+                context_start: Some(26209),
+                context_end: Some(26258),
+                steps: Some(2)
+            }
+        );
+        assert_eq!(reply.usage.input_tokens, 52467);
+        assert_eq!(reply.usage.cached_tokens, 27001);
+        Ok(())
+    }
 
     #[test]
     fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
@@ -173,7 +280,11 @@ mod tests {
             effort: Some(crate::adapter::Effort::Xhigh),
             ..Config::default()
         };
-        let cmd = Claude(config).headless_cmd(&room, Some("session"), "prompt");
+        let session = SessionRun {
+            resume: Some("session".into()),
+            ..SessionRun::default()
+        };
+        let cmd = Claude(config).headless_cmd(&room, &session, "prompt");
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "--add-dir",
@@ -202,8 +313,8 @@ mod tests {
 {"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.42}}
 {"type":"result","result":"Done","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":5}}
 "#;
-        for line in bytes.split(|byte| *byte == b'\n') {
-            cache_rate_event(&cache, line)?;
+        for event in json_lines(bytes) {
+            cache_rate_event(&cache, &event)?;
         }
         let reply = parse(bytes)?;
         assert_eq!(reply.session_id, "session-1");
@@ -211,7 +322,7 @@ mod tests {
         assert_eq!(
             reply.usage,
             Usage {
-                input_tokens: 10,
+                input_tokens: 14,
                 cached_tokens: 4,
                 output_tokens: 5
             }

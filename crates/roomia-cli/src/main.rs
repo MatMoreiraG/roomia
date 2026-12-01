@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config, Effort},
     adapters::{Agy, Claude, Codex, Local, OpenCode},
-    call_policy::{RoomPolicy, parse_duration},
+    call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
     quota::{read_agy, read_claude, read_codex},
     room::Room,
@@ -22,6 +22,7 @@ use roomia_core::{
 };
 
 mod calls;
+mod cost;
 mod handoff;
 mod mcp;
 mod statusline;
@@ -66,6 +67,16 @@ enum Action {
         timeout: Option<Duration>,
         #[arg(long)]
         background: bool,
+        /// Resume the latest session or the session of a specific job.
+        #[arg(long = "continue", num_args = 0..=1, default_missing_value = "true", value_name = "JOB|true|false")]
+        continuation: Option<Continue>,
+    },
+    /// Show recorded model usage in this room.
+    Cost {
+        #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+        since: Option<Duration>,
+        #[arg(long, value_enum, default_value = "job")]
+        by: cost::By,
     },
     Route {
         #[arg(allow_hyphen_values = true)]
@@ -245,6 +256,7 @@ fn main() -> Result<()> {
             estimate,
             timeout,
             background,
+            continuation,
         } => {
             let room = Room::open(room_path)?;
             let result = calls::call(
@@ -257,6 +269,7 @@ fn main() -> Result<()> {
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
                     timeout,
                     background: background.then_some(true),
+                    continuation,
                     ..Default::default()
                 },
             )?;
@@ -265,6 +278,9 @@ fn main() -> Result<()> {
             } else {
                 println!("{result}");
             }
+        }
+        Action::Cost { since, by } => {
+            print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
         }
         Action::Jobs => {
             println!("{}", Jobs::new(&Room::open(room_path)?).status(None)?);

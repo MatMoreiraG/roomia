@@ -69,6 +69,10 @@ struct Job {
     status: Status,
     pid: u32,
     session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    changes: Option<String>,
     error: Option<String>,
     #[serde(default)]
     birth: Option<u64>,
@@ -78,6 +82,39 @@ struct Job {
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
+}
+
+impl Job {
+    fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
+        Self {
+            id,
+            agent: agent.into(),
+            model: config.effective_model(agent),
+            effort: config.effort,
+            estimate: config.estimate,
+            timeout_seconds: Some(config.timeout.as_secs_f64()),
+            seen_at: None,
+            task: task.into(),
+            started: Utc::now(),
+            finished: None,
+            status: Status::Running,
+            pid,
+            session: None,
+            session_at: None,
+            changes: None,
+            error: None,
+            birth: process_birth(pid),
+            handoff: false,
+            plan: None,
+            result: None,
+        }
+    }
+}
+
+pub struct SessionJob {
+    pub id: String,
+    pub agent: String,
+    pub session: String,
 }
 
 #[derive(Deserialize)]
@@ -188,7 +225,12 @@ impl Jobs {
 
     fn ids(&self) -> Result<Vec<String>> {
         let mut ids = Vec::new();
-        for entry in fs::read_dir(&self.0)? {
+        let entries = match fs::read_dir(&self.0) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ids),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
             let path = entry?.path();
             if path
                 .extension()
@@ -264,6 +306,8 @@ impl Jobs {
             status: Status::Handoff,
             pid: 0,
             session: None,
+            session_at: None,
+            changes: None,
             error: None,
             birth: None,
             handoff: true,
@@ -285,9 +329,7 @@ impl Jobs {
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let _lock = self.lock()?;
-        let started = Utc::now();
-        let seed = RandomState::new().hash_one(started) as u32 % ID_SPACE;
-        let (id, log) = self.reserve_id(seed)?;
+        let (id, log) = self.reserve_id(job_seed())?;
         let mut command = Command::new(runner);
         command
             .arg("--room")
@@ -298,26 +340,8 @@ impl Jobs {
             .stderr(log);
         detach(&mut command)?;
         let mut child = command.spawn().context("could not start job runner")?;
-        let job = Job {
-            id,
-            agent: agent.into(),
-            model: config.effective_model(agent),
-            effort: config.effort,
-            estimate: config.estimate,
-            timeout_seconds: Some(config.timeout.as_secs_f64()),
-            seen_at: None,
-            task: task.into(),
-            started,
-            finished: None,
-            status: Status::Running,
-            pid: child.id(),
-            session: None,
-            error: None,
-            birth: process_birth(child.id()),
-            handoff: false,
-            plan: Some(plan),
-            result: None,
-        };
+        let mut job = Job::running(id, agent, config, task, child.id());
+        job.plan = Some(plan);
         let result = self.save(&job);
         if result.is_err() {
             let _ = child.kill();
@@ -348,10 +372,39 @@ impl Jobs {
         let log = OpenOptions::new()
             .append(true)
             .open(self.path(id, "log")?)?;
-        let run = with_output(log, || {
+        let run = with_output(id, log, true, || {
             check_cancelled()?;
             execute(&task, plan)
         });
+        self.finish(id, run.as_ref().map(Value::clone))
+    }
+
+    pub fn run_sync<T>(
+        &self,
+        agent: &str,
+        config: &Config,
+        task: &str,
+        execute: impl FnOnce(&str) -> Result<T>,
+        job_result: impl FnOnce(&T) -> Value,
+    ) -> Result<T> {
+        let (id, log) = {
+            let _lock = self.lock()?;
+            let (id, log) = self.reserve_id(job_seed())?;
+            self.save(&Job::running(
+                id.clone(),
+                agent,
+                config,
+                task,
+                process::id(),
+            ))?;
+            (id, log)
+        };
+        let run = with_output(&id, log, false, || execute(&id));
+        self.finish(&id, run.as_ref().map(job_result))?;
+        run
+    }
+
+    fn finish(&self, id: &str, run: Result<Value, &anyhow::Error>) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         if job.status != Status::Running {
@@ -369,7 +422,9 @@ impl Jobs {
                     .and_then(Value::as_str)
                     .context("missing job reply")?;
                 atomic_write(&self.path(id, "md")?, reply.as_bytes())?;
-                job.session = result["session_id"].as_str().map(str::to_owned);
+                if let Some(session) = result["session_id"].as_str() {
+                    job.session = Some(session.into());
+                }
                 if let Some(agent) = result["agent"].as_str() {
                     job.agent = agent.into();
                 }
@@ -390,10 +445,99 @@ impl Jobs {
         self.save(&job)
     }
 
+    pub fn session_job(&self, prefix: &str, agent: Option<&str>) -> Result<SessionJob> {
+        let job = self.read(&self.resolve(prefix)?)?;
+        if let Some(agent) = agent {
+            ensure!(
+                job.agent == agent,
+                "job {} belongs to {}, expected {agent}",
+                job.id,
+                job.agent
+            );
+        }
+        let session = job
+            .session
+            .with_context(|| format!("job {} has no session", job.id))?;
+        Ok(SessionJob {
+            id: job.id,
+            agent: job.agent,
+            session,
+        })
+    }
+
+    pub(crate) fn latest_session(&self, agent: &str) -> Result<Option<(DateTime<Utc>, String)>> {
+        let mut latest = None;
+        for id in self.ids()? {
+            let job = self.read(&id)?;
+            if job.agent == agent
+                && let Some(session) = job.session
+            {
+                let time = job.session_at.or(job.finished).unwrap_or(job.started);
+                if latest.as_ref().is_none_or(|(prev, _)| time > *prev) {
+                    latest = Some((time, session));
+                }
+            }
+        }
+        Ok(latest)
+    }
+
+    pub(crate) fn record_call(
+        &self,
+        id: &str,
+        session: &str,
+        reply: Option<&str>,
+        changes: Option<String>,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.session = Some(session.into());
+        job.session_at = Some(Utc::now());
+        if let Some(text) = reply {
+            atomic_write(&self.path(id, "md")?, text.as_bytes())?;
+        }
+        job.changes = changes;
+        self.save(&job)
+    }
+
+    pub(crate) fn previous_task(&self, id: &str, agent: &str, session: &str) -> Result<String> {
+        let job = self.read(id)?;
+        let same_session = job.agent == agent && job.session.as_deref() == Some(session);
+        let reply = if same_session {
+            match fs::read_to_string(self.path(id, "md")?) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let short = |value: &str| {
+            let mut chars = value.chars();
+            let mut excerpt: String = chars.by_ref().take(1_500).collect();
+            if chars.next().is_some() {
+                excerpt.push('…');
+            }
+            excerpt
+        };
+        let mut text = format!(
+            "Previous task\n{}\n\nPrevious final reply\n{}",
+            short(&job.task),
+            short(reply.as_deref().unwrap_or("No final reply was recorded."))
+        );
+        if same_session && let Some(changes) = job.changes {
+            text.push_str(&format!("\n\nWorkspace changes\n{}", short(&changes)));
+        }
+        Ok(text)
+    }
+
     pub fn attempt(&self, id: &str, agent: &str, config: &Config) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status == Status::Running, "job cancelled");
+        if job.agent != agent {
+            job.session = None;
+            job.session_at = None;
+        }
         job.agent = agent.into();
         job.model = config.effective_model(agent);
         job.effort = config.effort;
@@ -491,6 +635,7 @@ impl Jobs {
         self.refresh(&mut job)?;
         ensure!(job.status.pending(), "job {id} is no longer running");
         if job.status == Status::Running {
+            ensure!(job.plan.is_some(), "only background jobs can be cancelled");
             interrupt(&job)?;
         }
         job.status = Status::Failed;
@@ -655,11 +800,25 @@ fn progress(path: &Path, completed_reply: Option<&Path>) -> Result<Value> {
 }
 
 thread_local! {
-    static OUTPUT: RefCell<Option<File>> = const { RefCell::new(None) };
+    static OUTPUT: RefCell<Option<JobOutput>> = const { RefCell::new(None) };
 }
 
-fn with_output<T>(log: File, run: impl FnOnce() -> T) -> T {
-    OUTPUT.set(Some(log));
+struct JobOutput {
+    id: String,
+    log: File,
+    cancellable: bool,
+}
+
+fn job_seed() -> u32 {
+    RandomState::new().hash_one(Utc::now()) as u32 % ID_SPACE
+}
+
+fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> T) -> T {
+    OUTPUT.set(Some(JobOutput {
+        id: id.into(),
+        log,
+        cancellable,
+    }));
     let result = run();
     OUTPUT.set(None);
     result
@@ -669,10 +828,18 @@ pub(crate) fn active() -> bool {
     OUTPUT.with_borrow(Option::is_some)
 }
 
+pub(crate) fn current_id() -> Option<String> {
+    OUTPUT.with_borrow(|current| current.as_ref().map(|job| job.id.clone()))
+}
+
+pub(crate) fn cancellable() -> bool {
+    OUTPUT.with_borrow(|current| current.as_ref().is_some_and(|job| job.cancellable))
+}
+
 pub(crate) fn output(bytes: &[u8]) -> Result<()> {
     OUTPUT.with_borrow_mut(|output| {
         if let Some(file) = output {
-            file.write_all(bytes)?;
+            file.log.write_all(bytes)?;
         }
         Ok(())
     })

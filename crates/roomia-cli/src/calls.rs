@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
     adapter::{Config, Effort},
-    call_policy::{Mode, RoomPolicy},
+    call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs},
     room::Room,
     route::{Settings, Tier, infer_tier},
@@ -21,6 +21,7 @@ pub struct Options {
     pub background: Option<bool>,
     pub tier: Option<Tier>,
     pub mcp: bool,
+    pub continuation: Option<Continue>,
 }
 
 struct Attempt {
@@ -38,6 +39,7 @@ impl Attempt {
             "estimate": self.config.estimate,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
+            "sessions": self.config.sessions,
         })
     }
 
@@ -61,6 +63,11 @@ impl Attempt {
                 effort: serde_json::from_value(value["effort"].clone())?,
                 estimate: value["estimate"].as_f64(),
                 timeout: Duration::new(seconds, nanos as u32),
+                sessions: value
+                    .get("sessions")
+                    .map(|options| serde_json::from_value(options.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 ..Config::default()
             },
         })
@@ -86,12 +93,17 @@ pub fn config(
         .clone()
         .or_else(|| settings.model(agent.name()).map(str::to_owned));
     let (timeout, mode) = settings.call_limits(agent.name(), policy);
+    let mut sessions = settings.call_sessions(agent.name(), policy);
+    if let Some(continuation) = &options.continuation {
+        sessions.continuation = continuation.clone();
+    }
     let config = Config {
         model,
         args: settings.args(agent.name()).to_vec(),
         effort: options.effort.or_else(|| settings.effort(agent.name())),
         estimate: options.estimate,
         timeout: options.timeout.unwrap_or(timeout),
+        sessions,
         ..Config::default()
     };
     let mode = match options.background {
@@ -102,11 +114,16 @@ pub fn config(
     (config, mode)
 }
 
-pub fn call(room: &Room, name: &str, task: &str, options: Options) -> Result<Value> {
+pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result<Value> {
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
-    let auto = name == "auto";
-    let agents = if auto {
+    let jobs = Jobs::new(room);
+    let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
+    let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
+        let job = jobs.session_job(id, (name != "auto").then_some(name))?;
+        *id = job.id;
+        vec![Agent::parse(&job.agent)?]
+    } else if auto {
         let tier = options.tier.unwrap_or_else(|| infer_tier(task));
         let count = if options.mcp && tier == Tier::Junior {
             2
@@ -146,9 +163,15 @@ pub fn call(room: &Room, name: &str, task: &str, options: Options) -> Result<Val
             "mcp": options.mcp,
             "auto": auto,
         });
-        Jobs::new(room).start(room, first.agent.name(), &first.config, task, plan)
+        jobs.start(room, first.agent.name(), &first.config, task, plan)
     } else {
-        execute(room, task, attempts, options.mcp, auto, None)
+        jobs.run_sync(
+            first.agent.name(),
+            &first.config.clone(),
+            task,
+            |id| execute(room, task, attempts, options.mcp, auto, false, id),
+            Value::clone,
+        )
     }
 }
 
@@ -166,7 +189,8 @@ pub fn run_job(room: &Room, id: &str) -> Result<()> {
             attempts,
             plan["mcp"] == true,
             plan["auto"] == true,
-            Some(id),
+            true,
+            id,
         )
     })
 }
@@ -177,7 +201,8 @@ fn execute(
     attempts: Vec<Attempt>,
     mcp: bool,
     auto: bool,
-    id: Option<&str>,
+    background: bool,
+    id: &str,
 ) -> Result<Value> {
     let prompt = if mcp {
         format!(
@@ -193,20 +218,18 @@ fn execute(
     let mut attempts = attempts.into_iter().peekable();
     while let Some(Attempt { agent, config }) = attempts.next() {
         let name = agent.name();
-        let model = config.effective_model(name);
-        let effort = config.effort;
-        if let Some(id) = id {
+        if background {
             jobs::check_cancelled()?;
-            Jobs::new(room).attempt(id, name, &config)?;
         }
-        let turn = match agent.adapter(config).call(room, &prompt) {
+        Jobs::new(room).attempt(id, name, &config)?;
+        let turn = match agent.adapter(config.clone()).call(room, &prompt) {
             Ok(turn) => turn,
             Err(error) => {
                 let failure = format!("{name}: {error:#}");
-                if (mcp && auto) || id.is_some() {
+                if (mcp && auto) || background {
                     room.append_minutes(&format!("{name} failed: {first_line}"), &failure)?;
                 }
-                if id.is_some() {
+                if background {
                     jobs::check_cancelled()?;
                 }
                 if attempts.peek().is_none() {
@@ -220,21 +243,13 @@ fn execute(
                 continue;
             }
         };
-        if mcp || id.is_some() {
+        if mcp || background {
             let summary: String = turn.text.chars().take(200).collect();
             room.append_minutes(&format!("{name} did: {first_line}"), &summary)?;
         }
-        return Ok(json!({
-            "agent": name,
-            "model": model,
-            "effort": effort,
-            "text": turn.text,
-            "session_id": turn.session_id,
-            "input_tokens": turn.usage.input_tokens,
-            "cached_tokens": turn.usage.cached_tokens,
-            "output_tokens": turn.usage.output_tokens,
-            "seconds": turn.seconds,
-        }));
+        let mut result = turn.result(name, &config);
+        result["id"] = id.into();
+        return Ok(result);
     }
     anyhow::bail!("no job attempts")
 }
@@ -242,7 +257,7 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roomia_core::call_policy::parse_duration;
+    use roomia_core::call_policy::{OnMaxContext, SessionOptions, parse_duration};
     use std::fs;
 
     #[test]
@@ -271,6 +286,62 @@ mod tests {
         let decoded = Attempt::from_json(&attempt.to_json())?;
         assert_eq!(decoded.config.args, ["--search"]);
         assert_eq!(decoded.config.effort, Some(Effort::Max));
+        Ok(())
+    }
+
+    #[test]
+    fn resolves_session_settings_and_preserves_them_in_the_job_plan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = RoomPolicy::load(dir.path())?;
+        assert_eq!(room.sessions, SessionOptions::default());
+        fs::write(
+            dir.path().join("room.toml"),
+            "[calls]\nsession = 'continue'\nmax_context = 95000\non_max_context = 'compact'\n",
+        )?;
+        fs::write(
+            dir.path().join("routing.toml"),
+            "[codex]\nsession = 'fresh'\nmax_context = 0\non_max_context = 'fresh_summary'\n[claude]\nmax_context = 125000\n",
+        )?;
+        let settings = Settings::load(dir.path())?;
+        let room = RoomPolicy::load(dir.path())?;
+        let options = Options::default();
+        let session = |agent| config(agent, &options, &settings, &room).0.sessions;
+        assert_eq!(session(Agent::Agy), room.sessions);
+        assert_eq!(
+            session(Agent::Claude),
+            SessionOptions {
+                continuation: Continue::Latest(true),
+                max_context: 125_000,
+                on_max_context: OnMaxContext::Compact,
+            }
+        );
+        assert_eq!(
+            session(Agent::Codex),
+            SessionOptions {
+                continuation: Continue::Latest(false),
+                max_context: 0,
+                on_max_context: OnMaxContext::FreshSummary,
+            }
+        );
+        let (config, _) = config(
+            Agent::Codex,
+            &Options {
+                continuation: Some(Continue::Latest(true)),
+                ..Options::default()
+            },
+            &settings,
+            &room,
+        );
+        let attempt = Attempt {
+            agent: Agent::Codex,
+            config,
+        };
+        let restored = Attempt::from_json(&attempt.to_json())?;
+        assert_eq!(
+            restored.config.sessions.continuation,
+            Continue::Latest(true)
+        );
+        assert_eq!(restored.config.sessions, attempt.config.sessions);
         Ok(())
     }
 

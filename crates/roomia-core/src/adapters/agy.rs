@@ -37,8 +37,13 @@ impl Adapter for Agy {
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let cmd = self.headless_cmd(room, session, prompt);
-            let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
+            let cmd = self.headless_cmd(room, session.resume.as_deref(), prompt);
+            let output = spawn(cmd, self.0.timeout, |line| {
+                if let Ok(event) = serde_json::from_slice(line) {
+                    session.observe(&event, "conversation_id");
+                }
+                Ok(())
+            })?;
             let now = Utc::now();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -185,9 +190,10 @@ mod tests {
 
     #[test]
     fn parses_reply_and_quota_error() -> Result<()> {
-        let reply = parse(br#"{"conversation_id":"chat-1","status":"SUCCESS","response":"Done","usage":{"input_tokens":14,"cache_read_tokens":3,"output_tokens":8}}"#)?;
+        let reply = parse(br#"{"conversation_id":"chat-1","status":"SUCCESS","response":"Done","num_turns":2,"usage":{"input_tokens":14,"cache_read_tokens":3,"output_tokens":8}}"#)?;
         assert_eq!(reply.session_id, "chat-1");
         assert_eq!(reply.text, "Done");
+        assert_eq!(reply.metrics, Default::default());
         assert_eq!(
             reply.usage,
             Usage {

@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     env,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Read},
@@ -14,13 +15,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
-    call_policy::DEFAULT_TIMEOUT,
-    jobs,
+    call_policy::{Continue, DEFAULT_TIMEOUT, OnMaxContext, SessionOptions},
+    jobs::{self, Jobs},
     quota::Quota,
     room::{CostEntry, Room, atomic_write},
+    workspace_diff::WorkspaceDiff,
 };
 
 pub trait Adapter {
@@ -30,11 +32,50 @@ pub trait Adapter {
     fn quota(&self, room: &Room) -> Quota;
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
+}
+
+impl Usage {
+    pub(crate) fn add(&mut self, usage: Self) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(usage.cached_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+    }
+
+    pub(crate) fn since(self, previous: Self) -> Self {
+        if self.input_tokens < previous.input_tokens {
+            return self;
+        }
+        Self {
+            input_tokens: self.input_tokens - previous.input_tokens,
+            cached_tokens: self.cached_tokens.saturating_sub(previous.cached_tokens),
+            output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CallMetrics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_start: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_end: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
+}
+
+impl CallMetrics {
+    pub(crate) fn request(&mut self, input_tokens: Option<u64>) {
+        if self.steps.is_none() {
+            self.context_start = input_tokens;
+        }
+        self.context_end = input_tokens;
+        *self.steps.get_or_insert(0) += 1;
+    }
 }
 
 #[derive(Debug)]
@@ -43,6 +84,30 @@ pub struct Turn {
     pub text: String,
     pub usage: Usage,
     pub seconds: f64,
+    pub metrics: CallMetrics,
+    pub(crate) session_totals: Option<Usage>,
+}
+
+impl Turn {
+    pub fn result(&self, agent: &str, config: &Config) -> Value {
+        let mut result = json!({
+            "agent": agent,
+            "model": config.effective_model(agent),
+            "effort": config.effort,
+            "text": self.text,
+            "session_id": self.session_id,
+            "input_tokens": self.usage.input_tokens,
+            "cached_tokens": self.usage.cached_tokens,
+            "output_tokens": self.usage.output_tokens,
+            "seconds": self.seconds,
+        });
+        if let (Some(result), Value::Object(metrics)) =
+            (result.as_object_mut(), json!(self.metrics))
+        {
+            result.extend(metrics);
+        }
+        result
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -91,6 +156,7 @@ pub struct Config {
     pub estimate: Option<f64>,
     pub timeout: Duration,
     pub local_ctl: PathBuf,
+    pub sessions: SessionOptions,
 }
 
 impl Default for Config {
@@ -105,6 +171,7 @@ impl Default for Config {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
             timeout: DEFAULT_TIMEOUT,
+            sessions: SessionOptions::default(),
         }
     }
 }
@@ -136,19 +203,52 @@ impl Config {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SessionRun {
+    pub resume: Option<String>,
+    pub compact: Option<u64>,
+    pub(crate) observed: Option<String>,
+    pub(crate) measured: Option<MeasuredUsage>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MeasuredUsage {
+    pub usage: Usage,
+    pub totals: Option<Usage>,
+    pub metrics: CallMetrics,
+}
+
+impl SessionRun {
+    pub(crate) fn observe(&mut self, event: &Value, key: &str) {
+        if let Some(id) = event[key].as_str().filter(|id| !id.is_empty()) {
+            self.observed = Some(id.into());
+        }
+    }
+}
+
 pub(crate) fn call(
     agent: &str,
     room: &Room,
     config: &Config,
     prompt: &str,
-    run: impl FnOnce(Option<&str>, &str) -> Result<Turn>,
+    run: impl FnOnce(&mut SessionRun, &str) -> Result<Turn>,
 ) -> Result<Turn> {
+    let jobs = Jobs::new(room);
+    let Some(job) = jobs::current_id() else {
+        return jobs.run_sync(
+            agent,
+            config,
+            prompt,
+            |_| call(agent, room, config, prompt, run),
+            |turn| turn.result(agent, config),
+        );
+    };
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .open(room.path().join(format!(".{agent}.lock")))?;
-    if jobs::active() {
+    if jobs::cancellable() {
         loop {
             jobs::check_cancelled()?;
             match lock.try_lock() {
@@ -160,52 +260,163 @@ pub(crate) fn call(
     } else {
         lock.lock()?;
     }
-    if jobs::active() {
+    if jobs::cancellable() {
         jobs::check_cancelled()?;
     }
-    let session = room.read_session(agent)?;
+    let options = &config.sessions;
+    let costs = if options.continuation == Continue::Latest(false) {
+        Vec::new()
+    } else {
+        room.costs()?
+    };
+    let resume = match &options.continuation {
+        Continue::Latest(false) => None,
+        Continue::Latest(true) => {
+            let last_cost = costs
+                .iter()
+                .rev()
+                .find(|entry| entry.agent == agent)
+                .map(|entry| (entry.time, entry.session.clone()));
+            jobs.latest_session(agent)?
+                .into_iter()
+                .chain(last_cost)
+                .max()
+                .map(|(_, id)| id)
+        }
+        Continue::Job(id) => Some(jobs.session_job(id, Some(agent))?.session),
+    };
+    let previous = || {
+        costs.iter().rev().filter(|entry| {
+            entry.agent == agent && resume.as_deref() == Some(entry.session.as_str())
+        })
+    };
+    let mut note = (agent == "opencode" && config.effort.is_some() && config.model.is_none())
+        .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
+    let mut session = SessionRun::default();
+    let mut prompt = workspace_prompt(room, prompt);
+    if options.max_context > 0
+        && previous()
+            .find_map(|entry| entry.metrics.context_end)
+            .is_some_and(|size| size > options.max_context)
+    {
+        if options.on_max_context == OnMaxContext::Compact {
+            if agent == "codex"
+                || agent == "claude"
+                    && crate::adapters::claude::supports_compact(room, options.max_context)
+            {
+                session.compact = Some(options.max_context);
+            } else {
+                let message = "Requested CLI compaction is unavailable at this limit. Started a fresh session with a summary.";
+                note =
+                    Some(note.map_or_else(|| message.into(), |note| format!("{note} {message}")));
+            }
+        }
+        if session.compact.is_none() {
+            if let Some((id, previous_session)) =
+                previous().find_map(|entry| Some((entry.job.as_deref()?, entry.session.as_str())))
+            {
+                let summary = jobs.previous_task(id, agent, previous_session)?;
+                prompt = format!("{summary}\n\nCurrent task\n{prompt}").into();
+            }
+        } else {
+            session.resume.clone_from(&resume);
+        }
+    } else {
+        session.resume.clone_from(&resume);
+    }
     let marker = room.path().join(format!(".{agent}.interrupted"));
-    let had_interruption = marker.try_exists()?;
-    let prompt = workspace_prompt(room, prompt);
+    let mut interrupted: BTreeSet<String> = match fs::read(&marker) {
+        Ok(bytes) if bytes.is_empty() => BTreeSet::new(),
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let had_interruption = session
+        .resume
+        .as_ref()
+        .is_some_and(|id| interrupted.contains(id));
     let prompt = if had_interruption {
         format!("Your previous request was cancelled before it finished; ignore it unless this message repeats it.\n{prompt}").into()
     } else {
         prompt
     };
+    let workspace = WorkspaceDiff::capture(&room.workspace());
     let started = Instant::now();
-    let result = run(session.as_deref(), &prompt);
-    let cancelled = if jobs::active() {
+    let mut result = run(&mut session, &prompt);
+    let seconds = started.elapsed().as_secs_f64();
+    let cancelled = if jobs::cancellable() {
         jobs::check_cancelled()
     } else {
         Ok(())
     };
-    if cancelled.is_err()
-        || result
-            .as_ref()
-            .is_err_and(|error| error.is::<CallTimeout>())
-    {
-        atomic_write(&marker, b"")?;
-    } else if had_interruption {
-        fs::remove_file(&marker)?;
+    let measurement = if let Ok(turn) = &mut result {
+        turn.seconds = seconds;
+        if let Some(totals) = turn.session_totals {
+            let baseline = previous().find_map(|entry| {
+                entry
+                    .session_totals
+                    .or_else(|| entry.job.is_none().then(|| entry.usage()))
+            });
+            if let Some(measured) = session
+                .measured
+                .filter(|sample| sample.totals == Some(totals))
+            {
+                turn.usage = measured.usage;
+            } else if session.resume.as_deref() == Some(turn.session_id.as_str())
+                && let Some(baseline) = baseline
+            {
+                turn.usage = totals.since(baseline);
+            }
+        }
+        Some(MeasuredUsage {
+            usage: turn.usage,
+            totals: turn.session_totals,
+            metrics: turn.metrics,
+        })
+    } else {
+        session.measured
+    };
+    let session_id = result
+        .as_ref()
+        .ok()
+        .map(|turn| turn.session_id.as_str())
+        .or(session.observed.as_deref())
+        .or(session.resume.as_deref());
+    if let Some(id) = session_id {
+        let changed =
+            if cancelled.is_err() || result.as_ref().is_err_and(|err| err.is::<CallTimeout>()) {
+                interrupted.insert(id.to_owned())
+            } else {
+                result.is_ok() && had_interruption && interrupted.remove(id)
+            };
+        if changed {
+            atomic_write(&marker, &serde_json::to_vec(&interrupted)?)?;
+        }
+        let reply = result.as_ref().ok().map(|turn| turn.text.as_str());
+        jobs.record_call(&job, id, reply, workspace.and_then(WorkspaceDiff::changes))?;
+        if result.is_ok() || session.observed.is_some() {
+            room.set_session(agent, id)?;
+        }
+        if let Some(measurement) = measurement {
+            room.log_cost(CostEntry {
+                time: Utc::now(),
+                agent: agent.into(),
+                model: config.effective_model(agent),
+                effort: config.effort,
+                note,
+                input_tokens: measurement.usage.input_tokens,
+                cached_tokens: measurement.usage.cached_tokens,
+                output_tokens: measurement.usage.output_tokens,
+                seconds,
+                session: id.into(),
+                job: Some(job),
+                metrics: measurement.metrics,
+                session_totals: measurement.totals,
+            })?;
+        }
     }
     cancelled?;
-    let mut turn = result?;
-    turn.seconds = started.elapsed().as_secs_f64();
-    room.set_session(agent, &turn.session_id)?;
-    room.log_cost(CostEntry {
-        time: Utc::now(),
-        agent: agent.into(),
-        model: config.effective_model(agent),
-        effort: config.effort,
-        note: (agent == "opencode" && config.effort.is_some() && config.model.is_none())
-            .then(|| "Effort ignored: OpenCode needs a model to select a variant.".into()),
-        input_tokens: turn.usage.input_tokens,
-        cached_tokens: turn.usage.cached_tokens,
-        output_tokens: turn.usage.output_tokens,
-        seconds: turn.seconds,
-        session: turn.session_id.clone(),
-    })?;
-    Ok(turn)
+    result
 }
 
 pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
@@ -223,6 +434,8 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         text: text.context("CLI did not return a reply")?.into(),
         usage,
         seconds: 0.0,
+        metrics: CallMetrics::default(),
+        session_totals: None,
     })
 }
 
@@ -265,7 +478,7 @@ impl Output {
             &self.stdout
         };
         let text = String::from_utf8_lossy(source);
-        let background = jobs::active();
+        let background = jobs::cancellable();
         let lines: Vec<&str> = text
             .lines()
             .filter(|line| {
@@ -323,7 +536,7 @@ pub(crate) fn spawn_checked(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    if jobs::active() {
+    if jobs::cancellable() {
         jobs::check_cancelled()?;
     }
     let mut child = cmd.spawn().context("could not start CLI")?;
@@ -381,7 +594,7 @@ pub(crate) fn spawn_checked(
         let mut stderr_done = false;
         let log_output = jobs::active();
         while started.elapsed() < timeout {
-            if log_output {
+            if jobs::cancellable() {
                 jobs::check_cancelled()?;
             }
             check()?;

@@ -1,8 +1,73 @@
 use std::{fs, io, path::Path, str::FromStr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnMaxContext {
+    #[default]
+    FreshSummary,
+    Compact,
+}
+
+impl FromStr for OnMaxContext {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "fresh_summary" => Ok(Self::FreshSummary),
+            "compact" => Ok(Self::Compact),
+            _ => bail!("on_max_context must be fresh_summary or compact"),
+        }
+    }
+}
+
+pub(crate) fn parse_session(value: &str) -> Result<bool> {
+    match quoted(value)?.as_str() {
+        "fresh" => Ok(false),
+        "continue" => Ok(true),
+        _ => bail!("session must be fresh or continue"),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Continue {
+    Latest(bool),
+    Job(String),
+}
+
+impl FromStr for Continue {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Ok(match value {
+            "true" => Self::Latest(true),
+            "false" => Self::Latest(false),
+            id => Self::Job(id.into()),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOptions {
+    pub continuation: Continue,
+    pub max_context: u64,
+    pub on_max_context: OnMaxContext,
+}
+
+impl Default for SessionOptions {
+    fn default() -> Self {
+        Self {
+            continuation: Continue::Latest(false),
+            max_context: 120_000,
+            on_max_context: OnMaxContext::FreshSummary,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -29,6 +94,9 @@ impl FromStr for Mode {
 pub(crate) struct Overrides {
     pub timeout: Option<Duration>,
     pub mode: Option<Mode>,
+    pub resume: Option<bool>,
+    pub max_context: Option<u64>,
+    pub on_max_context: Option<OnMaxContext>,
 }
 
 pub struct RoomPolicy {
@@ -36,6 +104,7 @@ pub struct RoomPolicy {
     pub mode: Mode,
     pub sync_limit: Duration,
     pub max_block: Option<Duration>,
+    pub sessions: SessionOptions,
 }
 
 impl Default for RoomPolicy {
@@ -45,6 +114,7 @@ impl Default for RoomPolicy {
             mode: Mode::Sync,
             sync_limit: Duration::from_secs(300),
             max_block: None,
+            sessions: SessionOptions::default(),
         }
     }
 }
@@ -76,6 +146,13 @@ impl RoomPolicy {
                 ("calls", "mode") => policy.mode = quoted(value)?.parse()?,
                 ("calls", "timeout") => policy.timeout = parse_duration(&quoted(value)?)?,
                 ("calls", "sync_limit") => policy.sync_limit = parse_duration(&quoted(value)?)?,
+                ("calls", "session") => {
+                    policy.sessions.continuation = Continue::Latest(parse_session(value)?);
+                }
+                ("calls", "max_context") => policy.sessions.max_context = value.trim().parse()?,
+                ("calls", "on_max_context") => {
+                    policy.sessions.on_max_context = quoted(value)?.parse()?;
+                }
                 ("mcp", "max_block") => policy.max_block = Some(parse_duration(&quoted(value)?)?),
                 _ => bail!("unknown setting {section}.{}", key.trim()),
             }

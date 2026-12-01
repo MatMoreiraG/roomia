@@ -1,12 +1,21 @@
-use std::process::Command;
+use std::{
+    env,
+    fs::File,
+    io::{BufRead, BufReader, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 
 use crate::{
-    adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, tokens, turn},
-    quota::{Quota, read_codex},
+    adapter::{
+        self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
+        json_lines, spawn, tokens, turn,
+    },
+    quota::{Quota, read_codex, rollouts},
     room::Room,
 };
 
@@ -14,7 +23,7 @@ use crate::{
 pub struct Codex(pub Config);
 
 impl Codex {
-    fn headless_cmd(&self, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+    fn headless_cmd(&self, room: &Room, session: &SessionRun, prompt: &str) -> Command {
         let mut cmd = command(self.name(), &room.workspace());
         cmd.args(["exec", "--sandbox", "workspace-write"]);
         cmd.arg("--cd").arg(room.workspace());
@@ -36,7 +45,10 @@ impl Codex {
                 &format!("model_reasoning_effort=\"{}\"", effort.name()),
             ]);
         }
-        if let Some(id) = session {
+        if let Some(limit) = session.compact {
+            cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
+        }
+        if let Some(id) = &session.resume {
             cmd.args(["resume", id]);
         }
         cmd.args(["--", prompt]);
@@ -51,15 +63,61 @@ impl Adapter for Codex {
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
+            let sessions = env::var_os("CODEX_HOME")
+                .map_or_else(|| self.0.home.join(".codex"), PathBuf::from)
+                .join("sessions");
+            let before = session.resume.as_deref().and_then(|id| {
+                let path = rollout(&sessions, id)?;
+                let offset = path.metadata().ok()?.len();
+                Some((path, offset))
+            });
             let cmd = self.headless_cmd(room, session, prompt);
-            let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
-            if !output.status.success()
-                && let Some(message) = failure(&output.stdout)
+            let mut requests = Requests::default();
+            let output = spawn(cmd, self.0.timeout, |line| {
+                if let Ok(event) = serde_json::from_slice(line) {
+                    session.observe(&event, "thread_id");
+                    requests.observe(&event);
+                }
+                Ok(())
+            });
+            let parsed = output.and_then(|output| {
+                if !output.status.success()
+                    && let Some(message) = failure(&output.stdout)
+                {
+                    anyhow::bail!("Codex reported a failed turn: {message}");
+                }
+                output.ensure_success("Codex")?;
+                parse(&output.stdout)
+            });
+            let streamed = parsed
+                .as_ref()
+                .map_or(requests.metrics, |reply| reply.metrics);
+            let id = session.observed.as_deref().or(session.resume.as_deref());
+            let mut fallback = Requests::default();
+            if (parsed.is_err()
+                || streamed.context_start.is_none()
+                || streamed.context_end.is_none()
+                || streamed.steps.is_none())
+                && let Some(path) = id.and_then(|id| rollout(&sessions, id))
             {
-                anyhow::bail!("Codex reported a failed turn: {message}");
+                let offset = before
+                    .filter(|(old, _)| old == &path)
+                    .map_or(0, |(_, len)| len);
+                fallback = rollout_requests(&path, offset);
             }
-            output.ensure_success("Codex")?;
-            parse(&output.stdout)
+            session.measured = fallback.measurement().or_else(|| requests.measurement());
+            let mut reply = parsed?;
+            let metrics = &mut reply.metrics;
+            metrics.context_start = metrics.context_start.or(fallback.metrics.context_start);
+            metrics.context_end = metrics.context_end.or(fallback.metrics.context_end);
+            metrics.steps = metrics.steps.or(fallback.metrics.steps);
+            if reply.session_totals.is_none()
+                && let Some(measured) = session.measured
+            {
+                reply.session_totals = measured.totals;
+                reply.usage = measured.usage;
+            }
+            Ok(reply)
         })
     }
 
@@ -94,8 +152,11 @@ pub(crate) fn event_text(event: &Value) -> Option<&str> {
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut text = None;
-    let mut usage = Usage::default();
+    let mut totals = None;
+    let mut reported = CallMetrics::default();
+    let mut requests = Requests::default();
     for event in json_lines(bytes) {
+        requests.observe(&event);
         match event["type"].as_str() {
             Some("thread.started") => session = event["thread_id"].as_str().map(str::to_owned),
             Some("item.completed") if event["item"]["type"] == "agent_message" => {
@@ -103,22 +164,169 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
             }
             Some("turn.completed") => {
                 let counts: &Value = &event["usage"];
-                usage = Usage {
-                    input_tokens: tokens(counts, "input_tokens"),
-                    cached_tokens: tokens(counts, "cached_input_tokens"),
-                    output_tokens: tokens(counts, "output_tokens"),
+                totals = counts["input_tokens"].is_u64().then(|| usage(counts));
+                let metric = |key: &str| event[key].as_u64().or_else(|| counts[key].as_u64());
+                reported = CallMetrics {
+                    context_start: metric("context_start"),
+                    context_end: metric("context_end"),
+                    steps: metric("steps"),
                 };
             }
             Some("turn.failed") => anyhow::bail!("Codex reported a failed turn"),
             _ => {}
         }
     }
-    turn(session.as_deref(), text.as_deref(), usage)
+    let mut reply = turn(
+        session.as_deref(),
+        text.as_deref(),
+        totals.unwrap_or_default(),
+    )?;
+    reply.session_totals = totals;
+    reply.metrics = CallMetrics {
+        context_start: reported.context_start.or(requests.metrics.context_start),
+        context_end: reported.context_end.or(requests.metrics.context_end),
+        steps: reported.steps.or(requests.metrics.steps),
+    };
+    Ok(reply)
+}
+
+fn usage(counts: &Value) -> Usage {
+    Usage {
+        input_tokens: tokens(counts, "input_tokens"),
+        cached_tokens: tokens(counts, "cached_input_tokens"),
+        output_tokens: tokens(counts, "output_tokens"),
+    }
+}
+
+fn rollout(root: &Path, id: &str) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    rollouts(root, &mut files);
+    let suffix = format!("-{id}.jsonl");
+    files
+        .into_iter()
+        .filter(|(_, path)| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+        })
+        .max()
+        .map(|(_, path)| path)
+}
+
+fn rollout_requests(path: &Path, offset: u64) -> Requests {
+    let mut requests = Requests::default();
+    if let Ok(mut file) = File::open(path)
+        && file.seek(SeekFrom::Start(offset)).is_ok()
+    {
+        for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
+            if let Ok(event) = serde_json::from_slice(&line) {
+                requests.observe(&event);
+            }
+        }
+    }
+    requests
+}
+
+#[derive(Default)]
+struct Requests {
+    last_total: Option<Usage>,
+    metrics: CallMetrics,
+    usage: Usage,
+}
+
+impl Requests {
+    fn observe(&mut self, event: &Value) {
+        let event = if event["type"] == "event_msg" {
+            &event["payload"]
+        } else {
+            event
+        };
+        if event["type"] == "model.request.completed" {
+            self.metrics
+                .request(event["usage"]["input_tokens"].as_u64());
+            self.usage.add(usage(&event["usage"]));
+        }
+        if event["type"] != "token_count" {
+            return;
+        }
+        let info = event.get("info").unwrap_or(event);
+        let Some(input) = info["last_token_usage"]["input_tokens"].as_u64() else {
+            return;
+        };
+        let total = &info["total_token_usage"];
+        if total["input_tokens"].is_u64() {
+            let total = usage(total);
+            if self.last_total.replace(total) == Some(total) {
+                return;
+            }
+        }
+        self.metrics.request(Some(input));
+        self.usage.add(usage(&info["last_token_usage"]));
+    }
+
+    fn measurement(&self) -> Option<MeasuredUsage> {
+        self.metrics.steps?;
+        if self.last_total.is_some_and(|total| {
+            self.usage.input_tokens > total.input_tokens
+                || self.usage.cached_tokens > total.cached_tokens
+                || self.usage.output_tokens > total.output_tokens
+        }) {
+            return None;
+        }
+        Some(MeasuredUsage {
+            usage: self.usage,
+            totals: self.last_total,
+            metrics: self.metrics,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Write};
+
+    #[test]
+    fn counts_requests_from_events_and_new_rollout_records() -> Result<()> {
+        let bytes = br#"{"type":"thread.started","thread_id":"test-thread"}
+{"type":"model.request.completed","usage":{"input_tokens":24}}
+{"type":"model.request.completed","usage":{"input_tokens":31}}
+{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}
+{"type":"turn.completed","usage":{"input_tokens":55,"cached_input_tokens":0,"output_tokens":4}}
+"#;
+        assert_eq!(
+            parse(bytes)?.metrics,
+            CallMetrics {
+                context_start: Some(24),
+                context_end: Some(31),
+                steps: Some(2)
+            }
+        );
+        let dir = tempfile::tempdir()?;
+        let date = dir.path().join("2026/12/01");
+        fs::create_dir_all(&date)?;
+        let path = date.join("rollout-date-test-thread.jsonl");
+        fs::write(&path, br#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900},"last_token_usage":{"input_tokens":900}}}}
+"#)?;
+        let offset = path.metadata()?.len();
+        fs::OpenOptions::new().append(true).open(&path)?.write_all(br#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"token_count","info":null}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000},"last_token_usage":{"input_tokens":100}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000},"last_token_usage":{"input_tokens":100}}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1130},"last_token_usage":{"input_tokens":130}}}}
+{"type":"event_msg","payload":{"type":"task_complete"}}
+"#)?;
+        assert_eq!(rollout(dir.path(), "test-thread"), Some(path.clone()));
+        assert_eq!(
+            rollout_requests(&path, offset).metrics,
+            CallMetrics {
+                context_start: Some(100),
+                context_end: Some(130),
+                steps: Some(2)
+            }
+        );
+        Ok(())
+    }
 
     #[test]
     fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
@@ -130,7 +338,11 @@ mod tests {
             effort: Some(crate::adapter::Effort::Xhigh),
             ..Config::default()
         };
-        let cmd = Codex(config).headless_cmd(&room, Some("session"), "prompt");
+        let session = SessionRun {
+            resume: Some("session".into()),
+            ..SessionRun::default()
+        };
+        let cmd = Codex(config).headless_cmd(&room, &session, "prompt");
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "-c",

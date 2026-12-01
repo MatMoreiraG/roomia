@@ -11,7 +11,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
 use crate::{
-    adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn_checked, turn},
+    adapter::{
+        self, Adapter, CallMetrics, Config, MeasuredUsage, Turn, Usage, command, json_lines,
+        spawn_checked, tokens, turn,
+    },
     platform,
     quota::Quota,
     room::Room,
@@ -51,14 +54,34 @@ pub(super) fn call(
 ) -> Result<Turn> {
     adapter::call(agent, room, config, prompt, |session, prompt| {
         let workspace = room.workspace();
-        let cmd = headless_cmd(agent, config, room, session, prompt);
+        let cmd = headless_cmd(agent, config, room, session.resume.as_deref(), prompt);
         let policy = room.ensure_routing_config()?;
         let sandbox = Settings::load(room.path())?.opencode_sandbox();
         let cmd = platform::sandbox(cmd, room.path(), &workspace, &policy, sandbox, || {
             state_dirs(&config.home)
         })?;
         prepare()?;
-        let output = spawn_checked(cmd, config.timeout, |_| Ok(()), check)?;
+        let mut steps = Steps::default();
+        let output = spawn_checked(
+            cmd,
+            config.timeout,
+            |line| {
+                if let Ok(event) = serde_json::from_slice(line) {
+                    session.observe(&event, "sessionID");
+                    steps.observe(&event);
+                }
+                Ok(())
+            },
+            check,
+        );
+        if steps.metrics.steps.is_some() {
+            session.measured = Some(MeasuredUsage {
+                usage: steps.usage,
+                metrics: steps.metrics,
+                totals: None,
+            });
+        }
+        let output = output?;
         let parsed = parse(&output.stdout);
         // An error event is the most precise message; otherwise fall back to the CLI's stderr.
         if let Err(error) = &parsed
@@ -197,8 +220,9 @@ pub(crate) fn event_text(event: &Value) -> Option<&str> {
 fn parse(bytes: &[u8]) -> Result<Turn> {
     let mut session = None;
     let mut text = Vec::new();
-    let mut usage = Usage::default();
+    let mut steps = Steps::default();
     for event in json_lines(bytes) {
+        steps.observe(&event);
         if let Some(id) = event["sessionID"].as_str() {
             session = Some(id.to_owned());
         }
@@ -216,18 +240,40 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
                     text.push(part.to_owned());
                 }
             }
-            Some("step_finish") => {
-                let tokens = &event["part"]["tokens"];
-                let count = |value: &Value| value.as_u64().unwrap_or_default();
-                usage.input_tokens += count(&tokens["input"]);
-                usage.cached_tokens += count(&tokens["cache"]["read"]);
-                usage.output_tokens += count(&tokens["output"]) + count(&tokens["reasoning"]);
-            }
             _ => {}
         }
     }
     let text = (!text.is_empty()).then(|| text.join("\n"));
-    turn(session.as_deref(), text.as_deref(), usage)
+    let mut reply = turn(session.as_deref(), text.as_deref(), steps.usage)?;
+    reply.metrics = steps.metrics;
+    Ok(reply)
+}
+
+#[derive(Default)]
+struct Steps {
+    usage: Usage,
+    metrics: CallMetrics,
+}
+
+impl Steps {
+    fn observe(&mut self, event: &Value) {
+        if event["type"] != "step_finish" {
+            return;
+        }
+        let usage = &event["part"]["tokens"];
+        let cached = tokens(&usage["cache"], "read");
+        let input = usage["input"].as_u64().map(|input| {
+            input
+                .saturating_add(cached)
+                .saturating_add(tokens(&usage["cache"], "write"))
+        });
+        self.metrics.request(input);
+        self.usage.add(Usage {
+            input_tokens: input.unwrap_or_default(),
+            cached_tokens: cached,
+            output_tokens: tokens(usage, "output").saturating_add(tokens(usage, "reasoning")),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -310,9 +356,17 @@ mod tests {
         assert_eq!(reply.session_id, "ses_1");
         assert_eq!(reply.text, "Looking.\nDone");
         assert_eq!(
+            reply.metrics,
+            CallMetrics {
+                context_start: Some(140),
+                context_end: Some(70),
+                steps: Some(2)
+            }
+        );
+        assert_eq!(
             reply.usage,
             Usage {
-                input_tokens: 110,
+                input_tokens: 210,
                 cached_tokens: 100,
                 output_tokens: 10
             }

@@ -124,7 +124,7 @@ fn children(path: &Path) -> impl Iterator<Item = (PathBuf, fs::FileType)> {
         })
 }
 
-fn rollouts(root: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
+pub(crate) fn rollouts(root: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
     for (path, kind) in children(root) {
         if kind.is_dir() {
             rollouts(&path, files);
