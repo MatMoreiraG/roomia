@@ -22,7 +22,22 @@ US$ 100 one. What it does show:
   the hidden checks). The runner now pins `PWD` and detects any write to `bench/tasks` (run marked as error).
 - Task 06's word limit was hidden; now explicit.
 
-## Next: suite v2 (hard tasks)
+## Run 2 — 2026-12-01 (suite v2, 5 hard tasks, calibration)
+
+| Agent / model | Passed | Time per task |
+|---|---:|---|
+| OpenCode, DeepSeek v4.1 Flash (free) | 5/5 | 59–557 s (07: 557 s, 10: 283 s) |
+
+Suite v2 was built by Codex gpt-6.2-astra in 7 min (5 h window +17 pts). The free model passed everything:
+a feature in real platformdirs code, a load-only race fix with a ≥3× speedup floor, a 20× algorithmic speedup
+(it got 77–149×), a crash-safe format migration and 8/8 flaws in the design review. No leak: the agent works on a
+temp copy of `repo/` only and `bench/tasks` stayed clean.
+
+**Verdict: well-specified pass/fail tasks don't separate free from paid models anymore**, even hard ones. What
+still differs is speed (free is 2–5× slower) and probably work with vague specs or long horizons, which a
+pass/fail check can't measure well.
+
+## Earlier plan: suite v2 (hard tasks)
 Tasks where top models should pull ahead: a multi-file feature in an unfamiliar real codebase (~5K lines), a
 concurrency bug that only reproduces under load, a performance task with a measured target, a migration with
 compatibility constraints, and a design review with no single right answer (judged pairwise by two other models).
