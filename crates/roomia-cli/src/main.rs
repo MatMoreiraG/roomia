@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config},
-    adapters::{Agy, Claude, Codex},
+    adapters::{Agy, Claude, Codex, OpenCode},
     quota::{read_agy, read_claude, read_codex},
     room::Room,
 };
@@ -44,16 +44,19 @@ enum Agent {
     Codex,
     Claude,
     Agy,
+    /// Free models through OpenCode (configure the model in OpenCode or pass --model).
+    Opencode,
 }
 
 impl Agent {
-    const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Agy];
+    const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Agy, Self::Opencode];
 
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
             Self::Agy => "agy",
+            Self::Opencode => "opencode",
         }
     }
 
@@ -62,6 +65,7 @@ impl Agent {
             Self::Codex => Box::new(Codex(config)),
             Self::Claude => Box::new(Claude(config)),
             Self::Agy => Box::new(Agy(config)),
+            Self::Opencode => Box::new(OpenCode(config)),
         }
     }
 }
@@ -110,6 +114,7 @@ fn main() -> Result<()> {
                 read_codex(&home, now),
                 read_claude(&home, &cli.room, now),
                 read_agy(&home, &cli.room, now),
+                roomia_core::adapters::opencode::quota(),
             ] {
                 if quota.windows.is_empty() {
                     println!(

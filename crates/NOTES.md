@@ -43,7 +43,7 @@ newline-delimited JSON-RPC over stdio and negotiates the initialize-based MCP re
 - `write_board {text}` replaces the board.
 - `open_command {agent}` returns a shell command to run from the room directory.
 
-The supported agent names are `codex`, `claude`, and `agy`. Data results are JSON in MCP text
+The supported agent names are `codex`, `claude`, `agy` and `opencode`. Data results are JSON in MCP text
 content. Commands and errors are plain text. `call_agent` can run for minutes and uses the adapter's
 600-second process timeout. Allow extra time in the leader's MCP tool timeout for room operations
 and any wait for the agent's session lock.
@@ -100,3 +100,14 @@ TODO: Add Claude adapter awareness of background sessions before resuming a sess
   read the room and quotas correctly.
 - Follow-ups: quota JSON should say the unit (`used_percent`); the Claude rate-limit cache should be per user
   (account-wide quota), not per room — a new room shows "no rate-limit data".
+
+## OpenCode adapter (free models)
+
+Added after the benchmark showed free models pass well-specified tasks (bench/RESULTS.md, suites v1 and v2), so the
+leader can route junior work there and save paid quotas. `opencode run --standalone --format json [--session ID]
+[--model provider/model]`; the room dir is also passed as `PWD` because OpenCode reads its project dir from `$PWD`.
+Text = all `text` events joined; usage = sum of `step_finish` tokens (reasoning counted as output); an `error` event
+becomes the call error. No quota to read: shown as plan "free". No `--auto`, so a permission request outside the room
+is not auto-approved (not yet checked whether OpenCode refuses it or waits until the timeout).
+Live test 2026-12-01 with `opencode/deepseek-v4.1-flash-free`: two calls kept the same session (it recalled a word
+from the first), ~5 s each, costs logged with cache reads.
