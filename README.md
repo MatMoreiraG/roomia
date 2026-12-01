@@ -95,8 +95,8 @@ by hand as the leader, outside the locks and the role controls.
 ## Extra accounts
 
 `roomia account add claude` makes a second Claude agent (`claude2`). It creates a private config directory
-(mode 0700), asks how to sign in (the CLI's own browser login, a subscription token from `claude setup-token`, or
-an API key) and registers the name. Then `roomia call claude2 "task"` runs on that account. `codex` works the same
+(mode 0700), asks how to sign in (the CLI's own browser login, an API key, or for Claude only a subscription token from
+`claude setup-token`; codex uses login or key) and registers the name. Then `roomia call claude2 "task"` runs on that account. `codex` works the same
 way. Run the command from an initialized room to add the instance to its `routing.toml`. Use
 `roomia account link claude2` to make that login available in another room.
 
@@ -105,7 +105,8 @@ key, the matching variable, and removes variables it inherited that could pick t
 is typed hidden and kept in a 0600 file inside the account directory. It never goes into `accounts.json`, job
 records or logs. roomia does not read the CLIs' own credential files and refuses `~/.claude` and `~/.codex` as
 account directories. New Claude accounts start with a permission profile for headless work (edit, build and test
-tools, local git; no sudo, no push, no network tools).
+tools, local git; no sudo, no push). It denies `curl` and `wget`, but `npm`, `python3` and `cargo` can still
+reach the network, so it is not a network block.
 
 Instances have their own job records, session histories and routing settings. An instance table such as
 `[claude-review]` with `adapter = "claude"` and its own model or role shares the default Claude account.
@@ -172,7 +173,7 @@ program running as you.
 
 `bench/` has a small suite that compares agents on tasks with a hidden check. The results are narrow: tasks were
 well specified puzzles, and the first round had a check an agent could see. In it a free DeepSeek model through
-OpenCode passed every well-specified task, 2 to 5 times slower than the paid CLIs. It says nothing yet about
+OpenCode passed every well-specified task, about 1.5 to 3 times slower than the paid CLIs. It says nothing yet about
 vague specs, long sessions or how much a bigger plan is worth. Results are in `bench/RESULTS.md`.
 
 ## Plans
