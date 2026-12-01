@@ -1,0 +1,230 @@
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, Stdio},
+};
+
+use anyhow::Result;
+use chrono::{Duration, Utc};
+use roomia_core::room::Room;
+use serde_json::{Value, json};
+
+fn request(id: u32, method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+}
+
+fn tool(id: u32, name: &str, arguments: Value) -> Value {
+    request(id, "tools/call", json!({"name":name,"arguments":arguments}))
+}
+
+fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Result<Vec<Value>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .args(["--room"])
+        .arg(room.path())
+        .arg("mcp")
+        .current_dir(path)
+        .env_clear()
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut input = child.stdin.take().unwrap();
+        for line in lines {
+            writeln!(input, "{line}")?;
+        }
+        if malformed {
+            writeln!(input, "{{broken")?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(output.stderr.is_empty());
+    String::from_utf8(output.stdout)?
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+fn content(reply: &Value) -> &str {
+    reply["result"]["content"][0]["text"].as_str().unwrap()
+}
+
+fn data(reply: &Value) -> Value {
+    assert_eq!(reply["result"]["isError"], false);
+    serde_json::from_str(content(reply)).unwrap()
+}
+
+#[test]
+fn scripted_conversation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    room.set_session("codex", "thread-1")?;
+    room.append_minutes("tester", "Earlier entry")?;
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[
+            request(1, "initialize", json!({"protocolVersion":"2024-11-05"})),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            request(2, "tools/list", json!({})),
+            tool(3, "room_status", json!({})),
+            tool(4, "quota", json!({})),
+            tool(
+                5,
+                "append_minutes",
+                json!({"author":"leader","text":"Decision\n\n## Heading"}),
+            ),
+            tool(6, "write_board", json!({"text":"Updated board"})),
+            tool(7, "room_status", json!({"n":1})),
+            request(8, "missing", json!({})),
+            json!({"jsonrpc":"2.0","method":"missing"}),
+            request(9, "ping", json!({})),
+            tool(10, "open_command", json!({"agent":"codex"})),
+            tool(11, "quota", json!({"agent":"absent"})),
+        ],
+        true,
+    )?;
+    assert_eq!(response.len(), 12);
+    for (index, reply) in response.iter().enumerate().take(11) {
+        assert_eq!(reply["id"], index + 1);
+        assert_eq!(reply["jsonrpc"], "2.0");
+    }
+    let initialize = &response[0]["result"];
+    assert_eq!(initialize["protocolVersion"], "2024-11-05");
+    assert_eq!(initialize["serverInfo"]["name"], "roomia");
+    assert_eq!(
+        initialize["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(initialize["capabilities"]["tools"], json!({}));
+    let tools = response[1]["result"]["tools"].as_array().unwrap();
+    for name in [
+        "room_status",
+        "call_agent",
+        "quota",
+        "append_minutes",
+        "write_board",
+        "open_command",
+    ] {
+        assert!(
+            tools
+                .iter()
+                .any(|tool| tool["name"] == name && tool["inputSchema"]["type"] == "object")
+        );
+    }
+    let status = data(&response[2]);
+    assert_eq!(status["board"], "");
+    assert_eq!(status["installed_agents"], json!([]));
+    assert_eq!(status["sessions"]["codex"], "thread-1");
+    assert!(
+        status["minutes"]
+            .as_str()
+            .unwrap()
+            .contains("Earlier entry")
+    );
+    let quotas = data(&response[3]);
+    assert_eq!(quotas["quotas"].as_array().unwrap().len(), 3);
+    assert_eq!(quotas["quotas"][2]["windows"][0]["used"]["kind"], "unknown");
+    assert_eq!(data(&response[4])["ok"], true);
+    assert_eq!(data(&response[5])["ok"], true);
+    let status = data(&response[6]);
+    assert_eq!(status["board"], "Updated board");
+    let minutes = status["minutes"].as_str().unwrap();
+    assert!(minutes.contains("Decision\n\n## Heading"));
+    assert!(!minutes.contains("Earlier entry"));
+    assert_eq!(response[7]["error"]["code"], -32601);
+    assert_eq!(response[8]["result"], json!({}));
+    assert_eq!(content(&response[9]), "codex resume thread-1");
+    assert_eq!(response[10]["result"]["isError"], true);
+    assert_eq!(response[11]["error"]["code"], -32700);
+    assert!(response[11]["id"].is_null());
+    Ok(())
+}
+
+#[test]
+fn delegates_and_refuses_exhausted_quota() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let fake = dir.path().join("codex");
+    let reply = "é".repeat(201);
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" >> invocation
+printf '%s\n' '{{"type":"thread.started","thread_id":"test-thread"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"{reply}"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_input_tokens":3,"output_tokens":8}}}}'
+"#
+        ),
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+
+    let call = tool(
+        1,
+        "call_agent",
+        json!({"agent":"codex","task":"First line\nDetails","model":"fixture"}),
+    );
+    let calls = transcript(
+        &room,
+        dir.path(),
+        &[
+            call.clone(),
+            call.clone(),
+            tool(2, "room_status", json!({})),
+        ],
+        false,
+    )?;
+    let result = data(&calls[0]);
+    assert_eq!(result["text"], reply);
+    assert_eq!(result["session_id"], "test-thread");
+    assert_eq!(result["input_tokens"], 14);
+    assert_eq!(result["cached_tokens"], 3);
+    assert_eq!(result["output_tokens"], 8);
+    assert!(result["seconds"].as_f64().unwrap() >= 0.0);
+    assert_eq!(data(&calls[1])["session_id"], "test-thread");
+    assert_eq!(data(&calls[2])["installed_agents"], json!(["codex"]));
+    assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
+    let invocation = room.path().join("invocation");
+    let args = fs::read_to_string(&invocation)?;
+    assert!(args.contains("resume\ntest-thread\n"));
+    assert!(args.contains("-m\nfixture\n"));
+    assert!(args.contains(&format!(
+        "You are a subagent in a roomia room at {}. Read board.md and the recent minutes.md first. Write any file deliverable into deliverables/. Reply with a short summary.\n\nFirst line\nDetails",
+        room.path().display()
+    )));
+    let minutes = room.recent_minutes(20)?;
+    assert_eq!(minutes.matches("codex did: First line").count(), 2);
+    assert!(minutes.contains(&"é".repeat(200)));
+    assert!(!minutes.contains(&reply));
+
+    let sessions = dir.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    let now = Utc::now();
+    let reset = now + Duration::hours(3);
+    fs::write(
+        sessions.join("rollout-fixture.jsonl"),
+        json!({"timestamp": now, "rate_limits": {"primary": {"used_percent": 95, "resets_at": reset}}}).to_string(),
+    )?;
+
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[call, tool(2, "quota", json!({"agent":"codex"}))],
+        false,
+    )?;
+    assert_eq!(response[0]["result"]["isError"], true);
+    assert!(content(&response[0]).contains(&reset.to_rfc3339()));
+    let quota = data(&response[1]);
+    let window = &quota["quotas"][0]["windows"][0];
+    assert_eq!(window["used"], json!({"kind":"exact","value":95.0}));
+    assert_eq!(window["resets_at"], json!(reset));
+    assert!(window["age_seconds"].as_u64().is_some());
+    assert_eq!(fs::read_to_string(invocation)?, args);
+    assert_eq!(room.recent_minutes(20)?, minutes);
+    Ok(())
+}
