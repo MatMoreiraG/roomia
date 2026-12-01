@@ -13,7 +13,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config, Effort},
-    adapters::{Agy, Claude, Codex, Local, OpenCode},
+    adapters::{Agy, Claude, Codex, Copilot, Local, OpenCode},
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
     quota::{read_agy, read_claude, read_codex},
@@ -208,15 +208,18 @@ enum Agent {
     Agy,
     /// Free models through OpenCode (configure the model in OpenCode or pass --model).
     Opencode,
+    /// GitHub Copilot CLI.
+    Copilot,
     Local,
 }
 
 impl Agent {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Codex,
         Self::Claude,
         Self::Agy,
         Self::Opencode,
+        Self::Copilot,
         Self::Local,
     ];
 
@@ -230,6 +233,7 @@ impl Agent {
             Self::Claude => "claude",
             Self::Agy => "agy",
             Self::Opencode => "opencode",
+            Self::Copilot => "copilot",
             Self::Local => "local",
         }
     }
@@ -240,6 +244,7 @@ impl Agent {
             Self::Claude => Box::new(Claude(config)),
             Self::Agy => Box::new(Agy(config)),
             Self::Opencode => Box::new(OpenCode(config)),
+            Self::Copilot => Box::new(Copilot(config)),
             Self::Local => Box::new(Local(config)),
         }
     }
@@ -628,6 +633,7 @@ fn main() -> Result<()> {
                 read_claude(&home, room_path, now),
                 read_agy(&home, room_path, now),
                 roomia_core::adapters::opencode::quota(),
+                roomia_core::adapters::copilot::quota_path(room_path),
                 roomia_core::adapters::local::quota(),
             ] {
                 if quota.windows.is_empty() {

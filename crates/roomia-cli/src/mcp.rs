@@ -169,9 +169,11 @@ fn dispatch(
 
 fn tools() -> Vec<Value> {
     let agent = json!({"type": "string", "enum": Agent::ALL.map(Agent::name)});
-    let mut names: Vec<String> = ["auto", "codex", "claude", "agy", "opencode", "local"]
-        .map(String::from)
-        .into();
+    let mut names: Vec<String> = [
+        "auto", "codex", "claude", "agy", "opencode", "copilot", "local",
+    ]
+    .map(String::from)
+    .into();
     names.extend(
         crate::account::all()
             .into_iter()

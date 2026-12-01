@@ -15,7 +15,7 @@ Status: early. The core works as a CLI and an MCP server on Linux. The desktop a
 
 ## What works today
 
-- Headless calls to `claude`, `codex`, `agy`, `opencode` and a local llama.cpp model. Calls start fresh by
+- Headless calls to `claude`, `codex`, `agy`, `opencode`, `copilot` and a local llama.cpp model. Calls start fresh by
   default. Use `--continue` to resume.
 - Quota reading: Codex and Claude from their own logs and rate-limit events, Gemini as an estimated range until
   a real number shows up (a 429 means 100%).

@@ -93,6 +93,7 @@ pub struct Turn {
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
     pub(crate) warning: Option<String>,
+    pub(crate) cost_note: Option<String>,
 }
 
 impl Turn {
@@ -442,6 +443,12 @@ pub(crate) fn call(
         if let Ok(report) = &report {
             turn.warning.clone_from(&report.warning);
         }
+        if let Some(cost_note) = &turn.cost_note {
+            note = Some(match note.take() {
+                Some(existing) => format!("{existing} {cost_note}"),
+                None => cost_note.clone(),
+            });
+        }
     }
     let report = report?;
     let after = Audit::capture(&role.protection)?;
@@ -570,6 +577,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         metrics: CallMetrics::default(),
         session_totals: None,
         warning: None,
+        cost_note: None,
     })
 }
 
@@ -607,7 +615,7 @@ pub(crate) fn role_command(
             routing: &routing,
             role: Some(role),
             hooks: Some(&hooks),
-            native: !matches!(agent, "opencode" | "local"),
+            native: !matches!(agent, "opencode" | "copilot" | "local"),
         },
         sandbox,
         HomeMounts {

@@ -36,6 +36,19 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # weight = 3
 # sandbox = "required"
 
+[copilot]
+# role = "junior"
+# default_role = "junior"
+# max_role = "junior"
+# lock_role = false
+# roles = ["intern", "junior"]
+# args = []
+# workspace = "exclusive"
+# tiers = ["junior"]
+# enabled = true
+# weight = 2
+# sandbox = "required"
+
 [local]
 # roles = ["intern"]  # optional explicit lock
 # role = "intern"
@@ -174,6 +187,7 @@ impl Default for Settings {
         Self(
             [
                 ("opencode", vec![Junior], 3),
+                ("copilot", vec![Junior], 2),
                 ("local", vec![Junior], 2),
                 ("codex", vec![Junior, Senior], 2),
                 ("agy", vec![Junior, Senior], 1),
