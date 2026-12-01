@@ -21,6 +21,8 @@ Codex uses exec. The app-server, UI and PTY lifecycle are deferred. `open` print
 
 Init writes a commented `routing.toml` and preserves edits. Rooms without it use built-in defaults. Adapter tables support comments, enabled booleans, decimal weights and quoted tier arrays, including multiline arrays and trailing commas.
 
+Calls use the explicit model first, then the agent model in `routing.toml`, then the adapter default. New rooms set OpenCode to `opencode/deepseek-v4.1-flash-free`, and route output shows the model for each candidate.
+
 Routing only looks at installed, enabled adapters that take the task's tier (given, or guessed from the task text). It skips anything at 90% of its 5 h window or 95% of the week, reading ranges by their high end, then sorts by weight and, for equal weights, by how much weekly quota is left per remaining day. If usage is known but the reset time isn't, it assumes seven days. With no reading at all, free and local models count as unlimited and paid ones go to the end of the list, since an unread quota could be nearly gone (headroom is null in MCP).
 
 `roomia route` and MCP `route` report the pick. `roomia call auto` calls the first. Over MCP, a failed junior call on `auto` is retried once with the next candidate; senior calls aren't retried. Failures are written to the minutes, and an explicit `model` is passed unchanged to every attempt.

@@ -6,7 +6,7 @@ use roomia_core::{
     adapter::Config,
     quota::{Quota, Reading},
     room::Room,
-    route::{Tier, infer_tier},
+    route::{Settings, Tier, infer_tier},
 };
 use serde_json::{Value, json};
 
@@ -188,6 +188,7 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
             room,
             string("task")?,
             tier()?,
+            &Settings::load(room.path())?,
         )?)?),
         "quota" => {
             let agents = if args.get("agent").is_some() {
@@ -223,6 +224,7 @@ fn call_agent(
     model: Option<String>,
 ) -> Result<Value> {
     let auto = name == "auto";
+    let settings = Settings::load(room.path())?;
     let config = Config {
         model,
         ..Config::default()
@@ -230,7 +232,7 @@ fn call_agent(
     let agents = if auto {
         let tier = tier.unwrap_or_else(|| infer_tier(task));
         let attempts = if tier == Tier::Junior { 2 } else { 1 };
-        route_task(room, task, Some(tier))?
+        route_task(room, task, Some(tier), &settings)?
             .ranked
             .into_iter()
             .take(attempts)
@@ -247,7 +249,7 @@ fn call_agent(
     let first_line = task.lines().next().unwrap_or_default();
     let mut failures = Vec::new();
     for agent in agents {
-        let adapter = agent.adapter(config.clone());
+        let adapter = agent.call_adapter(config.clone(), &settings);
         if !auto {
             check_quota(&adapter.quota(room))?;
         }

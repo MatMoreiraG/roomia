@@ -117,6 +117,13 @@ impl Agent {
         }
     }
 
+    fn call_adapter(self, mut config: Config, settings: &Settings) -> Box<dyn Adapter> {
+        config.model = config
+            .model
+            .or_else(|| settings.model(self.name()).map(str::to_owned));
+        self.adapter(config)
+    }
+
     fn adapter(self, config: Config) -> Box<dyn Adapter> {
         match self {
             Self::Codex => Box::new(Codex(config)),
@@ -153,12 +160,16 @@ fn executable(room: &Path, name: &OsStr) -> bool {
     })
 }
 
-fn route_task(room: &Room, task: &str, tier: Option<Tier>) -> Result<Decision> {
-    let settings = Settings::load(room.path())?;
+fn route_task(
+    room: &Room,
+    task: &str,
+    tier: Option<Tier>,
+    settings: &Settings,
+) -> Result<Decision> {
     let quotas: Vec<_> = installed_agents(room.path())
         .map(|agent| agent.adapter(Config::default()).quota(room))
         .collect();
-    route(task, tier, &quotas, &settings, Utc::now(), || {
+    route(task, tier, &quotas, settings, Utc::now(), || {
         Local::default().available(room)
     })
 }
@@ -193,22 +204,26 @@ fn main() -> Result<()> {
                 timeout: Duration::from_secs(timeout),
                 ..Config::default()
             };
+            let settings = Settings::load(room.path())?;
             let agent = if agent == "auto" {
-                route_task(&room, &task, None)?.agent
+                route_task(&room, &task, None, &settings)?.agent
             } else {
                 agent
             };
-            let turn = Agent::parse(&agent)?.adapter(config).call(&room, &task)?;
+            let turn = Agent::parse(&agent)?
+                .call_adapter(config, &settings)
+                .call(&room, &task)?;
             println!("{}", turn.text);
         }
         Action::Route { task, tier } => {
             let room = Room::open(cli.room)?;
-            let decision = route_task(&room, &task, tier)?;
+            let decision = route_task(&room, &task, tier, &Settings::load(room.path())?)?;
             println!("{}", decision.reason);
             for candidate in decision.ranked {
                 println!(
-                    "{} (weight {}, {})",
+                    "{} (model {}, weight {}, {})",
                     candidate.agent,
+                    candidate.model.as_deref().unwrap_or("CLI default"),
                     candidate.weight,
                     candidate.headroom_description()
                 );
@@ -229,12 +244,13 @@ fn main() -> Result<()> {
                 max_duration,
                 worker_stop_requested,
                 |agent, prompt| {
+                    let settings = Settings::load(room.path())?;
                     let agent = if agent == "auto" {
-                        Agent::parse(&route_task(&room, prompt, None)?.agent)?
+                        Agent::parse(&route_task(&room, prompt, None, &settings)?.agent)?
                     } else {
                         Agent::parse(agent)?
                     };
-                    Ok(agent.adapter(Config::default()))
+                    Ok(agent.call_adapter(Config::default(), &settings))
                 },
             )?;
         }

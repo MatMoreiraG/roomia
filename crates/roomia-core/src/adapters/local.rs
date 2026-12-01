@@ -14,6 +14,8 @@ use crate::{
     room::Room,
 };
 
+pub(crate) const DEFAULT_MODEL: &str = "local/local";
+
 const UNAVAILABLE: &str = "local model unavailable: on battery / lid closed / hot";
 
 #[derive(Default)]
@@ -33,7 +35,7 @@ impl std::error::Error for LocalPowerUnavailable {}
 impl Local {
     fn config(&self) -> Config {
         let mut config = self.0.clone();
-        config.model.get_or_insert_with(|| "local/local".into());
+        config.model.get_or_insert_with(|| DEFAULT_MODEL.into());
         config
     }
 
