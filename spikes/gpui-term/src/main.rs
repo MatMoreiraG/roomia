@@ -1,11 +1,14 @@
+mod row;
 mod terminal;
+use alacritty_terminal::{grid::Dimensions, index::Line};
 use alacritty_terminal::{
     term::TermMode,
     vte::ansi::{Color, CursorShape, NamedColor},
 };
 use gpui::{prelude::*, *};
+use row::Row;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -71,6 +74,11 @@ fn bytes(key: &Keystroke, application_cursor: bool) -> Option<Vec<u8>> {
 }
 
 struct Screen {
+    rows: Vec<Vec<Rc<Row>>>,
+    font: Font,
+    reported: Rc<Cell<bool>>,
+    bench: bool,
+    frames: Rc<RefCell<Vec<u128>>>,
     panes: Vec<Pane>,
     active: usize,
     focus: FocusHandle,
@@ -79,6 +87,11 @@ struct Screen {
 }
 impl Render for Screen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_start = Instant::now();
+        let finished = self.bench && self.panes[0].eof.load(Ordering::Acquire);
+        let spawned = self.panes[0].spawned;
+        let frames = self.frames.clone();
+        let reported = self.reported.clone();
         let count = self.panes.len();
         let cols = (count as f64).sqrt().ceil() as usize;
         let viewport = window.viewport_size();
@@ -88,7 +101,6 @@ impl Render for Screen {
             .relative()
             .size_full()
             .bg(rgb(BG))
-            .font_family("monospace")
             .text_size(px(15.))
             .line_height(px(CH))
             .track_focus(&self.focus)
@@ -126,34 +138,46 @@ impl Render for Screen {
                         cx.notify();
                     }),
                 );
+            let cache = &mut self.rows[i];
             let term = pane.term.lock().unwrap();
             let content = term.renderable_content();
-            for cell in content.display_iter {
-                let cursor = cell.point == content.cursor.point
-                    && content.cursor.shape != CursorShape::Hidden;
-                let (mut fg, mut bg) = (color(cell.fg), color(cell.bg));
-                if cursor
-                    || cell
-                        .flags
-                        .contains(alacritty_terminal::term::cell::Flags::INVERSE)
+            let height = term.screen_lines();
+            let mut changed = Vec::new();
+            for y in 0..height {
+                let line = Line(y as i32 - content.display_offset as i32);
+                let cells = &term.grid()[line][..];
+                let cursor = (content.cursor.shape != CursorShape::Hidden
+                    && content.cursor.point.line == line)
+                    .then_some(content.cursor.point.column.0);
+                if cache
+                    .get(y)
+                    .is_none_or(|row| row.cursor != cursor || row.cells != cells)
                 {
-                    std::mem::swap(&mut fg, &mut bg);
+                    changed.push((y, cells.to_vec(), cursor));
                 }
-                if cell.c == ' ' && bg == BG {
-                    continue;
-                }
-                view = view.child(
-                    div()
-                        .absolute()
-                        .left(px(cell.point.column.0 as f32 * CW))
-                        .top(px(cell.point.line.0 as f32 * CH))
-                        .w(px(CW))
-                        .h(px(CH))
-                        .bg(rgb(bg))
-                        .text_color(rgb(fg))
-                        .child(cell.c.to_string()),
-                );
             }
+            drop(term);
+            cache.truncate(height);
+            for (y, cells, cursor) in changed {
+                let row = Rc::new(Row::new(cells, cursor, &self.font, window));
+                if y == cache.len() {
+                    cache.push(row);
+                } else {
+                    cache[y] = row;
+                }
+            }
+            let rows = cache.clone();
+            view = view.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        for (y, row) in rows.iter().enumerate() {
+                            row.paint(bounds.origin + point(px(0.), px(y as f32 * CH)), window, cx);
+                        }
+                    },
+                )
+                .size_full(),
+            );
             root = root.child(view);
         }
         let first = self.first.clone();
@@ -161,9 +185,18 @@ impl Render for Screen {
         root.child(
             canvas(
                 |_, _, _| (),
-                move |_, _, _, _| {
+                move |_, _, _, cx| {
+                    if reported.get() {
+                        return;
+                    }
+                    frames.borrow_mut().push(frame_start.elapsed().as_micros());
                     if !first.replace(true) {
                         eprintln!("FIRST_FRAME_MS={}", start.elapsed().as_millis());
+                    }
+                    if finished {
+                        reported.set(true);
+                        eprintln!("CAT_DONE_MS={}", spawned.elapsed().as_millis());
+                        cx.defer(|cx| cx.quit());
                     }
                 },
             )
@@ -185,10 +218,14 @@ fn rss() {
 fn main() {
     let start = Instant::now();
     let mut args = std::env::args().skip(1);
+    let mut family = String::from("JetBrainsMonoNL Nerd Font Mono");
+    let mut file = None;
     let mut count = 1;
     let mut exit = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--font" => family = args.next().expect("font family"),
+            "--bench-cat" => file = Some(args.next().expect("file")),
             "--terms" => {
                 count = args
                     .next()
@@ -221,7 +258,24 @@ fn main() {
             move |window, cx| {
                 cx.new(|cx| {
                     let dirty = Arc::new(AtomicBool::new(false));
-                    let panes = (0..count).map(|_| Pane::new(dirty.clone())).collect();
+                    let panes = (0..count)
+                        .map(|i| Pane::new(dirty.clone(), file.as_deref().filter(|_| i == 0)))
+                        .collect();
+                    let frames = Rc::new(RefCell::new(Vec::<u128>::new()));
+                    let samples = frames.clone();
+                    cx.on_app_quit(move |_, _| {
+                        let mut samples = samples.borrow_mut();
+                        samples.sort_unstable();
+                        let n = samples.len();
+                        eprintln!("FRAMES={n}");
+                        if n > 0 {
+                            for p in [50, 99] {
+                                eprintln!("FRAME_P{p}_US={}", samples[(n * p).div_ceil(100) - 1]);
+                            }
+                        }
+                        async {}
+                    })
+                    .detach();
                     let focus = cx.focus_handle();
                     focus.focus(window, cx);
                     cx.spawn(async move |this, cx| {
@@ -247,7 +301,32 @@ fn main() {
                         }
                     })
                     .detach();
+                    let mut font = font(family);
+                    let mut nerd_fonts: Vec<_> = cx
+                        .text_system()
+                        .all_font_names()
+                        .into_iter()
+                        .filter(|name| name.to_ascii_lowercase().contains("nerd font"))
+                        .collect();
+                    nerd_fonts.sort_by_key(|name| {
+                        (
+                            name != font.family.as_ref(),
+                            !name.ends_with("Nerd Font Mono"),
+                            name.clone(),
+                        )
+                    });
+                    font.fallbacks = Some(FontFallbacks(Arc::new(nerd_fonts)));
+                    font.features = FontFeatures(Arc::new(vec![
+                        ("calt".into(), 0),
+                        ("liga".into(), 0),
+                        ("clig".into(), 0),
+                    ]));
                     Screen {
+                        rows: vec![Vec::new(); count],
+                        font,
+                        reported: Rc::default(),
+                        bench: file.is_some(),
+                        frames,
                         panes,
                         active: 0,
                         focus,
