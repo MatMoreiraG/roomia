@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::Effort;
+use crate::adapter::{CallMetrics, Effort, Usage};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CostEntry {
@@ -25,6 +25,22 @@ pub struct CostEntry {
     pub output_tokens: u64,
     pub seconds: f64,
     pub session: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    #[serde(flatten)]
+    pub metrics: CallMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_totals: Option<Usage>,
+}
+
+impl CostEntry {
+    pub(crate) fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            cached_tokens: self.cached_tokens,
+            output_tokens: self.output_tokens,
+        }
+    }
 }
 
 pub struct Room {
@@ -183,6 +199,41 @@ impl Room {
             "costs.log",
             &format!("{}\n", serde_json::to_string(&entry)?),
         )
+    }
+
+    pub(crate) fn costs(&self) -> Result<Vec<CostEntry>> {
+        let file = File::open(self.path.join("costs.log"))?;
+        file.lock_shared()?;
+        BufReader::new(file)
+            .lines()
+            .enumerate()
+            .filter_map(|(index, line)| match line {
+                Ok(line) if line.trim().is_empty() => None,
+                Ok(line) => Some(
+                    serde_json::from_str(&line)
+                        .with_context(|| format!("reading costs.log line {}", index + 1)),
+                ),
+                Err(error) => Some(Err(error.into())),
+            })
+            .collect()
+    }
+
+    pub fn cost_history(&self) -> Result<Vec<CostEntry>> {
+        let mut history = self.costs()?;
+        let mut previous = BTreeMap::new();
+        for entry in &mut history {
+            if entry.agent != "codex" || entry.job.is_some() {
+                continue;
+            }
+            let total = entry.usage();
+            if let Some(baseline) = previous.insert(entry.session.clone(), total) {
+                let delta = total.since(baseline);
+                entry.input_tokens = delta.input_tokens;
+                entry.cached_tokens = delta.cached_tokens;
+                entry.output_tokens = delta.output_tokens;
+            }
+        }
+        Ok(history)
     }
 
     pub fn session(&self, agent: &str) -> Option<String> {

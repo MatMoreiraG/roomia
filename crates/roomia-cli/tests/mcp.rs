@@ -245,7 +245,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
     let invocation = room.path().join("invocation");
     let args = fs::read_to_string(&invocation)?;
-    assert!(args.contains("resume\ntest-thread\n"));
+    assert!(!args.contains("resume\ntest-thread\n"));
     assert!(args.contains("-m\nfixture\n"));
     assert!(args.contains("model_reasoning_effort=\"xhigh\"\n"));
     let cost_log = fs::read_to_string(room.path().join("costs.log"))?;
@@ -285,6 +285,236 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     assert!(window["age_seconds"].as_u64().is_some());
     assert_eq!(fs::read_to_string(invocation)?, args);
     assert_eq!(room.recent_minutes(20)?, minutes);
+    Ok(())
+}
+
+#[test]
+fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace)?;
+    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("git"))
+        .find(|path| path.is_file())
+        .unwrap();
+    std::os::unix::fs::symlink(&git, dir.path().join("git"))?;
+    let run_git = |args: &[&str]| -> Result<()> {
+        let output = Command::new(&git)
+            .current_dir(&workspace)
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    run_git(&["init"])?;
+    fs::write(workspace.join("tracked.txt"), "before\n")?;
+    fs::write(workspace.join(".gitignore"), ".fixture-*\n")?;
+    run_git(&["add", "."])?;
+    run_git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.test",
+        "commit",
+        "-qm",
+        "Initial",
+    ])?;
+    fs::write(workspace.join("unrelated.txt"), "already present")?;
+    let room = Room::init_with_workspace(dir.path().join("room"), Some(&workspace))?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > .fixture-args
+for prompt do :; done
+printf '%s' "$prompt" > .fixture-prompt
+session=
+previous=
+for arg do
+  if [ "$previous" = resume ]; then session="$arg"; fi
+  previous="$arg"
+done
+if [ -z "$session" ]; then
+  count=0
+  if [ -f .fixture-count ]; then read -r count < .fixture-count; fi
+  count=$((count + 1))
+  echo "$count" > .fixture-count
+  session="thread-$count"
+fi
+count=0
+if [ -f ".fixture-$session" ]; then read -r count < ".fixture-$session"; fi
+count=$((count + 1))
+echo "$count" > ".fixture-$session"
+if [ "$session" = thread-1 ] && [ "$count" = 1 ]; then
+  echo "changed by the first task" >> tracked.txt
+fi
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"Reply from %s"}}\n' "$session"
+printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":%s,"output_tokens":%s},"context_start":100,"context_end":150,"steps":2}\n' "$((count * 250))" "$((count * 30))" "$((count * 7))"
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let mcp = |name: &str, args: Value| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let call = |args| mcp("call_agent", args);
+    let first = data(&call(json!({"agent":"codex","task":"First task"}))?);
+    assert_eq!(first["session_id"], "thread-1");
+    let id = first["id"].as_str().unwrap();
+    let second = data(&call(json!({"agent":"codex","task":"Second task"}))?);
+    assert_eq!(second["session_id"], "thread-2");
+    let second_id = second["id"].as_str().unwrap();
+    let prefix = (1..=id.len())
+        .map(|len| &id[..len])
+        .find(|prefix| !second_id.starts_with(prefix))
+        .unwrap();
+    let wrong = call(json!({"agent":"claude","task":"Wrong agent","continue":prefix}))?;
+    assert!(content(&wrong).contains("belongs to codex, expected claude"));
+    let third = data(&call(
+        json!({"agent":"codex","task":"Latest","continue":true}),
+    )?);
+    assert_eq!(third["session_id"], "thread-2");
+    assert_eq!(third["input_tokens"], 250);
+    assert_eq!(third["cached_tokens"], 30);
+    assert_eq!(third["output_tokens"], 7);
+    assert_eq!(third["context_start"], 100);
+    assert_eq!(third["context_end"], 150);
+    assert_eq!(third["steps"], 2);
+
+    let cli = |args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(room.path())
+            .args(args)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let config_path = room.path().join("room.toml");
+    let original = fs::read_to_string(&config_path)?;
+    fs::write(
+        config_path,
+        format!("{original}\n[calls]\nmax_context = 120\n"),
+    )?;
+    let fourth = data(&call(json!({"task":"Use the old job","continue":prefix}))?);
+    assert_eq!(fourth["session_id"], "thread-3");
+    let prompt = fs::read_to_string(workspace.join(".fixture-prompt"))?;
+    assert!(
+        prompt
+            .starts_with("Previous task\nFirst task\n\nPrevious final reply\nReply from thread-1")
+    );
+    assert!(prompt.contains("tracked.txt"));
+    assert!(!prompt.contains("unrelated.txt"));
+    assert!(prompt.ends_with("Use the old job"));
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\non_max_context = 'compact'\n",
+    )?;
+    assert_eq!(
+        cli(&["call", "codex", "Compact old job", "--continue", id])?,
+        "Reply from thread-1\n"
+    );
+    assert!(
+        fs::read_to_string(workspace.join(".fixture-args"))?
+            .contains("-c\nmodel_auto_compact_token_limit=120\nresume\nthread-1\n")
+    );
+    assert_eq!(room.session("codex").as_deref(), Some("thread-1"));
+
+    let costs = room.cost_history()?;
+    assert_eq!(costs.len(), 5);
+    assert_eq!(costs[2].session_totals.unwrap().input_tokens, 500);
+    assert_eq!(costs[4].input_tokens, 250);
+    let jobs = cli(&["cost", "--by", "job"])?;
+    assert!(jobs.contains(&format!("{id} / codex")));
+    assert!(jobs.contains("100->150"));
+    let cost_path = room.path().join("costs.log");
+    let log = fs::read_to_string(&cost_path)?;
+    let (first, rest) = log.split_once('\n').unwrap();
+    let mut old: Value = serde_json::from_str(first)?;
+    old["time"] = (Utc::now() - Duration::days(2)).to_rfc3339().into();
+    fs::write(cost_path, format!("{old}\n{rest}"))?;
+    let cost = cli(&["cost", "--since", "1d", "--by", "agent"])?;
+    let rows: Vec<_> = cost.lines().collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[1].split_whitespace().collect::<Vec<_>>(),
+        ["codex", "1000", "120", "28", "100->150", "8"]
+    );
+    assert_eq!(
+        content(&mcp("cost", json!({"since":"1d","by":"agent"}))?),
+        cost
+    );
+    Ok(())
+}
+
+#[test]
+fn uses_claude_compaction_when_supported_and_records_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude]\nmax_context = 110000\non_max_context = 'compact'\n",
+    )?;
+    let fake = dir.path().join("claude");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ "$1" = --help ]; then
+  if [ -f supported ]; then echo "  --autocompact <auto|tokens>"; fi
+  exit 0
+fi
+printf '%s\n' "$@" > args
+if [ "$1" = --resume ]; then
+  session="$2"
+elif [ -f first ]; then
+  session=claude-fresh
+else
+  session=claude-original
+  echo first > first
+fi
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+echo '{"type":"assistant","message":{"id":"msg","usage":{"input_tokens":120001,"output_tokens":2}}}'
+echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"output_tokens":2}}'
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let call = |args: Value| -> Result<Value> {
+        Ok(data(
+            &transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?[0],
+        ))
+    };
+    let first = call(json!({"agent":"claude","task":"Claude first task"}))?;
+    let id = first["id"].as_str().unwrap();
+    let second = call(json!({"agent":"claude","task":"Fallback","continue":id}))?;
+    assert_eq!(second["session_id"], "claude-fresh");
+    let args = fs::read_to_string(room.path().join("args"))?;
+    assert!(args.contains("Previous task\nClaude first task"));
+    let costs = room.cost_history()?;
+    assert!(
+        costs[1]
+            .note
+            .as_deref()
+            .unwrap()
+            .contains("compaction is unavailable")
+    );
+    fs::write(room.path().join("supported"), "")?;
+    let third = call(json!({"agent":"claude","task":"Compact","continue":id}))?;
+    assert_eq!(third["session_id"], "claude-original");
+    assert_eq!(third["input_tokens"], 120001);
+    let args = fs::read_to_string(room.path().join("args"))?;
+    assert!(args.starts_with("--resume\nclaude-original\n--autocompact\n110000\n"));
+    assert!(room.cost_history()?[2].note.is_none());
     Ok(())
 }
 
@@ -441,13 +671,28 @@ fn detached_calls_stream_finish_timeout_and_cancel() -> Result<()> {
 for prompt do :; done
 printf '%s' "$prompt" > last-prompt
 echo streaming-stderr >&2
-echo '{"type":"thread.started","thread_id":"job-thread"}'
+session=
+previous=
+for arg do
+  if [ "$previous" = resume ]; then session="$arg"; fi
+  previous="$arg"
+done
+if [ -z "$session" ]; then
+  count=0
+  if [ -f session-counter ]; then read -r count < session-counter; fi
+  count=$((count + 1))
+  echo "$count" > session-counter
+  session="job-thread-$count"
+fi
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
 case "$*" in
   *cancel-me*)
     (/bin/sleep 2; echo survived > escaped) &
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"Child ready"}}'
     wait ;;
-  *timeout-me*) /bin/sleep 5 ;;
+  *timeout-me*)
+    echo '{"type":"token_count","info":{"last_token_usage":{"input_tokens":11,"cached_input_tokens":3,"output_tokens":1},"total_token_usage":{"input_tokens":11,"cached_input_tokens":3,"output_tokens":1}}}'
+    /bin/sleep 5 ;;
   *queue-me*) echo started > queued-started ;;
   *wait-for-release*)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"Waiting for release"}}'
@@ -517,7 +762,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(content(&pending).contains("still running"));
     fs::write(room.path().join("release"), "")?;
     let done = until(id, &|state| state["status"] == "done")?;
-    assert_eq!(done["session"], "job-thread");
+    assert_eq!(done["session"], "job-thread-1");
     assert_eq!(done["effort"], "high");
     assert_eq!(
         done["progress"],
@@ -533,7 +778,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert_eq!(result["cached_tokens"], 4);
     assert_eq!(result["output_tokens"], 3);
     assert!(result["seconds"].is_number());
-    assert_eq!(room.session("codex").as_deref(), Some("job-thread"));
+    assert_eq!(room.session("codex").as_deref(), Some("job-thread-1"));
     assert!(
         room.recent_minutes(20)?
             .contains("codex did: wait-for-release")
@@ -587,6 +832,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let timed_id = job["id"].as_str().unwrap();
     let timed = until(timed_id, &|state| state["status"] == "timeout")?;
     assert_eq!(timed["estimate"], 3.0);
+    let costs = room.cost_history()?;
+    assert_eq!(costs[1].job.as_deref(), Some(timed_id));
+    assert_eq!(costs[1].input_tokens, 11);
+    assert_eq!(costs[1].metrics.context_end, Some(11));
     assert!(timed["seen_at"].is_null());
     assert_eq!(
         mcp("job_result", json!({"id":timed_id}))?["result"]["isError"],
@@ -597,12 +846,18 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let notice = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.";
     let last_prompt = room.path().join("last-prompt");
     assert!(cli(&["call", "codex", "after timeout"])?.status.success());
+    assert_eq!(fs::read_to_string(&last_prompt)?, "after timeout");
+    assert!(
+        cli(&["call", "codex", "resume timeout", "--continue", timed_id])?
+            .status
+            .success()
+    );
     assert_eq!(
         fs::read_to_string(&last_prompt)?,
-        format!("{notice}\nafter timeout")
+        format!("{notice}\nresume timeout")
     );
     assert!(
-        cli(&["call", "codex", "second after timeout"])?
+        cli(&["call", "codex", "second after timeout", "--continue"])?
             .status
             .success()
     );
@@ -641,23 +896,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         serde_json::from_slice::<Value>(&output.stdout)?["error"],
         "cancelled"
     );
-    // Pick a unique prefix even if two random IDs share their first four characters.
-    let cancel_prefix = [&cancel_id[..4], cancel_id]
-        .into_iter()
-        .find(|prefix| {
-            ![id, timed_id, queued_id, "stale-fixture"]
-                .iter()
-                .any(|other| other.starts_with(prefix))
-        })
-        .unwrap();
     assert_eq!(
-        data(&mcp("job_cancel", json!({"id":cancel_prefix}))?)["status"],
+        data(&mcp("job_cancel", json!({"id":cancel_id}))?)["status"],
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
     assert!(!cli(&["job", "cancel", cancel_id])?.status.success());
     let all = data(&mcp("job_status", json!({}))?);
-    assert_eq!(all["jobs"].as_array().unwrap().len(), 5);
+    assert_eq!(all["jobs"].as_array().unwrap().len(), 8);
     let jobs = cli(&["jobs"])?;
     assert!(jobs.status.success());
     assert!(
@@ -667,7 +913,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     );
 
     assert!(
-        cli(&["call", "codex", "after cancellation"])?
+        cli(&["call", "codex", "after cancellation", "--continue"])?
             .status
             .success()
     );

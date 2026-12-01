@@ -102,9 +102,15 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "call_agent",
-            "Delegate a task to an agent in its persistent room session. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}}),
+            "Delegate a task. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
+            json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
             &["task"],
+        ),
+        tool(
+            "cost",
+            "Show recorded model usage grouped by job or agent.",
+            json!({"since": string, "by": {"type": "string", "enum": ["job", "agent"], "default": "job"}}),
+            &[],
         ),
         tool(
             "gemini_handoff",
@@ -227,6 +233,13 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 .get("background")
                 .map(|value| value.as_bool().context("background must be a boolean"))
                 .transpose()?;
+            let continuation = args
+                .get("continue")
+                .map(|value| {
+                    serde_json::from_value(value.clone())
+                        .context("continue must be a boolean or job ID")
+                })
+                .transpose()?;
             calls::call(
                 room,
                 name.unwrap_or("auto"),
@@ -239,8 +252,23 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                     timeout,
                     background,
                     mcp: true,
+                    continuation,
                 },
             )
+        }
+        "cost" => {
+            use crate::cost::{By, table};
+            use clap::ValueEnum;
+            let since = args
+                .get("since")
+                .map(|_| parse_duration(string("since")?))
+                .transpose()?;
+            let by = args
+                .get("by")
+                .map(|_| By::from_str(string("by")?, false).map_err(anyhow::Error::msg))
+                .transpose()?
+                .unwrap_or(By::Job);
+            Ok(table(room, since, by)?.into())
         }
         "gemini_handoff" => Ok(json!(handoff::gemini(room, string("task")?)?)),
         "job_status" => Jobs::new(room).status(args.get("id").map(|_| string("id")).transpose()?),

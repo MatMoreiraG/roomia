@@ -6,7 +6,10 @@ use serde::Serialize;
 
 use crate::{
     adapter::Effort,
-    call_policy::{Mode, Overrides, RoomPolicy, parse_duration, quoted, without_comment},
+    call_policy::{
+        Continue, Mode, Overrides, RoomPolicy, SessionOptions, parse_duration, parse_session,
+        quoted, without_comment,
+    },
     platform::SandboxMode,
     quota::{Quota, Reading},
 };
@@ -190,6 +193,19 @@ impl Settings {
         (timeout, mode)
     }
 
+    pub fn call_sessions(&self, agent: &str, room: &RoomPolicy) -> SessionOptions {
+        let Some(agent) = self.0.get(agent).map(|strength| &strength.calls) else {
+            return room.sessions.clone();
+        };
+        SessionOptions {
+            continuation: agent
+                .resume
+                .map_or_else(|| room.sessions.continuation.clone(), Continue::Latest),
+            max_context: agent.max_context.unwrap_or(room.sessions.max_context),
+            on_max_context: agent.on_max_context.unwrap_or(room.sessions.on_max_context),
+        }
+    }
+
     pub(crate) fn opencode_sandbox(&self) -> SandboxMode {
         self.1
     }
@@ -252,6 +268,11 @@ impl Settings {
                     }
                     "timeout" => strength.calls.timeout = Some(parse_duration(&quoted(value)?)?),
                     "mode" => strength.calls.mode = Some(quoted(value)?.parse()?),
+                    "session" => strength.calls.resume = Some(parse_session(value)?),
+                    "max_context" => strength.calls.max_context = Some(value.parse()?),
+                    "on_max_context" => {
+                        strength.calls.on_max_context = Some(quoted(value)?.parse()?)
+                    }
                     "enabled" => strength.enabled = value.parse()?,
                     "weight" => strength.weight = value.parse()?,
                     "tiers" => {

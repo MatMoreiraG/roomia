@@ -8,3 +8,4 @@ pub mod room;
 pub mod route;
 pub mod statusline;
 pub mod worker;
+mod workspace_diff;

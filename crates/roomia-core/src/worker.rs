@@ -314,6 +314,8 @@ mod tests {
                 text: format!("reply to {prompt}"),
                 usage: Default::default(),
                 seconds: 0.0,
+                metrics: Default::default(),
+                session_totals: None,
             })
         }
         fn interactive_cmd(&self, _: &Room) -> Option<Command> {
