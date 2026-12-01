@@ -52,7 +52,8 @@ def verify(task):
         shutil.copytree(task / "solution", reference, dirs_exist_ok=True)
         second, second_error = grade(task, reference)
         ok = (not first_error and not second_error and not first["pass"] and second["pass"]
-              and (not task.name.startswith("06-") or second["score"] >= 0.8))
+              and (not task.name.startswith("06-") or second["score"] >= 0.8)
+              and (not task.name.startswith("11-") or second["score"] >= 0.9))
         print(f"{task.name} {'OK' if ok else 'INVALID'} "
               f"(baseline {first['score']:g}, reference {second['score']:g})")
         if not ok:

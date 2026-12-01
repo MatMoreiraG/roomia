@@ -1,0 +1,8 @@
+- A retried POST gets a fresh assignment number, so pager deduplication misses the duplicate and a second truck can roll. Persist a client-generated idempotency key and its result atomically with admission.
+- Clock skew between regions lets an old edit override a cancellation. Serialize revisions per case through a quorum and reject stale conditional updates, including while a region is isolated.
+- The unbounded in-memory FIFO grows throughout maintenance until a host runs out of memory. Cap resident staging by bytes and fetch bounded batches from durable storage.
+- Authorization follows the preview page and history write. A forbidden dispatcher can trigger real notifications. Verify the tenant and team grant before any assignment side effect.
+- The routing directory is a single point of failure. A host outage halts both regions for the restore interval. Replicate route state and test failover during a shift change.
+- Admission ignores delivery backlog. As workers slow, accepted work grows faster than it drains and one tenant can starve others. Apply backpressure with per-tenant admission limits and retry-after responses.
+- Callback numbers and free text expose PII in broadly searchable logs long after case expiry. Redact request bodies and log only scoped identifiers, status and timing.
+- Separate history and outbound transactions leave an assignment with no delivery row after a crash between commits. Insert both in one atomic transaction and retain the fenced outbox worker.
