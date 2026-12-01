@@ -5,6 +5,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,8 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, Turn, Usage, command, json_lines,
-        spawn_checked, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
+        json_lines, spawn_checked, tokens, turn,
     },
     platform,
     quota::Quota,
@@ -32,7 +33,7 @@ impl Adapter for OpenCode {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        call(self.name(), &self.0, room, prompt, || Ok(()), || Ok(()))
+        call(self.name(), &self.0, room, prompt, |_| Ok(()), || Ok(()))
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -49,10 +50,12 @@ pub(super) fn call(
     config: &Config,
     room: &Room,
     prompt: &str,
-    prepare: impl FnOnce() -> Result<()>,
+    prepare: impl FnOnce(ProcessLimits) -> Result<()>,
     check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
     adapter::call(agent, room, config, prompt, |session, prompt| {
+        let began = Instant::now();
+        let limits = config.process_limits();
         let workspace = room.workspace();
         let cmd = headless_cmd(agent, config, room, session.resume.as_deref(), prompt);
         let policy = room.ensure_routing_config()?;
@@ -60,11 +63,11 @@ pub(super) fn call(
         let cmd = platform::sandbox(cmd, room.path(), &workspace, &policy, sandbox, || {
             state_dirs(&config.home)
         })?;
-        prepare()?;
+        prepare(limits.remaining(began.elapsed())?)?;
         let mut steps = Steps::default();
         let output = spawn_checked(
             cmd,
-            config.timeout,
+            limits.remaining(began.elapsed())?,
             |line| {
                 if let Ok(event) = serde_json::from_slice(line) {
                     session.observe(&event, "sessionID");

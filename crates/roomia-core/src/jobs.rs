@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    collections::HashMap,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -19,6 +21,7 @@ use serde_json::{Value, json};
 use crate::{
     adapter::{Config, Effort},
     adapters::{agy, claude, codex, opencode},
+    call_policy::DEFAULT_PROGRESS_CHARS,
     room::{Room, atomic_write},
 };
 
@@ -62,6 +65,8 @@ struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     timeout_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    hard_timeout_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     seen_at: Option<DateTime<Utc>>,
     task: String,
     started: DateTime<Utc>,
@@ -93,6 +98,7 @@ impl Job {
             effort: config.effort,
             estimate: config.estimate,
             timeout_seconds: Some(config.timeout.as_secs_f64()),
+            hard_timeout_seconds: Some(config.hard_timeout.as_secs_f64()),
             seen_at: None,
             task: task.into(),
             started: Utc::now(),
@@ -115,6 +121,16 @@ pub struct SessionJob {
     pub id: String,
     pub agent: String,
     pub session: String,
+}
+
+#[derive(Default)]
+pub struct JobPolls(HashMap<String, PollSnapshot>);
+
+#[derive(PartialEq, Eq)]
+struct PollSnapshot {
+    log: Option<(u64, Option<SystemTime>)>,
+    agent: String,
+    progress_chars: usize,
 }
 
 #[derive(Deserialize)]
@@ -299,6 +315,7 @@ impl Jobs {
             effort: None,
             estimate: None,
             timeout_seconds: None,
+            hard_timeout_seconds: None,
             seen_at: None,
             task: task.into(),
             started,
@@ -543,6 +560,7 @@ impl Jobs {
         job.effort = config.effort;
         job.estimate = config.estimate;
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
+        job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
         self.save(&job)
     }
 
@@ -574,6 +592,24 @@ impl Jobs {
     }
 
     pub fn status(&self, id: Option<&str>) -> Result<Value> {
+        self.status_with(id, DEFAULT_PROGRESS_CHARS, None)
+    }
+
+    pub fn poll_status(
+        &self,
+        id: Option<&str>,
+        progress_chars: usize,
+        polls: &mut JobPolls,
+    ) -> Result<Value> {
+        self.status_with(id, progress_chars, Some(polls))
+    }
+
+    fn status_with(
+        &self,
+        id: Option<&str>,
+        progress_chars: usize,
+        mut polls: Option<&mut JobPolls>,
+    ) -> Result<Value> {
         let lock = self.lock()?;
         let Some(id) = id else {
             let mut jobs = self
@@ -589,14 +625,80 @@ impl Jobs {
             drop(lock);
             let jobs = jobs
                 .iter()
-                .map(|job| self.view(job))
+                .map(|job| self.poll_view(job, progress_chars, polls.as_deref_mut(), true))
                 .collect::<Result<Vec<_>>>()?;
             return Ok(json!({"jobs": jobs}));
         };
         let mut job = self.read(&self.resolve(id)?)?;
         self.refresh(&mut job)?;
         drop(lock);
-        self.view(&job)
+        self.poll_view(&job, progress_chars, polls, false)
+    }
+
+    fn poll_view(
+        &self,
+        job: &Job,
+        progress_chars: usize,
+        polls: Option<&mut JobPolls>,
+        list: bool,
+    ) -> Result<Value> {
+        if let Some(polls) = polls {
+            if job.status == Status::Running {
+                let log = fs::metadata(self.path(&job.id, "log")?)
+                    .ok()
+                    .map(|log| (log.len(), log.modified().ok()));
+                let current = PollSnapshot {
+                    log,
+                    agent: job.agent.clone(),
+                    progress_chars,
+                };
+                if polls.0.get(&job.id) == Some(&current) {
+                    let seconds = (Utc::now() - job.started).num_seconds().max(0);
+                    let elapsed = if seconds >= 60 {
+                        format!("{}m", seconds / 60)
+                    } else {
+                        format!("{seconds}s")
+                    };
+                    let message = format!("running {elapsed}, no new output");
+                    return Ok(if list {
+                        json!({"id": job.id, "status": job.status, "message": message})
+                    } else {
+                        message.into()
+                    });
+                }
+                let view = self.view(job, progress_chars)?;
+                polls.0.insert(job.id.clone(), current);
+                return Ok(view);
+            }
+            polls.0.remove(&job.id);
+        }
+        self.view(job, progress_chars)
+    }
+
+    pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        let id = self.resolve(prefix)?;
+        let started = Instant::now();
+        loop {
+            let pending = {
+                let _lock = self.lock()?;
+                let mut job = self.read(&id)?;
+                self.refresh(&mut job)?;
+                job.status.pending()
+            };
+            if !pending {
+                return self.result(&id);
+            }
+            let interval = Duration::from_millis(50);
+            let sleep = match timeout {
+                Some(timeout) => {
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    ensure!(!remaining.is_zero(), "timed out waiting for job {id}");
+                    interval.min(remaining)
+                }
+                None => interval,
+            };
+            thread::sleep(sleep);
+        }
     }
 
     pub fn result(&self, id: &str) -> Result<Value> {
@@ -644,10 +746,10 @@ impl Jobs {
         job.plan = None;
         self.save(&job)?;
         drop(lock);
-        self.view(&job)
+        self.view(&job, DEFAULT_PROGRESS_CHARS)
     }
 
-    fn view(&self, job: &Job) -> Result<Value> {
+    fn view(&self, job: &Job, progress_chars: usize) -> Result<Value> {
         let finished = job.finished.unwrap_or_else(Utc::now);
         let elapsed = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
         let progress = if job.handoff {
@@ -656,6 +758,7 @@ impl Jobs {
                 push_text(
                     &mut text,
                     &read_handoff_reply(&self.handoff_result(&job.id))?,
+                    progress_chars,
                 );
             }
             json!({"text": text, "events": 0, "text_events": 0})
@@ -664,12 +767,13 @@ impl Jobs {
             let reply = (job.status == Status::Done)
                 .then(|| self.path(&job.id, "md"))
                 .transpose()?;
-            progress(&path, reply.as_deref())?
+            progress(&path, reply.as_deref(), progress_chars)?
         };
         Ok(json!({
             "id": job.id, "agent": job.agent, "model": job.model, "effort": job.effort, "task": job.task,
             "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
+            "hard_timeout_seconds": job.hard_timeout_seconds,
             "session": job.session, "error": job.error, "elapsed": elapsed,
             "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
             "progress": progress,
@@ -740,22 +844,21 @@ fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf
     })
 }
 
-fn push_text(text: &mut String, part: &str) {
-    const LIMIT: usize = 1500;
-    if part.is_empty() {
+fn push_text(text: &mut String, part: &str, limit: usize) {
+    if limit == 0 || part.is_empty() {
         return;
     }
     if !text.is_empty() {
         text.push('\n');
     }
     text.push_str(part);
-    if let Some((index, _)) = text.char_indices().rev().nth(LIMIT) {
+    if let Some((index, _)) = text.char_indices().rev().nth(limit) {
         let start = index + text[index..].chars().next().unwrap().len_utf8();
         text.drain(..start);
     }
 }
 
-fn progress(path: &Path, completed_reply: Option<&Path>) -> Result<Value> {
+fn progress(path: &Path, completed_reply: Option<&Path>, limit: usize) -> Result<Value> {
     let mut text = String::new();
     let mut events = 0;
     let mut text_events = 0;
@@ -772,14 +875,14 @@ fn progress(path: &Path, completed_reply: Option<&Path>) -> Result<Value> {
                     if let Some(part) = claude::result_text(&event) {
                         // Claude repeats the streamed answer in its result.
                         text.clear();
-                        push_text(&mut text, part);
+                        push_text(&mut text, part, limit);
                         has_text = !part.is_empty();
                     } else {
                         let part = codex::event_text(&event)
                             .or_else(|| opencode::event_text(&event))
                             .or_else(|| agy::event_text(&event));
                         for part in part.into_iter().chain(claude::assistant_text(&event)) {
-                            push_text(&mut text, part);
+                            push_text(&mut text, part, limit);
                             has_text |= !part.is_empty();
                         }
                     }
@@ -791,10 +894,11 @@ fn progress(path: &Path, completed_reply: Option<&Path>) -> Result<Value> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    if text.is_empty()
+    if limit > 0
+        && text.is_empty()
         && let Some(path) = completed_reply
     {
-        push_text(&mut text, &fs::read_to_string(path)?);
+        push_text(&mut text, &fs::read_to_string(path)?, limit);
     }
     Ok(json!({"text": text, "events": events, "text_events": text_events}))
 }
@@ -987,21 +1091,71 @@ mod tests {
                 json!({"type":"item.completed","item":{"type":"command_execution","aggregated_output":"command payload"}}),
             ),
         )?;
-        let view = progress(&path, None)?;
+        let view = progress(&path, None, DEFAULT_PROGRESS_CHARS)?;
         assert_eq!(
             view,
             json!({"text":"Claude result\nAgy\nOpenCode\nCodex","events":6,"text_events":5})
         );
-        let large = format!("discarded{}", "é".repeat(1499));
+        let large = format!("discarded{}", "é".repeat(399));
         let mut log = OpenOptions::new().append(true).open(&path)?;
         writeln!(
             log,
             "{}",
             json!({"type":"text","part":{"text":format!("{large}✓")}})
         )?;
-        let view = progress(&path, None)?;
-        assert_eq!(view["text"], format!("{}✓", "é".repeat(1499)));
+        let view = progress(&path, None, DEFAULT_PROGRESS_CHARS)?;
+        assert_eq!(view["text"], format!("{}✓", "é".repeat(399)));
+        assert_eq!(progress(&path, None, 2)?["text"], "é✓");
+        assert_eq!(progress(&path, None, 0)?["text"], "");
         assert_eq!(view["events"], 7);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poll_replies_are_per_job_and_change_with_new_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let jobs = Jobs(dir.path().into());
+        let mut job = Job::running(
+            "test1".into(),
+            "codex",
+            &Config::default(),
+            "Task",
+            process::id(),
+        );
+        job.started -= chrono::TimeDelta::minutes(4);
+        jobs.save(&job)?;
+        let mut polls = JobPolls::default();
+        assert_eq!(
+            jobs.poll_status(Some("test"), 5, &mut polls)?["progress"]["text"],
+            ""
+        );
+        assert_eq!(
+            jobs.poll_status(Some("test1"), 5, &mut polls)?,
+            "running 4m, no new output"
+        );
+        fs::write(
+            jobs.path("test1", "log")?,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"First update"}}"#,
+        )?;
+        assert_eq!(
+            jobs.poll_status(Some("test1"), 5, &mut polls)?["progress"]["text"],
+            "pdate"
+        );
+        assert_eq!(
+            jobs.poll_status(None, 5, &mut polls)?["jobs"][0],
+            json!({"id": "test1", "status": "running", "message": "running 4m, no new output"})
+        );
+        assert_eq!(
+            jobs.poll_status(Some("test1"), 6, &mut polls)?["progress"]["text"],
+            "update"
+        );
+        job.status = Status::Timeout;
+        jobs.save(&job)?;
+        assert_eq!(
+            jobs.poll_status(Some("test1"), 6, &mut polls)?["status"],
+            "timeout"
+        );
         Ok(())
     }
 }

@@ -3,7 +3,7 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, OpenOptions},
-    io::{BufRead, BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     str::FromStr,
@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    call_policy::{Continue, DEFAULT_TIMEOUT, OnMaxContext, SessionOptions},
+    call_policy::{
+        Continue, DEFAULT_HARD_TIMEOUT, DEFAULT_TIMEOUT, Notes, OnMaxContext, PromptOptions,
+        SessionOptions,
+    },
     jobs::{self, Jobs},
     quota::Quota,
     room::{CostEntry, Room, atomic_write},
@@ -155,8 +158,10 @@ pub struct Config {
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
     pub timeout: Duration,
+    pub hard_timeout: Duration,
     pub local_ctl: PathBuf,
     pub sessions: SessionOptions,
+    pub prompt: PromptOptions,
 }
 
 impl Default for Config {
@@ -171,12 +176,22 @@ impl Default for Config {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
             timeout: DEFAULT_TIMEOUT,
+            hard_timeout: DEFAULT_HARD_TIMEOUT,
             sessions: SessionOptions::default(),
+            prompt: PromptOptions::default(),
         }
     }
 }
 
 impl Config {
+    pub(crate) fn process_limits(&self) -> ProcessLimits {
+        ProcessLimits {
+            hard: self.hard_timeout,
+            idle: Some(self.timeout),
+            spent: Duration::ZERO,
+        }
+    }
+
     pub(crate) fn effort_arg(&self, cmd: &mut Command) {
         if let Some(effort) = self.effort {
             cmd.args(["--effort", effort.name()]);
@@ -293,7 +308,7 @@ pub(crate) fn call(
     let mut note = (agent == "opencode" && config.effort.is_some() && config.model.is_none())
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
     let mut session = SessionRun::default();
-    let mut prompt = workspace_prompt(room, prompt);
+    let mut prompt = workspace_prompt(room, prompt, config.prompt)?;
     if options.max_context > 0
         && previous()
             .find_map(|entry| entry.metrics.context_end)
@@ -449,15 +464,50 @@ pub(crate) fn command(agent: &str, workspace: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn workspace_prompt<'a>(room: &Room, prompt: &'a str) -> Cow<'a, str> {
-    match room.notes_dir() {
-        Some(dir) => format!(
-            "Room notes (minutes.md, board.md, memory/, deliverables/) are in {}.\n{prompt}",
-            dir.display()
-        )
-        .into(),
-        None => prompt.into(),
+fn workspace_prompt<'a>(
+    room: &Room,
+    prompt: &'a str,
+    options: PromptOptions,
+) -> Result<Cow<'a, str>> {
+    let mut prompt = Cow::Borrowed(prompt);
+    match options.notes {
+        Notes::Pointer => {
+            prompt.to_mut().push_str(&format!(
+                "\n\nSee {} for project notes, {} for the board, and {} for minutes. Put deliverables in {}.",
+                room.workspace().join("crates/NOTES.md").display(),
+                room.path().join("board.md").display(),
+                room.path().join("minutes.md").display(),
+                room.path().join("deliverables").display(),
+            ));
+        }
+        Notes::Brief => {
+            let board = room.read_board()?;
+            let mut include = false;
+            for line in board.lines() {
+                if let Some(title) = line.strip_prefix("## ") {
+                    let title = title.split_once(" (").map_or(title, |(name, _)| name);
+                    include = matches!(title.trim(), "Now" | "Decisions");
+                    if include {
+                        prompt.to_mut().push('\n');
+                    }
+                } else if line.starts_with("# ") {
+                    include = false;
+                }
+                if include {
+                    prompt.to_mut().push('\n');
+                    prompt.to_mut().push_str(line);
+                }
+            }
+        }
+        Notes::None => {}
     }
+    if options.reply_lines > 0 {
+        prompt.to_mut().push_str(&format!(
+            "\n\nReply in at most {} lines; put details in files.",
+            options.reply_lines,
+        ));
+    }
+    Ok(prompt)
 }
 
 pub(crate) struct Output {
@@ -497,37 +547,79 @@ impl Output {
 const ERROR_LINES: usize = 20;
 
 #[derive(Debug)]
-pub struct CallTimeout(Duration);
+pub enum CallTimeout {
+    Idle(Duration),
+    Hard(Duration),
+}
 
 impl std::fmt::Display for CallTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CLI timed out after {} seconds", self.0.as_secs_f64())
+        match self {
+            Self::Idle(limit) => write!(
+                f,
+                "CLI timed out after {} seconds without output",
+                limit.as_secs_f64()
+            ),
+            Self::Hard(limit) => write!(
+                f,
+                "CLI timed out after {} seconds (hard limit)",
+                limit.as_secs_f64()
+            ),
+        }
     }
 }
 
 impl std::error::Error for CallTimeout {}
 
 enum Message {
-    Line(Vec<u8>),
+    Stdout(Vec<u8>),
     StdoutDone(std::io::Result<()>),
     Stderr(Vec<u8>),
     StderrDone(std::io::Result<()>),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ProcessLimits {
+    hard: Duration,
+    idle: Option<Duration>,
+    spent: Duration,
+}
+
+impl From<Duration> for ProcessLimits {
+    fn from(hard: Duration) -> Self {
+        Self {
+            hard,
+            idle: None,
+            spent: Duration::ZERO,
+        }
+    }
+}
+
+impl ProcessLimits {
+    pub(crate) fn remaining(self, elapsed: Duration) -> Result<Self> {
+        let spent = self.spent.saturating_add(elapsed);
+        if spent >= self.hard {
+            return Err(CallTimeout::Hard(self.hard).into());
+        }
+        Ok(Self { spent, ..self })
+    }
+}
+
 pub(crate) fn spawn(
     cmd: Command,
-    timeout: Duration,
+    limits: impl Into<ProcessLimits>,
     on_line: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<Output> {
-    spawn_checked(cmd, timeout, on_line, || Ok(()))
+    spawn_checked(cmd, limits, on_line, || Ok(()))
 }
 
 pub(crate) fn spawn_checked(
     mut cmd: Command,
-    timeout: Duration,
+    limits: impl Into<ProcessLimits>,
     mut on_line: impl FnMut(&[u8]) -> Result<()>,
     mut check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
+    let limits = limits.into();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -541,20 +633,19 @@ pub(crate) fn spawn_checked(
     }
     let mut child = cmd.spawn().context("could not start CLI")?;
     let started = Instant::now();
-    let stdout = child.stdout.take().expect("piped stdout");
+    let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
     let (send, recv) = mpsc::sync_channel(32);
     let send_err = send.clone();
 
     let result = (|| {
         thread::Builder::new().spawn(move || {
-            let mut reader = BufReader::new(stdout);
+            let mut buffer = [0; 8192];
             loop {
-                let mut line = Vec::new();
-                match reader.read_until(b'\n', &mut line) {
+                match stdout.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(_) => {
-                        if send.send(Message::Line(line)).is_err() {
+                    Ok(size) => {
+                        if send.send(Message::Stdout(buffer[..size].to_vec())).is_err() {
                             return;
                         }
                     }
@@ -589,11 +680,19 @@ pub(crate) fn spawn_checked(
         })?;
 
         let mut stdout = Vec::new();
+        let mut line_start = 0;
+        let mut last_output = started;
         let mut stdout_done = false;
         let mut stderr = Vec::new();
         let mut stderr_done = false;
         let log_output = jobs::active();
-        while started.elapsed() < timeout {
+        let mut stdout_line = |line: &[u8]| {
+            if log_output {
+                jobs::output(line)?;
+            }
+            on_line(line)
+        };
+        loop {
             if jobs::cancellable() {
                 jobs::check_cancelled()?;
             }
@@ -608,22 +707,52 @@ pub(crate) fn spawn_checked(
                     stderr,
                 });
             }
-            let wait = timeout
-                .saturating_sub(started.elapsed())
+            let now = Instant::now();
+            let hard_left = limits
+                .hard
+                .saturating_sub(limits.spent.saturating_add(now - started));
+            let idle_left = limits
+                .idle
+                .map(|idle| idle.saturating_sub(now - last_output));
+            let timeout = if hard_left.is_zero() {
+                Some(CallTimeout::Hard(limits.hard))
+            } else {
+                limits
+                    .idle
+                    .zip(idle_left)
+                    .filter(|(_, remaining)| remaining.is_zero())
+                    .map(|(idle, _)| CallTimeout::Idle(idle))
+            };
+            if let Some(timeout) = timeout {
+                if !stdout_done && line_start < stdout.len() {
+                    // A final JSON event can arrive without a newline before the CLI stalls.
+                    let _ = stdout_line(&stdout[line_start..]);
+                }
+                return Err(timeout.into());
+            }
+            let wait = hard_left
+                .min(idle_left.unwrap_or(hard_left))
                 .min(Duration::from_millis(20));
             match recv.recv_timeout(wait) {
-                Ok(Message::Line(line)) => {
-                    if log_output {
-                        jobs::output(&line)?;
+                Ok(Message::Stdout(bytes)) => {
+                    last_output = Instant::now();
+                    let offset = stdout.len();
+                    stdout.extend(&bytes);
+                    for (i, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
+                        let end = offset + i + 1;
+                        stdout_line(&stdout[line_start..end])?;
+                        line_start = end;
                     }
-                    on_line(&line)?;
-                    stdout.extend(line);
                 }
                 Ok(Message::StdoutDone(result)) => {
                     result?;
+                    if line_start < stdout.len() {
+                        stdout_line(&stdout[line_start..])?;
+                    }
                     stdout_done = true;
                 }
                 Ok(Message::Stderr(bytes)) => {
+                    last_output = Instant::now();
                     if log_output {
                         jobs::output(&bytes)?;
                     }
@@ -637,7 +766,6 @@ pub(crate) fn spawn_checked(
                 Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(wait),
             }
         }
-        Err(CallTimeout(timeout).into())
     })();
     if result.is_err() {
         terminate(&mut child);
@@ -663,20 +791,90 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prefix_points_to_room_only_for_a_separate_workspace() -> Result<()> {
+    fn prompt_appends_the_selected_notes_and_reply_budget() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room_path = dir.path().join("room");
-        let room = Room::init(&room_path)?;
-        assert_eq!(workspace_prompt(&room, "Do the task"), "Do the task");
-
         let room = Room::init_with_workspace(&room_path, Some(dir.path()))?;
-        assert_eq!(
-            workspace_prompt(&room, "Do the task"),
-            format!(
-                "Room notes (minutes.md, board.md, memory/, deliverables/) are in {}.\nDo the task",
-                room.path().display()
-            )
+        room.write_board(
+            "# Board\n\n## Now (today)\nCurrent work.\n### Detail\nMore.\n\n## Next\nLater.\n\n## Decisions\nAgreed.\n\n## Rules\nOther.\n",
+        )?;
+        let pointer = workspace_prompt(&room, "Do the task", PromptOptions::default())?;
+        assert!(pointer.starts_with("Do the task\n\n"));
+        let line = pointer.lines().nth(2).unwrap();
+        for path in [
+            dir.path().join("crates/NOTES.md"),
+            room.path().join("board.md"),
+            room.path().join("minutes.md"),
+        ] {
+            assert!(line.contains(path.to_str().unwrap()));
+        }
+        assert!(pointer.ends_with("Reply in at most 5 lines; put details in files."));
+        assert!(!pointer.contains("Current work."));
+        let brief = workspace_prompt(
+            &room,
+            "Do the task",
+            PromptOptions {
+                notes: Notes::Brief,
+                reply_lines: 2,
+            },
+        )?;
+        assert!(brief.contains("## Now (today)\nCurrent work.\n### Detail\nMore."));
+        assert!(brief.contains("## Decisions\nAgreed."));
+        assert!(!brief.contains("Later."));
+        assert!(!brief.contains("Other."));
+        assert!(brief.ends_with("Reply in at most 2 lines; put details in files."));
+        let none = workspace_prompt(
+            &room,
+            "Do the task",
+            PromptOptions {
+                notes: Notes::None,
+                reply_lines: 0,
+            },
+        )?;
+        assert_eq!(none, "Do the task");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_limit_counts_partial_stdout_and_stderr_but_hard_limit_still_applies() -> Result<()> {
+        let idle = Duration::from_millis(300);
+        let hard = Duration::from_millis(650);
+        let limits = ProcessLimits {
+            idle: Some(idle),
+            ..hard.into()
+        };
+        let mut silent = Command::new("/bin/sh");
+        silent.args(["-c", "/bin/sleep 5"]);
+        let error = spawn(silent, limits, |_| Ok(())).err().unwrap();
+        assert!(
+            matches!(error.downcast_ref::<CallTimeout>(), Some(CallTimeout::Idle(limit)) if *limit == idle)
         );
+
+        for output in ["printf x", "printf x >&2"] {
+            let mut active = Command::new("/bin/sh");
+            active.args([
+                "-c",
+                &format!("while :; do {output}; /bin/sleep 0.05; done"),
+            ]);
+            let error = spawn(active, limits, |_| Ok(())).err().unwrap();
+            assert!(
+                matches!(error.downcast_ref::<CallTimeout>(), Some(CallTimeout::Hard(limit)) if *limit == hard)
+            );
+        }
+        let mut succeeds = Command::new("/bin/sh");
+        succeeds.args([
+            "-c",
+            "for n in 1 2 3 4 5; do printf x; /bin/sleep 0.08; done",
+        ]);
+        let mut lines = Vec::new();
+        let output = spawn(succeeds, limits, |line| {
+            lines.push(line.to_vec());
+            Ok(())
+        })?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"xxxxx");
+        assert_eq!(lines, [b"xxxxx".to_vec()]);
         Ok(())
     }
 }

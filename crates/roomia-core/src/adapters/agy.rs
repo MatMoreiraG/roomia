@@ -38,7 +38,7 @@ impl Adapter for Agy {
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
             let cmd = self.headless_cmd(room, session.resume.as_deref(), prompt);
-            let output = spawn(cmd, self.0.timeout, |line| {
+            let output = spawn(cmd, self.0.process_limits(), |line| {
                 if let Ok(event) = serde_json::from_slice(line) {
                     session.observe(&event, "conversation_id");
                 }

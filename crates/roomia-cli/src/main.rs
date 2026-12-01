@@ -63,6 +63,7 @@ enum Action {
         effort: Option<Effort>,
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
+        /// Stop the call after this long without CLI output.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
         #[arg(long)]
@@ -96,11 +97,15 @@ enum Action {
         command: BacklogAction,
     },
     Jobs,
+    /// Inspect a job, cancel it, or wait for its result.
     Job {
-        #[arg(value_name = "ID|cancel")]
+        #[arg(value_name = "ID|cancel|wait")]
         id: String,
-        #[arg(value_name = "ID", required_if_eq("id", "cancel"))]
-        cancel_id: Option<String>,
+        #[arg(value_name = "ID", required_if_eq_any([("id", "cancel"), ("id", "wait")]))]
+        target: Option<String>,
+        /// Limit how long to wait for a job.
+        #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
+        timeout: Option<Duration>,
     },
     #[command(hide = true)]
     JobRun {
@@ -274,6 +279,9 @@ fn main() -> Result<()> {
                 },
             )?;
             if let Some(text) = result["text"].as_str() {
+                if let Some(warning) = result["warning"].as_str() {
+                    eprintln!("Warning: {warning}");
+                }
                 println!("{text}");
             } else {
                 println!("{result}");
@@ -285,20 +293,38 @@ fn main() -> Result<()> {
         Action::Jobs => {
             println!("{}", Jobs::new(&Room::open(room_path)?).status(None)?);
         }
-        Action::Job { id, cancel_id } => {
+        Action::Job {
+            id,
+            target,
+            timeout,
+        } => {
             let room = Room::open(room_path)?;
             let jobs = Jobs::new(&room);
-            if id == "cancel" {
-                let id = cancel_id.as_deref().context("missing job id to cancel")?;
-                println!("{}", jobs.cancel(id)?);
-            } else {
-                anyhow::ensure!(cancel_id.is_none(), "unexpected second job id");
-                let mut status = jobs.status(Some(&id))?;
-                if status["status"] == "done" {
-                    let id = status["id"].as_str().context("missing job id")?;
-                    status["result"] = jobs.result(id)?;
+            anyhow::ensure!(
+                timeout.is_none() || id == "wait",
+                "--timeout requires job wait"
+            );
+            match id.as_str() {
+                "cancel" => println!(
+                    "{}",
+                    jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
+                ),
+                "wait" => println!(
+                    "{}",
+                    jobs.wait(
+                        target.as_deref().context("missing job id to wait for")?,
+                        timeout
+                    )?
+                ),
+                _ => {
+                    anyhow::ensure!(target.is_none(), "unexpected second job id");
+                    let mut status = jobs.status(Some(&id))?;
+                    if status["status"] == "done" {
+                        let id = status["id"].as_str().context("missing job id")?;
+                        status["result"] = jobs.result(id)?;
+                    }
+                    println!("{status}");
                 }
-                println!("{status}");
             }
         }
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,

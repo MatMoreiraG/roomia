@@ -7,6 +7,7 @@
   - [Gemini CLI and Antigravity](#gemini-cli-and-antigravity)
     - [Status line](#status-line)
 - [Background calls](#background-calls)
+- [Call prompts](#call-prompts)
 - [Call sessions and cost](#call-sessions-and-cost)
 - [OpenCode](#opencode)
 - [Local and backlog](#local-and-backlog)
@@ -118,13 +119,19 @@ The Nerd Font icons are OpenAI U+EC81 for Codex, Claude U+EC82, Google U+F02AD f
 
 ## Background calls
 
-On Linux, use `roomia call codex "Review the board" --background --timeout 30m` or pass `background: true` to MCP `call_agent`. The runner survives MCP server exit. Calls to a busy agent wait for its session lock, including background jobs.
+On Linux, use `roomia call codex "Review the board" --background` or pass `background: true` to MCP `call_agent`. The runner survives MCP server exit. Calls to a busy agent wait for its session lock, including background jobs.
 
-Set `mode` and `timeout` under `[calls]` in `room.toml` or under an agent such as `[codex]` in `routing.toml`. Settings apply in this order: per-call, agent, room, built-in defaults. The defaults are `"sync"` and `"10m"`. In `"auto"` mode, a timeout above `[calls].sync_limit` (default `"5m"`) runs in the background.
+Set `mode`, `timeout`, and `hard_timeout` under `[calls]` in `room.toml` or under an agent such as `[codex]` in `routing.toml`. The default mode is `"sync"`. Output resets the idle `timeout`, which defaults to `"10m"` and can be overridden with `--timeout` or MCP `timeout`. The `hard_timeout` defaults to `"60m"` and still applies while the CLI is producing output. The estimate sets the status line color, and the call reply warns when it exceeds either timeout. When the CLI reports a session ID before a timeout, the job keeps it for `--continue`.
 
-Set `[mcp].max_block` in `room.toml` to move calls above that timeout to the background even in sync mode. The limit includes the potential retry budget. Keep it below your client’s tool timeout (`MCP_TOOL_TIMEOUT` in Claude Code) and leave time for setup and session lock waits.
+In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
 
-Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job ID`, and `roomia job cancel ID`. Use a full job ID or a unique prefix. Status shows up to 1,500 characters of agent text and event counts. The room’s `jobs/` directory stores each record, raw output log and completed reply.
+Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job ID`, and `roomia job cancel ID`. Status shows the last 400 characters of progress by default. Set `[mcp].progress_chars` to change the limit for MCP or set it to zero to hide progress text. When a running job has produced no new output since its last status check in the same MCP connection, the reply gives only its elapsed time and reports no new output.
+
+Run `roomia job wait ID [--timeout D]` with a full job ID or a unique prefix. It waits for the result and exits 0 on completion or 1 on failure, cancellation, or timeout. A wait timeout leaves the job running. The room’s `jobs/` directory stores the record, raw output, and completed reply.
+
+## Call prompts
+
+Set `notes` and `reply_lines` under `[calls]` in `room.toml` or per agent in `routing.toml`. The default `notes = "pointer"` adds one line with paths to `crates/NOTES.md`, the board, the minutes, and deliverables. Use `"brief"` to append the board’s Now and Decisions sections, or `"none"` to skip notes. The default `reply_lines = 5` asks for a short reply with details in files. Set it to zero to omit that instruction.
 
 ## Call sessions and cost
 
@@ -132,7 +139,7 @@ Calls start a fresh session by default, and each job records its session. Use `-
 
 Set `session` to `"fresh"` or `"continue"`, `max_context` to a token count (default 120,000, zero disables the cap), and `on_max_context` to `"fresh_summary"` or `"compact"`. Put these under `[calls]` in `room.toml` or override them per agent in `routing.toml`. Above the cap, the default starts fresh with excerpts from the prior task and reply and a Git diff stat. Compact mode keeps the session on Codex and on Claude versions with `--autocompact` at 100,000 tokens or more. Other cases use a fresh summary and record the reason in `costs.log`.
 
-`roomia cost --since 1d --by agent` groups usage by agent. The default groups by job across the full log. The table shows input, cached input, output, the first and last measured prompt sizes, and the number of measured requests. Codex keeps reported cumulative totals in the log and counts their per-call difference. Failed calls contribute usage when the adapter can recover it. Missing context and step counts display as a dash.
+`roomia cost --since 1d --by agent` groups usage by agent. The default groups by job across the full log. The table shows input, cached input, output, the first and last measured prompt sizes, and the number of measured requests. The TOTAL row adds usage and steps across the displayed period. Codex keeps reported cumulative totals in the log and counts their per-call difference. Failed calls contribute usage when the adapter can recover it. Missing context and step counts display as a dash.
 
 ## OpenCode
 

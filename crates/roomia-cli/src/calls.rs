@@ -39,7 +39,9 @@ impl Attempt {
             "estimate": self.config.estimate,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
+            "hard_timeout": self.config.hard_timeout,
             "sessions": self.config.sessions,
+            "prompt": self.config.prompt,
         })
     }
 
@@ -63,13 +65,39 @@ impl Attempt {
                 effort: serde_json::from_value(value["effort"].clone())?,
                 estimate: value["estimate"].as_f64(),
                 timeout: Duration::new(seconds, nanos as u32),
+                hard_timeout: value
+                    .get("hard_timeout")
+                    .map(|limit| serde_json::from_value(limit.clone()))
+                    .transpose()?
+                    .unwrap_or(roomia_core::call_policy::DEFAULT_HARD_TIMEOUT),
                 sessions: value
                     .get("sessions")
                     .map(|options| serde_json::from_value(options.clone()))
                     .transpose()?
                     .unwrap_or_default(),
+                prompt: value
+                    .get("prompt")
+                    .map(|options| serde_json::from_value(options.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
                 ..Config::default()
             },
+        })
+    }
+
+    fn estimate_warning(&self) -> Option<String> {
+        let minutes = self.config.estimate?;
+        let (limit, kind) = if self.config.hard_timeout < self.config.timeout {
+            (self.config.hard_timeout, "hard")
+        } else {
+            (self.config.timeout, "idle")
+        };
+        (minutes * 60.0 > limit.as_secs_f64()).then(|| {
+            format!(
+                "Estimate of {minutes}m exceeds the {} {kind} timeout of {}s.",
+                self.agent.name(),
+                limit.as_secs_f64()
+            )
         })
     }
 }
@@ -92,7 +120,7 @@ pub fn config(
         .model
         .clone()
         .or_else(|| settings.model(agent.name()).map(str::to_owned));
-    let (timeout, mode) = settings.call_limits(agent.name(), policy);
+    let (timeout, hard_timeout, mode) = settings.call_limits(agent.name(), policy);
     let mut sessions = settings.call_sessions(agent.name(), policy);
     if let Some(continuation) = &options.continuation {
         sessions.continuation = continuation.clone();
@@ -103,7 +131,9 @@ pub fn config(
         effort: options.effort.or_else(|| settings.effort(agent.name())),
         estimate: options.estimate,
         timeout: options.timeout.unwrap_or(timeout),
+        hard_timeout,
         sessions,
+        prompt: settings.call_prompt(agent.name(), policy),
         ..Config::default()
     };
     let mode = match options.background {
@@ -145,19 +175,24 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         .into_iter()
         .map(|agent| {
             let (config, mode) = config(agent, &options, &settings, &policy);
-            background |= policy.background(mode, config.timeout);
-            total = total.saturating_add(config.timeout);
+            background |= policy.background(mode, config.hard_timeout);
+            total = total.saturating_add(config.hard_timeout);
             Attempt { agent, config }
         })
         .collect::<Vec<_>>();
     let first = attempts.first().context("no agent to call")?;
+    let warning = attempts
+        .iter()
+        .filter_map(Attempt::estimate_warning)
+        .collect::<Vec<_>>()
+        .join(" ");
     if options.mcp {
         if !auto {
             check_quota(&first.agent.adapter(first.config.clone()).quota(room))?;
         }
         background |= policy.max_block.is_some_and(|limit| total > limit);
     }
-    if background {
+    let result = if background {
         let plan = json!({
             "attempts": attempts.iter().map(Attempt::to_json).collect::<Vec<_>>(),
             "mcp": options.mcp,
@@ -172,7 +207,13 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             |id| execute(room, task, attempts, options.mcp, auto, false, id),
             Value::clone,
         )
+    };
+    if warning.is_empty() {
+        return result;
     }
+    let mut result = result.with_context(|| warning.clone())?;
+    result["warning"] = warning.into();
+    Ok(result)
 }
 
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
@@ -204,15 +245,6 @@ fn execute(
     background: bool,
     id: &str,
 ) -> Result<Value> {
-    let prompt = if mcp {
-        format!(
-            "You are a subagent in a roomia room at {}. Read board.md and the recent minutes.md first. \
-             Write any file deliverable into deliverables/. Reply with a short summary.\n\n{task}",
-            room.path().display(),
-        )
-    } else {
-        task.to_owned()
-    };
     let first_line = task.lines().next().unwrap_or_default();
     let mut failures = Vec::new();
     let mut attempts = attempts.into_iter().peekable();
@@ -222,7 +254,7 @@ fn execute(
             jobs::check_cancelled()?;
         }
         Jobs::new(room).attempt(id, name, &config)?;
-        let turn = match agent.adapter(config.clone()).call(room, &prompt) {
+        let turn = match agent.adapter(config.clone()).call(room, task) {
             Ok(turn) => turn,
             Err(error) => {
                 let failure = format!("{name}: {error:#}");
@@ -257,7 +289,9 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roomia_core::call_policy::{OnMaxContext, SessionOptions, parse_duration};
+    use roomia_core::call_policy::{
+        Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
+    };
     use std::fs;
 
     #[test]
@@ -265,7 +299,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         fs::write(
             dir.path().join("routing.toml"),
-            "[codex]\nargs = ['--search']\neffort = 'medium'",
+            "[codex]\nargs = ['--search']\neffort = 'medium'\nnotes = 'none'\nreply_lines = 0",
         )?;
         let settings = Settings::load(dir.path())?;
         let policy = RoomPolicy::default();
@@ -286,6 +320,13 @@ mod tests {
         let decoded = Attempt::from_json(&attempt.to_json())?;
         assert_eq!(decoded.config.args, ["--search"]);
         assert_eq!(decoded.config.effort, Some(Effort::Max));
+        assert_eq!(
+            decoded.config.prompt,
+            PromptOptions {
+                notes: Notes::None,
+                reply_lines: 0
+            }
+        );
         Ok(())
     }
 
@@ -364,10 +405,11 @@ mod tests {
             };
         let (defaults, mode) = config_for(Agent::Codex, None, None, None)?;
         assert_eq!(defaults.timeout, parse_duration("10m")?);
+        assert_eq!(defaults.hard_timeout, parse_duration("60m")?);
         assert_eq!(mode, Mode::Sync);
         fs::write(
             dir.path().join("room.toml"),
-            "[calls]\nmode = 'auto'\ntimeout = '30m'\n",
+            "[calls]\nmode = 'auto'\ntimeout = '30m'\nhard_timeout = '90m'\nnotes = 'brief'\nreply_lines = 3\n",
         )?;
         fs::write(
             dir.path().join("routing.toml"),
@@ -375,16 +417,28 @@ mod tests {
 [codex]
 model = "gpt-6.2-sol"
 timeout = "40m"
+hard_timeout = "3h"
 mode = "background"
 [local]
 timeout = "20h"
+hard_timeout = "21h"
+reply_lines = 6
 "#,
         )?;
         let (room, mode) = config_for(Agent::Agy, None, None, None)?;
         assert_eq!(room.timeout, parse_duration("30m")?);
+        assert_eq!(room.hard_timeout, parse_duration("90m")?);
+        assert_eq!(
+            room.prompt,
+            PromptOptions {
+                notes: Notes::Brief,
+                reply_lines: 3
+            }
+        );
         assert_eq!(mode, Mode::Auto);
         let (agent, mode) = config_for(Agent::Codex, None, None, None)?;
         assert_eq!(agent.timeout, parse_duration("40m")?);
+        assert_eq!(agent.hard_timeout, parse_duration("3h")?);
         assert_eq!(mode, Mode::Background);
         let (override_model, override_mode) = config_for(Agent::Codex, Some("other"), None, None)?;
         assert_eq!(override_model.model.as_deref(), Some("other"));
@@ -392,6 +446,14 @@ timeout = "20h"
         assert_eq!(override_mode, mode);
         let (local, _) = config_for(Agent::Local, None, None, None)?;
         assert_eq!(local.timeout, parse_duration("20h")?);
+        assert_eq!(local.hard_timeout, parse_duration("21h")?);
+        assert_eq!(
+            local.prompt,
+            PromptOptions {
+                notes: Notes::Brief,
+                reply_lines: 6
+            }
+        );
         let timeout = parse_duration("90s")?;
         let (explicit, mode) = config_for(Agent::Codex, None, Some(timeout), Some(false))?;
         assert_eq!(explicit.timeout, timeout);

@@ -43,7 +43,7 @@ impl Adapter for Claude {
             let cache = cache_dir(&self.0.home);
             let cmd = self.headless_cmd(room, session, prompt);
             let mut requests = Requests::default();
-            let output = spawn(cmd, self.0.timeout, |line| {
+            let output = spawn(cmd, self.0.process_limits(), |line| {
                 let Ok(event) = serde_json::from_slice(line) else {
                     return Ok(());
                 };
