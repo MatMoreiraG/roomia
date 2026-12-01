@@ -267,7 +267,10 @@ fn check_dir(dir: &Path) -> Result<()> {
 
 fn valid_name(name: &str) -> bool {
     roomia_core::route::valid_agent_name(name)
-        && !matches!(name, "claude" | "codex" | "agy" | "opencode" | "local")
+        && !matches!(
+            name,
+            "claude" | "codex" | "agy" | "opencode" | "copilot" | "local"
+        )
 }
 
 fn confirm(yes: bool) -> Result<()> {

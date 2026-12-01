@@ -3,7 +3,7 @@
 A shared room for the AI coding CLIs you already use. One of them leads, the others take jobs, and everything
 they say and produce lands in plain files that any of them can read.
 
-roomia does not call model APIs. It drives the CLIs (`claude`, `codex`, `agy`, `opencode`, a local llama.cpp
+roomia does not call model APIs. It drives the CLIs (`claude`, `codex`, `agy`, `opencode`, `copilot`, a local llama.cpp
 model) the way you would from a terminal, keeps one room of notes and results between them, and keeps track of
 what each call cost and how much quota is left. It runs as a command line tool and as an MCP server, so you can
 use it from a terminal, from a leader CLI, or both.

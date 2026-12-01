@@ -377,16 +377,18 @@ fn scripted_conversation() -> Result<()> {
             .contains("Earlier entry")
     );
     let quotas = data(&response[3]);
-    assert_eq!(quotas["quotas"].as_array().unwrap().len(), 5);
+    assert_eq!(quotas["quotas"].as_array().unwrap().len(), 6);
     assert_eq!(
         status["quotas"][2]["windows"][0]["used"],
         json!({"kind":"unknown"})
     );
     assert_eq!(quotas["quotas"][2]["windows"][0]["used"]["kind"], "unknown");
     assert_eq!(quotas["quotas"][3]["plan"], "free");
-    assert_eq!(quotas["quotas"][4]["agent"], "local");
-    assert_eq!(quotas["quotas"][4]["plan"], "local");
-    assert_eq!(quotas["quotas"][4]["windows"], json!([]));
+    assert_eq!(quotas["quotas"][4]["agent"], "copilot");
+    assert_eq!(quotas["quotas"][4]["plan"], "free");
+    assert_eq!(quotas["quotas"][5]["agent"], "local");
+    assert_eq!(quotas["quotas"][5]["plan"], "local");
+    assert_eq!(quotas["quotas"][5]["windows"], json!([]));
     assert_eq!(data(&response[4])["ok"], true);
     assert_eq!(data(&response[5])["ok"], true);
     let status = data(&response[6]);
