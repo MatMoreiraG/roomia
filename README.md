@@ -175,7 +175,7 @@ free one, e.g. OpenCode with a free model) is a valid room.
      memory?
    - **Done 2026-12-01, all three work** (details and numbers: `spikes/RESULTS.md`). GPUI: first frame 125–216 ms, typing latency judged instant by the user,
      ~165 MB with 6 terminals. Next GPUI step: render shaped text runs per row instead of one div per cell.
-1. **Core (Linux only, personal use):** library + CLI with no UI: room state, adapters (Claude + agy + Codex),
+1. **Core (Linux only, personal use):** library + CLI with no UI: room state, adapters (Claude + agy + Codex + OpenCode for free models),
    headless calls with persistent sessions, quota reading from logs, an MCP server for the leader to delegate.
 2. **GPUI interface:** leader terminal, worker little windows (pre-warmed/frozen), role switching (leader ↔ subagent)
    in each terminal, live output panel, quota panel.
