@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use roomia_core::{
-    adapter::Config,
+    adapter::{Config, Effort},
     call_policy::{Mode, RoomPolicy},
     jobs::{self, Jobs},
     room::Room,
@@ -15,6 +15,7 @@ use crate::{Agent, mcp::check_quota, route_task};
 #[derive(Default)]
 pub struct Options {
     pub model: Option<String>,
+    pub effort: Option<Effort>,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -31,6 +32,8 @@ impl Attempt {
         json!({
             "agent": self.agent.name(),
             "model": self.config.model,
+            "args": self.config.args,
+            "effort": self.config.effort,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
         })
@@ -48,6 +51,12 @@ impl Attempt {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             config: Config {
                 model: value["model"].as_str().map(str::to_owned),
+                args: value
+                    .get("args")
+                    .map(|args| serde_json::from_value(args.clone()))
+                    .transpose()?
+                    .unwrap_or_default(),
+                effort: serde_json::from_value(value["effort"].clone())?,
                 timeout: Duration::new(seconds, nanos as u32),
                 ..Config::default()
             },
@@ -68,6 +77,8 @@ pub fn config(
     let (timeout, mode) = settings.call_limits(agent.name(), policy);
     let config = Config {
         model,
+        args: settings.args(agent.name()).to_vec(),
+        effort: options.effort.or_else(|| settings.effort(agent.name())),
         timeout: options.timeout.unwrap_or(timeout),
         ..Config::default()
     };
@@ -123,13 +134,7 @@ pub fn call(room: &Room, name: &str, task: &str, options: Options) -> Result<Val
             "mcp": options.mcp,
             "auto": auto,
         });
-        Jobs::new(room).start(
-            room,
-            first.agent.name(),
-            first.config.model.as_deref(),
-            task,
-            plan,
-        )
+        Jobs::new(room).start(room, first.agent.name(), &first.config, task, plan)
     } else {
         execute(room, task, attempts, options.mcp, auto, None)
     }
@@ -176,10 +181,11 @@ fn execute(
     let mut attempts = attempts.into_iter().peekable();
     while let Some(Attempt { agent, config }) = attempts.next() {
         let name = agent.name();
-        let model = config.model.clone();
+        let model = config.effective_model(name);
+        let effort = config.effort;
         if let Some(id) = id {
             jobs::check_cancelled()?;
-            Jobs::new(room).attempt(id, name, model.as_deref())?;
+            Jobs::new(room).attempt(id, name, &config)?;
         }
         let turn = match agent.adapter(config).call(room, &prompt) {
             Ok(turn) => turn,
@@ -209,6 +215,7 @@ fn execute(
         return Ok(json!({
             "agent": name,
             "model": model,
+            "effort": effort,
             "text": turn.text,
             "session_id": turn.session_id,
             "input_tokens": turn.usage.input_tokens,
@@ -225,6 +232,35 @@ mod tests {
     use super::*;
     use roomia_core::call_policy::parse_duration;
     use std::fs;
+
+    #[test]
+    fn call_effort_overrides_agent_default_and_survives_the_job_plan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("routing.toml"),
+            "[codex]\nargs = ['--search']\neffort = 'medium'",
+        )?;
+        let settings = Settings::load(dir.path())?;
+        let policy = RoomPolicy::default();
+        let options = Options::default();
+        let (defaults, _) = config(Agent::Agy, &options, &settings, &policy);
+        assert_eq!(defaults.effort, None);
+        let (agent, _) = config(Agent::Codex, &options, &settings, &policy);
+        assert_eq!(agent.effort, Some(Effort::Medium));
+        let options = Options {
+            effort: Some(Effort::Max),
+            ..options
+        };
+        let (config, _) = config(Agent::Codex, &options, &settings, &policy);
+        let attempt = Attempt {
+            agent: Agent::Codex,
+            config,
+        };
+        let decoded = Attempt::from_json(&attempt.to_json())?;
+        assert_eq!(decoded.config.args, ["--search"]);
+        assert_eq!(decoded.config.effort, Some(Effort::Max));
+        Ok(())
+    }
 
     #[test]
     fn resolves_limits_in_call_agent_room_default_order() -> Result<()> {

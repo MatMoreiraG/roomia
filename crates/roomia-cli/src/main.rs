@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
-    adapter::{Adapter, Config},
+    adapter::{Adapter, Config, Effort},
     adapters::{Agy, Claude, Codex, Local, OpenCode},
     call_policy::{RoomPolicy, parse_duration},
     jobs::Jobs,
@@ -52,6 +52,8 @@ enum Action {
         task: String,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        effort: Option<Effort>,
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
         #[arg(long)]
@@ -221,6 +223,7 @@ fn main() -> Result<()> {
             agent,
             task,
             model,
+            effort,
             timeout,
             background,
         } => {
@@ -231,6 +234,7 @@ fn main() -> Result<()> {
                 &task,
                 calls::Options {
                     model,
+                    effort,
                     timeout,
                     background: background.then_some(true),
                     ..Default::default()
@@ -372,7 +376,11 @@ fn main() -> Result<()> {
 }
 
 fn open_command(agent: Agent, room: &Room) -> Result<String> {
-    let adapter = agent.adapter(Config::default());
+    let settings = Settings::load(room.path())?;
+    let adapter = agent.adapter(Config {
+        args: settings.args(agent.name()).to_vec(),
+        ..Config::default()
+    });
     let cmd = adapter
         .interactive_cmd(room)
         .with_context(|| format!("no stored {} session", adapter.name()))?;

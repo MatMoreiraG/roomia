@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::{
+    adapter::Effort,
     call_policy::{Mode, Overrides, RoomPolicy, parse_duration, quoted, without_comment},
     platform::SandboxMode,
     quota::{Quota, Reading},
@@ -98,6 +99,8 @@ struct Strength {
     weight: i64,
     model: Option<String>,
     calls: Overrides,
+    args: Vec<String>,
+    effort: Option<Effort>,
 }
 
 pub struct Settings(BTreeMap<String, Strength>, SandboxMode);
@@ -123,6 +126,8 @@ impl Default for Settings {
                         weight,
                         model: None,
                         calls: Overrides::default(),
+                        args: Vec::new(),
+                        effort: None,
                     },
                 )
             })
@@ -147,6 +152,14 @@ impl Settings {
             "local" => Some(crate::adapters::local::DEFAULT_MODEL),
             _ => None,
         })
+    }
+
+    pub fn args(&self, agent: &str) -> &[String] {
+        self.0.get(agent).map_or(&[], |entry| &entry.args)
+    }
+
+    pub fn effort(&self, agent: &str) -> Option<Effort> {
+        self.0.get(agent)?.effort
     }
 
     pub fn call_limits(&self, agent: &str, room: &RoomPolicy) -> (Duration, Mode) {
@@ -193,6 +206,16 @@ impl Settings {
                         };
                     }
                     "model" => strength.model = Some(quoted(value)?),
+                    "effort" => strength.effort = Some(quoted(value)?.parse()?),
+                    "args" => {
+                        let mut array = value.to_owned();
+                        while array.starts_with('[') && !array.ends_with(']') {
+                            array.push(' ');
+                            array.push_str(lines.next().context("unclosed args array")?.1);
+                        }
+                        strength.args =
+                            parse_args(&array).context("args must be an array of strings")?;
+                    }
                     "timeout" => strength.calls.timeout = Some(parse_duration(&quoted(value)?)?),
                     "mode" => strength.calls.mode = Some(quoted(value)?.parse()?),
                     "enabled" => strength.enabled = value.parse()?,
@@ -232,6 +255,38 @@ impl Settings {
         }
         Ok(settings)
     }
+}
+
+fn parse_args(array: &str) -> Result<Vec<String>> {
+    let mut rest = array
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .context("expected a bracketed array")?
+        .trim();
+    let mut args = Vec::new();
+    while !rest.is_empty() {
+        let (arg, tail) = if let Some(literal) = rest.strip_prefix('\'') {
+            let (arg, tail) = literal
+                .split_once('\'')
+                .context("unclosed argument string")?;
+            (arg.to_owned(), tail)
+        } else {
+            let mut values = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+            let arg = values.next().context("expected a string argument")??;
+            (arg, &rest[values.byte_offset()..])
+        };
+        ensure!(!arg.contains('\0'), "argument contains a NUL byte");
+        args.push(arg);
+        let tail = tail.trim_start();
+        if tail.is_empty() {
+            break;
+        }
+        rest = tail
+            .strip_prefix(',')
+            .context("expected a comma after argument")?
+            .trim_start();
+    }
+    Ok(args)
 }
 
 #[derive(Debug, Serialize)]
@@ -372,6 +427,46 @@ pub fn route(
 mod tests {
     use super::*;
     use crate::{quota::Window, room::Room};
+
+    #[test]
+    fn loads_extra_args_and_effort_with_file_context_on_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("routing.toml");
+        fs::write(
+            &path,
+            r#"
+[codex]
+args = [
+    "--search",
+    '--add-dir',
+    "a,b # c",
+    "-c",
+    "name=\"quoted\"",
+]
+effort = "max"
+"#,
+        )?;
+        let settings = Settings::load(dir.path())?;
+        assert_eq!(
+            settings.args("codex"),
+            ["--search", "--add-dir", "a,b # c", "-c", "name=\"quoted\""]
+        );
+        assert_eq!(settings.effort("codex"), Some(Effort::Max));
+        assert!(settings.args("claude").is_empty());
+        assert_eq!(settings.effort("claude"), None);
+        for (line, reason) in [
+            ("args = [false]", "array of strings"),
+            ("effort = 'ultra'", "unsupported effort"),
+        ] {
+            fs::write(&path, format!("[codex]\n{line}"))?;
+            let error = format!("{:#}", Settings::load(dir.path()).err().unwrap());
+            assert!(
+                error.contains("routing.toml") && error.contains(reason),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn infers_tiers_from_words_and_phrases() {

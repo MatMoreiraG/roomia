@@ -13,6 +13,23 @@ use crate::{
 #[derive(Default)]
 pub struct Agy(pub Config);
 
+impl Agy {
+    fn headless_cmd(&self, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+        let mut cmd = command(self.name(), &room.workspace());
+        if let Some(dir) = room.notes_dir() {
+            cmd.arg("--add-dir").arg(dir);
+        }
+        if let Some(id) = session {
+            cmd.args(["--conversation", id]);
+        }
+        cmd.args(&self.0.args);
+        self.0.model_arg(&mut cmd, "--model");
+        self.0.effort_arg(&mut cmd);
+        cmd.args(["--output-format", "json", "-p", prompt]);
+        cmd
+    }
+}
+
 impl Adapter for Agy {
     fn name(&self) -> &str {
         "agy"
@@ -20,15 +37,7 @@ impl Adapter for Agy {
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let mut cmd = command(self.name(), &room.workspace());
-            if let Some(dir) = room.notes_dir() {
-                cmd.arg("--add-dir").arg(dir);
-            }
-            cmd.args(["-p", prompt, "--output-format", "json"]);
-            if let Some(id) = session {
-                cmd.args(["--conversation", id]);
-            }
-            self.0.model_arg(&mut cmd, "--model");
+            let cmd = self.headless_cmd(room, session, prompt);
             let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
             let now = Utc::now();
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -54,7 +63,7 @@ impl Adapter for Agy {
         if let Some(dir) = room.notes_dir() {
             cmd.arg("--add-dir").arg(dir);
         }
-        cmd.args(["--conversation", &id]);
+        cmd.args(&self.0.args).args(["--conversation", &id]);
         Some(cmd)
     }
 
@@ -145,6 +154,34 @@ fn quota_reset(message: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            args: vec!["--add-dir".into(), "some folder".into()],
+            model: Some("provider/model".into()),
+            effort: Some(crate::adapter::Effort::Xhigh),
+            ..Config::default()
+        };
+        let cmd = Agy(config).headless_cmd(&room, Some("session"), "prompt");
+        let args: Vec<_> = cmd.get_args().collect();
+        let expected = &[
+            "--add-dir",
+            "some folder",
+            "--model",
+            "provider/model",
+            "--effort",
+            "xhigh",
+            "--output-format",
+            "json",
+            "-p",
+            "prompt",
+        ];
+        assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
 
     #[test]
     fn parses_reply_and_quota_error() -> Result<()> {

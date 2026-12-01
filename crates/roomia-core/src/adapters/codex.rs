@@ -13,6 +13,37 @@ use crate::{
 #[derive(Default)]
 pub struct Codex(pub Config);
 
+impl Codex {
+    fn headless_cmd(&self, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+        let mut cmd = command(self.name(), &room.workspace());
+        cmd.args(["exec", "--sandbox", "workspace-write"]);
+        cmd.arg("--cd").arg(room.workspace());
+        if let Some(dir) = room.notes_dir() {
+            cmd.arg("--add-dir").arg(dir);
+        }
+        cmd.args(["--skip-git-repo-check", "--json"]);
+        for arg in &self.0.args {
+            if arg == "--search" {
+                cmd.args(["-c", "web_search=\"live\""]);
+            } else {
+                cmd.arg(arg);
+            }
+        }
+        self.0.model_arg(&mut cmd, "-m");
+        if let Some(effort) = self.0.effort {
+            cmd.args([
+                "-c",
+                &format!("model_reasoning_effort=\"{}\"", effort.name()),
+            ]);
+        }
+        if let Some(id) = session {
+            cmd.args(["resume", id]);
+        }
+        cmd.args(["--", prompt]);
+        cmd
+    }
+}
+
 impl Adapter for Codex {
     fn name(&self) -> &str {
         "codex"
@@ -20,18 +51,7 @@ impl Adapter for Codex {
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let mut cmd = command(self.name(), &room.workspace());
-            cmd.args(["exec", "--sandbox", "workspace-write"]);
-            cmd.arg("--cd").arg(room.workspace());
-            if let Some(dir) = room.notes_dir() {
-                cmd.arg("--add-dir").arg(dir);
-            }
-            if let Some(id) = session {
-                cmd.args(["resume", id]);
-            }
-            cmd.args(["--skip-git-repo-check", "--json"]);
-            self.0.model_arg(&mut cmd, "-m");
-            cmd.args(["--", prompt]);
+            let cmd = self.headless_cmd(room, session, prompt);
             let output = spawn(cmd, self.0.timeout, |_| Ok(()))?;
             if !output.status.success()
                 && let Some(message) = failure(&output.stdout)
@@ -46,7 +66,7 @@ impl Adapter for Codex {
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
         let id = room.session(self.name())?;
         let mut cmd = command(self.name(), &room.workspace());
-        cmd.args(["resume", &id]);
+        cmd.args(&self.0.args).args(["resume", &id]);
         if let Some(dir) = room.notes_dir() {
             cmd.arg("--add-dir").arg(dir);
         }
@@ -99,6 +119,36 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            args: vec!["--search".into(), "--enable".into(), "fixture".into()],
+            model: Some("provider/model".into()),
+            effort: Some(crate::adapter::Effort::Xhigh),
+            ..Config::default()
+        };
+        let cmd = Codex(config).headless_cmd(&room, Some("session"), "prompt");
+        let args: Vec<_> = cmd.get_args().collect();
+        let expected = &[
+            "-c",
+            "web_search=\"live\"",
+            "--enable",
+            "fixture",
+            "-m",
+            "provider/model",
+            "-c",
+            "model_reasoning_effort=\"xhigh\"",
+            "resume",
+            "session",
+            "--",
+            "prompt",
+        ];
+        assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
 
     #[test]
     fn parses_final_message_and_usage() -> Result<()> {
