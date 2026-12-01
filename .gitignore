@@ -39,3 +39,7 @@ spikes/PROMPT.md
 spikes/run-overnight.sh
 codex-out*.txt
 /.roomia/
+
+# python caches
+__pycache__/
+*.pyc
