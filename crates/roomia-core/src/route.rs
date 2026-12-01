@@ -18,6 +18,10 @@ enabled = true
 weight = 3
 sandbox = "required"
 
+[local]
+tiers = ["junior"]
+weight = 2
+
 [codex]
 tiers = ["junior", "senior"]
 enabled = true
@@ -101,6 +105,7 @@ impl Default for Settings {
         Self(
             [
                 ("opencode", vec![Junior], 3),
+                ("local", vec![Junior], 2),
                 ("codex", vec![Junior, Senior], 2),
                 ("agy", vec![Junior, Senior], 1),
                 ("claude", vec![Senior], 1),
@@ -221,7 +226,14 @@ impl Candidate {
         self.headroom_per_day.map_or_else(
             || {
                 if self.free {
-                    "free, unlimited headroom".into()
+                    format!(
+                        "{}, unlimited headroom",
+                        if self.agent == "local" {
+                            "local"
+                        } else {
+                            "free"
+                        }
+                    )
                 } else {
                     "unknown headroom (no quota reading yet)".into()
                 }
@@ -244,6 +256,7 @@ pub fn route(
     quotas: &[Quota],
     settings: &Settings,
     now: DateTime<Utc>,
+    local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
     let tier = tier.unwrap_or_else(|| infer_tier(task));
     let mut ranked: Vec<_> = quotas
@@ -251,6 +264,9 @@ pub fn route(
         .filter_map(|quota| {
             let strength = settings.0.get(&quota.agent)?;
             if !strength.enabled || !strength.tiers.contains(&tier) {
+                return None;
+            }
+            if quota.agent == "local" && !local_available() {
                 return None;
             }
             let mut headroom = None::<f64>;
@@ -276,7 +292,7 @@ pub fn route(
                 agent: quota.agent.clone(),
                 weight: strength.weight,
                 headroom_per_day: headroom,
-                free: quota.plan.as_deref() == Some("free"),
+                free: matches!(quota.plan.as_deref(), Some("free" | "local")),
             })
         })
         .collect();
@@ -296,7 +312,11 @@ pub fn route(
         .first()
         .with_context(|| format!("no eligible installed adapter for a {} task", tier.name()))?;
     let details = if chosen.free {
-        "free".into()
+        if chosen.agent == "local" {
+            "local".into()
+        } else {
+            "free".into()
+        }
     } else {
         chosen.headroom_description()
     };
@@ -386,7 +406,7 @@ mod tests {
                 None,
             ),
         ];
-        let decision = route("Format files", None, &quotas, &settings, now)?;
+        let decision = route("Format files", None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "opencode");
         assert!(decision.reason.contains("free"));
         let ranking: Vec<_> = decision
@@ -403,11 +423,18 @@ mod tests {
             ]
         );
 
-        let decision = route("Format files", Some(Tier::Senior), &quotas, &settings, now)?;
+        let decision = route(
+            "Format files",
+            Some(Tier::Senior),
+            &quotas,
+            &settings,
+            now,
+            || true,
+        )?;
         assert_eq!(decision.agent, "codex");
         assert!(decision.reason.contains("35.0%/day"));
         quotas[2].windows[0].used = Reading::Exact(95.0);
-        let decision = route("Design a cache", None, &quotas, &settings, now)?;
+        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "agy");
         assert_eq!(decision.ranked.len(), 1);
 
@@ -421,13 +448,31 @@ mod tests {
                 None,
             ),
         ];
-        let decision = route("Design a cache", None, &quotas, &settings, now)?;
+        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "agy");
         assert!(
             decision.ranked[1]
                 .headroom_description()
                 .contains("unknown")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn skips_local_when_power_check_fails() -> Result<()> {
+        let quotas = [
+            crate::adapters::local::quota(),
+            crate::adapters::opencode::quota(),
+        ];
+        let settings = Settings::default();
+        let now = Utc::now();
+        let decision = route("format", None, &quotas, &settings, now, || false)?;
+        assert_eq!(decision.agent, "opencode");
+        assert_eq!(decision.ranked.len(), 1);
+        let decision = route("format", None, &quotas, &settings, now, || true)?;
+        assert_eq!(decision.agent, "opencode");
+        assert_eq!(decision.ranked[1].agent, "local");
+        assert!(decision.ranked[1].free);
         Ok(())
     }
 

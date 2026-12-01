@@ -104,6 +104,32 @@ fn wrap(mut wrapper: Command, cmd: Command) -> Command {
     wrapper
 }
 
+static WORKER_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn worker_stop_requested() -> bool {
+    WORKER_STOP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn install_worker_shutdown() -> Result<()> {
+    use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
+
+    extern "C" fn request_stop(_: i32) {
+        WORKER_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let action = SigAction::new(
+        SigHandler::Handler(request_stop),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    // The handler only stores an atomic flag. Children get the default handlers on exec.
+    unsafe {
+        sigaction(Signal::SIGINT, &action)?;
+        sigaction(Signal::SIGTERM, &action)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,7 @@
 use std::{
-    env, fs, io,
+    env,
+    ffi::OsStr,
+    fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -10,10 +12,11 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config},
-    adapters::{Agy, Claude, Codex, OpenCode},
+    adapters::{Agy, Claude, Codex, Local, OpenCode},
     quota::{read_agy, read_claude, read_codex},
     room::Room,
     route::{Decision, Settings, Tier, route},
+    worker,
 };
 
 mod mcp;
@@ -31,7 +34,7 @@ struct Cli {
 enum Action {
     Init,
     Call {
-        #[arg(value_parser = ["auto", "codex", "claude", "agy", "opencode"])]
+        #[arg(value_parser = ["auto", "codex", "claude", "agy", "opencode", "local"])]
         agent: String,
         #[arg(allow_hyphen_values = true)]
         task: String,
@@ -46,10 +49,35 @@ enum Action {
         #[arg(long)]
         tier: Option<Tier>,
     },
+    #[cfg(target_os = "linux")]
+    Worker {
+        #[arg(long)]
+        once: bool,
+        #[arg(long, value_name = "H")]
+        max_hours: Option<f64>,
+    },
+    Backlog {
+        #[command(subcommand)]
+        command: BacklogAction,
+    },
     Quota,
     Mcp,
     Open {
         agent: Agent,
+    },
+}
+
+#[derive(Subcommand)]
+enum BacklogAction {
+    Add {
+        #[arg(allow_hyphen_values = true)]
+        task: String,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        verify: Option<String>,
+        #[arg(long)]
+        repeat: bool,
     },
 }
 
@@ -60,10 +88,17 @@ enum Agent {
     Agy,
     /// Free models through OpenCode (configure the model in OpenCode or pass --model).
     Opencode,
+    Local,
 }
 
 impl Agent {
-    const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Agy, Self::Opencode];
+    const ALL: [Self; 5] = [
+        Self::Codex,
+        Self::Claude,
+        Self::Agy,
+        Self::Opencode,
+        Self::Local,
+    ];
 
     fn parse(name: &str) -> Result<Self> {
         Self::from_str(name, false).map_err(anyhow::Error::msg)
@@ -75,6 +110,7 @@ impl Agent {
             Self::Claude => "claude",
             Self::Agy => "agy",
             Self::Opencode => "opencode",
+            Self::Local => "local",
         }
     }
 
@@ -84,18 +120,33 @@ impl Agent {
             Self::Claude => Box::new(Claude(config)),
             Self::Agy => Box::new(Agy(config)),
             Self::Opencode => Box::new(OpenCode(config)),
+            Self::Local => Box::new(Local(config)),
         }
     }
 }
 
 fn installed_agents(room: &Path) -> impl Iterator<Item = Agent> + '_ {
-    Agent::ALL.into_iter().filter(|agent| {
-        env::var_os("PATH").is_some_and(|path| {
-            env::split_paths(&path).any(|dir| {
-                fs::metadata(room.join(dir).join(agent.name()))
-                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-            })
-        })
+    let config = Config::default();
+    Agent::ALL.into_iter().filter(move |agent| {
+        if matches!(agent, Agent::Local) {
+            executable(room, OsStr::new("opencode"))
+                && executable(room, config.local_ctl.as_os_str())
+        } else {
+            executable(room, OsStr::new(agent.name()))
+        }
+    })
+}
+
+fn executable(room: &Path, name: &OsStr) -> bool {
+    let is_executable = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    if name.as_encoded_bytes().contains(&b'/') {
+        return is_executable(&room.join(name));
+    }
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| is_executable(&room.join(dir).join(name)))
     })
 }
 
@@ -104,7 +155,9 @@ fn route_task(room: &Room, task: &str, tier: Option<Tier>) -> Result<Decision> {
     let quotas: Vec<_> = installed_agents(room.path())
         .map(|agent| agent.adapter(Config::default()).quota(room))
         .collect();
-    route(task, tier, &quotas, &settings, Utc::now())
+    route(task, tier, &quotas, &settings, Utc::now(), || {
+        Local::default().available(room)
+    })
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -158,6 +211,46 @@ fn main() -> Result<()> {
                 );
             }
         }
+        #[cfg(target_os = "linux")]
+        Action::Worker { once, max_hours } => {
+            let room = Room::open(cli.room)?;
+            let max_duration = max_hours
+                .map(|hours| Duration::try_from_secs_f64(hours * 3600.0))
+                .transpose()
+                .context("--max-hours must be finite and nonnegative")?;
+            use roomia_core::platform::linux::{install_worker_shutdown, worker_stop_requested};
+            install_worker_shutdown()?;
+            worker::run(
+                &room,
+                once,
+                max_duration,
+                worker_stop_requested,
+                |agent, prompt| {
+                    let agent = if agent == "auto" {
+                        Agent::parse(&route_task(&room, prompt, None)?.agent)?
+                    } else {
+                        Agent::parse(agent)?
+                    };
+                    Ok(agent.adapter(Config::default()))
+                },
+            )?;
+        }
+        Action::Backlog {
+            command:
+                BacklogAction::Add {
+                    task,
+                    agent,
+                    verify,
+                    repeat,
+                },
+        } => {
+            let room = Room::open(cli.room)?;
+            if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
+                Agent::parse(agent)?;
+            }
+            let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
+            println!("{}", path.display());
+        }
         Action::Quota => {
             let home = Config::default().home;
             let now = std::time::SystemTime::now().into();
@@ -170,6 +263,7 @@ fn main() -> Result<()> {
                 read_claude(&home, &cli.room, now),
                 read_agy(&home, &cli.room, now),
                 roomia_core::adapters::opencode::quota(),
+                roomia_core::adapters::local::quota(),
             ] {
                 if quota.windows.is_empty() {
                     println!(

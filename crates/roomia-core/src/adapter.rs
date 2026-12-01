@@ -45,6 +45,7 @@ pub struct Config {
     pub home: PathBuf,
     pub model: Option<String>,
     pub timeout: Duration,
+    pub local_ctl: PathBuf,
 }
 
 impl Default for Config {
@@ -52,6 +53,9 @@ impl Default for Config {
         Self {
             home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             model: None,
+            local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "llm-local".into()),
             timeout: Duration::from_secs(600),
         }
     }
@@ -156,9 +160,18 @@ enum Message {
 }
 
 pub(crate) fn spawn(
+    cmd: Command,
+    timeout: Duration,
+    on_line: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<Output> {
+    spawn_checked(cmd, timeout, on_line, || Ok(()))
+}
+
+pub(crate) fn spawn_checked(
     mut cmd: Command,
     timeout: Duration,
     mut on_line: impl FnMut(&[u8]) -> Result<()>,
+    mut check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -205,6 +218,7 @@ pub(crate) fn spawn(
         let mut stdout_done = false;
         let mut stderr = None;
         while started.elapsed() < timeout {
+            check()?;
             if stdout_done
                 && stderr.is_some()
                 && let Some(status) = child.try_wait()?

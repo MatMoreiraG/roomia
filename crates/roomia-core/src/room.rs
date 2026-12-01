@@ -151,7 +151,7 @@ impl Room {
         serde_json::from_reader(file).context("could not parse sessions.json")
     }
 
-    fn append(&self, name: &str, text: &str) -> Result<()> {
+    pub(crate) fn append(&self, name: &str, text: &str) -> Result<()> {
         let mut file = OpenOptions::new().append(true).open(self.path.join(name))?;
         file.lock()?;
         file.write_all(text.as_bytes())?;
