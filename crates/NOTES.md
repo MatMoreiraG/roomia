@@ -1,7 +1,7 @@
 # Phase 1 core
 
 Run from the repo root with Cargo. For builds that keep compiler output under the allowed paths, set
-`CARGO_TARGET_DIR=crates/sala-core/target`.
+`CARGO_TARGET_DIR=crates/roomia-core/target`.
 
 ```sh
 cargo run -- init
