@@ -52,6 +52,7 @@ pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
         used: Reading::Unknown,
         resets_at: cache.limited_until.filter(|until| *until > now),
         read_at: cache.hit_at,
+        credits: None,
     };
     let mut error = None;
     if window.resets_at.is_some() {

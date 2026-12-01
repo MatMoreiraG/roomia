@@ -203,7 +203,7 @@ impl Instance {
                 quota::read_claude_account(&config.home, path, self.dir.as_deref(), now)
             }
             Agent::Agy => quota::read_agy(&config.home, path, now),
-            Agent::Copilot => roomia_core::adapters::copilot::quota_path(path),
+            Agent::Copilot => quota::copilot::read(settings.copilot(), &config.home, now),
             Agent::Local => roomia_core::adapters::local::quota(),
             Agent::Opencode => quota::read_opencode(&config, now),
         };

@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::{
     call_policy::{DEFAULT_TIMEOUT, field},
+    estimates::{Estimates, Limit, limit},
     jobs::{JobSummary, Status},
 };
 
@@ -135,15 +136,20 @@ fn visible(
         && (now - first).num_milliseconds() as f64 / 60_000.0 < config.keep_minutes
 }
 
-pub fn medians(jobs: &[JobSummary], now: DateTime<Utc>) -> HashMap<String, f64> {
-    let mut samples: HashMap<String, Vec<f64>> = HashMap::new();
+pub type Medians = HashMap<(String, Option<String>), f64>;
+
+/// Median duration of each agent's last ten finished jobs, separately per role.
+pub fn medians(jobs: &[JobSummary], now: DateTime<Utc>) -> Medians {
+    let mut samples: HashMap<(String, Option<String>), Vec<f64>> = HashMap::new();
     // The job reader orders completed jobs by finish time, newest first.
     for job in jobs.iter().filter(|job| job.status == Status::Done) {
         if let Some(finished) = job
             .finished
             .filter(|&finished| finished <= now && finished >= job.started)
         {
-            let agent = samples.entry(job.agent.clone()).or_default();
+            let agent = samples
+                .entry((job.agent.clone(), job.role.clone()))
+                .or_default();
             if agent.len() < 10 {
                 agent.push((finished - job.started).num_milliseconds() as f64 / 1000.0);
             }
@@ -151,19 +157,28 @@ pub fn medians(jobs: &[JobSummary], now: DateTime<Utc>) -> HashMap<String, f64> 
     }
     samples
         .into_iter()
-        .map(|(agent, mut seconds)| {
+        .map(|(key, mut seconds)| {
             seconds.sort_unstable_by(f64::total_cmp);
             let mid = seconds.len() / 2;
             let median = (seconds[(seconds.len() - 1) / 2] + seconds[mid]) / 2.0;
-            (agent, median)
+            (key, median)
         })
         .collect()
 }
 
-pub fn overdue(job: &JobSummary, median: Option<f64>, now: DateTime<Utc>) -> bool {
+/// The limit a job is measured against, from its estimate or its agent and role history.
+pub fn limit_for(job: &JobSummary, medians: &Medians, estimates: &Estimates) -> Option<Limit> {
+    limit(
+        job.estimate,
+        medians.get(&(job.agent.clone(), job.role.clone())).copied(),
+        estimates.series(&job.agent, job.role.as_deref()),
+    )
+}
+
+pub fn overdue(job: &JobSummary, limit: Option<Limit>, now: DateTime<Utc>) -> bool {
     let elapsed = (now - job.started).num_milliseconds() as f64 / 1000.0;
-    if let Some(limit) = job.estimate.map(|minutes| minutes * 60.0).or(median) {
-        elapsed > limit
+    if let Some(limit) = limit {
+        elapsed > limit.margin_s
     } else {
         job.status == Status::Running
             && elapsed >= 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64())
@@ -376,20 +391,14 @@ mod tests {
             history.push(job(Status::Done, finish + 30 + finish, Some(finish)));
         }
         history.push(job(Status::Done, 999, Some(12)));
-        let median = medians(&history, at(0))["codex"];
-        assert_eq!(median, 36.5);
-        assert!(!overdue(
-            &job(Status::Running, 36, None),
-            Some(median),
-            at(0)
-        ));
-        assert!(overdue(
-            &job(Status::Running, 37, None),
-            Some(median),
-            at(0)
-        ));
+        let medians = medians(&history, at(0));
+        assert_eq!(medians[&("codex".to_string(), None)], 36.5);
+        let table = Estimates::default();
+        let check = |job: &JobSummary| overdue(job, limit_for(job, &medians, &table), at(0));
+        assert!(!check(&job(Status::Running, 36, None)));
+        assert!(check(&job(Status::Running, 37, None)));
         running.estimate = Some(2.0);
-        assert!(!overdue(&running, Some(median), at(0)));
+        assert!(!check(&running));
         running.estimate = Some(1.0);
         assert!(overdue(&running, None, at(0)));
         running.estimate = None;
@@ -397,6 +406,55 @@ mod tests {
         running.started = at(79);
         assert!(!overdue(&running, None, at(0)));
         assert!(!overdue(&job(Status::Handoff, 1_000, None), None, at(0)));
+    }
+
+    #[test]
+    fn medians_are_kept_apart_per_role() {
+        let mut history = Vec::new();
+        for (role, seconds) in [("intern", 10), ("senior", 100), ("intern", 20)] {
+            let mut done = job(Status::Done, seconds + 5, Some(5));
+            done.role = Some(role.into());
+            history.push(done);
+        }
+        let medians = medians(&history, at(0));
+        assert_eq!(medians[&("codex".to_string(), Some("intern".into()))], 15.0);
+        assert_eq!(
+            medians[&("codex".to_string(), Some("senior".into()))],
+            100.0
+        );
+        assert!(!medians.contains_key(&("codex".to_string(), None)));
+    }
+
+    #[test]
+    fn a_learned_factor_raises_the_margin_for_that_agent_and_role_only() {
+        let mut history = Vec::new();
+        for role in ["intern", "senior"] {
+            let mut done = job(Status::Done, 40, Some(0));
+            done.role = Some(role.into());
+            history.push(done);
+        }
+        let medians = medians(&history, at(0));
+        let mut table = Estimates::default();
+        for _ in 0..5 {
+            table.record("codex", Some("senior"), false, 2.0);
+        }
+        let mut running = job(Status::Running, 60, None);
+        running.role = Some("senior".into());
+        assert_eq!(
+            limit_for(&running, &medians, &table).unwrap().margin_s,
+            80.0
+        );
+        assert!(!overdue(
+            &running,
+            limit_for(&running, &medians, &table),
+            at(0)
+        ));
+        running.role = Some("intern".into());
+        assert!(overdue(
+            &running,
+            limit_for(&running, &medians, &table),
+            at(0)
+        ));
     }
 
     #[test]

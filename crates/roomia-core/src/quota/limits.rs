@@ -139,6 +139,7 @@ impl Limits {
                 used: Reading::Unknown,
                 resets_at: None,
                 read_at: None,
+                credits: None,
             })
     }
 

@@ -21,10 +21,12 @@ use serde_json::{Value, json};
 use crate::{
     adapter::{Config, Effort},
     adapters::{agy, claude, codex, opencode},
-    call_policy::{DEFAULT_PROGRESS_CHARS, RoomPolicy},
+    call_policy::{DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
+    estimates::{Estimates, limit},
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
+    statusline::medians,
 };
 
 const RECENT_HANDOFFS: usize = 20;
@@ -138,6 +140,9 @@ struct Job {
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
+    /// Set when the job ran past its limit: see `Jobs::note_overrun`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overrun: Option<Value>,
 }
 
 impl Job {
@@ -173,6 +178,7 @@ impl Job {
             handoff: false,
             plan: None,
             result: None,
+            overrun: None,
         }
     }
 
@@ -733,6 +739,7 @@ impl Jobs {
             handoff: true,
             plan: None,
             result: None,
+            overrun: None,
         })?;
         Ok(instruction)
     }
@@ -870,8 +877,81 @@ impl Jobs {
             job.status = Status::Failed;
             job.error = Some(format!("could not save job result: {error:#}"));
         }
+        self.note_overrun(&mut job);
         self.save(&job)?;
         recorded
+    }
+
+    /// Records an `overrun` when the job ran past its limit (the margin that turned it orange) and
+    /// learns from it. Only a finished (`done`) job feeds the factor: failures, timeouts and
+    /// cancellations are errors, not estimating mistakes. Best effort and free of tokens.
+    fn note_overrun(&self, job: &mut Job) {
+        let (Some(finished), Some(room)) = (job.finished, self.0.parent()) else {
+            return;
+        };
+        let actual = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
+        let medians = medians(&statusline_jobs(room), finished);
+        let mut table = Estimates::load(room);
+        let median = medians.get(&(job.agent.clone(), job.role.clone())).copied();
+        let found = limit(
+            job.estimate,
+            median,
+            table.series(&job.agent, job.role.as_deref()),
+        );
+        // Without an estimate or history the status line falls back to 80% of the timeout.
+        let (base, margin, factor, explicit) = match found {
+            Some(found) => (found.base_s, found.margin_s, found.factor, found.explicit),
+            None => {
+                let margin = 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64());
+                (margin, margin, 1.0, false)
+            }
+        };
+        let done = job.status == Status::Done;
+        let overdue = actual > margin;
+        if overdue {
+            let events = progress(&self.path(&job.id, "log").unwrap_or_default(), None, 0)
+                .ok()
+                .and_then(|progress| progress["events"].as_u64());
+            job.overrun = Some(json!({
+                "limit_s": base, "margin_s": margin, "factor": factor, "actual_s": actual,
+                "ratio": actual / base,
+                "kind": if done { "estimate" } else { "error" },
+                "reason": {
+                    "role": job.role, "agent": job.agent, "model": job.model,
+                    "prompt_chars": job.task.chars().count(),
+                    "files_changed": job.changes.as_deref().is_some_and(|changes| !changes.trim().is_empty()),
+                    "events": events,
+                    "leader_estimate": job.estimate,
+                },
+            }));
+        }
+        if done && found.is_some() && base > 0.0 {
+            let ratio = actual / base;
+            table.record(
+                &job.agent,
+                job.role.as_deref(),
+                explicit,
+                if overdue { ratio } else { ratio.min(1.0) },
+            );
+            let _ = table.save(room);
+        }
+    }
+
+    fn limit_info(&self, job: &Job) -> Option<Value> {
+        let room = self.0.parent()?;
+        let jobs = statusline_jobs(room);
+        let medians = medians(&jobs, Utc::now());
+        let table = Estimates::load(room);
+        let median = medians.get(&(job.agent.clone(), job.role.clone())).copied();
+        let found = limit(
+            job.estimate,
+            median,
+            table.series(&job.agent, job.role.as_deref()),
+        )?;
+        Some(json!({
+            "estimate_s": found.base_s, "margin_s": found.margin_s, "factor": found.factor,
+            "basis": if found.explicit { "leader estimate" } else { "median" },
+        }))
     }
 
     fn complete(&self, job: &mut Job, mut result: Value) -> Result<()> {
@@ -1276,6 +1356,11 @@ impl Jobs {
     }
 
     pub fn result(&self, id: &str) -> Result<Value> {
+        self.result_with_note(id, None)
+    }
+
+    /// Like `result`; a `note` from the leader is stored with the job's overrun, if it has one.
+    pub fn result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
         let _lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
@@ -1295,16 +1380,36 @@ impl Jobs {
             Status::Running => bail!("{} is still running", job.label()),
             Status::Handoff => bail!("handoff is still running"),
             _ => Err(anyhow::anyhow!(
-                "{}: {}",
+                "{}: {}{}",
                 job.label(),
-                job.error.as_deref().unwrap_or("failed")
+                job.error.as_deref().unwrap_or("failed"),
+                job.overrun
+                    .as_ref()
+                    .map_or_else(String::new, |overrun| format!(
+                        "\n{}",
+                        overrun_line(overrun)
+                    ))
             )),
         };
+        let mut dirty = false;
+        if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty())
+            && let Some(overrun) = job.overrun.as_mut()
+        {
+            overrun["reason"]["note"] = note.chars().take(500).collect::<String>().into();
+            dirty = true;
+        }
         if job.seen_at.is_none() {
             job.seen_at = Some(Utc::now());
+            dirty = true;
+        }
+        if dirty {
             self.save(&job)?;
         }
         if let Ok(result) = &mut result {
+            if let Some(overrun) = &job.overrun {
+                result["overrun"] = overrun.clone();
+                result["overrun_note"] = overrun_line(overrun).into();
+            }
             result["id"] = job.id.clone().into();
             result["chair"] = job.chair.into();
             result["label"] = job.label().into();
@@ -1326,10 +1431,14 @@ impl Jobs {
             interrupt(&job)?;
             job.stopping = true;
         }
+        let was_running = job.status == Status::Running;
         job.status = Status::Failed;
         job.error = Some("cancelled".into());
         job.finished = Some(Utc::now());
         job.plan = None;
+        if was_running {
+            self.note_overrun(&mut job);
+        }
         self.save(&job)?;
         drop(lock);
         self.view(&job, DEFAULT_PROGRESS_CHARS)
@@ -1363,7 +1472,27 @@ impl Jobs {
             "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
             "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
+            "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
+            "overrun": job.overrun,
         }))
+    }
+}
+
+/// One line saying whether an overrun counted as an estimating mistake or as an error.
+fn overrun_line(overrun: &Value) -> String {
+    let seconds = |key: &str| overrun[key].as_f64().unwrap_or_default();
+    let ran = format!(
+        "ran {:.0}s against a {:.0}s limit ({:.1}x)",
+        seconds("actual_s"),
+        seconds("limit_s"),
+        seconds("ratio")
+    );
+    if overrun["kind"] == "estimate" {
+        format!(
+            "Overrun, counted as an estimating mistake: {ran}; the next margin for this agent and role grows."
+        )
+    } else {
+        format!("Overrun, counted as an error and not learned from: {ran}.")
     }
 }
 
@@ -1753,6 +1882,128 @@ mod tests {
         assert!(ambiguous.contains("chair 00006") && ambiguous.contains("id 00006"));
         assert_eq!(jobs.resolve("chair 00006")?, "new06");
         assert_eq!(jobs.resolve("id 00006")?, "00006");
+        Ok(())
+    }
+
+    fn finished_job(
+        jobs: &Jobs,
+        id: &str,
+        role: Option<&str>,
+        estimate: Option<f64>,
+        seconds: i64,
+        ok: bool,
+    ) -> Result<Job> {
+        let config = Config {
+            role: role.map(str::to_owned),
+            estimate,
+            ..Config::default()
+        };
+        let mut job = Job::running(id.into(), "codex", &config, "do the thing", process::id());
+        job.started = Utc::now() - chrono::TimeDelta::seconds(seconds);
+        fs::create_dir_all(&jobs.0)?;
+        jobs.save(&job)?;
+        let run = if ok {
+            Ok(json!({"text": "done"}))
+        } else {
+            Err(anyhow::anyhow!("boom"))
+        };
+        jobs.finish(id, run.as_ref().map(Value::clone))?;
+        jobs.read(id)
+    }
+
+    #[test]
+    fn done_after_orange_is_an_estimating_mistake_and_raises_the_next_margin() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let job = finished_job(&jobs, "slow1", None, Some(1.0), 120, true)?;
+        let overrun = job.overrun.context("overrun")?;
+        assert_eq!(overrun["kind"], "estimate");
+        assert_eq!(overrun["limit_s"], 60.0);
+        assert!((overrun["ratio"].as_f64().unwrap() - 2.0).abs() < 0.1);
+        assert_eq!(overrun["reason"]["leader_estimate"], 1.0);
+        assert_eq!(overrun["reason"]["prompt_chars"], 12);
+        assert_eq!(overrun["reason"]["files_changed"], false);
+        assert!(overrun_line(&overrun).contains("estimating mistake"));
+        for n in 0..4 {
+            // The learned factor already raised the margin to ~120s, so run past that.
+            finished_job(&jobs, &format!("slow{n}x"), None, Some(1.0), 130, true)?;
+        }
+        let table = Estimates::load(room.path());
+        let series = table.series("codex", None).context("series")?;
+        assert_eq!(series.explicit.len(), 5);
+        assert!(series.median.is_empty());
+        let next = limit(Some(1.0), None, Some(series)).unwrap();
+        assert!(next.factor > 1.9 && next.margin_s >= 120.0);
+        let table = crate::estimates::table(room.path());
+        assert!(table.contains("codex/-") && table.contains("leader estimate"));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_after_orange_is_an_error_and_leaves_the_factor_alone() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let job = finished_job(&jobs, "dead1", None, Some(1.0), 300, false)?;
+        assert_eq!(job.status, Status::Failed);
+        let overrun = job.overrun.context("overrun")?;
+        assert_eq!(overrun["kind"], "error");
+        assert!(overrun_line(&overrun).contains("not learned from"));
+        assert!(!room.path().join("estimates.json").exists());
+        // A job inside its limit records no overrun.
+        assert!(
+            finished_job(&jobs, "fine1", None, Some(1.0), 10, true)?
+                .overrun
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn learned_ratios_are_capped_and_medians_stay_per_role() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        finished_job(&jobs, "huge1", None, Some(1.0), 3000, true)?;
+        let table = Estimates::load(room.path());
+        assert_eq!(
+            table.series("codex", None).unwrap().explicit,
+            [crate::estimates::MAX_FACTOR]
+        );
+        for n in 0..3 {
+            finished_job(&jobs, &format!("fast{n}"), Some("intern"), None, 10, true)?;
+        }
+        let late = finished_job(&jobs, "late1", Some("intern"), None, 30, true)?;
+        assert_eq!(late.overrun.context("overrun")?["kind"], "estimate");
+        // The same agent as a senior has no history, so reading jobs do not set its limit.
+        let senior = finished_job(&jobs, "senior1", Some("senior"), None, 30, true)?;
+        assert!(senior.overrun.is_none());
+        let table = Estimates::load(room.path());
+        // Two ordinary finishes (ratio 1) and the late one (ratio ~3).
+        let ratios = &table.series("codex", Some("intern")).unwrap().median;
+        assert_eq!(ratios.len(), 3);
+        assert!((ratios[2] - 3.0).abs() < 0.2);
+        assert!(table.series("codex", Some("senior")).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_estimates_file_is_ignored_and_replaced() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("estimates.json"), "{not json")?;
+        assert!(Estimates::load(room.path()).series("codex", None).is_none());
+        let jobs = Jobs::new(&room);
+        finished_job(&jobs, "slow1", None, Some(1.0), 120, true)?;
+        assert_eq!(
+            Estimates::load(room.path())
+                .series("codex", None)
+                .unwrap()
+                .explicit
+                .len(),
+            1
+        );
         Ok(())
     }
 
