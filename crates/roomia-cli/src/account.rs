@@ -235,11 +235,11 @@ fn have_token() -> Result<bool> {
         std::io::stdin().is_terminal(),
         "a token must be typed in a terminal"
     );
-    print!("Do you already have a token (sk-ant-oat...)? [y/N] ");
+    print!("Do you already have a token (sk-ant-oat...)? [Y/n] ");
     std::io::stdout().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
-    Ok(matches!(line.trim(), "y" | "Y" | "yes"))
+    Ok(!matches!(line.trim(), "n" | "N" | "no"))
 }
 
 fn login_cmd_token(account: &Account) -> Command {
