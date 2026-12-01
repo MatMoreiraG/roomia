@@ -663,3 +663,125 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(!room.path().join("queued-started").exists());
     Ok(())
 }
+
+#[test]
+fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let clipboard = room.path().join("clipboard");
+    let copier = dir.path().join("wl-copy");
+    fs::write(
+        &copier,
+        format!("#!/bin/sh\n/bin/cat > '{}'\n", clipboard.display()),
+    )?;
+    fs::set_permissions(&copier, fs::Permissions::from_mode(0o700))?;
+
+    let versions = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+    let mut requests: Vec<_> = versions
+        .iter()
+        .map(|version| request(1, "initialize", json!({"protocolVersion": version})))
+        .collect();
+    requests.extend([
+        request(2, "tools/list", json!({})),
+        tool(
+            3,
+            "gemini_handoff",
+            json!({"task":"Review this plan.\nUse three bullets."}),
+        ),
+        tool(4, "job_status", json!({})),
+    ]);
+    let replies = transcript(&room, dir.path(), &requests, false)?;
+    for (version, reply) in versions.iter().zip(&replies) {
+        assert_eq!(reply["result"]["protocolVersion"], *version);
+        let instructions = reply["result"]["instructions"].as_str().unwrap();
+        for fragment in [
+            "lead this room",
+            "room_status",
+            "call_agent",
+            "If the user prefers",
+            "Never read or copy any CLI's stored credentials (agy, codex, claude).",
+            "gemini_handoff",
+            "verbatim",
+        ] {
+            assert!(instructions.contains(fragment));
+        }
+        assert!(instructions.split_whitespace().count() < 250);
+    }
+    let tools = replies[4]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| {
+        tool["name"] == "call_agent"
+            && tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("gemini_handoff")
+    }));
+    let message = content(&replies[5]);
+    let paste = message.strip_prefix("Open agy and paste: ").unwrap();
+    assert!(!paste.contains('\n'));
+    assert_eq!(fs::read_to_string(clipboard)?, paste);
+
+    let jobs = data(&replies[6]);
+    let jobs = jobs["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 1);
+    let id = jobs[0]["id"].as_str().unwrap();
+    assert_eq!(jobs[0]["agent"], "agy");
+    assert_eq!(jobs[0]["status"], "handoff");
+    let files = room.path().join("deliverables/handoff");
+    let task = files.join(format!("{id}.md"));
+    let result = files.join(format!("{id}.result.md"));
+    assert!(paste.contains(task.to_str().unwrap()));
+    let written = fs::read_to_string(task)?;
+    assert!(written.contains("Review this plan.\nUse three bullets."));
+    assert!(written.contains(result.to_str().unwrap()));
+
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(room.path())
+            .args(args)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    // Statusline reads the marker directly without requiring an MCP or CLI refresh.
+    let rendered = |symbol: char| -> Result<()> {
+        let mut process = Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(room.path())
+            .args(["statusline", "--no-color"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        process.stdin.take().unwrap().write_all(b"{}")?;
+        let output = process.wait_with_output()?;
+        assert!(String::from_utf8(output.stdout)?.starts_with(&format!("{symbol} agy {id} ")));
+        Ok(())
+    };
+    rendered('⚙')?;
+    fs::write(result, "Reviewed.")?;
+    rendered('✓')?;
+
+    let done = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "job_status", json!({"id":id})),
+            tool(2, "job_result", json!({"id":id})),
+        ],
+        false,
+    )?;
+    assert_eq!(data(&done[0])["status"], "done");
+    assert_eq!(data(&done[1])["text"], "Reviewed.");
+    assert!(
+        String::from_utf8(run(&["jobs"])?.wait_with_output()?.stdout)?
+            .contains("\"status\":\"done\"")
+    );
+    let cli = run(&["handoff", "gemini", "Second task"])?.wait_with_output()?;
+    assert!(cli.status.success());
+    assert!(String::from_utf8(cli.stdout)?.starts_with("Open agy and paste: "));
+    Ok(())
+}

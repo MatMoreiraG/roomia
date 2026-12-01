@@ -4,7 +4,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     hash::{BuildHasher, RandomState},
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
@@ -39,9 +39,16 @@ fn short_id(mut number: u32) -> String {
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Running,
+    Handoff,
     Done,
     Failed,
     Timeout,
+}
+
+impl Status {
+    fn pending(self) -> bool {
+        matches!(self, Self::Running | Self::Handoff)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -59,6 +66,8 @@ struct Job {
     error: Option<String>,
     #[serde(default)]
     birth: Option<u64>,
+    #[serde(default)]
+    handoff: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,25 +102,36 @@ pub fn statusline_jobs(room: &Path, now: DateTime<Utc>) -> Vec<JobSummary> {
                 && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
         .filter_map(|entry| serde_json::from_slice(&fs::read(entry.path()).ok()?).ok())
-        .filter(|job: &JobSummary| {
-            !job.id.is_empty()
+        .filter_map(|mut job: JobSummary| {
+            let valid = !job.id.is_empty()
                 && job
                     .id
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
                 && !job.agent.is_empty()
-                && job.agent.bytes().all(|byte| byte.is_ascii_lowercase())
-                && (job.status == Status::Running
-                    || job.finished.is_some_and(|finished| {
-                        let age = now - finished;
-                        age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::minutes(10)
-                    }))
+                && job.agent.bytes().all(|byte| byte.is_ascii_lowercase());
+            if !valid {
+                return None;
+            }
+            if job.status == Status::Handoff
+                && let Some(finished) =
+                    handoff_finished(&handoff_path(room, &job.id, "result.md"), job.started)
+            {
+                job.finished = Some(finished);
+                job.status = Status::Done;
+            }
+            (job.status.pending()
+                || job.finished.is_some_and(|finished| {
+                    let age = now - finished;
+                    age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::minutes(10)
+                }))
+            .then_some(job)
         })
         .collect();
     jobs.sort_unstable_by_key(|job| {
         (
-            job.status != Status::Running,
-            std::cmp::Reverse(if job.status == Status::Running {
+            !job.status.pending(),
+            std::cmp::Reverse(if job.status.pending() {
                 job.started
             } else {
                 job.finished.unwrap_or(job.started)
@@ -209,6 +229,44 @@ impl Jobs {
         bail!("no available job IDs")
     }
 
+    pub fn gemini_handoff(&self, room: &Room, task: &str) -> Result<String> {
+        ensure!(!task.trim().is_empty(), "handoff task must not be empty");
+        let _lock = self.lock()?;
+        let started = Utc::now();
+        let seed = RandomState::new().hash_one(started) as u32 % ID_SPACE;
+        let (id, _log) = self.reserve_id(seed)?;
+        let path = handoff_path(room.path(), &id, "md");
+        let result = handoff_path(room.path(), &id, "result.md");
+        fs::create_dir_all(path.parent().context("missing handoff directory")?)?;
+        let instruction = format!("Do the task in {}.", serde_json::to_string(&path)?);
+        atomic_write(
+            &path,
+            format!(
+                "# Gemini handoff {id}\n\nWrite the result to `{}`.\n\n## Task\n\n{task}\n",
+                result.display()
+            )
+            .as_bytes(),
+        )?;
+        self.save(&Job {
+            id,
+            agent: "agy".into(),
+            model: None,
+            effort: None,
+            task: task.into(),
+            started,
+            finished: None,
+            status: Status::Handoff,
+            pid: 0,
+            session: None,
+            error: None,
+            birth: None,
+            handoff: true,
+            plan: None,
+            result: None,
+        })?;
+        Ok(instruction)
+    }
+
     pub fn start(
         &self,
         room: &Room,
@@ -247,6 +305,7 @@ impl Jobs {
             session: None,
             error: None,
             birth: process_birth(child.id()),
+            handoff: false,
             plan: Some(plan),
             result: None,
         };
@@ -332,7 +391,21 @@ impl Jobs {
         self.save(&job)
     }
 
+    fn handoff_result(&self, id: &str) -> PathBuf {
+        self.0
+            .with_file_name("deliverables")
+            .join("handoff")
+            .join(format!("{id}.result.md"))
+    }
+
     fn refresh(&self, job: &mut Job) -> Result<()> {
+        if job.status == Status::Handoff
+            && let Some(finished) = handoff_finished(&self.handoff_result(&job.id), job.started)
+        {
+            job.status = Status::Done;
+            job.finished = Some(finished);
+            self.save(job)?;
+        }
         if job.status == Status::Running
             && (job.birth.is_none() || process_birth(job.pid) != job.birth)
         {
@@ -378,11 +451,18 @@ impl Jobs {
         self.refresh(&mut job)?;
         match job.status {
             Status::Done => {
+                if job.handoff {
+                    return Ok(json!({
+                        "agent": job.agent,
+                        "text": read_handoff_reply(&self.handoff_result(&id))?,
+                        "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
+                    }));
+                }
                 let mut result = job.result.context("missing job result")?;
                 result["text"] = fs::read_to_string(self.path(&id, "md")?)?.into();
                 Ok(result)
             }
-            Status::Running => bail!("job {id} is still running"),
+            Status::Running | Status::Handoff => bail!("job {id} is still running"),
             _ => bail!("job {id}: {}", job.error.as_deref().unwrap_or("failed")),
         }
     }
@@ -392,11 +472,10 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
-        ensure!(
-            job.status == Status::Running,
-            "job {id} is no longer running"
-        );
-        interrupt(&job)?;
+        ensure!(job.status.pending(), "job {id} is no longer running");
+        if job.status == Status::Running {
+            interrupt(&job)?;
+        }
         job.status = Status::Failed;
         job.error = Some("cancelled".into());
         job.finished = Some(Utc::now());
@@ -409,18 +488,66 @@ impl Jobs {
     fn view(&self, job: &Job) -> Result<Value> {
         let finished = job.finished.unwrap_or_else(Utc::now);
         let elapsed = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
-        let path = self.path(&job.id, "log")?;
-        let reply = (job.status == Status::Done)
-            .then(|| self.path(&job.id, "md"))
-            .transpose()?;
-        let progress = progress(&path, reply.as_deref())?;
+        let progress = if job.handoff {
+            let mut text = String::new();
+            if job.status == Status::Done {
+                push_text(
+                    &mut text,
+                    &read_handoff_reply(&self.handoff_result(&job.id))?,
+                );
+            }
+            json!({"text": text, "events": 0, "text_events": 0})
+        } else {
+            let path = self.path(&job.id, "log")?;
+            let reply = (job.status == Status::Done)
+                .then(|| self.path(&job.id, "md"))
+                .transpose()?;
+            progress(&path, reply.as_deref())?
+        };
         Ok(json!({
             "id": job.id, "agent": job.agent, "model": job.model, "effort": job.effort, "task": job.task,
             "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "session": job.session, "error": job.error, "elapsed": elapsed,
+            "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
             "progress": progress,
         }))
     }
+}
+
+fn handoff_path(room: &Path, id: &str, extension: &str) -> PathBuf {
+    room.join("deliverables")
+        .join("handoff")
+        .join(format!("{id}.{extension}"))
+}
+
+fn handoff_finished(path: &Path, started: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(DateTime::<Utc>::from(meta.modified().ok()?).max(started))
+}
+
+fn read_handoff_reply(path: &Path) -> Result<String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "handoff reply must be a regular file"
+    );
+    let mut file = options.open(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "handoff reply must be a regular file"
+    );
+    let mut reply = String::new();
+    file.read_to_string(&mut reply)?;
+    Ok(reply)
 }
 
 fn runner_path(current: Option<&Path>, path: Option<OsString>) -> Option<PathBuf> {

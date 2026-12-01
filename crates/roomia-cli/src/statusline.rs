@@ -67,7 +67,7 @@ fn render(jobs: &[JobSummary], now: DateTime<Utc>, no_color: bool) -> String {
     jobs.iter()
         .map(|job| {
             let (symbol, color) = match job.status {
-                Status::Running => ("⚙", 214),
+                Status::Running | Status::Handoff => ("⚙", 214),
                 Status::Done => ("✓", 107),
                 Status::Failed | Status::Timeout => ("✗", 203),
             };

@@ -12,8 +12,9 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{Agent, calls, installed_agents, open_command, route_task};
+use crate::{Agent, calls, handoff, installed_agents, open_command, route_task};
 
+const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_status and job_result for background work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 
@@ -56,6 +57,7 @@ fn dispatch(room: &Room, request: Value) -> Option<Value> {
             json!({
                 "protocolVersion": version.unwrap_or(VERSIONS[0]),
                 "capabilities": {"tools": {}},
+                "instructions": INSTRUCTIONS,
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
         }
@@ -100,8 +102,14 @@ fn tools() -> Vec<Value> {
         ),
         tool(
             "call_agent",
-            "Delegate a task to an agent in its persistent room session.",
+            "Delegate a task to an agent in its persistent room session. Use gemini_handoff if the user prefers to run Gemini themselves.",
             json!({"agent": call_agent, "task": string, "model": string, "effort": effort, "tier": tier, "timeout": string, "background": {"type": "boolean"}}),
+            &["task"],
+        ),
+        tool(
+            "gemini_handoff",
+            "Prepare a manual Gemini task. Show the returned message to the user verbatim.",
+            json!({"task": string}),
             &["task"],
         ),
         tool(
@@ -223,6 +231,7 @@ fn call_tool(room: &Room, params: &Value) -> Result<Value> {
                 },
             )
         }
+        "gemini_handoff" => Ok(json!(handoff::gemini(room, string("task")?)?)),
         "job_status" => Jobs::new(room).status(args.get("id").map(|_| string("id")).transpose()?),
         "job_result" => Jobs::new(room).result(string("id")?),
         "job_cancel" => Jobs::new(room).cancel(string("id")?),
