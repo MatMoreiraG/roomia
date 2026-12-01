@@ -5,6 +5,7 @@ use roomia_core::{
     adapter::{Config, Effort},
     call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs},
+    roles,
     room::Room,
     route::{Settings, Tier, infer_tier},
 };
@@ -22,6 +23,7 @@ pub struct Options {
     pub tier: Option<Tier>,
     pub mcp: bool,
     pub continuation: Option<Continue>,
+    pub role: Option<String>,
 }
 
 struct Attempt {
@@ -33,6 +35,7 @@ impl Attempt {
     fn to_json(&self) -> Value {
         json!({
             "agent": self.agent.name(),
+            "role": self.config.role,
             "model": self.config.model,
             "args": self.config.args,
             "effort": self.config.effort,
@@ -56,6 +59,7 @@ impl Attempt {
         Ok(Self {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             config: Config {
+                role: value["role"].as_str().map(str::to_owned),
                 model: value["model"].as_str().map(str::to_owned),
                 args: value
                     .get("args")
@@ -144,9 +148,16 @@ pub fn config(
     (config, mode)
 }
 
-pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result<Value> {
+pub fn call(
+    room: &Room,
+    name: &str,
+    task: &str,
+    mut options: Options,
+    ask: impl Fn(&str) -> Result<Option<bool>>,
+) -> Result<Value> {
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
+    let roles = roles::Policy::load(room)?;
     let jobs = Jobs::new(room);
     let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
     let agents = if let Some(Continue::Job(id)) = &mut options.continuation {
@@ -171,15 +182,23 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     };
     let mut background = false;
     let mut total = Duration::ZERO;
-    let attempts = agents
-        .into_iter()
-        .map(|agent| {
-            let (config, mode) = config(agent, &options, &settings, &policy);
-            background |= policy.background(mode, config.hard_timeout);
-            total = total.saturating_add(config.hard_timeout);
-            Attempt { agent, config }
-        })
-        .collect::<Vec<_>>();
+    let mut attempts = Vec::new();
+    for (index, agent) in agents.into_iter().enumerate() {
+        // A fallback must already qualify for the requested role. Ask only for the primary.
+        let request = |message: &str| if index == 0 { ask(message) } else { Ok(None) };
+        let name =
+            settings.authorize_role(room, &roles, agent.name(), options.role.as_deref(), request);
+        let (mut config, mode) = config(agent, &options, &settings, &policy);
+        let grant = name.and_then(|name| config.apply_role(&name, roles.capabilities(&name)?));
+        match grant {
+            Ok(()) => {}
+            Err(error) if index == 0 => return Err(error),
+            Err(_) => continue,
+        }
+        background |= policy.background(mode, config.hard_timeout);
+        total = total.saturating_add(config.hard_timeout);
+        attempts.push(Attempt { agent, config });
+    }
     let first = attempts.first().context("no agent to call")?;
     let warning = attempts
         .iter()
@@ -212,7 +231,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         return result;
     }
     let mut result = result.with_context(|| warning.clone())?;
-    result["warning"] = warning.into();
+    result["warning"] = match result["warning"].as_str() {
+        Some(existing) => format!("{existing}\n{warning}"),
+        None => warning,
+    }
+    .into();
     Ok(result)
 }
 
@@ -254,15 +277,33 @@ fn execute(
             jobs::check_cancelled()?;
         }
         Jobs::new(room).attempt(id, name, &config)?;
-        let turn = match agent.adapter(config.clone()).call(room, task) {
+        let adapter = agent.adapter(config.clone());
+        let available = if mcp && auto {
+            check_quota(&adapter.quota(room))
+        } else {
+            Ok(())
+        };
+        let (result, retry_safe) = match available {
+            Ok(()) => (adapter.call(room, task), jobs::fallback_allowed()),
+            Err(error) => (Err(error), true),
+        };
+        let turn = match result {
             Ok(turn) => turn,
             Err(error) => {
                 let failure = format!("{name}: {error:#}");
                 if (mcp && auto) || background {
-                    room.append_minutes(&format!("{name} failed: {first_line}"), &failure)?;
+                    if retry_safe {
+                        room.append_minutes(&format!("{name} failed: {first_line}"), &failure)?;
+                    } else {
+                        let _ =
+                            room.append_minutes(&format!("{name} failed: {first_line}"), &failure);
+                    }
                 }
                 if background {
                     jobs::check_cancelled()?;
+                }
+                if !retry_safe {
+                    return Err(error);
                 }
                 if attempts.peek().is_none() {
                     if !auto {

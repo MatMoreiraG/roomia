@@ -11,7 +11,8 @@ use nix::{
     unistd::Pid,
 };
 
-use super::Platform;
+use super::{HomeMounts, Platform, SandboxHome, SandboxPolicy};
+use crate::roles::{Action, EditScope};
 
 pub struct Linux;
 
@@ -43,11 +44,12 @@ const BWRAP: &str = "/usr/bin/bwrap";
 pub(super) fn prepare_sandbox(
     room: &Path,
     workspace: &Path,
-    policy: &Path,
+    policy: SandboxPolicy<'_>,
+    home: HomeMounts<'_>,
     writable_dirs: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<impl FnOnce(Command) -> Command> {
     // Probe with identical mounts before handing bwrap any worker arguments.
-    let mounts = sandbox_command(room, workspace, policy, &writable_dirs()?)?;
+    let mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
     crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))?
@@ -59,45 +61,218 @@ pub(super) fn prepare_sandbox(
 fn sandbox_command(
     room: &Path,
     workspace: &Path,
-    policy: &Path,
+    policy: SandboxPolicy<'_>,
+    home: HomeMounts<'_>,
     writable_dirs: &[PathBuf],
 ) -> Result<Command> {
     let mut wrapper = Command::new(BWRAP);
-    wrapper.args([
-        "--unshare-user",
-        "--disable-userns",
-        "--unshare-pid",
-        "--die-with-parent",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        "/tmp",
-    ]);
-    let dirs: std::collections::BTreeSet<_> = [room, workspace]
+    wrapper.arg("--unshare-user");
+    if !policy.native {
+        wrapper.arg("--disable-userns");
+    }
+    wrapper.args(["--unshare-pid", "--die-with-parent"]);
+    let native_workspace = policy.native
+        && policy
+            .role
+            .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
+    if native_workspace {
+        // Keep the provider's own workspace sandbox and login/session paths available.
+        wrapper.args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]);
+    } else {
+        wrapper.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
+    }
+    wrapper.args(["--proc", "/proc"]);
+    if !policy.native {
+        wrapper.args(["--tmpfs", "/tmp"]);
+    } else if !native_workspace {
+        wrapper
+            .args(["--tmpfs", "/var/tmp"])
+            .env("TMPDIR", "/var/tmp");
+    }
+    let dirs = [room, workspace]
         .into_iter()
-        .chain(writable_dirs.iter().map(PathBuf::as_path))
-        .collect();
-    for dir in dirs {
+        .collect::<std::collections::BTreeSet<_>>();
+    let mount = |dir: &Path| {
+        if policy.role.is_none_or(|role| {
+            role.capabilities.scope() == EditScope::Workspace
+                && (dir == workspace || role.capabilities.room_writes)
+        }) {
+            "--bind"
+        } else {
+            "--ro-bind"
+        }
+    };
+    if policy.role.is_some_and(|role| !role.capabilities.network) {
+        wrapper.arg("--unshare-net");
+    }
+    let private = if home.mode == SandboxHome::Private {
+        let canonical = home.home.canonicalize()?;
+        valid_mount(&canonical)?;
         anyhow::ensure!(
-            dir.is_absolute()
-                && dir != Path::new("/")
-                && dir != Path::new("/tmp")
-                && !dir.starts_with("/dev")
-                && !dir.starts_with("/proc")
-                && !dir.starts_with("/sys"),
-            "invalid writable sandbox directory: {}",
-            dir.display()
+            !dirs.contains(canonical.as_path()),
+            "private home cannot also be the room or workspace"
         );
+        Some(canonical)
+    } else {
+        None
+    };
+    if let Some(home) = &private {
+        // Mount a parent workspace first so it cannot uncover HOME afterward.
+        for &dir in dirs.iter().filter(|dir| home.starts_with(dir)) {
+            valid_mount(dir)?;
+            wrapper.arg(mount(dir)).arg(dir).arg(dir);
+        }
+        wrapper.arg("--tmpfs").arg(home).env("HOME", home);
+    }
+
+    for dir in dirs {
+        if private.as_ref().is_some_and(|home| home.starts_with(dir)) {
+            continue;
+        }
+        valid_mount(dir)?;
+        wrapper.arg(mount(dir)).arg(dir).arg(dir);
+    }
+    let mut hidden = Default::default();
+    if home.mode == SandboxHome::HideSecrets {
+        // Apply masks after the workspace binds so they also cover a workspace inside HOME.
+        hidden = hidden_paths(home, &[room, workspace], writable_dirs)?;
+        for (path, directory) in &hidden {
+            if *directory {
+                wrapper.arg("--tmpfs").arg(path);
+            } else {
+                wrapper.args(["--ro-bind", "/dev/null"]).arg(path);
+            }
+        }
+    }
+    for dir in writable_dirs {
+        valid_mount(dir)?;
+        if policy.role.is_some() {
+            let state = crate::state::base()?;
+            anyhow::ensure!(
+                !state.starts_with(dir)
+                    && !dir.starts_with(&state)
+                    && !room.starts_with(dir)
+                    && !workspace.starts_with(dir)
+                    && !dir.starts_with(room)
+                    && !dir.starts_with(workspace),
+                "provider state overlaps roomia state or the project: {}",
+                dir.display()
+            );
+        }
         wrapper.arg("--bind").arg(dir).arg(dir);
     }
-    wrapper.arg("--ro-bind").arg(policy).arg(policy);
+    if let Some(role) = policy.role {
+        if role.capabilities.scope() == EditScope::Deliverables {
+            for path in role.protection.delivery_dirs() {
+                if !path.try_exists()? {
+                    fs::create_dir(&path)?;
+                }
+                anyhow::ensure!(
+                    fs::symlink_metadata(&path)?.is_dir(),
+                    "deliverables must be a real directory"
+                );
+                wrapper.arg("--bind").arg(&path).arg(&path);
+            }
+        }
+        for path in role
+            .protection
+            .mounts(role.capabilities.can.contains(&Action::Commit))?
+        {
+            valid_mount(&path)?;
+            if !hidden.keys().any(|mask| path.starts_with(mask)) {
+                wrapper.arg("--ro-bind").arg(&path).arg(&path);
+            }
+        }
+    }
+    if let Some(path) = policy.hooks {
+        valid_mount(path)?;
+        let state = crate::state::base()?;
+        valid_mount(&state)?;
+        wrapper.arg("--ro-bind").arg(&state).arg(&state);
+        wrapper.arg("--ro-bind").arg(path).arg(path);
+    }
+    wrapper
+        .arg("--ro-bind")
+        .arg(policy.routing)
+        .arg(policy.routing);
     wrapper.arg("--chdir").arg(workspace).env("PWD", workspace);
     Ok(wrapper)
+}
+
+fn valid_mount(path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        path.is_absolute()
+            && path != Path::new("/")
+            && path != Path::new("/tmp")
+            && !path.starts_with("/dev")
+            && !path.starts_with("/proc")
+            && !path.starts_with("/sys"),
+        "invalid sandbox mount: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn hidden_paths(
+    home: HomeMounts<'_>,
+    required: &[&Path],
+    agent_dirs: &[PathBuf],
+) -> Result<std::collections::BTreeMap<PathBuf, bool>> {
+    let base = home.home.canonicalize()?;
+    let defaults = [
+        ".ssh",
+        ".gnupg",
+        ".codex",
+        ".claude",
+        ".claude.json",
+        ".gemini",
+        ".config/gh",
+        ".config/example",
+        ".aws",
+        ".azure",
+        ".config/gcloud",
+        ".kube",
+        ".docker",
+        ".netrc",
+        ".git-credentials",
+        ".password-store",
+    ];
+    let mut paths = std::collections::BTreeMap::new();
+    for path in defaults
+        .iter()
+        .map(|path| base.join(path))
+        .chain(home.hide.iter().map(|path| {
+            if let Ok(relative) = path.strip_prefix("~") {
+                base.join(relative)
+            } else {
+                base.join(path)
+            }
+        }))
+    {
+        let resolved = match path.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        valid_mount(&resolved)?;
+        if agent_dirs.iter().any(|dir| resolved.starts_with(dir)) {
+            continue;
+        }
+        anyhow::ensure!(
+            !required.iter().any(|dir| dir.starts_with(&resolved)),
+            "sandbox hide path contains the room or workspace: {}",
+            resolved.display()
+        );
+        paths.insert(resolved.clone(), fs::metadata(resolved)?.is_dir());
+    }
+    // Mounting an ancestor also hides its children.
+    let mut hidden = std::collections::BTreeMap::new();
+    for (path, is_dir) in paths {
+        if !hidden.keys().any(|parent| path.starts_with(parent)) {
+            hidden.insert(path, is_dir);
+        }
+    }
+    Ok(hidden)
 }
 
 fn wrap(mut wrapper: Command, cmd: Command) -> Command {
@@ -154,7 +329,17 @@ mod tests {
             sandbox_command(
                 Path::new("/tmp/room"),
                 Path::new("/tmp/workspace"),
-                Path::new("/tmp/room/routing.toml"),
+                SandboxPolicy {
+                    routing: Path::new("/tmp/room/routing.toml"),
+                    role: None,
+                    hooks: None,
+                    native: false,
+                },
+                HomeMounts {
+                    home: Path::new("/home/test"),
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
                 &[PathBuf::from("/home/test/.cache/opencode")],
             )?,
             cmd,
@@ -177,14 +362,14 @@ mod tests {
                 "--tmpfs",
                 "/tmp",
                 "--bind",
-                "/home/test/.cache/opencode",
-                "/home/test/.cache/opencode",
-                "--bind",
                 "/tmp/room",
                 "/tmp/room",
                 "--bind",
                 "/tmp/workspace",
                 "/tmp/workspace",
+                "--bind",
+                "/home/test/.cache/opencode",
+                "/home/test/.cache/opencode",
                 "--ro-bind",
                 "/tmp/room/routing.toml",
                 "/tmp/room/routing.toml",
@@ -203,6 +388,181 @@ mod tests {
         assert!(cmd.get_envs().any(
             |(key, value)| key == "OPENCODE_CONFIG_CONTENT" && value.is_some_and(|v| v == "{}")
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn home_policies_mask_fixture_paths_and_keep_agent_state() -> Result<()> {
+        // The sandbox mounts its own /tmp, so put this mock HOME elsewhere.
+        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let workspace = home.path().join("project");
+        let room = home.path().join("room");
+        let config = home.path().join(".config/opencode");
+        for path in [&workspace, &room, &config, &home.path().join(".ssh")] {
+            fs::create_dir_all(path)?;
+        }
+        let policy = room.join("routing.toml");
+        fs::write(&policy, "")?;
+        fs::write(home.path().join(".ssh/fixture"), "test fixture")?;
+        fs::write(home.path().join(".netrc"), "test fixture")?;
+        fs::write(home.path().join("extra"), "test fixture")?;
+        fs::write(home.path().join("visible"), "test fixture")?;
+        fs::write(config.join("settings"), "test fixture")?;
+        let hide = ["extra".into(), ".config/opencode".into()];
+
+        let mount = |mode| HomeMounts {
+            home: home.path(),
+            mode,
+            hide: &hide,
+        };
+        let masked = sandbox_command(
+            &room,
+            &workspace,
+            SandboxPolicy {
+                routing: &policy,
+                role: None,
+                hooks: None,
+                native: false,
+            },
+            mount(SandboxHome::HideSecrets),
+            std::slice::from_ref(&config),
+        )?;
+        let args = masked.get_args().collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["--tmpfs", home.path().join(".ssh").to_str().unwrap()])
+        );
+        for file in [".netrc", "extra"] {
+            assert!(args.windows(3).any(|args| args
+                == [
+                    "--ro-bind",
+                    "/dev/null",
+                    home.path().join(file).to_str().unwrap()
+                ]));
+        }
+        assert!(
+            args.windows(3)
+                .any(|args| args == ["--bind", config.to_str().unwrap(), config.to_str().unwrap()])
+        );
+        assert!(
+            !args
+                .windows(2)
+                .any(|args| args == ["--tmpfs", config.to_str().unwrap()])
+        );
+        assert!(!args.contains(&std::ffi::OsStr::new("--unshare-net")));
+
+        for (mode, checks) in [
+            (
+                SandboxHome::HideSecrets,
+                r#"test -d "$HOME/.ssh" && test ! -e "$HOME/.ssh/fixture" && test ! -s "$HOME/.netrc" && test ! -s "$HOME/extra" && test -f "$HOME/visible""#,
+            ),
+            (
+                SandboxHome::Private,
+                r#"test ! -e "$HOME/.ssh" && test ! -e "$HOME/.netrc" && test ! -e "$HOME/visible""#,
+            ),
+            (
+                SandboxHome::Real,
+                r#"test -f "$HOME/.ssh/fixture" && test -s "$HOME/.netrc" && test -s "$HOME/extra""#,
+            ),
+        ] {
+            let wrapper = sandbox_command(
+                &room,
+                &workspace,
+                SandboxPolicy {
+                    routing: &policy,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                },
+                mount(mode),
+                std::slice::from_ref(&config),
+            )?;
+            let mut shell = Command::new("/bin/sh");
+            let verify = format!(
+                r#"{checks} && test -f "$HOME/.config/opencode/settings" && test -w . && test -w "$1""#
+            );
+            shell
+                .args(["-c", &verify, "sh"])
+                .arg(&room)
+                .env("HOME", home.path());
+            let mut probe = Command::new(BWRAP);
+            probe.args([
+                "--unshare-user",
+                "--disable-userns",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "--",
+                "/bin/true",
+            ]);
+            if spawn(probe, Duration::from_secs(5), |_| Ok(()))
+                .is_ok_and(|output| output.status.success())
+            {
+                spawn(wrap(wrapper, shell), Duration::from_secs(5), |_| Ok(()))?
+                    .ensure_success(&format!("{mode:?} sandbox home policy fixture"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_prevents_changes_to_role_mounts() -> Result<()> {
+        use crate::{adapter::Config, roles, room::Room, route::Settings};
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let root = room.path();
+        fs::create_dir(root.join(".git"))?;
+        fs::create_dir(root.join("deploy"))?;
+        fs::write(root.join("deploy/settings"), "protected")?;
+        fs::write(root.join("room.toml"), "[protect]\npaths = ['deploy/**']\n")?;
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--disable-userns",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if !spawn(probe, Duration::from_secs(5), |_| Ok(()))
+            .is_ok_and(|output| output.status.success())
+        {
+            return Ok(());
+        }
+
+        let settings = Settings::load(root)?;
+        let policy = roles::Policy::load(&room)?;
+        let role =
+            settings.resolve_role(&room, &policy, "opencode", Some("intern"), |_| Ok(None))?;
+        let config = Config {
+            home: temp.path().to_owned(),
+            ..Config::default()
+        };
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            r#"
+          set -eu
+          test "$(cat deploy/settings)" = protected
+          ! (printf x > deploy/settings)
+          ! (printf x > .git/illegal)
+          ! (printf x > room.toml)
+          ! (printf x > routing.toml)
+          ! (printf x > board.md)
+          ! (printf x > not-a-deliverable)
+          printf 'allowed' > deliverables/result
+        "#,
+        ]);
+        let cmd =
+            crate::adapter::role_command(cmd, "opencode", &config, &room, &role, || Ok(vec![]))?;
+        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?.ensure_success("intern role mounts")?;
+        assert_eq!(
+            fs::read_to_string(root.join("deliverables/result"))?,
+            "allowed"
+        );
+        assert!(!root.join(".git/illegal").exists());
         Ok(())
     }
 
@@ -241,9 +601,22 @@ mod tests {
         fs::write(&policy, "trusted policy")?;
         fs::write(temp.path().join("host-only"), "")?;
         let wrap = |cmd| -> Result<_> {
-            Ok(prepare_sandbox(&room, &workspace, &policy, || {
-                Ok(vec![tool_cache.clone()])
-            })?(cmd))
+            Ok(prepare_sandbox(
+                &room,
+                &workspace,
+                SandboxPolicy {
+                    routing: &policy,
+                    role: None,
+                    hooks: None,
+                    native: false,
+                },
+                HomeMounts {
+                    home: home.path(),
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                || Ok(vec![tool_cache.clone()]),
+            )?(cmd))
         };
         let mut shell = Command::new("/bin/sh");
         shell

@@ -2,48 +2,95 @@ use std::{collections::BTreeMap, fs, io, path::Path, str::FromStr, time::Duratio
 
 use anyhow::{Context, Error, Result, bail, ensure};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     adapter::Effort,
     call_policy::{
-        Continue, Mode, Overrides, PromptOptions, RoomPolicy, SessionOptions, parse_duration,
-        parse_session, quoted, without_comment,
+        Continue, Mode, Overrides, PromptOptions, RoomPolicy, SessionOptions, field, known_fields,
+        parsed,
     },
     platform::SandboxMode,
     quota::{Quota, Reading},
+    roles::{self, AgentRoles},
+    room::Room,
+    workspace::Access,
 };
 
 pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota headroom breaks weight ties.
 # Supported tiers are "junior" and "senior". Omitted settings use defaults.
+# Agents inherit calls settings from room.toml unless overridden here.
+# An omitted model or effort uses the provider default unless noted.
+# An omitted icon uses the provider's built-in status line icon.
 
 [opencode]
-tiers = ["junior"]
-enabled = true
-weight = 3
-sandbox = "required"
+# role = "junior"
+# default_role = "junior"  # when role = "auto"
+# max_role = "junior"
+# lock_role = false
+# roles = ["intern", "junior"]  # optional explicit lock
+# args = []
+# workspace = "exclusive"
+# tiers = ["junior"]
+# enabled = true
+# weight = 3
+# sandbox = "required"
 
 [local]
-tiers = ["junior"]
-weight = 2
+# roles = ["intern"]  # optional explicit lock
+# role = "intern"
+# default_role = "intern"
+# max_role = "intern"
+# lock_role = false
+# args = []
+# workspace = "exclusive"
+# backend = "llamacpp"
+# sandbox = "required"  # otherwise inherits the OpenCode setting
+# tiers = ["junior"]
+# weight = 2
 
 [codex]
-tiers = ["junior", "senior"]
-enabled = true
-weight = 2
+# roles = ["intern", "junior", "senior"]  # optional explicit lock
+# role = "senior"
+# default_role = "senior"
+# max_role = "senior"
+# lock_role = false
+# args = []
+# workspace = "shared"
+# sandbox = "required"
+# tiers = ["junior", "senior"]
+# enabled = true
+# weight = 2
 
 [agy]
-tiers = ["junior", "senior"]
-enabled = true
-weight = 1
+# roles = ["intern", "junior", "senior"]  # optional explicit lock
+# role = "senior"
+# default_role = "senior"
+# max_role = "senior"
+# lock_role = false
+# args = []
+# workspace = "shared"
+# sandbox = "required"
+# tiers = ["junior", "senior"]
+# enabled = true
+# weight = 1
 
 [claude]
-tiers = ["senior"]
-enabled = true
-weight = 1
+# roles = ["intern", "junior", "senior"]  # optional explicit lock
+# role = "senior"
+# default_role = "senior"
+# max_role = "senior"
+# lock_role = false
+# args = []
+# workspace = "shared"
+# sandbox = "required"
+# tiers = ["senior"]
+# enabled = true
+# weight = 1
 "#;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum Tier {
     Junior,
     Senior,
@@ -95,7 +142,8 @@ pub fn infer_tier(task: &str) -> Tier {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 pub enum LocalBackend {
     #[default]
     Llamacpp,
@@ -113,9 +161,12 @@ struct Strength {
     effort: Option<Effort>,
     icon: Option<String>,
     backend: LocalBackend,
+    workspace: Option<Access>,
+    role: roles::Assignment,
+    sandbox: Option<SandboxMode>,
 }
 
-pub struct Settings(BTreeMap<String, Strength>, SandboxMode);
+pub struct Settings(BTreeMap<String, Strength>);
 
 impl Default for Settings {
     fn default() -> Self {
@@ -142,11 +193,13 @@ impl Default for Settings {
                         effort: None,
                         icon: None,
                         backend: LocalBackend::default(),
+                        workspace: None,
+                        role: roles::Assignment::default(),
+                        sandbox: None,
                     },
                 )
             })
             .collect(),
-            SandboxMode::Required,
         )
     }
 }
@@ -219,147 +272,168 @@ impl Settings {
         }
     }
 
-    pub(crate) fn opencode_sandbox(&self) -> SandboxMode {
-        self.1
+    pub(crate) fn sandbox_mode(&self, agent: &str, trusted: bool) -> SandboxMode {
+        let default = SandboxMode::Required;
+        if !trusted {
+            return default;
+        }
+        self.0
+            .get(agent)
+            .and_then(|entry| entry.sandbox)
+            .or_else(|| {
+                (agent == "local")
+                    .then_some(self.0["opencode"].sandbox)
+                    .flatten()
+            })
+            .unwrap_or(default)
     }
 
-    // Parse the routing file's schema, including multiline tier arrays.
+    pub fn agent_roles(&self, agent: &str, policy: &roles::Policy) -> Result<AgentRoles> {
+        let default = roles::Assignment::default();
+        policy.agent(
+            agent,
+            self.0.get(agent).map_or(&default, |entry| &entry.role),
+        )
+    }
+
+    pub fn authorize_role(
+        &self,
+        room: &Room,
+        policy: &roles::Policy,
+        agent: &str,
+        requested: Option<&str>,
+        ask: impl FnOnce(&str) -> Result<Option<bool>>,
+    ) -> Result<String> {
+        // Only resolve the assignment here. The execution path rechecks the live policy.
+        Ok(self.resolve_role(room, policy, agent, requested, ask)?.name)
+    }
+
+    pub(crate) fn resolve_role(
+        &self,
+        room: &Room,
+        policy: &roles::Policy,
+        agent: &str,
+        requested: Option<&str>,
+        ask: impl FnOnce(&str) -> Result<Option<bool>>,
+    ) -> Result<roles::Resolved> {
+        let default = roles::Assignment::default();
+        policy.resolve(
+            room,
+            agent,
+            self.0.get(agent).map_or(&default, |entry| &entry.role),
+            requested,
+            ask,
+        )
+    }
+
+    pub fn ignored_settings(&self, room: &RoomPolicy, roles: &roles::Policy) -> Vec<String> {
+        if roles.trusted {
+            return Vec::new();
+        }
+        let mut ignored = roles.ignored.clone();
+        for (agent, entry) in &self.0 {
+            entry.role.ignored(agent, &mut ignored);
+            if !entry.args.is_empty() {
+                ignored.push(format!("{agent}.args"));
+            }
+            if entry
+                .sandbox
+                .is_some_and(|mode| mode != self.sandbox_mode(agent, false))
+            {
+                ignored.push(format!("{agent}.sandbox"));
+            }
+            if roles::default_role(agent) != "senior" && entry.workspace == Some(Access::Shared) {
+                ignored.push(format!("{agent}.workspace"));
+            }
+        }
+        if room.default_junior == Access::Shared {
+            ignored.push("workspace.default_junior".into());
+        }
+        ignored.push("backlog.verify".into());
+        ignored
+    }
+
+    pub(crate) fn role_access(
+        &self,
+        agent: &str,
+        room: &RoomPolicy,
+        policy: &roles::Policy,
+        role: &roles::Resolved,
+    ) -> Access {
+        let senior = role.capabilities.rank >= 2;
+        let access = self
+            .0
+            .get(agent)
+            .and_then(|entry| entry.workspace)
+            .unwrap_or(if senior {
+                room.default_senior
+            } else {
+                room.default_junior
+            });
+        if !policy.trusted && !senior {
+            Access::Exclusive
+        } else {
+            access
+        }
+    }
+
+    pub fn workspace_access(&self, agent: &str, room: &RoomPolicy) -> Access {
+        let Some(strength) = self.0.get(agent) else {
+            return room.default_junior;
+        };
+        strength
+            .workspace
+            .unwrap_or(if strength.tiers.contains(&Tier::Senior) {
+                room.default_senior
+            } else {
+                room.default_junior
+            })
+    }
+
     fn parse(text: &str) -> Result<Self> {
         let mut settings = Self::default();
-        let mut section = None;
-        let lines = text
-            .lines()
-            .enumerate()
-            .map(|(index, line)| (index + 1, without_comment(line).trim()));
-        let mut lines = lines.filter(|(_, line)| !line.is_empty());
-        while let Some((number, line)) = lines.next() {
-            let mut apply = || -> Result<()> {
-                if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    let name = name.trim();
-                    ensure!(settings.0.contains_key(name), "unknown adapter {name}");
-                    section = Some(name);
-                    return Ok(());
+        let root: toml::Table = toml::from_str(text)?;
+        for (name, value) in root {
+            let strength = settings
+                .0
+                .get_mut(&name)
+                .with_context(|| format!("unknown adapter {name}"))?;
+            let apply = || -> Result<()> {
+                let mut table: toml::Table = value.try_into()?;
+                strength.sandbox = field(&mut table, "sandbox")?;
+                if name == "local" {
+                    strength.backend = field(&mut table, "backend")?.unwrap_or_default();
                 }
-                let (key, value) = line.split_once('=').context("expected key = value")?;
-                let (key, value) = (key.trim(), value.trim());
-                let name = section.context("expected an adapter section")?;
-                let strength = settings.0.get_mut(name).context("unknown adapter")?;
-                match key {
-                    "sandbox" if name == "opencode" => {
-                        settings.1 = match value {
-                            "\"required\"" | "'required'" => SandboxMode::Required,
-                            "\"best-effort\"" | "'best-effort'" => SandboxMode::BestEffort,
-                            "\"off\"" | "'off'" => SandboxMode::Off,
-                            _ => bail!("sandbox must be \"required\", \"best-effort\" or \"off\""),
-                        };
-                    }
-                    "icon" => {
-                        let icon = quoted(value)?;
-                        ensure!(
-                            !icon.trim().is_empty() && !icon.chars().any(char::is_control),
-                            "icon must be nonempty and contain no control characters"
-                        );
-                        strength.icon = Some(icon);
-                    }
-                    "backend" if name == "local" => {
-                        strength.backend = match quoted(value)?.as_str() {
-                            "llamacpp" => LocalBackend::Llamacpp,
-                            "lmstudio" => LocalBackend::Lmstudio,
-                            _ => bail!("local backend must be llamacpp or lmstudio"),
-                        };
-                    }
-                    "model" => strength.model = Some(quoted(value)?),
-                    "effort" => strength.effort = Some(quoted(value)?.parse()?),
-                    "args" => {
-                        let mut array = value.to_owned();
-                        while array.starts_with('[') && !array.ends_with(']') {
-                            array.push(' ');
-                            array.push_str(lines.next().context("unclosed args array")?.1);
-                        }
-                        strength.args =
-                            parse_args(&array).context("args must be an array of strings")?;
-                    }
-                    "timeout" => strength.calls.timeout = Some(parse_duration(&quoted(value)?)?),
-                    "hard_timeout" => {
-                        strength.calls.hard_timeout = Some(parse_duration(&quoted(value)?)?)
-                    }
-                    "mode" => strength.calls.mode = Some(quoted(value)?.parse()?),
-                    "session" => strength.calls.resume = Some(parse_session(value)?),
-                    "max_context" => strength.calls.max_context = Some(value.parse()?),
-                    "on_max_context" => {
-                        strength.calls.on_max_context = Some(quoted(value)?.parse()?)
-                    }
-                    "notes" => strength.calls.notes = Some(quoted(value)?.parse()?),
-                    "reply_lines" => strength.calls.reply_lines = Some(value.parse()?),
-                    "enabled" => strength.enabled = value.parse()?,
-                    "weight" => strength.weight = value.parse()?,
-                    "tiers" => {
-                        let mut array = value.to_owned();
-                        while !array.ends_with(']') {
-                            array.push_str(lines.next().context("unclosed tiers array")?.1);
-                        }
-                        let items = array
-                            .strip_prefix('[')
-                            .and_then(|s| s.strip_suffix(']'))
-                            .context("expected a tiers array")?;
-                        strength.tiers = items
-                            .trim()
-                            .trim_end_matches(',')
-                            .split(',')
-                            .filter(|_| !items.trim().is_empty())
-                            .map(|item| {
-                                let item = item.trim();
-                                let tier = item
-                                    .strip_prefix('"')
-                                    .and_then(|s| s.strip_suffix('"'))
-                                    .or_else(|| {
-                                        item.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
-                                    })
-                                    .context("expected a quoted tier")?;
-                                tier.parse()
-                            })
-                            .collect::<Result<_>>()?;
-                    }
-                    _ => bail!("unknown setting {key}"),
+                strength.calls = Overrides::take(&mut table)?;
+                strength.icon = field::<String>(&mut table, "icon")?;
+                if let Some(icon) = &strength.icon {
+                    ensure!(
+                        !icon.trim().is_empty() && !icon.chars().any(char::is_control),
+                        "icon must be nonempty and contain no control characters"
+                    );
                 }
-                Ok(())
+                strength.model = field(&mut table, "model")?;
+                strength.effort = parsed(&mut table, "effort")?;
+                strength.workspace = field(&mut table, "workspace")?;
+                strength.role = roles::Assignment::take(&mut table)?;
+                strength.args = field(&mut table, "args")
+                    .context("args must be an array of strings")?
+                    .unwrap_or_default();
+                ensure!(
+                    !strength.args.iter().any(|arg| arg.contains('\0')),
+                    "args contains a NUL byte"
+                );
+                strength.enabled = field(&mut table, "enabled")?.unwrap_or(strength.enabled);
+                strength.weight = field(&mut table, "weight")?.unwrap_or(strength.weight);
+                if let Some(tiers) = field(&mut table, "tiers")? {
+                    strength.tiers = tiers;
+                }
+                known_fields(&table, &name)
             };
-            apply().with_context(|| format!("line {number}"))?;
+            apply().with_context(|| format!("[{name}]"))?;
         }
         Ok(settings)
     }
-}
-
-fn parse_args(array: &str) -> Result<Vec<String>> {
-    let mut rest = array
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .context("expected a bracketed array")?
-        .trim();
-    let mut args = Vec::new();
-    while !rest.is_empty() {
-        let (arg, tail) = if let Some(literal) = rest.strip_prefix('\'') {
-            let (arg, tail) = literal
-                .split_once('\'')
-                .context("unclosed argument string")?;
-            (arg.to_owned(), tail)
-        } else {
-            let mut values = serde_json::Deserializer::from_str(rest).into_iter::<String>();
-            let arg = values.next().context("expected a string argument")??;
-            (arg, &rest[values.byte_offset()..])
-        };
-        ensure!(!arg.contains('\0'), "argument contains a NUL byte");
-        args.push(arg);
-        let tail = tail.trim_start();
-        if tail.is_empty() {
-            break;
-        }
-        rest = tail
-            .strip_prefix(',')
-            .context("expected a comma after argument")?
-            .trim_start();
-    }
-    Ok(args)
 }
 
 #[derive(Debug, Serialize)]
@@ -500,6 +574,42 @@ pub fn route(
 mod tests {
     use super::*;
     use crate::{quota::Window, room::Room};
+
+    #[test]
+    fn workspace_role_defaults_and_agent_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("room.toml");
+        fs::write(
+            &config,
+            "[workspace]\ndefault_junior = 'shared'\ndefault_senior = 'exclusive'",
+        )?;
+        let policy = RoomPolicy::load(dir.path())?;
+        let settings =
+            Settings::parse("[opencode]\nworkspace = 'exclusive'\n[codex]\ntiers = ['junior']")?;
+        assert_eq!(settings.workspace_access("codex", &policy), Access::Shared);
+        assert_eq!(
+            settings.workspace_access("claude", &policy),
+            Access::Exclusive
+        );
+        assert_eq!(
+            settings.workspace_access("opencode", &policy),
+            Access::Exclusive
+        );
+        assert!(
+            format!("{:#}", Settings::parse("[unknown]").err().unwrap())
+                .contains("unknown adapter unknown")
+        );
+        assert!(
+            format!(
+                "{:#}",
+                Settings::parse("[codex]\nworkspace = 'wrong'")
+                    .err()
+                    .unwrap()
+            )
+            .contains("workspace")
+        );
+        Ok(())
+    }
 
     #[test]
     fn loads_extra_args_and_effort_with_file_context_on_errors() -> Result<()> {

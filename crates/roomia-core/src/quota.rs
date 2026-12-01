@@ -1,5 +1,7 @@
 use std::{
-    env, fmt,
+    env,
+    ffi::OsString,
+    fmt,
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -42,7 +44,7 @@ impl fmt::Display for Reading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exact(value) => write!(f, "{}%", value.round()),
-            Self::Range(low, high) => write!(f, "{}–{}%", low.floor(), high.ceil()),
+            Self::Range(low, high) => write!(f, "~{}–{}% (estimate)", low.floor(), high.ceil()),
             Self::Unknown => f.write_str("—"),
         }
     }
@@ -152,9 +154,23 @@ fn last_rates(event: &Value) -> Option<&Value> {
     }
 }
 
+pub(crate) fn codex_sessions(home: &Path) -> PathBuf {
+    codex_sessions_for(home, env::var_os("CODEX_HOME"))
+}
+
+fn codex_sessions_for(home: &Path, codex_home: Option<OsString>) -> PathBuf {
+    codex_home
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+        .join("sessions")
+}
+
 pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
+    read_codex_sessions(&codex_sessions(home), now)
+}
+
+fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
     let mut files = Vec::new();
-    rollouts(&home.join(".codex/sessions"), &mut files);
+    rollouts(sessions, &mut files);
     files.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in files {
         let Some((rates, read_at)) = events(&path)
@@ -243,6 +259,7 @@ pub(crate) fn write_cache(cache: &Path, name: &str, event: &Value) -> Result<()>
     fs::create_dir_all(cache)?;
     let lock = File::open(cache)?;
     lock.lock()?;
+    let _guard = crate::state::UnlockOnDrop(lock);
     let path = cache.join(name);
     if name == CLAUDE_CACHE {
         let mut windows = claude_windows(&path);
@@ -349,6 +366,7 @@ fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> R
             _ => Err(error.into()),
         };
     }
+    let _guard = crate::state::UnlockOnDrop(lock);
     let path = cache.join(CLAUDE_CACHE);
     let mut windows = claude_windows(&path);
     let mut changed = false;
@@ -423,9 +441,12 @@ pub fn read_agy(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
 }
 
 fn read_agy_cached(home: &Path, cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    if let Some((event, read_at)) = latest(cache, room, AGY_CACHE, |event| {
-        event["status"].as_u64() == Some(429) && timestamp(&event["resets_at"]).is_some()
-    }) && let Some(reset) = timestamp(&event["resets_at"])
+    let observed = latest(cache, room, AGY_CACHE, |event| {
+        timestamp(&event["resets_at"]).is_some()
+    });
+    if let Some((event, read_at)) = &observed
+        && event["status"].as_u64() == Some(429)
+        && let Some(reset) = timestamp(&event["resets_at"])
         && reset > now
     {
         return quota(
@@ -434,14 +455,17 @@ fn read_agy_cached(home: &Path, cache: &Path, room: &Path, now: DateTime<Utc>) -
                 name: "Weekly".into(),
                 used: Reading::Exact(100.0),
                 resets_at: Some(reset),
-                read_at,
+                read_at: *read_at,
             }],
             None,
             None,
         );
     }
 
-    let start = AGY_ANCHOR + (now.timestamp() - AGY_ANCHOR).div_euclid(WEEK) * WEEK;
+    let anchor = observed
+        .and_then(|(event, _)| timestamp(&event["resets_at"]))
+        .map_or(AGY_ANCHOR, |reset| reset.timestamp());
+    let start = anchor + (now.timestamp() - anchor).div_euclid(WEEK) * WEEK;
     let reset = start + WEEK;
     let mut read_at = None;
     let mut used = 0.0;
@@ -525,7 +549,7 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T07:00:00Z");
-        let quota = read_codex(home.path(), now);
+        let quota = read_codex_sessions(&codex_sessions_for(home.path(), None), now);
         assert_eq!(quota.plan.as_deref(), Some("fixture"));
         assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
@@ -667,7 +691,7 @@ mod tests {
         )?;
         let read = |now| read_agy_cached(root.path(), &root.path().join("cache"), root.path(), now);
         assert_eq!(read(now).windows[0].used, Reading::Range(10.9, 20.9));
-        assert_eq!(Reading::Range(90.0, 95.0).to_string(), "90–95%");
+        assert_eq!(Reading::Range(90.0, 95.0).to_string(), "~90–95% (estimate)");
         fixture(
             root.path(),
             AGY_CACHE,
@@ -676,9 +700,11 @@ mod tests {
             })],
         )?;
         assert_eq!(read(now).windows[0].used, Reading::Exact(100.0));
+        let after = time("2026-12-02T08:00:00Z");
+        assert_eq!(read(after).windows[0].used, Reading::Unknown);
         assert_eq!(
-            read(time("2026-12-02T08:00:00Z")).windows[0].used,
-            Reading::Range(10.9, 20.9)
+            read(after).windows[0].resets_at,
+            Some(after + chrono::TimeDelta::days(7))
         );
         Ok(())
     }

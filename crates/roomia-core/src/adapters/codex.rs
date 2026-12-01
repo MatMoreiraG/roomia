@@ -1,5 +1,4 @@
 use std::{
-    env,
     fs::File,
     io::{BufRead, BufReader, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -23,7 +22,13 @@ use crate::{
 pub struct Codex(pub Config);
 
 impl Codex {
-    fn headless_cmd(&self, room: &Room, session: &SessionRun, prompt: &str) -> Command {
+    fn headless_cmd(
+        &self,
+        room: &Room,
+        session: &SessionRun,
+        prompt: &str,
+        role: Option<&crate::roles::Resolved>,
+    ) -> Command {
         let mut cmd = command(self.name(), &room.workspace());
         cmd.args(["exec", "--sandbox", "workspace-write"]);
         cmd.arg("--cd").arg(room.workspace());
@@ -48,6 +53,19 @@ impl Codex {
         if let Some(limit) = session.compact {
             cmd.args(["-c", &format!("model_auto_compact_token_limit={limit}")]);
         }
+        if let Some(role) = role {
+            if role.capabilities.shell != ["*"] {
+                cmd.args(["-c", "features.shell_tool=false"]);
+            }
+            if !role.capabilities.delegate {
+                cmd.args([
+                    "-c",
+                    "features.multi_agent=false",
+                    "-c",
+                    "features.multi_agent_v2=false",
+                ]);
+            }
+        }
         if let Some(id) = &session.resume {
             cmd.args(["resume", id]);
         }
@@ -62,63 +80,73 @@ impl Adapter for Codex {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let sessions = env::var_os("CODEX_HOME")
-                .map_or_else(|| self.0.home.join(".codex"), PathBuf::from)
-                .join("sessions");
-            let before = session.resume.as_deref().and_then(|id| {
-                let path = rollout(&sessions, id)?;
-                let offset = path.metadata().ok()?.len();
-                Some((path, offset))
-            });
-            let cmd = self.headless_cmd(room, session, prompt);
-            let mut requests = Requests::default();
-            let output = spawn(cmd, self.0.process_limits(), |line| {
-                if let Ok(event) = serde_json::from_slice(line) {
-                    session.observe(&event, "thread_id");
-                    requests.observe(&event);
-                }
-                Ok(())
-            });
-            let parsed = output.and_then(|output| {
-                if !output.status.success()
-                    && let Some(message) = failure(&output.stdout)
+        adapter::call(
+            self.name(),
+            room,
+            &self.0,
+            prompt,
+            |config, role, session, prompt| {
+                let sessions = crate::quota::codex_sessions(&config.home);
+                let before = session.resume.as_deref().and_then(|id| {
+                    let path = rollout(&sessions, id)?;
+                    let offset = path.metadata().ok()?.len();
+                    Some((path, offset))
+                });
+                let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
+                let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
+                    crate::platform::native_state(self.name(), &config.home)
+                })?;
+                let mut requests = Requests::default();
+                let output = spawn(cmd, config.process_limits().for_cli(), |line| {
+                    if let Ok(event) = serde_json::from_slice(line) {
+                        session.observe(&event, "thread_id");
+                        requests.observe(&event);
+                        if let Some(measured) = requests.measurement() {
+                            role.check_usage(measured.usage)?;
+                        }
+                    }
+                    Ok(())
+                });
+                let parsed = output.and_then(|output| {
+                    if !output.status.success()
+                        && let Some(message) = failure(&output.stdout)
+                    {
+                        anyhow::bail!("Codex reported a failed turn: {message}");
+                    }
+                    output.ensure_success("Codex")?;
+                    parse(&output.stdout)
+                });
+                let streamed = parsed
+                    .as_ref()
+                    .map_or(requests.metrics, |reply| reply.metrics);
+                let id = session.observed.as_deref().or(session.resume.as_deref());
+                let mut fallback = Requests::default();
+                if (parsed.is_err()
+                    || streamed.context_start.is_none()
+                    || streamed.context_end.is_none()
+                    || streamed.steps.is_none())
+                    && let Some(path) = id.and_then(|id| rollout(&sessions, id))
                 {
-                    anyhow::bail!("Codex reported a failed turn: {message}");
+                    let offset = before
+                        .filter(|(old, _)| old == &path)
+                        .map_or(0, |(_, len)| len);
+                    fallback = rollout_requests(&path, offset);
                 }
-                output.ensure_success("Codex")?;
-                parse(&output.stdout)
-            });
-            let streamed = parsed
-                .as_ref()
-                .map_or(requests.metrics, |reply| reply.metrics);
-            let id = session.observed.as_deref().or(session.resume.as_deref());
-            let mut fallback = Requests::default();
-            if (parsed.is_err()
-                || streamed.context_start.is_none()
-                || streamed.context_end.is_none()
-                || streamed.steps.is_none())
-                && let Some(path) = id.and_then(|id| rollout(&sessions, id))
-            {
-                let offset = before
-                    .filter(|(old, _)| old == &path)
-                    .map_or(0, |(_, len)| len);
-                fallback = rollout_requests(&path, offset);
-            }
-            session.measured = fallback.measurement().or_else(|| requests.measurement());
-            let mut reply = parsed?;
-            let metrics = &mut reply.metrics;
-            metrics.context_start = metrics.context_start.or(fallback.metrics.context_start);
-            metrics.context_end = metrics.context_end.or(fallback.metrics.context_end);
-            metrics.steps = metrics.steps.or(fallback.metrics.steps);
-            if reply.session_totals.is_none()
-                && let Some(measured) = session.measured
-            {
-                reply.session_totals = measured.totals;
-                reply.usage = measured.usage;
-            }
-            Ok(reply)
-        })
+                session.measured = fallback.measurement().or_else(|| requests.measurement());
+                let mut reply = parsed?;
+                let metrics = &mut reply.metrics;
+                metrics.context_start = metrics.context_start.or(fallback.metrics.context_start);
+                metrics.context_end = metrics.context_end.or(fallback.metrics.context_end);
+                metrics.steps = metrics.steps.or(fallback.metrics.steps);
+                if reply.session_totals.is_none()
+                    && let Some(measured) = session.measured
+                {
+                    reply.session_totals = measured.totals;
+                    reply.usage = measured.usage;
+                }
+                Ok(reply)
+            },
+        )
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -342,7 +370,7 @@ mod tests {
             resume: Some("session".into()),
             ..SessionRun::default()
         };
-        let cmd = Codex(config).headless_cmd(&room, &session, "prompt");
+        let cmd = Codex(config).headless_cmd(&room, &session, "prompt", None);
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "-c",

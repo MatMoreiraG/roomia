@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
@@ -19,8 +19,8 @@ fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
 
-fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Result<Vec<Value>> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia"))
+fn mcp(room: &Room, path: &Path) -> std::io::Result<std::process::Child> {
+    Command::new(env!("CARGO_BIN_EXE_roomia"))
         .args(["--room"])
         .arg(room.path())
         .arg("mcp")
@@ -28,27 +28,66 @@ fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Res
         .env_clear()
         .env("PATH", path)
         .env("HOME", path)
+        .env("XDG_STATE_HOME", path.join("state"))
         .env("XDG_CACHE_HOME", path.join("cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    {
-        let mut input = child.stdin.take().unwrap();
-        for line in lines {
-            writeln!(input, "{line}")?;
-        }
-        if malformed {
-            writeln!(input, "{{broken")?;
+        .spawn()
+}
+
+fn cli(room: &Room, fixture: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+    command
+        .arg("--room")
+        .arg(room.path())
+        .current_dir(fixture)
+        .env("HOME", fixture)
+        .env("XDG_STATE_HOME", fixture.join("state"))
+        .env("PATH", fixture);
+    command
+}
+
+fn trust_fixture(room: &Room, fixture: &Path) -> Result<()> {
+    let output = cli(room, fixture).arg("trust").output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn response(output: &mut impl BufRead) -> Result<Value> {
+    let mut line = String::new();
+    output.read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Result<Vec<Value>> {
+    let mut child = mcp(room, path)?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut responses = Vec::new();
+    for line in lines {
+        writeln!(input, "{line}")?;
+        if line.get("id").is_some() {
+            responses.push(response(&mut output)?);
         }
     }
+    if malformed {
+        writeln!(input, "{{broken")?;
+        responses.push(response(&mut output)?);
+    }
+    drop(input);
     let output = child.wait_with_output()?;
     assert!(output.status.success(), "{:?}", output.status);
-    assert!(output.stderr.is_empty());
-    String::from_utf8(output.stdout)?
-        .lines()
-        .map(|line| Ok(serde_json::from_str(line)?))
-        .collect()
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(responses)
 }
 
 fn content(reply: &Value) -> &str {
@@ -56,7 +95,7 @@ fn content(reply: &Value) -> &str {
 }
 
 fn data(reply: &Value) -> Value {
-    assert_eq!(reply["result"]["isError"], false);
+    assert_eq!(reply["result"]["isError"], false, "{}", content(reply));
     serde_json::from_str(content(reply)).unwrap()
 }
 
@@ -250,7 +289,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
             .unwrap()
             .split_whitespace()
             .collect::<Vec<_>>(),
-        ["codex", "28", "6", "16", "-", "-"]
+        ["codex", "(senior)", "28", "6", "16", "-", "-"]
     );
     assert_eq!(room.session("codex").as_deref(), Some("test-thread"));
     let invocation = room.path().join("invocation");
@@ -263,8 +302,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
         assert_eq!(serde_json::from_str::<Value>(cost)?["effort"], "xhigh");
     }
     assert!(args.contains(&format!(
-        "First line\nDetails\n\nSee {} for project notes, {} for the board, and {} for minutes.",
-        room.workspace().join("crates/NOTES.md").display(),
+        "First line\nDetails\n\nSee {} for the board and {} for minutes.",
         room.path().join("board.md").display(),
         room.path().join("minutes.md").display(),
     )));
@@ -420,7 +458,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         config_path,
         format!("{original}\n[calls]\nmax_context = 120\n"),
     )?;
-    let fourth = data(&call(json!({"task":"Use the old job","continue":prefix}))?);
+    let fourth = data(&call(json!({"task":"Use the old job","continue":id}))?);
     assert_eq!(fourth["session_id"], "thread-3");
     let prompt = fs::read_to_string(workspace.join(".fixture-prompt"))?;
     assert!(
@@ -440,7 +478,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     );
     assert!(
         fs::read_to_string(workspace.join(".fixture-args"))?
-            .contains("-c\nmodel_auto_compact_token_limit=120\nresume\nthread-1\n")
+            .contains("-c\nmodel_auto_compact_token_limit=120\n")
     );
     assert_eq!(room.session("codex").as_deref(), Some("thread-1"));
 
@@ -462,7 +500,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[1].split_whitespace().collect::<Vec<_>>(),
-        ["codex", "1000", "120", "28", "100->150", "8"]
+        ["codex", "(senior)", "1000", "120", "28", "100->150", "8"]
     );
     assert_eq!(
         rows[2].split_whitespace().collect::<Vec<_>>(),
@@ -539,6 +577,7 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
 fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\nmodel = \"example/open\"\n[codex]\nmodel = \"example/codex\"\n",
@@ -546,7 +585,7 @@ fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     for (name, script) in [
         (
             "opencode",
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> opencode-args\necho fixture failed >&2\nexit 1\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> ../opencode-args\necho fixture failed >&2\nexit 1\n",
         ),
         (
             "codex",
@@ -595,7 +634,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
         assert_eq!(data(reply)["session_id"], "fallback-thread");
         assert_eq!(data(reply)["agent"], "codex");
     }
-    let opencode_args = fs::read_to_string(room.path().join("opencode-args"))?;
+    let opencode_args = fs::read_to_string(dir.path().join("opencode-args"))?;
     assert!(opencode_args.contains("--model\nexample/open\n"));
     assert!(opencode_args.contains("--model\nexample/explicit\n"));
     let codex_args = fs::read_to_string(room.path().join("codex-args"))?;
@@ -796,7 +835,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     )?;
     assert_eq!(data(&polls[0])["progress"]["text"], "release");
     assert!(content(&polls[1]).ends_with(", no new output"));
-    fs::write(room.path().join("room.toml"), "")?;
+    fs::write(room.path().join("room.toml"), "[mcp]\nmax_block = '1s'\n")?;
     let waiting = cli(&["job", "wait", prefix, "--timeout", "20ms"])?;
     assert_eq!(waiting.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for job"));
@@ -807,7 +846,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         fs::write(room.path().join("release"), "")?;
         Ok(waiting.join().unwrap()?)
     })?;
-    assert!(waited.status.success());
+    assert!(
+        waited.status.success(),
+        "{}",
+        String::from_utf8_lossy(&waited.stdout)
+    );
+    fs::write(room.path().join("room.toml"), "")?;
     let done = until(id, &|state| state["status"] == "done")?;
     assert_eq!(done["session"], "job-thread-1");
     assert_eq!(done["effort"], "high");
@@ -1110,5 +1154,668 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let cli = run(&["handoff", "gemini", "Second task"])?.wait_with_output()?;
     assert!(cli.status.success());
     assert!(String::from_utf8(cli.stdout)?.starts_with("Open agy and paste: "));
+    Ok(())
+}
+
+#[test]
+fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+: > started
+while test ! -f release; do /bin/sleep 0.01; done
+printf '%s\n' '{"type":"thread.started","thread_id":"slow"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    let mut child = mcp(&room, dir.path())?;
+    let mut input = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    writeln!(
+        input,
+        "{}",
+        tool(
+            1,
+            "call_agent",
+            json!({"agent":"codex","task":"slow","timeout":"4s"})
+        )
+    )?;
+    let started = std::time::Instant::now();
+    while !room.path().join("started").exists() && started.elapsed().as_secs() < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(room.path().join("started").exists());
+    writeln!(input, "{}", tool(2, "job_status", json!({})))?;
+    writeln!(input, "{}", tool(3, "quota", json!({"agent":"opencode"})))?;
+    let mut early = [response(&mut stdout)?, response(&mut stdout)?];
+    early.sort_by_key(|reply| reply["id"].as_u64());
+    assert_eq!(early[0]["id"], 2);
+    assert_eq!(data(&early[0])["jobs"][0]["status"], "running");
+    assert_eq!(early[1]["id"], 3);
+    assert_eq!(data(&early[1])["quotas"][0]["plan"], "free");
+    fs::write(room.path().join("release"), "")?;
+    let late = response(&mut stdout)?;
+    assert_eq!(late["id"], 1);
+    assert_eq!(data(&late)["text"], "done");
+    drop(input);
+    assert!(child.wait()?.success());
+    Ok(())
+}
+
+#[test]
+fn auto_does_not_retry_edits_replies_or_successful_processes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    let fake = dir.path().join("opencode");
+    let fallback = dir.path().join("codex");
+    fs::write(
+        &fallback,
+        r#"#!/bin/sh
+: > fallback-ran
+printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fallback reply"}}'
+"#,
+    )?;
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))?;
+    fs::write(&fake, "#!/nonexistent-roomia-fixture\n")?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let call = || -> Result<Value> {
+        Ok(transcript(
+            &room,
+            dir.path(),
+            &[tool(1, "call_agent", json!({"task":"Format files"}))],
+            false,
+        )?
+        .remove(0))
+    };
+    assert_eq!(data(&call()?)["agent"], "codex");
+    let marker = room.path().join("fallback-ran");
+    fs::remove_file(&marker)?;
+    for script in [
+        "#!/bin/sh\n: > edited\nexit 1\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"partial\",\"part\":{\"text\":\"partial reply\"}}'\nprintf '%s\\n' '{\"type\":\"error\"}'\nexit 1\n",
+        "#!/bin/sh\nexit 0\n",
+    ] {
+        fs::write(&fake, script)?;
+        assert_eq!(call()?["result"]["isError"], true);
+        assert!(!marker.exists());
+    }
+
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"text","sessionID":"successful","part":{"text":"saved reply"}}'
+"#,
+    )?;
+    // A successful CLI must not run again if writing its accounting record fails.
+    let costs = room.path().join("costs.log");
+    fs::remove_file(&costs)?;
+    fs::create_dir(&costs)?;
+    let reply = call()?;
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(content(&reply).contains("Is a directory"));
+    assert!(!marker.exists());
+    let jobs = roomia_core::jobs::Jobs::new(&room).status(None)?;
+    let latest = &jobs["jobs"][0];
+    assert_eq!(latest["agent"], "opencode");
+    assert_eq!(latest["status"], "failed");
+    let id = latest["id"].as_str().unwrap();
+    assert_eq!(
+        fs::read_to_string(room.path().join(format!("jobs/{id}.md")))?,
+        "saved reply"
+    );
+    Ok(())
+}
+
+fn wait_for_file(path: &Path) -> Result<()> {
+    let start = std::time::Instant::now();
+    while !path.exists() {
+        anyhow::ensure!(
+            start.elapsed().as_secs() < 4,
+            "timed out waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir()?;
+    let work = dir.path().join("project");
+    fs::create_dir(&work)?;
+    let a = Room::init_with_workspace(dir.path().join("a"), Some(&work))?;
+    let b = Room::init(dir.path().join("b"))?;
+    let alias = dir.path().join("alias");
+    symlink(&work, &alias)?;
+    fs::write(
+        b.path().join("room.toml"),
+        format!("workspace = {:?}\n", alias.to_str().unwrap()),
+    )?;
+    let b = Room::open(b.path())?;
+    trust_fixture(&b, dir.path())?;
+    fs::write(
+        b.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    let codex = dir.path().join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+case "$*" in
+  *first*)
+    : > solo-a
+    printf 'a' > common
+    : > first-started
+    while test ! -f ../release; do /bin/sleep 0.01; done
+    : > tail-a ;;
+  *) printf 'bb' >> common; : > solo-b ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"shared"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    let opencode = dir.path().join("opencode");
+    fs::write(
+        &opencode,
+        r#"#!/bin/sh
+: > exclusive-ran
+printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    let mut first = mcp(&a, dir.path())?;
+    let mut first_input = first.stdin.take().unwrap();
+    let mut first_output = BufReader::new(first.stdout.take().unwrap());
+    writeln!(
+        first_input,
+        "{}",
+        tool(
+            1,
+            "call_agent",
+            json!({"agent":"codex","task":"first","timeout":"8s"})
+        )
+    )?;
+    wait_for_file(&work.join("first-started"))?;
+
+    let second = transcript(
+        &b,
+        dir.path(),
+        &[
+            tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex","task":"second","timeout":"4s"}),
+            ),
+            tool(
+                2,
+                "call_agent",
+                json!({"agent":"opencode","task":"wait","background":true}),
+            ),
+        ],
+        false,
+    )?;
+    let second = [data(&second[0]), data(&second[1])];
+    assert!(second[0]["warning"].as_str().unwrap().contains("common"));
+    let queued = second[1]["id"].as_str().unwrap();
+    let queued_responses = transcript(
+        &b,
+        dir.path(),
+        &[
+            tool(1, "job_status", json!({"id":queued})),
+            tool(2, "job_cancel", json!({"id":queued})),
+            tool(
+                3,
+                "call_agent",
+                json!({"agent":"opencode","task":"run after release","background":true}),
+            ),
+        ],
+        false,
+    )?;
+    assert_eq!(data(&queued_responses[0])["status"], "running");
+    assert_eq!(data(&queued_responses[1])["error"], "cancelled");
+    assert!(!work.join("exclusive-ran").exists());
+
+    fs::write(dir.path().join("release"), "")?;
+    let result = data(&response(&mut first_output)?);
+    let warning = result["warning"].as_str().unwrap();
+    assert!(warning.contains(second[0]["id"].as_str().unwrap()) && warning.contains("common"));
+    let status = roomia_core::jobs::Jobs::new(&a).status(result["id"].as_str())?;
+    let changes = status["changes"].as_str().unwrap();
+    assert!(changes.contains("solo-a") && changes.contains("tail-a"));
+    assert!(!changes.contains("solo-b"));
+    drop(first_input);
+    assert!(first.wait()?.success());
+    let waiting = data(&queued_responses[2]);
+    let result = roomia_core::jobs::Jobs::new(&b).wait(
+        waiting["id"].as_str().unwrap(),
+        Some(std::time::Duration::from_secs(4)),
+    )?;
+    assert_eq!(result["text"], "done");
+    assert!(work.join("exclusive-ran").exists());
+    Ok(())
+}
+
+#[test]
+fn quota_uses_codex_home_override() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let codex = dir.path().join("custom-codex");
+    let sessions = codex.join("sessions");
+    fs::create_dir_all(&sessions)?;
+    fs::write(
+        sessions.join("rollout-fixture.jsonl"),
+        json!({
+            "timestamp": Utc::now(), "rate_limits": {"primary": {"used_percent": 48}}
+        })
+        .to_string(),
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .env_clear()
+        .env("HOME", home)
+        .env("CODEX_HOME", codex)
+        .arg("quota")
+        .output()?;
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout)?;
+    assert!(
+        output
+            .lines()
+            .any(|line| line.starts_with("codex") && line.contains("48%"))
+    );
+    Ok(())
+}
+
+#[test]
+fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path())?;
+    room.set_session("codex", "fixture")?;
+    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+        .arg("--room")
+        .arg(room.path())
+        .args(["open", "codex"])
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)?.trim(),
+        "codex resume fixture"
+    );
+    assert!(
+        String::from_utf8(output.stderr)?
+            .contains("Interactive sessions do not take workspace locks")
+    );
+    Ok(())
+}
+
+#[test]
+fn untrusted_rooms_ignore_widening_and_keep_manual_locks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nrole = 'auto'\nmax_role = 'senior'\nargs = ['--fixture-arg']\n[opencode]\nworkspace = 'shared'\nlock_role = true\n",
+    )?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[roles.senior]\ncan = ['edit', 'commit', 'push']\n[protect]\npaths = []\n[sandbox]\nhome = 'real'\n",
+    )?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > actual-args
+printf '%s\n' '{"type":"thread.started","thread_id":"trust-test"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "room_status", json!({})),
+            tool(
+                2,
+                "call_agent",
+                json!({"agent":"codex","tier":"junior","task":"read"}),
+            ),
+            tool(
+                3,
+                "call_agent",
+                json!({"agent":"opencode","role":"senior","task":"review"}),
+            ),
+        ],
+        false,
+    )?;
+    let status = data(&replies[0]);
+    assert_eq!(status["trusted"], false);
+    assert!(
+        status["trust_notice"]
+            .as_str()
+            .unwrap()
+            .contains("roomia trust")
+    );
+    for key in [
+        "codex.args",
+        "codex.role",
+        "roles.senior.can",
+        "sandbox.home",
+        "opencode.workspace",
+        "protect.paths (removals)",
+        "backlog.verify",
+    ] {
+        assert!(
+            status["ignored_settings"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(key)),
+            "{key}"
+        );
+    }
+    assert_eq!(status["agents"][3]["allowed_roles"], json!(["junior"]));
+    assert_eq!(data(&replies[1])["role"], "senior");
+    assert!(
+        data(&replies[1])["trust_notice"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted")
+    );
+    assert!(!fs::read_to_string(room.path().join("actual-args"))?.contains("--fixture-arg"));
+    assert!(content(&replies[2]).contains("role is locked"));
+    assert!(!content(&replies[2]).contains("approve-role"));
+
+    let alias = dir.path().join("room-alias");
+    std::os::unix::fs::symlink(room.path(), &alias)?;
+    assert!(
+        cli(&room, dir.path())
+            .arg("trust")
+            .arg(alias)
+            .output()?
+            .status
+            .success()
+    );
+    let listed = cli(&room, dir.path()).args(["trust", "--list"]).output()?;
+    assert_eq!(
+        String::from_utf8(listed.stdout)?.trim(),
+        room.path().to_str().unwrap()
+    );
+    let call = cli(&room, dir.path())
+        .args(["call", "codex", "review", "--role", "junior"])
+        .output()?;
+    assert!(
+        call.status.success(),
+        "{}",
+        String::from_utf8_lossy(&call.stderr)
+    );
+    assert!(String::from_utf8(call.stderr)?.contains("Role: junior"));
+    assert!(fs::read_to_string(room.path().join("actual-args"))?.contains("--fixture-arg"));
+    assert!(
+        cli(&room, dir.path())
+            .arg("untrust")
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(
+        data(
+            &transcript(
+                &room,
+                dir.path(),
+                &[tool(4, "room_status", json!({}))],
+                false
+            )?[0]
+        )["trusted"],
+        false
+    );
+    Ok(())
+}
+
+#[test]
+fn elicitation_handles_trust_promotion_and_exact_backlog_approval() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nrole = 'auto'\ndefault_role = 'junior'\n[claude]\nrole = 'junior'\nlock_role = true\n",
+    )?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"elicitation-test"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    let task = room.path().join("backlog/task.md");
+    fs::create_dir_all(task.parent().unwrap())?;
+    fs::write(&task, "agent: codex\nverify: echo before\n\nA task\n")?;
+
+    let mut child = mcp(&room, dir.path())?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |message: &Value| -> Result<()> {
+        writeln!(input, "{message}")?;
+        input.flush()?;
+        Ok(())
+    };
+    let accept = |elicitation: &Value, expected: &str| -> Result<Value> {
+        anyhow::ensure!(
+            elicitation["method"] == "elicitation/create",
+            "{elicitation}"
+        );
+        anyhow::ensure!(
+            elicitation["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{elicitation}"
+        );
+        Ok(json!({
+            "jsonrpc":"2.0", "id":elicitation["id"],
+            "result":{"action":"accept","content":{"confirm":true}}
+        }))
+    };
+    send(&request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion":"2025-11-25","capabilities":{"elicitation":{"form":{}}}
+        }),
+    ))?;
+    assert_eq!(response(&mut output)?["id"], 1);
+
+    send(&tool(
+        2,
+        "call_agent",
+        json!({"agent":"claude","role":"senior","task":"locked"}),
+    ))?;
+    let locked = response(&mut output)?;
+    assert!(content(&locked).contains("role is locked"));
+
+    send(&tool(3, "room_status", json!({})))?;
+    send(&accept(&response(&mut output)?, "Trust ")?)?;
+    let status = data(&response(&mut output)?);
+    assert_eq!(status["trusted"], true);
+    assert_eq!(status["agents"][0]["default_role"], "junior");
+
+    send(&tool(
+        4,
+        "call_agent",
+        json!({"agent":"codex","role":"senior","task":"approve"}),
+    ))?;
+    send(&accept(
+        &response(&mut output)?,
+        "above its configured ceiling",
+    )?)?;
+    let reply = data(&response(&mut output)?);
+    assert_eq!(reply["role"], "senior");
+
+    send(&tool(
+        5,
+        "call_agent",
+        json!({"agent":"codex","role":"senior","task":"reuse"}),
+    ))?;
+    assert_eq!(data(&response(&mut output)?)["role"], "senior");
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nrole = 'junior'\nlock_role = true\n",
+    )?;
+    send(&tool(
+        6,
+        "call_agent",
+        json!({"agent":"codex","role":"senior","task":"new lock"}),
+    ))?;
+    let locked = response(&mut output)?;
+    assert!(content(&locked).contains("role is locked"));
+
+    send(&tool(7, "backlog_approve", json!({"file":"task.md"})))?;
+    let decision = accept(&response(&mut output)?, "echo before")?;
+    fs::write(&task, "agent: codex\nverify: echo after\n\nA task\n")?;
+    send(&decision)?;
+    assert!(content(&response(&mut output)?).contains("changed during approval"));
+    send(&tool(8, "backlog_approve", json!({"file":"task.md"})))?;
+    send(&accept(&response(&mut output)?, "echo after")?)?;
+    assert_eq!(data(&response(&mut output)?)["approved"], true);
+
+    drop(input);
+    assert!(child.wait()?.success());
+    let list = cli(&room, dir.path()).args(["backlog", "list"]).output()?;
+    assert_eq!(String::from_utf8(list.stdout)?.trim(), "task.md — approved");
+    Ok(())
+}
+
+#[test]
+fn cli_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nrole = 'junior'\nsandbox = 'off'\n",
+    )?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[protect]\npaths = ['deploy/**']\n",
+    )?;
+    fs::create_dir(room.path().join("deploy"))?;
+    fs::write(room.path().join("deploy/settings.txt"), "before")?;
+    symlink("/usr/bin/git", dir.path().join("git"))?;
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(room.path())
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().into())
+    };
+    git(&["init", "-q"])?;
+    git(&["config", "user.name", "Roomia Fixture"])?;
+    git(&["config", "user.email", "fixture@example.invalid"])?;
+    git(&["add", "deploy/settings.txt"])?;
+    git(&["commit", "-qm", "initial"])?;
+    let before = git(&["rev-parse", "HEAD"])?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+if [ "$ROOMIA_ROLE" = junior ]; then
+    git commit --allow-empty -qm should-be-denied > hook-output 2>&1 && exit 2
+    git commit --allow-empty --no-verify -qm audited || exit 3
+    git branch moved || exit 4
+    printf 'after' > deploy/settings.txt
+fi
+printf '%s\n' '{"type":"thread.started","thread_id":"git-audit"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_tokens":8}}'
+"#,
+    )?;
+    fs::set_permissions(fake, fs::Permissions::from_mode(0o700))?;
+    let request = |role| {
+        tool(
+            1,
+            "call_agent",
+            json!({"agent":"codex","role":role,"task":"fixture"}),
+        )
+    };
+    let pending = transcript(&room, dir.path(), &[request("senior")], false)?;
+    let id = content(&pending[0])
+        .strip_prefix("needs approval: run roomia approve-role ")
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert!(!room.path().join("hook-output").exists());
+    let approved = cli(&room, dir.path()).args(["approve-role", id]).output()?;
+    assert!(
+        approved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&approved.stderr)
+    );
+    assert_eq!(
+        data(&transcript(&room, dir.path(), &[request("senior")], false)?[0])["role"],
+        "senior"
+    );
+
+    let refused = transcript(&room, dir.path(), &[request("junior")], false)?;
+    assert_eq!(refused[0]["result"]["isError"], true);
+    assert!(content(&refused[0]).contains("junior role violation"));
+    assert!(
+        fs::read_to_string(room.path().join("hook-output"))?
+            .contains("role junior does not allow git commit")
+    );
+    let jobs = data(
+        &transcript(
+            &room,
+            dir.path(),
+            &[tool(2, "job_status", json!({}))],
+            false,
+        )?[0],
+    );
+    let failed = jobs["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["status"] == "failed")
+        .unwrap();
+    let detail = data(
+        &transcript(
+            &room,
+            dir.path(),
+            &[tool(3, "job_status", json!({"id":failed["id"]}))],
+            false,
+        )?[0],
+    );
+    assert_eq!(detail["role"], "junior");
+    let violation = detail["violation"].as_str().unwrap();
+    assert!(violation.contains(&format!("HEAD moved from {before}")));
+    assert!(violation.contains("update-ref -d refs/heads/moved"));
+    assert!(violation.contains("protected path changed:"));
+    assert_eq!(
+        fs::read_to_string(room.path().join("deploy/settings.txt"))?,
+        "after"
+    );
+    assert_ne!(git(&["rev-parse", "HEAD"])?, before);
     Ok(())
 }

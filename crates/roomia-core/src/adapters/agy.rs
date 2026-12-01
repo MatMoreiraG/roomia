@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
 
@@ -14,7 +14,13 @@ use crate::{
 pub struct Agy(pub Config);
 
 impl Agy {
-    fn headless_cmd(&self, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+    fn headless_cmd(
+        &self,
+        room: &Room,
+        session: Option<&str>,
+        prompt: &str,
+        role: Option<&crate::roles::Resolved>,
+    ) -> Command {
         let mut cmd = command(self.name(), &room.workspace());
         if let Some(dir) = room.notes_dir() {
             cmd.arg("--add-dir").arg(dir);
@@ -25,6 +31,19 @@ impl Agy {
         cmd.args(&self.0.args);
         self.0.model_arg(&mut cmd, "--model");
         self.0.effort_arg(&mut cmd);
+        if let Some(role) = role {
+            let mut denied = Vec::new();
+            if role.capabilities.shell != ["*"] {
+                denied.push("command(*)");
+            }
+            if !role.capabilities.delegate {
+                denied.push("mcp(roomia/call_agent)");
+            }
+            if !denied.is_empty() {
+                let settings = json!({"permissions":{"deny": denied}}).to_string();
+                cmd.args(["--settings", &settings]);
+            }
+        }
         cmd.args(["--output-format", "json", "-p", prompt]);
         cmd
     }
@@ -36,30 +55,44 @@ impl Adapter for Agy {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let cmd = self.headless_cmd(room, session.resume.as_deref(), prompt);
-            let output = spawn(cmd, self.0.process_limits(), |line| {
-                if let Ok(event) = serde_json::from_slice(line) {
-                    session.observe(&event, "conversation_id");
+        adapter::call(
+            self.name(),
+            room,
+            &self.0,
+            prompt,
+            |config, role, session, prompt| {
+                let cmd = Self(config.clone()).headless_cmd(
+                    room,
+                    session.resume.as_deref(),
+                    prompt,
+                    Some(role),
+                );
+                let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
+                    crate::platform::native_state(self.name(), &config.home)
+                })?;
+                let output = spawn(cmd, config.process_limits().for_cli(), |line| {
+                    if let Ok(event) = serde_json::from_slice(line) {
+                        session.observe(&event, "conversation_id");
+                    }
+                    Ok(())
+                })?;
+                let now = Utc::now();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                // A successful reply can quote an error as ordinary conversation text.
+                let parsed = output.status.success().then(|| parse(&output.stdout));
+                if let Some(Ok(turn)) = parsed {
+                    return Ok(turn);
                 }
-                Ok(())
-            })?;
-            let now = Utc::now();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            // A successful reply can quote an error as ordinary conversation text.
-            let parsed = output.status.success().then(|| parse(&output.stdout));
-            if let Some(Ok(turn)) = parsed {
-                return Ok(turn);
-            }
-            if let Some(reset) = quota_reset(&format!("{stderr}\n{stdout}"), now) {
-                let record = json!({"status": 429, "resets_at": reset, "read_at": now});
-                write_cache(&cache_dir(&self.0.home), AGY_CACHE, &record)?;
-                bail!("agy quota exhausted until {reset}");
-            }
-            output.ensure_success("agy")?;
-            parsed.expect("successful status")
-        })
+                if let Some(reset) = quota_reset(&format!("{stderr}\n{stdout}"), now) {
+                    let record = json!({"status": 429, "resets_at": reset, "read_at": now});
+                    write_cache(&cache_dir(&self.0.home), AGY_CACHE, &record)?;
+                    return Err(QuotaRefused(reset).into());
+                }
+                output.ensure_success("agy")?;
+                parsed.expect("successful status")
+            },
+        )
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -76,6 +109,17 @@ impl Adapter for Agy {
         read_agy(&self.0.home, room.path(), Utc::now())
     }
 }
+
+#[derive(Debug)]
+pub(crate) struct QuotaRefused(chrono::DateTime<Utc>);
+
+impl std::fmt::Display for QuotaRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "agy quota exhausted until {}", self.0)
+    }
+}
+
+impl std::error::Error for QuotaRefused {}
 
 pub(crate) fn event_text(event: &Value) -> Option<&str> {
     (event["conversation_id"].is_string()
@@ -170,7 +214,7 @@ mod tests {
             effort: Some(crate::adapter::Effort::Xhigh),
             ..Config::default()
         };
-        let cmd = Agy(config).headless_cmd(&room, Some("session"), "prompt");
+        let cmd = Agy(config).headless_cmd(&room, Some("session"), "prompt", None);
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "--add-dir",

@@ -1,0 +1,634 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    adapter::Effort,
+    call_policy::{field, known_fields, parse_duration},
+    room::Room,
+    state, trust,
+};
+
+mod audit;
+pub(crate) use audit::{Audit, Protection, git_hooks};
+
+pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
+# [workspace]
+# path = "/absolute/project"  # defaults to room directory
+# default_junior = "exclusive"
+# default_senior = "shared"
+# [calls]
+# mode = "sync"
+# timeout = "10m"
+# hard_timeout = "60m"
+# sync_limit = "5m"
+# notes = "pointer"
+# notes_path = "NOTES.md"  # automatic discovery when omitted
+# reply_lines = 5
+# session = "fresh"
+# max_context = 120000
+# on_max_context = "fresh_summary"
+# [mcp]
+# max_block = "5m"  # no separate budget when omitted
+# progress_chars = 400
+# [statusline]
+# keep_prompts = 5
+# keep_minutes = 15
+# icons = "nerd"
+# [sandbox]
+# home = "hide-secrets"
+# hide = []
+# [protect]
+# paths = [".env*", "**/.env*"]
+#
+# leader is implicit and cannot be assigned to a called agent.
+# Set enabled = false to remove a preset. New roles start with intern permissions.
+# [roles.senior]
+# enabled = true
+# rank = 2
+# can = ["edit", "commit"]
+# edit_scope = "workspace"
+# shell = ["*"]
+# dependencies = true
+# protected_paths = []
+# network = true
+# delegate = false
+# room_writes = true
+# session_continue = true
+# chairs = false
+# max_time = "60m"
+# max_effort = "max"
+# max_tokens = 1000000
+# [roles.junior]
+# enabled = true
+# rank = 1
+# can = ["edit"]
+# edit_scope = "workspace"
+# shell = ["*"]
+# dependencies = true
+# protected_paths = []
+# network = true
+# delegate = false
+# room_writes = true
+# session_continue = true
+# chairs = false
+# max_time = "60m"
+# max_effort = "max"
+# max_tokens = 1000000
+# [roles.intern]
+# enabled = true
+# rank = 0
+# can = ["edit"]
+# edit_scope = "deliverables"
+# shell = []
+# dependencies = false
+# protected_paths = []
+# network = true
+# delegate = false
+# room_writes = false
+# session_continue = false
+# chairs = false
+# max_time = "15m"
+# max_effort = "medium"
+# max_tokens = 120000
+"#;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Edit,
+    Commit,
+    Push,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditScope {
+    ReadOnly,
+    Deliverables,
+    Workspace,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Capabilities {
+    pub rank: u32,
+    pub can: BTreeSet<Action>,
+    pub edit_scope: EditScope,
+    pub shell: Vec<String>,
+    pub dependencies: bool,
+    pub protected_paths: Vec<String>,
+    pub network: bool,
+    pub delegate: bool,
+    pub room_writes: bool,
+    pub session_continue: bool,
+    pub chairs: bool,
+    pub max_time: Duration,
+    pub max_effort: Effort,
+    pub max_tokens: u64,
+}
+
+impl Capabilities {
+    fn preset(rank: u32) -> Self {
+        Self {
+            rank,
+            can: if rank == 2 {
+                [Action::Edit, Action::Commit].into()
+            } else {
+                [Action::Edit].into()
+            },
+            edit_scope: if rank == 0 {
+                EditScope::Deliverables
+            } else {
+                EditScope::Workspace
+            },
+            shell: if rank == 0 { vec![] } else { vec!["*".into()] },
+            dependencies: rank != 0,
+            protected_paths: vec![],
+            network: true,
+            delegate: false,
+            room_writes: rank != 0,
+            session_continue: rank != 0,
+            chairs: false,
+            max_time: Duration::from_secs(if rank == 0 { 900 } else { 3600 }),
+            max_effort: if rank == 0 {
+                Effort::Medium
+            } else {
+                Effort::Max
+            },
+            max_tokens: if rank == 0 { 120_000 } else { 1_000_000 },
+        }
+    }
+
+    pub fn scope(&self) -> EditScope {
+        if self.can.contains(&Action::Edit) {
+            self.edit_scope
+        } else {
+            EditScope::ReadOnly
+        }
+    }
+
+    fn within(&self, ceiling: &Self) -> bool {
+        self.rank <= ceiling.rank
+            && self.can.is_subset(&ceiling.can)
+            && self.edit_scope <= ceiling.edit_scope
+            && (ceiling.shell.iter().any(|item| item == "*")
+                || self.shell.iter().all(|item| ceiling.shell.contains(item)))
+            && self.dependencies <= ceiling.dependencies
+            && self.network <= ceiling.network
+            && self.delegate <= ceiling.delegate
+            && self.room_writes <= ceiling.room_writes
+            && self.session_continue <= ceiling.session_continue
+            && self.chairs <= ceiling.chairs
+            && ceiling
+                .protected_paths
+                .iter()
+                .all(|item| self.protected_paths.contains(item))
+            && self.max_time <= ceiling.max_time
+            && self.max_effort <= ceiling.max_effort
+            && self.max_tokens <= ceiling.max_tokens
+    }
+
+    fn apply(
+        &mut self,
+        mut table: toml::Table,
+        name: &str,
+        trusted: bool,
+        ignored: &mut Vec<String>,
+    ) -> Result<bool> {
+        let enabled = field(&mut table, "enabled")?.unwrap_or(true);
+        macro_rules! apply {
+            ($key:ident, $narrower:expr) => {
+                if let Some(value) = field(&mut table, stringify!($key))? {
+                    if trusted || ($narrower)(&value, &self.$key) {
+                        self.$key = value;
+                    } else {
+                        ignored.push(format!("roles.{name}.{}", stringify!($key)));
+                    }
+                }
+            };
+        }
+        let less = |new: &bool, old: &bool| new <= old;
+        apply!(rank, |new, old| new == old);
+        apply!(can, |new: &BTreeSet<Action>, old| new.is_subset(old));
+        apply!(edit_scope, |new, old| new <= old);
+        apply!(shell, |new: &Vec<String>, old: &Vec<String>| old
+            .iter()
+            .any(|item| item == "*")
+            || new.iter().all(|item| old.contains(item)));
+        apply!(dependencies, less);
+        apply!(protected_paths, |new: &Vec<String>, old: &Vec<String>| old
+            .iter()
+            .all(|item| new.contains(item)));
+        apply!(network, less);
+        apply!(delegate, less);
+        apply!(room_writes, less);
+        apply!(session_continue, less);
+        apply!(chairs, less);
+        apply!(max_tokens, |new, old| new <= old);
+        apply!(max_effort, |new, old| new <= old);
+        if let Some(limit) = field::<String>(&mut table, "max_time")? {
+            let limit = parse_duration(&limit)?;
+            if trusted || limit <= self.max_time {
+                self.max_time = limit;
+            } else {
+                ignored.push(format!("roles.{name}.max_time"));
+            }
+        }
+        known_fields(&table, &format!("roles.{name}"))?;
+        Ok(enabled)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Assignment {
+    role: Option<String>,
+    default_role: Option<String>,
+    max_role: Option<String>,
+    lock_role: bool,
+    roles: Option<Vec<String>>,
+}
+
+impl Assignment {
+    pub(crate) fn take(table: &mut toml::Table) -> Result<Self> {
+        Ok(Self {
+            role: field(table, "role")?,
+            default_role: field(table, "default_role")?,
+            max_role: field(table, "max_role")?,
+            lock_role: field(table, "lock_role")?.unwrap_or_default(),
+            roles: field(table, "roles")?,
+        })
+    }
+
+    pub(crate) fn ignored(&self, agent: &str, out: &mut Vec<String>) {
+        for (key, set) in [
+            (
+                "role",
+                self.role
+                    .as_deref()
+                    .is_some_and(|role| role != default_role(agent)),
+            ),
+            (
+                "default_role",
+                self.default_role
+                    .as_deref()
+                    .is_some_and(|role| role != default_role(agent)),
+            ),
+            (
+                "max_role",
+                self.max_role
+                    .as_deref()
+                    .is_some_and(|role| role != default_role(agent)),
+            ),
+        ] {
+            if set {
+                out.push(format!("{agent}.{key}"));
+            }
+        }
+    }
+}
+
+pub(crate) fn default_role(agent: &str) -> &'static str {
+    match agent {
+        "codex" | "claude" | "agy" => "senior",
+        "opencode" => "junior",
+        _ => "intern",
+    }
+}
+
+pub struct Policy {
+    pub trusted: bool,
+    roles: BTreeMap<String, Capabilities>,
+    protected: Vec<String>,
+    pub ignored: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Resolved {
+    pub name: String,
+    pub trusted: bool,
+    pub capabilities: Capabilities,
+    pub protection: Protection,
+}
+
+impl Resolved {
+    pub(crate) fn check_usage(&self, usage: crate::adapter::Usage) -> Result<()> {
+        let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        ensure!(
+            tokens <= self.capabilities.max_tokens,
+            "{} role token budget exceeded: {tokens} > {}",
+            self.name,
+            self.capabilities.max_tokens
+        );
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub struct AgentRoles {
+    pub role: String,
+    pub default_role: String,
+    pub max_role: String,
+    pub locked: bool,
+    pub allowed_roles: Vec<String>,
+    pub approval_roles: Vec<String>,
+    pub can: BTreeSet<Action>,
+}
+
+impl Policy {
+    pub fn load(room: &Room) -> Result<Self> {
+        let trusted = trust::is_trusted(room)?;
+        let mut root: toml::Table = match fs::read_to_string(room.path().join("room.toml")) {
+            Ok(text) => toml::from_str(&text)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut ignored = Vec::new();
+        let mut roles: BTreeMap<_, _> = ["intern", "junior", "senior"]
+            .into_iter()
+            .enumerate()
+            .map(|(rank, name)| (name.to_owned(), Capabilities::preset(rank as u32)))
+            .collect();
+        let overrides: toml::Table = field(&mut root, "roles")?.unwrap_or_default();
+        for (name, table) in overrides {
+            ensure!(valid_name(&name), "invalid called role {name:?}");
+            if !trusted && !roles.contains_key(&name) {
+                ignored.push(format!("roles.{name}"));
+                continue;
+            }
+            let rule = roles
+                .entry(name.clone())
+                .or_insert_with(|| Capabilities::preset(0));
+            if !rule.apply(table.try_into()?, &name, trusted, &mut ignored)? {
+                roles.remove(&name);
+            }
+        }
+        let mut protect = field(&mut root, "protect")?.unwrap_or_default();
+        let mut protected = vec![".env*".into(), "**/.env*".into()];
+        if let Some(paths) = field::<Vec<String>>(&mut protect, "paths")? {
+            if trusted {
+                protected = paths;
+            } else {
+                if protected.iter().any(|path| !paths.contains(path)) {
+                    ignored.push("protect.paths (removals)".into());
+                }
+                protected.extend(paths);
+            }
+        }
+        known_fields(&protect, "protect")?;
+        if !trusted {
+            let mut sandbox = field(&mut root, "sandbox")?.unwrap_or_default();
+            if field::<String>(&mut sandbox, "home")?.is_some_and(|home| home != "hide-secrets") {
+                ignored.push("sandbox.home".into());
+            }
+        }
+        Ok(Self {
+            trusted,
+            roles,
+            protected,
+            ignored,
+        })
+    }
+
+    pub fn capabilities(&self, name: &str) -> Result<&Capabilities> {
+        self.roles
+            .get(name)
+            .with_context(|| format!("unknown or disabled called role {name:?}"))
+    }
+
+    pub(crate) fn agent(&self, agent: &str, assignment: &Assignment) -> Result<AgentRoles> {
+        let fallback = default_role(agent);
+        let locked = assignment.lock_role || assignment.roles.is_some();
+        let requested_default = if assignment.role.as_deref() == Some("auto") {
+            assignment.default_role.as_deref()
+        } else {
+            assignment.role.as_deref()
+        };
+        let configured = if self.trusted {
+            assignment.role.as_deref().unwrap_or(fallback)
+        } else if locked {
+            requested_default
+                .filter(|name| {
+                    self.roles
+                        .get(*name)
+                        .zip(self.roles.get(fallback))
+                        .is_some_and(|(requested, fallback)| requested.within(fallback))
+                })
+                .unwrap_or(fallback)
+        } else {
+            fallback
+        };
+        let automatic = configured == "auto";
+        let default = if automatic {
+            assignment.default_role.as_deref().unwrap_or(fallback)
+        } else {
+            configured
+        };
+        let max = if automatic && !locked {
+            assignment.max_role.as_deref().unwrap_or(default)
+        } else {
+            default
+        };
+        let default_capabilities = self.capabilities(default)?;
+        let max_capabilities = self.capabilities(max)?;
+        ensure!(
+            default_capabilities.within(max_capabilities),
+            "{agent}.max_role is below its default role"
+        );
+        let mut allowed = if let Some(roles) = &assignment.roles {
+            if self.trusted {
+                for role in roles {
+                    self.capabilities(role)?;
+                }
+            }
+            roles
+                .iter()
+                .filter(|role| {
+                    self.roles.get(*role).is_some_and(|capabilities| {
+                        self.trusted || capabilities.within(default_capabilities)
+                    })
+                })
+                .cloned()
+                .collect()
+        } else if locked {
+            vec![default.into()]
+        } else {
+            self.roles
+                .iter()
+                .filter(|(name, capabilities)| {
+                    **name == max || **name == default || capabilities.within(max_capabilities)
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        allowed.sort_by_key(|name| self.roles[name].rank);
+        allowed.dedup();
+        let approval_roles = if self.trusted && !locked {
+            self.roles
+                .keys()
+                .filter(|name| !allowed.contains(name))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(AgentRoles {
+            role: configured.into(),
+            default_role: default.into(),
+            max_role: max.into(),
+            locked,
+            allowed_roles: allowed,
+            approval_roles,
+            can: default_capabilities.can.clone(),
+        })
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        room: &Room,
+        agent: &str,
+        assignment: &Assignment,
+        requested: Option<&str>,
+        ask: impl FnOnce(&str) -> Result<Option<bool>>,
+    ) -> Result<Resolved> {
+        let rules = self.agent(agent, assignment)?;
+        let name = requested.unwrap_or(&rules.default_role);
+        if !rules.allowed_roles.iter().any(|role| role == name) {
+            ensure!(
+                !rules.locked,
+                "{agent} role is locked; {name:?} is disallowed (allowed: {})",
+                rules.allowed_roles.join(", ")
+            );
+            self.capabilities(name)?;
+            ensure!(
+                self.trusted,
+                "role {name:?} exceeds the untrusted default. {}",
+                trust::notice(room)
+            );
+            self.approve_elevation(room, agent, name, ask)?;
+        }
+        let capabilities = self.capabilities(name)?.clone();
+        let protection = Protection::new(room, &self.protected, &capabilities)?;
+        Ok(Resolved {
+            name: name.into(),
+            trusted: self.trusted,
+            capabilities,
+            protection,
+        })
+    }
+
+    fn approve_elevation(
+        &self,
+        room: &Room,
+        agent: &str,
+        role: &str,
+        ask: impl FnOnce(&str) -> Result<Option<bool>>,
+    ) -> Result<()> {
+        let workspace = room.workspace().canonicalize()?;
+        let id = state::digest(&serde_json::to_vec(&(
+            &workspace,
+            room.path(),
+            agent,
+            role,
+        ))?);
+        let path = approval_path(&id)?;
+        state::external(path.parent().expect("approval directory"), room)?;
+        let decision = Decision {
+            room: room.path().into(),
+            workspace,
+            agent: agent.into(),
+            role: role.into(),
+            answer: None,
+        };
+        let record = |answer| {
+            state::edit_json(&path, |current: &mut Option<Decision>| {
+                let current = current.get_or_insert_with(|| decision.clone());
+                current.answer = current.answer.or(answer);
+                Ok(current.answer)
+            })
+        };
+        let mut answer =
+            state::read_json::<Option<Decision>>(&path)?.and_then(|decision| decision.answer);
+        if answer.is_none() {
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path.with_extension("lock"))?;
+            lock.lock()?;
+            let _guard = state::UnlockOnDrop(lock);
+            answer = record(None)?;
+            if answer.is_none() {
+                let caps = self.capabilities(role)?;
+                let actions = serde_json::to_string(&caps.can)?;
+                let question = format!(
+                    "Allow {agent} to use the {role} role in {} above its configured ceiling? Git and edit actions: {actions}. The answer is saved for this agent and role.",
+                    decision.workspace.display()
+                );
+                if let Some(response) = ask(&question)? {
+                    answer = record(Some(response))?;
+                }
+            }
+        }
+        match answer {
+            Some(true) => Ok(()),
+            Some(false) => bail!("role approval declined for {agent} ({role})"),
+            None => bail!("needs approval: run roomia approve-role {id}"),
+        }
+    }
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        && !matches!(name, "auto" | "leader")
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Decision {
+    room: PathBuf,
+    workspace: PathBuf,
+    agent: String,
+    role: String,
+    answer: Option<bool>,
+}
+
+fn approval_path(id: &str) -> Result<PathBuf> {
+    ensure!(
+        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid role approval ID"
+    );
+    Ok(state::directory("approved")?.join(format!("role-{id}.json")))
+}
+
+pub fn approve(room_path: Option<&Path>, id: &str) -> Result<Value> {
+    let path = approval_path(id)?;
+    let decision =
+        state::read_json::<Option<Decision>>(&path)?.context("unknown role approval ID")?;
+    let room = Room::open(room_path.unwrap_or(&decision.room))?;
+    ensure!(
+        room.path() == decision.room && room.workspace().canonicalize()? == decision.workspace,
+        "role approval belongs to a different room or workspace"
+    );
+    state::external(path.parent().expect("approval directory"), &room)?;
+    ensure!(trust::is_trusted(&room)?, "{}", trust::notice(&room));
+    state::edit_json(&path, |current: &mut Option<Decision>| {
+        let decision = current.as_mut().context("unknown role approval ID")?;
+        ensure!(
+            decision.answer != Some(false),
+            "role approval was already declined by the user"
+        );
+        decision.answer = Some(true);
+        Ok(json!({"agent": decision.agent, "role": decision.role, "approved": true}))
+    })
+}

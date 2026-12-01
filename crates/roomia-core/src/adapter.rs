@@ -20,12 +20,15 @@ use serde_json::{Value, json};
 use crate::{
     call_policy::{
         Continue, DEFAULT_HARD_TIMEOUT, DEFAULT_TIMEOUT, Notes, OnMaxContext, PromptOptions,
-        SessionOptions,
+        RoomPolicy, SessionOptions,
     },
     jobs::{self, Jobs},
+    platform::{self, HomeMounts, SandboxHome, SandboxPolicy},
     quota::Quota,
+    roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
-    workspace_diff::WorkspaceDiff,
+    route::Settings,
+    workspace::{self, Access, Workspace},
 };
 
 pub trait Adapter {
@@ -89,12 +92,14 @@ pub struct Turn {
     pub seconds: f64,
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
+    pub(crate) warning: Option<String>,
 }
 
 impl Turn {
     pub fn result(&self, agent: &str, config: &Config) -> Value {
         let mut result = json!({
             "agent": agent,
+            "role": config.role.as_deref().unwrap_or_else(|| roles::default_role(agent)),
             "model": config.effective_model(agent),
             "effort": config.effort,
             "text": self.text,
@@ -109,11 +114,14 @@ impl Turn {
         {
             result.extend(metrics);
         }
+        if let Some(warning) = &self.warning {
+            result["warning"] = warning.as_str().into();
+        }
         result
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     Low,
@@ -153,6 +161,7 @@ impl FromStr for Effort {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub home: PathBuf,
+    pub role: Option<String>,
     pub model: Option<String>,
     pub args: Vec<String>,
     pub effort: Option<Effort>,
@@ -168,6 +177,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            role: None,
             model: None,
             args: Vec::new(),
             effort: None,
@@ -184,11 +194,31 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn apply_role(&mut self, role: &str, capabilities: &roles::Capabilities) -> Result<()> {
+        anyhow::ensure!(
+            self.effort
+                .is_none_or(|effort| effort <= capabilities.max_effort),
+            "{role} role caps effort at {}",
+            capabilities.max_effort.name()
+        );
+        if self.effort.is_none() && capabilities.max_effort < Effort::Max {
+            self.effort = Some(capabilities.max_effort);
+        }
+        anyhow::ensure!(
+            capabilities.session_continue || self.sessions.continuation == Continue::Latest(false),
+            "{role} role does not allow session continuation"
+        );
+        self.role = Some(role.into());
+        self.hard_timeout = self.hard_timeout.min(capabilities.max_time);
+        Ok(())
+    }
+
     pub(crate) fn process_limits(&self) -> ProcessLimits {
         ProcessLimits {
             hard: self.hard_timeout,
             idle: Some(self.timeout),
             spent: Duration::ZERO,
+            cli: false,
         }
     }
 
@@ -224,6 +254,7 @@ pub(crate) struct SessionRun {
     pub compact: Option<u64>,
     pub(crate) observed: Option<String>,
     pub(crate) measured: Option<MeasuredUsage>,
+    pub(crate) bookkeeping_error: Option<anyhow::Error>,
 }
 
 #[derive(Clone, Copy)]
@@ -246,16 +277,36 @@ pub(crate) fn call(
     room: &Room,
     config: &Config,
     prompt: &str,
-    run: impl FnOnce(&mut SessionRun, &str) -> Result<Turn>,
+    run: impl FnOnce(&Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
 ) -> Result<Turn> {
     let jobs = Jobs::new(room);
+    let routing = room.ensure_routing_config()?;
+    let paths = [room.path().join("room.toml"), routing];
+    let revision = || {
+        paths
+            .iter()
+            .map(fs::read)
+            .collect::<std::io::Result<Vec<_>>>()
+    };
+    let configured = revision()?;
+    let policy = RoomPolicy::load(room.path())?;
+    let role_policy = roles::Policy::load(room)?;
+    let settings = Settings::load(room.path())?;
+    let role = settings.resolve_role(room, &role_policy, agent, config.role.as_deref(), |_| {
+        Ok(None)
+    })?;
+    let mut config = config.clone();
+    if !role_policy.trusted {
+        config.args.clear();
+    }
+    config.apply_role(&role.name, &role.capabilities)?;
     let Some(job) = jobs::current_id() else {
         return jobs.run_sync(
             agent,
-            config,
+            &config,
             prompt,
-            |_| call(agent, room, config, prompt, run),
-            |turn| turn.result(agent, config),
+            |_| call(agent, room, &config, prompt, run),
+            |turn| turn.result(agent, &config),
         );
     };
     let lock = OpenOptions::new()
@@ -263,21 +314,14 @@ pub(crate) fn call(
         .create(true)
         .truncate(false)
         .open(room.path().join(format!(".{agent}.lock")))?;
-    if jobs::cancellable() {
-        loop {
-            jobs::check_cancelled()?;
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
-                Err(error) => return Err(error.into()),
-            }
-        }
-    } else {
-        lock.lock()?;
-    }
-    if jobs::cancellable() {
-        jobs::check_cancelled()?;
-    }
+    workspace::acquire(&lock, Access::Exclusive)?;
+    let _lock = crate::state::UnlockOnDrop(lock);
+    let access = settings.role_access(agent, &policy, &role_policy, &role);
+    let workspace = Workspace::lock(room, access)?;
+    anyhow::ensure!(
+        configured == revision()? && role.trusted == crate::trust::is_trusted(room)?,
+        "room settings or trust changed while waiting for the workspace; retry the call"
+    );
     let options = &config.sessions;
     let costs = if options.continuation == Continue::Latest(false) {
         Vec::new()
@@ -308,7 +352,7 @@ pub(crate) fn call(
     let mut note = (agent == "opencode" && config.effort.is_some() && config.model.is_none())
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
     let mut session = SessionRun::default();
-    let mut prompt = workspace_prompt(room, prompt, config.prompt)?;
+    let mut prompt = workspace_prompt(room, prompt, config.prompt, policy.notes_path.as_deref())?;
     if options.max_context > 0
         && previous()
             .find_map(|entry| entry.metrics.context_end)
@@ -355,10 +399,28 @@ pub(crate) fn call(
     } else {
         prompt
     };
-    let workspace = WorkspaceDiff::capture(&room.workspace());
+    Jobs::new(room).attempt(&job, agent, &config)?;
+    let before = Audit::capture(&role.protection)?;
+    let workspace = workspace.start(room, &job)?;
+    jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
-    let mut result = run(&mut session, &prompt);
+    let mut result = run(&config, &role, &mut session, &prompt);
     let seconds = started.elapsed().as_secs_f64();
+    let report = workspace.finish();
+    if let Ok(turn) = &mut result {
+        jobs.save_reply(&job, &turn.text)?;
+        if let Ok(report) = &report {
+            turn.warning.clone_from(&report.warning);
+        }
+    }
+    let report = report?;
+    let after = Audit::capture(&role.protection)?;
+    let mut violation = before.violation(&after, &role, report.paths.as_ref());
+    if let Some(warning) = &report.warning
+        && let Err(error) = result
+    {
+        result = Err(error.context(warning.clone()));
+    }
     let cancelled = if jobs::cancellable() {
         jobs::check_cancelled()
     } else {
@@ -397,6 +459,17 @@ pub(crate) fn call(
         .map(|turn| turn.session_id.as_str())
         .or(session.observed.as_deref())
         .or(session.resume.as_deref());
+    if let Some(measurement) = &measurement
+        && let Err(error) = role.check_usage(measurement.usage)
+    {
+        violation = Some(match violation {
+            Some(previous) => format!("{previous}\n{error}"),
+            None => error.to_string(),
+        });
+    }
+    if session_id.is_some() || report.changes.is_some() || violation.is_some() {
+        jobs.record_call(&job, session_id, report.changes, violation.clone())?;
+    }
     if let Some(id) = session_id {
         let changed =
             if cancelled.is_err() || result.as_ref().is_err_and(|err| err.is::<CallTimeout>()) {
@@ -407,8 +480,6 @@ pub(crate) fn call(
         if changed {
             atomic_write(&marker, &serde_json::to_vec(&interrupted)?)?;
         }
-        let reply = result.as_ref().ok().map(|turn| turn.text.as_str());
-        jobs.record_call(&job, id, reply, workspace.and_then(WorkspaceDiff::changes))?;
         if result.is_ok() || session.observed.is_some() {
             room.set_session(agent, id)?;
         }
@@ -416,6 +487,7 @@ pub(crate) fn call(
             room.log_cost(CostEntry {
                 time: Utc::now(),
                 agent: agent.into(),
+                role: Some(role.name.clone()),
                 model: config.effective_model(agent),
                 effort: config.effort,
                 note,
@@ -430,7 +502,22 @@ pub(crate) fn call(
             })?;
         }
     }
+    if let Some(violation) = violation {
+        bail!("{violation}");
+    }
     cancelled?;
+    if let Some(error) = session.bookkeeping_error {
+        return Err(error);
+    }
+    jobs::take_log_error()?;
+    if let Err(error) = &result {
+        let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
+            || error.is::<crate::adapters::agy::QuotaRefused>();
+        jobs::update_cli(|cli| {
+            cli.retry_safe =
+                report.unchanged && !cli.succeeded && (!cli.spawned || !cli.replied || refused);
+        });
+    }
     result
 }
 
@@ -451,6 +538,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         seconds: 0.0,
         metrics: CallMetrics::default(),
         session_totals: None,
+        warning: None,
     })
 }
 
@@ -464,17 +552,65 @@ pub(crate) fn command(agent: &str, workspace: &Path) -> Command {
     cmd
 }
 
+pub(crate) fn role_command(
+    mut cmd: Command,
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    role: &Resolved,
+    writable: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<Command> {
+    let routing = room.path().join("routing.toml");
+    let workspace = room.workspace().canonicalize()?;
+    let sandbox = Settings::load(room.path())?.sandbox_mode(agent, role.trusted);
+    let (mut mode, hide) = crate::call_policy::sandbox_home(room.path())?;
+    if !role.trusted {
+        mode = SandboxHome::HideSecrets;
+    }
+    let hooks = roles::git_hooks(room, &mut cmd, role)?;
+    platform::sandbox(
+        cmd,
+        room.path(),
+        &workspace,
+        SandboxPolicy {
+            routing: &routing,
+            role: Some(role),
+            hooks: Some(&hooks),
+            native: !matches!(agent, "opencode" | "local"),
+        },
+        sandbox,
+        HomeMounts {
+            home: &config.home,
+            mode,
+            hide: &hide,
+        },
+        writable,
+    )
+}
+
 fn workspace_prompt<'a>(
     room: &Room,
     prompt: &'a str,
     options: PromptOptions,
+    notes_path: Option<&Path>,
 ) -> Result<Cow<'a, str>> {
     let mut prompt = Cow::Borrowed(prompt);
     match options.notes {
         Notes::Pointer => {
+            let workspace = room.workspace();
+            let notes = notes_path.map(|path| workspace.join(path)).or_else(|| {
+                ["NOTES.md", "crates/NOTES.md", "AGENTS.md"]
+                    .into_iter()
+                    .map(|path| workspace.join(path))
+                    .find(|path| path.is_file())
+            });
+            let notes = notes
+                .filter(|path| path.is_file())
+                .map_or_else(String::new, |path| {
+                    format!("{} for project notes, ", path.display())
+                });
             prompt.to_mut().push_str(&format!(
-                "\n\nSee {} for project notes, {} for the board, and {} for minutes. Put deliverables in {}.",
-                room.workspace().join("crates/NOTES.md").display(),
+                "\n\nSee {notes}{} for the board and {} for minutes. Put deliverables in {}.",
                 room.path().join("board.md").display(),
                 room.path().join("minutes.md").display(),
                 room.path().join("deliverables").display(),
@@ -583,6 +719,7 @@ pub(crate) struct ProcessLimits {
     hard: Duration,
     idle: Option<Duration>,
     spent: Duration,
+    cli: bool,
 }
 
 impl From<Duration> for ProcessLimits {
@@ -591,11 +728,16 @@ impl From<Duration> for ProcessLimits {
             hard,
             idle: None,
             spent: Duration::ZERO,
+            cli: false,
         }
     }
 }
 
 impl ProcessLimits {
+    pub(crate) fn for_cli(self) -> Self {
+        Self { cli: true, ..self }
+    }
+
     pub(crate) fn remaining(self, elapsed: Duration) -> Result<Self> {
         let spent = self.spent.saturating_add(elapsed);
         if spent >= self.hard {
@@ -632,6 +774,9 @@ pub(crate) fn spawn_checked(
         jobs::check_cancelled()?;
     }
     let mut child = cmd.spawn().context("could not start CLI")?;
+    if limits.cli {
+        jobs::update_cli(|cli| cli.spawned = true);
+    }
     let started = Instant::now();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
@@ -688,18 +833,25 @@ pub(crate) fn spawn_checked(
         let log_output = jobs::active();
         let mut stdout_line = |line: &[u8]| {
             if log_output {
-                jobs::output(line)?;
+                jobs::output(line);
+            }
+            if limits.cli {
+                jobs::observe_cli_output(line);
             }
             on_line(line)
         };
         loop {
+            let status = child.try_wait()?;
+            if limits.cli && status.is_some_and(|status| status.success()) {
+                jobs::update_cli(|cli| cli.succeeded = true);
+            }
             if jobs::cancellable() {
                 jobs::check_cancelled()?;
             }
             check()?;
             if stdout_done
                 && stderr_done
-                && let Some(status) = child.try_wait()?
+                && let Some(status) = status
             {
                 return Ok(Output {
                     status,
@@ -754,7 +906,7 @@ pub(crate) fn spawn_checked(
                 Ok(Message::Stderr(bytes)) => {
                     last_output = Instant::now();
                     if log_output {
-                        jobs::output(&bytes)?;
+                        jobs::output(&bytes);
                     }
                     stderr.extend(bytes);
                 }
@@ -768,6 +920,13 @@ pub(crate) fn spawn_checked(
         }
     })();
     if result.is_err() {
+        if limits.cli
+            && child
+                .try_wait()
+                .is_ok_and(|status| status.is_some_and(|status| status.success()))
+        {
+            jobs::update_cli(|cli| cli.succeeded = true);
+        }
         terminate(&mut child);
     }
     result
@@ -798,7 +957,14 @@ mod tests {
         room.write_board(
             "# Board\n\n## Now (today)\nCurrent work.\n### Detail\nMore.\n\n## Next\nLater.\n\n## Decisions\nAgreed.\n\n## Rules\nOther.\n",
         )?;
-        let pointer = workspace_prompt(&room, "Do the task", PromptOptions::default())?;
+        let default =
+            |notes| workspace_prompt(&room, "Do the task", PromptOptions::default(), notes);
+        assert!(!default(None)?.contains("for project notes"));
+        fs::write(dir.path().join("AGENTS.md"), "")?;
+        assert!(default(None)?.contains("AGENTS.md for project notes"));
+        fs::create_dir(dir.path().join("crates"))?;
+        fs::write(dir.path().join("crates/NOTES.md"), "")?;
+        let pointer = default(None)?;
         assert!(pointer.starts_with("Do the task\n\n"));
         let line = pointer.lines().nth(2).unwrap();
         for path in [
@@ -810,6 +976,9 @@ mod tests {
         }
         assert!(pointer.ends_with("Reply in at most 5 lines; put details in files."));
         assert!(!pointer.contains("Current work."));
+        fs::write(dir.path().join("NOTES.md"), "")?;
+        assert!(!default(None)?.contains("crates/NOTES.md"));
+        assert!(default(Some(Path::new("AGENTS.md")))?.contains("AGENTS.md for project notes"));
         let brief = workspace_prompt(
             &room,
             "Do the task",
@@ -817,6 +986,7 @@ mod tests {
                 notes: Notes::Brief,
                 reply_lines: 2,
             },
+            None,
         )?;
         assert!(brief.contains("## Now (today)\nCurrent work.\n### Detail\nMore."));
         assert!(brief.contains("## Decisions\nAgreed."));
@@ -830,6 +1000,7 @@ mod tests {
                 notes: Notes::None,
                 reply_lines: 0,
             },
+            None,
         )?;
         assert_eq!(none, "Do the task");
         Ok(())

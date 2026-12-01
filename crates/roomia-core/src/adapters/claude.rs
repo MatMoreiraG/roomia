@@ -17,7 +17,13 @@ use crate::{
 pub struct Claude(pub Config);
 
 impl Claude {
-    fn headless_cmd(&self, room: &Room, session: &SessionRun, prompt: &str) -> Command {
+    fn headless_cmd(
+        &self,
+        room: &Room,
+        session: &SessionRun,
+        prompt: &str,
+        role: Option<&crate::roles::Resolved>,
+    ) -> Command {
         let mut cmd = claude_command(room);
         if let Some(id) = &session.resume {
             cmd.args(["--resume", id]);
@@ -27,6 +33,18 @@ impl Claude {
         self.0.effort_arg(&mut cmd);
         if let Some(limit) = session.compact {
             cmd.args(["--autocompact", &limit.to_string()]);
+        }
+        if let Some(role) = role {
+            let mut denied = vec![];
+            if role.capabilities.shell != ["*"] {
+                denied.push("Bash");
+            }
+            if !role.capabilities.delegate {
+                denied.extend(["Agent", "Task", "mcp__roomia__call_agent"]);
+            }
+            if !denied.is_empty() {
+                cmd.args(["--disallowedTools", &denied.join(",")]);
+            }
         }
         cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
         cmd
@@ -39,23 +57,38 @@ impl Adapter for Claude {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
-        adapter::call(self.name(), room, &self.0, prompt, |session, prompt| {
-            let cache = cache_dir(&self.0.home);
-            let cmd = self.headless_cmd(room, session, prompt);
-            let mut requests = Requests::default();
-            let output = spawn(cmd, self.0.process_limits(), |line| {
-                let Ok(event) = serde_json::from_slice(line) else {
-                    return Ok(());
-                };
-                session.observe(&event, "session_id");
-                requests.observe(&event);
-                cache_rate_event(&cache, &event)
-            });
-            session.measured = requests.measurement();
-            let output = output?;
-            output.ensure_success("Claude")?;
-            parse(&output.stdout)
-        })
+        adapter::call(
+            self.name(),
+            room,
+            &self.0,
+            prompt,
+            |config, role, session, prompt| {
+                let cache = cache_dir(&config.home);
+                let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
+                let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
+                    crate::platform::native_state(self.name(), &config.home)
+                })?;
+                let mut requests = Requests::default();
+                let output = spawn(cmd, config.process_limits().for_cli(), |line| {
+                    let Ok(event) = serde_json::from_slice(line) else {
+                        return Ok(());
+                    };
+                    session.observe(&event, "session_id");
+                    requests.observe(&event);
+                    if session.bookkeeping_error.is_none() {
+                        session.bookkeeping_error = cache_rate_event(&cache, &event).err();
+                    }
+                    if let Some(measured) = requests.measurement() {
+                        role.check_usage(measured.usage)?;
+                    }
+                    Ok(())
+                });
+                session.measured = requests.measurement();
+                let output = output?;
+                output.ensure_success("Claude")?;
+                parse(&output.stdout)
+            },
+        )
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -284,7 +317,7 @@ mod tests {
             resume: Some("session".into()),
             ..SessionRun::default()
         };
-        let cmd = Claude(config).headless_cmd(&room, &session, "prompt");
+        let cmd = Claude(config).headless_cmd(&room, &session, "prompt", None);
         let args: Vec<_> = cmd.get_args().collect();
         let expected = &[
             "--add-dir",

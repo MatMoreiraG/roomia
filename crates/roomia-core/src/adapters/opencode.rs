@@ -16,10 +16,8 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
         json_lines, spawn_checked, tokens, turn,
     },
-    platform,
     quota::Quota,
     room::Room,
-    route::Settings,
 };
 
 const ERROR_PREFIX: &str = "OpenCode reported an error";
@@ -53,47 +51,96 @@ pub(super) fn call(
     prepare: impl FnOnce(ProcessLimits) -> Result<()>,
     check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
-    adapter::call(agent, room, config, prompt, |session, prompt| {
-        let began = Instant::now();
-        let limits = config.process_limits();
-        let workspace = room.workspace();
-        let cmd = headless_cmd(agent, config, room, session.resume.as_deref(), prompt);
-        let policy = room.ensure_routing_config()?;
-        let sandbox = Settings::load(room.path())?.opencode_sandbox();
-        let cmd = platform::sandbox(cmd, room.path(), &workspace, &policy, sandbox, || {
-            state_dirs(&config.home)
-        })?;
-        prepare(limits.remaining(began.elapsed())?)?;
-        let mut steps = Steps::default();
-        let output = spawn_checked(
-            cmd,
-            limits.remaining(began.elapsed())?,
-            |line| {
-                if let Ok(event) = serde_json::from_slice(line) {
-                    session.observe(&event, "sessionID");
-                    steps.observe(&event);
-                }
-                Ok(())
-            },
-            check,
+    adapter::call(
+        agent,
+        room,
+        config,
+        prompt,
+        |config, role, session, prompt| {
+            let began = Instant::now();
+            let limits = config.process_limits();
+            prepare(limits.remaining(began.elapsed())?)?;
+            let mut cmd = headless_cmd(agent, config, room, session.resume.as_deref(), prompt);
+            let content = cmd
+                .get_envs()
+                .find(|(key, _)| *key == "OPENCODE_CONFIG_CONTENT")
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str())
+                .unwrap_or("{}");
+            let content = role_config(content, role);
+            cmd.env("OPENCODE_CONFIG_CONTENT", content);
+            let cmd =
+                adapter::role_command(cmd, agent, config, room, role, || state_dirs(&config.home))?;
+            let mut steps = Steps::default();
+            let output = spawn_checked(
+                cmd,
+                limits.remaining(began.elapsed())?.for_cli(),
+                |line| {
+                    if let Ok(event) = serde_json::from_slice(line) {
+                        session.observe(&event, "sessionID");
+                        steps.observe(&event);
+                        role.check_usage(steps.usage)?;
+                    }
+                    Ok(())
+                },
+                check,
+            );
+            if steps.metrics.steps.is_some() {
+                session.measured = Some(MeasuredUsage {
+                    usage: steps.usage,
+                    metrics: steps.metrics,
+                    totals: None,
+                });
+            }
+            let output = output?;
+            let parsed = parse(&output.stdout);
+            // An error event is the most precise message; otherwise fall back to the CLI's stderr.
+            if let Err(error) = &parsed
+                && !error.to_string().starts_with(ERROR_PREFIX)
+            {
+                output.ensure_success("opencode")?;
+            }
+            parsed
+        },
+    )
+}
+
+fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
+    use crate::roles::EditScope;
+    use serde_json::json;
+    let cap = &role.capabilities;
+    let mut config: Value = serde_json::from_str(content).expect("valid OpenCode configuration");
+    let permission = &mut config["permission"];
+    if cap.shell != ["*"] {
+        let mut bash = Map::from_iter([("*".into(), "deny".into())]);
+        bash.extend(
+            cap.shell
+                .iter()
+                .map(|pattern| (pattern.clone(), "allow".into())),
         );
-        if steps.metrics.steps.is_some() {
-            session.measured = Some(MeasuredUsage {
-                usage: steps.usage,
-                metrics: steps.metrics,
-                totals: None,
-            });
+        permission["bash"] = Value::Object(bash);
+    }
+    if !cap.delegate {
+        permission["task"] = "deny".into();
+    }
+    if !cap.network {
+        permission["webfetch"] = "deny".into();
+        permission["websearch"] = "deny".into();
+    }
+    match cap.scope() {
+        EditScope::Workspace => {}
+        EditScope::ReadOnly => permission["edit"] = "deny".into(),
+        EditScope::Deliverables => {
+            let mut edit =
+                json!({"*": "deny", "deliverables/*": "allow", "deliverables/**/*": "allow"});
+            for path in role.protection.delivery_dirs() {
+                edit[format!("{}/*", path.display())] = "allow".into();
+                edit[format!("{}/**/*", path.display())] = "allow".into();
+            }
+            permission["edit"] = edit;
         }
-        let output = output?;
-        let parsed = parse(&output.stdout);
-        // An error event is the most precise message; otherwise fall back to the CLI's stderr.
-        if let Err(error) = &parsed
-            && !error.to_string().starts_with(ERROR_PREFIX)
-        {
-            output.ensure_success("opencode")?;
-        }
-        parsed
-    })
+    }
+    config.to_string()
 }
 
 fn headless_cmd(

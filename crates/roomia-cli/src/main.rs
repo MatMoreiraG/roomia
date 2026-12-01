@@ -1,7 +1,8 @@
 use std::{
     env,
     ffi::OsStr,
-    fs, io,
+    fs,
+    io::{self, IsTerminal},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -16,9 +17,10 @@ use roomia_core::{
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
     quota::{read_agy, read_claude, read_codex},
+    roles,
     room::Room,
     route::{Decision, Settings, Tier, route},
-    worker,
+    trust, worker,
 };
 
 mod calls;
@@ -52,6 +54,23 @@ enum Action {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Show agent roles and allowed actions.
+    Agents,
+    /// Trust a workspace or list trusted workspaces.
+    Trust {
+        #[arg(conflicts_with = "list")]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        list: bool,
+    },
+    /// Remove a workspace from the trust list.
+    Untrust {
+        path: Option<PathBuf>,
+    },
+    /// Approve a pending role request.
+    ApproveRole {
+        id: String,
+    },
     Call {
         #[arg(value_parser = ["auto", "codex", "claude", "agy", "opencode", "local"])]
         agent: String,
@@ -59,6 +78,8 @@ enum Action {
         task: String,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
         #[arg(long)]
         effort: Option<Effort>,
         #[arg(long, value_name = "MINUTES")]
@@ -125,6 +146,10 @@ enum HandoffAction {
 
 #[derive(Subcommand)]
 enum BacklogAction {
+    List,
+    Approve {
+        file: String,
+    },
     Add {
         #[arg(allow_hyphen_values = true)]
         task: String,
@@ -240,6 +265,54 @@ fn parse_cli_timeout(value: &str) -> Result<Duration> {
     parse_duration(value)
 }
 
+fn trust_path(path: Option<PathBuf>, room_path: Option<&Path>) -> Result<PathBuf> {
+    match (path, room_path) {
+        (Some(path), _) => Ok(path),
+        (None, Some(room)) => Ok(Room::open(room)?.workspace()),
+        (None, None) => Ok(env::current_dir()?),
+    }
+}
+
+fn human_command() -> Result<()> {
+    anyhow::ensure!(
+        env::var_os("ROOMIA_ROLE").is_none(),
+        "this command requires the room leader or user"
+    );
+    Ok(())
+}
+
+fn can_delegate() -> Result<()> {
+    anyhow::ensure!(
+        env::var_os("ROOMIA_ROLE").is_none() || env::var("ROOMIA_DELEGATE").as_deref() == Ok("1"),
+        "the current role does not allow delegation"
+    );
+    Ok(())
+}
+
+fn agent_roles(room: &Room) -> Result<serde_json::Value> {
+    let settings = Settings::load(room.path())?;
+    let policy = RoomPolicy::load(room.path())?;
+    let roles = roles::Policy::load(room)?;
+    let agents = Agent::ALL
+        .into_iter()
+        .map(|agent| {
+            let name = agent.name();
+            let mut value = match settings.agent_roles(name, &roles) {
+                Ok(rules) => serde_json::to_value(rules)?,
+                Err(error) => serde_json::json!({"permission_error": error.to_string()}),
+            };
+            value["agent"] = name.into();
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "agents": agents,
+        "trusted": roles.trusted,
+        "trust_notice": (!roles.trusted).then(|| trust::notice(room)),
+        "ignored_settings": settings.ignored_settings(&policy, &roles),
+    }))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let room_path = cli.room.as_deref().unwrap_or_else(|| Path::new("./room"));
@@ -247,29 +320,84 @@ fn main() -> Result<()> {
         Action::Handoff {
             command: HandoffAction::Gemini { task },
         } => {
+            can_delegate()?;
             println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
         }
         Action::Statusline { no_color } => statusline::run(cli.room.as_deref(), no_color),
         Action::Init { workspace } => {
-            Room::init_with_workspace(room_path, workspace.as_deref())?;
+            human_command()?;
+            let existing = room_path.join("sessions.json").try_exists()?;
+            let room = Room::init_with_workspace(room_path, workspace.as_deref())?;
+            if !trust::is_trusted(&room)? {
+                if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
+                    use io::Write;
+                    eprint!("{} [y/N] ", trust::question(&room.workspace()));
+                    io::stderr().flush()?;
+                    let mut answer = String::new();
+                    io::stdin().read_line(&mut answer)?;
+                    if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        trust::set(&room.workspace(), true)?;
+                    }
+                }
+                if !trust::is_trusted(&room)? {
+                    eprintln!("{}", trust::notice(&room));
+                }
+            }
+        }
+        Action::Agents => println!(
+            "{}",
+            serde_json::to_string_pretty(&agent_roles(&Room::open(room_path)?)?)?
+        ),
+        Action::Trust { path, list: false } => {
+            human_command()?;
+            println!(
+                "trusted {}",
+                trust::set(&trust_path(path, cli.room.as_deref())?, true)?.display()
+            );
+        }
+        Action::Trust { list: true, .. } => {
+            for path in trust::entries()? {
+                println!("{}", path.display());
+            }
+        }
+        Action::Untrust { path } => {
+            human_command()?;
+            println!(
+                "untrusted {}",
+                trust::set(&trust_path(path, cli.room.as_deref())?, false)?.display()
+            );
+        }
+        Action::ApproveRole { id } => {
+            human_command()?;
+            println!("{}", roles::approve(cli.room.as_deref(), &id)?);
         }
         Action::Call {
             agent,
             task,
             model,
+            role,
             effort,
             estimate,
             timeout,
             background,
             continuation,
         } => {
+            can_delegate()?;
             let room = Room::open(room_path)?;
+            let permissions = agent_roles(&room)?;
+            if let Some(notice) = permissions["trust_notice"].as_str() {
+                eprintln!(
+                    "{notice}; ignored settings: {}",
+                    permissions["ignored_settings"]
+                );
+            }
             let result = calls::call(
                 &room,
                 &agent,
                 &task,
                 calls::Options {
                     model,
+                    role,
                     effort,
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
                     timeout,
@@ -277,8 +405,12 @@ fn main() -> Result<()> {
                     continuation,
                     ..Default::default()
                 },
+                |_| Ok(None),
             )?;
             if let Some(text) = result["text"].as_str() {
+                if let Some(role) = result["role"].as_str() {
+                    eprintln!("Role: {role}");
+                }
                 if let Some(warning) = result["warning"].as_str() {
                     eprintln!("Warning: {warning}");
                 }
@@ -344,6 +476,7 @@ fn main() -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         Action::Worker { once, max_hours } => {
+            human_command()?;
             let room = Room::open(room_path)?;
             let max_duration = max_hours
                 .map(|hours| Duration::try_from_secs_f64(hours * 3600.0))
@@ -378,12 +511,34 @@ fn main() -> Result<()> {
                     repeat,
                 },
         } => {
+            human_command()?;
             let room = Room::open(room_path)?;
             if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
                 Agent::parse(agent)?;
             }
             let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
             println!("{}", path.display());
+        }
+        Action::Backlog {
+            command: BacklogAction::List,
+        } => {
+            for (path, approved) in worker::list(&Room::open(room_path)?)? {
+                let status = if approved {
+                    "approved"
+                } else {
+                    "pending approval"
+                };
+                println!(
+                    "{} — {status}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+            }
+        }
+        Action::Backlog {
+            command: BacklogAction::Approve { file },
+        } => {
+            human_command()?;
+            worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
         }
         Action::Quota => {
             let home = Config::default().home;
@@ -427,11 +582,13 @@ fn main() -> Result<()> {
         }
         Action::Open { agent } => {
             let room = Room::open(room_path)?;
-            println!("{}", open_command(agent, &room)?);
+            let command = open_command(agent, &room)?;
+            eprintln!("Interactive sessions do not take workspace locks.");
+            println!("{command}");
         }
         Action::Mcp => {
             let room = Room::open(room_path)?;
-            mcp::serve(&room, io::stdin().lock(), io::stdout().lock())?;
+            mcp::serve(&room, io::stdin().lock(), io::stdout())?;
         }
     }
     Ok(())
@@ -440,7 +597,11 @@ fn main() -> Result<()> {
 fn open_command(agent: Agent, room: &Room) -> Result<String> {
     let settings = Settings::load(room.path())?;
     let adapter = agent.adapter(Config {
-        args: settings.args(agent.name()).to_vec(),
+        args: if trust::is_trusted(room)? {
+            settings.args(agent.name()).to_vec()
+        } else {
+            Vec::new()
+        },
         ..Config::default()
     });
     let cmd = adapter
