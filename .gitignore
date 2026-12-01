@@ -19,3 +19,11 @@ secrets/
 
 # Claude Code (config local)
 .claude/settings.local.json
+
+# overnight run log
+spikes/overnight.log
+
+# spike build output
+spikes/**/target/
+spikes/codex-appserver/schema/
+spikes/**/codex-out*.txt
