@@ -87,10 +87,13 @@ fn headless_cmd(config: &Config, room: &Room, session: Option<&str>, prompt: &st
         "--no-ask-user",
         "--allow-all-tools",
     ]);
-    if let Some(model) = config.effective_model("copilot") {
-        cmd.args(["--model", &model]);
+    let model = config.effective_model("copilot");
+    if let Some(model) = &model {
+        cmd.args(["--model", model]);
     }
-    if let Some(effort) = config.effort {
+    // The CLI rejects --reasoning-effort for the default "auto" model, so only send it with an explicit model.
+    let explicit_model = model.as_deref().is_some_and(|m| m != "auto");
+    if let Some(effort) = config.effort.filter(|_| explicit_model) {
         let level = match effort {
             Effort::Low => "low",
             Effort::Medium => "medium",
@@ -157,6 +160,7 @@ fn quota_costs(costs: Option<&[crate::room::CostEntry]>) -> Quota {
     Quota {
         agent: "copilot".into(),
         windows: Vec::new(),
+        limits: Default::default(),
         plan: Some("free".into()),
         error: Some(format!(
             "Copilot Free balance is unknown; {total} premium requests this month"
