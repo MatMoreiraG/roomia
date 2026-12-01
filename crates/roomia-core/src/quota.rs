@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub(crate) const CLAUDE_CACHE: &str = "claude-rate.json";
 pub(crate) const AGY_CACHE: &str = "agy-quota.json";
@@ -244,9 +244,137 @@ pub(crate) fn write_cache(cache: &Path, name: &str, event: &Value) -> Result<()>
     let lock = File::open(cache)?;
     lock.lock()?;
     let path = cache.join(name);
+    if name == CLAUDE_CACHE {
+        let mut windows = claude_windows(&path);
+        merge_claude(&mut windows, event);
+        return save_claude_windows(&path, &windows);
+    }
     let time = read_at(event);
     if latest_in(&path, |event| event.is_object()).is_none_or(|(_, old)| old <= time) {
         crate::room::atomic_write(&path, &serde_json::to_vec(event)?)?;
+    }
+    Ok(())
+}
+
+const CLAUDE_WINDOWS: [(&str, &str); 2] = [("five_hour", "5 h"), ("seven_day", "Weekly")];
+
+#[derive(Clone)]
+struct ClaudeWindow {
+    data: Value,
+    observed: Option<DateTime<Utc>>,
+}
+
+fn claude_windows(path: &Path) -> [Option<ClaudeWindow>; 2] {
+    let mut windows = [None, None];
+    for event in events(path) {
+        merge_claude(&mut windows, &event);
+    }
+    let fallback = modified(path).map(Into::into);
+    for window in windows.iter_mut().flatten() {
+        window.observed = window.observed.or(fallback);
+    }
+    windows
+}
+
+fn merge_claude(windows: &mut [Option<ClaudeWindow>; 2], event: &Value) {
+    let Some(info) = claude_info(event) else {
+        return;
+    };
+    let observed = read_at(event);
+    for ((key, _), window) in CLAUDE_WINDOWS.into_iter().zip(windows) {
+        let unified = &info["unifiedWindows"][key];
+        let data = if unified.is_object() {
+            unified
+        } else if info["rateLimitType"] == key {
+            info
+        } else {
+            continue;
+        };
+        if window.as_ref().is_none_or(|old| old.observed <= observed) {
+            *window = Some(ClaudeWindow {
+                data: data.clone(),
+                observed,
+            });
+        }
+    }
+}
+
+fn save_claude_windows(path: &Path, windows: &[Option<ClaudeWindow>; 2]) -> Result<()> {
+    let mut bytes = Vec::new();
+    for ((key, _), window) in CLAUDE_WINDOWS.into_iter().zip(windows) {
+        if let Some(window) = window {
+            let mut data = window.data.clone();
+            data["rateLimitType"] = key.into();
+            if let Some(data) = data.as_object_mut() {
+                data.remove("unifiedWindows");
+            }
+            serde_json::to_writer(
+                &mut bytes,
+                &json!({
+                    "type": "rate_limit_event", "written_at": window.observed, "rate_limit_info": data
+                }),
+            )?;
+            bytes.push(b'\n');
+        }
+    }
+    crate::room::atomic_write(path, &bytes)
+}
+
+pub fn cache_claude_status(home: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
+    cache_claude_status_in(&cache_dir(home), limits, now)
+}
+
+fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
+    let readings = CLAUDE_WINDOWS.map(|(key, _)| {
+        let usage = limits[key]["used_percentage"]
+            .as_f64()
+            .filter(|value| (0.0..=100.0).contains(value))
+            .map(|value| value / 100.0);
+        let reset = timestamp(&limits[key]["resets_at"]);
+        (usage, reset)
+    });
+    if readings
+        .iter()
+        .all(|&(usage, reset)| usage.is_none() && reset.is_none())
+    {
+        return Ok(());
+    }
+
+    fs::create_dir_all(cache)?;
+    let lock = File::open(cache)?;
+    // A status line can wait for the next refresh if another process owns the cache.
+    if let Err(error) = lock.try_lock() {
+        return match error {
+            std::fs::TryLockError::WouldBlock => Ok(()),
+            _ => Err(error.into()),
+        };
+    }
+    let path = cache.join(CLAUDE_CACHE);
+    let mut windows = claude_windows(&path);
+    let mut changed = false;
+    for (window, (usage, reset)) in windows.iter_mut().zip(readings) {
+        if usage.is_none() && reset.is_none() {
+            continue;
+        }
+        if window.as_ref().is_some_and(|old| {
+            old.observed.is_some_and(|observed| {
+                let age = now - observed;
+                age < chrono::TimeDelta::zero()
+                    || (age < chrono::TimeDelta::seconds(60)
+                        && old.data["utilization"].as_f64() == usage
+                        && timestamp(&old.data["resetsAt"]) == reset)
+            })
+        }) {
+            continue;
+        }
+        *window = Some(ClaudeWindow {
+            data: json!({"utilization": usage, "resetsAt": reset}),
+            observed: Some(now),
+        });
+        changed = true;
+    }
+    if changed {
+        save_claude_windows(&path, &windows)?;
     }
     Ok(())
 }
@@ -256,45 +384,37 @@ pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
 }
 
 pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    let Some((event, read_at)) = latest(cache, room, CLAUDE_CACHE, |event| {
-        claude_info(event).is_some()
-    }) else {
-        return quota(
-            "claude",
-            vec![],
-            None,
-            Some("No Claude rate-limit event found"),
-        );
-    };
-    let info = &event["rate_limit_info"];
-    let windows: Vec<_> = [("five_hour", "5 h"), ("seven_day", "Weekly")]
+    let room = claude_windows(&room.join(CLAUDE_CACHE));
+    let cache = claude_windows(&cache.join(CLAUDE_CACHE));
+    let windows: Vec<_> = CLAUDE_WINDOWS
         .into_iter()
-        .filter_map(|(key, name)| {
-            let unified = &info["unifiedWindows"][key];
-            let data = if unified.is_object() {
-                unified
-            } else if info["rateLimitType"] == key {
-                info
-            } else {
-                return None;
-            };
-            let resets_at = timestamp(&data["resetsAt"]);
+        .zip(room.into_iter().zip(cache))
+        .filter_map(|((_, name), (room, cache))| {
+            let window = room
+                .into_iter()
+                .chain(cache)
+                .max_by_key(|window| window.observed)?;
+            let resets_at = timestamp(&window.data["resetsAt"]);
             let used = if resets_at.is_some_and(|reset| reset <= now) {
                 Reading::Exact(0.0)
             } else {
-                exact(data["utilization"].as_f64().map(|value| value * 100.0))
+                exact(
+                    window.data["utilization"]
+                        .as_f64()
+                        .map(|value| value * 100.0),
+                )
             };
             Some(Window {
                 name: name.into(),
                 used,
                 resets_at,
-                read_at,
+                read_at: window.observed,
             })
         })
         .collect();
     let error = windows
         .is_empty()
-        .then_some("Rate-limit event has no supported windows");
+        .then_some("No Claude rate-limit windows found");
     quota("claude", windows, None, error)
 }
 
@@ -411,6 +531,45 @@ mod tests {
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
         assert_eq!(quota.windows[1].used.to_string(), "81%");
         assert_eq!(quota.windows[1].age(now), "3h 12m ago");
+        Ok(())
+    }
+
+    #[test]
+    fn status_cache_preserves_separate_windows_and_refreshes_after_a_minute() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        let room = dir.path().join("room");
+        let now = time("2026-12-01T07:00:00Z");
+        let five = time("2026-12-01T09:00:00Z");
+        let seven = time("2026-12-04T09:00:00Z");
+        let limits = json!({
+            "five_hour": {"used_percentage": 42, "resets_at": five.timestamp()},
+            "seven_day": {"used_percentage": 81, "resets_at": seven},
+        });
+        cache_claude_status_in(&cache, &limits, now)?;
+        let initial = fs::read(cache.join(CLAUDE_CACHE))?;
+        let within = now + chrono::TimeDelta::seconds(59);
+        cache_claude_status_in(&cache, &limits, within)?;
+        assert_eq!(fs::read(cache.join(CLAUDE_CACHE))?, initial);
+        let minute = now + chrono::TimeDelta::seconds(60);
+        cache_claude_status_in(&cache, &json!({"five_hour":limits["five_hour"]}), minute)?;
+        let quota = read_claude_cached(&cache, &room, minute);
+        assert_eq!(quota.windows[0].resets_at, Some(five));
+        assert_eq!(quota.windows[0].read_at, Some(minute));
+        assert_eq!(quota.windows[1].resets_at, Some(seven));
+        assert_eq!(quota.windows[1].read_at, Some(now));
+
+        write_cache(
+            &cache,
+            CLAUDE_CACHE,
+            &json!({
+                "type":"rate_limit_event", "read_at":minute,
+                "rate_limit_info":{"rateLimitType":"five_hour","utilization":0.43}
+            }),
+        )?;
+        let quota = read_claude_cached(&cache, &room, minute);
+        assert_eq!(quota.windows[0].used, Reading::Exact(43.0));
+        assert_eq!(quota.windows[1].used, Reading::Exact(81.0));
         Ok(())
     }
 
