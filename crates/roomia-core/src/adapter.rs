@@ -158,6 +158,18 @@ impl FromStr for Effort {
     }
 }
 
+/// Child-only environment. Its `Debug` output never shows the values.
+#[derive(Clone, Default)]
+pub struct SecretEnv(pub Vec<(String, String)>);
+
+impl std::fmt::Debug for SecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.iter().map(|(key, _)| key))
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub home: PathBuf,
@@ -172,7 +184,9 @@ pub struct Config {
     pub sessions: SessionOptions,
     pub prompt: PromptOptions,
     /// Environment set only on the child process (account instances).
-    pub env: Vec<(String, String)>,
+    pub env: SecretEnv,
+    /// Variables of the parent process the child must not inherit.
+    pub env_remove: Vec<String>,
     /// Name of the extra account this call runs as, for cost reports.
     pub account: Option<String>,
 }
@@ -193,7 +207,8 @@ impl Default for Config {
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             sessions: SessionOptions::default(),
             prompt: PromptOptions::default(),
-            env: Vec::new(),
+            env: SecretEnv::default(),
+            env_remove: Vec::new(),
             account: None,
         }
     }
@@ -248,7 +263,10 @@ impl Config {
     }
 
     pub(crate) fn env_args(&self, cmd: &mut Command) {
-        for (key, value) in &self.env {
+        for key in &self.env_remove {
+            cmd.env_remove(key);
+        }
+        for (key, value) in &self.env.0 {
             cmd.env(key, value);
         }
     }

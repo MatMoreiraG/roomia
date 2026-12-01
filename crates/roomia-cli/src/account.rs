@@ -41,7 +41,7 @@ impl Account {
             _ => &[],
         };
         if !names.is_empty() {
-            let secret = fs::read_to_string(self.dir.join(SECRET))
+            let secret = read_saved_secret(&self.dir.join(SECRET))
                 .with_context(|| format!("account {} has no saved {}", self.name, self.auth))?;
             for name in names {
                 env.push(((*name).to_owned(), secret.trim().to_owned()));
@@ -74,6 +74,25 @@ fn read_secret(prompt: &str) -> Result<String> {
     Ok(secret)
 }
 
+fn libc_nofollow() -> i32 {
+    libc::O_NOFOLLOW
+}
+
+fn read_saved_secret(path: &Path) -> Result<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_nofollow())
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file() && meta.mode() & 0o077 == 0,
+        "{} must be a regular file readable only by you (chmod 600)",
+        path.display()
+    );
+    Ok(fs::read_to_string(path)?)
+}
+
 fn save_secret(dir: &Path, secret: &str) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = fs::OpenOptions::new()
@@ -81,7 +100,10 @@ fn save_secret(dir: &Path, secret: &str) -> Result<()> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(libc_nofollow())
         .open(dir.join(SECRET))?;
+    // `mode` only applies on creation; an older file may have looser permissions.
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     file.write_all(secret.as_bytes())?;
     Ok(())
 }
@@ -164,6 +186,27 @@ pub fn all() -> Vec<Account> {
             })
         })
         .collect()
+}
+
+/// Like `resolve`, but a corrupt accounts file is an error instead of "no such account".
+pub fn find(name: &str) -> Result<Option<Account>> {
+    load()?;
+    Ok(resolve(name))
+}
+
+/// Variables inherited from the parent that could override this account's sign-in.
+pub fn env_remove(account: &Account) -> Vec<String> {
+    let set = account.env().unwrap_or_default();
+    [
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "CODEX_API_KEY",
+    ]
+    .into_iter()
+    .filter(|name| !set.iter().any(|(key, _)| key == name))
+    .map(str::to_owned)
+    .collect()
 }
 
 pub fn resolve(name: &str) -> Option<Account> {
@@ -372,7 +415,9 @@ pub fn remove(name: &str) -> Result<()> {
     save(&map)?;
     let own = config_root()?.join("accounts");
     if let Some(dir) = entry["dir"].as_str().map(PathBuf::from)
+        && let (Ok(dir), Ok(own)) = (fs::canonicalize(&dir), fs::canonicalize(&own))
         && dir.starts_with(&own)
+        && dir != own
     {
         fs::remove_dir_all(&dir)?;
     }
@@ -475,6 +520,37 @@ mod tests {
                     .contains("tok-123")
             );
             assert!(add("codex", None, Some("token"), true, true).is_err());
+        });
+    }
+
+    #[test]
+    fn rejects_loose_or_linked_secret_and_clears_inherited_keys() {
+        with_home(|home| {
+            let name = add("claude", None, Some("key"), true, true).unwrap();
+            let account = resolve(&name).unwrap();
+            save_secret(&account.dir, "k").unwrap();
+            let path = account.dir.join(SECRET);
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .unwrap();
+            assert!(
+                account.env().is_err(),
+                "world-readable secret must be refused"
+            );
+            save_secret(&account.dir, "k").unwrap();
+            assert!(account.env().is_ok(), "saving repairs the mode");
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(home.join("elsewhere"), &path).unwrap();
+            assert!(
+                save_secret(&account.dir, "k").is_err(),
+                "symlink is not followed"
+            );
+            let login = add("claude", None, Some("login"), true, true).unwrap();
+            let removed = env_remove(&resolve(&login).unwrap());
+            assert!(removed.contains(&"ANTHROPIC_API_KEY".to_string()));
+            fs::remove_file(&path).unwrap();
+            save_secret(&account.dir, "k").unwrap();
+            let keyed = env_remove(&account);
+            assert!(!keyed.contains(&"ANTHROPIC_API_KEY".to_string()));
         });
     }
 
