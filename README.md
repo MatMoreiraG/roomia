@@ -11,9 +11,11 @@
 screen, as if you were all in a room together while I'm talking — but without talking to all of you at once, obviously."
 
 A **meeting room**, not a panel of windows:
-- The user talks to **one** leader (Claude Code). The leader runs the show.
-- The others (Gemini via `agy`, Codex, a local model, whatever comes next) are "in the room": they know what was said
-  and see the same board and the same memory.
+- The user talks to **one** leader, **whichever CLI the user prefers** (Claude Code, Codex, Gemini via `agy`, OpenCode
+  with a free model...). The leader runs the show. No participant is special or required: sala works with whatever
+  subset is installed, even a single CLI, and never assumes Claude Code is there.
+- The others (whatever else is installed: another subscription, a free model, a local model, whatever comes next)
+  are "in the room": they know what was said and see the same board and the same memory.
 - When the leader hands over the floor, the agent does its part **already holding the full context**, no re-explaining.
 - One at a time; the leader decides who.
 
@@ -40,7 +42,7 @@ Cycle:
 4. Leader reviews, decides, updates the board. Whoever comes in next already sees everything.
 
 - The minutes must be **summarized automatically** as they grow: on Gemini input ALSO costs quota (corrected
-  2026-12-01: ~0.054%/1K input + ~0.35%/1K output), and Claude rereads everything on every reply.
+  2026-12-01: ~0.054%/1K input + ~0.35%/1K output), and most CLIs reread the whole context on every reply.
 - **The room is already an Obsidian vault:** all markdown with `[[links]]` + a `.obsidian/` folder. An automatic linking
   pass keeps the graph connected (deliverable → task → decision → minutes → files touched → agent). An in-app graph
   can come later.
@@ -62,17 +64,24 @@ Cycle:
   - Pre-warming (start the TUI in a hidden PTY, `SIGSTOP`, `SIGCONT` on open) works but costs ~300 MB per CLI
     (freezing frees no memory) and goes stale when a headless call runs on the same session. It stays an **optional
     optimization, only for codex** (1.3–2 s to open), capped at 2–3.
-  - **One writer per session.** Codex enforces it (its app-server daemon holds a writer lock). Claude does not: a
-    headless turn while the TUI is open silently forks the session and the TUI goes stale (measured). Plan: phase 1
-    tests a long-lived Claude process (`--input-format stream-json` / Agent SDK) as the single writer, like Codex's
-    daemon; fallback: while a worker's window is open, the leader sends tasks through it (or waits). Same check for agy.
+  - **One writer per session** (measured 2026-12-01, `spikes/claude-writer/`, `spikes/codex-appserver/`):
+    - **Codex:** its app-server daemon holds a writer lock. Headless turns go through a stdio app-server (the stable
+      transport); while the user's window is open, turns can go through the TUI's daemon, which only speaks the
+      experimental WebSocket transport (isolated in the adapter; if it breaks, the call waits for the window to close).
+    - **Claude Code:** a plain `claude --resume` has no lock (a headless turn silently forks the session), but its
+      **background sessions** do: the window = `claude --bg --resume <id>` + `claude attach` (history on screen in
+      0.2 s); while it runs, headless resume is refused with a clear error; closing = `claude stop`. Status for free
+      via `claude agents --json`.
+    - **agy and others:** no lock known → sala enforces it (while the window is open, the leader's tasks wait or go
+      to another participant).
 - Verified in phase 0: claude, agy and codex all resume interactively a session created headless, with full history,
   and turns typed in the TUI are visible to later headless calls.
 
 ## Roles
 Each terminal has a **role**, which the user can change at any moment right there (menu/shortcut in the terminal).
-- **For now: just `leader` and `subagent`.** Always exactly one leader. E.g. Claude's quota ran out → the user promotes
-  Codex to leader and Claude becomes a subagent (or sits idle until its quota comes back).
+- **For now: just `leader` and `subagent`.** Always exactly one leader, picked by the user. E.g. the leader's quota ran
+  out → the user promotes another participant to leader and the old one becomes a subagent (or sits idle until its
+  quota comes back).
 - **Switching leaders must lose nothing:** state lives in the room (minutes, board, memory), not in the leader's head.
   The new leader reads the room and carries on. So every CLI must come ready to lead: the app configures the room's MCP
   in it and injects the role instructions (e.g. `CLAUDE.md`/`AGENTS.md`/`GEMINI.md` or an initial prompt), with no
@@ -110,17 +119,21 @@ Each terminal has a **role**, which the user can change at any moment right ther
 ## Participants = adapters
 Each participant is an adapter: how to call it headless, how to resume a session, where its logs are, how to read its
 quota. Anything that runs in a terminal can join (tests, linters, scripts) as a non-AI participant.
-- **Routing:** cheap/reading tasks → Gemini; grunt coding → Codex; decisions/review → Claude. Refuse to call whoever
-  is close to their limit.
+- **Routing:** by what each participant is good at + quota headroom, among the participants that are actually
+  installed. Strengths are editable defaults per adapter (e.g. cheap/reading tasks → a free or cheap model; long
+  autonomous coding → Codex; decisions/review → a top model), never hardcoded to a vendor. Refuse to call whoever is
+  close to their limit.
 - **One-click local model:** the app detects the GPU and VRAM/RAM → suggests the largest model that fits → installs
   Ollama and downloads it on its own → it becomes a "light, no-rush tasks" participant: background queue, runs while
   the PC is idle, never on the critical path.
-- Known limit: **the leader is the bottleneck** and usually runs out of quota first. Answer: switch leaders on the spot
+- Known limit: **the leader is the bottleneck** (whoever it is) and usually runs out of quota first. Answer: switch leaders on the spot
   (see "Roles") and open anyone's CLI instantly.
 
 ## First launch (goal: "as simple as logging into each CLI")
 The app detects which CLIs are installed (claude, codex, agy, ollama...) → offers to install the missing ones → opens a
-terminal with each one's official login → done, it detects and measures on its own. No JSON editing, no manual MCP setup.
+terminal with each one's official login → the user picks the leader among what's installed (changeable any time) →
+done, it detects and measures on its own. No JSON editing, no manual MCP setup. Nothing is mandatory: one CLI (even a
+free one, e.g. OpenCode with a free model) is a valid room.
 
 ## Stack (Rust)
 - **UI: GPUI** (Zed's engine), native and GPU-rendered. **Decided: upstream `gpui` + `gpui_platform` from the Zed
