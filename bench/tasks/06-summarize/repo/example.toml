@@ -1,0 +1,6 @@
+database = "harbor.sqlite3"
+outbox = "alerts.jsonl"
+
+[limits]
+wind = 28
+water = 1.8
