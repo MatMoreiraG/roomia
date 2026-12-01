@@ -1,4 +1,4 @@
-use std::{env, process::Command};
+use std::{env, path::Path, process::Command};
 
 use anyhow::{Result, ensure};
 use chrono::Utc;
@@ -6,8 +6,8 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     adapter::{self, Adapter, Config, Turn, Usage, command, json_lines, spawn, tokens, turn},
-    quota::{CLAUDE_CACHE, Quota, claude_info, read_claude},
-    room::{Room, atomic_write},
+    quota::{CLAUDE_CACHE, Quota, cache_dir, claude_info, read_claude, write_cache},
+    room::Room,
 };
 
 #[derive(Default)]
@@ -26,7 +26,8 @@ impl Adapter for Claude {
                 cmd.args(["--resume", id]);
             }
             self.0.model_arg(&mut cmd, "--model");
-            let output = spawn(cmd, self.0.timeout, |line| cache_rate_event(room, line))?;
+            let cache = cache_dir(&self.0.home);
+            let output = spawn(cmd, self.0.timeout, |line| cache_rate_event(&cache, line))?;
             output.ensure_success("Claude")?;
             parse(&output.stdout)
         })
@@ -63,7 +64,7 @@ fn fields(value: &Value, keys: &[&str]) -> Map<String, Value> {
         .collect()
 }
 
-fn cache_rate_event(room: &Room, line: &[u8]) -> Result<()> {
+fn cache_rate_event(cache: &Path, line: &[u8]) -> Result<()> {
     let Ok(event) = serde_json::from_slice::<Value>(line) else {
         return Ok(());
     };
@@ -96,12 +97,9 @@ fn cache_rate_event(room: &Room, line: &[u8]) -> Result<()> {
     let event = json!({
         "type": "rate_limit_event",
         "rate_limit_info": clean,
-        "written_at": Utc::now(),
+        "read_at": Utc::now(),
     });
-    atomic_write(
-        &room.path().join(CLAUDE_CACHE),
-        &serde_json::to_vec(&event)?,
-    )
+    write_cache(cache, CLAUDE_CACHE, &event)
 }
 
 fn parse(bytes: &[u8]) -> Result<Turn> {
@@ -136,19 +134,20 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quota::Reading;
+    use crate::quota::{Reading, read_claude_cached};
 
     #[test]
     fn parses_result_and_caches_rate_event() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
+        let cache = dir.path().join("cache");
         let bytes = br#"
 {"type":"system","subtype":"init","session_id":"session-1"}
 {"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.42}}
 {"type":"result","result":"Done","usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":5}}
 "#;
         for line in bytes.split(|byte| *byte == b'\n') {
-            cache_rate_event(&room, line)?;
+            cache_rate_event(&cache, line)?;
         }
         let reply = parse(bytes)?;
         assert_eq!(reply.session_id, "session-1");
@@ -161,7 +160,7 @@ mod tests {
                 output_tokens: 5
             }
         );
-        let quota = read_claude(dir.path(), room.path(), Utc::now());
+        let quota = read_claude_cached(&cache, room.path(), Utc::now());
         assert_eq!(quota.windows[0].used, Reading::Exact(42.0));
         Ok(())
     }

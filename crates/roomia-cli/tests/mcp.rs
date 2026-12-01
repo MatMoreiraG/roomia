@@ -27,6 +27,8 @@ fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Res
         .current_dir(path)
         .env_clear()
         .env("PATH", path)
+        .env("HOME", path)
+        .env("XDG_CACHE_HOME", path.join("cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -105,6 +107,7 @@ fn scripted_conversation() -> Result<()> {
     for name in [
         "room_status",
         "call_agent",
+        "route",
         "quota",
         "append_minutes",
         "write_board",
@@ -128,6 +131,10 @@ fn scripted_conversation() -> Result<()> {
     );
     let quotas = data(&response[3]);
     assert_eq!(quotas["quotas"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        status["quotas"][2]["windows"][0]["used"],
+        json!({"kind":"unknown"})
+    );
     assert_eq!(quotas["quotas"][2]["windows"][0]["used"]["kind"], "unknown");
     assert_eq!(quotas["quotas"][3]["plan"], "free");
     assert_eq!(data(&response[4])["ok"], true);
@@ -222,10 +229,102 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     assert!(content(&response[0]).contains(&reset.to_rfc3339()));
     let quota = data(&response[1]);
     let window = &quota["quotas"][0]["windows"][0];
-    assert_eq!(window["used"], json!({"kind":"exact","value":95.0}));
+    assert_eq!(window["used"], json!({"kind":"exact","used_percent":95.0}));
     assert_eq!(window["resets_at"], json!(reset));
     assert!(window["age_seconds"].as_u64().is_some());
     assert_eq!(fs::read_to_string(invocation)?, args);
     assert_eq!(room.recent_minutes(20)?, minutes);
+    Ok(())
+}
+
+#[test]
+fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    for (name, script) in [
+        ("opencode", "#!/bin/sh\necho fixture failed >&2\nexit 1\n"),
+        (
+            "codex",
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"fallback-thread"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}'
+"#,
+        ),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, script)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "route", json!({"task":"Format files"})),
+            tool(2, "route", json!({"task":"Format files","tier":"senior"})),
+        ],
+        false,
+    )?;
+    let route = data(&response[0]);
+    assert_eq!(route["agent"], "opencode");
+    assert_eq!(route["ranked"][1]["agent"], "codex");
+    assert_eq!(data(&response[1])["agent"], "codex");
+    assert!(room.recent_minutes(20)?.is_empty());
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "call_agent", json!({"task":"Format files"})),
+            tool(
+                2,
+                "call_agent",
+                json!({"agent":"auto","tier":"junior","task":"Design a cache"}),
+            ),
+        ],
+        false,
+    )?;
+    for reply in &response {
+        assert_eq!(data(reply)["session_id"], "fallback-thread");
+        assert_eq!(data(reply)["agent"], "codex");
+    }
+    let minutes = room.recent_minutes(20)?;
+    assert_eq!(minutes.matches("opencode failed:").count(), 2);
+    assert_eq!(minutes.matches("fixture failed").count(), 2);
+    assert_eq!(minutes.matches("codex did:").count(), 2);
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(room.path())
+            .args(args)
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("PATH", dir.path())
+            .output()
+    };
+    let preview = cli(&["route", "Format files", "--tier", "senior"])?;
+    assert!(preview.status.success());
+    assert!(String::from_utf8(preview.stdout)?.starts_with("codex: senior task"));
+    let turn = cli(&["call", "auto", "Design a cache"])?;
+    assert!(turn.status.success());
+    assert_eq!(String::from_utf8(turn.stdout)?.trim(), "Done");
+
+    fs::write(
+        dir.path().join("codex"),
+        "#!/bin/sh\necho second failure >&2\nexit 1\n",
+    )?;
+    let agy = dir.path().join("agy");
+    fs::write(&agy, "#!/bin/sh\necho third attempt >&2\nexit 1\n")?;
+    fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "call_agent", json!({"task":"Format the board"}))],
+        false,
+    )?;
+    assert_eq!(response[0]["result"]["isError"], true);
+    assert!(content(&response[0]).contains("second failure"));
+    let minutes = room.recent_minutes(20)?;
+    assert!(minutes.contains("opencode failed: Format the board"));
+    assert!(minutes.contains("codex failed: Format the board"));
+    assert!(!minutes.contains("agy failed:"));
     Ok(())
 }

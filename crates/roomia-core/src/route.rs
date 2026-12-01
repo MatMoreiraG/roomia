@@ -1,0 +1,445 @@
+use std::{collections::BTreeMap, fs, io, path::Path, str::FromStr};
+
+use anyhow::{Context, Error, Result, bail, ensure};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use crate::quota::{Quota, Reading};
+
+pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota headroom breaks weight ties.
+# Supported tiers are "junior" and "senior". Omitted settings use defaults.
+
+[opencode]
+tiers = ["junior"]
+enabled = true
+weight = 3
+
+[codex]
+tiers = ["junior", "senior"]
+enabled = true
+weight = 2
+
+[agy]
+tiers = ["junior", "senior"]
+enabled = true
+weight = 1
+
+[claude]
+tiers = ["senior"]
+enabled = true
+weight = 1
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tier {
+    Junior,
+    Senior,
+}
+
+impl FromStr for Tier {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "junior" => Ok(Self::Junior),
+            "senior" => Ok(Self::Senior),
+            _ => bail!("tier must be junior or senior"),
+        }
+    }
+}
+
+impl Tier {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Junior => "junior",
+            Self::Senior => "senior",
+        }
+    }
+}
+
+pub fn infer_tier(task: &str) -> Tier {
+    let lower = task.to_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    if words.iter().any(|word| {
+        matches!(
+            *word,
+            "design"
+                | "architecture"
+                | "architectural"
+                | "deadlock"
+                | "deadlocks"
+                | "security"
+                | "unclear"
+                | "ambiguous"
+                | "ambiguity"
+        )
+    }) || words.contains(&"debug") && words.contains(&"race")
+        || words.windows(2).any(|pair| pair == ["race", "condition"])
+    {
+        Tier::Senior
+    } else {
+        Tier::Junior
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Strength {
+    tiers: Vec<Tier>,
+    enabled: bool,
+    weight: i64,
+}
+
+pub struct Settings(BTreeMap<String, Strength>);
+
+impl Default for Settings {
+    fn default() -> Self {
+        use Tier::{Junior, Senior};
+        Self(
+            [
+                ("opencode", vec![Junior], 3),
+                ("codex", vec![Junior, Senior], 2),
+                ("agy", vec![Junior, Senior], 1),
+                ("claude", vec![Senior], 1),
+            ]
+            .into_iter()
+            .map(|(name, tiers, weight)| {
+                (
+                    name.into(),
+                    Strength {
+                        tiers,
+                        enabled: true,
+                        weight,
+                    },
+                )
+            })
+            .collect(),
+        )
+    }
+}
+
+impl Settings {
+    pub fn load(room: &Path) -> Result<Self> {
+        let path = room.join("routing.toml");
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text).with_context(|| format!("reading {}", path.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    // Parse the routing file's schema, including multiline tier arrays.
+    fn parse(text: &str) -> Result<Self> {
+        let mut settings = Self::default();
+        let mut section = None;
+        let lines = text
+            .lines()
+            .enumerate()
+            .map(|(index, line)| (index + 1, line.split('#').next().unwrap_or_default().trim()));
+        let mut lines = lines.filter(|(_, line)| !line.is_empty());
+        while let Some((number, line)) = lines.next() {
+            let mut apply = || -> Result<()> {
+                if let Some(name) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    ensure!(
+                        settings.0.contains_key(name.trim()),
+                        "unknown adapter {name}"
+                    );
+                    section = Some(name.trim());
+                    return Ok(());
+                }
+                let name = section.context("expected an adapter section")?;
+                let strength = settings.0.get_mut(name).context("unknown adapter")?;
+                let (key, value) = line.split_once('=').context("expected key = value")?;
+                let value = value.trim();
+                match key.trim() {
+                    "enabled" => strength.enabled = value.parse()?,
+                    "weight" => strength.weight = value.parse()?,
+                    "tiers" => {
+                        let mut array = value.to_owned();
+                        while !array.ends_with(']') {
+                            array.push_str(lines.next().context("unclosed tiers array")?.1);
+                        }
+                        let items = array
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .context("expected a tiers array")?;
+                        strength.tiers = items
+                            .trim()
+                            .trim_end_matches(',')
+                            .split(',')
+                            .filter(|_| !items.trim().is_empty())
+                            .map(|item| {
+                                let item = item.trim();
+                                let tier = item
+                                    .strip_prefix('"')
+                                    .and_then(|s| s.strip_suffix('"'))
+                                    .or_else(|| {
+                                        item.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                                    })
+                                    .context("expected a quoted tier")?;
+                                tier.parse()
+                            })
+                            .collect::<Result<_>>()?;
+                    }
+                    _ => bail!("unknown setting {key}"),
+                }
+                Ok(())
+            };
+            apply().with_context(|| format!("line {number}"))?;
+        }
+        Ok(settings)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Candidate {
+    pub agent: String,
+    pub weight: i64,
+    /// None: no weekly reading. Unlimited for free models, unknown (ranked last) for paid ones.
+    pub headroom_per_day: Option<f64>,
+    pub free: bool,
+}
+
+impl Candidate {
+    pub fn headroom_description(&self) -> String {
+        self.headroom_per_day.map_or_else(
+            || {
+                if self.free {
+                    "free, unlimited headroom".into()
+                } else {
+                    "unknown headroom (no quota reading yet)".into()
+                }
+            },
+            |value| format!("{value:.1}%/day headroom"),
+        )
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Decision {
+    pub agent: String,
+    pub reason: String,
+    pub ranked: Vec<Candidate>,
+}
+
+pub fn route(
+    task: &str,
+    tier: Option<Tier>,
+    quotas: &[Quota],
+    settings: &Settings,
+    now: DateTime<Utc>,
+) -> Result<Decision> {
+    let tier = tier.unwrap_or_else(|| infer_tier(task));
+    let mut ranked: Vec<_> = quotas
+        .iter()
+        .filter_map(|quota| {
+            let strength = settings.0.get(&quota.agent)?;
+            if !strength.enabled || !strength.tiers.contains(&tier) {
+                return None;
+            }
+            let mut headroom = None::<f64>;
+            for window in &quota.windows {
+                let used = match window.used {
+                    Reading::Exact(used) | Reading::Range(_, used) => f64::from(used),
+                    Reading::Unknown => continue,
+                };
+                let reset = window.resets_at.map(|reset| reset - now);
+                match window.name.as_str() {
+                    "5 h" if used >= 90.0 => return None,
+                    "Weekly" if used >= 95.0 => return None,
+                    "Weekly" => {
+                        let days =
+                            reset.map_or(7.0, |duration| duration.as_seconds_f64() / 86400.0);
+                        let daily = (100.0 - used) / days.max(0.5);
+                        headroom = Some(headroom.map_or(daily, |previous| previous.min(daily)));
+                    }
+                    _ => {}
+                }
+            }
+            Some(Candidate {
+                agent: quota.agent.clone(),
+                weight: strength.weight,
+                headroom_per_day: headroom,
+                free: quota.plan.as_deref() == Some("free"),
+            })
+        })
+        .collect();
+    // A paid agent whose quota was never read is ranked after the ones with known headroom (pessimistic).
+    let score = |candidate: &Candidate| match candidate.headroom_per_day {
+        Some(value) => value,
+        None if candidate.free => f64::INFINITY,
+        None => -1.0,
+    };
+    ranked.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| score(b).total_cmp(&score(a)))
+            .then_with(|| a.agent.cmp(&b.agent))
+    });
+    let chosen = ranked
+        .first()
+        .with_context(|| format!("no eligible installed adapter for a {} task", tier.name()))?;
+    let details = if chosen.free {
+        "free".into()
+    } else {
+        chosen.headroom_description()
+    };
+    let mut reason = format!("{}: {} task, {details}", chosen.agent, tier.name());
+    if let Some(next) = ranked.get(1) {
+        if chosen.weight > next.weight {
+            reason.push_str(&format!(
+                "; weight {} vs {} {}",
+                chosen.weight, next.agent, next.weight
+            ));
+        } else if score(chosen) > score(next) {
+            reason.push_str(&format!(
+                " vs {} {}",
+                next.agent,
+                next.headroom_description()
+            ));
+        }
+    }
+    Ok(Decision {
+        agent: chosen.agent.clone(),
+        reason,
+        ranked,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{quota::Window, room::Room};
+
+    #[test]
+    fn infers_tiers_from_words_and_phrases() {
+        for task in [
+            "Design a storage layer",
+            "Evaluate the ARCHITECTURE",
+            "Debug a thread race",
+            "Fix the deadlock",
+            "Review security",
+            "The requirements are unclear",
+            "Resolve ambiguous behavior",
+        ] {
+            assert_eq!(infer_tier(task), Tier::Senior, "{task}");
+        }
+        assert_eq!(
+            infer_tier("Rename designations and format files"),
+            Tier::Junior
+        );
+    }
+
+    #[test]
+    fn ranks_with_weight_headroom_and_exhaustion() -> Result<()> {
+        let settings = Settings::parse(
+            "[agy]\nweight = 2\n[claude]\nweight = 10\ntiers = ['junior', 'senior']",
+        )?;
+        let now = DateTime::from_timestamp_secs(0).unwrap();
+        let window = |name: &str, used, seconds| Window {
+            name: name.into(),
+            used,
+            resets_at: DateTime::from_timestamp_secs(seconds),
+            read_at: Some(now),
+        };
+        let quota = |agent: &str, windows, plan: Option<&str>| Quota {
+            agent: agent.into(),
+            windows,
+            plan: plan.map(str::to_owned),
+            error: None,
+        };
+        let mut quotas = [
+            quota(
+                "opencode",
+                vec![window("Weekly", Reading::Unknown, 86400)],
+                Some("free"),
+            ),
+            quota(
+                "agy",
+                vec![window("Weekly", Reading::Range(60.0, 85.0), 17280)],
+                None,
+            ),
+            quota(
+                "codex",
+                vec![window("Weekly", Reading::Exact(65.0), 86400)],
+                None,
+            ),
+            quota(
+                "claude",
+                vec![window("5 h", Reading::Range(87.0, 90.0), 3600)],
+                None,
+            ),
+        ];
+        let decision = route("Format files", None, &quotas, &settings, now)?;
+        assert_eq!(decision.agent, "opencode");
+        assert!(decision.reason.contains("free"));
+        let ranking: Vec<_> = decision
+            .ranked
+            .iter()
+            .map(|candidate| (candidate.agent.as_str(), candidate.headroom_per_day))
+            .collect();
+        assert_eq!(
+            ranking,
+            [
+                ("opencode", None),
+                ("codex", Some(35.0)),
+                ("agy", Some(30.0))
+            ]
+        );
+
+        let decision = route("Format files", Some(Tier::Senior), &quotas, &settings, now)?;
+        assert_eq!(decision.agent, "codex");
+        assert!(decision.reason.contains("35.0%/day"));
+        quotas[2].windows[0].used = Reading::Exact(95.0);
+        let decision = route("Design a cache", None, &quotas, &settings, now)?;
+        assert_eq!(decision.agent, "agy");
+        assert_eq!(decision.ranked.len(), 1);
+
+        // A paid agent whose quota was never read ranks after one with known headroom, at equal weight.
+        let settings = Settings::parse("[agy]\nweight = 1\n[claude]\nweight = 1")?;
+        let quotas = [
+            quota("claude", Vec::new(), None),
+            quota(
+                "agy",
+                vec![window("Weekly", Reading::Exact(90.0), 86400)],
+                None,
+            ),
+        ];
+        let decision = route("Design a cache", None, &quotas, &settings, now)?;
+        assert_eq!(decision.agent, "agy");
+        assert!(
+            decision.ranked[1]
+                .headroom_description()
+                .contains("unknown")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn loads_defaults_and_preserves_room_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        Room::init(dir.path())?;
+        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        fs::write(
+            dir.path().join("routing.toml"),
+            r#"
+[opencode]
+enabled = false # Temporarily unavailable
+
+[claude]
+tiers = [
+    "junior",
+    'senior',
+]
+weight = 5
+"#,
+        )?;
+        Room::init(dir.path())?;
+        let settings = Settings::load(dir.path())?;
+        assert!(!settings.0["opencode"].enabled);
+        assert_eq!(settings.0["claude"].weight, 5);
+        assert_eq!(settings.0["claude"].tiers, [Tier::Junior, Tier::Senior]);
+        assert_eq!(settings.0["codex"], Settings::default().0["codex"]);
+        Ok(())
+    }
+}

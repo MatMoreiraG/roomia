@@ -1,12 +1,19 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{
+    env, fs, io,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config},
     adapters::{Agy, Claude, Codex, OpenCode},
     quota::{read_agy, read_claude, read_codex},
     room::Room,
+    route::{Decision, Settings, Tier, route},
 };
 
 mod mcp;
@@ -24,13 +31,20 @@ struct Cli {
 enum Action {
     Init,
     Call {
-        agent: Agent,
+        #[arg(value_parser = ["auto", "codex", "claude", "agy", "opencode"])]
+        agent: String,
         #[arg(allow_hyphen_values = true)]
         task: String,
         #[arg(long)]
         model: Option<String>,
         #[arg(long = "timeout", value_name = "SECONDS", default_value_t = 600)]
         timeout: u64,
+    },
+    Route {
+        #[arg(allow_hyphen_values = true)]
+        task: String,
+        #[arg(long)]
+        tier: Option<Tier>,
     },
     Quota,
     Mcp,
@@ -51,6 +65,10 @@ enum Agent {
 impl Agent {
     const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Agy, Self::Opencode];
 
+    fn parse(name: &str) -> Result<Self> {
+        Self::from_str(name, false).map_err(anyhow::Error::msg)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -68,6 +86,25 @@ impl Agent {
             Self::Opencode => Box::new(OpenCode(config)),
         }
     }
+}
+
+fn installed_agents(room: &Path) -> impl Iterator<Item = Agent> + '_ {
+    Agent::ALL.into_iter().filter(|agent| {
+        env::var_os("PATH").is_some_and(|path| {
+            env::split_paths(&path).any(|dir| {
+                fs::metadata(room.join(dir).join(agent.name()))
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            })
+        })
+    })
+}
+
+fn route_task(room: &Room, task: &str, tier: Option<Tier>) -> Result<Decision> {
+    let settings = Settings::load(room.path())?;
+    let quotas: Vec<_> = installed_agents(room.path())
+        .map(|agent| agent.adapter(Config::default()).quota(room))
+        .collect();
+    route(task, tier, &quotas, &settings, Utc::now())
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -100,8 +137,26 @@ fn main() -> Result<()> {
                 timeout: Duration::from_secs(timeout),
                 ..Config::default()
             };
-            let turn = agent.adapter(config).call(&room, &task)?;
+            let agent = if agent == "auto" {
+                route_task(&room, &task, None)?.agent
+            } else {
+                agent
+            };
+            let turn = Agent::parse(&agent)?.adapter(config).call(&room, &task)?;
             println!("{}", turn.text);
+        }
+        Action::Route { task, tier } => {
+            let room = Room::open(cli.room)?;
+            let decision = route_task(&room, &task, tier)?;
+            println!("{}", decision.reason);
+            for candidate in decision.ranked {
+                println!(
+                    "{} (weight {}, {})",
+                    candidate.agent,
+                    candidate.weight,
+                    candidate.headroom_description()
+                );
+            }
         }
         Action::Quota => {
             let home = Config::default().home;
