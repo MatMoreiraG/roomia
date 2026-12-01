@@ -264,7 +264,10 @@ pub fn login(name: &str) -> Result<()> {
         "login" => {}
         "token" => {
             if account.service == "claude" {
-                println!("Generate a token (copy it from the output), then paste it below.");
+                println!(
+                    "Generate a token (copy it from the output), then paste it below. If the \
+                     browser opens on the wrong account, open the printed URL in a private window."
+                );
                 let _ = login_cmd_token(&account).status();
             }
             save_secret(&account.dir, &read_secret("Paste the token (hidden): ")?)?;
@@ -275,6 +278,11 @@ pub fn login(name: &str) -> Result<()> {
             return Ok(());
         }
     }
+    println!(
+        "The login opens your default browser, which may be signed in to another account. If it \
+         is the wrong one, copy the URL printed below into a private window (or another browser \
+         profile) and sign in with the account you want."
+    );
     let status = login_command(&account)
         .status()
         .with_context(|| format!("could not start the {} CLI", account.service))?;
