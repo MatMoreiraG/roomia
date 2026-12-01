@@ -84,6 +84,7 @@ fn agent_icon(agent: &str, config: Config, settings: &Settings) -> String {
         "claude" => ("\u{ec82}", "cl"),
         "agy" => ("\u{f02ad}", "gm"),
         "opencode" => ("\u{f120}", "oc"),
+        "copilot" => ("\u{f09f}", "cp"),
         "local" if settings.local_backend() == LocalBackend::Lmstudio => ("\u{f108}", "lm"),
         "local" => ("\u{f2db}", "ll"),
         _ => ("?", "?"),
