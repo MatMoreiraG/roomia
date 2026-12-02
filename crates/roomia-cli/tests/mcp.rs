@@ -2451,8 +2451,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
     );
     assert_eq!(detail["role"], "junior");
     let violation = detail["violation"].as_str().unwrap();
-    assert!(violation.contains(&format!("HEAD moved from {before}")));
-    assert!(violation.contains("update-ref -d refs/heads/moved"));
+    // A ref move cannot be told from the leader's own commit, so it is never blamed.
+    assert!(!violation.contains("HEAD moved") && !violation.contains("update-ref"));
     assert!(violation.contains("protected path changed:"));
     assert_eq!(
         fs::read_to_string(room.path().join("deploy/settings.txt"))?,

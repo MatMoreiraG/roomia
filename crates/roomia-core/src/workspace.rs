@@ -244,7 +244,13 @@ pub(crate) struct Report {
     pub unchanged: bool,
     pub changes: Option<String>,
     pub warning: Option<String>,
-    pub paths: Option<Paths>,
+    /// Paths this call alone can be blamed for: its net changes when it had the workspace to
+    /// itself, otherwise only those made while it was the sole active writer. `None` when the
+    /// workspace could not be compared.
+    pub blame: Option<Paths>,
+    /// Another job ran, or may have run, while this one did, so a change that cannot be placed in
+    /// the workspace (for example in a room outside it) has no sure author.
+    pub overlapped: bool,
 }
 
 impl Call<'_> {
@@ -264,7 +270,8 @@ impl Call<'_> {
                     .filter(|paths| !paths.is_empty())
                     .map(workspace_diff::display),
                 warning: None,
-                paths,
+                blame: paths.clone(),
+                overlapped: false,
             });
         }
         self.workspace.update(false, |ledger, snapshot| {
@@ -287,6 +294,9 @@ impl Call<'_> {
             };
             let current = ledger.calls.remove(index);
             let own = paths.as_ref().map(|paths| intersection(&current.own, paths));
+            let overlapped = !ledger.calls.is_empty()
+                || !ledger.pending.is_empty()
+                || !current.ambiguous.is_empty();
             for (peer, observed) in &current.ambiguous {
                 let remaining = paths.as_ref().map_or_else(|| observed.clone(), |paths| intersection(observed, paths));
                 if !remaining.is_empty() {
@@ -301,7 +311,8 @@ impl Call<'_> {
                 unchanged: paths.as_ref().is_some_and(Paths::is_empty),
                 changes: own.as_ref().filter(|paths| !paths.is_empty()).map(workspace_diff::display),
                 warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
-                paths,
+                blame: own,
+                overlapped,
             })
         })
     }
