@@ -246,6 +246,12 @@ fn tools(room: &Room) -> Vec<Value> {
             &["id"],
         ),
         tool(
+            "job_dismiss",
+            "Remove a finished job from the status line.",
+            json!({"id": job}),
+            &["id"],
+        ),
+        tool(
             "route",
             "Rank eligible installed agents without calling them.",
             json!({"task": string, "tier": tier}),
@@ -483,6 +489,7 @@ fn call_tool(
             args.get("note").map(|_| string("note")).transpose()?,
         ),
         "job_cancel" => Jobs::new(room).cancel(&job()?),
+        "job_dismiss" => Jobs::new(room).dismiss(&job()?),
         "route" => Ok(serde_json::to_value(route_task(
             room,
             string("task")?,

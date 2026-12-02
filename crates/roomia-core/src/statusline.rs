@@ -20,6 +20,10 @@ pub struct Config {
     pub keep_prompts: usize,
     pub keep_minutes: f64,
     pub text_icons: bool,
+    /// `dismiss = "leader"`: the leader removes finished jobs with `job_dismiss`.
+    pub leader_dismiss: bool,
+    /// Minutes an undecided job stays before the automatic rules apply again.
+    pub leader_grace_minutes: f64,
 }
 
 impl Default for Config {
@@ -28,6 +32,8 @@ impl Default for Config {
             keep_prompts: 5,
             keep_minutes: 15.0,
             text_icons: false,
+            leader_dismiss: false,
+            leader_grace_minutes: 120.0,
         }
     }
 }
@@ -69,6 +75,21 @@ impl Config {
         {
             self.keep_minutes = value;
         }
+        match field::<String>(&mut table, "dismiss")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("auto") => self.leader_dismiss = false,
+            Some("leader") => self.leader_dismiss = true,
+            _ => {}
+        }
+        if let Ok(Some(value)) = field::<f64>(&mut table, "leader_grace")
+            && value.is_finite()
+            && value >= 0.0
+        {
+            self.leader_grace_minutes = value;
+        }
         match field::<String>(&mut table, "icons")
             .ok()
             .flatten()
@@ -93,6 +114,35 @@ fn prompt_cutoff(job: &JobSummary) -> Option<DateTime<Utc>> {
 }
 
 pub fn visible_jobs(
+    jobs: &mut Vec<JobSummary>,
+    transcript: Option<&Path>,
+    now: DateTime<Utc>,
+    config: Config,
+) {
+    // In leader mode the leader decides: dismissed jobs go, undecided ones stay
+    // until the grace runs out, then the automatic rules below take them.
+    let mut kept = Vec::new();
+    if config.leader_dismiss {
+        let grace = config.leader_grace_minutes * 60.0;
+        jobs.retain(|job| {
+            let Some(finished) = job.finished.filter(|_| !job.status.pending()) else {
+                return true;
+            };
+            if job.dismissed.is_some() {
+                return false;
+            }
+            if ((now - finished).num_milliseconds() as f64 / 1000.0) < grace {
+                kept.push(job.clone());
+                return false;
+            }
+            true
+        });
+    }
+    visible_auto(jobs, transcript, now, config);
+    jobs.extend(kept);
+}
+
+fn visible_auto(
     jobs: &mut Vec<JobSummary>,
     transcript: Option<&Path>,
     now: DateTime<Utc>,
@@ -336,6 +386,7 @@ mod tests {
             started: at(started),
             finished: finished.map(at),
             seen_at: None,
+            dismissed: None,
             estimate: None,
             timeout_seconds: Some(100.0),
             pid: None,
@@ -364,6 +415,37 @@ mod tests {
             config
         ));
         assert!(visible(&done, &[at(3700)], at(0), config));
+    }
+
+    #[test]
+    fn leader_mode_hides_dismissed_jobs_and_keeps_the_rest_within_the_grace() {
+        let leader = Config {
+            leader_dismiss: true,
+            ..Config::default()
+        };
+        let mut dismissed = job(Status::Done, 100, Some(80));
+        dismissed.dismissed = Some(at(5));
+        let mut undecided = job(Status::Failed, 100, Some(80));
+        undecided.id = "other".into();
+        let running = job(Status::Running, 10, None);
+        let all = vec![dismissed, undecided, running];
+        let mut jobs = all.clone();
+        visible_jobs(&mut jobs, None, at(0), leader);
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs.iter().all(|job| job.dismissed.is_none()));
+        // Auto mode ignores dismissals.
+        let mut jobs = all;
+        visible_jobs(&mut jobs, None, at(0), Config::default());
+        assert_eq!(jobs.len(), 3);
+    }
+
+    #[test]
+    fn reads_dismiss_settings() {
+        let mut config = Config::default();
+        config.apply("[statusline]\ndismiss = 'leader'\nleader_grace = 30", false);
+        assert!(config.leader_dismiss && config.leader_grace_minutes == 30.0);
+        config.apply("[statusline]\ndismiss = 'auto'", false);
+        assert!(!config.leader_dismiss);
     }
 
     #[test]
