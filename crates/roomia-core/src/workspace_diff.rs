@@ -5,6 +5,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
     process::{Command, Stdio},
+    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,43 @@ fn walk(
         }
     }
     Ok(())
+}
+
+/// Entries visited by one `scan`, so a huge tree stays cheap to poll.
+const SCAN_LIMIT: usize = 50_000;
+
+/// Calls `visit` with every file under `dir` and its modification time. Skips `.git`, room
+/// bookkeeping and symlinks, and gives up after `SCAN_LIMIT` entries.
+pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, SystemTime)) {
+    let mut pending = vec![dir.to_owned()];
+    let mut seen = 0;
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > SCAN_LIMIT {
+                return;
+            }
+            let path = entry.path();
+            if entry.file_name() == ".git"
+                || path
+                    .strip_prefix(workspace)
+                    .is_ok_and(|relative| room_state(workspace, relative))
+            {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_dir() {
+                pending.push(path);
+            } else if let Ok(modified) = metadata.modified() {
+                visit(&path, modified);
+            }
+        }
+    }
 }
 
 fn ignored(workspace: &Path, relative: &Path, state: Option<&Path>) -> bool {
