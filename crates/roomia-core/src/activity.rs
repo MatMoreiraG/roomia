@@ -3,7 +3,7 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -58,10 +58,10 @@ pub(crate) fn watch_room(room: &Room) -> WatchGuard {
     watch(&workspace, roots, POLL)
 }
 
-/// Polls the watched directories for a newer modification time.
+/// Polls the watched directories for changes to the set of paths or their modification times.
 pub(crate) struct Poller {
     watch: Watch,
-    newest: Option<SystemTime>,
+    files: HashMap<PathBuf, SystemTime>,
     next: Instant,
 }
 
@@ -69,38 +69,32 @@ impl Poller {
     /// `None` when no watch is set on this thread.
     pub(crate) fn start() -> Option<Self> {
         let watch = WATCH.with_borrow(Clone::clone)?;
-        let newest = newest(&watch);
+        let files = snapshot(&watch);
         let next = Instant::now() + watch.interval;
-        Some(Self {
-            watch,
-            newest,
-            next,
-        })
+        Some(Self { watch, files, next })
     }
 
-    /// True when a file changed since the last poll that saw a change.
+    /// True when the workspace snapshot differs from the last poll.
     pub(crate) fn active(&mut self, now: Instant) -> bool {
         if now < self.next {
             return false;
         }
         self.next = now + self.watch.interval;
-        let newest = newest(&self.watch);
-        let changed = newest > self.newest;
-        if changed {
-            self.newest = newest;
-        }
+        let files = snapshot(&self.watch);
+        let changed = files != self.files;
+        self.files = files;
         changed
     }
 }
 
-fn newest(watch: &Watch) -> Option<SystemTime> {
-    let mut newest = None;
+fn snapshot(watch: &Watch) -> HashMap<PathBuf, SystemTime> {
+    let mut files = HashMap::new();
     for root in &watch.roots {
-        workspace_diff::scan(&watch.workspace, root, |_, modified| {
-            newest = newest.max(Some(modified));
+        workspace_diff::scan(&watch.workspace, root, |path, modified| {
+            files.insert(path.to_owned(), modified);
         });
     }
-    newest
+    files
 }
 
 /// Says which files a job that failed left in the workspace or the deliverables, so a failure by
@@ -211,6 +205,27 @@ mod tests {
         assert!(!poller.active(Instant::now()));
         drop(_guard);
         assert!(Poller::start().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn future_mtime_does_not_mask_writes_or_removals() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let skewed = dir.path().join("skewed");
+        fs::File::create(&skewed)?.set_modified(SystemTime::now() + Duration::from_secs(3600))?;
+        let report = dir.path().join("report");
+        let file = fs::File::create(&report)?;
+        let now = SystemTime::now();
+        file.set_modified(now - Duration::from_secs(60))?;
+        let _guard = watch(dir.path(), vec![dir.path().to_owned()], Duration::ZERO);
+        let mut poller = Poller::start().unwrap();
+        assert!(!poller.active(Instant::now()));
+        fs::write(&report, "new report")?;
+        file.set_modified(now - Duration::from_secs(30))?;
+        assert!(poller.active(Instant::now()));
+        fs::remove_file(skewed)?;
+        assert!(poller.active(Instant::now()));
+        assert!(!poller.active(Instant::now()));
         Ok(())
     }
 }

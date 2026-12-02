@@ -36,13 +36,9 @@ impl Claude {
         }
         if let Some(role) = role {
             let mut denied = vec![];
-            let shell = &role.capabilities.shell;
-            if *shell != ["*"] {
-                if shell.is_empty() {
-                    denied.push("Bash");
-                } else {
-                    cmd.args(["--allowedTools", &bash_rules(shell).join(",")]);
-                }
+            if !role.capabilities.unrestricted_shell() {
+                // Claude's built-in read-only rules apply even with an explicit allowlist.
+                denied.extend(["Bash", "Monitor"]);
             }
             if !role.capabilities.delegate {
                 denied.extend(["Agent", "Task", "mcp__roomia__call_agent"]);
@@ -54,17 +50,6 @@ impl Claude {
         cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
         cmd
     }
-}
-
-/// Claude permission rules for shell patterns: `git show *` becomes `Bash(git show:*)`.
-fn bash_rules(patterns: &[String]) -> Vec<String> {
-    patterns
-        .iter()
-        .map(|pattern| match pattern.strip_suffix(" *") {
-            Some(prefix) => format!("Bash({prefix}:*)"),
-            None => format!("Bash({pattern})"),
-        })
-        .collect()
 }
 
 impl Adapter for Claude {
@@ -302,6 +287,30 @@ fn counts(usage: &Value) -> Usage {
 mod tests {
     use super::*;
     use crate::quota::{Reading, read_claude_cached};
+
+    #[test]
+    fn restricted_roles_do_not_expose_bash() -> Result<()> {
+        use crate::roles::{Assignment, Policy};
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let role = Policy::load(&room)?.resolve(
+            &room,
+            "claude",
+            "claude",
+            &Assignment::default(),
+            Some("intern"),
+            |_| Ok(None),
+        )?;
+        let cmd =
+            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(!args.contains(&"--allowedTools"));
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--disallowedTools"
+                && pair[1].split(',').any(|tool| tool == "Bash"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn counts_distinct_model_messages_with_cached_and_new_input() -> Result<()> {

@@ -98,12 +98,17 @@ impl Workspace {
                 if let Some(label) = jobs::Jobs::new(room).workspace_label(id, room) {
                     ledger.labels.insert(key.clone(), label);
                 }
+                let overlapped = !ledger.calls.is_empty();
+                for call in &mut ledger.calls {
+                    call.overlapped = true;
+                }
                 ledger.calls.push(Participant {
                     key: key.clone(),
                     id: id.into(),
                     pid: process::id(),
                     birth: jobs::process_birth(process::id()),
                     finished: false,
+                    overlapped,
                     own: Paths::new(),
                     ambiguous: BTreeMap::new(),
                 });
@@ -177,6 +182,8 @@ struct Participant {
     pid: u32,
     birth: Option<u64>,
     finished: bool,
+    #[serde(default)]
+    overlapped: bool,
     own: Paths,
     #[serde(default)]
     ambiguous: BTreeMap<String, Paths>,
@@ -204,9 +211,15 @@ impl Ledger {
     fn observe(&mut self, after: &WorkspaceDiff, root: &Path) {
         let before = self.snapshot.replace(after.clone());
         let pending = std::mem::take(&mut self.pending);
-        let Some(paths) = before.and_then(|before| before.changes(after, root)) else {
+        if !pending.is_empty() {
+            for call in &mut self.calls {
+                call.overlapped = true;
+            }
+        }
+        let Some(changes) = before.and_then(|before| before.changes(after, root)) else {
             return;
         };
+        let paths = changes.paths;
         if paths.is_empty() {
             return;
         }
@@ -214,7 +227,9 @@ impl Ledger {
         if let [only] = self.calls.as_mut_slice()
             && pending.is_empty()
         {
-            only.own.extend(paths);
+            only.own.retain(|path| !changes.committed.contains(path));
+            only.own
+                .extend(paths.difference(&changes.committed).cloned());
             return;
         }
         for (index, call) in self.calls.iter_mut().enumerate() {
@@ -248,6 +263,8 @@ pub(crate) struct Report {
     /// itself, otherwise only those made while it was the sole active writer. `None` when the
     /// workspace could not be compared.
     pub blame: Option<Paths>,
+    /// Between-HEAD changes have no reliable job attribution.
+    pub committed: Paths,
     /// Another job ran, or may have run, while this one did, so a change that cannot be placed in
     /// the workspace (for example in a room outside it) has no sure author.
     pub overlapped: bool,
@@ -262,15 +279,26 @@ impl Call<'_> {
                 .and_then(|(before, after)| before.changes(after, &self.workspace.root))
         };
         if self.workspace.access == Access::Exclusive {
-            let paths = changes(self.workspace.capture().ok().as_ref());
+            let change = changes(self.workspace.capture().ok().as_ref());
+            let unchanged = change
+                .as_ref()
+                .is_some_and(|change| change.paths.is_empty());
+            let blame = change.as_ref().map(|change| {
+                change
+                    .paths
+                    .difference(&change.committed)
+                    .cloned()
+                    .collect::<Paths>()
+            });
             return Ok(Report {
-                unchanged: paths.as_ref().is_some_and(Paths::is_empty),
-                changes: paths
+                unchanged,
+                changes: blame
                     .as_ref()
                     .filter(|paths| !paths.is_empty())
                     .map(workspace_diff::display),
                 warning: None,
-                blame: paths.clone(),
+                blame,
+                committed: change.map(|change| change.committed).unwrap_or_default(),
                 overlapped: false,
             });
         }
@@ -281,7 +309,7 @@ impl Call<'_> {
                 .position(|call| call.key == self.key)
                 .context("workspace call tracking record is missing")?;
             let mut warnings = Vec::new();
-            let paths = match snapshot {
+            let change = match snapshot {
                 Ok(snapshot) => {
                     ledger.observe(&snapshot, &self.workspace.root);
                     changes(Some(&snapshot))
@@ -293,12 +321,22 @@ impl Call<'_> {
                 }
             };
             let current = ledger.calls.remove(index);
-            let own = paths.as_ref().map(|paths| intersection(&current.own, paths));
-            let overlapped = !ledger.calls.is_empty()
+            let paths = change.as_ref().map(|change| &change.paths);
+            let own = change.as_ref().map(|change| {
+                current
+                    .own
+                    .intersection(&change.paths)
+                    .filter(|path| !change.committed.contains(*path))
+                    .cloned()
+                    .collect::<Paths>()
+            });
+            let overlapped = current.overlapped
+                || !ledger.calls.is_empty()
                 || !ledger.pending.is_empty()
                 || !current.ambiguous.is_empty();
             for (peer, observed) in &current.ambiguous {
-                let remaining = paths.as_ref().map_or_else(|| observed.clone(), |paths| intersection(observed, paths));
+                let remaining =
+                    paths.map_or_else(|| observed.clone(), |paths| intersection(observed, paths));
                 if !remaining.is_empty() {
                     let paths = workspace_diff::display(&remaining).replace('\n', ", ");
                     let peer = ledger.labels.get(peer).map_or("another job", String::as_str);
@@ -308,10 +346,11 @@ impl Call<'_> {
                 }
             }
             Ok(Report {
-                unchanged: paths.as_ref().is_some_and(Paths::is_empty),
+                unchanged: paths.is_some_and(Paths::is_empty),
                 changes: own.as_ref().filter(|paths| !paths.is_empty()).map(workspace_diff::display),
                 warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
                 blame: own,
+                committed: change.map(|change| change.committed).unwrap_or_default(),
                 overlapped,
             })
         })
