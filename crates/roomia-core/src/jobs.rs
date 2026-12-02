@@ -116,6 +116,8 @@ struct Job {
     hard_timeout_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dismissed: Option<DateTime<Utc>>,
     task: String,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
@@ -163,6 +165,7 @@ impl Job {
             timeout_seconds: Some(config.timeout.as_secs_f64()),
             hard_timeout_seconds: Some(config.hard_timeout.as_secs_f64()),
             seen_at: None,
+            dismissed: None,
             task: task.into(),
             started: Utc::now(),
             finished: None,
@@ -238,7 +241,7 @@ struct PollSnapshot {
     progress_chars: usize,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct JobSummary {
     pub id: String,
     pub chair: Option<usize>,
@@ -250,6 +253,7 @@ pub struct JobSummary {
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
     pub seen_at: Option<DateTime<Utc>>,
+    pub dismissed: Option<DateTime<Utc>>,
     pub estimate: Option<f64>,
     pub timeout_seconds: Option<f64>,
     pub(crate) pid: Option<u32>,
@@ -733,6 +737,7 @@ impl Jobs {
             timeout_seconds: None,
             hard_timeout_seconds: None,
             seen_at: None,
+            dismissed: None,
             task: task.into(),
             started,
             finished: None,
@@ -1464,6 +1469,19 @@ impl Jobs {
         self.save(&job)?;
         drop(lock);
         self.view(&job, DEFAULT_PROGRESS_CHARS)
+    }
+
+    /// Hide a finished job from the status line when `dismiss = "leader"`.
+    pub fn dismiss(&self, id: &str) -> Result<Value> {
+        let lock = self.lock()?;
+        let id = self.resolve(id)?;
+        let mut job = self.read(&id)?;
+        self.refresh(&mut job)?;
+        ensure!(!job.status.pending(), "{} is still running", job.label());
+        job.dismissed.get_or_insert_with(Utc::now);
+        self.save(&job)?;
+        drop(lock);
+        Ok(json!({"ok": true}))
     }
 
     fn view(&self, job: &Job, progress_chars: usize) -> Result<Value> {
