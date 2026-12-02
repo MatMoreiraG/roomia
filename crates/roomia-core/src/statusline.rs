@@ -52,6 +52,16 @@ impl Config {
         config
     }
 
+    /// Minutes a finished job can still be on the status line: the timer, or in leader mode the
+    /// longer grace if that is bigger.
+    pub fn retention_minutes(&self) -> f64 {
+        if self.leader_dismiss {
+            self.keep_minutes.max(self.leader_grace_minutes)
+        } else {
+            self.keep_minutes
+        }
+    }
+
     fn apply(&mut self, text: &str, user_defaults: bool) {
         let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
             return;
@@ -125,12 +135,16 @@ pub fn visible_jobs(
     if config.leader_dismiss {
         let grace = config.leader_grace_minutes * 60.0;
         jobs.retain(|job| {
-            let Some(finished) = job.finished.filter(|_| !job.status.pending()) else {
+            if job.status.pending() {
                 return true;
-            };
+            }
+            // A dismissal counts even for a record that has no finish time.
             if job.dismissed.is_some() {
                 return false;
             }
+            let Some(finished) = job.finished else {
+                return true;
+            };
             if ((now - finished).num_milliseconds() as f64 / 1000.0) < grace {
                 kept.push(job.clone());
                 return false;
@@ -437,6 +451,41 @@ mod tests {
         let mut jobs = all;
         visible_jobs(&mut jobs, None, at(0), Config::default());
         assert_eq!(jobs.len(), 3);
+    }
+
+    #[test]
+    fn leader_mode_hides_a_dismissed_terminal_job_without_a_finish_time() {
+        let leader = Config {
+            leader_dismiss: true,
+            ..Config::default()
+        };
+        let mut dismissed = job(Status::Failed, 100, None);
+        dismissed.dismissed = Some(at(5));
+        let mut undecided = job(Status::Done, 100, None);
+        undecided.id = "other".into();
+        let mut running = job(Status::Running, 10, None);
+        running.dismissed = Some(at(5));
+        let mut jobs = vec![dismissed, undecided, running];
+        visible_jobs(&mut jobs, None, at(0), leader);
+        let ids = jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["other", "test"]);
+        assert!(jobs.iter().all(|job| job.status != Status::Failed));
+    }
+
+    #[test]
+    fn leader_mode_keeps_jobs_for_the_longer_of_the_timer_and_the_grace() {
+        let auto = Config::default();
+        assert_eq!(auto.retention_minutes(), 15.0);
+        let leader = Config {
+            leader_dismiss: true,
+            ..auto
+        };
+        assert_eq!(leader.retention_minutes(), 120.0);
+        let short = Config {
+            leader_grace_minutes: 5.0,
+            ..leader
+        };
+        assert_eq!(short.retention_minutes(), 15.0);
     }
 
     #[test]

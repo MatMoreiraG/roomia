@@ -2864,3 +2864,50 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     assert!(String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 401000 > 400000"));
     Ok(())
 }
+
+#[test]
+fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let jobs = room.path().join("jobs");
+    fs::create_dir_all(&jobs)?;
+    let now = Utc::now();
+    for id in ["aaaaa", "bbbbb"] {
+        fs::write(
+            jobs.join(format!("{id}.json")),
+            serde_json::to_vec(&json!({
+                "id": id, "agent": "codex", "status": "done", "task": "t", "pid": 0,
+                "started": now - Duration::seconds(60),
+                "finished": now - Duration::seconds(30),
+            }))?,
+        )?;
+    }
+    let dismiss = |id: u32, job: &str| tool(id, "job_dismiss", json!({"id": job}));
+    let listing = request(9, "tools/list", json!({}));
+    let replies = transcript(&room, dir.path(), &[listing, dismiss(1, "aaaaa")], false)?;
+    let description = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "job_dismiss")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(description.contains("auto") && description.contains("no effect"));
+    let result = data(&replies[1]);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["effective"], false);
+    let note = result["note"].as_str().unwrap();
+    assert!(note.contains("dismiss = \"leader\""), "{note}");
+    // In leader mode the dismissal takes effect and carries no note.
+    fs::write(
+        room.path().join("room.toml"),
+        "[statusline]\ndismiss = 'leader'\n",
+    )?;
+    let replies = transcript(&room, dir.path(), &[dismiss(1, "bbbbb")], false)?;
+    let result = data(&replies[0]);
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["effective"], true);
+    assert!(result.get("note").is_none());
+    Ok(())
+}

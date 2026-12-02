@@ -46,18 +46,20 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
     let own = statusline_jobs(&room);
     let canonical = room.canonicalize().unwrap_or_else(|_| room.clone());
     register_pending(&canonical, &own, now);
-    let recent = TimeDelta::milliseconds((config.keep_minutes * 60_000.0) as i64);
     let mut rooms = vec![Room {
         path: room.clone(),
         tag: None,
         jobs: own,
         settings: None,
         since: None,
+        config,
     }];
     rooms.extend(
-        other_rooms(&canonical, now, recent)
-            .into_iter()
-            .map(|path| Room::other(path, now, recent)),
+        other_rooms(&canonical, now, |path| {
+            retention(&room_config(config, home.as_deref(), path))
+        })
+        .into_iter()
+        .map(|path| Room::other(path, now, config, home.as_deref())),
     );
     let jobs = render(rooms, &settings, transcript, now, config, no_color);
     let quota = home
@@ -182,16 +184,36 @@ struct Room {
     settings: Option<Settings>,
     /// For another room, finished jobs older than this are left out.
     since: Option<DateTime<Utc>>,
+    /// The session's settings, with the dismiss mode and grace of this room.
+    config: Config,
+}
+
+/// The session's `config` with the dismiss mode and grace that `room` sets for itself.
+fn room_config(session: Config, home: Option<&Path>, room: &Path) -> Config {
+    let own = Config::load(home, room);
+    Config {
+        leader_dismiss: own.leader_dismiss,
+        leader_grace_minutes: own.leader_grace_minutes,
+        ..session
+    }
+}
+
+/// How long a finished job of a room with this `config` stays on the status line.
+fn retention(config: &Config) -> TimeDelta {
+    TimeDelta::milliseconds((config.retention_minutes() * 60_000.0) as i64)
 }
 
 impl Room {
-    /// Another room, of which the bar shows pending jobs and those that finished within `recent`.
-    fn other(path: PathBuf, now: DateTime<Utc>, recent: TimeDelta) -> Self {
+    /// Another room, of which the bar shows pending jobs and those that finished within its own
+    /// retention: `keep_minutes`, or in its leader mode the longer grace.
+    fn other(path: PathBuf, now: DateTime<Utc>, session: Config, home: Option<&Path>) -> Self {
+        let config = room_config(session, home, &path);
         Self {
             tag: Some(room_name(&path)),
             jobs: statusline_jobs(&path),
             settings: Some(Settings::load(&path).unwrap_or_default()),
-            since: Some(now - recent),
+            since: Some(now - retention(&config)),
+            config,
             path,
         }
     }
@@ -240,7 +262,7 @@ fn render(
                 job.status.pending() || job.finished.is_some_and(|finished| finished >= since)
             });
         }
-        visible_jobs(&mut room.jobs, transcript, now, config);
+        visible_jobs(&mut room.jobs, transcript, now, room.config);
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
             let color = match job.status {
@@ -368,6 +390,7 @@ mod tests {
             jobs: statusline_jobs(path),
             settings: None,
             since: None,
+            config: Config::default(),
         }
     }
 
@@ -413,7 +436,7 @@ mod tests {
         };
         let rooms = vec![
             own_room(&sala),
-            Room::other(chat.clone(), now, TimeDelta::minutes(15)),
+            Room::other(chat.clone(), now, config, None),
         ];
         let line = render(rooms, &Settings::default(), None, now, config, true);
         assert_eq!(
@@ -421,10 +444,7 @@ mod tests {
             "cx2 claude-chat:5 5s · cl claude-chat:2 30s · cl claude-chat:1 1m30s · \
              cx claude-chat:3X 4m40s · +1"
         );
-        let rooms = vec![
-            own_room(&sala),
-            Room::other(chat, now, TimeDelta::minutes(15)),
-        ];
+        let rooms = vec![own_room(&sala), Room::other(chat, now, config, None)];
         let ansi = render(rooms, &Settings::default(), None, now, config, false);
         assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mclaude-chat:1\x1b[0m"));
         assert!(!ansi.contains("stale") && !ansi.contains(":4"));
@@ -433,6 +453,94 @@ mod tests {
             "a-very-long…"
         );
         assert_eq!(room_name(Path::new("/w/rooms/plain")), "plain");
+        Ok(())
+    }
+
+    /// Jobs that finished 30 minutes ago, one of them dismissed, in a room with the given `room.toml`.
+    fn finished_room(path: &Path, now: DateTime<Utc>, toml: &str) -> anyhow::Result<()> {
+        write_jobs(
+            path,
+            now,
+            &[
+                ("keep1", 1, "codex", "done", 2000, Some(1800)),
+                ("gone1", 2, "claude", "done", 2000, Some(1800)),
+            ],
+        )?;
+        let file = path.join("jobs/gone1.json");
+        let mut job: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        job["dismissed"] = json!(now - TimeDelta::seconds(60));
+        fs::write(file, serde_json::to_vec(&job)?)?;
+        fs::write(path.join("room.toml"), toml)?;
+        Ok(())
+    }
+
+    fn line_of(rooms: Vec<Room>, now: DateTime<Utc>, config: Config) -> String {
+        render(rooms, &Settings::default(), None, now, config, true)
+    }
+
+    #[test]
+    fn other_rooms_keep_undecided_finished_jobs_for_the_grace_of_leader_mode() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let sala = dir.path().join("sala/.roomia");
+        let chat = dir.path().join("chat/.roomia");
+        write_jobs(&sala, now, &[])?;
+        finished_room(&chat, now, "[statusline]\ndismiss = 'leader'")?;
+        let config = Config {
+            text_icons: true,
+            ..Config::default()
+        };
+        // Thirty minutes is past keep_minutes (15) but inside leader_grace (120).
+        let other = Room::other(chat.clone(), now, config, None);
+        assert_eq!(other.since, Some(now - TimeDelta::minutes(120)));
+        let line = line_of(vec![own_room(&sala), other], now, config);
+        assert_eq!(line, "cx chat:1F 3m20s");
+        // In auto mode the same job is left out after keep_minutes.
+        fs::write(chat.join("room.toml"), "")?;
+        let other = Room::other(chat, now, config, None);
+        assert_eq!(other.since, Some(now - TimeDelta::minutes(15)));
+        assert_eq!(line_of(vec![own_room(&sala), other], now, config), "");
+        Ok(())
+    }
+
+    #[test]
+    fn other_rooms_use_their_own_dismiss_settings() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let sala = dir.path().join("sala/.roomia");
+        let chat = dir.path().join("chat/.roomia");
+        write_jobs(&sala, now, &[])?;
+        // The session's room is in leader mode with a short grace; the other room is not.
+        let session = Config {
+            text_icons: true,
+            leader_dismiss: true,
+            leader_grace_minutes: 5.0,
+            ..Config::default()
+        };
+        finished_room(&chat, now, "")?;
+        write_jobs(&chat, now, &[("run01", 3, "codex", "running", 20, None)])?;
+        let other = Room::other(chat.clone(), now, session, None);
+        assert!(!other.config.leader_dismiss);
+        // Auto mode ignores the dismissal; both jobs inside no window are gone, the running one stays.
+        assert_eq!(
+            line_of(vec![own_room(&sala), other], now, session),
+            "cx chat:3 20s"
+        );
+        // The session's room is in auto mode; the other room hides what the leader dismissed.
+        let session = Config {
+            leader_dismiss: false,
+            leader_grace_minutes: 120.0,
+            ..session
+        };
+        fs::write(
+            chat.join("room.toml"),
+            "[statusline]\ndismiss = 'leader'\nleader_grace = 90",
+        )?;
+        let other = Room::other(chat, now, session, None);
+        assert!(other.config.leader_dismiss && other.config.leader_grace_minutes == 90.0);
+        let line = line_of(vec![own_room(&sala), other], now, session);
+        assert_eq!(line, "cx chat:3 20s · cx chat:1F 3m20s");
         Ok(())
     }
 

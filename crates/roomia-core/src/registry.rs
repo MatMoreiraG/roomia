@@ -145,16 +145,26 @@ pub fn register_pending(room: &Path, jobs: &[JobSummary], now: DateTime<Utc>) {
     }
 }
 
-/// Rooms other than `own` that still exist and have a live job or a job event within `recent`.
+/// Rooms other than `own` that still exist and have a live job or a job event within `recent` of
+/// that room (rooms differ, as one in leader mode keeps finished jobs longer).
 /// Entries of removed rooms, dead processes and old events are ignored.
-pub fn other_rooms(own: &Path, now: DateTime<Utc>, recent: TimeDelta) -> Vec<PathBuf> {
+pub fn other_rooms(
+    own: &Path,
+    now: DateTime<Utc>,
+    recent: impl Fn(&Path) -> TimeDelta,
+) -> Vec<PathBuf> {
     let Ok(dir) = directory() else {
         return Vec::new();
     };
     other_rooms_in(&dir, own, now, recent)
 }
 
-fn other_rooms_in(dir: &Path, own: &Path, now: DateTime<Utc>, recent: TimeDelta) -> Vec<PathBuf> {
+fn other_rooms_in(
+    dir: &Path,
+    own: &Path,
+    now: DateTime<Utc>,
+    recent: impl Fn(&Path) -> TimeDelta,
+) -> Vec<PathBuf> {
     let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
     let mut rooms = fs::read_dir(dir)
         .into_iter()
@@ -165,7 +175,9 @@ fn other_rooms_in(dir: &Path, own: &Path, now: DateTime<Utc>, recent: TimeDelta)
         .filter(|entry| {
             entry.room.is_absolute()
                 && entry.room != own
-                && (entry.updated.is_some_and(|updated| now - updated <= recent)
+                && (entry
+                    .updated
+                    .is_some_and(|updated| now - updated <= recent(&entry.room))
                     || entry.jobs.values().any(|process| process.alive()))
                 && entry.room.join("jobs").is_dir()
         })
@@ -264,8 +276,13 @@ mod tests {
         }
         fs::remove_dir_all(gone.parent().unwrap())?;
         fs::write(registry.join("broken.json"), "{")?;
-        let found = other_rooms_in(&registry, &own, now(), TimeDelta::minutes(15));
-        assert_eq!(found, vec![live, recent]);
+        let found = other_rooms_in(&registry, &own, now(), |_| TimeDelta::minutes(15));
+        assert_eq!(found, vec![live.clone(), recent.clone()]);
+        // The window can differ per room, as a room in leader mode keeps jobs longer.
+        let found = other_rooms_in(&registry, &own, now(), |room| {
+            TimeDelta::hours(if room == stale { 6 } else { 0 })
+        });
+        assert_eq!(found, vec![live, stale]);
         Ok(())
     }
 
@@ -283,7 +300,9 @@ mod tests {
         register_pending(&chat, &[job("done1", "done", process::id())?], now());
         assert!(!entry_path(&directory()?, &chat).exists());
         register_pending(&chat, &[job("run01", "running", process::id())?], now());
-        let found = other_rooms(&other, now() + TimeDelta::days(1), TimeDelta::minutes(15));
+        let found = other_rooms(&other, now() + TimeDelta::days(1), |_| {
+            TimeDelta::minutes(15)
+        });
         assert_eq!(found, vec![chat]);
         Ok(())
     }

@@ -18,6 +18,7 @@ use roomia_core::{
     roles,
     room::Room,
     route::{Settings, Tier},
+    statusline::Config as StatuslineConfig,
     trust, worker,
 };
 use serde_json::{Value, json};
@@ -248,7 +249,8 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_dismiss",
-            "Remove a finished job from the status line.",
+            "Remove a finished job from the status line. Only takes effect with dismiss = \"leader\" \
+             under [statusline]; in the default auto mode it has no effect yet and the result says so.",
             json!({"id": job}),
             &["id"],
         ),
@@ -496,7 +498,18 @@ fn call_tool(
             args.get("note").map(|_| string("note")).transpose()?,
         ),
         "job_cancel" => Jobs::new(room).cancel(&job()?),
-        "job_dismiss" => Jobs::new(room).dismiss(&job()?),
+        "job_dismiss" => {
+            let mut result = Jobs::new(room).dismiss(&job()?)?;
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let effective = StatuslineConfig::load(home.as_deref(), room.path()).leader_dismiss;
+            result["effective"] = effective.into();
+            if !effective {
+                result["note"] = "Recorded, but the status line is in auto mode and ignores it. \
+                    Set dismiss = \"leader\" under [statusline] in room.toml to use it."
+                    .into();
+            }
+            Ok(result)
+        }
         "route" => Ok(serde_json::to_value(route_task(
             room,
             string("task")?,
