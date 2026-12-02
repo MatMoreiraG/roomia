@@ -211,6 +211,11 @@ pub struct SessionJob {
 }
 
 // Older jobs recorded the adapter in "agent" and the account only in their plan or cost row.
+/// The user-wide caps from `[chairs]` in `~/.config/roomia/config.toml`.
+fn user_caps() -> BTreeMap<String, usize> {
+    registry::user_caps(env::var_os("HOME").map(PathBuf::from).as_deref())
+}
+
 fn session_owner(mut job: Job, cost_account: Option<&str>) -> Job {
     if job.account.is_none()
         && let Some(account) = job
@@ -443,7 +448,14 @@ impl Jobs {
         )?;
         if let Some(room) = self.0.parent() {
             // Best effort: the status lines of other rooms read this registry.
-            let event = registry::Event::new(&job.id, job.status, job.pid, job.birth, job.finished);
+            let event = registry::Event::new(
+                &job.id,
+                &job.agent,
+                job.status,
+                job.pid,
+                job.birth,
+                job.finished,
+            );
             let _ = registry::record(room, &[event], Utc::now());
         }
         Ok(())
@@ -597,7 +609,24 @@ impl Jobs {
     }
 
     fn agent_available(&self, agent: &str, active: usize, settings: &Settings) -> Result<bool> {
+        self.agent_available_with(agent, active, settings, &user_caps())
+    }
+
+    fn agent_available_with(
+        &self,
+        agent: &str,
+        active: usize,
+        settings: &Settings,
+        caps: &BTreeMap<String, usize>,
+    ) -> Result<bool> {
         if settings.chairs(agent).is_some_and(|cap| active >= cap) {
+            return Ok(false);
+        }
+        // The user-wide cap counts the jobs of this agent running in every room.
+        if let Some(&cap) = caps.get(agent)
+            && let Some(room) = self.0.parent()
+            && active + registry::seated_elsewhere(room, agent) >= cap
+        {
             return Ok(false);
         }
         if active > 0 {
@@ -622,6 +651,21 @@ impl Jobs {
     }
 
     fn schedule(&self, capacity: usize, settings: &Settings) -> Result<()> {
+        self.schedule_with(capacity, settings, &user_caps())
+    }
+
+    fn schedule_with(
+        &self,
+        capacity: usize,
+        settings: &Settings,
+        caps: &BTreeMap<String, usize>,
+    ) -> Result<()> {
+        // Held until the seats are saved, so another room cannot take the same last seat.
+        let _chairs = if caps.is_empty() {
+            None
+        } else {
+            Some(registry::lock_chairs()?)
+        };
         let mut jobs = self.records()?;
         let mut occupied = HashSet::new();
         let mut active_agents = HashMap::new();
@@ -650,7 +694,7 @@ impl Jobs {
                 break;
             };
             let active = active_agents.entry(job.agent.clone()).or_default();
-            if !self.agent_available(&job.agent, *active, settings)? {
+            if !self.agent_available_with(&job.agent, *active, settings, caps)? {
                 continue;
             }
             job.chair = Some(seat);
@@ -2077,6 +2121,81 @@ mod tests {
         agent_lock.unlock()?;
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("first")?.chair, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_global_chair_cap_keeps_the_second_rooms_job_standing_until_the_first_finishes()
+    -> Result<()> {
+        let (first_dir, second_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (first, second) = (
+            Room::init(first_dir.path())?,
+            Room::init(second_dir.path())?,
+        );
+        let (one, two) = (Jobs::new(&first), Jobs::new(&second));
+        drop((one.lock()?, two.lock()?));
+        let config = Config::default();
+        let settings = Settings::default();
+        let caps = BTreeMap::from([("codex".to_owned(), 1)]);
+        let queue = |jobs: &Jobs, id: &str| {
+            jobs.save(&Job::queued(id.into(), "codex", &config, "", process::id()))
+        };
+        queue(&one, "first")?;
+        one.schedule_with(4, &settings, &caps)?;
+        assert_eq!(one.read("first")?.status, Status::Running);
+        queue(&two, "second")?;
+        two.schedule_with(4, &settings, &caps)?;
+        assert_eq!(two.read("second")?.status, Status::Queued);
+        // Without the section, or for another agent, the room is not held back.
+        two.schedule_with(4, &settings, &BTreeMap::new())?;
+        assert_eq!(two.read("second")?.status, Status::Running);
+        let mut job = two.read("second")?;
+        job.status = Status::Queued;
+        job.chair = None;
+        two.save(&job)?;
+        let mut done = one.read("first")?;
+        done.status = Status::Done;
+        done.finished = Some(Utc::now());
+        one.save(&done)?;
+        two.schedule_with(4, &settings, &caps)?;
+        assert_eq!(two.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn a_dead_process_in_another_room_does_not_hold_a_global_chair() -> Result<()> {
+        let (first_dir, second_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let (first, second) = (
+            Room::init(first_dir.path())?,
+            Room::init(second_dir.path())?,
+        );
+        let (one, two) = (Jobs::new(&first), Jobs::new(&second));
+        drop((one.lock()?, two.lock()?));
+        let config = Config::default();
+        let settings = Settings::default();
+        let caps = BTreeMap::from([("codex".to_owned(), 1)]);
+        // The other room's runner died while the job still says running.
+        one.save(&Job::running(
+            "ghost".into(),
+            "codex",
+            &config,
+            "",
+            process::id(),
+        ))?;
+        let dead = u32::MAX - 1;
+        let mut ghost = one.read("ghost")?;
+        ghost.pid = dead;
+        ghost.birth = None;
+        one.save(&ghost)?;
+        two.save(&Job::queued(
+            "second".into(),
+            "codex",
+            &config,
+            "",
+            process::id(),
+        ))?;
+        two.schedule_with(4, &settings, &caps)?;
+        assert_eq!(two.read("second")?.status, Status::Running);
         Ok(())
     }
 
