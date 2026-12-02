@@ -198,39 +198,6 @@ impl Protection {
     }
 }
 
-#[derive(Default, PartialEq)]
-struct GitState {
-    present: bool,
-    head: Option<String>,
-    branch: Option<String>,
-    refs: BTreeMap<String, String>,
-}
-
-impl GitState {
-    fn capture(workspace: &Path) -> Result<Self> {
-        if git_output(workspace, ["rev-parse", "--git-dir"])?.is_none() {
-            return Ok(Self::default());
-        }
-        let refs = git_output(
-            workspace,
-            ["for-each-ref", "--format=%(objectname) %(refname)"],
-        )?
-        .context("could not read workspace refs")?;
-        Ok(Self {
-            present: true,
-            head: git_output(workspace, ["rev-parse", "--verify", "HEAD"])?,
-            branch: git_output(workspace, ["symbolic-ref", "-q", "HEAD"])?,
-            refs: refs
-                .lines()
-                .filter_map(|line| {
-                    let (object, name) = line.split_once(' ')?;
-                    Some((name.into(), object.into()))
-                })
-                .collect(),
-        })
-    }
-}
-
 fn git_output<'a>(
     workspace: &Path,
     args: impl IntoIterator<Item = &'a str>,
@@ -253,15 +220,16 @@ fn git_output<'a>(
     }
 }
 
+/// Snapshot of the protected files. Git refs and HEAD are deliberately not compared: the
+/// leader commits while jobs run and nothing in the repository tells its commits from an agent's,
+/// so a ref move can never be blamed on a job. Hooks and read-only mounts prevent agent commits.
 pub(crate) struct Audit {
-    git: GitState,
     files: BTreeMap<PathBuf, (u32, String)>,
 }
 
 impl Audit {
     pub(crate) fn capture(protection: &Protection) -> Result<Self> {
         Ok(Self {
-            git: GitState::capture(&protection.workspace)?,
             files: protection.hashes()?,
         })
     }
@@ -270,94 +238,53 @@ impl Audit {
         &self,
         after: &Self,
         role: &super::Resolved,
-        changed_paths: Option<&crate::workspace_diff::Paths>,
+        report: &crate::workspace::Report,
     ) -> Option<String> {
         let capabilities = &role.capabilities;
         let git = format!(
             "git -C {}",
             shell_quote(&role.protection.workspace.to_string_lossy())
         );
-        let commit = capabilities.can.contains(&Action::Commit);
-        let push = capabilities.can.contains(&Action::Push);
         let mut changes = Vec::new();
         let mut undo = Vec::new();
-        if !commit {
-            if self.git.head != after.git.head {
-                changes.push(format!(
-                    "HEAD moved from {} to {}",
-                    self.git.head.as_deref().unwrap_or("unborn"),
-                    after.git.head.as_deref().unwrap_or("unborn")
-                ));
-            }
-            if self.git.branch != after.git.branch {
-                changes.push(format!(
-                    "HEAD branch changed from {:?} to {:?}",
-                    self.git.branch, after.git.branch
-                ));
-                if let Some(branch) = &self.git.branch {
-                    undo.push(format!("{git} symbolic-ref HEAD {}", shell_quote(branch)));
-                } else if let Some(head) = &self.git.head {
-                    undo.push(format!("{git} update-ref --no-deref HEAD {head}"));
-                }
-            } else if self.git.branch.is_none()
-                && self.git.head != after.git.head
-                && let Some(head) = &self.git.head
-            {
-                undo.push(format!("{git} update-ref --no-deref HEAD {head}"));
-            }
-            if self.git.present != after.git.present {
-                changes.push("Git repository metadata was created or removed".into());
-            }
-        }
-        for name in self
-            .git
-            .refs
-            .keys()
-            .chain(after.git.refs.keys())
-            .collect::<BTreeSet<_>>()
-        {
-            let before = self.git.refs.get(name);
-            let after = after.git.refs.get(name);
-            if before != after && (!commit || !push && name.starts_with("refs/remotes/")) {
-                changes.push(format!(
-                    "ref {name} changed from {} to {}",
-                    before.map_or("absent", String::as_str),
-                    after.map_or("absent", String::as_str)
-                ));
-                let name = shell_quote(name);
-                undo.push(match (before, after) {
-                    (Some(before), Some(after)) => {
-                        format!("{git} update-ref {name} {before} {after}")
-                    }
-                    (Some(before), None) => format!("{git} update-ref {name} {before} ''"),
-                    (None, Some(after)) => format!("{git} update-ref -d {name} {after}"),
-                    (None, None) => unreachable!(),
-                });
-            }
-        }
         for path in self
             .files
             .keys()
             .chain(after.files.keys())
             .collect::<BTreeSet<_>>()
         {
-            if self.files.get(path) != after.files.get(path) {
-                changes.push(format!("protected path changed: {}", path.display()));
-                if let Ok(relative) = path.strip_prefix(&role.protection.workspace) {
-                    let relative = shell_quote(&relative.to_string_lossy());
-                    if self.files.contains_key(path) {
-                        undo.push(format!("{git} --literal-pathspecs restore --worktree -- {relative} (if the index has the original; otherwise restore from your pre-call copy)"));
-                    } else {
-                        undo.push(format!(
-                            "{git} --literal-pathspecs clean -fdx -- {relative} (if untracked)"
-                        ));
-                    }
+            if self.files.get(path) == after.files.get(path) {
+                continue;
+            }
+            // Blame a protected file only if no one else can explain the change: inside the
+            // workspace it must be among the paths this job changed on its own; elsewhere the job
+            // must not have overlapped another one.
+            let relative = path.strip_prefix(&role.protection.workspace).ok();
+            let blamed = match (relative, &report.blame) {
+                (Some(relative), Some(blame)) => {
+                    use std::os::unix::ffi::OsStrExt;
+                    blame.contains(relative.as_os_str().as_bytes())
+                }
+                _ => !report.overlapped,
+            };
+            if !blamed {
+                continue;
+            }
+            changes.push(format!("protected path changed: {}", path.display()));
+            if let Some(relative) = relative {
+                let relative = shell_quote(&relative.to_string_lossy());
+                if self.files.contains_key(path) {
+                    undo.push(format!("{git} --literal-pathspecs restore --worktree -- {relative} (if the index has the original; otherwise restore from your pre-call copy)"));
+                } else {
+                    undo.push(format!(
+                        "{git} --literal-pathspecs clean -fdx -- {relative} (if untracked)"
+                    ));
                 }
             }
         }
         let scope = capabilities.scope();
         if scope != EditScope::Workspace
-            && let Some(paths) = changed_paths
+            && let Some(paths) = &report.blame
         {
             let deliveries = role.protection.delivery_dirs();
             for bytes in paths {
@@ -463,4 +390,109 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
         }
     }
     Ok(directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{Access, Call, Workspace};
+
+    fn git(path: &Path, args: &[&str]) -> Result<()> {
+        let output = Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .current_dir(path)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn role(room: &Room, rank: u32) -> Result<super::super::Resolved> {
+        let capabilities = Capabilities::preset(rank);
+        Ok(super::super::Resolved {
+            name: if rank == 0 { "intern" } else { "senior" }.into(),
+            trusted: true,
+            protection: Protection::new(room, &["deploy/**".into()], &capabilities)?,
+            capabilities,
+        })
+    }
+
+    struct Job<'a> {
+        before: Audit,
+        call: Call<'a>,
+        role: super::super::Resolved,
+    }
+
+    impl<'a> Job<'a> {
+        fn start(room: &Room, workspace: &'a Workspace, id: &str, rank: u32) -> Result<Self> {
+            let role = role(room, rank)?;
+            let before = Audit::capture(&role.protection)?;
+            let call = workspace.start(room, id)?;
+            Ok(Self { before, call, role })
+        }
+
+        fn finish(self) -> Result<Option<String>> {
+            let report = self.call.finish()?;
+            let after = Audit::capture(&self.role.protection)?;
+            Ok(self.before.violation(&after, &self.role, &report))
+        }
+    }
+
+    fn repository() -> Result<(tempfile::TempDir, Room)> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        fs::create_dir(dir.path().join("deploy"))?;
+        fs::write(dir.path().join("deploy/settings"), "before")?;
+        git(dir.path(), &["init", "-q"])?;
+        git(dir.path(), &["add", "-A"])?;
+        git(dir.path(), &["commit", "-qm", "initial"])?;
+        Ok((dir, room))
+    }
+
+    #[test]
+    fn an_overlapping_job_is_not_blamed_for_a_peer_or_the_leader() -> Result<()> {
+        let (dir, room) = repository()?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        // Only the senior edits, including a protected file and a file outside deliverables.
+        fs::write(dir.path().join("deploy/settings"), "after")?;
+        fs::write(dir.path().join("lib.rs"), "")?;
+        // The leader commits while both run.
+        git(dir.path(), &["add", "-A"])?;
+        git(dir.path(), &["commit", "-qm", "leader"])?;
+        let blamed = intern.finish()?;
+        assert!(blamed.is_none(), "{}", blamed.unwrap());
+        assert!(senior.finish()?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_leader_commit_is_never_blamed_on_the_only_running_job() -> Result<()> {
+        let (dir, room) = repository()?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        git(dir.path(), &["commit", "--allow-empty", "-qm", "leader"])?;
+        git(dir.path(), &["branch", "leader-branch"])?;
+        let blamed = intern.finish()?;
+        assert!(blamed.is_none(), "{}", blamed.unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_that_writes_alone_is_still_blamed() -> Result<()> {
+        let (dir, room) = repository()?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        fs::write(dir.path().join("lib.rs"), "")?;
+        fs::write(dir.path().join("deploy/settings"), "after")?;
+        let blamed = intern.finish()?.context("expected a violation")?;
+        assert!(blamed.contains("write outside the role's edit scope"));
+        assert!(blamed.contains("lib.rs") && blamed.contains("protected path changed"));
+        Ok(())
+    }
 }
