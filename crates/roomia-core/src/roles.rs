@@ -93,7 +93,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # rank = 0
 # can = ["edit"]
 # edit_scope = "deliverables"
-# shell = []
+# shell = ["git show *", "git diff *", "git log *", "git status *"]
 # dependencies = false
 # protected_paths = []
 # network = true
@@ -105,6 +105,9 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_effort = "medium"
 # max_tokens = 120000
 "#;
+
+/// Command patterns the intern preset may run: read-only git inspection, nothing else.
+const READ_ONLY_GIT: [&str; 4] = ["git show *", "git diff *", "git log *", "git status *"];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -155,7 +158,11 @@ impl Capabilities {
             } else {
                 EditScope::Workspace
             },
-            shell: if rank == 0 { vec![] } else { vec!["*".into()] },
+            shell: if rank == 0 {
+                READ_ONLY_GIT.iter().map(|item| item.to_string()).collect()
+            } else {
+                vec!["*".into()]
+            },
             dependencies: rank != 0,
             protected_paths: vec![],
             network: true,

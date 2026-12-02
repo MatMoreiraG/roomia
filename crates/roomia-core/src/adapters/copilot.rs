@@ -37,7 +37,7 @@ impl Adapter for Copilot {
             prompt,
             |config, role, session, prompt| {
                 let mut cmd = headless_cmd(config, room, session.resume.as_deref(), prompt);
-                if role.capabilities.shell.is_empty() {
+                if role.capabilities.shell != ["*"] {
                     cmd.args(["--deny-tool", "shell"]);
                 }
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {

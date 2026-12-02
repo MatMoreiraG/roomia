@@ -148,11 +148,13 @@ fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
     let permission = &mut config["permission"];
     if cap.shell != ["*"] {
         let mut bash = Map::from_iter([("*".into(), "deny".into())]);
-        bash.extend(
-            cap.shell
-                .iter()
-                .map(|pattern| (pattern.clone(), "allow".into())),
-        );
+        for pattern in &cap.shell {
+            // `git show *` also needs the bare `git show`, which the glob does not match.
+            if let Some(bare) = pattern.strip_suffix(" *") {
+                bash.insert(bare.into(), "allow".into());
+            }
+            bash.insert(pattern.clone(), "allow".into());
+        }
         permission["bash"] = Value::Object(bash);
     }
     if !cap.delegate {

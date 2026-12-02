@@ -612,7 +612,7 @@ pub(crate) fn call(
     }
     let report = report?;
     let after = Audit::capture(&role.protection)?;
-    let mut violation = before.violation(&after, &role, report.paths.as_ref());
+    let mut violation = before.violation(&after, &role, &report);
     if let Some(warning) = &report.warning
         && let Err(error) = result
     {

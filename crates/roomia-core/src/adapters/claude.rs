@@ -36,8 +36,13 @@ impl Claude {
         }
         if let Some(role) = role {
             let mut denied = vec![];
-            if role.capabilities.shell != ["*"] {
-                denied.push("Bash");
+            let shell = &role.capabilities.shell;
+            if *shell != ["*"] {
+                if shell.is_empty() {
+                    denied.push("Bash");
+                } else {
+                    cmd.args(["--allowedTools", &bash_rules(shell).join(",")]);
+                }
             }
             if !role.capabilities.delegate {
                 denied.extend(["Agent", "Task", "mcp__roomia__call_agent"]);
@@ -49,6 +54,17 @@ impl Claude {
         cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
         cmd
     }
+}
+
+/// Claude permission rules for shell patterns: `git show *` becomes `Bash(git show:*)`.
+fn bash_rules(patterns: &[String]) -> Vec<String> {
+    patterns
+        .iter()
+        .map(|pattern| match pattern.strip_suffix(" *") {
+            Some(prefix) => format!("Bash({prefix}:*)"),
+            None => format!("Bash({pattern})"),
+        })
+        .collect()
 }
 
 impl Adapter for Claude {

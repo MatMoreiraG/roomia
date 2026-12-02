@@ -112,13 +112,23 @@ Role policy clamps the call's hard timeout to `max_time`, rejects effort over `m
 `max_tokens` against provider-reported input plus output. Streams that report individual requests can be
 stopped when the reported budget is exceeded. Providers with end-of-call usage can report overages after
 the call has incurred them. `session_continue` controls whether a call can resume a provider session.
-OpenCode applies shell patterns from `shell`. Claude, Codex and agy disable their native shell tool
-when a role specifies a restricted list. `delegate` controls Roomia delegation, with additional native subagent controls
+`shell` holds command patterns; `intern` defaults to read-only git (`git show|diff|log|status *`), so a
+review can inspect history but not run checkout, reset, commit, push, config, apply or any other shell.
+OpenCode applies the patterns as bash permissions (`git show *` plus bare `git show`). Claude turns them
+into `--allowedTools "Bash(git show:*)"`; an empty list denies `Bash`. Claude's allow rules only limit
+Bash if the configured `args` do not bypass permissions, and `git diff --output=FILE` can still write a
+file (edit scope is not enforced for it; the sandbox is). Codex and agy cannot restrict commands, so
+Bash stays off for any role that is not `["*"]`, intern included. Copilot also denies its shell tool
+unless `shell` is `["*"]`, since it cannot restrict commands either. `delegate` controls Roomia delegation, with additional native subagent controls
 where supported. `room_writes` covers the board, minutes and backlog; Roomia itself still records jobs.
 
-Git and file checks separate hook and mount prevention from snapshot detection. Git commands in a
-violation describe ref restoration and conditional path recovery. If the pre-call file differed from
-Git’s index, recovery may require the leader's pre-call copy. Job JSON and cost rows carry the chosen
+Git commits are prevented by hooks and read-only mounts, not detected afterwards: HEAD and ref moves are
+never blamed on a job, because the leader commits while jobs run. Protected-file and edit-scope checks
+blame a job only for paths it changed as the sole active writer (all net changes for an exclusive
+call); changes made while another job ran, or by the leader, are left to the overlap warning. A
+protected file outside the workspace is blamed only if no other job overlapped. Violations describe
+conditional path recovery. If the pre-call file differed from Git’s index, recovery may require the
+leader's pre-call copy. Job JSON and cost rows carry the chosen
 role, including calls made by a detached runner. Claude’s text status line displays the role inline.
 
 ## Workspace locks
