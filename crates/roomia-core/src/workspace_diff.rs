@@ -217,7 +217,8 @@ const SCAN_LIMIT: usize = 20_000;
 /// `target` directories (next to a `Cargo.toml`) share a separate budget of `SCAN_LIMIT` entries.
 /// `visit` gets each `target` path once, with the newest non-future mtime among the first two levels.
 pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, SystemTime)) {
-    let mut pending = vec![dir.to_owned()];
+    // A trailing slash makes symlink_metadata follow a directory symlink.
+    let mut pending = vec![dir.components().as_path().to_owned()];
     let mut seen = 0;
     let mut target_budget = SCAN_LIMIT;
     let now = SystemTime::now();
@@ -249,10 +250,7 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
                 continue;
             }
             if metadata.is_dir() {
-                if entry.file_name() == "target"
-                    && fs::symlink_metadata(dir.join("Cargo.toml"))
-                        .is_ok_and(|metadata| metadata.is_file())
-                {
+                if entry.file_name() == "target" && dir.join("Cargo.toml").is_file() {
                     if let Some(newest) = target_mtime(&path, &mut target_budget, now) {
                         visit(&path, newest);
                     }
@@ -474,10 +472,29 @@ mod tests {
         scan(&root, &root, |path, _| seen.push(path.to_owned()));
         assert_eq!(seen, [source]);
         seen.clear();
-        scan(&root, &root.join("loop"), |path, _| {
-            seen.push(path.to_owned())
-        });
-        assert!(seen.is_empty(), "{seen:?}");
+        for name in ["loop", "loop/"] {
+            let link = root.join(name);
+            scan(&link, &link, |path, _| seen.push(path.to_owned()));
+            assert!(seen.is_empty(), "{name}: {seen:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn symlinked_cargo_manifest_still_marks_the_target_directory() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        let target = root.join("target");
+        fs::create_dir_all(&target)?;
+        fs::write(target.join("artifact"), "")?;
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(&manifest, "")?;
+        symlink(manifest, root.join("Cargo.toml"))?;
+        let mut seen = Vec::new();
+        scan(&root, &root, |path, _| seen.push(path.to_owned()));
+        assert_eq!(seen, [target]);
         Ok(())
     }
 

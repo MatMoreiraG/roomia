@@ -2494,6 +2494,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn runner_regression_failed_start_schedule_discards_the_job_and_lock() -> Result<()> {
+        use nix::{
+            errno::Errno,
+            sys::wait::{WaitPidFlag, waitpid},
+        };
+
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
@@ -2510,6 +2515,13 @@ mod tests {
                     == Some(nix::libc::ELOOP)
             }),
             "unexpected launch error: {error:#}"
+        );
+
+        // The runner may already have exited. Require that start reaped it, and
+        // restrict the check to this thread's children so parallel tests are unaffected.
+        assert_eq!(
+            waitpid(None, Some(WaitPidFlag::__WNOTHREAD)),
+            Err(Errno::ECHILD)
         );
 
         let leftovers = fs::read_dir(&jobs.0)?
