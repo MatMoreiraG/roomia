@@ -111,11 +111,8 @@ impl Attempt {
 
     fn estimate_warning(&self) -> Option<String> {
         let minutes = self.config.estimate?;
-        let (limit, kind) = if self.config.hard_timeout < self.config.timeout {
-            (self.config.hard_timeout, "hard")
-        } else {
-            (self.config.timeout, "idle")
-        };
+        // The idle timeout only counts silence; the hard cap bounds the whole call.
+        let (limit, kind) = (self.config.hard_timeout, "hard");
         (minutes * 60.0 > limit.as_secs_f64()).then(|| {
             format!(
                 "Estimate of {minutes}m exceeds the {} {kind} timeout of {}s.",

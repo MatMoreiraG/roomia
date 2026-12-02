@@ -114,6 +114,19 @@ mod tests {
     }
 
     #[test]
+    fn edit_state_accepts_a_bare_filename() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(".")?;
+        std::io::Write::write_all(&mut file, b"[]")?;
+        let bare = Path::new(file.path().file_name().unwrap());
+        edit_json(bare, |value: &mut Vec<u64>| {
+            value.push(42);
+            Ok(())
+        })?;
+        assert_eq!(read_json::<Vec<u64>>(file.path())?, vec![42]);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_state_inside_a_room_opened_through_a_symlink() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = crate::room::Room::init(dir.path().join("room"))?;

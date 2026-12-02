@@ -979,7 +979,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let queued = data(&mcp(
         "call_agent",
         json!({
-            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high", "estimate":2.5,
+            "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high", "estimate":90.0,
         }),
     )?);
     assert_eq!(queued["status"], "running");
@@ -987,7 +987,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         queued["warning"]
             .as_str()
             .unwrap()
-            .contains("exceeds the codex idle timeout of 60s")
+            .contains("exceeds the codex hard timeout of 3600s")
     );
     let id = queued["id"].as_str().unwrap();
     assert_eq!(id.len(), 5);
@@ -1000,7 +1000,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         state["progress"]["text"] == "Waiting for release"
     })?;
     assert_eq!(running["id"], id);
-    assert_eq!(running["estimate"], 2.5);
+    assert_eq!(running["estimate"], 90.0);
     assert_eq!(running["timeout_seconds"], 60.0);
     assert_eq!(running["hard_timeout_seconds"], 3600.0);
     assert_eq!(running["progress"]["events"], 2);
@@ -1314,6 +1314,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             .arg("--room")
             .arg(room.path())
             .arg("statusline")
+            // Other rooms register in the shared state dir; keep their jobs out of this output.
+            .env("XDG_STATE_HOME", dir.path().join("state"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
