@@ -16,7 +16,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    jobs::{JobSummary, Status, same_process},
+    jobs::{JobSummary, Status, runner_alive},
     state,
 };
 
@@ -41,8 +41,9 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    fn alive(self) -> bool {
-        self.pid != 0 && same_process(self.pid, self.birth)
+    /// Alive as a runner of job `id` in `room`, which also covers a pid this process cannot see.
+    fn alive(self, room: &Path, id: &str) -> bool {
+        self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, self.birth)
     }
 }
 
@@ -140,7 +141,7 @@ pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Resul
                 updated = updated.max(finished);
             }
         }
-        entry.jobs.retain(|_, process| process.alive());
+        entry.jobs.retain(|id, process| process.alive(room, id));
         let jobs = &entry.jobs;
         entry.seated.retain(|id, _| jobs.contains_key(id));
         entry.updated = Some(updated);
@@ -187,7 +188,10 @@ fn seated_in(dir: &Path, own: &Path, agent: &str) -> usize {
                 .iter()
                 .filter(|(id, seated)| {
                     seated.as_str() == agent
-                        && entry.jobs.get(*id).is_some_and(|process| process.alive())
+                        && entry
+                            .jobs
+                            .get(*id)
+                            .is_some_and(|process| process.alive(&entry.room, id))
                 })
                 .count()
         })
@@ -265,7 +269,10 @@ fn other_rooms_in(
                 && (entry
                     .updated
                     .is_some_and(|updated| now - updated <= recent(&entry.room))
-                    || entry.jobs.values().any(|process| process.alive()))
+                    || entry
+                        .jobs
+                        .iter()
+                        .any(|(id, process)| process.alive(&entry.room, id)))
                 && entry.room.join("jobs").is_dir()
         })
         .map(|entry| entry.room)
