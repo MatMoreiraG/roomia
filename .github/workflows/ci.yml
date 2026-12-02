@@ -8,13 +8,58 @@ on:
 
 jobs:
   check:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu
+            container: ""
+          - name: debian-stable
+            container: debian:stable
+          - name: fedora-latest
+            container: fedora:latest
+          - name: arch
+            container: archlinux:latest
+    env:
+      CARGO_TERM_COLOR: always
     steps:
+      # Containers need git, bubblewrap and a C toolchain before checkout and rustup.
+      - name: Install system packages (Debian)
+        if: matrix.name == 'debian-stable'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git bubblewrap curl ca-certificates build-essential
+      - name: Install system packages (Fedora)
+        if: matrix.name == 'fedora-latest'
+        run: dnf install -y git bubblewrap curl gcc make tar gzip
+      - name: Install system packages (Arch)
+        if: matrix.name == 'arch'
+        run: pacman -Syu --noconfirm git bubblewrap curl gcc make
+      - name: Install bubblewrap (Ubuntu)
+        if: matrix.name == 'ubuntu'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - uses: actions/checkout@v4
+      - name: Install Rust (containers)
+        if: matrix.name != 'ubuntu'
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.name == 'ubuntu'
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+        with:
+          key: ${{ matrix.name }}
+      - name: fmt
+        if: matrix.name == 'ubuntu'
+        run: cargo fmt --all --check
+      - name: clippy
+        if: matrix.name == 'ubuntu'
+        run: cargo clippy --all-targets -- -D warnings
+      # Tests that need unprivileged user namespaces probe bwrap and skip when blocked
+      # (Ubuntu 24.04 AppArmor, containers without the needed capabilities).
       - run: cargo test --all
