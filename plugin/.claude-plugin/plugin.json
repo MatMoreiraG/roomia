@@ -1,0 +1,6 @@
+{
+  "name": "roomia-jobs",
+  "version": "0.1.0",
+  "description": "Roomia room jobs in a pane beside the chat: agent icon, chair, task, elapsed/estimate bar, toast when a job ends",
+  "types": "./types/index.d.ts"
+}
