@@ -23,6 +23,7 @@ use crate::{
     adapters::{agy, claude, codex, opencode},
     call_policy::{DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     estimates::{Estimates, limit},
+    registry,
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
@@ -264,6 +265,15 @@ impl JobSummary {
             .max(0)
     }
 
+    /// Status line order: running, then queued (oldest first), then the most recently finished.
+    pub fn display_key(&self) -> (u8, Option<DateTime<Utc>>, std::cmp::Reverse<DateTime<Utc>>) {
+        (
+            self.status.display_order(),
+            (self.status == Status::Queued).then_some(self.started),
+            std::cmp::Reverse(self.finished.unwrap_or(self.started)),
+        )
+    }
+
     pub fn marker(&self) -> String {
         match (self.chair, self.status) {
             (_, Status::Queued) => "Q".into(),
@@ -380,13 +390,7 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
             Some(job)
         })
         .collect();
-    jobs.sort_unstable_by_key(|job| {
-        (
-            job.status.display_order(),
-            (job.status == Status::Queued).then_some(job.started),
-            std::cmp::Reverse(job.finished.unwrap_or(job.started)),
-        )
-    });
+    jobs.sort_unstable_by_key(JobSummary::display_key);
     jobs
 }
 
@@ -432,7 +436,13 @@ impl Jobs {
         atomic_write(
             &self.path(&job.id, "json")?,
             &serde_json::to_vec_pretty(job)?,
-        )
+        )?;
+        if let Some(room) = self.0.parent() {
+            // Best effort: the status lines of other rooms read this registry.
+            let event = registry::Event::new(&job.id, job.status, job.pid, job.birth, job.finished);
+            let _ = registry::record(room, &[event], Utc::now());
+        }
+        Ok(())
     }
 
     fn ids(&self) -> Result<Vec<String>> {

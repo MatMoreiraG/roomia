@@ -2806,8 +2806,6 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
         .args(["call", "codex", "big job"])
         .output()?;
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 401000 > 400000")
-    );
+    assert!(String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 401000 > 400000"));
     Ok(())
 }
