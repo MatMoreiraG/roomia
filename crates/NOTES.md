@@ -149,6 +149,8 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
 - `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
 - `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run in the workspace.
 
+- Prompts (capability `prompts`): `prompts/list` returns `lead` and `handoff`. `prompts/get lead` returns the same text as the initialize `instructions` (one constant in `mcp.rs`), so a raw CLI can load the playbook from the client's prompt picker. `prompts/get handoff {task?}` returns the instruction to call `gemini_handoff` with the task and show its message verbatim; it has no side effect and creates no job. An unknown prompt name or a non-string `task` gives JSON-RPC error -32602. The tool descriptions of `call_agent`, `route` and `job_result` each say in one line when to use it versus the others; the always-loaded instructions did not grow.
+
 Names are `codex`, `claude`, `agy`, `opencode` and `local`. Data is JSON inside MCP text content. Commands and errors are plain text.
 
 ### Claude Code
