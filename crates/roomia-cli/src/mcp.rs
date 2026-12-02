@@ -181,6 +181,7 @@ fn tools(room: &Room) -> Vec<Value> {
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": ["junior", "senior"]});
     let string = json!({"type": "string"});
+    let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
     let effort = json!({"type": "string", "enum": Effort::ALL.map(Effort::name)});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -200,7 +201,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
             &["task"],
         ),
         tool(
@@ -254,7 +255,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "route",
             "Rank eligible installed agents without calling them.",
-            json!({"task": string, "tier": tier}),
+            json!({"task": string, "tier": tier, "kind": kind}),
             &["task"],
         ),
         tool(
@@ -302,6 +303,11 @@ fn call_tool(
     let tier = || {
         args.get("tier")
             .map(|_| string("tier")?.parse::<Tier>())
+            .transpose()
+    };
+    let kind = || {
+        args.get("kind")
+            .map(|_| string("kind").map(str::to_owned))
             .transpose()
     };
     let job = || {
@@ -420,6 +426,7 @@ fn call_tool(
                     effort,
                     estimate,
                     tier: tier()?,
+                    kind: kind()?,
                     timeout,
                     background,
                     mcp: true,
@@ -494,6 +501,7 @@ fn call_tool(
             room,
             string("task")?,
             tier()?,
+            kind()?.as_deref(),
             &Settings::load(room.path())?,
         )?)?),
         "agent_manual" => manual::read(
