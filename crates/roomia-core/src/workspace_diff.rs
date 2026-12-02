@@ -14,6 +14,7 @@ pub(crate) type Paths = BTreeSet<Vec<u8>>;
 
 pub(crate) struct Changes {
     pub paths: Paths,
+    pub working: Paths,
     pub committed: Paths,
 }
 
@@ -115,7 +116,7 @@ impl WorkspaceDiff {
             .iter()
             .map(|(path, change)| (path, change))
             .collect::<BTreeMap<_, _>>();
-        let mut changed = before
+        let mut working = before
             .keys()
             .chain(after_files.keys())
             .filter(|path| before.get(*path) != after_files.get(*path))
@@ -160,13 +161,16 @@ impl WorkspaceDiff {
                         })
                         .map(<[u8]>::to_vec),
                 );
-                changed.extend(committed.iter().cloned());
-            } else if changed.is_empty() {
+                // Git status is relative to the captured HEAD (including staged changes).
+                // A clean path changed by this commit has no independent working-tree change.
+                working.retain(|path| !committed.contains(path) || after_files.contains_key(path));
+            } else if working.is_empty() {
                 return None;
             }
         }
         Some(Changes {
-            paths: changed,
+            paths: working.union(&committed).cloned().collect(),
+            working,
             committed,
         })
     }
@@ -218,6 +222,9 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
     let mut target_budget = SCAN_LIMIT;
     let now = SystemTime::now();
     while let Some(dir) = pending.pop() {
+        if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -235,11 +242,17 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
             {
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else {
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
+            if metadata.is_symlink() {
+                continue;
+            }
             if metadata.is_dir() {
-                if entry.file_name() == "target" && dir.join("Cargo.toml").is_file() {
+                if entry.file_name() == "target"
+                    && fs::symlink_metadata(dir.join("Cargo.toml"))
+                        .is_ok_and(|metadata| metadata.is_file())
+                {
                     if let Some(newest) = target_mtime(&path, &mut target_budget, now) {
                         visit(&path, newest);
                     }
@@ -263,6 +276,9 @@ fn target_mtime(target: &Path, budget: &mut usize, now: SystemTime) -> Option<Sy
             if *budget == 0 {
                 return newest;
             }
+            if !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir()) {
+                continue;
+            }
             let Ok(entries) = fs::read_dir(dir) else {
                 continue;
             };
@@ -271,12 +287,16 @@ fn target_mtime(target: &Path, budget: &mut usize, now: SystemTime) -> Option<Sy
                     return newest;
                 }
                 *budget -= 1;
-                let Ok(metadata) = entry.metadata() else {
+                let path = entry.path();
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
                     continue;
                 };
+                if metadata.is_symlink() {
+                    continue;
+                }
                 newest = newest.max(metadata.modified().ok().filter(|modified| *modified <= now));
                 if depth == 0 && metadata.is_dir() {
-                    next.push(entry.path());
+                    next.push(path);
                 }
             }
         }
@@ -435,6 +455,51 @@ mod tests {
         });
         seen.sort();
         assert_eq!(seen, ["Cargo.toml", "sub/target/plain.txt", "target"]);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_skips_symlink_entries_and_roots() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("root");
+        fs::create_dir(&root)?;
+        let source = root.join("source");
+        fs::write(&source, "")?;
+        symlink(&root, root.join("loop"))?;
+        symlink(&source, root.join("file-link"))?;
+        symlink(root.join("missing"), root.join("dangling"))?;
+        let mut seen = Vec::new();
+        scan(&root, &root, |path, _| seen.push(path.to_owned()));
+        assert_eq!(seen, [source]);
+        seen.clear();
+        scan(&root, &root.join("loop"), |path, _| {
+            seen.push(path.to_owned())
+        });
+        assert!(seen.is_empty(), "{seen:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_target_summary_ignores_symlinks() -> Result<()> {
+        use std::{os::unix::fs::symlink, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "")?;
+        let target = root.join("target");
+        fs::create_dir(&target)?;
+        let artifact = fs::File::create(target.join("artifact"))?;
+        artifact.set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        symlink(root, target.join("loop"))?;
+        let mut summary = None;
+        scan(root, root, |path, modified| {
+            if path == target {
+                summary = Some(modified);
+            }
+        });
+        assert_eq!(summary, Some(artifact.metadata()?.modified()?));
         Ok(())
     }
 

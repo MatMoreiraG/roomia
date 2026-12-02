@@ -126,10 +126,13 @@ set the external diff helper to `/bin/false`. [Claude Code permissions](https://
 `room_writes` covers the board, minutes and backlog. Roomia itself still records jobs.
 
 Hooks and read-only mounts enforce commit restrictions. Between-HEAD changes count as workspace
-changes for retry decisions, but the edit-scope and protected-file audits exclude those paths from
-job blame. Protected-file hashes can establish a violation for a lone writer even if Git ignores
-the path or it lies outside the workspace. When calls overlap, the audit needs workspace evidence
-that attributes a protected path to the job. Violations describe conditional path recovery. If the
+changes for retry decisions. The edit-scope and protected-file audits use Git status against the
+captured HEAD so a leader commit can coexist with a dirty write on the same path. For roles that
+can commit, the audits also check net committed changes observed while the call was the sole
+active job. A leader commit during such a call can be attributed to the role. Protected-file
+hashes can establish a violation for a lone writer even if Git ignores the path or it lies outside
+the workspace. When calls overlap, the audit needs workspace evidence that attributes a protected
+path to the job. Violations describe conditional path recovery. If the
 pre-call file differed from Git’s index, recovery may require the leader's pre-call copy. Job JSON
 and cost rows carry the chosen role, including calls made by a detached runner. Claude’s text status
 line displays the role inline.
@@ -234,17 +237,29 @@ To cap an agent over all rooms, add a `[chairs]` table to `~/.config/roomia/conf
 
 On Linux, use `roomia call codex "Review the board" --background` or pass `background: true` to MCP
 `call_agent`. The runner survives MCP server exit and the reply gives the chair when seated or
-`"chair": null` while queued. Cancel a standing job by ID to remove it from the queue.
+`"chair": null` while queued. Cancel a standing job by ID to remove it from the queue. If cancellation
+wins before a seated runner loads its plan, the runner releases the chair as soon as it reads the
+cancellation. When initial scheduling fails, Roomia stops the background runner and removes the job
+record and runner lock file. A synchronous job also removes its record and lock file on scheduling failure.
 
-A running or queued job counts as stale (`failed`, "runner exited without recording a result") when its runner is dead. The pid and start time alone are not proof: a caller in another pid namespace (an agent in a sandbox running `roomia jobs`, `job wait` or `job result` on its own job) cannot see the runner's pid, and used to fail a live job and save that. Each Linux background runner holds an open-file-description lock on `jobs/<id>.run` for its whole life. A job is alive if its PID matches or a non-blocking query finds the lock. The query leaves the runner’s lock slot free at startup. A lock file that exists but is unlocked counts as alive for 5 s after creation. The room registry and the status line use the same check. Older empty lock files retain their original liveness check. Jobs without a lock file use the PID check.
+A running or queued job counts as stale (`failed`, "runner exited without recording a result") when its
+runner is dead. On Linux, synchronous calls and background runners hold an open-file-description lock
+on `jobs/<id>.run`. Synchronous calls take the lock before publishing their job record and hold it
+through completion. A match on both PID and process start time verifies a runner. When PID identity
+cannot be verified, for example across PID namespaces or with restricted `/proc` access, the lock
+determines liveness. Observers query it without taking it. An unlocked file allows up to five seconds
+for the runner to start, and older empty lock files still support the original `flock` check. The room
+registry and status line use the same checks. Older Linux jobs without a lock file need a verified
+PID and start time. Other platforms use PID liveness for synchronous jobs.
 
 Set `mode`, `timeout`, and `hard_timeout` under `[calls]` in `room.toml` or under an agent such as `[codex]` in `routing.toml`. The default mode is `"sync"`. Output resets the idle `timeout`, which defaults to `"10m"` and can be overridden with `--timeout` or MCP `timeout`. The `hard_timeout` defaults to `"60m"` and still applies while the CLI is producing output. The estimate sets the status line color, and the call reply warns when it exceeds either timeout. When the CLI reports a session ID before a timeout, the job keeps it for `--continue`.
 
 Every 2 s, the idle poller compares paths and their modification times in the workspace and the
 room's deliverables. A changed timestamp, added file or removed file resets the idle timer. The
-scan skips `.git`, `node_modules`, room bookkeeping and symlinks and visits at most 20,000 entries
-per root. Cargo `target` summaries use a separate 20,000-entry budget per scan. Each summary takes
-the newest non-future mtime from the first two levels, so silent builds can still register activity.
+scan skips `.git`, `node_modules`, room bookkeeping and symlinks, including symlinked scan roots.
+It visits at most 20,000 entries per root. Cargo `target` summaries skip symlinks and use a
+separate 20,000-entry budget per scan. Each summary takes the newest non-future mtime from the
+first two levels, so silent builds can still register activity.
 When a job fails by idle timeout or by a role's hard token cap, the failure text lists up to 10 files
 from the workspace tracking report and deliverables modified since the job started (`activity.rs`).
 
@@ -285,6 +300,10 @@ In the 2026-12-01 test, `opencode/deepseek-v4.1-flash-free` recalled a word acro
 Headless Linux calls default to `/usr/bin/bwrap` with working user namespaces. The host is read-only. Device, process and temp filesystems are private and network access stays on. The workspace, room and standard OpenCode data, cache, state and existing config directories are writable. Setup creates missing data, cache and state dirs and a default routing file for older rooms. It rejects symlinks in these paths. Custom XDG locations outside the mounts stay read-only. The role determines writable paths; room and routing configs, external approval state and existing protected paths are read-only. Under `[sandbox]` in `room.toml`, `home = "hide-secrets"` (the default) masks common credential paths and any extra paths listed in `hide`. Extra paths can be absolute, home-relative, or start with `~/`. OpenCode’s own directories stay visible. `"private"` mounts an empty home and binds back the room, workspace, and OpenCode directories. Use a separate project directory when HOME itself is the workspace. `"real"` keeps the ordinary home visible. The rest of the read-only host remains readable, and inherited environment variables and network access remain available.
 
 Set `sandbox` in an agent routing table in a trusted room to `"off"`, `"best-effort"` (fallback on setup failure) or `"required"` (the default). The native Claude, Codex and agy wrappers keep their own tool sandboxes and bind role-protected paths and Git metadata as needed. OpenCode also applies role tool rules and limits access to external directories through `OPENCODE_CONFIG_CONTENT`. `roomia open opencode` is interactive.
+
+Headless configuration preserves permission objects and converts a string `permission` into a
+wildcard rule before applying role restrictions. Other non-object permission values are replaced
+with an empty object before the restrictions are applied.
 
 ## Copilot
 

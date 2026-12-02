@@ -110,6 +110,7 @@ impl Workspace {
                     finished: false,
                     overlapped,
                     own: Paths::new(),
+                    own_commits: Paths::new(),
                     ambiguous: BTreeMap::new(),
                 });
                 Ok((key, Some(snapshot)))
@@ -185,6 +186,8 @@ struct Participant {
     #[serde(default)]
     overlapped: bool,
     own: Paths,
+    #[serde(default, skip_serializing_if = "Paths::is_empty")]
+    own_commits: Paths,
     #[serde(default)]
     ambiguous: BTreeMap<String, Paths>,
 }
@@ -227,13 +230,14 @@ impl Ledger {
         if let [only] = self.calls.as_mut_slice()
             && pending.is_empty()
         {
-            only.own.retain(|path| !changes.committed.contains(path));
-            only.own
-                .extend(paths.difference(&changes.committed).cloned());
+            only.own.extend(changes.working);
+            only.own_commits.extend(changes.committed);
             return;
         }
         for (index, call) in self.calls.iter_mut().enumerate() {
             call.own.retain(|path| !paths.contains(path));
+            call.own_commits
+                .retain(|path| !changes.committed.contains(path));
             let peers = participants
                 .iter()
                 .enumerate()
@@ -259,12 +263,13 @@ pub(crate) struct Report {
     pub unchanged: bool,
     pub changes: Option<String>,
     pub warning: Option<String>,
-    /// Paths this call alone can be blamed for: its net changes when it had the workspace to
-    /// itself, otherwise only those made while it was the sole active writer. `None` when the
-    /// workspace could not be compared.
+    /// Net working-tree and index changes observed while this call was the sole active writer.
+    /// `None` when the workspace could not be compared.
     pub blame: Option<Paths>,
-    /// Between-HEAD changes have no reliable job attribution.
+    /// Between-HEAD changes observed during the call.
     pub committed: Paths,
+    /// Between-HEAD paths observed changing while this was the only active job.
+    pub commit_blame: Paths,
     /// Another job ran, or may have run, while this one did, so a change that cannot be placed in
     /// the workspace (for example in a room outside it) has no sure author.
     pub overlapped: bool,
@@ -283,13 +288,8 @@ impl Call<'_> {
             let unchanged = change
                 .as_ref()
                 .is_some_and(|change| change.paths.is_empty());
-            let blame = change.as_ref().map(|change| {
-                change
-                    .paths
-                    .difference(&change.committed)
-                    .cloned()
-                    .collect::<Paths>()
-            });
+            let blame = change.as_ref().map(|change| change.working.clone());
+            let committed = change.map(|change| change.committed).unwrap_or_default();
             return Ok(Report {
                 unchanged,
                 changes: blame
@@ -298,7 +298,8 @@ impl Call<'_> {
                     .map(workspace_diff::display),
                 warning: None,
                 blame,
-                committed: change.map(|change| change.committed).unwrap_or_default(),
+                commit_blame: committed.clone(),
+                committed,
                 overlapped: false,
             });
         }
@@ -322,14 +323,10 @@ impl Call<'_> {
             };
             let current = ledger.calls.remove(index);
             let paths = change.as_ref().map(|change| &change.paths);
-            let own = change.as_ref().map(|change| {
-                current
-                    .own
-                    .intersection(&change.paths)
-                    .filter(|path| !change.committed.contains(*path))
-                    .cloned()
-                    .collect::<Paths>()
-            });
+            let own = change.as_ref().map(|change| intersection(&current.own, &change.working));
+            let commit_blame = change.as_ref().map(|change| {
+                intersection(&current.own_commits, &change.committed)
+            }).unwrap_or_default();
             let overlapped = current.overlapped
                 || !ledger.calls.is_empty()
                 || !ledger.pending.is_empty()
@@ -351,6 +348,7 @@ impl Call<'_> {
                 warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
                 blame: own,
                 committed: change.map(|change| change.committed).unwrap_or_default(),
+                commit_blame,
                 overlapped,
             })
         })
