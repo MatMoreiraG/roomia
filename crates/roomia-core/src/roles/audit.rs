@@ -256,17 +256,18 @@ impl Audit {
             if self.files.get(path) == after.files.get(path) {
                 continue;
             }
-            // Blame a protected file only if no one else can explain the change: inside the
-            // workspace it must be among the paths this job changed on its own; elsewhere the job
-            // must not have overlapped another one.
+            // Git status can omit protected files, so the audit hashes are enough evidence
+            // during a solo call, except for paths changed by a commit.
             let relative = path.strip_prefix(&role.protection.workspace).ok();
-            let blamed = match (relative, &report.blame) {
-                (Some(relative), Some(blame)) => {
-                    use std::os::unix::ffi::OsStrExt;
-                    blame.contains(relative.as_os_str().as_bytes())
-                }
-                _ => !report.overlapped,
-            };
+            let blamed = relative.map_or(!report.overlapped, |relative| {
+                let bytes = relative.as_os_str().as_encoded_bytes();
+                !report.committed.contains(bytes)
+                    && (!report.overlapped
+                        || report
+                            .blame
+                            .as_ref()
+                            .is_some_and(|blame| blame.contains(bytes)))
+            });
             if !blamed {
                 continue;
             }
@@ -345,11 +346,24 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
             fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
         }
     }
-    let count = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|count| *count < u32::MAX)
-        .unwrap_or_default();
+    let (hook_index, count) = if role.capabilities.unrestricted_shell() {
+        let inherited = std::env::var("GIT_CONFIG_COUNT")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .filter(|count| *count < u32::MAX)
+            .unwrap_or_default();
+        (inherited, inherited + 1)
+    } else {
+        cmd.env("GIT_EXTERNAL_DIFF", "/bin/false")
+            .env("GIT_PAGER", "")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env_remove("GIT_CONFIG_PARAMETERS")
+            .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_1", "false");
+        (0, 2)
+    };
     let can = role
         .capabilities
         .can
@@ -375,9 +389,9 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
                 "0"
             },
         )
-        .env("GIT_CONFIG_COUNT", (count + 1).to_string())
-        .env(format!("GIT_CONFIG_KEY_{count}"), "core.hooksPath")
-        .env(format!("GIT_CONFIG_VALUE_{count}"), &directory);
+        .env("GIT_CONFIG_COUNT", count.to_string())
+        .env(format!("GIT_CONFIG_KEY_{hook_index}"), "core.hooksPath")
+        .env(format!("GIT_CONFIG_VALUE_{hook_index}"), &directory);
     if !role.capabilities.can.contains(&Action::Push) {
         for key in [
             "SSH_AUTH_SOCK",
@@ -474,12 +488,60 @@ mod tests {
     #[test]
     fn a_leader_commit_is_never_blamed_on_the_only_running_job() -> Result<()> {
         let (dir, room) = repository()?;
+        for (access, name) in [(Access::Shared, "shared"), (Access::Exclusive, "exclusive")] {
+            let workspace = Workspace::lock(&room, access)?;
+            let intern = Job::start(&room, &workspace, name, 0)?;
+            fs::write(dir.path().join("deliverables/report.md"), name)?;
+            fs::write(dir.path().join("deploy/settings"), name)?;
+            git(
+                dir.path(),
+                &["commit", "-qm", "leader", "--", "deploy/settings"],
+            )?;
+            git(dir.path(), &["branch", name])?;
+            let blamed = intern.finish()?;
+            assert!(blamed.is_none(), "{}", blamed.unwrap());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_lone_writer_is_blamed_for_new_protected_files_ignored_by_git() -> Result<()> {
+        let (dir, room) = repository()?;
+        fs::write(dir.path().join(".git/info/exclude"), "deliverables/\n")?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
         let intern = Job::start(&room, &workspace, "intern", 0)?;
-        git(dir.path(), &["commit", "--allow-empty", "-qm", "leader"])?;
-        git(dir.path(), &["branch", "leader-branch"])?;
+        fs::write(dir.path().join("deliverables/Cargo.toml"), "[workspace]\n")?;
+        let blamed = intern.finish()?.context("expected a violation")?;
+        assert!(blamed.contains("protected path changed") && blamed.contains("Cargo.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn both_sides_of_a_committed_rename_are_exempt_from_the_audit() -> Result<()> {
+        let (dir, room) = repository()?;
+        git(dir.path(), &["config", "diff.renames", "true"])?;
+        let workspace = Workspace::lock(&room, Access::Exclusive)?;
+        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        git(
+            dir.path(),
+            &["mv", "deploy/settings", "deliverables/settings"],
+        )?;
+        git(dir.path(), &["commit", "-qm", "rename"])?;
         let blamed = intern.finish()?;
         assert!(blamed.is_none(), "{}", blamed.unwrap());
+        Ok(())
+    }
+
+    #[test]
+    fn a_peer_that_finishes_first_keeps_ignored_protected_changes_ambiguous() -> Result<()> {
+        let (dir, room) = repository()?;
+        fs::write(dir.path().join(".git/info/exclude"), "deliverables/\n")?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        fs::write(dir.path().join("deliverables/Cargo.toml"), "[workspace]\n")?;
+        assert!(senior.finish()?.is_none());
+        assert!(intern.finish()?.is_none());
         Ok(())
     }
 

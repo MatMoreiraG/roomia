@@ -93,7 +93,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # rank = 0
 # can = ["edit"]
 # edit_scope = "deliverables"
-# shell = ["git show *", "git diff *", "git log *", "git status *"]
+# shell = ["git --no-pager show --no-ext-diff --no-textconv", "git --no-pager diff --no-ext-diff --no-textconv", "git --no-pager log --no-ext-diff --no-textconv", "git --no-pager status"]
 # dependencies = false
 # protected_paths = []
 # network = true
@@ -106,8 +106,14 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # max_tokens = 120000
 "#;
 
-/// Command patterns the intern preset may run: read-only git inspection, nothing else.
-const READ_ONLY_GIT: [&str; 4] = ["git show *", "git diff *", "git log *", "git status *"];
+/// The intern's Git policy uses literal commands. Each adapter must enforce the allowlist
+/// or disable its shell tool.
+const READ_ONLY_GIT: [&str; 4] = [
+    "git --no-pager show --no-ext-diff --no-textconv",
+    "git --no-pager diff --no-ext-diff --no-textconv",
+    "git --no-pager log --no-ext-diff --no-textconv",
+    "git --no-pager status",
+];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -187,6 +193,10 @@ impl Capabilities {
         } else {
             EditScope::ReadOnly
         }
+    }
+
+    pub(crate) fn unrestricted_shell(&self) -> bool {
+        self.shell == ["*"]
     }
 
     fn token_cap(&self) -> u64 {

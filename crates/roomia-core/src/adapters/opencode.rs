@@ -79,6 +79,10 @@ pub(super) fn call(
                 .unwrap_or("{}");
             let content = role_config(content, role);
             cmd.env("OPENCODE_CONFIG_CONTENT", content);
+            if !role.capabilities.unrestricted_shell() {
+                cmd.env_remove("OPENCODE_PERMISSION");
+                cmd.env("SHELL", "/bin/false");
+            }
             let cmd =
                 adapter::role_command(cmd, agent, config, room, role, || state_dirs(&config.home))?;
             let mut steps = Steps::default();
@@ -145,18 +149,16 @@ fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
     use serde_json::json;
     let cap = &role.capabilities;
     let mut config: Value = serde_json::from_str(content).expect("valid OpenCode configuration");
-    let permission = &mut config["permission"];
-    if cap.shell != ["*"] {
-        let mut bash = Map::from_iter([("*".into(), "deny".into())]);
-        for pattern in &cap.shell {
-            // `git show *` also needs the bare `git show`, which the glob does not match.
-            if let Some(bare) = pattern.strip_suffix(" *") {
-                bash.insert(bare.into(), "allow".into());
-            }
-            bash.insert(pattern.clone(), "allow".into());
+    if !cap.unrestricted_shell() {
+        // The shell matcher operates on scanner-produced text, so it cannot enforce an argv
+        // allowlist. Disable the interpreter as well as the tool for configured agent overrides.
+        config["shell"] = "/bin/false".into();
+        if let Some(rules) = config.get_mut("permissions").and_then(Value::as_array_mut) {
+            rules.push(json!({"action": "shell", "resource": "*", "effect": "deny"}));
         }
-        permission["bash"] = Value::Object(bash);
+        config["permission"]["bash"] = "deny".into();
     }
+    let permission = &mut config["permission"];
     if !cap.delegate {
         permission["task"] = "deny".into();
     }
@@ -392,6 +394,41 @@ impl Steps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_roles_deny_shell_in_both_permission_formats() -> Result<()> {
+        use crate::roles::{Assignment, Policy};
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let role = Policy::load(&room)?.resolve(
+            &room,
+            "opencode",
+            "opencode",
+            &Assignment::default(),
+            Some("intern"),
+            |_| Ok(None),
+        )?;
+        let content = restricted_config(
+            Some(
+                r#"{"permission":{"bash":"allow"},"permissions":[{"action":"shell","resource":"*","effect":"allow"}]}"#,
+            ),
+            None,
+        );
+        let config: Value = serde_json::from_str(&role_config(&content, &role))?;
+        assert_eq!(config["permission"]["bash"], "deny");
+        assert_eq!(config["shell"], "/bin/false");
+        assert_eq!(
+            config["permissions"]
+                .as_array()
+                .and_then(|rules| rules.last()),
+            Some(&serde_json::json!({"action": "shell", "resource": "*", "effect": "deny"}))
+        );
+        let legacy: Value =
+            serde_json::from_str(&role_config(&restricted_config(None, None), &role))?;
+        assert_eq!(legacy["permission"]["bash"], "deny");
+        assert!(legacy.get("permissions").is_none());
+        Ok(())
+    }
 
     #[test]
     fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {

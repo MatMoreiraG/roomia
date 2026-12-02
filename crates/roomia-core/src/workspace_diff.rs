@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) type Paths = BTreeSet<Vec<u8>>;
 
+pub(crate) struct Changes {
+    pub paths: Paths,
+    pub committed: Paths,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Change {
     status: [u8; 2],
@@ -99,7 +104,7 @@ impl WorkspaceDiff {
         ))
     }
 
-    pub(crate) fn changes(&self, after: &Self, workspace: &Path) -> Option<Paths> {
+    pub(crate) fn changes(&self, after: &Self, workspace: &Path) -> Option<Changes> {
         let before = self
             .files
             .iter()
@@ -116,6 +121,7 @@ impl WorkspaceDiff {
             .filter(|path| before.get(*path) != after_files.get(*path))
             .map(|path| (*path).clone())
             .collect::<Paths>();
+        let mut committed = Paths::new();
         if self.head != after.head {
             let mut command = git(workspace);
             if let (Some(before), Some(after)) = (&self.head, &after.head) {
@@ -123,6 +129,7 @@ impl WorkspaceDiff {
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
+                    "--no-renames",
                     "--name-only",
                     "--relative",
                     "-z",
@@ -144,7 +151,7 @@ impl WorkspaceDiff {
             }
             // Keep paths seen in the filesystem if the repository or an object disappeared.
             if let Some(output) = output(&mut command) {
-                changed.extend(
+                committed.extend(
                     output
                         .split(|byte| *byte == 0)
                         .filter(|path| {
@@ -153,11 +160,15 @@ impl WorkspaceDiff {
                         })
                         .map(<[u8]>::to_vec),
                 );
+                changed.extend(committed.iter().cloned());
             } else if changed.is_empty() {
                 return None;
             }
         }
-        Some(changed)
+        Some(Changes {
+            paths: changed,
+            committed,
+        })
     }
 }
 
@@ -198,13 +209,14 @@ fn walk(
 const SCAN_LIMIT: usize = 20_000;
 
 /// Calls `visit` with every file under `dir` and its modification time. Skips `.git`,
-/// `node_modules`, room bookkeeping and symlinks, and gives up after `SCAN_LIMIT` entries. A cargo
-/// `target` directory (next to a `Cargo.toml`) is not entered: `visit` gets the `target` path once,
-/// with the newest mtime of its entries and of their direct children (profile directories such as
-/// `debug/deps`), which is enough to see a silent build at work.
+/// `node_modules`, room bookkeeping and symlinks, and gives up after `SCAN_LIMIT` entries. Cargo
+/// `target` directories (next to a `Cargo.toml`) share a separate budget of `SCAN_LIMIT` entries.
+/// `visit` gets each `target` path once, with the newest non-future mtime among the first two levels.
 pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, SystemTime)) {
     let mut pending = vec![dir.to_owned()];
     let mut seen = 0;
+    let mut target_budget = SCAN_LIMIT;
+    let now = SystemTime::now();
     while let Some(dir) = pending.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -228,7 +240,7 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
             };
             if metadata.is_dir() {
                 if entry.file_name() == "target" && dir.join("Cargo.toml").is_file() {
-                    if let Some(newest) = target_mtime(&path, &mut seen) {
+                    if let Some(newest) = target_mtime(&path, &mut target_budget, now) {
                         visit(&path, newest);
                     }
                     continue;
@@ -242,24 +254,27 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
 }
 
 /// Newest mtime among the entries of a cargo `target` directory and their direct children.
-fn target_mtime(target: &Path, seen: &mut usize) -> Option<SystemTime> {
+fn target_mtime(target: &Path, budget: &mut usize, now: SystemTime) -> Option<SystemTime> {
     let mut newest = None;
     let mut top = vec![target.to_owned()];
     for depth in 0..2 {
         let mut next = Vec::new();
         for dir in top {
+            if *budget == 0 {
+                return newest;
+            }
             let Ok(entries) = fs::read_dir(dir) else {
                 continue;
             };
             for entry in entries.flatten() {
-                *seen += 1;
-                if *seen > SCAN_LIMIT {
+                if *budget == 0 {
                     return newest;
                 }
+                *budget -= 1;
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
-                newest = newest.max(metadata.modified().ok());
+                newest = newest.max(metadata.modified().ok().filter(|modified| *modified <= now));
                 if depth == 0 && metadata.is_dir() {
                     next.push(entry.path());
                 }
@@ -378,10 +393,9 @@ mod tests {
         })?;
         assert_ne!(after.head, before.head);
         assert!(after.files.is_empty());
-        assert_eq!(
-            before.changes(&after, &root),
-            Some(Paths::from([b"tracked.txt".to_vec()]))
-        );
+        let changes = before.changes(&after, &root).unwrap();
+        assert_eq!(changes.paths, Paths::from([b"tracked.txt".to_vec()]));
+        assert_eq!(changes.committed, changes.paths);
         Ok(())
     }
 
@@ -398,6 +412,7 @@ mod tests {
             before
                 .changes(&after, &root)
                 .unwrap()
+                .paths
                 .contains(b"new.txt".as_slice())
         );
         Ok(())
@@ -420,6 +435,25 @@ mod tests {
         });
         seen.sort();
         assert_eq!(seen, ["Cargo.toml", "sub/target/plain.txt", "target"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_target_cannot_exhaust_the_workspace_scan_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "")?;
+        fs::create_dir_all(root.join("target/debug"))?;
+        for n in 0..SCAN_LIMIT {
+            fs::File::create(root.join("target/debug").join(n.to_string()))?;
+        }
+        fs::create_dir(root.join("src"))?;
+        let source = root.join("src/lib.rs");
+        fs::write(&source, "")?;
+        let mut seen = Vec::new();
+        scan(root, root, |path, _| seen.push(path.to_owned()));
+        assert!(seen.contains(&root.join("target")));
+        assert!(seen.contains(&source));
         Ok(())
     }
 
