@@ -70,8 +70,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # chairs = false
 # max_time = "60m"
 # max_effort = "max"
-# max_tokens = 1000000  # warning threshold
-# hard_max_tokens = 20000000
+# max_tokens = 300000  # warning threshold, in new input + output + a tenth of cache reads
+# hard_max_tokens = 3000000
 # [roles.junior]
 # enabled = true
 # rank = 1
@@ -87,7 +87,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # chairs = false
 # max_time = "60m"
 # max_effort = "max"
-# max_tokens = 1000000
+# max_tokens = 300000
 # [roles.intern]
 # enabled = true
 # rank = 0
@@ -169,8 +169,8 @@ impl Capabilities {
             } else {
                 Effort::Max
             },
-            max_tokens: if rank == 0 { 120_000 } else { 1_000_000 },
-            hard_max_tokens: (rank >= 1).then_some(20_000_000),
+            max_tokens: if rank == 0 { 120_000 } else { 300_000 },
+            hard_max_tokens: (rank >= 1).then_some(3_000_000),
         }
     }
 
@@ -336,9 +336,19 @@ pub(crate) struct Resolved {
     pub protection: Protection,
 }
 
+/// Tokens counted against the role caps: new input plus output, with cache reads at a tenth.
+/// Cache reads are about 97% of what agents report and cost little, so counting them in full
+/// stopped good jobs that had done little new work.
+pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
+    let fresh = usage.input_tokens.saturating_sub(usage.cached_tokens);
+    fresh
+        .saturating_add(usage.cached_tokens / 10)
+        .saturating_add(usage.output_tokens)
+}
+
 impl Resolved {
     pub(crate) fn check_usage(&self, usage: crate::adapter::Usage) -> Result<()> {
-        let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        let tokens = weighted_tokens(usage);
         let cap = self.capabilities.token_cap();
         ensure!(
             tokens <= cap,
@@ -349,7 +359,7 @@ impl Resolved {
     }
 
     pub(crate) fn usage_warning(&self, usage: crate::adapter::Usage) -> Option<String> {
-        let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+        let tokens = weighted_tokens(usage);
         let threshold = self.capabilities.max_tokens;
         (tokens > threshold).then(|| {
             format!(
@@ -665,4 +675,30 @@ pub fn approve(room_path: Option<&Path>, id: &str) -> Result<Value> {
         decision.answer = Some(true);
         Ok(json!({"agent": decision.agent, "role": decision.role, "approved": true}))
     })
+}
+
+#[cfg(test)]
+mod weighted_tests {
+    use super::weighted_tokens;
+    use crate::adapter::Usage;
+
+    #[test]
+    fn cache_reads_count_a_tenth_and_fresh_input_counts_in_full() {
+        let usage = Usage {
+            input_tokens: 1_000_000,
+            cached_tokens: 960_000,
+            output_tokens: 4_000,
+        };
+        assert_eq!(weighted_tokens(usage), 40_000 + 96_000 + 4_000);
+    }
+
+    #[test]
+    fn cached_above_input_does_not_underflow() {
+        let usage = Usage {
+            input_tokens: 10,
+            cached_tokens: 50,
+            output_tokens: 1,
+        };
+        assert_eq!(weighted_tokens(usage), 6);
+    }
 }
