@@ -1,8 +1,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File},
     io,
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -91,6 +92,14 @@ impl Protection {
                 wildmatch::Mode::NO_MATCH_SLASH_LITERAL,
             )
         })
+    }
+
+    fn protects_workspace_path(&self, path: &Path) -> bool {
+        self.fixed.iter().any(|fixed| path.starts_with(fixed))
+            || path
+                .ancestors()
+                .take_while(|ancestor| *ancestor != self.workspace)
+                .any(|ancestor| self.matches(ancestor))
     }
 
     fn visit(&self, dir: &Path, all: bool, found: &mut BTreeSet<PathBuf>) -> Result<()> {
@@ -220,9 +229,8 @@ fn git_output<'a>(
     }
 }
 
-/// Snapshot of the protected files. Git refs and HEAD are deliberately not compared: the
-/// leader commits while jobs run and nothing in the repository tells its commits from an agent's,
-/// so a ref move can never be blamed on a job. Hooks and read-only mounts prevent agent commits.
+/// Snapshot of the protected files. The workspace report supplies path changes from Git.
+/// A ref move alone cannot establish a policy violation because the leader may commit during calls.
 pub(crate) struct Audit {
     files: BTreeMap<PathBuf, (u32, String)>,
 }
@@ -241,6 +249,24 @@ impl Audit {
         report: &crate::workspace::Report,
     ) -> Option<String> {
         let capabilities = &role.capabilities;
+        let commits = capabilities
+            .can
+            .contains(&Action::Commit)
+            .then_some(&report.commit_blame);
+        let workspace_path =
+            |bytes: &[u8]| role.protection.workspace.join(OsStr::from_bytes(bytes));
+        let dirty_on_committed_paths = report
+            .blame
+            .iter()
+            .flatten()
+            .filter(|path| report.committed.contains(*path));
+        let protected_git_changes = commits
+            .into_iter()
+            .flatten()
+            .chain(dirty_on_committed_paths)
+            .map(|bytes| workspace_path(bytes))
+            .filter(|path| role.protection.protects_workspace_path(path))
+            .collect::<BTreeSet<_>>();
         let git = format!(
             "git -C {}",
             shell_quote(&role.protection.workspace.to_string_lossy())
@@ -251,28 +277,27 @@ impl Audit {
             .files
             .keys()
             .chain(after.files.keys())
+            .chain(&protected_git_changes)
             .collect::<BTreeSet<_>>()
         {
-            if self.files.get(path) == after.files.get(path) {
-                continue;
-            }
-            // Git status can omit protected files, so the audit hashes are enough evidence
-            // during a solo call, except for paths changed by a commit.
+            let hashes_changed = self.files.get(path) != after.files.get(path);
             let relative = path.strip_prefix(&role.protection.workspace).ok();
-            let blamed = relative.map_or(!report.overlapped, |relative| {
-                let bytes = relative.as_os_str().as_encoded_bytes();
-                !report.committed.contains(bytes)
-                    && (!report.overlapped
-                        || report
-                            .blame
-                            .as_ref()
-                            .is_some_and(|blame| blame.contains(bytes)))
-            });
-            if !blamed {
+            // Git status can omit protected files. For a lone writer, the hashes suffice
+            // unless a commit explains the change and there is no attributed dirty write.
+            let blamed_write = hashes_changed
+                && relative.map_or(!report.overlapped, |relative| {
+                    let bytes = relative.as_os_str().as_bytes();
+                    report
+                        .blame
+                        .as_ref()
+                        .is_some_and(|blame| blame.contains(bytes))
+                        || (!report.overlapped && !report.committed.contains(bytes))
+                });
+            if !blamed_write && !protected_git_changes.contains(path) {
                 continue;
             }
             changes.push(format!("protected path changed: {}", path.display()));
-            if let Some(relative) = relative {
+            if blamed_write && let Some(relative) = relative {
                 let relative = shell_quote(&relative.to_string_lossy());
                 if self.files.contains_key(path) {
                     undo.push(format!("{git} --literal-pathspecs restore --worktree -- {relative} (if the index has the original; otherwise restore from your pre-call copy)"));
@@ -284,16 +309,16 @@ impl Audit {
             }
         }
         let scope = capabilities.scope();
-        if scope != EditScope::Workspace
-            && let Some(paths) = &report.blame
-        {
+        if scope != EditScope::Workspace {
             let deliveries = role.protection.delivery_dirs();
+            let paths = report
+                .blame
+                .iter()
+                .flatten()
+                .chain(commits.into_iter().flatten())
+                .collect::<BTreeSet<_>>();
             for bytes in paths {
-                use std::os::unix::ffi::OsStrExt;
-                let path = role
-                    .protection
-                    .workspace
-                    .join(std::ffi::OsStr::from_bytes(bytes));
+                let path = workspace_path(bytes);
                 if scope == EditScope::ReadOnly
                     || !deliveries.iter().any(|dir| path.starts_with(dir))
                 {
@@ -501,6 +526,105 @@ mod tests {
             let blamed = intern.finish()?;
             assert!(blamed.is_none(), "{}", blamed.unwrap());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_dirty_write_is_blamed_on_a_path_the_leader_committed() -> Result<()> {
+        for access in [Access::Shared, Access::Exclusive] {
+            let (dir, room) = repository()?;
+            let workspace = Workspace::lock(&room, access)?;
+            let intern = Job::start(&room, &workspace, "intern", 0)?;
+            let settings = dir.path().join("deploy/settings");
+            fs::write(&settings, "leader's change")?;
+            git(dir.path(), &["commit", "-qam", "leader"])?;
+            fs::write(&settings, "intern's uncommitted change")?;
+            let blamed = intern
+                .finish()?
+                .context("expected a violation for the dirty write")?;
+            assert!(blamed.contains("protected path changed"), "{blamed}");
+            assert!(
+                blamed.contains("write outside the role's edit scope"),
+                "{blamed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_pre_call_content_after_a_leader_commit_is_a_protected_write() -> Result<()> {
+        let (dir, room) = repository()?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let mut job = Job::start(&room, &workspace, "junior", 1)?;
+        job.role.capabilities.edit_scope = EditScope::Workspace;
+        let settings = dir.path().join("deploy/settings");
+        fs::write(&settings, "leader's change")?;
+        git(dir.path(), &["commit", "-qam", "leader"])?;
+        fs::write(&settings, "before")?;
+        let blamed = job
+            .finish()?
+            .context("expected a protected-path violation")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_sole_writer_is_blamed_for_dirty_edits_after_an_overlapping_commit() -> Result<()> {
+        let (dir, room) = repository()?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let peer = Job::start(&room, &workspace, "peer", 2)?;
+        let settings = dir.path().join("deploy/settings");
+        fs::write(&settings, "leader's change")?;
+        git(dir.path(), &["commit", "-qam", "leader"])?;
+        assert!(peer.finish()?.is_none());
+        fs::write(&settings, "intern's dirty edit")?;
+        let blamed = intern
+            .finish()?
+            .context("expected a violation for the dirty write")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
+        Ok(())
+    }
+
+    #[test]
+    fn committing_role_is_blamed_for_protected_and_out_of_scope_commits() -> Result<()> {
+        for access in [Access::Shared, Access::Exclusive] {
+            let (dir, room) = repository()?;
+            let workspace = Workspace::lock(&room, access)?;
+            let mut job = Job::start(&room, &workspace, "restricted-senior", 2)?;
+            job.role.capabilities.edit_scope = EditScope::Deliverables;
+            fs::write(dir.path().join("deploy/settings"), "committed change")?;
+            fs::write(dir.path().join("lib.rs"), "committed outside deliverables")?;
+            git(dir.path(), &["add", "deploy/settings", "lib.rs"])?;
+            git(dir.path(), &["commit", "-qm", "role commit"])?;
+            let blamed = job
+                .finish()?
+                .context("expected a violation for the role commit")?;
+            assert!(blamed.contains("protected path changed"), "{blamed}");
+            assert!(
+                blamed.lines().any(|line| {
+                    line.starts_with("write outside the role's edit scope")
+                        && line.ends_with("/lib.rs")
+                }),
+                "{blamed}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_worktree_content_does_not_hide_a_protected_commit() -> Result<()> {
+        let (dir, room) = repository()?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        let settings = dir.path().join("deploy/settings");
+        fs::write(&settings, "committed change")?;
+        git(dir.path(), &["commit", "-qam", "role commit"])?;
+        fs::write(&settings, "before")?;
+        let blamed = senior
+            .finish()?
+            .context("expected a violation for the role commit")?;
+        assert!(blamed.contains("protected path changed"), "{blamed}");
         Ok(())
     }
 

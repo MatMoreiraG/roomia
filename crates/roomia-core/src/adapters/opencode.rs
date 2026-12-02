@@ -148,17 +148,20 @@ fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
     use crate::roles::EditScope;
     use serde_json::json;
     let cap = &role.capabilities;
-    let mut config: Value = serde_json::from_str(content).expect("valid OpenCode configuration");
-    if !cap.unrestricted_shell() {
+    let mut config: Map<String, Value> = serde_json::from_str(content).unwrap_or_default();
+    let restricted_shell = !cap.unrestricted_shell();
+    if restricted_shell {
         // The shell matcher operates on scanner-produced text, so it cannot enforce an argv
         // allowlist. Disable the interpreter as well as the tool for configured agent overrides.
-        config["shell"] = "/bin/false".into();
+        config.insert("shell".into(), "/bin/false".into());
         if let Some(rules) = config.get_mut("permissions").and_then(Value::as_array_mut) {
             rules.push(json!({"action": "shell", "resource": "*", "effect": "deny"}));
         }
-        config["permission"]["bash"] = "deny".into();
     }
-    let permission = &mut config["permission"];
+    let permission = permission_object(&mut config);
+    if restricted_shell {
+        permission["bash"] = "deny".into();
+    }
     if !cap.delegate {
         permission["task"] = "deny".into();
     }
@@ -179,7 +182,7 @@ fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
             permission["edit"] = edit;
         }
     }
-    config.to_string()
+    Value::Object(config).to_string()
 }
 
 fn headless_cmd(
@@ -231,6 +234,18 @@ fn restricted_config(existing: Option<&str>, notes_dir: Option<&Path>) -> String
     let mut config = existing
         .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
         .unwrap_or_default();
+    permission_object(&mut config)["external_directory"] = match notes_dir {
+        Some(dir) => serde_json::json!({
+            "*": "deny",
+            dir.display().to_string(): "allow",
+            format!("{}/*", dir.display()): "allow",
+        }),
+        None => "deny".into(),
+    };
+    Value::Object(config).to_string()
+}
+
+fn permission_object(config: &mut Map<String, Value>) -> &mut Value {
     let permission = config
         .entry("permission")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -240,15 +255,7 @@ fn restricted_config(existing: Option<&str>, notes_dir: Option<&Path>) -> String
     } else if !permission.is_object() {
         *permission = Value::Object(Map::new());
     }
-    permission["external_directory"] = match notes_dir {
-        Some(dir) => serde_json::json!({
-            "*": "deny",
-            dir.display().to_string(): "allow",
-            format!("{}/*", dir.display()): "allow",
-        }),
-        None => "deny".into(),
-    };
-    Value::Object(config).to_string()
+    permission
 }
 
 fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
@@ -427,6 +434,38 @@ mod tests {
             serde_json::from_str(&role_config(&restricted_config(None, None), &role))?;
         assert_eq!(legacy["permission"]["bash"], "deny");
         assert!(legacy.get("permissions").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn role_config_normalizes_non_object_permissions() -> Result<()> {
+        use crate::roles::{Assignment, Policy};
+
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let role = Policy::load(&room)?.resolve(
+            &room,
+            "opencode",
+            "opencode",
+            &Assignment::default(),
+            Some("intern"),
+            |_| Ok(None),
+        )?;
+        for permission in [
+            serde_json::json!("allow"),
+            serde_json::json!([]),
+            serde_json::json!(true),
+            Value::Null,
+        ] {
+            let expected_wildcard = permission.as_str().map(Value::from).unwrap_or(Value::Null);
+            let input = serde_json::json!({"permission": permission, "model": "fixture/model"});
+            let config: Value = serde_json::from_str(&role_config(&input.to_string(), &role))?;
+            assert_eq!(config["permission"]["*"], expected_wildcard);
+            assert_eq!(config["permission"]["bash"], "deny");
+            assert_eq!(config["permission"]["task"], "deny");
+            assert_eq!(config["permission"]["edit"]["*"], "deny");
+            assert_eq!(config["model"], "fixture/model");
+        }
         Ok(())
     }
 
