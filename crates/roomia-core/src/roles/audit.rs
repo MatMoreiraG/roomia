@@ -620,7 +620,15 @@ mod tests {
         let settings = dir.path().join("deploy/settings");
         fs::write(&settings, "committed change")?;
         git(dir.path(), &["commit", "-qam", "role commit"])?;
-        fs::write(&settings, "before")?;
+        fs::write(&settings, "temporary worktree edit")?;
+        git(
+            dir.path(),
+            &["restore", "--worktree", "--", "deploy/settings"],
+        )?;
+        git(
+            dir.path(),
+            &["diff", "--quiet", "HEAD", "--", "deploy/settings"],
+        )?;
         let blamed = senior
             .finish()?
             .context("expected a violation for the role commit")?;
