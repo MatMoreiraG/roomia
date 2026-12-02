@@ -23,7 +23,7 @@ Files: `.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/register.tsx`, `
 
 ## Status
 
-Written against the API types of Claude Code 2.1.334 (`plugin-authoring` skill, `types/claude-code.d.ts`). **Not verified**: in this session mod hot-reloading was off ("nobody could be asked") and `claude plugin validate`, `tsc` and `claude plugin test` need approval that was not available, so the module has not been validated, type-checked, loaded or rendered. First thing to do: `claude plugin validate plugin/`, then `claude --plugin-dir plugin/`.
+Written against the API types of Claude Code 2.1.334 (`plugin-authoring` skill, `types/claude-code.d.ts`). `claude plugin validate plugin/` passes (checked 2026-12-02, with advisory notes only about marketplace publishing). Not yet done: type-checking with `tsc`, loading it in a session and seeing the pane render. Next step: `claude --plugin-dir plugin/` in a wide terminal (144 columns, or open it with `/roomia-jobs`).
 
 ## What the API can do (evidence: `claude-code.d.ts`, line numbers of that file)
 
