@@ -4,11 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use roomia_core::{
     estimates::Estimates,
     jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
     quota::{Budgets, account_dir, cache_claude_status, read_claude_account},
+    registry::{other_rooms, register_pending},
     route::{LocalBackend, Settings},
     statusline::{Config, limit_for, medians, overdue, visible_jobs},
 };
@@ -42,15 +43,23 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         .as_str()
         .filter(|path| !path.is_empty())
         .map(Path::new);
-    let jobs = render(
-        &room,
-        statusline_jobs(&room),
-        transcript,
-        now,
-        config,
-        &settings,
-        no_color,
+    let own = statusline_jobs(&room);
+    let canonical = room.canonicalize().unwrap_or_else(|_| room.clone());
+    register_pending(&canonical, &own, now);
+    let recent = TimeDelta::milliseconds((config.keep_minutes * 60_000.0) as i64);
+    let mut rooms = vec![Room {
+        path: room.clone(),
+        tag: None,
+        jobs: own,
+        settings: None,
+        since: None,
+    }];
+    rooms.extend(
+        other_rooms(&canonical, now, recent)
+            .into_iter()
+            .map(|path| Room::other(path, now, recent)),
     );
+    let jobs = render(rooms, &settings, transcript, now, config, no_color);
     let quota = home
         .as_deref()
         .map(|home| claude_quota(home, &room, &settings, now))
@@ -164,19 +173,55 @@ fn agent_icon(agent: &str, config: Config, settings: &Settings) -> String {
     format!("{icon}{number}")
 }
 
+/// The jobs of one room, with a short room name when it is not the session's room.
+struct Room {
+    path: PathBuf,
+    tag: Option<String>,
+    jobs: Vec<JobSummary>,
+    /// Another room's agent settings; the session's room uses those given to `render`.
+    settings: Option<Settings>,
+    /// For another room, finished jobs older than this are left out.
+    since: Option<DateTime<Utc>>,
+}
+
+impl Room {
+    /// Another room, of which the bar shows pending jobs and those that finished within `recent`.
+    fn other(path: PathBuf, now: DateTime<Utc>, recent: TimeDelta) -> Self {
+        Self {
+            tag: Some(room_name(&path)),
+            jobs: statusline_jobs(&path),
+            settings: Some(Settings::load(&path).unwrap_or_default()),
+            since: Some(now - recent),
+            path,
+        }
+    }
+}
+
+/// The folder holding the room (its workspace), shortened to twelve characters.
+fn room_name(room: &Path) -> String {
+    let folder = if room.file_name().is_some_and(|name| name == ".roomia") {
+        room.parent().unwrap_or(room)
+    } else {
+        room
+    };
+    let name = folder
+        .file_name()
+        .map_or_else(|| "room".into(), |name| name.to_string_lossy().into_owned());
+    if name.chars().count() > 12 {
+        format!("{}…", name.chars().take(11).collect::<String>())
+    } else {
+        name
+    }
+}
+
 fn render(
-    room: &Path,
-    mut jobs: Vec<JobSummary>,
+    rooms: Vec<Room>,
+    settings: &Settings,
     transcript: Option<&Path>,
     now: DateTime<Utc>,
     config: Config,
-    settings: &Settings,
     no_color: bool,
 ) -> String {
-    let medians = medians(&jobs, now);
-    let estimates = Estimates::load(room);
-    retain_chair_markers(&mut jobs);
-    visible_jobs(&mut jobs, transcript, now, config);
     let paint = |text: &str, color: u16| {
         if no_color {
             text.to_owned()
@@ -184,12 +229,20 @@ fn render(
             format!("\x1b[38;5;{color}m{text}\x1b[0m")
         }
     };
-    let separator = format!(" {} ", paint("·", 243));
-    let hidden = jobs.len().saturating_sub(4);
-    let mut entries = jobs
-        .iter()
-        .take(4)
-        .map(|job| {
+    let mut entries = Vec::new();
+    for (index, mut room) in rooms.into_iter().enumerate() {
+        // Chairs, medians and estimates belong to each room.
+        let medians = medians(&room.jobs, now);
+        let estimates = Estimates::load(&room.path);
+        retain_chair_markers(&mut room.jobs);
+        if let Some(since) = room.since {
+            room.jobs.retain(|job| {
+                job.status.pending() || job.finished.is_some_and(|finished| finished >= since)
+            });
+        }
+        visible_jobs(&mut room.jobs, transcript, now, config);
+        let settings = room.settings.as_ref().unwrap_or(settings);
+        entries.extend(room.jobs.iter().map(|job| {
             let color = match job.status {
                 Status::Queued => 243,
                 Status::Running | Status::Handoff => {
@@ -213,18 +266,31 @@ fn render(
                 .role
                 .as_deref()
                 .map_or_else(String::new, |role| format!(" ({role})"));
-            format!(
+            let marker = match &room.tag {
+                Some(tag) => format!("{tag}:{}", job.marker()),
+                None => job.marker(),
+            };
+            let text = format!(
                 "{} {} {}{role}",
                 paint(&agent_icon(&job.agent, config, settings), color),
-                paint(&job.marker(), 243),
+                paint(&marker, 243),
                 duration
-            )
-        })
+            );
+            ((job.display_key(), index), text)
+        }));
+    }
+    // Stable, and on equal keys the session's room comes first.
+    entries.sort_by_key(|entry| entry.0);
+    let hidden = entries.len().saturating_sub(4);
+    let mut entries = entries
+        .into_iter()
+        .take(4)
+        .map(|(_, text)| text)
         .collect::<Vec<_>>();
     if hidden > 0 {
         entries.push(paint(&format!("+{hidden}"), 243));
     }
-    entries.join(&separator)
+    entries.join(&format!(" {} ", paint("·", 243)))
 }
 
 #[cfg(test)]
@@ -270,12 +336,11 @@ mod tests {
         let settings = Settings::default();
         let line = |no_color| {
             render(
-                room.path(),
-                statusline_jobs(room.path()),
+                vec![own_room(room.path())],
+                &settings,
                 None,
                 now,
                 config,
-                &settings,
                 no_color,
             )
         };
@@ -290,6 +355,84 @@ mod tests {
         fs::remove_file(jobs.join("stand.json"))?;
         assert!(line(true).contains("ll 4X"));
         assert!(!line(true).contains("out"));
+        Ok(())
+    }
+
+    /// Id, chair, agent, status, seconds since start and since finish.
+    type TestJob<'a> = (&'a str, usize, &'a str, &'a str, i64, Option<i64>);
+
+    fn own_room(path: &Path) -> Room {
+        Room {
+            path: path.to_owned(),
+            tag: None,
+            jobs: statusline_jobs(path),
+            settings: None,
+            since: None,
+        }
+    }
+
+    fn write_jobs(room: &Path, now: DateTime<Utc>, jobs: &[TestJob]) -> anyhow::Result<()> {
+        let dir = room.join("jobs");
+        fs::create_dir_all(&dir)?;
+        for &(id, chair, agent, status, started, finished) in jobs {
+            fs::write(
+                dir.join(format!("{id}.json")),
+                serde_json::to_vec(&json!({
+                    "id": id, "chair": chair, "agent": agent, "status": status,
+                    "started": now - TimeDelta::seconds(started),
+                    "finished": finished.map(|age| now - TimeDelta::seconds(age)),
+                }))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shows_other_rooms_tagged_with_their_folder_name() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let sala = dir.path().join("sala/.roomia");
+        let chat = dir.path().join("claude-chat/.roomia");
+        write_jobs(&sala, now, &[("mine1", 1, "codex", "done", 300, Some(200))])?;
+        write_jobs(
+            &chat,
+            now,
+            &[
+                ("run01", 1, "claude", "running", 90, None),
+                ("run02", 2, "claude", "running", 30, None),
+                ("fresh", 3, "codex", "failed", 400, Some(120)),
+                ("stale", 4, "codex", "done", 4000, Some(3600)),
+            ],
+        )?;
+        // The icon of a named instance comes from the other room's routing.
+        fs::write(chat.join("routing.toml"), "[helper]\nadapter = 'codex'")?;
+        write_jobs(&chat, now, &[("help1", 5, "helper", "running", 5, None)])?;
+        let config = Config {
+            text_icons: true,
+            ..Config::default()
+        };
+        let rooms = vec![
+            own_room(&sala),
+            Room::other(chat.clone(), now, TimeDelta::minutes(15)),
+        ];
+        let line = render(rooms, &Settings::default(), None, now, config, true);
+        assert_eq!(
+            line,
+            "cx2 claude-chat:5 5s · cl claude-chat:2 30s · cl claude-chat:1 1m30s · \
+             cx claude-chat:3X 4m40s · +1"
+        );
+        let rooms = vec![
+            own_room(&sala),
+            Room::other(chat, now, TimeDelta::minutes(15)),
+        ];
+        let ansi = render(rooms, &Settings::default(), None, now, config, false);
+        assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mclaude-chat:1\x1b[0m"));
+        assert!(!ansi.contains("stale") && !ansi.contains(":4"));
+        assert_eq!(
+            room_name(Path::new("/w/a-very-long-project/.roomia")),
+            "a-very-long…"
+        );
+        assert_eq!(room_name(Path::new("/w/rooms/plain")), "plain");
         Ok(())
     }
 

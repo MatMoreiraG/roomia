@@ -5,6 +5,7 @@ pub mod estimates;
 pub mod jobs;
 pub mod platform;
 pub mod quota;
+pub mod registry;
 pub mod roles;
 pub mod room;
 pub mod route;
