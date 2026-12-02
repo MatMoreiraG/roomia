@@ -115,6 +115,29 @@ impl Room {
         Self::open(path)
     }
 
+    /// Finds the room directory: `explicit` (or a project directory holding `.roomia`), else the
+    /// nearest `.roomia` from `start` upward, else `./room`.
+    pub fn locate(explicit: Option<&Path>, start: &Path) -> PathBuf {
+        let initialized = |dir: &Path| dir.join("sessions.json").is_file();
+        if let Some(path) = explicit {
+            let inner = path.join(".roomia");
+            return if !initialized(path) && initialized(&inner) {
+                inner
+            } else {
+                path.to_owned()
+            };
+        }
+        let legacy = start.join("room");
+        if initialized(&legacy) {
+            return legacy;
+        }
+        start
+            .ancestors()
+            .map(|dir| dir.join(".roomia"))
+            .find(|dir| initialized(dir))
+            .unwrap_or(legacy)
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path
             .as_ref()
@@ -356,6 +379,28 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn locate_accepts_project_dir_and_walks_up() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("proj");
+        let room = Room::init(project.join(".roomia"))?;
+        let deep = project.join("a/b");
+        fs::create_dir_all(&deep)?;
+        assert_eq!(
+            Room::locate(Some(&project), dir.path()),
+            project.join(".roomia")
+        );
+        assert_eq!(
+            Room::locate(Some(&project.join(".roomia")), dir.path()),
+            project.join(".roomia")
+        );
+        assert_eq!(Room::locate(None, &deep), project.join(".roomia"));
+        assert_eq!(Room::locate(None, dir.path()), dir.path().join("room"));
+        assert!(Room::open(Room::locate(None, &deep)).is_ok());
+        drop(room);
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

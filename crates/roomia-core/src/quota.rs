@@ -138,8 +138,13 @@ impl Window {
             } else {
                 "%H:%M"
             };
+            let word = if agent == "codex" {
+                "exhausted"
+            } else {
+                "limited"
+            };
             return format!(
-                "limited until {}",
+                "{word} until {}",
                 reset.with_timezone(&Local).format(format)
             );
         }
@@ -341,6 +346,11 @@ pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota 
                 }
             })
             .collect();
+        let windows = if windows.is_empty() {
+            exhausted_window(&rates, read_at, now).into_iter().collect()
+        } else {
+            windows
+        };
         let error = windows
             .is_empty()
             .then_some("Rate-limit event has no windows");
@@ -352,6 +362,26 @@ pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota 
         );
     }
     quota("codex", vec![], None, Some("No rate-limit event found"))
+}
+
+/// A rate-limit event with no window objects means the 5 h limit ran out: the reset comes as
+/// `resets_at` or `resets_in_seconds` on the event itself.
+fn exhausted_window(
+    rates: &Value,
+    read_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<Window> {
+    let resets_at = timestamp(&rates["resets_at"]).or_else(|| {
+        let seconds = rates["resets_in_seconds"].as_f64()?;
+        Some(read_at? + chrono::Duration::seconds(seconds as i64))
+    })?;
+    (resets_at > now).then_some(Window {
+        name: "5 h".into(),
+        used: Reading::Limited,
+        resets_at: Some(resets_at),
+        read_at,
+        credits: None,
+    })
 }
 
 pub(crate) fn claude_info(event: &Value) -> Option<&Value> {
@@ -641,6 +671,34 @@ mod tests {
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
         assert_eq!(quota.windows[1].used.to_string(), "81%");
         assert_eq!(quota.windows[1].age(now), "3h 12m ago");
+        Ok(())
+    }
+
+    #[test]
+    fn codex_without_windows_is_exhausted_until_reset() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        fixture(
+            home.path(),
+            ".codex/sessions/2026/12/01/rollout-test.jsonl",
+            &[
+                json!({"timestamp":"2026-12-01T17:34:00Z","payload":{"rate_limits":{
+                    "primary":null,"secondary":null,"resets_in_seconds":4680
+                }}}),
+            ],
+        )?;
+        let now = time("2026-12-01T17:40:00Z");
+        let quota = read_codex_sessions(&codex_sessions_for(home.path(), None), now);
+        assert_eq!(quota.error, None);
+        assert_eq!(quota.windows[0].used, Reading::Limited);
+        assert_eq!(
+            quota.windows[0].resets_at,
+            Some(time("2026-12-01T18:52:00Z"))
+        );
+        assert!(
+            quota.windows[0]
+                .label("codex", now)
+                .starts_with("exhausted until")
+        );
         Ok(())
     }
 

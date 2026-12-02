@@ -52,7 +52,7 @@ impl Adapter for Copilot {
                                 .as_str()
                                 .or_else(|| event["sessionId"].as_str())
                         {
-                            session.observed = Some(id.to_owned());
+                            session.set_observed(id);
                         }
                         Ok(())
                     },

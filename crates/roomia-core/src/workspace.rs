@@ -96,7 +96,7 @@ impl Workspace {
                     .context("workspace call counter overflow")?;
                 let key = format!("{}:{id}:{serial}", state::path_digest(room.path()));
                 if let Some(label) = jobs::Jobs::new(room).workspace_label(id, room) {
-                    ledger.labels.insert(id.into(), label);
+                    ledger.labels.insert(key.clone(), label);
                 }
                 ledger.calls.push(Participant {
                     key: key.clone(),
@@ -185,13 +185,18 @@ struct Participant {
 impl Ledger {
     fn reap(&mut self) {
         self.calls.retain(|call| {
+            // Older ledgers stored labels by job ID. Preserve those entries for
+            // warnings already recorded and copy them for new observations.
+            if let Some(label) = self.labels.get(&call.id).cloned() {
+                self.labels.entry(call.key.clone()).or_insert(label);
+            }
             if call.finished {
                 return false;
             }
             if jobs::same_process(call.pid, call.birth) {
                 return true;
             }
-            self.pending.insert(call.id.clone());
+            self.pending.insert(call.key.clone());
             false
         });
     }
@@ -205,7 +210,7 @@ impl Ledger {
         if paths.is_empty() {
             return;
         }
-        let participants: Vec<_> = self.calls.iter().map(|call| call.id.clone()).collect();
+        let participants: Vec<_> = self.calls.iter().map(|call| call.key.clone()).collect();
         if let [only] = self.calls.as_mut_slice()
             && pending.is_empty()
         {
@@ -217,7 +222,7 @@ impl Ledger {
             let peers = participants
                 .iter()
                 .enumerate()
-                .filter_map(|(peer, id)| (peer != index).then_some(id))
+                .filter_map(|(peer, key)| (peer != index).then_some(key))
                 .chain(&pending);
             for peer in peers {
                 call.ambiguous
@@ -275,7 +280,7 @@ impl Call<'_> {
                     changes(Some(&snapshot))
                 }
                 Err(error) => {
-                    ledger.pending.insert(ledger.calls[index].id.clone());
+                    ledger.pending.insert(ledger.calls[index].key.clone());
                     warnings.push(format!("Could not capture workspace at call end: {error}"));
                     None
                 }
@@ -416,6 +421,53 @@ mod tests {
         assert_ne!(second.key, key);
         assert!(second.finish()?.unchanged);
         peer.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn reused_job_id_keeps_the_original_overlap_label() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        fs::create_dir(&root)?;
+        let first_room = Room::init_with_workspace(dir.path().join("first-room"), Some(&root))?;
+        let second_room = Room::init_with_workspace(dir.path().join("second-room"), Some(&root))?;
+        for room in [&first_room, &second_room] {
+            let jobs = room.path().join("jobs");
+            fs::create_dir(&jobs)?;
+            fs::write(
+                jobs.join("same.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "same",
+                    "chair": 1,
+                    "agent": "codex",
+                    "task": "fixture",
+                    "started": "2026-12-01T00:00:00Z",
+                    "status": "running",
+                    "pid": process::id()
+                }))?,
+            )?;
+        }
+        let first_workspace = Workspace::lock(&first_room, Access::Shared)?;
+        let second_workspace = Workspace::lock(&second_room, Access::Shared)?;
+        let survivor = first_workspace.start(&first_room, "survivor")?;
+        let first_peer = first_workspace.start(&first_room, "same")?;
+        fs::write(root.join("overlap"), "")?;
+        first_peer.finish()?;
+        let second_peer = second_workspace.start(&second_room, "same")?;
+        assert!(second_peer.finish()?.unchanged);
+
+        let warning = survivor
+            .finish()?
+            .warning
+            .context("missing overlap warning")?;
+        assert!(
+            warning.contains(first_room.path().to_str().unwrap()),
+            "{warning}"
+        );
+        assert!(
+            !warning.contains(second_room.path().to_str().unwrap()),
+            "{warning}"
+        );
         Ok(())
     }
 

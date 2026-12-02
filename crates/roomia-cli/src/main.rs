@@ -399,7 +399,17 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let room_path = cli.room.as_deref().unwrap_or_else(|| Path::new("./room"));
+    let cwd = env::current_dir()?;
+    let init = matches!(cli.command, Action::Init { .. });
+    let located = if init && cli.room.is_some() {
+        cli.room.clone().unwrap_or_default()
+    } else if init {
+        PathBuf::from("./room")
+    } else {
+        Room::locate(cli.room.as_deref(), &cwd)
+    };
+    let room_path = located.as_path();
+    let explicit_room = cli.room.is_some().then_some(room_path);
     match cli.command {
         Action::Handoff {
             command: HandoffAction::Gemini { task },
@@ -407,7 +417,9 @@ fn main() -> Result<()> {
             can_delegate()?;
             println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
         }
-        Action::Statusline { no_color } => statusline::run(cli.room.as_deref(), no_color),
+        Action::Statusline { no_color } => {
+            statusline::run(cli.room.as_deref().map(|_| room_path), no_color)
+        }
         Action::Init { workspace } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
@@ -518,7 +530,7 @@ fn main() -> Result<()> {
             human_command()?;
             println!(
                 "trusted {}",
-                trust::set(&trust_path(path, cli.room.as_deref())?, true)?.display()
+                trust::set(&trust_path(path, explicit_room)?, true)?.display()
             );
         }
         Action::Trust { list: true, .. } => {
@@ -530,12 +542,12 @@ fn main() -> Result<()> {
             human_command()?;
             println!(
                 "untrusted {}",
-                trust::set(&trust_path(path, cli.room.as_deref())?, false)?.display()
+                trust::set(&trust_path(path, explicit_room)?, false)?.display()
             );
         }
         Action::ApproveRole { id } => {
             human_command()?;
-            println!("{}", roles::approve(cli.room.as_deref(), &id)?);
+            println!("{}", roles::approve(explicit_room, &id)?);
         }
         Action::Call {
             agent,

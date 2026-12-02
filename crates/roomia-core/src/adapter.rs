@@ -373,6 +373,9 @@ pub(crate) struct SessionRun {
     pub resume: Option<String>,
     pub compact: Option<u64>,
     pub(crate) observed: Option<String>,
+    /// Job to save the session on as soon as the CLI reports it, so a call that times out or is
+    /// killed can still be continued.
+    pub(crate) save_to: Option<(Jobs, String)>,
     pub(crate) measured: Option<MeasuredUsage>,
     pub(crate) bookkeeping_error: Option<anyhow::Error>,
 }
@@ -387,7 +390,18 @@ pub(crate) struct MeasuredUsage {
 impl SessionRun {
     pub(crate) fn observe(&mut self, event: &Value, key: &str) {
         if let Some(id) = event[key].as_str().filter(|id| !id.is_empty()) {
-            self.observed = Some(id.into());
+            self.set_observed(id);
+        }
+    }
+
+    pub(crate) fn set_observed(&mut self, id: &str) {
+        if self.observed.as_deref() == Some(id) {
+            return;
+        }
+        self.observed = Some(id.into());
+        if let Some((jobs, job)) = &self.save_to {
+            // Best effort: the call's own bookkeeping saves it again at the end.
+            let _ = jobs.record_session(job, id);
         }
     }
 }
@@ -574,6 +588,7 @@ pub(crate) fn call(
     let workspace = workspace.start(room, &job)?;
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
+    session.save_to = Some((Jobs::new(room), job.clone()));
     let mut result = run(&config, &role, &mut session, &prompt);
     let seconds = started.elapsed().as_secs_f64();
     if result

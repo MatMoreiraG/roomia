@@ -1070,6 +1070,18 @@ impl Jobs {
             .is_none_or(|recorded| Some(recorded.as_path()) == dir)
     }
 
+    /// Saves the session id the moment the CLI reports it (before the call ends).
+    pub(crate) fn record_session(&self, id: &str, session: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.session.as_deref() != Some(session) {
+            job.session = Some(session.into());
+            job.session_at = Some(Utc::now());
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn record_call(
         &self,
         id: &str,
@@ -2047,6 +2059,51 @@ mod tests {
         agent_lock.unlock()?;
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("first")?.chair, Some(2));
+        Ok(())
+    }
+
+    #[test]
+    fn a_reported_session_is_saved_while_the_call_is_still_running() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let config = Config::default();
+        jobs.save(&Job::running(
+            "abcde".into(),
+            "codex",
+            &config,
+            "fixture",
+            process::id(),
+        ))?;
+        let mut run = crate::adapter::SessionRun {
+            save_to: Some((Jobs::new(&room), "abcde".into())),
+            ..Default::default()
+        };
+        run.observe(
+            &json!({"type":"thread.started","thread_id":""}),
+            "thread_id",
+        );
+        assert_eq!(jobs.read("abcde")?.session, None);
+        run.observe(
+            &json!({"type":"thread.started","thread_id":"t-1"}),
+            "thread_id",
+        );
+        let job = jobs.read("abcde")?;
+        assert_eq!(job.status, Status::Running);
+        assert_eq!(job.session.as_deref(), Some("t-1"));
+        // Even when the call then times out, the job can be continued from that session.
+        let timeout = anyhow::Error::from(crate::adapter::CallTimeout::Hard(
+            std::time::Duration::from_secs(1),
+        ));
+        jobs.finish("abcde", Err(&timeout))?;
+        let job = jobs.read("abcde")?;
+        assert_eq!(job.status, Status::Timeout);
+        assert_eq!(job.session.as_deref(), Some("t-1"));
+        assert_eq!(
+            jobs.session_job_with_costs("abcde", None, &[])?.session,
+            "t-1"
+        );
         Ok(())
     }
 
