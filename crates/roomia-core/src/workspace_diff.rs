@@ -195,10 +195,13 @@ fn walk(
 }
 
 /// Entries visited by one `scan`, so a huge tree stays cheap to poll.
-const SCAN_LIMIT: usize = 50_000;
+const SCAN_LIMIT: usize = 20_000;
 
-/// Calls `visit` with every file under `dir` and its modification time. Skips `.git`, room
-/// bookkeeping and symlinks, and gives up after `SCAN_LIMIT` entries.
+/// Calls `visit` with every file under `dir` and its modification time. Skips `.git`,
+/// `node_modules`, room bookkeeping and symlinks, and gives up after `SCAN_LIMIT` entries. A cargo
+/// `target` directory (next to a `Cargo.toml`) is not entered: `visit` gets the `target` path once,
+/// with the newest mtime of its entries and of their direct children (profile directories such as
+/// `debug/deps`), which is enough to see a silent build at work.
 pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, SystemTime)) {
     let mut pending = vec![dir.to_owned()];
     let mut seen = 0;
@@ -213,6 +216,7 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
             }
             let path = entry.path();
             if entry.file_name() == ".git"
+                || entry.file_name() == "node_modules"
                 || path
                     .strip_prefix(workspace)
                     .is_ok_and(|relative| room_state(workspace, relative))
@@ -223,12 +227,47 @@ pub(crate) fn scan(workspace: &Path, dir: &Path, mut visit: impl FnMut(&Path, Sy
                 continue;
             };
             if metadata.is_dir() {
+                if entry.file_name() == "target" && dir.join("Cargo.toml").is_file() {
+                    if let Some(newest) = target_mtime(&path, &mut seen) {
+                        visit(&path, newest);
+                    }
+                    continue;
+                }
                 pending.push(path);
             } else if let Ok(modified) = metadata.modified() {
                 visit(&path, modified);
             }
         }
     }
+}
+
+/// Newest mtime among the entries of a cargo `target` directory and their direct children.
+fn target_mtime(target: &Path, seen: &mut usize) -> Option<SystemTime> {
+    let mut newest = None;
+    let mut top = vec![target.to_owned()];
+    for depth in 0..2 {
+        let mut next = Vec::new();
+        for dir in top {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                *seen += 1;
+                if *seen > SCAN_LIMIT {
+                    return newest;
+                }
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                newest = newest.max(metadata.modified().ok());
+                if depth == 0 && metadata.is_dir() {
+                    next.push(entry.path());
+                }
+            }
+        }
+        top = next;
+    }
+    newest
 }
 
 fn ignored(workspace: &Path, relative: &Path, state: Option<&Path>) -> bool {
@@ -362,5 +401,37 @@ mod tests {
                 .contains(b"new.txt".as_slice())
         );
         Ok(())
+    }
+
+    #[test]
+    fn scan_skips_node_modules_and_summarizes_cargo_target() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "")?;
+        fs::create_dir_all(root.join("node_modules/pkg"))?;
+        fs::write(root.join("node_modules/pkg/a.js"), "x")?;
+        fs::create_dir_all(root.join("target/debug/deps"))?;
+        fs::write(root.join("target/debug/deps/lib.rlib"), "x")?;
+        fs::create_dir_all(root.join("sub/target"))?;
+        fs::write(root.join("sub/target/plain.txt"), "x")?;
+        let mut seen = Vec::new();
+        scan(root, root, |path, _| {
+            seen.push(path.strip_prefix(root).unwrap().display().to_string());
+        });
+        seen.sort();
+        assert_eq!(seen, ["Cargo.toml", "sub/target/plain.txt", "target"]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmark: ROOMIA_SCAN_DIR=<dir> cargo test -p roomia-core bench_scan -- --ignored --nocapture"]
+    fn bench_scan() {
+        let dir = std::path::PathBuf::from(std::env::var("ROOMIA_SCAN_DIR").unwrap_or(".".into()));
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let mut entries = 0;
+            scan(&dir, &dir, |_, _| entries += 1);
+            eprintln!("visited {entries} files in {:?}", start.elapsed());
+        }
     }
 }
