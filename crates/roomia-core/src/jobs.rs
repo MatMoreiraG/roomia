@@ -472,6 +472,27 @@ impl Jobs {
         Ok(())
     }
 
+    // The caller holds the jobs lock and passes the ID it just reserved.
+    fn discard_start(&self, id: &str, mut error: anyhow::Error) -> anyhow::Error {
+        for extension in ["json", "run"] {
+            if let Err(cleanup) = fs::remove_file(self.0.join(format!("{id}.{extension}")))
+                && cleanup.kind() != io::ErrorKind::NotFound
+            {
+                error = error.context(format!("could not remove {id}.{extension}: {cleanup:#}"));
+            }
+        }
+        if let Some(room) = self.0.parent() {
+            let event = registry::Event {
+                id,
+                process: None,
+                seated: None,
+                finished: None,
+            };
+            let _ = registry::record(room, &[event], Utc::now());
+        }
+        error
+    }
+
     pub(crate) fn register_pending(room: &Path, snapshot: &[JobSummary], now: DateTime<Utc>) {
         let mut pending = snapshot
             .iter()
@@ -872,21 +893,27 @@ impl Jobs {
         detach(&mut command)?;
         // The runner locks this file for its whole life, so any observer can tell a live runner
         // from a dead one even when it cannot see the runner's pid (another pid namespace).
-        fs::write(self.path(&id, "run")?, RUNNER_LOCK_FORMAT)
-            .context("could not create the runner lock")?;
-        let mut child = command.spawn().context("could not start job runner")?;
+        self.create_runner_lock(&id)
+            .map_err(|error| self.discard_start(&id, error))?;
+        let mut child = command
+            .spawn()
+            .context("could not start job runner")
+            .map_err(|error| self.discard_start(&id, error))?;
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.plan = Some(plan);
-        let result = self
+        if let Err(error) = self
             .save(&job)
-            .and_then(|()| self.schedule(capacity, &settings));
-        if result.is_err() {
+            .and_then(|()| self.schedule(capacity, &settings))
+        {
+            // The child cannot enter its adapter while this room's jobs lock is held.
+            // Reap it before unlinking so it cannot recreate the runner lock during startup.
             let _ = child.kill();
+            let _ = child.wait();
+            return Err(self.discard_start(&job.id, error));
         }
         thread::spawn(move || {
             let _ = child.wait();
         });
-        result?;
         let job = self.read(&job.id)?;
         Ok(
             json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
@@ -898,14 +925,19 @@ impl Jobs {
         let _runner = self.hold_runner_lock(id)?;
         let (task, plan) = {
             let _lock = self.lock()?;
-            let job = self.read(id)?;
-            if !matches!(job.status, Status::Running | Status::Queued) {
+            let mut job = self.read(id)?;
+            if !matches!(job.status, Status::Running | Status::Queued) && !job.stopping {
                 return Ok(());
             }
             ensure!(
                 job.pid == process::id() && job.birth == process_birth(job.pid),
                 "job belongs to another process"
             );
+            if job.stopping {
+                // Cancellation won the race before this runner could start an adapter.
+                job.stopping = false;
+                return self.save(&job);
+            }
             (job.task, job.plan.context("missing job plan")?)
         };
         let log = OpenOptions::new()
@@ -929,14 +961,21 @@ impl Jobs {
         let room = self.0.parent().context("missing room")?;
         let capacity = RoomPolicy::load(room)?.chairs;
         let settings = Settings::load(room)?;
+        #[cfg(target_os = "linux")]
+        let _runner;
         let (id, log) = {
             let _lock = self.lock()?;
             let (id, log) = self.reserve_id(job_seed())?;
-            self.save(&Job::queued(id.clone(), agent, config, task, process::id()))?;
-            if let Err(error) = self.schedule(capacity, &settings) {
-                fs::remove_file(self.path(&id, "json")?)?;
-                return Err(error);
+            #[cfg(target_os = "linux")]
+            {
+                _runner = self
+                    .create_runner_lock(&id)
+                    .and_then(|()| self.hold_runner_lock(&id))
+                    .map_err(|error| self.discard_start(&id, error))?;
             }
+            self.save(&Job::queued(id.clone(), agent, config, task, process::id()))
+                .and_then(|()| self.schedule(capacity, &settings))
+                .map_err(|error| self.discard_start(&id, error))?;
             (id, log)
         };
         let run = with_output(&id, log, false, || {
@@ -1311,6 +1350,11 @@ impl Jobs {
         let mut job = self.read(id)?;
         job.limit_hit = true;
         self.save(&job)
+    }
+
+    fn create_runner_lock(&self, id: &str) -> Result<()> {
+        fs::write(self.path(id, "run")?, RUNNER_LOCK_FORMAT)
+            .context("could not create the runner lock")
     }
 
     /// Marks the runner as alive until the returned file is dropped (or the process exits).
@@ -1966,12 +2010,14 @@ fn runner_lock_held(file: &File) -> bool {
     false
 }
 
-/// Whether the background runner of job `id` (records in `jobs_dir`) is alive. The pid check alone
-/// fails for an observer in another pid namespace (a sandboxed agent calling `roomia jobs`): it
-/// cannot see the runner and would mark a live job stale. The runner holds a lock on
-/// `<id>.run`, which every observer sees. Jobs without that file (older runners, calls run in the
-/// foreground) rely on the pid.
+/// Whether the runner of job `id` (records in `jobs_dir`) is alive. On Linux, an observer in another
+/// PID namespace can use `<id>.run` when it cannot verify the runner's PID and birth time.
 pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u64>) -> bool {
+    #[cfg(target_os = "linux")]
+    if birth.is_some_and(|birth| process_birth(pid) == Some(birth)) {
+        return true;
+    }
+    #[cfg(not(target_os = "linux"))]
     if same_process(pid, birth) {
         return true;
     }
@@ -2413,6 +2459,124 @@ mod tests {
         assert_eq!(one.read("first")?.status, Status::Failed);
         two.schedule_with(4, &settings, &caps)?;
         assert_eq!(two.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runner_regression_cancel_before_loading_the_plan_releases_the_chair() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        let id = "startup";
+        drop(jobs.lock()?);
+        fs::write(jobs.path(id, "run")?, RUNNER_LOCK_FORMAT)?;
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+        job.chair = Some(1);
+        // The runner has installed its SIGTERM handler, and cancel saved before it loaded the job.
+        job.status = Status::Failed;
+        job.error = Some("cancelled".into());
+        job.finished = Some(Utc::now());
+        job.stopping = true;
+        jobs.save(&job)?;
+        assert_eq!(registry::seated_elsewhere(temp.path(), "codex"), 1);
+
+        jobs.run(id, |_, _| panic!("cancelled job started its adapter"))?;
+
+        let job = jobs.read(id)?;
+        assert!(!job.stopping);
+        assert_eq!(job.status, Status::Failed);
+        assert_eq!(job.error.as_deref(), Some("cancelled"));
+        assert_eq!(registry::seated_elsewhere(temp.path(), "codex"), 0);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runner_regression_failed_start_schedule_discards_the_job_and_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        // Opening the agent lock fails during scheduling, after start spawned and saved the job.
+        std::os::unix::fs::symlink(".codex.lock", room.path().join(".codex.lock"))?;
+        let error = jobs
+            .start(&room, "codex", &Config::default(), "", json!({}))
+            .unwrap_err();
+        assert!(
+            error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(nix::libc::ELOOP)
+            }),
+            "unexpected launch error: {error:#}"
+        );
+
+        let leftovers = fs::read_dir(&jobs.0)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert!(
+            leftovers
+                .iter()
+                .all(|path| path.extension() == Some(OsStr::new("log"))),
+            "{leftovers:?}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runner_regression_an_unverifiable_reused_pid_does_not_hold_a_seat() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        drop(jobs.lock()?);
+        let id = "reused";
+        let path = jobs.path(id, "run")?;
+        fs::write(&path, RUNNER_LOCK_FORMAT)?;
+        let runner = jobs.hold_runner_lock(id)?;
+        runner.set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        // This PID exists, but there is no saved birth time tying it to the original runner.
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+        job.birth = None;
+        job.chair = Some(1);
+        jobs.save(&job)?;
+        assert_eq!(registry::seated_elsewhere(temp.path(), "codex"), 1);
+
+        // Release the lock explicitly so an unrelated test's fork cannot delay the release.
+        let mut request = runner_lock_request();
+        request.l_type = nix::libc::F_UNLCK as _;
+        nix::fcntl::fcntl(&runner, nix::fcntl::FcntlArg::F_OFD_SETLK(&request))?;
+        assert_eq!(registry::seated_elsewhere(temp.path(), "codex"), 0);
+        jobs.refresh(&mut job)?;
+        assert_eq!(job.status, Status::Failed);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runner_regression_a_sync_job_survives_a_pid_namespace_observer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "",
+            |id| {
+                // Simulate a status reader in a namespace where this runner's PID is invisible.
+                let mut job = jobs.read(id)?;
+                job.pid = u32::MAX - 1;
+                jobs.save(&job)?;
+                if let Ok(file) = File::options().write(true).open(jobs.path(id, "run")?) {
+                    file.set_modified(SystemTime::now() - Duration::from_secs(60))?;
+                }
+                assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "running");
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "done"}),
+        )?;
+        assert_eq!(jobs.read(&id)?.status, Status::Done);
         Ok(())
     }
 
