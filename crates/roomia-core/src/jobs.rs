@@ -391,7 +391,9 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
                     job.status = Status::Done;
                 }
             } else if matches!(job.status, Status::Running | Status::Queued)
-                && job.pid.is_some_and(|pid| !same_process(pid, job.birth))
+                && job
+                    .pid
+                    .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
             {
                 job.finished = Some(Utc::now());
                 job.status = Status::Failed;
@@ -827,6 +829,9 @@ impl Jobs {
             .stdout(Stdio::null())
             .stderr(log);
         detach(&mut command)?;
+        // The runner locks this file for its whole life, so any observer can tell a live runner
+        // from a dead one even when it cannot see the runner's pid (another pid namespace).
+        File::create(self.path(&id, "run")?).context("could not create the runner lock")?;
         let mut child = command.spawn().context("could not start job runner")?;
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.plan = Some(plan);
@@ -848,6 +853,7 @@ impl Jobs {
 
     pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
         install_cancel_handler()?;
+        let _runner = self.hold_runner_lock(id)?;
         let (task, plan) = {
             let _lock = self.lock()?;
             let job = self.read(id)?;
@@ -1250,6 +1256,19 @@ impl Jobs {
         self.save(&job)
     }
 
+    /// Marks the runner as alive until the returned file is dropped (or the process exits).
+    fn hold_runner_lock(&self, id: &str) -> Result<File> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(id, "run")?)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => bail!("job {id} already has a runner"),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
     fn handoff_result(&self, id: &str) -> PathBuf {
         self.0
             .with_file_name("deliverables")
@@ -1266,7 +1285,7 @@ impl Jobs {
             self.save(job)?;
         }
         if (matches!(job.status, Status::Running | Status::Queued) || job.stopping)
-            && !same_process(job.pid, job.birth)
+            && !runner_alive(&self.0, &job.id, job.pid, job.birth)
         {
             if job.stopping {
                 job.stopping = false;
@@ -1831,6 +1850,36 @@ pub(crate) fn process_birth(_pid: u32) -> Option<u64> {
     None
 }
 
+/// How long a runner lock file may exist unlocked before an invisible pid counts as dead: the
+/// parent creates the file just before the runner starts and takes the lock.
+const RUNNER_START_GRACE: Duration = Duration::from_secs(5);
+
+/// Whether the background runner of job `id` (records in `jobs_dir`) is alive. The pid check alone
+/// fails for an observer in another pid namespace (a sandboxed agent calling `roomia jobs`): it
+/// cannot see the runner and would mark a live job stale. The runner holds a lock on
+/// `<id>.run`, which every observer sees. Jobs without that file (older runners, calls run in the
+/// foreground) rely on the pid.
+pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u64>) -> bool {
+    if same_process(pid, birth) {
+        return true;
+    }
+    let Ok(file) = File::open(jobs_dir.join(format!("{id}.run"))) else {
+        return false;
+    };
+    match file.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            let _ = file.unlock();
+            file.metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age < RUNNER_START_GRACE)
+        }
+        Err(TryLockError::Error(_)) => false,
+    }
+}
+
 pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
     if let Some(current) = process_birth(pid) {
         return birth.is_none_or(|birth| birth == current);
@@ -2196,6 +2245,94 @@ mod tests {
         ))?;
         two.schedule_with(4, &settings, &caps)?;
         assert_eq!(two.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    fn dead_pid_job(jobs: &Jobs, id: &str) -> Result<()> {
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+        // A pid this observer cannot resolve: dead, or alive in another pid namespace.
+        job.pid = u32::MAX - 1;
+        job.birth = Some(1);
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_live_runner_in_another_pid_namespace_is_not_marked_stale() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        dead_pid_job(&jobs, "live1")?;
+        // The runner holds its lock; the observer cannot see its pid, as from inside a sandbox.
+        let runner = jobs.hold_runner_lock("live1")?;
+        assert!(jobs.hold_runner_lock("live1").is_err());
+        let mut job = jobs.read("live1")?;
+        jobs.refresh(&mut job)?;
+        assert_eq!(job.status, Status::Running);
+        assert_eq!(jobs.status(Some("live1"))?["status"], "running");
+        assert_eq!(jobs.listed()?[0].status, Status::Running);
+        assert_eq!(statusline_jobs(room.path())[0].status, Status::Running);
+        assert_eq!(jobs.read("live1")?.status, Status::Running);
+        // The runner dies (the lock goes with it): now it is stale, once the start grace is over.
+        drop(runner);
+        File::options()
+            .write(true)
+            .open(jobs.path("live1", "run")?)?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
+        assert_eq!(statusline_jobs(room.path())[0].status, Status::Failed);
+        jobs.refresh(&mut job)?;
+        assert_eq!(job.status, Status::Failed);
+        assert_eq!(
+            jobs.read("live1")?.error.as_deref(),
+            Some("stale job: runner exited without recording a result")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_runner_that_never_started_is_stale_after_the_grace_and_a_new_one_is_not() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for id in ["fresh", "nofile"] {
+            dead_pid_job(&jobs, id)?;
+        }
+        // Created by `start` an instant before the runner locks it.
+        File::create(jobs.path("fresh", "run")?)?;
+        for (id, expected) in [("fresh", Status::Running), ("nofile", Status::Failed)] {
+            let mut job = jobs.read(id)?;
+            jobs.refresh(&mut job)?;
+            assert_eq!(job.status, expected, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_runner_finishing_after_its_job_failed_changes_nothing_and_holds_no_seat() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let elsewhere = tempfile::tempdir()?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        dead_pid_job(&jobs, "late1")?;
+        let mut job = jobs.read("late1")?;
+        jobs.refresh(&mut job)?;
+        assert_eq!(job.status, Status::Failed);
+        assert_eq!(registry::seated_elsewhere(elsewhere.path(), "codex"), 0);
+        let before = fs::read(jobs.path("late1", "json")?)?;
+        // The runner was in fact alive and now reports a result.
+        jobs.finish("late1", Ok(json!({"text": "garbage"})))?;
+        jobs.finish("late1", Err(&anyhow::anyhow!("boom")))?;
+        assert_eq!(fs::read(jobs.path("late1", "json")?)?, before);
+        assert!(!jobs.path("late1", "md")?.exists());
+        // Notes the runner still writes (session, changes) keep it failed and unseated.
+        jobs.record_session("late1", "sess")?;
+        jobs.record_call("late1", None, Some("a.txt".into()), None, None)?;
+        let job = jobs.read("late1")?;
+        assert_eq!(job.status, Status::Failed);
+        assert!(job.result.is_none());
+        assert_eq!(registry::seated_elsewhere(elsewhere.path(), "codex"), 0);
         Ok(())
     }
 
