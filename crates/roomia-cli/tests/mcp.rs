@@ -1460,6 +1460,37 @@ fn serves_lead_and_handoff_prompts() -> Result<()> {
 }
 
 #[test]
+fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let requests = [
+        json!(["Review this plan."]),
+        Value::Null,
+        json!({"task": null}),
+        json!({"task": " \t\n "}),
+        json!({"task": ""}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(id, arguments)| {
+        request(
+            id as u32 + 1,
+            "prompts/get",
+            json!({"name": "handoff", "arguments": arguments}),
+        )
+    })
+    .collect::<Vec<_>>();
+    let replies = transcript(&room, dir.path(), &requests, false)?;
+    let errors: Vec<_> = replies
+        .iter()
+        .map(|reply| reply["error"]["code"].as_i64())
+        .collect();
+    assert_eq!(errors, [Some(-32602); 5]);
+    assert!(!room.path().join("deliverables/handoff").exists());
+    Ok(())
+}
+
+#[test]
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2962,6 +2993,49 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     assert!(stderr.contains("without output"), "{stderr}");
     assert!(stderr.contains("usable result may exist"), "{stderr}");
     assert!(stderr.contains("deliverables/report.md"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn job_dismiss_rejects_a_non_leader_even_with_delegation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[statusline]\ndismiss = 'leader'\n",
+    )?;
+    let jobs = room.path().join("jobs");
+    fs::create_dir_all(&jobs)?;
+    let record = jobs.join("aaaaa.json");
+    let finished = serde_json::to_vec(&json!({
+        "id": "aaaaa", "agent": "codex", "status": "done", "task": "t", "pid": 0,
+        "started": Utc::now() - Duration::seconds(60), "finished": Utc::now(),
+    }))?;
+    fs::write(&record, &finished)?;
+    let mut child = cli(&room, dir.path())
+        .arg("mcp")
+        .env("ROOMIA_ROLE", "junior")
+        .env("ROOMIA_DELEGATE", "1")
+        .env("ROOMIA_ROOM_WRITES", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        tool(1, "job_dismiss", json!({"id": "aaaaa"}))
+    )?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("requires the room leader or user")
+    );
+    assert_eq!(fs::read(record)?, finished);
     Ok(())
 }
 

@@ -194,8 +194,16 @@ fn prompt(params: &Value) -> Result<Value, String> {
     let text = match params["name"].as_str() {
         Some("lead") => INSTRUCTIONS.to_owned(),
         Some("handoff") => {
-            let task = match params["arguments"].get("task") {
-                None | Some(Value::Null) => None,
+            let task_arg = match params.get("arguments") {
+                None => None,
+                Some(Value::Object(args)) => args.get("task"),
+                Some(_) => return Err("arguments must be an object".into()),
+            };
+            let task = match task_arg {
+                None => None,
+                Some(Value::String(task)) if task.trim().is_empty() => {
+                    return Err("handoff task must not be empty".into());
+                }
                 Some(Value::String(task)) => Some(task.as_str()),
                 Some(_) => return Err("task must be a string".into()),
             };
@@ -299,7 +307,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_dismiss",
-            "Remove a finished job from the status line. Only takes effect with dismiss = \"leader\" \
+            "Leader only. Remove a finished job from the status line. Only takes effect with dismiss = \"leader\" \
              under [statusline]; in the default auto mode it has no effect yet and the result says so.",
             json!({"id": job}),
             &["id"],
@@ -549,6 +557,7 @@ fn call_tool(
         ),
         "job_cancel" => Jobs::new(room).cancel(&job()?),
         "job_dismiss" => {
+            human_command()?;
             let mut result = Jobs::new(room).dismiss(&job()?)?;
             let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
             let effective = StatuslineConfig::load(home.as_deref(), room.path()).leader_dismiss;
