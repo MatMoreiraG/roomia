@@ -1406,6 +1406,60 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
 }
 
 #[test]
+fn serves_lead_and_handoff_prompts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            request(1, "initialize", json!({"protocolVersion": "2025-11-25"})),
+            request(2, "prompts/list", json!({})),
+            request(3, "prompts/get", json!({"name": "lead"})),
+            request(
+                4,
+                "prompts/get",
+                json!({"name": "handoff", "arguments": {"task": "Review this plan."}}),
+            ),
+            request(5, "prompts/get", json!({"name": "handoff"})),
+            request(6, "prompts/get", json!({"name": "nope"})),
+            request(
+                7,
+                "prompts/get",
+                json!({"name": "handoff", "arguments": {"task": 3}}),
+            ),
+            request(8, "prompts/get", json!({})),
+        ],
+        false,
+    )?;
+    assert!(replies[0]["result"]["capabilities"]["prompts"].is_object());
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    let names: Vec<_> = replies[1]["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|prompt| prompt["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["lead", "handoff"]);
+    let text = |reply: &Value| {
+        let message = &reply["result"]["messages"][0];
+        assert_eq!(message["content"]["type"], "text");
+        message["content"]["text"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(text(&replies[2]), instructions);
+    let handoff = text(&replies[3]);
+    assert!(handoff.contains("gemini_handoff") && handoff.contains("verbatim"));
+    assert!(handoff.ends_with("Task:\nReview this plan."));
+    assert!(text(&replies[4]).contains("Ask the user for the task"));
+    for reply in &replies[5..] {
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+    // A prompt only returns text; it must not create a handoff job.
+    assert!(!room.path().join("deliverables/handoff").exists());
+    Ok(())
+}
+
+#[test]
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;

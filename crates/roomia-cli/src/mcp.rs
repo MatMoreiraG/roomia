@@ -147,7 +147,7 @@ fn dispatch(
             connection.elicitation.initialize(version, params);
             json!({
                 "protocolVersion": version,
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {}, "prompts": {}},
                 "instructions": INSTRUCTIONS,
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
@@ -155,6 +155,11 @@ fn dispatch(
         "notifications/initialized" => return None,
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools(room)}),
+        "prompts/list" => json!({"prompts": prompts()}),
+        "prompts/get" => match prompt(params) {
+            Ok(result) => result,
+            Err(message) => return Some(rpc_error(id, -32602, &message)),
+        },
         "tools/call" => {
             let (text, is_error) = match call_tool(room, params, connection, write) {
                 Ok(Value::String(text)) => (text, false),
@@ -166,6 +171,51 @@ fn dispatch(
         _ => return Some(rpc_error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn prompts() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "lead",
+            "title": "Lead the room",
+            "description": "The leader playbook: how to run this room and delegate to agents.",
+            "arguments": []
+        }),
+        json!({
+            "name": "handoff",
+            "title": "Hand a task to Gemini",
+            "description": "Have the user run a task in Gemini themselves via gemini_handoff.",
+            "arguments": [{"name": "task", "description": "What Gemini should do.", "required": false}]
+        }),
+    ]
+}
+
+fn prompt(params: &Value) -> Result<Value, String> {
+    let text = match params["name"].as_str() {
+        Some("lead") => INSTRUCTIONS.to_owned(),
+        Some("handoff") => {
+            let task = match params["arguments"].get("task") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(task)) => Some(task.as_str()),
+                Some(_) => return Err("task must be a string".into()),
+            };
+            let mut text = String::from(
+                "The user wants to run this task in Gemini themselves. Call gemini_handoff with the task, then show its returned message to the user verbatim. Roomia tracks the handoff until the result file appears; read it with job_result.",
+            );
+            match task {
+                Some(task) => text.push_str(&format!("\n\nTask:\n{task}")),
+                None => text.push_str(
+                    "\n\nAsk the user for the task first if the conversation does not already say what it is.",
+                ),
+            }
+            text
+        }
+        Some(name) => return Err(format!("Unknown prompt: {name}")),
+        None => return Err("expected a prompt name".into()),
+    };
+    Ok(json!({
+        "messages": [{"role": "user", "content": {"type": "text", "text": text}}]
+    }))
 }
 
 fn tools(room: &Room) -> Vec<Value> {
@@ -201,7 +251,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "call_agent",
-            "Delegate a task. Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
+            "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
             json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
             &["task"],
         ),
@@ -237,7 +287,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_result",
-            "Read a completed job reply and usage. If the job ran past its estimate, the result says whether it counted as an estimating mistake or an error; an optional note says why it was slow.",
+            "Read a finished job's reply and usage (call_agent only starts the work). If the job ran past its estimate, the result says whether it counted as an estimating mistake or an error; an optional note says why it was slow.",
             json!({"id": job, "note": string}),
             &["id"],
         ),
@@ -256,7 +306,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "route",
-            "Rank eligible installed agents without calling them.",
+            "Preview which agent would take a task without calling any; use call_agent to actually delegate.",
             json!({"task": string, "tier": tier, "kind": kind}),
             &["task"],
         ),
