@@ -2775,7 +2775,7 @@ fn senior_token_warning_preserves_the_result_and_the_hard_cap_is_configurable() 
         r#"#!/bin/sh
 printf '%s\n' '{"type":"thread.started","thread_id":"big-job"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}'
-printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":4000000,"output_tokens":1000}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_tokens":1000}}'
 "#,
     )?;
     fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
@@ -2795,19 +2795,19 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":4000000,"output_
         result["warnings"][0]
             .as_str()
             .unwrap()
-            .contains("4001000 > 1000000")
+            .contains("401000 > 300000")
     );
 
     fs::write(
         room.path().join("room.toml"),
-        "[roles.senior]\nhard_max_tokens = 4000000\n",
+        "[roles.senior]\nhard_max_tokens = 400000\n",
     )?;
     let output = cli(&room, home)
         .args(["call", "codex", "big job"])
         .output()?;
     assert!(!output.status.success());
     assert!(
-        String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 4001000 > 4000000")
+        String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 401000 > 400000")
     );
     Ok(())
 }
