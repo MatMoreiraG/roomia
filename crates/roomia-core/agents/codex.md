@@ -6,5 +6,6 @@ summary: Best tokens-per-task in the bench; solid for multi-file implementation.
 - Quality: passed 3/3 with the best blind grades (82/90 vs 79 Claude, 76 subagent).
 - Use: effort `high` for core code, `medium` for small edits. Give a spec file path and a verify command; ask for a short reply.
 - Watch: tends to leave extra patch or report files under deliverables/; ask for "no extra files" when you do not want them.
+- Watch: under `intern` Codex has no shell and cannot read a repository, so use `senior` with a "do not edit" instruction for reviews; a 16-commit review used about 350k tokens. Codex finds real races (round 2 review: 12 issues, all valid) and stays the best reviewer for concurrency.
 - Quota: check `quota` first; 5 h window fills first on long jobs.
 Measured 2026-12-01, one run per cell, small tasks.
