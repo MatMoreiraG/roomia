@@ -16,7 +16,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    jobs::{JobSummary, Status, runner_alive},
+    jobs::{JobSummary, Jobs, Status, runner_alive},
     state,
 };
 
@@ -152,20 +152,7 @@ pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Resul
 /// Registers the running and queued jobs a reader of `room` found alive, for jobs started before
 /// the registry existed. Writes nothing when the entry already lists them.
 pub fn register_pending(room: &Path, jobs: &[JobSummary], now: DateTime<Utc>) {
-    let events = jobs
-        .iter()
-        .filter(|job| matches!(job.status, Status::Running | Status::Queued))
-        .filter_map(|job| {
-            let pid = job.pid?;
-            Some(Event::new(
-                &job.id, &job.agent, job.status, pid, job.birth, None,
-            ))
-        })
-        .filter(|event| event.process.is_some())
-        .collect::<Vec<_>>();
-    if !events.is_empty() {
-        let _ = record(room, &events, now);
-    }
+    Jobs::register_pending(room, jobs, now);
 }
 
 /// Jobs of `agent` running in rooms other than `own`, whose process is still alive.
@@ -192,6 +179,7 @@ fn seated_in(dir: &Path, own: &Path, agent: &str) -> usize {
                             .jobs
                             .get(*id)
                             .is_some_and(|process| process.alive(&entry.room, id))
+                        && Jobs::owns_chair(&entry.room, id, agent)
                 })
                 .count()
         })
@@ -306,6 +294,13 @@ mod tests {
         }
     }
 
+    fn job_record(id: &str, agent: &str, status: &str, process: Process) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "agent": agent, "status": status, "started": now(),
+            "task": "", "pid": process.pid, "birth": process.birth,
+        })
+    }
+
     #[test]
     fn writes_on_start_and_finish_only() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -407,15 +402,17 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let chat = room(dir.path(), "chat")?;
         let other = room(dir.path(), "other")?;
-        let job = |id: &str, status: &str, pid: u32| -> Result<JobSummary> {
-            Ok(serde_json::from_value(serde_json::json!({
-                "id": id, "agent": "codex", "status": status, "started": now(),
-                "pid": pid, "birth": process_birth(pid),
-            }))?)
+        let job = |id: &str, status: &str| -> Result<JobSummary> {
+            let record = job_record(id, "codex", status, me());
+            fs::write(
+                chat.join("jobs").join(format!("{id}.json")),
+                record.to_string(),
+            )?;
+            Ok(serde_json::from_value(record)?)
         };
-        register_pending(&chat, &[job("done1", "done", process::id())?], now());
+        register_pending(&chat, &[job("done1", "done")?], now());
         assert!(!entry_path(&directory()?, &chat).exists());
-        register_pending(&chat, &[job("run01", "running", process::id())?], now());
+        register_pending(&chat, &[job("run01", "running")?], now());
         let found = other_rooms(&other, now() + TimeDelta::days(1), |_| {
             TimeDelta::minutes(15)
         });
@@ -456,9 +453,23 @@ mod tests {
                     ("gone", dead, Some("codex")),
                     ("wait", me(), None),
                     ("local", me(), Some("local")),
+                    ("finished", me(), Some("codex")),
                 ],
             ))?,
         )?;
+        for (room, id, agent, status, process) in [
+            (&own, "mine", "codex", "running", me()),
+            (&other, "live", "codex", "running", me()),
+            (&other, "gone", "codex", "running", dead),
+            (&other, "wait", "codex", "queued", me()),
+            (&other, "local", "local", "running", me()),
+            (&other, "finished", "codex", "done", me()),
+        ] {
+            fs::write(
+                room.join("jobs").join(format!("{id}.json")),
+                job_record(id, agent, status, process).to_string(),
+            )?;
+        }
         assert_eq!(seated_in(&registry, &own, "codex"), 1);
         assert_eq!(seated_in(&registry, &own, "local"), 1);
         assert_eq!(seated_in(&registry, &own, "claude"), 0);

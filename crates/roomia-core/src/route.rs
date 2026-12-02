@@ -912,9 +912,14 @@ pub fn route(
             return Err(error);
         }
         if let Some(kind) = kind {
-            bail!(
-                "no eligible installed agent lists routes = [\"{kind}\"]; add it to an agent in routing.toml"
-            );
+            if settings
+                .0
+                .values()
+                .any(|strength| strength.routes.iter().any(|route| route == kind))
+            {
+                bail!("no eligible installed agent for kind {kind:?}");
+            }
+            bail!("no agent lists routes = [\"{kind}\"]; add it to an agent in routing.toml");
         }
         bail!("no eligible installed adapter for a {} task", tier.name());
     };
@@ -1310,6 +1315,46 @@ effort = "max"
             "{error}"
         );
         assert!(go("x", None, Some("Bad Kind")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_configured_kind_reports_unavailable_agents_without_suggesting_a_new_route() -> Result<()> {
+        let settings = Settings::parse("[local]\nroutes = ['review']\ntiers = ['junior']")?;
+        let mut quota = Quota {
+            agent: "local".into(),
+            windows: Vec::new(),
+            limits: Limits::default(),
+            plan: Some("local".into()),
+            error: None,
+        };
+        let now = DateTime::from_timestamp_secs(0).unwrap();
+        let unavailable = |quota: &Quota, tier, local_available| {
+            route(
+                "Review the plan",
+                tier,
+                Some("review"),
+                std::slice::from_ref(quota),
+                &settings,
+                now,
+                || local_available,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        let closed_power_gate = unavailable(&quota, None, false);
+        let wrong_tier = unavailable(&quota, Some(Tier::Senior), true);
+        quota.windows.push(Window {
+            name: "5 h".into(),
+            used: Reading::Exact(90.0),
+            resets_at: None,
+            read_at: None,
+            credits: None,
+        });
+        let quota_threshold = unavailable(&quota, None, true);
+        for error in [closed_power_gate, wrong_tier, quota_threshold] {
+            assert_eq!(error, "no eligible installed agent for kind \"review\"");
+        }
         Ok(())
     }
 

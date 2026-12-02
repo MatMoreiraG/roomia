@@ -196,6 +196,23 @@ impl Job {
         self.status == Status::Running || self.stopping
     }
 
+    fn registry_event(&self) -> registry::Event<'_> {
+        // Cancellation is visible immediately, but the adapter still occupies the chair.
+        let status = if self.stopping {
+            Status::Running
+        } else {
+            self.status
+        };
+        registry::Event::new(
+            &self.id,
+            &self.agent,
+            status,
+            self.pid,
+            self.birth,
+            self.finished,
+        )
+    }
+
     fn label(&self) -> String {
         self.status.label(self.chair)
     }
@@ -450,17 +467,45 @@ impl Jobs {
         )?;
         if let Some(room) = self.0.parent() {
             // Best effort: the status lines of other rooms read this registry.
-            let event = registry::Event::new(
-                &job.id,
-                &job.agent,
-                job.status,
-                job.pid,
-                job.birth,
-                job.finished,
-            );
-            let _ = registry::record(room, &[event], Utc::now());
+            let _ = registry::record(room, &[job.registry_event()], Utc::now());
         }
         Ok(())
+    }
+
+    pub(crate) fn register_pending(room: &Path, snapshot: &[JobSummary], now: DateTime<Utc>) {
+        let mut pending = snapshot
+            .iter()
+            .filter(|job| matches!(job.status, Status::Running | Status::Queued))
+            .peekable();
+        if pending.peek().is_none() {
+            return;
+        }
+        let jobs = Self(room.join("jobs"));
+        let Ok(lock) = File::open(&jobs.0) else {
+            return;
+        };
+        if lock.try_lock().is_err() {
+            return;
+        }
+        let _lock = UnlockOnDrop(lock);
+        // A snapshot can outlive a job or an attempt. Re-read while saves are excluded.
+        let current = pending
+            .filter_map(|job| jobs.read(&job.id).ok())
+            .collect::<Vec<_>>();
+        let events = current
+            .iter()
+            .map(Job::registry_event)
+            .filter(|event| event.process.is_some())
+            .collect::<Vec<_>>();
+        if !events.is_empty() {
+            let _ = registry::record(room, &events, now);
+        }
+    }
+
+    pub(crate) fn owns_chair(room: &Path, id: &str, agent: &str) -> bool {
+        Self(room.join("jobs"))
+            .read(id)
+            .is_ok_and(|job| job.agent == agent && job.occupies_chair())
     }
 
     fn ids(&self) -> Result<Vec<String>> {
@@ -608,10 +653,6 @@ impl Jobs {
 
     fn scanned_if_present(&self, id: &str) -> Result<bool> {
         Ok(self.path(id, "json")?.try_exists()? && self.scanned(id).is_some())
-    }
-
-    fn agent_available(&self, agent: &str, active: usize, settings: &Settings) -> Result<bool> {
-        self.agent_available_with(agent, active, settings, &user_caps())
     }
 
     fn agent_available_with(
@@ -831,7 +872,8 @@ impl Jobs {
         detach(&mut command)?;
         // The runner locks this file for its whole life, so any observer can tell a live runner
         // from a dead one even when it cannot see the runner's pid (another pid namespace).
-        File::create(self.path(&id, "run")?).context("could not create the runner lock")?;
+        fs::write(self.path(&id, "run")?, RUNNER_LOCK_FORMAT)
+            .context("could not create the runner lock")?;
         let mut child = command.spawn().context("could not start job runner")?;
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.plan = Some(plan);
@@ -1195,11 +1237,25 @@ impl Jobs {
     }
 
     pub fn attempt(&self, id: &str, adapter: &str, config: &Config) -> Result<Option<usize>> {
+        self.attempt_with(id, adapter, config, &user_caps())
+    }
+
+    fn attempt_with(
+        &self,
+        id: &str,
+        adapter: &str,
+        config: &Config,
+        caps: &BTreeMap<String, usize>,
+    ) -> Result<Option<usize>> {
         let lock = self.lock()?;
         let mut job = self.read(id)?;
         ensure!(job.status == Status::Running, "job cancelled");
         let model = config.effective_model(adapter);
         let agent = config.agent(adapter);
+        // A fallback that keeps its chair reserves the new agent just like the scheduler does.
+        let chairs = (job.agent != agent && caps.contains_key(agent))
+            .then(registry::lock_chairs)
+            .transpose()?;
         if job.agent != agent {
             let settings = Settings::load(self.0.parent().context("missing room")?)?;
             let mut active = 0;
@@ -1213,7 +1269,7 @@ impl Jobs {
                 active += usize::from(other.occupies_chair());
                 waiting |= other.status == Status::Queued;
             }
-            if waiting || !self.agent_available(agent, active, &settings)? {
+            if waiting || !self.agent_available_with(agent, active, &settings, caps)? {
                 if let Some(chair) = job.chair.take() {
                     job.vacated_chairs.insert(chair, job.started);
                 }
@@ -1240,6 +1296,7 @@ impl Jobs {
         job.timeout_seconds = Some(config.timeout.as_secs_f64());
         job.hard_timeout_seconds = Some(config.hard_timeout.as_secs_f64());
         self.save(&job)?;
+        drop(chairs);
         drop(lock);
         if job.status == Status::Queued {
             self.await_chair(id)?;
@@ -1257,16 +1314,27 @@ impl Jobs {
     }
 
     /// Marks the runner as alive until the returned file is dropped (or the process exits).
+    #[cfg(target_os = "linux")]
     fn hold_runner_lock(&self, id: &str) -> Result<File> {
+        use nix::{
+            errno::Errno,
+            fcntl::{FcntlArg, fcntl},
+        };
+
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.path(id, "run")?)?;
-        match file.try_lock() {
-            Ok(()) => Ok(file),
-            Err(TryLockError::WouldBlock) => bail!("job {id} already has a runner"),
-            Err(TryLockError::Error(error)) => Err(error.into()),
+        match fcntl(&file, FcntlArg::F_OFD_SETLK(&runner_lock_request())) {
+            Ok(_) => Ok(file),
+            Err(Errno::EACCES | Errno::EAGAIN) => bail!("job {id} already has a runner"),
+            Err(error) => Err(error.into()),
         }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn hold_runner_lock(&self, _id: &str) -> Result<File> {
+        bail!("background jobs require Linux")
     }
 
     fn handoff_result(&self, id: &str) -> PathBuf {
@@ -1853,6 +1921,50 @@ pub(crate) fn process_birth(_pid: u32) -> Option<u64> {
 /// How long a runner lock file may exist unlocked before an invisible pid counts as dead: the
 /// parent creates the file just before the runner starts and takes the lock.
 const RUNNER_START_GRACE: Duration = Duration::from_secs(5);
+const RUNNER_LOCK_FORMAT: &[u8] = b"ofd\n";
+
+#[cfg(target_os = "linux")]
+fn runner_lock_request() -> nix::libc::flock {
+    use nix::libc;
+
+    libc::flock {
+        l_type: libc::F_WRLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    }
+}
+
+fn runner_lock_held(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::{
+            fcntl::{FcntlArg, fcntl},
+            libc,
+        };
+
+        // GETLK observes the open-file-description lock without acquiring one.
+        let mut request = runner_lock_request();
+        if fcntl(file, FcntlArg::F_OFD_GETLK(&mut request)).is_ok()
+            && i32::from(request.l_type) != libc::F_UNLCK
+        {
+            return true;
+        }
+    }
+
+    // Empty files were used by older runners holding a BSD flock.
+    if file.metadata().is_ok_and(|meta| meta.len() == 0) {
+        match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => return true,
+            Ok(()) => {
+                let _ = file.unlock();
+            }
+            Err(TryLockError::Error(_)) => {}
+        }
+    }
+    false
+}
 
 /// Whether the background runner of job `id` (records in `jobs_dir`) is alive. The pid check alone
 /// fails for an observer in another pid namespace (a sandboxed agent calling `roomia jobs`): it
@@ -1866,18 +1978,13 @@ pub(crate) fn runner_alive(jobs_dir: &Path, id: &str, pid: u32, birth: Option<u6
     let Ok(file) = File::open(jobs_dir.join(format!("{id}.run"))) else {
         return false;
     };
-    match file.try_lock_shared() {
-        Err(TryLockError::WouldBlock) => true,
-        Ok(()) => {
-            let _ = file.unlock();
-            file.metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age < RUNNER_START_GRACE)
-        }
-        Err(TryLockError::Error(_)) => false,
-    }
+    runner_lock_held(&file)
+        || file
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < RUNNER_START_GRACE)
 }
 
 pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
@@ -2212,6 +2319,104 @@ mod tests {
     }
 
     #[test]
+    fn a_fallback_must_take_the_global_lock_before_claiming_a_capped_agent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = Room::init(dir.path().join("first"))?;
+        let second = Room::init(dir.path().join("second"))?;
+        let (one, two) = (Jobs::new(&first), Jobs::new(&second));
+        fs::create_dir_all(&one.0)?;
+        fs::create_dir_all(&two.0)?;
+        let config = Config::default();
+        let caps = BTreeMap::from([("codex".to_owned(), 1)]);
+        let mut job = Job::running("first".into(), "opencode", &config, "", process::id());
+        job.chair = Some(1);
+        one.save(&job)?;
+
+        // Make the lock impossible to acquire. A fallback must not publish a seat without it.
+        let lock_path = crate::state::base_path()?.join("rooms/.chairs.lock");
+        fs::create_dir(&lock_path)?;
+        assert!(one.attempt_with("first", "codex", &config, &caps).is_err());
+        assert_eq!(one.read("first")?.agent, "opencode");
+        fs::remove_dir(lock_path)?;
+
+        assert_eq!(one.attempt_with("first", "codex", &config, &caps)?, Some(1));
+        two.save(&Job::queued(
+            "second".into(),
+            "codex",
+            &config,
+            "",
+            process::id(),
+        ))?;
+        two.schedule_with(4, &Settings::default(), &caps)?;
+        assert_eq!(two.read("second")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_statusline_snapshot_cannot_restore_a_finished_sync_jobs_seat() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        jobs.save(&Job::running(
+            "sync".into(),
+            "codex",
+            &Config::default(),
+            "",
+            process::id(),
+        ))?;
+        let snapshot = statusline_jobs(room.path());
+        assert_eq!(snapshot[0].status, Status::Running);
+
+        jobs.finish("sync", Ok(json!({"text": "done"})))?;
+        assert_eq!(jobs.read("sync")?.status, Status::Done);
+        assert_eq!(registry::seated_elsewhere(dir.path(), "codex"), 0);
+        registry::register_pending(room.path(), &snapshot, Utc::now());
+        assert_eq!(registry::seated_elsewhere(dir.path(), "codex"), 0);
+        let later = Utc::now() + chrono::TimeDelta::days(1);
+        assert!(registry::other_rooms(dir.path(), later, |_| chrono::TimeDelta::zero()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_call_holds_its_global_chair_until_the_runner_finishes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = Room::init(dir.path().join("first"))?;
+        let second = Room::init(dir.path().join("second"))?;
+        let (one, two) = (Jobs::new(&first), Jobs::new(&second));
+        fs::create_dir_all(&one.0)?;
+        fs::create_dir_all(&two.0)?;
+        let config = Config::default();
+        let settings = Settings::default();
+        let caps = BTreeMap::from([("codex".to_owned(), 1)]);
+        let mut job = Job::running("first".into(), "codex", &config, "", process::id());
+        job.chair = Some(1);
+        one.save(&job)?;
+
+        // Cancellation has been saved, but the runner has yet to reap its adapter.
+        job.status = Status::Failed;
+        job.error = Some("cancelled".into());
+        job.finished = Some(Utc::now());
+        job.stopping = true;
+        one.save(&job)?;
+        two.save(&Job::queued(
+            "second".into(),
+            "codex",
+            &config,
+            "",
+            process::id(),
+        ))?;
+        two.schedule_with(4, &settings, &caps)?;
+        assert_eq!(two.read("second")?.status, Status::Queued);
+
+        one.finish("first", Err(&anyhow::anyhow!("job cancelled")))?;
+        assert_eq!(one.read("first")?.status, Status::Failed);
+        two.schedule_with(4, &settings, &caps)?;
+        assert_eq!(two.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
     fn a_dead_process_in_another_room_does_not_hold_a_global_chair() -> Result<()> {
         let (first_dir, second_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let (first, second) = (
@@ -2254,6 +2459,33 @@ mod tests {
         job.pid = u32::MAX - 1;
         job.birth = Some(1);
         jobs.save(&job)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_liveness_probe_cannot_exclude_the_starting_runner() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let path = jobs.path("start", "run")?;
+        fs::write(&path, RUNNER_LOCK_FORMAT)?;
+        assert!(runner_alive(&jobs.0, "start", u32::MAX - 1, Some(1)));
+
+        // Pause an old-style probe after it has acquired its shared lock.
+        let probe = File::open(&path)?;
+        probe.try_lock_shared()?;
+        let runner = jobs.hold_runner_lock("start")?;
+        assert!(jobs.hold_runner_lock("start").is_err());
+
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        assert!(runner_alive(&jobs.0, "start", u32::MAX - 1, Some(1)));
+        drop(runner);
+        assert!(!runner_alive(&jobs.0, "start", u32::MAX - 1, Some(1)));
+        Ok(())
     }
 
     #[test]
@@ -2305,6 +2537,21 @@ mod tests {
             jobs.refresh(&mut job)?;
             assert_eq!(job.status, expected, "{id}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_runner_using_flock_is_still_visible() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let legacy = File::create(jobs.path("legacy", "run")?)?;
+        legacy.set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        legacy.try_lock()?;
+        assert!(runner_alive(&jobs.0, "legacy", u32::MAX - 1, Some(1)));
+        drop(legacy);
+        assert!(!runner_alive(&jobs.0, "legacy", u32::MAX - 1, Some(1)));
         Ok(())
     }
 
