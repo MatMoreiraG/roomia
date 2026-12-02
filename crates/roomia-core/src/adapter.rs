@@ -9,7 +9,7 @@ use std::{
     str::FromStr,
     sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    activity,
     call_policy::{
         Continue, DEFAULT_HARD_TIMEOUT, DEFAULT_TIMEOUT, Notes, OnMaxContext, PromptOptions,
         RoomPolicy, SessionOptions,
@@ -588,8 +589,12 @@ pub(crate) fn call(
     let workspace = workspace.start(room, &job)?;
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
+    let started_at = SystemTime::now();
     session.save_to = Some((Jobs::new(room), job.clone()));
-    let mut result = run(&config, &role, &mut session, &prompt);
+    let mut result = {
+        let _watch = activity::watch_room(room);
+        run(&config, &role, &mut session, &prompt)
+    };
     let seconds = started.elapsed().as_secs_f64();
     if result
         .as_ref()
@@ -617,6 +622,15 @@ pub(crate) fn call(
         && let Err(error) = result
     {
         result = Err(error.context(warning.clone()));
+    }
+    let left_behind = || activity::failure_note(room, report.changes.as_deref(), started_at);
+    if result
+        .as_ref()
+        .is_err_and(|error| error.is::<CallTimeout>())
+        && let Some(note) = left_behind()
+        && let Err(error) = result
+    {
+        result = Err(error.context(note));
     }
     let cancelled = if jobs::cancellable() {
         jobs::check_cancelled()
@@ -662,9 +676,13 @@ pub(crate) fn call(
     if let Some(measurement) = &measurement
         && let Err(error) = role.check_usage(measurement.usage)
     {
+        let error = match left_behind() {
+            Some(note) => format!("{error}\n{note}"),
+            None => error.to_string(),
+        };
         violation = Some(match violation {
             Some(previous) => format!("{previous}\n{error}"),
-            None => error.to_string(),
+            None => error,
         });
     }
     if session_id.is_some()
@@ -1072,6 +1090,7 @@ pub(crate) fn spawn_checked(
         let mut stdout_done = false;
         let mut stderr = Vec::new();
         let mut stderr_done = false;
+        let mut files = limits.idle.and_then(|_| activity::Poller::start());
         let log_output = limits.log && jobs::active();
         let mut stdout_line = |line: &[u8]| {
             if log_output {
@@ -1102,6 +1121,9 @@ pub(crate) fn spawn_checked(
                 });
             }
             let now = Instant::now();
+            if files.as_mut().is_some_and(|files| files.active(now)) {
+                last_output = now;
+            }
             let hard_left = limits
                 .hard
                 .saturating_sub(limits.spent.saturating_add(now - started));
@@ -1288,6 +1310,56 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"xxxxx");
         assert_eq!(lines, [b"xxxxx".to_vec()]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_changes_in_watched_directories_reset_the_idle_timer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let idle = Duration::from_millis(400);
+        let limits = ProcessLimits {
+            idle: Some(idle),
+            ..Duration::from_secs(10).into()
+        };
+        // Silent on stdout and stderr, but writes a file every 100 ms for about 1.2 s.
+        let script = format!(
+            "for n in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $n > {}/out; /bin/sleep 0.1; done",
+            dir.path().display()
+        );
+        let run = || {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &script]);
+            spawn(cmd, limits, |_| Ok(()))
+        };
+        let watch = activity::watch(
+            dir.path(),
+            vec![dir.path().to_owned()],
+            Duration::from_millis(50),
+        );
+        assert!(run()?.status.success());
+        drop(watch);
+
+        // Without the watch the same silent CLI is killed by the idle timeout.
+        let error = run().err().unwrap();
+        assert!(matches!(
+            error.downcast_ref::<CallTimeout>(),
+            Some(CallTimeout::Idle(limit)) if *limit == idle
+        ));
+
+        // A watched directory that stays untouched does not keep a silent CLI alive.
+        let _watch = activity::watch(
+            dir.path(),
+            vec![dir.path().to_owned()],
+            Duration::from_millis(50),
+        );
+        let mut silent = Command::new("/bin/sh");
+        silent.args(["-c", "/bin/sleep 5"]);
+        let error = spawn(silent, limits, |_| Ok(())).err().unwrap();
+        assert!(matches!(
+            error.downcast_ref::<CallTimeout>(),
+            Some(CallTimeout::Idle(_))
+        ));
         Ok(())
     }
 }

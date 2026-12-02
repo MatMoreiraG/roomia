@@ -2920,6 +2920,52 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
 }
 
 #[test]
+fn a_job_that_fails_by_token_cap_or_idle_timeout_names_the_files_it_wrote() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+echo report > deliverables/report.md
+case "$*" in
+*silent*) /bin/sleep 5 ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"big-job"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_tokens":1000}}'
+"#,
+    )?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[roles.senior]\nhard_max_tokens = 400000\n",
+    )?;
+    let output = cli(&room, home)
+        .args(["call", "codex", "big job"])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains("hard token cap exceeded: 401000 > 400000"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("usable result may exist"), "{stderr}");
+    assert!(stderr.contains("deliverables/report.md"), "{stderr}");
+
+    let output = cli(&room, home)
+        .args(["call", "codex", "silent", "--timeout", "300ms"])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("without output"), "{stderr}");
+    assert!(stderr.contains("usable result may exist"), "{stderr}");
+    assert!(stderr.contains("deliverables/report.md"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;
