@@ -42,6 +42,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # args = []
 # workspace = "exclusive"
 # tiers = ["junior"]
+# routes = ["review"]  # kinds of work auto routing sends here when asked (kind = "review")
 # enabled = true
 # weight = 3
 # sandbox = "required"
@@ -192,6 +193,7 @@ struct Strength {
     limits: BTreeMap<String, u8>,
     label: Option<String>,
     tiers: Vec<Tier>,
+    routes: Vec<String>,
     enabled: bool,
     weight: i64,
     model: Option<String>,
@@ -231,6 +233,7 @@ impl Default for Settings {
                         limits: BTreeMap::new(),
                         label: None,
                         tiers,
+                        routes: Vec::new(),
                         enabled: true,
                         weight,
                         model: None,
@@ -265,6 +268,11 @@ impl Settings {
 
     pub fn agents(&self) -> impl Iterator<Item = &str> {
         self.0.keys().map(String::as_str)
+    }
+
+    /// Kinds of work the agent was picked for (`routes` in routing.toml); empty means none.
+    pub fn routes(&self, agent: &str) -> &[String] {
+        self.0.get(agent).map_or(&[], |entry| &entry.routes)
     }
 
     pub fn adapter(&self, agent: &str) -> Option<&str> {
@@ -595,6 +603,14 @@ impl Settings {
                 if let Some(tiers) = field(&mut table, "tiers")? {
                     strength.tiers = tiers;
                 }
+                if let Some(routes) = field::<Vec<String>>(&mut table, "routes")
+                    .context("routes must be an array of strings")?
+                {
+                    for kind in &routes {
+                        ensure!(valid_kind(kind), "invalid routes entry {kind:?}");
+                    }
+                    strength.routes = routes;
+                }
                 known_fields(&table, &name)?;
                 settings.0.insert(name.clone(), strength);
                 Ok(())
@@ -603,6 +619,15 @@ impl Settings {
         }
         Ok(settings)
     }
+}
+
+/// A kind of work (`review`, `explain`) an agent may list in `routes`; lowercase so matching is exact.
+pub fn valid_kind(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 32
+        && kind
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
 }
 
 pub fn valid_agent_name(name: &str) -> bool {
@@ -782,19 +807,28 @@ pub struct Decision {
 pub fn route(
     task: &str,
     tier: Option<Tier>,
+    kind: Option<&str>,
     quotas: &[Quota],
     settings: &Settings,
     now: DateTime<Utc>,
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
-    let tier = tier.unwrap_or_else(|| infer_tier(task));
+    if let Some(kind) = kind {
+        ensure!(valid_kind(kind), "invalid kind {kind:?}");
+    }
+    // A kind picks agents by the user's `routes` lists, so the inferred tier does not narrow it; an explicit tier still does.
+    let tier_filter = tier.or_else(|| kind.is_none().then(|| infer_tier(task)));
+    let tier = tier_filter.unwrap_or_else(|| infer_tier(task));
     let large = is_large_task(task);
     let mut limited = Vec::new();
     let mut ranked: Vec<_> = quotas
         .iter()
         .filter_map(|quota| {
             let strength = settings.0.get(&quota.agent)?;
-            if !strength.enabled || !strength.tiers.contains(&tier) {
+            if !strength.enabled
+                || tier_filter.is_some_and(|tier| !strength.tiers.contains(&tier))
+                || kind.is_some_and(|kind| !strength.routes.iter().any(|route| route == kind))
+            {
                 return None;
             }
             if strength.adapter == "local" && !local_available() {
@@ -877,6 +911,11 @@ pub fn route(
         if let Some(error) = limited.into_iter().next() {
             return Err(error);
         }
+        if let Some(kind) = kind {
+            bail!(
+                "no eligible installed agent lists routes = [\"{kind}\"]; add it to an agent in routing.toml"
+            );
+        }
         bail!("no eligible installed adapter for a {} task", tier.name());
     };
     let details = if chosen.free {
@@ -888,7 +927,11 @@ pub fn route(
     } else {
         chosen.headroom_description()
     };
-    let mut reason = format!("{}: {} task, {details}", chosen.agent, tier.name());
+    let what = kind.map_or_else(
+        || format!("{} task", tier.name()),
+        |kind| format!("{kind} work"),
+    );
+    let mut reason = format!("{}: {what}, {details}", chosen.agent);
     if let (true, Some(pace)) = (chosen.preferred, chosen.pace_credits_per_day) {
         reason.push_str(&format!(
             "; large task and pace {pace:.1} credits/day is above {:.1}",
@@ -1058,7 +1101,7 @@ effort = "max"
                 None,
             ),
         ];
-        let decision = route("Format files", None, &quotas, &settings, now, || true)?;
+        let decision = route("Format files", None, None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "opencode");
         assert!(decision.reason.contains("free"));
         let ranking: Vec<_> = decision
@@ -1078,6 +1121,7 @@ effort = "max"
         let decision = route(
             "Format files",
             Some(Tier::Senior),
+            None,
             &quotas,
             &settings,
             now,
@@ -1086,7 +1130,15 @@ effort = "max"
         assert_eq!(decision.agent, "codex");
         assert!(decision.reason.contains("35.0%/day"));
         quotas[2].windows[0].used = Reading::Exact(95.0);
-        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
+        let decision = route(
+            "Design a cache",
+            None,
+            None,
+            &quotas,
+            &settings,
+            now,
+            || true,
+        )?;
         assert_eq!(decision.agent, "agy");
         assert_eq!(decision.ranked.len(), 1);
 
@@ -1100,7 +1152,15 @@ effort = "max"
                 None,
             ),
         ];
-        let decision = route("Design a cache", None, &quotas, &settings, now, || true)?;
+        let decision = route(
+            "Design a cache",
+            None,
+            None,
+            &quotas,
+            &settings,
+            now,
+            || true,
+        )?;
         assert_eq!(decision.agent, "agy");
         assert!(
             decision.ranked[1]
@@ -1138,6 +1198,7 @@ effort = "max"
             let decision = route(
                 task,
                 None,
+                None,
                 &[opencode.clone(), quota],
                 &settings,
                 now,
@@ -1150,6 +1211,7 @@ effort = "max"
         assert_eq!(ranking(rich.clone(), &large)?, ["copilot", "opencode"]);
         let decision = route(
             &large,
+            None,
             None,
             &[opencode.clone(), rich.clone()],
             &settings,
@@ -1202,6 +1264,75 @@ effort = "max"
     }
 
     #[test]
+    fn routes_a_kind_only_to_agents_that_list_it() -> Result<()> {
+        let settings = Settings::parse(
+            "[opencode]\nroutes = ['review', 'explain']\nweight = 1\n[codex]\nroutes = ['review']\nweight = 5\ntiers = ['senior']\n[agy]\nweight = 9",
+        )?;
+        assert_eq!(settings.routes("opencode"), ["review", "explain"]);
+        assert!(settings.routes("agy").is_empty());
+        let now = DateTime::from_timestamp_secs(0).unwrap();
+        let quotas = [
+            crate::adapters::opencode::quota(),
+            Quota {
+                agent: "codex".into(),
+                windows: Vec::new(),
+                limits: Limits::default(),
+                plan: None,
+                error: None,
+            },
+            Quota {
+                agent: "agy".into(),
+                windows: Vec::new(),
+                limits: Limits::default(),
+                plan: None,
+                error: None,
+            },
+        ];
+        let go = |task, tier, kind| route(task, tier, kind, &quotas, &settings, now, || true);
+        // The kind ignores the inferred tier: a senior-sounding review still reaches opencode, but weight orders them.
+        let decision = go("Design a cache", None, Some("review"))?;
+        let agents: Vec<_> = decision.ranked.iter().map(|c| c.agent.as_str()).collect();
+        assert_eq!(agents, ["codex", "opencode"]);
+        assert!(decision.reason.starts_with("codex: review work"));
+        let decision = go("Format files", None, Some("explain"))?;
+        assert_eq!(decision.agent, "opencode");
+        // An explicit tier still narrows the kind.
+        let decision = go("Format files", Some(Tier::Junior), Some("review"))?;
+        assert_eq!(decision.agent, "opencode");
+        assert_eq!(decision.ranked.len(), 1);
+        // Without a kind every agent stays eligible and `routes` has no effect.
+        let decision = go("Format files", Some(Tier::Junior), None)?;
+        assert!(decision.ranked.iter().any(|c| c.agent == "agy"));
+        // A kind nobody lists is an error that names the fix.
+        let error = go("Format files", None, Some("comment")).unwrap_err();
+        assert!(
+            error.to_string().contains("routes = [\"comment\"]"),
+            "{error}"
+        );
+        assert!(go("x", None, Some("Bad Kind")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn routes_are_validated_and_stay_apart_from_permission_roles() -> Result<()> {
+        assert!(Settings::parse("[codex]\nroutes = 'review'").is_err());
+        assert!(Settings::parse("[codex]\nroutes = ['Review']").is_err());
+        assert!(Settings::parse("[codex]\nroutes = ['']").is_err());
+        let settings = Settings::parse(
+            "[codex]\nroles = ['junior', 'senior']\nroutes = ['review']\nlock_role = true",
+        )?;
+        assert_eq!(settings.routes("codex"), ["review"]);
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let policy = roles::Policy::load(&room)?;
+        assert_eq!(
+            settings.agent_roles("codex", &policy)?.allowed_roles,
+            ["junior", "senior"]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn skips_local_when_power_check_fails() -> Result<()> {
         let quotas = [
             crate::adapters::local::quota(),
@@ -1209,10 +1340,10 @@ effort = "max"
         ];
         let settings = Settings::default();
         let now = Utc::now();
-        let decision = route("format", None, &quotas, &settings, now, || false)?;
+        let decision = route("format", None, None, &quotas, &settings, now, || false)?;
         assert_eq!(decision.agent, "opencode");
         assert_eq!(decision.ranked.len(), 1);
-        let decision = route("format", None, &quotas, &settings, now, || true)?;
+        let decision = route("format", None, None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "opencode");
         assert_eq!(decision.ranked[1].agent, "local");
         assert!(decision.ranked[1].free);

@@ -124,6 +124,9 @@ enum Action {
         task: String,
         #[arg(long)]
         tier: Option<Tier>,
+        /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
+        #[arg(long)]
+        kind: Option<String>,
     },
     #[cfg(target_os = "linux")]
     Worker {
@@ -306,6 +309,7 @@ fn route_task(
     room: &Room,
     task: &str,
     tier: Option<Tier>,
+    kind: Option<&str>,
     settings: &Settings,
 ) -> Result<Decision> {
     let installed: Vec<_> = instances::all(room, settings)?
@@ -322,7 +326,7 @@ fn route_task(
             })
         })
         .collect();
-    route(task, tier, &quotas, settings, Utc::now(), || {
+    route(task, tier, kind, &quotas, settings, Utc::now(), || {
         Local::default().available(room)
     })
 }
@@ -664,9 +668,15 @@ fn main() -> Result<()> {
             }
         }
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
-        Action::Route { task, tier } => {
+        Action::Route { task, tier, kind } => {
             let room = Room::open(room_path)?;
-            let decision = route_task(&room, &task, tier, &Settings::load(room.path())?)?;
+            let decision = route_task(
+                &room,
+                &task,
+                tier,
+                kind.as_deref(),
+                &Settings::load(room.path())?,
+            )?;
             println!("{}", decision.reason);
             for candidate in decision.ranked {
                 println!(
@@ -696,7 +706,7 @@ fn main() -> Result<()> {
                 |agent, prompt| {
                     let settings = Settings::load(room.path())?;
                     let name = if agent == "auto" {
-                        route_task(&room, prompt, None, &settings)?.agent
+                        route_task(&room, prompt, None, None, &settings)?.agent
                     } else {
                         agent.to_owned()
                     };

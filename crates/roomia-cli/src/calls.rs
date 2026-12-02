@@ -25,6 +25,8 @@ pub struct Options {
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
+    /// Kind of work for auto routing; matches `routes` in routing.toml (not the permission `role`).
+    pub kind: Option<String>,
     pub mcp: bool,
     pub continuation: Option<Continue>,
     pub role: Option<String>,
@@ -200,7 +202,15 @@ pub fn call(
         *id = job.id;
         vec![instance]
     } else if auto {
-        let decision = route_task(room, task, Some(tier), &settings)?;
+        let decision = route_task(
+            room,
+            task,
+            options
+                .tier
+                .or_else(|| options.kind.is_none().then_some(tier)),
+            options.kind.as_deref(),
+            &settings,
+        )?;
         let primary = settings.adapter(&decision.agent);
         let ranked = decision
             .ranked

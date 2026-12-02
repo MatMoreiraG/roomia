@@ -758,6 +758,59 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
 }
 
 #[test]
+fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\nweight = 9\n[codex]\nroutes = ['review']\nroles = ['junior', 'senior']\n",
+    )?;
+    for (name, script) in [
+        ("opencode", "#!/bin/sh\nexit 1\n"),
+        (
+            "codex",
+            r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"review-thread"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Reviewed"}}'
+"#,
+        ),
+    ] {
+        let path = dir.path().join(name);
+        fs::write(&path, script)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let response = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "route", json!({"task":"Format files"})),
+            tool(2, "route", json!({"task":"Format files","kind":"review"})),
+            tool(3, "route", json!({"task":"Format files","kind":"comment"})),
+            tool(
+                4,
+                "call_agent",
+                json!({"agent":"auto","kind":"review","task":"Format files","role":"junior"}),
+            ),
+        ],
+        false,
+    )?;
+    assert_eq!(data(&response[0])["agent"], "opencode");
+    let routed = data(&response[1]);
+    assert_eq!(routed["agent"], "codex");
+    assert_eq!(routed["ranked"].as_array().unwrap().len(), 1);
+    assert!(
+        response[2]
+            .to_string()
+            .contains("routes = [\\\"comment\\\"]")
+    );
+    let called = data(&response[3]);
+    assert_eq!(called["agent"], "codex");
+    assert_eq!(called["session_id"], "review-thread");
+    Ok(())
+}
+
+#[test]
 fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;
