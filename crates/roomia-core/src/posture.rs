@@ -1,0 +1,750 @@
+//! The leader's posture: what the room's setup says about how the leader should work right now,
+//! and the short briefing that tells it. The setup is every installed account, whether it is free,
+//! its windows (5 h, weekly, monthly) with usage, share and reset, and above all the leader's own
+//! account. Every rule lives in [`assess`]; `[posture]` in `~/.config/roomia/config.toml` and
+//! `room.toml` (the room wins per field) tunes the thresholds, forces a mode or replaces a text.
+//!
+//! Seam for what comes next: a per-action cost estimator or a periodic reminder takes the same
+//! [`Setup`] and [`Posture`]. [`assess`] and [`briefing`] are pure, so they can run at any time.
+
+use std::{fmt::Write, fs, path::Path};
+
+use chrono::{DateTime, Local, TimeDelta, Utc};
+use serde::Serialize;
+
+use crate::{
+    call_policy::field,
+    quota::{Quota, Reading, Window},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// The leader's own quota is tight: only dispatch, check and commit.
+    Conserve,
+    /// Weigh every action: delegate unless doing it costs about the same as explaining it.
+    Balanced,
+    /// The leader's spare quota resets soon: it may do more itself.
+    Spend,
+    /// No reading of the leader's quota: act as in `Conserve` until one arrives.
+    Unknown,
+}
+
+impl Mode {
+    const ALL: [Self; 4] = [Self::Conserve, Self::Balanced, Self::Spend, Self::Unknown];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Conserve => "conserve",
+            Self::Balanced => "balanced",
+            Self::Spend => "spend",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn advice(self) -> &'static str {
+        match self {
+            Self::Conserve => {
+                "Your quota is tight: only dispatch, check results and commit; delegate all reading, coding and review."
+            }
+            Self::Balanced => {
+                "Before each action weigh delegating against doing it yourself: do it only when briefing an agent would cost about as much (a one-line fix, a quick check)."
+            }
+            Self::Spend => {
+                "Your spare quota resets soon and is lost unused: do more yourself, still delegating what others fit better."
+            }
+            Self::Unknown => {
+                "Your own quota is unknown: act as if it were tight (dispatch, check, commit) until a reading arrives."
+            }
+        }
+    }
+}
+
+/// One account the room can call, or the leader's own.
+#[derive(Clone, Debug)]
+pub struct Account {
+    pub quota: Quota,
+    pub agents: Vec<String>,
+    /// Free or local: using it spends no provider quota.
+    pub free: bool,
+    pub leader: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Setup {
+    pub accounts: Vec<Account>,
+    /// The leader's adapter, when known; used for the advice on how to get a reading.
+    pub leader_adapter: Option<String>,
+}
+
+impl Setup {
+    pub fn leader(&self) -> Option<&Account> {
+        self.accounts.iter().find(|account| account.leader)
+    }
+}
+
+/// The leader's adapter from the MCP client name sent at initialize.
+pub fn leader_adapter(client: &str) -> Option<&'static str> {
+    let client = client.to_ascii_lowercase();
+    [
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("gemini", "agy"),
+        ("antigravity", "agy"),
+        ("agy", "agy"),
+        ("opencode", "opencode"),
+        ("copilot", "copilot"),
+    ]
+    .into_iter()
+    .find_map(|(word, adapter)| client.contains(word).then_some(adapter))
+}
+
+/// Whether an account spends no provider quota: a local model, a free plan or a free model.
+pub fn is_free(adapter: &str, plan: Option<&str>, model: Option<&str>) -> bool {
+    adapter == "local"
+        || matches!(plan, Some("free" | "local")) && adapter != "copilot"
+        || adapter == "opencode" && model.is_some_and(|model| model.ends_with("-free"))
+}
+
+/// The thresholds behind every rule, in percent of the account's share of a window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rules {
+    /// Force a mode instead of computing it.
+    pub mode: Option<Mode>,
+    /// The leader's account name, when detection picks the wrong one.
+    pub leader: Option<String>,
+    /// The leader is tight once any window reaches this.
+    pub tight_used: f32,
+    /// The leader is tight once a long window is this many points ahead of an even pace.
+    pub ahead_of_pace: f32,
+    /// Quota left that counts as spare when the window ends within `spare_within`.
+    pub spare_left: f32,
+    /// The last part of a window, as a fraction of its length, where spare quota should be used.
+    pub spare_within: f64,
+    /// Other accounts at or above this are listed to avoid.
+    pub avoid_used: f32,
+    /// A leader reading older than this is shown with its age.
+    pub stale_minutes: i64,
+    texts: [Option<String>; 4],
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            mode: None,
+            leader: None,
+            tight_used: 80.0,
+            ahead_of_pace: 20.0,
+            spare_left: 30.0,
+            spare_within: 0.15,
+            avoid_used: 90.0,
+            stale_minutes: 30,
+            texts: Default::default(),
+        }
+    }
+}
+
+impl Rules {
+    /// `[posture]` from the user config, then from the room (the room wins per field).
+    pub fn load(home: Option<&Path>, room: &Path) -> Self {
+        let mut rules = Self::default();
+        let files = [
+            home.map(|home| home.join(".config/roomia/config.toml")),
+            Some(room.join("room.toml")),
+        ];
+        for path in files.into_iter().flatten() {
+            if let Ok(text) = fs::read_to_string(path) {
+                rules.apply(&text);
+            }
+        }
+        rules
+    }
+
+    pub fn apply(&mut self, text: &str) {
+        let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
+            return;
+        };
+        let Some(toml::Value::Table(mut table)) = root.remove("posture") else {
+            return;
+        };
+        if let Ok(Some(mode)) = field::<String>(&mut table, "mode") {
+            self.mode = Mode::ALL.into_iter().find(|known| known.name() == mode);
+        }
+        if let Ok(Some(leader)) = field::<String>(&mut table, "leader") {
+            self.leader = Some(leader).filter(|name| !name.is_empty());
+        }
+        let mut percent = |key: &str, value: &mut f32| {
+            if let Ok(Some(number)) = field::<f64>(&mut table, key)
+                && (0.0..=100.0).contains(&number)
+            {
+                *value = number as f32;
+            }
+        };
+        percent("tight_used", &mut self.tight_used);
+        percent("ahead_of_pace", &mut self.ahead_of_pace);
+        percent("spare_left", &mut self.spare_left);
+        percent("avoid_used", &mut self.avoid_used);
+        if let Ok(Some(value)) = field::<f64>(&mut table, "spare_within")
+            && (0.0..=1.0).contains(&value)
+        {
+            self.spare_within = value;
+        }
+        if let Ok(Some(value)) = field::<i64>(&mut table, "stale_minutes")
+            && value >= 0
+        {
+            self.stale_minutes = value;
+        }
+        for (mode, text) in Mode::ALL.into_iter().zip(&mut self.texts) {
+            if let Ok(Some(value)) = field::<String>(&mut table, mode.name()) {
+                *text = Some(value).filter(|value| !value.trim().is_empty());
+            }
+        }
+    }
+
+    pub fn advice(&self, mode: Mode) -> &str {
+        let index = Mode::ALL.iter().position(|known| *known == mode).unwrap();
+        self.texts[index].as_deref().unwrap_or(mode.advice())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Posture {
+    pub mode: Mode,
+    /// Why this mode, from the leader's windows.
+    pub reason: String,
+    pub advice: String,
+    /// Spend these first: free accounts, and paid quota that resets soon unused.
+    pub use_first: Vec<String>,
+    /// At or near their limit.
+    pub avoid: Vec<String>,
+}
+
+/// How full a window is, in percent of the account's share of it.
+struct Load {
+    used: f32,
+    left: f32,
+    until_reset: Option<TimeDelta>,
+    /// The part of the window already gone, 0 to 1, when its length and reset are known.
+    elapsed: Option<f64>,
+}
+
+fn length(window: &Window) -> Option<TimeDelta> {
+    match window.name.as_str() {
+        "5 h" => Some(TimeDelta::hours(5)),
+        "Weekly" => Some(TimeDelta::days(7)),
+        "Month" => Some(TimeDelta::days(30)),
+        _ => None,
+    }
+}
+
+fn load(quota: &Quota, window: &Window, now: DateTime<Utc>) -> Option<Load> {
+    let used = match window.used {
+        Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(_, value) => value,
+        Reading::Limited => 100.0,
+        Reading::Unknown => return None,
+    };
+    let share = quota
+        .limits
+        .for_window(window)
+        .map_or(100.0, |limit| f32::from(limit.percent.max(1)));
+    let used = (100.0 * used / share).clamp(0.0, 100.0);
+    let until_reset = window
+        .resets_at
+        .map(|reset| reset - now)
+        .filter(|until| *until > TimeDelta::zero());
+    let elapsed = length(window).zip(until_reset).map(|(length, until)| {
+        (1.0 - until.num_seconds() as f64 / length.num_seconds() as f64).clamp(0.0, 1.0)
+    });
+    Some(Load {
+        used,
+        left: 100.0 - used,
+        until_reset,
+        elapsed,
+    })
+}
+
+fn short(window: &Window) -> String {
+    match window.name.as_str() {
+        "5 h" => "5h".into(),
+        "Weekly" => "week".into(),
+        name => name.to_lowercase(),
+    }
+}
+
+fn duration(delta: TimeDelta) -> String {
+    let minutes = delta.num_minutes().max(1);
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else if minutes < 48 * 60 {
+        format!("{} h", (minutes + 30) / 60)
+    } else {
+        format!("{} d", (minutes + 12 * 60) / (24 * 60))
+    }
+}
+
+/// The windows of the account that hold quota left that will be lost at a reset coming soon.
+fn spare(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String> {
+    account.quota.windows.iter().find_map(|window| {
+        let load = load(&account.quota, window, now)?;
+        let length = length(window)?;
+        let until = load.until_reset?;
+        (load.left >= rules.spare_left
+            && until.num_seconds() as f64 <= rules.spare_within * length.num_seconds() as f64)
+            .then(|| {
+                format!(
+                    "{} {:.0}% left, resets in {}",
+                    short(window),
+                    load.left,
+                    duration(until)
+                )
+            })
+    })
+}
+
+fn full(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String> {
+    account.quota.windows.iter().find_map(|window| {
+        let load = load(&account.quota, window, now)?;
+        let limit = account.quota.limits.for_window(window);
+        let reached = limit.is_some_and(|limit| limit.reached(window.used));
+        let threshold = if window.name == "5 h" {
+            rules.avoid_used
+        } else {
+            rules.avoid_used.max(95.0)
+        };
+        (reached || load.used >= threshold).then(|| {
+            let what = if reached || window.used == Reading::Limited {
+                format!("{} limit", short(window))
+            } else {
+                format!("{} {:.0}%", short(window), load.used)
+            };
+            match load.until_reset {
+                Some(until) => format!("{what}, resets in {}", duration(until)),
+                None => what,
+            }
+        })
+    })
+}
+
+/// The leader's mode and why, from its own windows.
+fn leader_mode(leader: Option<&Account>, rules: &Rules, now: DateTime<Utc>) -> (Mode, String) {
+    let Some(leader) = leader else {
+        return (Mode::Unknown, "no account matches the leader".into());
+    };
+    let loads: Vec<_> = leader
+        .quota
+        .windows
+        .iter()
+        .filter_map(|window| Some((window, load(&leader.quota, window, now)?)))
+        .collect();
+    if loads.is_empty() {
+        return (Mode::Unknown, "no reading of your quota".into());
+    }
+    for (window, load) in &loads {
+        if load.used >= rules.tight_used {
+            return (
+                Mode::Conserve,
+                format!("{} {:.0}% used", short(window), load.used),
+            );
+        }
+    }
+    for (window, load) in &loads {
+        if let Some(elapsed) = load.elapsed
+            && length(window).is_some_and(|length| length >= TimeDelta::days(1))
+            && load.used - (elapsed * 100.0) as f32 >= rules.ahead_of_pace
+        {
+            return (
+                Mode::Conserve,
+                format!(
+                    "{} {:.0}% used with {:.0}% of it gone",
+                    short(window),
+                    load.used,
+                    elapsed * 100.0
+                ),
+            );
+        }
+    }
+    if let Some(spare) = spare(leader, rules, now) {
+        return (Mode::Spend, spare);
+    }
+    (Mode::Balanced, "your quota has room".into())
+}
+
+/// Every rule in one place: the leader's mode, then what to use first and what to avoid.
+pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
+    let (computed, reason) = leader_mode(setup.leader(), rules, now);
+    let (mode, reason) = match rules.mode {
+        Some(mode) if mode != computed => (
+            mode,
+            format!("set in [posture]; computed {}", computed.name()),
+        ),
+        _ => (computed, reason),
+    };
+    let mut use_first = Vec::new();
+    let mut avoid = Vec::new();
+    for account in setup.accounts.iter().filter(|account| !account.leader) {
+        let name = &account.quota.agent;
+        if let Some(full) = full(account, rules, now) {
+            avoid.push(format!("{name} ({full})"));
+        } else if account.free {
+            use_first.push(format!("{name} (free)"));
+        } else if let Some(spare) = spare(account, rules, now) {
+            use_first.push(format!("{name} ({spare})"));
+        }
+    }
+    Posture {
+        mode,
+        reason,
+        advice: rules.advice(mode).to_owned(),
+        use_first,
+        avoid,
+    }
+}
+
+fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let local = reset.with_timezone(&Local);
+    if reset - now < TimeDelta::hours(20) {
+        local.format("%H:%M").to_string()
+    } else if reset - now < TimeDelta::days(6) {
+        local.format("%a %H:%M").to_string()
+    } else {
+        local.format("%b %-d").to_string()
+    }
+}
+
+/// `5h 42% →16:00 · week 78% →Fri 09:00`, in percent of the window (and of the share, if set).
+fn windows(account: &Account, now: DateTime<Utc>) -> String {
+    if account.free
+        && account
+            .quota
+            .windows
+            .iter()
+            .all(|w| w.used == Reading::Unknown)
+    {
+        return "free".into();
+    }
+    let parts: Vec<_> = account
+        .quota
+        .windows
+        .iter()
+        .map(|window| {
+            let mut text = format!("{} {}", short(window), used(window));
+            if let Some(limit) = account.quota.limits.for_window(window)
+                && limit.percent < 100
+            {
+                let _ = write!(text, "/{}", limit.percent);
+            }
+            if let Some(reset) = window.resets_at.filter(|reset| *reset > now) {
+                let _ = write!(text, " →{}", reset_time(reset, now));
+            }
+            text
+        })
+        .collect();
+    if parts.is_empty() {
+        "no reading".into()
+    } else {
+        parts.join(" ")
+    }
+}
+
+fn used(window: &Window) -> String {
+    match window.used {
+        Reading::Exact(value) => format!("{value:.0}%"),
+        Reading::Estimate(value) => format!("~{value:.0}%"),
+        Reading::Range(low, high) => format!("~{low:.0}-{high:.0}%"),
+        Reading::Limited => "limited".into(),
+        Reading::Unknown => "?".into(),
+    }
+}
+
+/// How the leader gets a reading of its own quota, without anyone reading CLI credentials.
+fn reading_tip(adapter: Option<&str>) -> &'static str {
+    match adapter {
+        Some("claude") => {
+            " Add `roomia statusline` as statusLine in the settings.json of the config dir you run with."
+        }
+        Some("codex") => " Codex records it in its session files after your next turn.",
+        _ => " Set [posture] leader to your account name if it is in room_status quotas.",
+    }
+}
+
+/// The short text the leader reads on connect: its posture, its own windows, the others, what to
+/// use first and avoid, in at most seven lines.
+pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<Utc>) -> String {
+    let mut text = format!(
+        "Room briefing {} · posture {} ({}).",
+        now.with_timezone(&Local).format("%H:%M"),
+        posture.mode.name(),
+        posture.reason
+    );
+    if let Some(leader) = setup.leader() {
+        let _ = write!(
+            text,
+            "\nYou ({}): {}",
+            leader.quota.agent,
+            windows(leader, now)
+        );
+        let oldest = leader
+            .quota
+            .windows
+            .iter()
+            .filter(|window| window.used != Reading::Unknown)
+            .filter_map(|window| window.read_at)
+            .min();
+        if let Some(read) = oldest
+            && now - read > TimeDelta::minutes(rules.stale_minutes)
+        {
+            let _ = write!(text, " (read {} ago)", duration(now - read));
+        }
+    }
+    let _ = write!(text, "\n{}", posture.advice);
+    if posture.mode == Mode::Unknown {
+        text.push_str(reading_tip(setup.leader_adapter.as_deref()));
+    }
+    let others: Vec<_> = setup
+        .accounts
+        .iter()
+        .filter(|account| !account.leader)
+        .map(|account| format!("{} {}", account.quota.agent, windows(account, now)))
+        .collect();
+    if !others.is_empty() {
+        let _ = write!(text, "\nAgents: {}", others.join(" · "));
+    }
+    if !posture.use_first.is_empty() {
+        let _ = write!(text, "\nUse first: {}", posture.use_first.join(" · "));
+    }
+    if !posture.avoid.is_empty() {
+        let _ = write!(text, "\nAvoid: {}", posture.avoid.join(" · "));
+    }
+    text.push_str(
+        "\nA token costs the same on every provider: pick by fit, spare quota and reset time; free agents first for simple, well-specified work.",
+    );
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quota::{Limit, Limits};
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-02T12:00:00Z".parse().unwrap()
+    }
+
+    fn window(name: &str, used: f32, resets_in: TimeDelta) -> Window {
+        Window {
+            name: name.into(),
+            used: Reading::Exact(used),
+            resets_at: Some(now() + resets_in),
+            read_at: Some(now()),
+            credits: None,
+        }
+    }
+
+    fn account(name: &str, windows: Vec<Window>, leader: bool) -> Account {
+        Account {
+            quota: Quota {
+                agent: name.into(),
+                windows,
+                limits: Limits::default(),
+                plan: None,
+                error: None,
+            },
+            agents: vec![name.into()],
+            free: false,
+            leader,
+        }
+    }
+
+    fn leader(five: f32, week: f32, week_resets_in: TimeDelta) -> Account {
+        account(
+            "claude",
+            vec![
+                window("5 h", five, TimeDelta::hours(2)),
+                window("Weekly", week, week_resets_in),
+            ],
+            true,
+        )
+    }
+
+    fn setup(accounts: Vec<Account>) -> Setup {
+        Setup {
+            accounts,
+            leader_adapter: Some("claude".into()),
+        }
+    }
+
+    fn mode(accounts: Vec<Account>, rules: &Rules) -> Mode {
+        assess(&setup(accounts), rules, now()).mode
+    }
+
+    #[test]
+    fn the_leaders_own_quota_decides_the_mode() {
+        let rules = Rules::default();
+        // Half the week gone, 40% used: on pace.
+        assert_eq!(
+            mode(
+                vec![leader(
+                    20.0,
+                    40.0,
+                    TimeDelta::days(3) + TimeDelta::hours(12)
+                )],
+                &rules
+            ),
+            Mode::Balanced
+        );
+        // 5 h window nearly full.
+        assert_eq!(
+            mode(vec![leader(85.0, 40.0, TimeDelta::days(3))], &rules),
+            Mode::Conserve
+        );
+        // A day into the week with 40% used: 26 points ahead of pace.
+        assert_eq!(
+            mode(vec![leader(10.0, 40.0, TimeDelta::days(6))], &rules),
+            Mode::Conserve
+        );
+        // 50% left of the week, which resets in 10 h: spend it.
+        let posture = assess(
+            &setup(vec![leader(10.0, 50.0, TimeDelta::hours(10))]),
+            &rules,
+            now(),
+        );
+        assert_eq!(posture.mode, Mode::Spend);
+        assert!(posture.reason.contains("week 50% left, resets in 10 h"));
+        // No reading, or no leader at all.
+        let unknown = account("claude", vec![], true);
+        assert_eq!(mode(vec![unknown], &rules), Mode::Unknown);
+        assert_eq!(mode(vec![], &rules), Mode::Unknown);
+    }
+
+    #[test]
+    fn a_share_counts_as_the_whole_window() {
+        let mut account = leader(70.0, 10.0, TimeDelta::days(3));
+        account.quota.limits = Limits(vec![(
+            crate::quota::limits::Period::FiveHour,
+            Limit {
+                percent: 80,
+                key: "claude.limits.5h".into(),
+                path: "routing.toml".into(),
+            },
+        )]);
+        // 70 of an 80% share is 87.5% of it.
+        assert_eq!(mode(vec![account], &Rules::default()), Mode::Conserve);
+    }
+
+    #[test]
+    fn free_and_expiring_agents_come_first_and_full_ones_are_avoided() {
+        let mut opencode = account("opencode", vec![], false);
+        opencode.free = true;
+        let codex = account(
+            "codex",
+            vec![
+                window("5 h", 10.0, TimeDelta::hours(1)),
+                window("Weekly", 45.0, TimeDelta::hours(9)),
+            ],
+            false,
+        );
+        let claude2 = account(
+            "claude2",
+            vec![window("5 h", 92.0, TimeDelta::minutes(50))],
+            false,
+        );
+        let busy = account(
+            "codex2",
+            vec![window("Weekly", 60.0, TimeDelta::days(4))],
+            false,
+        );
+        let setup = setup(vec![
+            leader(20.0, 40.0, TimeDelta::days(3) + TimeDelta::hours(12)),
+            opencode,
+            codex,
+            claude2,
+            busy,
+        ]);
+        let posture = assess(&setup, &Rules::default(), now());
+        assert_eq!(
+            posture.use_first,
+            ["opencode (free)", "codex (week 55% left, resets in 9 h)"]
+        );
+        assert_eq!(posture.avoid, ["claude2 (5h 92%, resets in 50 min)"]);
+    }
+
+    #[test]
+    fn user_config_tunes_forces_and_rewrites() {
+        let mut rules = Rules::default();
+        rules.apply(
+            "[posture]\nmode = \"conserve\"\ntight_used = 60\nspare_within = 2.0\nbalanced = \"Mine.\"\nleader = \"claude3\"\n",
+        );
+        assert_eq!(rules.mode, Some(Mode::Conserve));
+        assert_eq!(rules.tight_used, 60.0);
+        assert_eq!(rules.spare_within, 0.15, "out of range is ignored");
+        assert_eq!(rules.advice(Mode::Balanced), "Mine.");
+        assert_eq!(rules.leader.as_deref(), Some("claude3"));
+        let posture = assess(
+            &setup(vec![leader(
+                20.0,
+                40.0,
+                TimeDelta::days(3) + TimeDelta::hours(12),
+            )]),
+            &rules,
+            now(),
+        );
+        assert_eq!(posture.mode, Mode::Conserve);
+        assert!(posture.reason.contains("computed balanced"));
+        rules.apply("[posture]\nmode = \"auto\"\n");
+        assert_eq!(rules.mode, None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir_all(home.join(".config/roomia")).unwrap();
+        fs::write(
+            home.join(".config/roomia/config.toml"),
+            "[posture]\ntight_used = 70\navoid_used = 85\n",
+        )
+        .unwrap();
+        fs::write(home.join("room.toml"), "[posture]\ntight_used = 75\n").unwrap();
+        let rules = Rules::load(Some(home), home);
+        assert_eq!((rules.tight_used, rules.avoid_used), (75.0, 85.0));
+    }
+
+    #[test]
+    fn the_briefing_is_short_and_says_how_to_get_a_reading() {
+        let mut opencode = account("opencode", vec![], false);
+        opencode.free = true;
+        let mut stale = leader(85.0, 40.0, TimeDelta::days(3));
+        stale.quota.windows[0].read_at = Some(now() - TimeDelta::hours(2));
+        let setup = setup(vec![stale, opencode]);
+        let rules = Rules::default();
+        let text = briefing(&setup, &assess(&setup, &rules, now()), &rules, now());
+        assert!(text.contains("posture conserve (5h 85% used)"), "{text}");
+        assert!(text.contains("(read 2 h ago)"), "{text}");
+        assert!(text.contains("Agents: opencode free"), "{text}");
+        assert!(text.contains("Use first: opencode (free)"), "{text}");
+        assert!(text.lines().count() <= 7);
+        assert!(text.split_whitespace().count() < 120, "{text}");
+
+        let blind = Setup {
+            accounts: vec![account("claude", vec![], true)],
+            leader_adapter: Some("claude".into()),
+        };
+        let text = briefing(&blind, &assess(&blind, &rules, now()), &rules, now());
+        assert!(text.contains("posture unknown"));
+        assert!(text.contains("statusLine in the settings.json"));
+    }
+
+    #[test]
+    fn detects_the_leader_and_free_accounts() {
+        assert_eq!(leader_adapter("claude-code"), Some("claude"));
+        assert_eq!(leader_adapter("codex-mcp-client"), Some("codex"));
+        assert_eq!(leader_adapter("gemini-cli-mcp-client"), Some("agy"));
+        assert_eq!(leader_adapter("some-ide"), None);
+        assert!(is_free("local", Some("local"), None));
+        assert!(is_free(
+            "opencode",
+            None,
+            Some("opencode/deepseek-v4.1-flash-free")
+        ));
+        assert!(!is_free("opencode", None, Some("anthropic/claude")));
+        assert!(!is_free("copilot", Some("free"), None));
+        assert!(!is_free("codex", Some("plus"), None));
+    }
+}
