@@ -330,6 +330,8 @@ fn run_task(
             if let Some(cmd) = task.verify {
                 if merge_blocked {
                     verification = "skipped (the job branch could not be merged)".into();
+                } else if reply.is_err() {
+                    verification = "skipped (the task failed)".into();
                 } else if !trust::is_trusted(room)? {
                     verification =
                         format!("skipped (untrusted workspace): {}", trust::notice(room));
@@ -578,6 +580,25 @@ mod tests {
         once(&room)?;
         assert!(!pending.exists());
         assert!(room.path().join("ran-edited-verify").is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_task_does_not_run_its_verify_command() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init_with_workspace(dir.path().join("room"), Some(dir.path()))?;
+        trust::set(&room.workspace(), true)?;
+        let backlog = room.path().join("backlog");
+        fs::create_dir(&backlog)?;
+        fs::write(
+            backlog.join("a.md"),
+            "agent: fake\nverify: touch verify-ran\n\nerror",
+        )?;
+        approve(&room, "all", io::sink())?;
+        once(&room)?;
+        assert!(!dir.path().join("verify-ran").exists());
+        let failed = fs::read_to_string(backlog.join("failed/a.md"))?;
+        assert!(failed.contains("skipped (the task failed)"));
         Ok(())
     }
 
