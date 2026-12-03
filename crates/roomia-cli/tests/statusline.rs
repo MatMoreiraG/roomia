@@ -275,7 +275,7 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
         Ok(String::from_utf8(output.stdout)?)
     };
     let text = briefing(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])?;
-    assert!(text.contains("\nYou (claude2): 5h 66%"), "{text}");
+    assert!(text.contains("\nclaude2 (leader): 5h 66%"), "{text}");
     let agents = text
         .lines()
         .find(|line| line.starts_with("Agents:"))
@@ -285,9 +285,40 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
 
     // `roomia lead claude2` names the account outright; the primary's own session is the primary.
     let text = briefing(&[("ROOMIA_LEADER", Path::new("claude2"))])?;
-    assert!(text.contains("\nYou (claude2): 5h 66%"), "{text}");
+    assert!(text.contains("\nclaude2 (leader): 5h 66%"), "{text}");
     let text = briefing(&[])?;
-    assert!(text.contains("\nYou (claude (primary)): 5h 21%"), "{text}");
+    assert!(
+        text.contains("\nclaude (primary, leader): 5h 21%"),
+        "{text}"
+    );
     assert!(text.contains("claude2 5h 66%"), "{text}");
+
+    // Names chosen once for every room, the primary's included; the role only adds a mark, and
+    // a name is accepted wherever the id is.
+    for (id, new) in [("claude", "mat"), ("claude2", "work")] {
+        let output = roomia(&[]).args(["account", "rename", id, new]).output()?;
+        assert!(output.status.success(), "{output:?}");
+    }
+    let refused = roomia(&[])
+        .args(["account", "rename", "work", "claude"])
+        .output()?;
+    assert!(!refused.status.success(), "{refused:?}");
+    let text = briefing(&[("ROOMIA_LEADER", Path::new("work"))])?;
+    assert!(text.contains("\nwork (leader): 5h 66%"), "{text}");
+    assert!(text.contains("mat (primary) 5h 21%"), "{text}");
+    let text = briefing(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])?;
+    assert!(text.contains("\nwork (leader): 5h 66%"), "{text}");
+    let quota = roomia(&[])
+        .arg("--room")
+        .arg(room.path())
+        .args(["quota", "work"])
+        .output()?;
+    let quota = String::from_utf8(quota.stdout)?;
+    assert!(
+        quota
+            .lines()
+            .any(|line| line.starts_with("work ") && line.contains("66%")),
+        "{quota}"
+    );
     Ok(())
 }

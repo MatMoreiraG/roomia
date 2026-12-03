@@ -4,6 +4,7 @@
 //! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it.
 use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
+    names::Names,
     room::Room,
     route::{Settings, register_instance, resolve_config_dir},
 };
@@ -217,11 +218,14 @@ fn decode(name: String, value: &Value) -> Option<Account> {
     })
 }
 
-/// Like `resolve`, but a corrupt accounts file is an error instead of "no such account".
+/// Like `resolve`, but a corrupt accounts file is an error instead of "no such account". `name` is
+/// the account's id or the name the user gave it (`roomia account rename`).
 pub fn find(name: &str) -> Result<Option<Account>> {
+    let names = Names::load();
+    let id = names.id(name);
     load()?
-        .get(name)
-        .map(|value| decode(name.into(), value).with_context(|| format!("invalid account {name}")))
+        .get(id)
+        .map(|value| decode(id.into(), value).with_context(|| format!("invalid account {name}")))
         .transpose()
 }
 
@@ -240,9 +244,16 @@ impl Account {
     /// conventional `~/.SERVICE-NAME`. Identity comes from where a session runs, never from
     /// the credentials inside.
     pub fn session_dirs(&self) -> Vec<PathBuf> {
+        let names = Names::load();
+        let shown = names.show(&self.name);
         std::iter::once(self.dir.clone())
             .chain(self.aliases.iter().cloned())
             .chain(conventional_dir(&self.service, &self.name))
+            .chain(
+                (shown != self.name)
+                    .then(|| conventional_dir(&self.service, shown))
+                    .flatten(),
+            )
             .map(|dir| canonical(&dir))
             .collect()
     }
@@ -295,6 +306,7 @@ pub fn preference(service: &str) -> Vec<String> {
 /// interactive session uses), or forget it with `remove`.
 pub fn alias(name: &str, dir: &Path, remove: bool) -> Result<()> {
     let account = find(name)?.with_context(|| format!("no account named {name}"))?;
+    let name = account.name.as_str();
     let dir = canonical(&std::path::absolute(dir)?);
     let mut map = load()?;
     let entry = map.get_mut(name).context("account vanished")?;
@@ -346,6 +358,8 @@ pub fn alias(name: &str, dir: &Path, remove: bool) -> Result<()> {
 /// Set the preference order of extra accounts: `names` come first, in that order, right after the
 /// primary; accounts not named follow by name.
 pub fn order(names: &[String]) -> Result<()> {
+    let shown = Names::load();
+    let names: Vec<String> = names.iter().map(|name| shown.id(name).to_owned()).collect();
     let mut map = load()?;
     for (index, name) in names.iter().enumerate() {
         ensure!(
@@ -368,6 +382,31 @@ pub fn order(names: &[String]) -> Result<()> {
         }
     }
     save(&map)
+}
+
+const BUILT_IN: [&str; 6] = ["claude", "codex", "agy", "opencode", "copilot", "local"];
+
+/// Every account id: the built-in agents (the primary accounts of claude and codex among them)
+/// and the registered accounts.
+pub fn ids() -> Vec<String> {
+    BUILT_IN
+        .iter()
+        .map(|&id| id.to_owned())
+        .chain(all().into_iter().map(|account| account.name))
+        .collect()
+}
+
+/// Show account `name` (its id or current name) as `new` in every room. Jobs, costs and room
+/// settings keep the id, so their history stays with the account.
+pub fn rename(name: &str, new: &str) -> Result<()> {
+    let id = Names::load().id(name).to_owned();
+    roomia_core::names::rename(&id, new, &ids())?;
+    if new == id {
+        println!("{id} is shown by its id again");
+    } else {
+        println!("{id} is now shown as {new} in every room; its history stays under {id}");
+    }
+    Ok(())
 }
 
 /// Variables inherited from the parent that could override this account's sign-in.
@@ -421,10 +460,8 @@ fn check_dir(dir: &Path) -> Result<()> {
 
 fn valid_name(name: &str) -> bool {
     roomia_core::route::valid_agent_name(name)
-        && !matches!(
-            name,
-            "claude" | "codex" | "agy" | "opencode" | "copilot" | "local"
-        )
+        && !BUILT_IN.contains(&name)
+        && !Names::load().taken(name)
 }
 
 fn confirm(yes: bool) -> Result<()> {
@@ -651,15 +688,16 @@ pub fn remove(name: &str) -> Result<()> {
 pub fn list(json_output: bool) -> Result<()> {
     let accounts = all();
     if json_output {
-        println!("{}", json_list(&accounts)?);
+        println!("{}", json_list(&accounts, &Names::load())?);
         return Ok(());
     }
     if accounts.is_empty() {
         println!("no extra accounts. Add one with: roomia account add claude");
     }
+    let shown = Names::load();
     for service in ["claude", "codex"] {
         let names = preference(service);
-        if names.len() < 2 {
+        if names.len() < 2 && shown.show(service) == service {
             continue;
         }
         for (rank, name) in names.iter().enumerate() {
@@ -668,10 +706,15 @@ pub fn list(json_output: bool) -> Result<()> {
             } else {
                 format!("#{}", rank + 1)
             };
+            // The name the user gave, with the id that history keeps when they differ.
+            let label = match shown.show(name) {
+                same if same == name => name.clone(),
+                other => format!("{other} ({name})"),
+            };
             let Some(account) = accounts.iter().find(|account| &account.name == name) else {
                 let dir = roomia_core::quota::primary_dir(service).unwrap_or_default();
                 println!(
-                    "{name:<12} {service:<8} {place:<8} {:<6} {}",
+                    "{label:<12} {service:<8} {place:<8} {:<6} {}",
                     "login",
                     dir.display()
                 );
@@ -679,7 +722,7 @@ pub fn list(json_output: bool) -> Result<()> {
             };
             println!(
                 "{:<12} {:<8} {:<8} {:<6} {}",
-                account.name,
+                label,
                 account.service,
                 place,
                 account.auth,
@@ -698,12 +741,13 @@ pub fn list(json_output: bool) -> Result<()> {
     Ok(())
 }
 
-fn json_list(accounts: &[Account]) -> Result<String> {
+fn json_list(accounts: &[Account], names: &Names) -> Result<String> {
     let entries = accounts
         .iter()
         .map(|account| {
             json!({
-                "name": account.name,
+                "name": names.show(&account.name),
+                "id": account.name,
                 "service": account.service,
                 "auth": account.auth,
                 "dir": account.dir.display().to_string(),
@@ -882,6 +926,34 @@ mod tests {
     }
 
     #[test]
+    fn renaming_keeps_the_id_and_takes_the_name_everywhere() {
+        with_home(|home| {
+            add("claude", Some("claude2"), Some("login"), true, true, None).unwrap();
+            rename("claude2", "work").unwrap();
+            rename("claude", "mat").unwrap();
+            // The id stays the key; the name finds it, as does `~/.claude-work`.
+            assert_eq!(find("work").unwrap().unwrap().name, "claude2");
+            assert_eq!(find("claude2").unwrap().unwrap().name, "claude2");
+            assert_eq!(
+                owner("claude", &home.join(".claude-work")).unwrap().name,
+                "claude2"
+            );
+            assert_eq!(preference("claude"), ["claude", "claude2"]);
+            order(&["work".into()]).unwrap();
+            // Names may not hide another id or name, nor be reused by a new account.
+            assert!(rename("work", "claude").is_err());
+            assert!(rename("work", "mat").is_err());
+            assert!(add("claude", Some("work"), Some("login"), true, true, None).is_err());
+            rename("work", "job").unwrap();
+            assert_eq!(find("job").unwrap().unwrap().name, "claude2");
+            assert!(find("work").unwrap().is_none());
+            rename("job", "claude2").unwrap();
+            assert_eq!(Names::load().show("claude2"), "claude2");
+            assert_eq!(Names::load().show("claude"), "mat");
+        });
+    }
+
+    #[test]
     fn json_list_contains_public_fields_only() {
         let dir = tempfile::tempdir().unwrap();
         let account_dir = dir.path().join("account");
@@ -897,12 +969,13 @@ mod tests {
             order: None,
         };
 
-        let output = json_list(&[account]).unwrap();
+        let output = json_list(&[account], &Names::from_pairs([("claude2", "work")])).unwrap();
         let value: Value = serde_json::from_str(&output).unwrap();
         assert_eq!(
             value,
             json!([{
-                "name": "claude2",
+                "name": "work",
+                "id": "claude2",
                 "service": "claude",
                 "auth": "key",
                 "dir": account_dir.display().to_string(),

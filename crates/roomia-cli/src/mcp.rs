@@ -15,6 +15,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     jobs::{JobPolls, Jobs},
+    names::Names,
     posture::{self, Mode},
     quota::{Quota, Reading},
     roles,
@@ -330,6 +331,14 @@ fn tools(room: &Room) -> Vec<Value> {
             .filter(|account| !account.scoped && settings.adapter(&account.name).is_none())
             .map(|account| account.name),
     );
+    // The names the user chose come first; the ids stay valid so older replies still work.
+    let shown = Names::load();
+    let renamed: Vec<String> = names
+        .iter()
+        .map(|id| shown.show(id).to_owned())
+        .filter(|name| !names.contains(name))
+        .collect();
+    names.splice(0..0, renamed);
     let agent = json!({"type": "string", "enum": names});
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
@@ -619,6 +628,9 @@ fn call_tool(
                         action_cost::estimate(&setup, &costs, [(agent, free_model)], task, now)
                             .into();
                 }
+                if let Some(agent) = result["agent"].as_str() {
+                    result["agent"] = Names::load().show(agent).into();
+                }
                 result
             });
             if trusted || connection.sent_trust_notice.swap(true, Ordering::Relaxed) {
@@ -712,7 +724,7 @@ fn call_tool(
                 .map(|candidate| candidate.agent.as_str())
                 .collect();
             let estimate = briefing::estimate(room, connection.client().as_deref(), &picks, task);
-            let mut value = serde_json::to_value(decision)?;
+            let mut value = serde_json::to_value(decision.shown(&Names::load()))?;
             if let Ok(estimate) = estimate {
                 value["cost_estimate"] = estimate.into();
             }
@@ -791,11 +803,24 @@ fn quotas_json(
     agents: &[instances::Instance],
 ) -> Result<Vec<Value>> {
     let now = Utc::now();
+    let names = Names::load();
     Ok(instances::quotas(room.path(), settings, agents)?
         .into_iter()
         .map(|group| {
             let mut value = quota_json(group.quota, now);
-            value["agents"] = json!(group.agents);
+            // Shown by the names the user chose; calls accept them as well as the ids.
+            for key in ["account", "agent"] {
+                if let Some(id) = value[key].as_str() {
+                    value[key] = names.show(id).into();
+                }
+            }
+            value["agents"] = json!(
+                group
+                    .agents
+                    .iter()
+                    .map(|agent| names.show(agent))
+                    .collect::<Vec<_>>()
+            );
             value
         })
         .collect())

@@ -268,6 +268,10 @@ enum AccountAction {
         #[arg(required = true)]
         names: Vec<String>,
     },
+    /// Show account NAME (its id or current name, the primary included: claude, codex) as NEW in
+    /// every room. Jobs and costs keep the id, so history stays with the account. NEW equal to
+    /// the id goes back to the id.
+    Rename { name: String, new: String },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -572,6 +576,7 @@ fn main() -> Result<()> {
                     account::order(&names)?;
                     account::list(false)?;
                 }
+                AccountAction::Rename { name, new } => account::rename(&name, &new)?,
             }
         }
         Action::Lead { account, args } => {
@@ -756,13 +761,14 @@ fn main() -> Result<()> {
                 kind.as_deref(),
                 &Settings::load(room.path())?,
             )?;
-            println!("{}", decision.reason);
             let picks: Vec<_> = decision
                 .ranked
                 .iter()
                 .take(2)
                 .map(|candidate| candidate.agent.clone())
                 .collect();
+            let decision = decision.shown(&roomia_core::names::Names::load());
+            println!("{}", decision.reason);
             for candidate in decision.ranked {
                 println!(
                     "{} (model {}, weight {}, {})",
@@ -864,16 +870,18 @@ fn main() -> Result<()> {
             let quotas = instances::quotas(path, &settings, &selected)?;
             let now = Utc::now();
             println!("{:<16} Quota", "Account");
+            let names = roomia_core::names::Names::load();
             for instances::AccountQuota { quota, agents } in quotas {
                 let aliases = agents
                     .iter()
                     .filter(|name| **name != quota.agent)
-                    .cloned()
+                    .map(|name| names.show(name))
                     .collect::<Vec<_>>();
+                let shown = names.show(&quota.agent);
                 let name = if aliases.is_empty() {
-                    quota.agent.clone()
+                    shown.to_owned()
                 } else {
-                    format!("{} ({})", quota.agent, aliases.join(", "))
+                    format!("{shown} ({})", aliases.join(", "))
                 };
                 let mut details = quota
                     .windows

@@ -12,6 +12,8 @@ use roomia_core::{
     route::Settings,
 };
 
+use roomia_core::names::Names;
+
 use crate::{account, instances};
 
 /// The account a leader session asks for by name: `ROOMIA_LEADER` (set by `roomia lead`) first,
@@ -31,7 +33,9 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
     let settings = Settings::load(room.path())?;
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load()?;
+    let names = Names::load();
     let named = named_leader(rules).and_then(|name| {
+        let name = instances::id(&settings, &names, &name).to_owned();
         instances
             .iter()
             .find(|instance| instance.name == name || instance.account_name() == name)
@@ -70,6 +74,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             && account::preference(instance.adapter.name()).len() > 1;
         accounts.push((
             Account {
+                name: names.show(&quota.agent).to_owned(),
                 quota,
                 agents: vec![instance.name.clone()],
                 free,
@@ -111,6 +116,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         accounts.insert(
             0,
             Account {
+                name: names.show(&quota.agent).to_owned(),
                 agents: vec![quota.agent.clone()],
                 quota,
                 free: false,

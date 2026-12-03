@@ -1590,7 +1590,10 @@ fn briefs_the_leader_from_its_own_quota_on_connect() -> Result<()> {
         briefing.contains("posture conserve (5h 85% used)"),
         "{briefing}"
     );
-    assert!(briefing.contains("\nYou (claude): 5h 85% →"), "{briefing}");
+    assert!(
+        briefing.contains("\nclaude (leader): 5h 85% →"),
+        "{briefing}"
+    );
     assert!(briefing.contains("only dispatch, check results and commit"));
     assert!(briefing.split_whitespace().count() < 100, "{briefing}");
     assert_eq!(

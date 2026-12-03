@@ -231,7 +231,7 @@ pub fn estimate<'a>(
     text.push_str(&format!(
         "\nYourself: ~{} tokens, {}{}.",
         tokens(room.tokens as u64),
-        leader.map_or_else(String::new, |leader| format!("{} ", leader.quota.agent)),
+        leader.map_or_else(String::new, |leader| format!("{} ", leader.name)),
         share(leader, room.tokens, costs, rough, now)
     ));
     let brief = task.chars().count().div_ceil(4) as u64 + REPLY_TOKENS;
@@ -315,6 +315,7 @@ mod tests {
                 plan: None,
                 error: None,
             },
+            name: name.into(),
             agents: vec![name.into()],
             free: false,
             leader,

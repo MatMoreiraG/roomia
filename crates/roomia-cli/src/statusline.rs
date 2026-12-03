@@ -116,7 +116,8 @@ fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc
                 .map(|limit| limit.display(window))
         })
         .collect::<Vec<_>>();
-    format!("{account} {}", readings.join(" · "))
+    let names = roomia_core::names::Names::load();
+    format!("{} {}", names.show(&account), readings.join(" · "))
 }
 
 fn discover(explicit: Option<&Path>, input: &Value) -> Option<PathBuf> {
