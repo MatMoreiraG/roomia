@@ -901,6 +901,49 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         .output()?;
     let output = String::from_utf8(output.stdout)?;
     assert!(output.contains("Delegate to codex: ~200k"), "{output}");
+
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nmodel = 'example/model-free'\nsandbox = 'off'\n",
+    )?;
+    let opencode = dir.path().join("opencode");
+    fs::write(
+        &opencode,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"s\",\"part\":{\"text\":\"done\"}}'\n",
+    )?;
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(
+                3,
+                "call_agent",
+                json!({"agent":"opencode","task":"Format files"}),
+            ),
+            tool(
+                4,
+                "call_agent",
+                json!({"agent":"opencode","task":"Format files","model":"example/paid"}),
+            ),
+        ],
+        false,
+    )?;
+    let configured = data(&replies[0]);
+    let overridden = data(&replies[1]);
+    assert!(
+        configured["cost_estimate"]
+            .as_str()
+            .unwrap()
+            .contains(", free +")
+    );
+    assert!(
+        overridden["cost_estimate"]
+            .as_str()
+            .unwrap()
+            .contains(", no 5h window to measure +")
+    );
     Ok(())
 }
 

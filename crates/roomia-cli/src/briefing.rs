@@ -109,7 +109,7 @@ pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) 
     Ok(action_cost::estimate(
         &setup,
         &costs,
-        agents,
+        agents.iter().map(|&agent| (agent, None)),
         task,
         Utc::now(),
     ))

@@ -610,8 +610,14 @@ fn call_tool(
                 if let Some((setup, costs, now)) = estimate_inputs
                     && let Some(agent) = result["agent"].as_str()
                 {
+                    let free_model = args["model"].as_str().and_then(|model| {
+                        let settings = Settings::load(room.path()).ok()?;
+                        (settings.adapter(agent) == Some("opencode"))
+                            .then(|| posture::is_free("opencode", None, Some(model)))
+                    });
                     result["cost_estimate"] =
-                        action_cost::estimate(&setup, &costs, &[agent], task, now).into();
+                        action_cost::estimate(&setup, &costs, [(agent, free_model)], task, now)
+                            .into();
                 }
                 result
             });
