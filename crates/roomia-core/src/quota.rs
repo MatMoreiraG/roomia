@@ -251,6 +251,16 @@ impl Quota {
         if let Some(minutes) = estimate
             && let Some(used) = window.used.minimum_used()
         {
+            if f64::from(used) >= cap {
+                let resets = reset.map_or_else(String::new, |reset| {
+                    format!(" until {}", reset.with_timezone(&Local).format("%H:%M"))
+                });
+                warnings.push(format!(
+                    "{}: the {}% quota share is already reached{}.",
+                    self.agent, cap as u8, resets
+                ));
+                return warnings;
+            }
             // Work after the reset counts against a fresh window.
             let until_reset = reset.map_or(minutes, |reset| {
                 minutes.min((reset - now).num_seconds() as f64 / 60.0)
@@ -966,6 +976,19 @@ mod tests {
         assert_eq!(window("Weekly", 94.0).gemini_chat_hint(true), None);
         assert_eq!(window("5 h", 99.0).gemini_chat_hint(true), None);
         assert_eq!(window("Weekly", 99.0).gemini_chat_hint(false), None);
+    }
+
+    #[test]
+    fn a_passed_quota_share_says_it_is_already_reached() {
+        let now = time("2026-12-02T12:00:00Z");
+        let passed = five_hour(Reading::Exact(101.0), 5, 200, Some(80));
+        let warnings = passed.call_warnings(Some(1.0), None, now);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("80% quota share is already reached"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("one minute"), "{warnings:?}");
     }
 
     #[test]
