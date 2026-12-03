@@ -5,11 +5,14 @@ use std::{env, path::PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
-    action_cost, burn,
+    action_cost,
+    adapters::local::{Local, LocalStatus},
+    burn,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::{CostEntry, Room},
     route::Settings,
+    worker,
 };
 
 use roomia_core::names::Names;
@@ -86,6 +89,11 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         ));
     }
     let mut accounts: Vec<_> = accounts.into_iter().map(|(account, _)| account).collect();
+    let (local_status, worker_status) = if leader_only {
+        (None, None)
+    } else {
+        runtime_status(room, &instances)
+    };
     let home = env::var_os("HOME").map(PathBuf::from);
     let history = home
         .as_deref()
@@ -146,6 +154,8 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
     Ok(Setup {
         accounts,
         leader_adapter: adapter.map(str::to_owned),
+        local_status,
+        worker_status,
         leader_readings,
         ..Setup::default()
     })
@@ -232,6 +242,18 @@ pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
     let rules = Rules::load(home.as_deref(), room.path());
     let setup = setup(room, client, &rules, true)?;
     Ok((posture::assess(&setup, &rules, Utc::now()), rules))
+}
+
+pub(crate) fn runtime_status(
+    room: &Room,
+    agents: &[instances::Instance],
+) -> (Option<LocalStatus>, Option<worker::Status>) {
+    let local = agents
+        .iter()
+        .any(|agent| agent.adapter.name() == "local" && agent.installed(room))
+        .then(|| Local::default().status(room).ok())
+        .flatten();
+    (local, worker::status(room).ok())
 }
 
 /// The posture and the briefing text for the leader of `room`.

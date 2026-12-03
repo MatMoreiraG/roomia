@@ -214,6 +214,33 @@ pub fn list(room: &Room) -> Result<Vec<(PathBuf, bool)>> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub running: bool,
+    pub queued: usize,
+}
+
+/// Current worker/backlog status, kept cheap for leader briefings.
+pub fn status(room: &Room) -> Result<Status> {
+    let backlog = room.path().join("backlog");
+    let queued = queued(&backlog)?.len();
+    let lock = backlog.join(".worker.lock");
+    let running = if lock.try_exists()? {
+        let file = OpenOptions::new().read(true).write(true).open(&lock)?;
+        match file.try_lock() {
+            Ok(()) => {
+                file.unlock()?;
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        false
+    };
+    Ok(Status { running, queued })
+}
+
 /// Why a queued task is waiting, for example for the local machine to be plugged in.
 pub fn waiting(room: &Room, task: &Path) -> Result<Option<String>> {
     let Some(name) = task.file_name() else {
@@ -958,6 +985,36 @@ mod tests {
             2
         );
         assert_eq!(fs::read_dir(backlog.join("log"))?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reports_queued_count_and_running_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        add(&room, "queued", Some("fake"), None, false)?;
+        assert_eq!(
+            status(&room)?,
+            Status {
+                running: false,
+                queued: 1
+            }
+        );
+
+        let backlog = room.path().join("backlog");
+        let lock = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(backlog.join(".worker.lock"))?;
+        lock.lock()?;
+        assert_eq!(
+            status(&room)?,
+            Status {
+                running: true,
+                queued: 1
+            }
+        );
+        lock.unlock()?;
         Ok(())
     }
 }
