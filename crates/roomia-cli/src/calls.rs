@@ -266,6 +266,15 @@ pub fn call(
             Err(error) if index == 0 => return Err(error),
             Err(_) => continue,
         }
+        if index != 0 && matches!(instance.adapter, Agent::Claude | Agent::Codex) {
+            let quota = instance.quota(room.path(), &settings, &Budgets::load()?);
+            quota_warnings.extend(
+                quota
+                    .call_warnings(options.estimate, Utc::now())
+                    .into_iter()
+                    .map(|warning| format!("If used as a fallback, {warning}")),
+            );
+        }
         if index < count {
             background |= policy.background(mode, config.hard_timeout);
             total = total.saturating_add(config.hard_timeout);
