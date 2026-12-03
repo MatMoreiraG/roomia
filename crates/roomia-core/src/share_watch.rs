@@ -23,7 +23,7 @@ type Read = Box<dyn Fn(DateTime<Utc>) -> Quota>;
 struct Watch {
     read: Read,
     limits: Limits,
-    started: DateTime<Utc>,
+    checked_at: DateTime<Utc>,
     next: Instant,
 }
 
@@ -57,21 +57,25 @@ impl Drop for Guard {
     }
 }
 
-/// Watches the account behind `read` against `limits` until the guard drops. The first reading
-/// is taken at `first`.
-pub(crate) fn start(read: Read, limits: Limits, first: Instant) -> Guard {
+/// Watches for updates since the initial quota check. The first poll is at `first`.
+pub(crate) fn start(
+    read: Read,
+    limits: Limits,
+    checked_at: DateTime<Utc>,
+    first: Instant,
+) -> Guard {
     WATCH.with_borrow_mut(|watch| {
         *watch = Some(Watch {
             read,
             limits,
-            started: Utc::now(),
+            checked_at,
             next: first,
         });
     });
     Guard
 }
 
-/// Errors once a reading taken since the watch started reaches the share. Cheap between
+/// Errors once a reading taken since the call's initial quota check reaches the share. Cheap between
 /// readings.
 pub(crate) fn check() -> Result<(), ShareReached> {
     WATCH.with_borrow_mut(|watch| {
@@ -84,7 +88,7 @@ pub(crate) fn check() -> Result<(), ShareReached> {
         }
         watch.next = now + INTERVAL;
         let utc = Utc::now();
-        reached(&(watch.read)(utc), &watch.limits, watch.started, utc)
+        reached(&(watch.read)(utc), &watch.limits, watch.checked_at, utc)
     })
 }
 
@@ -95,7 +99,7 @@ fn reached(
     now: DateTime<Utc>,
 ) -> Result<(), ShareReached> {
     for window in &quota.windows {
-        // A reading from before the job is what the start check already passed.
+        // The preflight check already considered readings from before it ran.
         if window.read_at.is_none_or(|read| read < since)
             || window.resets_at.is_some_and(|reset| reset <= now)
         {
@@ -179,6 +183,7 @@ mod tests {
         let _guard = start(
             Box::new(move |now| quota(85.0, now, reset)),
             share(80),
+            Utc::now(),
             Instant::now(),
         );
         let mut cmd = Command::new("sleep");
@@ -196,11 +201,46 @@ mod tests {
     }
 
     #[test]
+    fn an_exited_cli_can_finish_draining_output_after_crossing_the_share() {
+        let reset = Utc::now() + TimeDelta::hours(2);
+        let _guard = start(
+            Box::new(move |now| quota(85.0, now, reset)),
+            share(80),
+            Utc::now(),
+            Instant::now() + Duration::from_millis(250),
+        );
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 1; printf late-output) & exit 0"]);
+        let output = crate::adapter::spawn(
+            cmd,
+            crate::adapter::ProcessLimits::from(Duration::from_secs(5)).for_cli(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"late-output");
+    }
+
+    #[test]
+    fn considers_quota_updates_between_preflight_and_watch_start() {
+        let read = Utc::now() - TimeDelta::seconds(1);
+        let reset = read + TimeDelta::hours(2);
+        let _guard = start(
+            Box::new(move |_| quota(85.0, read, reset)),
+            share(80),
+            read - TimeDelta::seconds(1),
+            Instant::now(),
+        );
+        assert!(check().is_err());
+    }
+
+    #[test]
     fn checks_wait_for_the_interval_and_end_with_the_guard() {
         let reset = Utc::now() + TimeDelta::hours(2);
         let guard = start(
             Box::new(move |now| quota(85.0, now, reset)),
             share(80),
+            Utc::now(),
             Instant::now() + INTERVAL,
         );
         assert!(check().is_ok());
