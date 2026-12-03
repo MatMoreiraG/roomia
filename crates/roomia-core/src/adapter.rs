@@ -488,8 +488,9 @@ pub(crate) fn call(
             quota
         }
     };
+    let quota_checked_at = Utc::now();
     if !limits.is_empty() {
-        read_quota(Utc::now())
+        read_quota(quota_checked_at)
             .with_limits(limits.clone())
             .check_limits()?;
     }
@@ -601,6 +602,7 @@ pub(crate) fn call(
             crate::share_watch::start(
                 Box::new(read_quota),
                 limits,
+                quota_checked_at,
                 Instant::now() + crate::share_watch::INTERVAL,
             )
         });
@@ -768,7 +770,8 @@ pub(crate) fn call(
                 } else {
                     !cli.succeeded && (!cli.spawned || !cli.replied || refused)
                 };
-            cli.retry_safe = report.unchanged && can_retry;
+            cli.retry_safe =
+                report.unchanged && can_retry && !error.is::<crate::share_watch::ShareReached>();
         });
     }
     result
@@ -1128,8 +1131,12 @@ pub(crate) fn spawn_checked(
                 jobs::check_cancelled()?;
             }
             check()?;
-            if limits.cli {
-                crate::share_watch::check()?;
+            if limits.cli
+                && status.is_none()
+                && let Err(error) = crate::share_watch::check()
+                && child.try_wait()?.is_none()
+            {
+                return Err(error.into());
             }
             if stdout_done
                 && stderr_done
