@@ -9,7 +9,7 @@ use anyhow::{Result, bail};
 
 use super::opencode;
 use crate::{
-    adapter::{Adapter, Config, ProcessLimits, Turn, spawn},
+    adapter::{Adapter, Config, Output, ProcessLimits, Turn, spawn},
     jobs::Jobs,
     quota::Quota,
     room::Room,
@@ -27,6 +27,14 @@ pub struct Local(pub Config);
 #[derive(Debug)]
 pub struct LocalPowerUnavailable;
 
+#[derive(Clone, Debug, Default)]
+pub struct LocalStatus {
+    pub ready: bool,
+    pub server_online: bool,
+    pub reason: String,
+    pub busy: Busy,
+}
+
 impl std::fmt::Display for LocalPowerUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(UNAVAILABLE)
@@ -42,15 +50,61 @@ impl Local {
         config
     }
 
-    fn ctl(&self, room: &Room, action: &str, timeout: impl Into<ProcessLimits>) -> Result<bool> {
+    fn control(
+        &self,
+        room: &Room,
+        action: &str,
+        timeout: impl Into<ProcessLimits>,
+    ) -> Result<Output> {
         let mut cmd = Command::new(&self.0.local_ctl);
         cmd.arg(action).current_dir(room.workspace());
-        Ok(spawn(cmd, timeout, |_| Ok(()))?.status.success())
+        spawn(cmd, timeout, |_| Ok(()))
+    }
+
+    fn ctl(&self, room: &Room, action: &str, timeout: impl Into<ProcessLimits>) -> Result<bool> {
+        Ok(self.control(room, action, timeout)?.status.success())
     }
 
     pub fn available(&self, room: &Room) -> bool {
         self.ctl(room, "ok", Duration::from_secs(5))
             .unwrap_or(false)
+    }
+
+    /// Cheap readiness snapshot for posture and leader briefings.
+    pub fn status(&self, room: &Room) -> Result<LocalStatus> {
+        let ready = self.available(room);
+        let busy = busy(room)?;
+        let server_online = busy.slots_processing.is_some() || healthy().unwrap_or(false);
+        Ok(LocalStatus {
+            ready,
+            server_online,
+            reason: if ready {
+                if server_online {
+                    "ready"
+                } else {
+                    "server offline, starts on demand"
+                }
+                .into()
+            } else {
+                self.control(room, "status", Duration::from_secs(1))
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .and_then(|output| {
+                        let output = String::from_utf8_lossy(&output.stdout);
+                        output
+                            .lines()
+                            .find(|line| !line.trim().is_empty())
+                            .map(|line| {
+                                line.chars()
+                                    .filter(|ch| !ch.is_control())
+                                    .take(160)
+                                    .collect()
+                            })
+                    })
+                    .unwrap_or_else(|| UNAVAILABLE.into())
+            },
+            busy,
+        })
     }
 
     fn check_power(&self, room: &Room) -> Result<()> {
@@ -71,7 +125,7 @@ impl Local {
 }
 
 /// What holds the local server: a slot it is processing, or roomia jobs seated on `local`.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Busy {
     /// `None` when the server did not answer `/slots`.
     pub slots_processing: Option<bool>,
@@ -228,8 +282,10 @@ mod tests {
         fs::write(&ctl, "#!/bin/sh\n[ \"$1\" = ok ]\n")?;
         fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700))?;
         assert!(local.available(&room));
+        assert!(local.status(&room)?.ready);
         fs::write(&ctl, "#!/bin/sh\nexit 1\n")?;
         assert!(!local.available(&room));
+        assert!(!local.status(&room)?.ready);
         assert_eq!(
             local.check_power(&room).unwrap_err().to_string(),
             UNAVAILABLE

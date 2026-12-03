@@ -36,7 +36,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true) for active jobs, unread finishes, and agent availability. Read the board and minutes as needed. Delegate work with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work. Roomia records measured job lessons. Use agent_lesson for your own judgment about the agent.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together. Use job_result for a specific finished job.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true) for active jobs, unread finishes, and agent availability. Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Use agent_lesson for judgments beyond recorded facts.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together. Use job_result for a specific finished job.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -680,13 +680,22 @@ fn call_tool(
             } else {
                 (jobs.overview()?, None)
             };
+            let (local, worker) = briefing::runtime_status(room, &agents);
             let Value::Object(status) = json!({
                 "workspace": room.workspace(),
                 "installed_agents": installed,
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
                 "jobs": jobs,
-                "quotas": quotas_json(room, &settings, &quota_agents)?
+                "quotas": quotas_json(room, &settings, &quota_agents)?,
+                "local": local.map(|status| json!({
+                    "ready": status.ready, "reason": status.reason,
+                    "busy": status.busy.is_busy(), "slots_processing": status.busy.slots_processing,
+                    "server_online": status.server_online,
+                })),
+                "worker": worker.map(|status| json!({
+                    "running": status.running, "queued": status.queued,
+                }))
             }) else {
                 unreachable!()
             };

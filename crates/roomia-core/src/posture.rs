@@ -111,6 +111,10 @@ pub struct Setup {
     pub accounts: Vec<Account>,
     /// The leader's adapter, when known; used for the advice on how to get a reading.
     pub leader_adapter: Option<String>,
+    /// Cheap local-model readiness snapshot, present only when local is in the room.
+    pub local_status: Option<crate::adapters::local::LocalStatus>,
+    /// Cheap backlog worker snapshot.
+    pub worker_status: Option<crate::worker::Status>,
     /// Earlier readings of the leader's own windows, for its burn rate (`crate::burn`).
     pub leader_readings: Vec<crate::burn::Sample>,
     pub quota_history: crate::action_cost::QuotaHistory,
@@ -452,6 +456,14 @@ pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
     let mut avoid = Vec::new();
     for account in setup.accounts.iter().filter(|account| !account.leader) {
         let name = &account.name;
+        if name.eq_ignore_ascii_case("local")
+            && setup
+                .local_status
+                .as_ref()
+                .is_some_and(|status| !status.ready)
+        {
+            continue;
+        }
         if let Some(full) = full(account, rules, now) {
             avoid.push(format!("{name} ({full})"));
         } else if account.free {
@@ -613,6 +625,27 @@ pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<U
         .collect();
     if !others.is_empty() {
         let _ = write!(text, "\nAgents: {}", others.join(" · "));
+    }
+    let mut runtime = Vec::new();
+    if let Some(local) = &setup.local_status {
+        if local.ready {
+            runtime.push(format!("Local: {} · busy: {}", local.reason, local.busy));
+        } else {
+            runtime.push(format!(
+                "Local: unavailable — {} · busy: {}",
+                local.reason, local.busy
+            ));
+        }
+    }
+    if let Some(worker) = &setup.worker_status {
+        runtime.push(format!(
+            "Worker: {} · queued: {}",
+            if worker.running { "running" } else { "idle" },
+            worker.queued
+        ));
+    }
+    if !runtime.is_empty() {
+        let _ = write!(text, "\n{}", runtime.join(" · "));
     }
     if !posture.use_first.is_empty() {
         let _ = write!(text, "\nUse first: {}", posture.use_first.join(" · "));
@@ -849,6 +882,33 @@ mod tests {
         let posture = assess(&setup(vec![local]), &Rules::default(), now());
         assert_eq!(posture.mode, Mode::Balanced);
         assert_eq!(posture.reason, "your account is free");
+    }
+
+    #[test]
+    fn unavailable_local_is_not_first_and_the_briefing_reports_runtime() {
+        let mut local = account("local", vec![], false);
+        local.free = true;
+        let setup = Setup {
+            accounts: vec![local],
+            local_status: Some(crate::adapters::local::LocalStatus {
+                ready: false,
+                server_online: false,
+                reason: "local model unavailable: on battery".into(),
+                busy: crate::adapters::local::Busy::default(),
+            }),
+            worker_status: Some(crate::worker::Status {
+                running: true,
+                queued: 3,
+            }),
+            ..Setup::default()
+        };
+        let posture = assess(&setup, &Rules::default(), now());
+        assert!(posture.use_first.is_empty());
+        let text = briefing(&setup, &posture, &Rules::default(), now());
+        assert!(text.contains("Local: unavailable"));
+        assert!(text.contains("Worker: running"));
+        assert!(text.contains("queued: 3"));
+        assert!(!text.contains("Use first: local"));
     }
 
     #[test]
