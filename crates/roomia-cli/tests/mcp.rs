@@ -1538,13 +1538,14 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "if asked whether it is current, report and offer",
+            "read the handoff, then the old leader's memory",
             "gemini_handoff",
             "verbatim",
             "When a job finishes, tell the user what happened",
         ] {
             assert!(instructions.contains(fragment));
         }
-        assert!(instructions.split_whitespace().count() < 250);
+        assert!(instructions.split_whitespace().count() < 250, "{} words: {instructions}", instructions.split_whitespace().count());
     }
     let tools = replies[4]["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| {

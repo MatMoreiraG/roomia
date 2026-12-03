@@ -523,6 +523,29 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
     jobs
 }
 
+/// The file a brief asks the agent to write, such as `docs/review.md` in
+/// "write to docs/review.md". Only a word that looks like a path counts.
+pub fn brief_output_path(task: &str) -> Option<&str> {
+    // ASCII lowercase keeps byte offsets valid for slicing `task`.
+    let lower = task.to_ascii_lowercase();
+    [
+        "write to ",
+        "save to ",
+        "output to ",
+        "write it to ",
+        "put it in ",
+    ]
+    .iter()
+    .filter_map(|cue| lower.find(cue).map(|at| at + cue.len()))
+    .filter_map(|at| {
+        task[at..].split_whitespace().next().map(|word| {
+            word.trim_start_matches(|c: char| "`'\"(".contains(c))
+                .trim_end_matches(|c: char| "`'\".,;:)".contains(c))
+        })
+    })
+    .find(|path| path.contains('/') || path.contains('.'))
+}
+
 pub struct Jobs(PathBuf);
 
 impl Jobs {
@@ -1197,9 +1220,36 @@ impl Jobs {
         }
         job.mark_finished();
         job.plan = None;
-        let recorded = match run {
-            Ok(result) => self.complete(&mut job, result),
-            Err(error) => {
+        let late_output = run
+            .as_ref()
+            .err()
+            .filter(|_| job.violation.is_none())
+            .filter(|error| {
+                !error.is::<crate::adapter::CallTimeout>()
+                    && !error.is::<crate::adapters::opencode::FreeLimit>()
+                    && !error.is::<crate::quota::LimitReached>()
+            })
+            .and_then(|error| Some((self.late_output(&job)?, *error)));
+        let recorded = match (run, late_output) {
+            (Ok(result), _) => self.complete(&mut job, result),
+            // The agent wrote the file the brief asked for and then failed (an HTTP error after
+            // the last write, say): the work is there, so report it done with the error noted.
+            (Err(_), Some((file, error))) => {
+                let note = format!(
+                    "The agent wrote {} and then reported an error: {error:#}\nCheck the file before relying on it.",
+                    file.display()
+                );
+                let text = match fs::read_to_string(self.path(id, "md")?) {
+                    Ok(partial) if !partial.trim().is_empty() => format!("{note}\n\n{partial}"),
+                    _ => note,
+                };
+                let result = json!({
+                    "text": text, "agent": job.agent, "model": job.model, "effort": job.effort,
+                    "late_error": format!("{error:#}"), "output_file": file,
+                });
+                self.complete(&mut job, result)
+            }
+            (Err(error), None) => {
                 job.status = match error {
                     _ if job.violation.is_some() => Status::Failed,
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
@@ -1295,6 +1345,25 @@ impl Jobs {
             "estimate_s": found.base_s, "margin_s": found.margin_s, "factor": found.factor,
             "basis": if found.explicit { "leader estimate" } else { "median" },
         }))
+    }
+
+    /// The output file the brief named, if the job left it non-empty and written since it
+    /// started. A relative path is looked up in the workspace and then in the room folder.
+    fn late_output(&self, job: &Job) -> Option<PathBuf> {
+        let path = Path::new(brief_output_path(&job.task)?);
+        let room = Room::open(self.0.parent()?).ok()?;
+        [room.workspace(), room.path().to_path_buf()]
+            .into_iter()
+            .map(|base| base.join(path))
+            .find(|file| {
+                fs::metadata(file).is_ok_and(|meta| {
+                    meta.is_file()
+                        && meta.len() > 0
+                        && meta
+                            .modified()
+                            .is_ok_and(|time| DateTime::<Utc>::from(time) >= job.started)
+                })
+            })
     }
 
     fn complete(&self, job: &mut Job, mut result: Value) -> Result<()> {
@@ -1877,6 +1946,22 @@ impl Jobs {
 
     pub fn result(&self, id: &str) -> Result<Value> {
         self.read_result(id, None, false)
+    }
+
+    /// Mark finished jobs read once a reply has delivered them to the leader.
+    pub fn mark_seen(&self, ids: &[String]) -> Result<()> {
+        if std::env::var_os("ROOMIA_ROLE").is_some() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        for id in ids {
+            let mut job = self.read(id)?;
+            if !job.status.pending() && job.seen_at.is_none() {
+                job.seen_at = Some(Utc::now());
+                self.save(&job)?;
+            }
+        }
+        Ok(())
     }
 
     /// Mark finished jobs unread again, for a reply that was read but never delivered.
@@ -2739,6 +2824,8 @@ mod tests {
         assert!(jobs.overview_with_unread()?.1.is_empty());
         jobs.unsee(&["old06".to_owned()])?;
         assert_eq!(jobs.overview_with_unread()?.1.len(), 1);
+        jobs.mark_seen(&["old06".to_owned()])?;
+        assert!(jobs.overview_with_unread()?.1.is_empty());
         Ok(())
     }
 
@@ -2842,6 +2929,59 @@ mod tests {
                 .overrun
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_error_after_the_output_file_was_written_is_done_with_a_note() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let task = "Review it and write to `docs/review.md`.";
+        let output = room.workspace().join("docs/review.md");
+        fs::create_dir_all(output.parent().context("parent")?)?;
+        let start = |id: &str| -> Result<()> {
+            let mut job = Job::running(id.into(), "copilot", &Config::default(), task, 1);
+            job.started = Utc::now() - chrono::TimeDelta::seconds(5);
+            jobs.save(&job)
+        };
+        let error = anyhow::anyhow!("Copilot reported an error: http_400");
+
+        // Written before the job started: a leftover, so the job still failed.
+        fs::write(&output, "old review")?;
+        File::options()
+            .write(true)
+            .open(&output)?
+            .set_modified(SystemTime::now() - Duration::from_secs(60))?;
+        start("stale")?;
+        jobs.finish("stale", Err(&error))?;
+        assert_eq!(jobs.read("stale")?.status, Status::Failed);
+
+        // Empty: still failed.
+        fs::write(&output, "")?;
+        start("empty")?;
+        jobs.finish("empty", Err(&error))?;
+        assert_eq!(jobs.read("empty")?.status, Status::Failed);
+
+        fs::write(&output, "the review")?;
+        start("late")?;
+        jobs.save_reply("late", "Wrote the review.")?;
+        jobs.finish("late", Err(&error))?;
+        let job = jobs.read("late")?;
+        assert_eq!(job.status, Status::Done);
+        assert_eq!(job.error, None);
+        let result = jobs.result("late")?;
+        assert_eq!(result["late_error"], "Copilot reported an error: http_400");
+        let text = result["text"].as_str().context("text")?;
+        assert!(text.contains("docs/review.md and then reported an error: Copilot"));
+        assert!(text.ends_with("Wrote the review."));
+
+        // A timeout is not rescued, even with the file in place.
+        start("slow")?;
+        let timeout = anyhow::Error::new(crate::adapter::CallTimeout::Hard(Duration::from_secs(1)));
+        jobs.finish("slow", Err(&timeout))?;
+        assert_eq!(jobs.read("slow")?.status, Status::Timeout);
         Ok(())
     }
 

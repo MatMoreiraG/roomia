@@ -86,23 +86,7 @@ fn outside_deliverables(
     if scope == EditScope::Workspace {
         return None;
     }
-    let lower = task.to_lowercase();
-    let path = [
-        "write to ",
-        "save to ",
-        "output to ",
-        "write it to ",
-        "put it in ",
-    ]
-    .iter()
-    .filter_map(|cue| lower.find(cue).map(|at| at + cue.len()))
-    .filter_map(|at| {
-        task[at..].split_whitespace().next().map(|word| {
-            word.trim_start_matches(|c: char| "`'\"(".contains(c))
-                .trim_end_matches(|c: char| "`'\".,;:)".contains(c))
-        })
-    })
-    .find(|path| path.contains('/') || path.contains('.'))?;
+    let path = roomia_core::jobs::brief_output_path(task)?;
     let allowed = path.starts_with(".roomia/deliverables") || path.starts_with("deliverables/");
     (!allowed).then(|| {
         if scope == EditScope::ReadOnly {
@@ -121,6 +105,65 @@ fn small_cap_note(role: &str, cap: u64) -> Option<String> {
             "Role {role} fails at {cap} weighted tokens; a large diff or many files can pass that, so split the review or use a role with a higher cap."
         )
     })
+}
+
+/// A review only reads code and writes a report. A leader once sent one as senior, hit the
+/// approval gate, and relaunched it as intern; point at the lighter role before that happens.
+fn review_role_note(
+    settings: &Settings,
+    policy: &roles::Policy,
+    agent: &str,
+    role: &str,
+    task: &str,
+    kind: Option<&str>,
+) -> Option<String> {
+    if !is_review_work(task, kind) {
+        return None;
+    }
+    let scope = |name: &str| policy.capabilities(name).ok().map(|caps| caps.scope());
+    let allowed = settings.agent_roles(agent, policy).ok()?.allowed_roles;
+    lighter_role_note(
+        role,
+        scope(role)?,
+        allowed
+            .iter()
+            .filter_map(|name| Some((name.as_str(), scope(name)?))),
+    )
+}
+
+fn is_review_work(task: &str, kind: Option<&str>) -> bool {
+    if kind == Some("review") {
+        return true;
+    }
+    let lower = task.to_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).collect();
+    let reads = words
+        .iter()
+        .any(|word| matches!(*word, "review" | "critique" | "audit"))
+        || words.windows(2).any(|pair| pair == ["read", "only"]);
+    let writes = words.iter().any(|word| {
+        matches!(
+            *word,
+            "fix" | "fixes" | "implement" | "refactor" | "apply" | "commit"
+        )
+    });
+    reads && !writes
+}
+
+/// `allowed` is ordered from the lowest role up, so the first one that cannot edit the
+/// workspace is the one to suggest.
+fn lighter_role_note<'a>(
+    role: &str,
+    scope: roles::EditScope,
+    mut allowed: impl Iterator<Item = (&'a str, roles::EditScope)>,
+) -> Option<String> {
+    if scope != roles::EditScope::Workspace {
+        return None;
+    }
+    let (lighter, _) = allowed.find(|(_, scope)| *scope != roles::EditScope::Workspace)?;
+    Some(format!(
+        "This reads as review work, and role {role} can edit the whole workspace. Role {lighter} can read the code and needs no approval; call it as {lighter}."
+    ))
 }
 
 fn agy_quota_refusal(result: Result<()>, agent: Agent) -> Result<()> {
@@ -409,7 +452,22 @@ pub fn call(
         };
         let model_warning = match prepare() {
             Ok(warning) => warning,
-            Err(error) if index == 0 => return Err(error),
+            Err(error) if index == 0 => {
+                let note = options.role.as_deref().and_then(|role| {
+                    review_role_note(
+                        &settings,
+                        &roles,
+                        &instance.name,
+                        role,
+                        task,
+                        options.kind.as_deref(),
+                    )
+                });
+                return Err(match note {
+                    Some(note) => error.context(note),
+                    None => error,
+                });
+            }
             Err(_) => continue,
         };
         let fallback_quota = (index != 0 && measured(instance))
@@ -540,6 +598,16 @@ pub fn call(
                 .first()
                 .and_then(|attempt| token_cap_note(room, attempt)),
         )
+        .chain(attempts.first().and_then(|attempt| {
+            review_role_note(
+                &settings,
+                &roles,
+                &agents[0].name,
+                attempt.config.role.as_deref()?,
+                task,
+                options.kind.as_deref(),
+            )
+        }))
         .chain(
             attempts
                 .first()
@@ -763,6 +831,24 @@ mod tests {
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
     };
     use std::fs;
+
+    #[test]
+    fn review_work_on_an_editing_role_points_to_the_lighter_role() {
+        use roomia_core::roles::EditScope::{Deliverables, Workspace};
+        assert!(is_review_work("Critique the plan in docs/plan.md", None));
+        assert!(is_review_work("Look over the diff", Some("review")));
+        assert!(!is_review_work("Review the bug and fix it", None));
+        assert!(!is_review_work("Add a flag to the CLI", None));
+        let allowed = || [("intern", Deliverables), ("junior", Workspace)].into_iter();
+        let note = lighter_role_note("senior", Workspace, allowed()).unwrap();
+        assert!(note.contains("role senior can edit"));
+        assert!(note.contains("call it as intern"));
+        assert_eq!(lighter_role_note("intern", Deliverables, allowed()), None);
+        assert_eq!(
+            lighter_role_note("senior", Workspace, [("junior", Workspace)].into_iter()),
+            None
+        );
+    }
 
     #[test]
     fn a_busy_agent_note_names_the_idle_ones_and_stays_quiet_otherwise() {
