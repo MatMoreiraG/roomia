@@ -49,6 +49,7 @@ impl QuotaAttempt {
         adapter: &str,
         config: &Config,
         quota: &Quota,
+        captured: DateTime<Utc>,
         started: DateTime<Utc>,
     ) -> Self {
         Self {
@@ -59,17 +60,17 @@ impl QuotaAttempt {
             effort: config.effort,
             started,
             finished: None,
-            before: exact_sample(quota, Period::FiveHour),
+            before: exact_sample(quota, Period::FiveHour, captured),
             after: None,
-            weekly_before: exact_sample(quota, Period::Weekly),
+            weekly_before: exact_sample(quota, Period::Weekly, captured),
             weekly_after: None,
         }
     }
 
     pub(crate) fn finish(&mut self, quota: &Quota, finished: DateTime<Utc>) {
         self.finished = Some(finished);
-        self.after = exact_sample(quota, Period::FiveHour);
-        self.weekly_after = exact_sample(quota, Period::Weekly);
+        self.after = exact_sample(quota, Period::FiveHour, finished);
+        self.weekly_after = exact_sample(quota, Period::Weekly, finished);
     }
 
     fn points(&self, period: Period) -> Option<f64> {
@@ -80,12 +81,19 @@ impl QuotaAttempt {
         let (before, after, finished) = (before.as_ref()?, after.as_ref()?, self.finished?);
         let (reset, next_reset) = (before.resets_at?, after.resets_at?);
         let points = f64::from(after.used) - f64::from(before.used);
-        (before.at <= self.started
-            && self.started - before.at <= SAMPLE_GAP
-            && self.started <= after.at
+        // Judge freshness by when Roomia captured each reading. The provider's event time only
+        // has to move forward, so a reading that was not refreshed during the job is rejected.
+        let (before_taken, after_taken) = (
+            before.captured.unwrap_or(before.at),
+            after.captured.unwrap_or(after.at),
+        );
+        (before_taken <= self.started
+            && self.started - before_taken <= SAMPLE_GAP
+            && self.started <= after_taken
+            && after_taken > before_taken
             && after.at > before.at
-            && after.at <= finished
-            && finished - after.at <= SAMPLE_GAP
+            && after_taken <= finished
+            && finished - after_taken <= SAMPLE_GAP
             && finished < reset.min(next_reset)
             && burn::same_period(Some(reset), Some(next_reset))
             && points.is_finite()
@@ -94,7 +102,7 @@ impl QuotaAttempt {
     }
 }
 
-fn exact_sample(quota: &Quota, period: Period) -> Option<Sample> {
+fn exact_sample(quota: &Quota, period: Period, captured: DateTime<Utc>) -> Option<Sample> {
     let window = quota
         .windows
         .iter()
@@ -102,7 +110,10 @@ fn exact_sample(quota: &Quota, period: Period) -> Option<Sample> {
     if !matches!(window.used, Reading::Exact(_)) {
         return None;
     }
-    burn::sample(window)
+    burn::sample(window).map(|sample| Sample {
+        captured: Some(captured),
+        ..sample
+    })
 }
 
 /// Account deltas with enough timing information to use as job history.
@@ -621,12 +632,14 @@ mod tests {
                 window: "5 h".into(),
                 used: 40.0,
                 resets_at: reset,
+                captured: None,
             }),
             after: Some(Sample {
                 at: started + TimeDelta::seconds(19),
                 window: "5 h".into(),
                 used: 40.0 + points,
                 resets_at: reset,
+                captured: None,
             }),
             weekly_before: None,
             weekly_after: None,
@@ -736,6 +749,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn judges_samples_by_capture_time_not_the_providers_event_time() {
+        // The provider's last event is ten minutes old, but Roomia read it just before the call.
+        let mut fresh = attempt("chair", "claude3", 10, 7.0);
+        let (started, finished) = (fresh.started, fresh.finished.unwrap());
+        let before = fresh.before.as_mut().unwrap();
+        before.at = started - TimeDelta::minutes(10);
+        before.captured = Some(started - TimeDelta::seconds(1));
+        let after = fresh.after.as_mut().unwrap();
+        after.captured = Some(finished - TimeDelta::seconds(1));
+        assert_eq!(fresh.points(Period::FiveHour), Some(7.0));
+
+        // A reading captured long before the call is stale however recent its event looks.
+        let mut stale = fresh.clone();
+        stale.before.as_mut().unwrap().captured = Some(started - TimeDelta::minutes(2));
+        assert_eq!(stale.points(Period::FiveHour), None);
+
+        // A capture after the job ended cannot belong to it.
+        let mut late = fresh.clone();
+        late.after.as_mut().unwrap().captured = Some(finished + TimeDelta::seconds(1));
+        assert_eq!(late.points(Period::FiveHour), None);
+
+        // The provider reported nothing new during the job, so the delta would be a guess.
+        let mut unchanged = fresh;
+        unchanged.after.as_mut().unwrap().at = unchanged.before.as_ref().unwrap().at;
+        assert_eq!(unchanged.points(Period::FiveHour), None);
+    }
+
     fn delegate(agent: &str) -> Delegate<'_> {
         Delegate {
             agent,
@@ -752,6 +793,7 @@ mod tests {
             window: window.into(),
             used,
             resets_at: Some(now() + reset_in),
+            captured: None,
         }
     }
 
