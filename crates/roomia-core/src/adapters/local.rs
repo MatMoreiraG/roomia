@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use super::opencode;
 use crate::{
     adapter::{Adapter, Config, ProcessLimits, Turn, spawn},
+    jobs::Jobs,
     quota::Quota,
     room::Room,
 };
@@ -17,6 +18,8 @@ use crate::{
 pub(crate) const DEFAULT_MODEL: &str = "local/local";
 
 const UNAVAILABLE: &str = "local model unavailable: on battery / lid closed / hot";
+
+const SERVER: ([u8; 4], u16) = ([127, 0, 0, 1], 8085);
 
 #[derive(Default)]
 pub struct Local(pub Config);
@@ -56,6 +59,75 @@ impl Local {
         }
         Ok(())
     }
+
+    /// Stops the local server unless `busy` shows something still using it.
+    fn stop_server(&self, room: &Room, busy: &Busy) -> Result<bool> {
+        if busy.is_busy() {
+            eprintln!("left the local server running: {busy}");
+            return Ok(false);
+        }
+        self.ctl(room, "stop", Duration::from_secs(5))
+    }
+}
+
+/// What holds the local server: a slot it is processing, or roomia jobs seated on `local`.
+#[derive(Debug, Default)]
+pub struct Busy {
+    /// `None` when the server did not answer `/slots`.
+    pub slots_processing: Option<bool>,
+    pub jobs: Vec<String>,
+}
+
+impl Busy {
+    pub fn is_busy(&self) -> bool {
+        self.slots_processing == Some(true) || !self.jobs.is_empty()
+    }
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.slots_processing {
+            Some(true) => "a slot is processing",
+            Some(false) => "no slot is processing",
+            None => "the server did not answer /slots",
+        })?;
+        if self.jobs.is_empty() {
+            f.write_str("; no local job is running")
+        } else {
+            write!(f, "; local jobs running: {}", self.jobs.join(", "))
+        }
+    }
+}
+
+/// Asks the local server and the room's jobs whether the local model is in use.
+pub fn busy(room: &Room) -> Result<Busy> {
+    Ok(Busy {
+        slots_processing: slots_processing(SocketAddr::from(SERVER)).ok(),
+        jobs: Jobs::new(room).seated_for("local")?,
+    })
+}
+
+/// `GET /slots` on a llama.cpp server: true when any slot reports `is_processing`.
+fn slots_processing(addr: SocketAddr) -> Result<bool> {
+    let timeout = Duration::from_secs(1);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    // HTTP/1.0 keeps the body unchunked.
+    stream.write_all(b"GET /slots HTTP/1.0\r\nConnection: close\r\n\r\n")?;
+    let mut response = Vec::new();
+    stream.take(1 << 20).read_to_end(&mut response)?;
+    let response = String::from_utf8_lossy(&response);
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("malformed /slots response"))?;
+    anyhow::ensure!(
+        head.starts_with("HTTP/1.") && head.get(8..13) == Some(" 200 "),
+        "/slots answered {}",
+        head.lines().next().unwrap_or_default()
+    );
+    let slots: Vec<serde_json::Value> = serde_json::from_str(body)?;
+    Ok(slots.iter().any(|slot| slot["is_processing"] == true))
 }
 
 impl Adapter for Local {
@@ -64,6 +136,8 @@ impl Adapter for Local {
     }
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
+        // Refuse before a job record exists, so a temporary power state never shows as a failed job.
+        self.check_power(room)?;
         let mut last_check = Instant::now();
         let mut power_lost = false;
         let result = opencode::call(
@@ -94,7 +168,12 @@ impl Adapter for Local {
             },
         );
         if power_lost {
-            let _ = self.ctl(room, "stop", Duration::from_secs(5));
+            // This call's own request was just aborted; only other roomia jobs still hold the server.
+            let busy = Busy {
+                slots_processing: None,
+                jobs: Jobs::new(room).seated_for("local").unwrap_or_default(),
+            };
+            let _ = self.stop_server(room, &busy);
         }
         result
     }
@@ -120,7 +199,7 @@ pub fn quota() -> Quota {
 
 fn healthy() -> std::io::Result<bool> {
     let timeout = Duration::from_secs(1);
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8085));
+    let addr = SocketAddr::from(SERVER);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -155,6 +234,83 @@ mod tests {
             local.check_power(&room).unwrap_err().to_string(),
             UNAVAILABLE
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_call_leaves_no_failed_job() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let ctl = dir.path().join("fake-ctl");
+        fs::write(&ctl, "#!/bin/sh\nexit 1\n")?;
+        fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700))?;
+        let local = Local(Config {
+            local_ctl: ctl,
+            ..Config::default()
+        });
+        let error = local.call(&room, "fixture").unwrap_err();
+        assert!(error.is::<LocalPowerUnavailable>());
+        assert_eq!(
+            Jobs::new(&room).status(None)?["jobs"],
+            serde_json::json!([])
+        );
+        Ok(())
+    }
+
+    fn serve_once(body: &'static str) -> Result<SocketAddr> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        Ok(addr)
+    }
+
+    #[test]
+    fn reads_is_processing_from_the_slots_endpoint() -> Result<()> {
+        let busy = serve_once(r#"[{"id":0,"is_processing":false},{"id":1,"is_processing":true}]"#)?;
+        assert!(slots_processing(busy)?);
+        let idle = serve_once(r#"[{"id":0,"is_processing":false}]"#)?;
+        assert!(!slots_processing(idle)?);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        assert!(slots_processing(closed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_stop_the_server_while_something_holds_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        // `/bin/sh stop` runs the script named `stop` in the workspace. Executing a file this test
+        // just wrote could fail with ETXTBSY while another test thread forks.
+        let workspace = room.workspace();
+        fs::write(workspace.join("stop"), ": > stopped\n")?;
+        let stopped = workspace.join("stopped");
+        let local = Local(Config {
+            local_ctl: "/bin/sh".into(),
+            ..Config::default()
+        });
+        let held = Busy {
+            slots_processing: None,
+            jobs: vec!["job1 (chair 1)".into()],
+        };
+        assert!(!local.stop_server(&room, &held)?);
+        let processing = Busy {
+            slots_processing: Some(true),
+            jobs: Vec::new(),
+        };
+        assert!(!local.stop_server(&room, &processing)?);
+        assert!(!stopped.exists());
+        assert!(local.stop_server(&room, &Busy::default())?);
+        assert!(stopped.exists());
+        assert!(busy(&room)?.jobs.is_empty());
         Ok(())
     }
 }
