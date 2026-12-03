@@ -121,6 +121,28 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
 }
 
 #[test]
+fn saves_the_leaders_quota_from_a_folder_without_a_room() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path();
+    let elsewhere = home.join("notes");
+    fs::create_dir(&elsewhere)?;
+    let payload = serde_json::to_vec(&json!({
+        "workspace": {"project_dir": elsewhere}, "cwd": elsewhere,
+        "rate_limits": {"five_hour": {
+            "used_percentage": 37, "resets_at": (Utc::now() + TimeDelta::hours(2)).timestamp()
+        }}
+    }))?;
+    assert!(
+        statusline(home, &["statusline"], &payload)?
+            .stdout
+            .is_empty()
+    );
+    let cache = fs::read_to_string(home.join(".cache/roomia/claude-rate.json"))?;
+    assert!(cache.contains("0.37"));
+    Ok(())
+}
+
+#[test]
 fn caches_claude_statusline_readings_per_account() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path();
