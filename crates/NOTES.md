@@ -242,15 +242,15 @@ Shared calls use snapshots at call boundaries. Roomia credits net changes observ
 Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with absolute paths. Stdio uses newline-delimited JSON-RPC. Tool calls run concurrently and replies can arrive in any order. Match them by JSON-RPC ID. Supported revisions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`, negotiated at initialize.
 
 - `room_status {n?, compact?}` returns the workspace path, board, last `n` minutes entries in order (default 20), chairs and queued jobs, adapters on PATH, stored session IDs and quotas. With `compact: true` it returns paths to the board and minutes, active jobs, and up to 10 unread background or handoff finishes from the past day. This includes finishes whose chairs have been reused. Older records without a saved call mode can also appear.
-- Every reply includes a one-line `owed` field when a finished background result has been unread for
-  at least five minutes, or a `failed` result is unread at any age. It gives the total count, up to
-  three oldest IDs, the oldest age in minutes, and the failed count when present. Text replies and
+- Every reply includes a one-line `owed` field as soon as a background result is finished and unread.
+  It gives the total count, up to three oldest IDs, the oldest age in minutes, and the failed count
+  when present. Text replies and
   errors use an `owed:` footer. `roomia jobs` shows the same line, including a field with `--json`.
 - `route {task, tier?, kind?, session_hours?, reason?}` returns the pick, reason and ranking.
 - `call_agent {task, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?, session_hours?, reason?}` returns a chair, job ID, session ID and usage, or a background job's chair, ID and state. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `cost {since?, by?}` shows recorded usage and roles by job or agent.
 - `backlog_approve {file}` presents the selected queued files and verify commands for human approval. Use `"all"` to select the current queue.
-- `quota {agent?}` returns readings, resets and age in seconds. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
+- `quota {agent?}` returns readings, UTC and local reset timestamps, seconds until reset, and reading age in seconds. Displays flag readings older than one hour as stale. Omit agent for all. This and `room_status` use `used_percent` or `used_percent_low` and `used_percent_high`, from 0 to 100.
 - `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run in the workspace.
 
 - Prompts (capability `prompts`): `prompts/list` returns `lead` and `handoff`. `prompts/get lead` returns the same text as the initialize `instructions` (one constant in `mcp.rs`), so a raw CLI can load the playbook from the client's prompt picker. `prompts/get handoff {task?}` returns the instruction to call `gemini_handoff` with the task and show its message verbatim; it has no side effect and creates no job. You can omit the handoff arguments or omit `task` from the arguments object. An unknown prompt name, a non-object handoff arguments value, or a supplied task that is non-string or blank gives JSON-RPC error -32602. The tool descriptions of `call_agent`, `route` and `job_result` each say in one line when to use it versus the others; the always-loaded instructions did not grow.

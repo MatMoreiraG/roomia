@@ -503,7 +503,7 @@ pub fn reminder(
     Some(format!("{lead} ({}): {advice}{end}", posture.reason))
 }
 
-fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
+pub fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let local = reset.with_timezone(&Local);
     if reset - now < TimeDelta::hours(20) {
         local.format("%H:%M").to_string()
