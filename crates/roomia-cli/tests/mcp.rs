@@ -1569,6 +1569,41 @@ fn briefs_the_leader_from_its_own_quota_on_connect() -> Result<()> {
 }
 
 #[test]
+fn reminds_the_leader_of_its_posture_only_when_it_has_not_seen_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let initialize = request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code"}}),
+    );
+    // Right after the briefing on connect, tool replies carry no reminder; nor do they for a raw
+    // client that never initialized (it is not leading).
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            initialize,
+            tool(2, "cost", json!({})),
+            tool(3, "job_status", json!({})),
+        ],
+        false,
+    )?;
+    for reply in &replies[1..] {
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Posture"), "{text}");
+    }
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(2, "job_status", json!({}))],
+        false,
+    )?;
+    assert!(data(&replies[0]).get("posture").is_none());
+    Ok(())
+}
+
+#[test]
 fn serves_lead_and_handoff_prompts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;

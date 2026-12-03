@@ -42,6 +42,16 @@ impl Mode {
         }
     }
 
+    /// The advice in a few words, for the reminder.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Conserve => "dispatch, check and commit only",
+            Self::Balanced => "delegate unless briefing costs as much as doing it",
+            Self::Spend => "do more yourself before the reset",
+            Self::Unknown => "act as conserve until a reading arrives",
+        }
+    }
+
     fn advice(self) -> &'static str {
         match self {
             Self::Conserve => {
@@ -125,6 +135,9 @@ pub struct Rules {
     pub avoid_used: f32,
     /// A leader reading older than this is shown with its age.
     pub stale_minutes: i64,
+    /// Repeat the posture on a tool reply once it has not been shown for this long; 0 only on a
+    /// change of mode.
+    pub remind_minutes: i64,
     texts: [Option<String>; 4],
 }
 
@@ -139,6 +152,7 @@ impl Default for Rules {
             spare_within: 0.15,
             avoid_used: 90.0,
             stale_minutes: 30,
+            remind_minutes: 30,
             texts: Default::default(),
         }
     }
@@ -189,10 +203,15 @@ impl Rules {
         {
             self.spare_within = value;
         }
-        if let Ok(Some(value)) = field::<i64>(&mut table, "stale_minutes")
-            && value >= 0
-        {
-            self.stale_minutes = value;
+        for (key, minutes) in [
+            ("stale_minutes", &mut self.stale_minutes),
+            ("remind_minutes", &mut self.remind_minutes),
+        ] {
+            if let Ok(Some(value)) = field::<i64>(&mut table, key)
+                && value >= 0
+            {
+                *minutes = value;
+            }
         }
         for (mode, text) in Mode::ALL.into_iter().zip(&mut self.texts) {
             if let Ok(Some(value)) = field::<String>(&mut table, mode.name()) {
@@ -398,6 +417,35 @@ pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
         use_first,
         avoid,
     }
+}
+
+/// One line reminding the leader of its posture, for a tool reply: when it was never shown on
+/// this connection, when the mode changed since it was last shown (`shown`), or once it has not
+/// been shown for `remind_minutes`. `None` otherwise.
+pub fn reminder(
+    posture: &Posture,
+    shown: Option<(Mode, DateTime<Utc>)>,
+    rules: &Rules,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let mode = posture.mode.name();
+    let lead = match shown {
+        None => format!("Posture {mode}"),
+        Some((before, _)) if before != posture.mode => {
+            format!("Posture now {mode}, was {}", before.name())
+        }
+        Some((_, at))
+            if rules.remind_minutes > 0 && now - at >= TimeDelta::minutes(rules.remind_minutes) =>
+        {
+            format!("Posture still {mode}")
+        }
+        Some(_) => return None,
+    };
+    Some(format!(
+        "{lead} ({}): {}.",
+        posture.reason,
+        posture.mode.hint()
+    ))
 }
 
 fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -729,6 +777,40 @@ mod tests {
         let text = briefing(&blind, &assess(&blind, &rules, now()), &rules, now());
         assert!(text.contains("posture unknown"));
         assert!(text.contains("statusLine in the settings.json"));
+    }
+
+    #[test]
+    fn reminds_on_a_change_or_after_a_while_in_one_line() {
+        let rules = Rules::default();
+        let tight = assess(
+            &setup(vec![leader(85.0, 40.0, TimeDelta::days(3))]),
+            &rules,
+            now(),
+        );
+        assert_eq!(
+            reminder(&tight, None, &rules, now()).as_deref(),
+            Some("Posture conserve (5h 85% used): dispatch, check and commit only.")
+        );
+        let just = Some((Mode::Conserve, now() - TimeDelta::minutes(10)));
+        assert_eq!(reminder(&tight, just, &rules, now()), None);
+        let changed = Some((Mode::Balanced, now() - TimeDelta::minutes(1)));
+        assert_eq!(
+            reminder(&tight, changed, &rules, now()).as_deref(),
+            Some(
+                "Posture now conserve, was balanced (5h 85% used): dispatch, check and commit only."
+            )
+        );
+        let old = Some((Mode::Conserve, now() - TimeDelta::minutes(30)));
+        assert!(
+            reminder(&tight, old, &rules, now())
+                .unwrap()
+                .starts_with("Posture still conserve (5h 85% used)")
+        );
+        let mut quiet = Rules::default();
+        quiet.apply("[posture]\nremind_minutes = 0\n");
+        assert_eq!(quiet.remind_minutes, 0);
+        assert_eq!(reminder(&tight, old, &quiet, now()), None);
+        assert!(reminder(&tight, changed, &quiet, now()).is_some());
     }
 
     #[test]

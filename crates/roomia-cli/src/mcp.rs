@@ -14,6 +14,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     jobs::{JobPolls, Jobs},
+    posture::{self, Mode},
     quota::{Quota, Reading},
     roles,
     room::Room,
@@ -43,11 +44,34 @@ struct Connection {
     sent_trust_notice: AtomicBool,
     /// The MCP client name from initialize, which tells the leader's adapter.
     client: Mutex<Option<String>>,
+    /// The posture the leader last saw on this connection, and when.
+    shown: Mutex<Option<(Mode, DateTime<Utc>)>>,
+    /// Set by initialize: only a client that connected properly leads and gets reminders.
+    initialized: AtomicBool,
 }
 
 impl Connection {
     fn client(&self) -> Option<String> {
         self.client.lock().unwrap().clone()
+    }
+
+    fn shown(&self, mode: Mode) {
+        *self.shown.lock().unwrap() = Some((mode, Utc::now()));
+    }
+
+    /// One line on the leader's posture for a tool reply, when it changed since the leader last
+    /// saw it or has not been shown for a while. Called agents do not lead and get none, nor does
+    /// a raw client that never initialized.
+    fn reminder(&self, room: &Room) -> Option<String> {
+        if env::var_os("ROOMIA_ROLE").is_some() || !self.initialized.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (posture, rules) = briefing::posture(room, self.client().as_deref()).ok()?;
+        let mut shown = self.shown.lock().unwrap();
+        let now = Utc::now();
+        let line = posture::reminder(&posture, *shown, &rules, now)?;
+        *shown = Some((posture.mode, now));
+        Some(line)
     }
 
     fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {
@@ -151,12 +175,13 @@ fn dispatch(
                 .filter(|version| VERSIONS.contains(version))
                 .unwrap_or(VERSIONS[0]);
             connection.elicitation.initialize(version, params);
-            let client = params["clientInfo"]["name"].as_str().map(str::to_owned);
-            *connection.client.lock().unwrap() = client.clone();
+            *connection.client.lock().unwrap() =
+                params["clientInfo"]["name"].as_str().map(str::to_owned);
+            connection.initialized.store(true, Ordering::Relaxed);
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}, "prompts": {}},
-                "instructions": instructions(room, client.as_deref()),
+                "instructions": instructions(room, connection),
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
         }
@@ -164,16 +189,17 @@ fn dispatch(
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools(room)}),
         "prompts/list" => json!({"prompts": prompts()}),
-        "prompts/get" => match prompt(room, params, connection.client().as_deref()) {
+        "prompts/get" => match prompt(room, params, connection) {
             Ok(result) => result,
             Err(message) => return Some(rpc_error(id, -32602, &message)),
         },
         "tools/call" => {
-            let (text, is_error) = match call_tool(room, params, connection, write) {
-                Ok(Value::String(text)) => (text, false),
-                Ok(value) => (value.to_string(), false),
-                Err(error) => (format!("{error:#}"), true),
-            };
+            let reply = call_tool(room, params, connection, write);
+            // room_status carries the whole briefing already.
+            let reminder = (params["name"] != "room_status")
+                .then(|| connection.reminder(room))
+                .flatten();
+            let (text, is_error) = reply_text(reply, reminder);
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
         }
         _ => return Some(rpc_error(id, -32601, "Method not found")),
@@ -185,7 +211,7 @@ const ON_FINISH: &str = "\nWhen a job finishes, done or failed, read it with job
 
 /// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
 /// then the live briefing: the leader's posture from the room's setup and its own quota.
-fn instructions(room: &Room, client: Option<&str>) -> String {
+fn instructions(room: &Room, connection: &Connection) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
     let mut text = if config.on_finish_report {
@@ -194,11 +220,32 @@ fn instructions(room: &Room, client: Option<&str>) -> String {
         INSTRUCTIONS.to_owned()
     };
     // A setup that cannot be read must not keep the leader from connecting.
-    if let Ok((_, briefing)) = briefing::brief(room, client) {
+    if let Ok((posture, briefing)) = briefing::brief(room, connection.client().as_deref()) {
         text.push_str("\n\n");
         text.push_str(&briefing);
+        connection.shown(posture.mode);
     }
     text
+}
+
+/// A tool reply as MCP text, with the posture reminder when one is due: a `posture` field on an
+/// object, else a last line.
+fn reply_text(reply: Result<Value>, reminder: Option<String>) -> (String, bool) {
+    let (text, is_error) = match reply {
+        Ok(Value::Object(mut object)) => {
+            if let Some(line) = reminder {
+                object.insert("posture".into(), line.into());
+            }
+            return (Value::Object(object).to_string(), false);
+        }
+        Ok(Value::String(text)) => (text, false),
+        Ok(value) => (value.to_string(), false),
+        Err(error) => (format!("{error:#}"), true),
+    };
+    match reminder {
+        Some(line) => (format!("{text}\n\n{line}"), is_error),
+        None => (text, is_error),
+    }
 }
 
 fn prompts() -> Vec<Value> {
@@ -218,9 +265,9 @@ fn prompts() -> Vec<Value> {
     ]
 }
 
-fn prompt(room: &Room, params: &Value, client: Option<&str>) -> Result<Value, String> {
+fn prompt(room: &Room, params: &Value, connection: &Connection) -> Result<Value, String> {
     let text = match params["name"].as_str() {
-        Some("lead") => instructions(room, client),
+        Some("lead") => instructions(room, connection),
         Some("handoff") => {
             let task_arg = match params.get("arguments") {
                 None => None,
@@ -470,7 +517,10 @@ fn call_tool(
                 "jobs": Jobs::new(room).overview()?,
                 "quotas": quotas_json(room, &settings, &quota_agents)?,
                 "briefing": briefing::brief(room, connection.client().as_deref())
-                    .map(|(_, text)| text)
+                    .map(|(posture, text)| {
+                        connection.shown(posture.mode);
+                        text
+                    })
                     .unwrap_or_default()
             }) else {
                 unreachable!()
@@ -795,6 +845,25 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
 mod tests {
     use super::*;
     use roomia_core::quota::Window;
+
+    #[test]
+    fn the_posture_reminder_is_a_field_on_objects_and_a_last_line_elsewhere() {
+        let line = || Some("Posture now conserve, was balanced (5h 85% used): x.".to_owned());
+        let (text, error) = reply_text(Ok(json!({"id": "a"})), line());
+        assert!(!error);
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["posture"],
+            line().unwrap()
+        );
+        let (text, _) = reply_text(Ok("table".into()), line());
+        assert_eq!(text, format!("table\n\n{}", line().unwrap()));
+        let (text, error) = reply_text(Err(anyhow::anyhow!("quota reached")), line());
+        assert!(error && text.starts_with("quota reached\n\nPosture now conserve"));
+        assert_eq!(
+            reply_text(Ok("table".into()), None),
+            ("table".into(), false)
+        );
+    }
 
     #[test]
     fn quota_json_names_range_units() {
