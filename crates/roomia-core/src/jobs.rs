@@ -1804,12 +1804,14 @@ impl Jobs {
     }
 
     pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        let started = Instant::now();
         let mut jobs = self.wait_jobs([prefix], timeout, Duration::from_millis(50), || false)?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
             !job.status.pending(),
-            "timed out waiting for {}",
-            job.label()
+            "timed out waiting for {} after {:.3}s (job is still pending)",
+            job.label(),
+            started.elapsed().as_secs_f64()
         );
         self.result(&format!("id {}", job.id))
     }

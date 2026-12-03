@@ -1290,6 +1290,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let waiting = cli(&["job", "wait", prefix, "--timeout", "20ms"])?;
     assert_eq!(waiting.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for chair 1"));
+    assert!(String::from_utf8_lossy(&waiting.stderr).contains("job is still pending"));
     assert_eq!(status(id)?["status"], "running");
     fs::write(room.path().join("release"), "")?;
     let waited = cli(&["job", "wait", prefix, "--timeout", "10s"])?;
@@ -1671,12 +1672,15 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
         &[tool(
             3,
             "job_wait",
-            json!({"ids":ready["pending"], "timeout_seconds":0}),
+            json!({"ids":ready["pending"], "timeout_seconds":1}),
         )],
         false,
     )?;
     assert_eq!(data(&pending[0])["finished"], json!([]));
     assert_eq!(data(&pending[0])["pending"], ready["pending"]);
+    assert_eq!(data(&pending[0])["timed_out"], true);
+    assert!(data(&pending[0])["waited_seconds"].as_f64().unwrap() >= 1.0);
+    assert_eq!(data(&pending[0])["pending_status"][0]["status"], "handoff");
 
     writeln!(
         input,
