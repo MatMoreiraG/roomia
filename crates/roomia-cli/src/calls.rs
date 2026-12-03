@@ -17,6 +17,18 @@ use serde_json::{Value, json};
 use crate::{Agent, choices::Choices, instances::Instance, mcp::check_quota, route_task_for_call};
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
+const AGY_QUOTA_SUGGESTION: &str =
+    "Use `gemini_handoff` for text-only work; Gemini chat has a separate quota.";
+
+fn agy_quota_refusal(result: Result<()>, agent: Agent) -> Result<()> {
+    result.map_err(|error| {
+        if agent == Agent::Agy {
+            anyhow::anyhow!("{error} {AGY_QUOTA_SUGGESTION}")
+        } else {
+            error
+        }
+    })
+}
 
 #[derive(Default)]
 pub struct Options {
@@ -332,9 +344,10 @@ pub fn call(
                     }
                     Ok(())
                 };
+                let preflight = agy_quota_refusal(preflight(), instance.adapter);
                 match quota.limits.warning() {
-                    Some(warning) => preflight().with_context(|| format!("Warning: {warning}"))?,
-                    None => preflight()?,
+                    Some(warning) => preflight.with_context(|| format!("Warning: {warning}"))?,
+                    None => preflight?,
                 }
             }
             quota_warnings.extend(
@@ -629,6 +642,23 @@ mod tests {
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
     };
     use std::fs;
+
+    #[test]
+    fn agy_quota_refusals_suggest_gemini_handoff_without_changing_other_agents() {
+        let refusal = || anyhow::anyhow!("agy weekly quota exhausted");
+        assert_eq!(
+            agy_quota_refusal(Err(refusal()), Agent::Agy)
+                .unwrap_err()
+                .to_string(),
+            format!("agy weekly quota exhausted {AGY_QUOTA_SUGGESTION}")
+        );
+        assert_eq!(
+            agy_quota_refusal(Err(refusal()), Agent::Codex)
+                .unwrap_err()
+                .to_string(),
+            "agy weekly quota exhausted"
+        );
+    }
 
     #[test]
     fn call_effort_overrides_agent_default_and_survives_the_job_plan() -> Result<()> {
