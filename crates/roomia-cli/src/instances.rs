@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     adapter::{Config, SecretEnv},
+    names::Names,
     quota::{self, Budgets, Quota},
     room::Room,
     route::{Settings, resolve_config_dir},
@@ -32,6 +33,8 @@ impl Instance {
     }
 
     fn resolve_at(path: &Path, settings: &Settings, name: &str) -> Result<Self> {
+        let names = Names::load();
+        let name = id(settings, &names, name);
         if settings.adapter(name) == Some(name) {
             let login = quota::account_dir(name, None).and_then(|dir| registered_name(name, &dir));
             return Ok(Self {
@@ -242,6 +245,16 @@ pub fn registered_name(adapter: &str, dir: &Path) -> Option<String> {
     account::owner(adapter, dir).map(|account| account.name)
 }
 
+/// The id behind an agent or account `name` the user typed: a room instance by that name wins,
+/// else the account the user named so (`roomia account rename`), else `name` itself.
+pub fn id<'a>(settings: &Settings, names: &'a Names, name: &'a str) -> &'a str {
+    if settings.adapter(name).is_some() {
+        name
+    } else {
+        names.id(name)
+    }
+}
+
 /// Set by `roomia lead`: the account the leader session runs on.
 pub const LEADER_VAR: &str = "ROOMIA_LEADER";
 
@@ -252,6 +265,7 @@ pub const LEADER_VAR: &str = "ROOMIA_LEADER";
 /// read. An unknown directory gives no name and the directory itself.
 pub fn session_account(adapter: &str) -> (Option<String>, Option<PathBuf>) {
     if let Ok(name) = std::env::var(LEADER_VAR) {
+        let name = Names::load().id(&name).to_owned();
         if name == adapter {
             return (Some(name), quota::primary_dir(adapter));
         }
@@ -315,7 +329,8 @@ pub fn quota_instances(
     let mut instances = names(settings)
         .map(|name| Instance::resolve_at(path, settings, name))
         .collect::<Result<Vec<_>>>()?;
-    if let Some(name) = name {
+    let names = Names::load();
+    if let Some(name) = name.map(|name| id(settings, &names, name)) {
         let key = if let Some(selected) = instances.iter().find(|instance| instance.name == name) {
             selected.quota_key()
         } else {

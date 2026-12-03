@@ -807,6 +807,28 @@ pub struct Decision {
     pub ranked: Vec<Candidate>,
 }
 
+impl Decision {
+    /// The decision as the leader reads it: agents by the names the user chose
+    /// (`crate::names`). Calls accept those names too; keep the ids for history lookups.
+    pub fn shown(mut self, names: &crate::names::Names) -> Self {
+        let next = self.ranked.get(1).map(|next| next.agent.clone());
+        if let Some(rest) = self.reason.strip_prefix(&format!("{}:", self.agent)) {
+            self.reason = format!("{}:{rest}", names.show(&self.agent));
+        }
+        if let Some(next) = next {
+            self.reason = self.reason.replace(
+                &format!("vs {next} "),
+                &format!("vs {} ", names.show(&next)),
+            );
+        }
+        self.agent = names.show(&self.agent).to_owned();
+        for candidate in &mut self.ranked {
+            candidate.agent = names.show(&candidate.agent).to_owned();
+        }
+        self
+    }
+}
+
 /// Rank the eligible agents. `quotas` come in the user's preference order: among otherwise equal
 /// accounts of one service, the earlier one (the primary first) wins.
 pub fn route(

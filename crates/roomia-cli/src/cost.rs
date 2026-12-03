@@ -7,7 +7,10 @@ use std::{
 use anyhow::{Context, Result};
 use chrono::{TimeDelta, Utc};
 use clap::ValueEnum;
-use roomia_core::room::{CostEntry, Room};
+use roomia_core::{
+    names::Names,
+    room::{CostEntry, Room},
+};
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum By {
@@ -63,6 +66,10 @@ impl Totals {
 }
 
 pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
+    named_table(room, since, by, &Names::load())
+}
+
+fn named_table(room: &Room, since: Option<Duration>, by: By, names: &Names) -> Result<String> {
     let cutoff = since
         .map(|duration| {
             Utc::now()
@@ -103,6 +110,7 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
         "{label:<18} {:>12} {:>12} {:>10} {:>21} {:>5}\n",
         "Read", "Cached", "Written", "Context start->end", "Steps"
     );
+    // Rows stay grouped by id, so a renamed account keeps its history; they show its new name.
     for ((group, _), totals) in rows {
         let mut name = match by {
             By::Job => format!(
@@ -110,11 +118,11 @@ pub fn table(room: &Room, since: Option<Duration>, by: By) -> Result<String> {
                 totals
                     .agents
                     .iter()
-                    .map(String::as_str)
+                    .map(|agent| names.show(agent))
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-            By::Agent => group,
+            By::Agent => names.show(&group).to_owned(),
         };
         if !totals.roles.is_empty() {
             name.push_str(&format!(
@@ -197,6 +205,16 @@ mod tests {
         let output = table(&room, None, By::Agent)?;
 
         assert!(output.lines().any(|line| line.starts_with("work")));
+        let renamed = named_table(
+            &room,
+            None,
+            By::Agent,
+            &Names::from_pairs([("work", "job"), ("personal", "mine")]),
+        )?;
+        // History recorded under the id shows the name chosen later.
+        assert!(renamed.lines().any(|line| line.starts_with("job ")));
+        assert!(renamed.lines().any(|line| line.starts_with("mine ")));
+        assert!(!renamed.lines().any(|line| line.starts_with("work")));
         assert!(output.lines().any(|line| line.starts_with("personal")));
         assert!(!output.lines().any(|line| line.starts_with("codex")));
         Ok(())

@@ -82,6 +82,16 @@ the provider CLI with the selected directory in its child environment. OpenCode 
 directory use separate XDG config, data, state and cache directories. In `hide-secrets` mode, Roomia
 masks other instance directories and mounts the selected provider's state for the call.
 
+Account names (`roomia-core/src/names.rs`): every account keeps a stable id (`claude`, `codex` for
+the primaries, `claude2`... for the others) that jobs, `costs.log`, session maps and `routing.toml`
+record. `roomia account rename ID-OR-NAME NEW` stores a name for it in
+`~/.config/roomia/names.json`, once for every room (NEW equal to the id drops it). Output shows the
+name (briefing, quota, route, `call_agent`'s `agent`, cost tables, account list, status line); input
+accepts the name or the id (calls, quota, `lead`, `ROOMIA_LEADER`, `[posture] leader`, alias, order),
+a room instance of that name winning. A name may not be another id or name, and new accounts may
+not take one. A name never changes with the role: the briefing shows `claude2 (leader)` and
+`claude (primary)` as marks. `~/.SERVICE-NAME` is recognised for the id and the name.
+
 Primary and leader (`account.rs`, `instances::session_account`, `lead.rs`): accounts live once per
 user in `~/.config/roomia/accounts.json`; rooms choose from them. The primary of a service is its
 built-in agent (`claude`, `codex`) on the CLI's default dir (`~/.claude`, `~/.codex`, or

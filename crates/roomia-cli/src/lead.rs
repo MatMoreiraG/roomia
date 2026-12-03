@@ -35,6 +35,8 @@ pub struct Lead {
 /// The account `name` leads as: `claude` or `codex` is the primary, anything else a registered
 /// account of either service.
 pub fn resolve(name: &str) -> Result<Lead> {
+    let names = roomia_core::names::Names::load();
+    let name = names.id(name);
     if matches!(name, "claude" | "codex") {
         return Ok(Lead {
             name: name.into(),

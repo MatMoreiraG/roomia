@@ -73,7 +73,11 @@ impl Mode {
 /// One account the room can call, or the leader's own.
 #[derive(Clone, Debug)]
 pub struct Account {
+    /// `quota.agent` is the account's id, which costs and jobs record.
     pub quota: Quota,
+    /// The name the user gave the account (`crate::names`), the id when none. It never changes
+    /// with the role.
+    pub name: String,
     pub agents: Vec<String>,
     /// Free or local: using it spends no provider quota.
     pub free: bool,
@@ -83,12 +87,16 @@ pub struct Account {
 }
 
 impl Account {
-    /// The account name as the briefing shows it.
+    /// The account's own name with its marks, such as `claude2 (leader)`.
     pub fn label(&self) -> String {
-        if self.primary {
-            format!("{} (primary)", self.quota.agent)
+        let marks: Vec<_> = [(self.primary, "primary"), (self.leader, "leader")]
+            .into_iter()
+            .filter_map(|(on, mark)| on.then_some(mark))
+            .collect();
+        if marks.is_empty() {
+            self.name.clone()
         } else {
-            self.quota.agent.clone()
+            format!("{} ({})", self.name, marks.join(", "))
         }
     }
 }
@@ -435,7 +443,7 @@ pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
     let mut use_first = Vec::new();
     let mut avoid = Vec::new();
     for account in setup.accounts.iter().filter(|account| !account.leader) {
-        let name = &account.quota.agent;
+        let name = &account.name;
         if let Some(full) = full(account, rules, now) {
             avoid.push(format!("{name} ({full})"));
         } else if account.free {
@@ -564,7 +572,7 @@ pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<U
         posture.reason
     );
     if let Some(leader) = setup.leader() {
-        let _ = write!(text, "\nYou ({}): {}", leader.label(), windows(leader, now));
+        let _ = write!(text, "\n{}: {}", leader.label(), windows(leader, now));
         let oldest = leader
             .quota
             .windows
@@ -631,6 +639,7 @@ mod tests {
                 plan: None,
                 error: None,
             },
+            name: name.into(),
             agents: vec![name.into()],
             free: false,
             leader,
