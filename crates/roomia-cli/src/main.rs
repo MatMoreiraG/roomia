@@ -33,7 +33,7 @@ mod instances;
 mod lead;
 mod manual;
 mod mcp;
-mod statusline;
+mod providers;
 
 #[derive(Parser)]
 #[command(about = "Run AI agents in a shared room")]
@@ -619,9 +619,10 @@ fn main() -> Result<()> {
             can_delegate()?;
             println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
         }
-        Action::Statusline { no_color } => {
-            statusline::run(cli.room.as_deref().map(|_| room_path), no_color)
-        }
+        Action::Statusline { no_color } => providers::claude_code::statusline::run(
+            cli.room.as_deref().map(|_| room_path),
+            no_color,
+        ),
         Action::Init { workspace } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
