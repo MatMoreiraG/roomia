@@ -2,6 +2,7 @@ mod activity;
 pub mod adapter;
 pub mod adapters;
 pub mod call_policy;
+pub mod cost_summary;
 pub mod estimates;
 pub mod jobs;
 pub mod platform;

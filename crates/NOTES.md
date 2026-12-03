@@ -92,7 +92,7 @@ retries skip other instances of the same adapter unless `[accounts] failover = t
 Read the bundled cards in `crates/roomia-core/agents/` via `roomia agents --manual [agent]` or MCP
 `agent_manual {agent?}`. Instances inherit the adapter's card. The card then adds the user's notes from
 `~/.config/roomia/agents/<name>.md` (shared by every room) and the room's notes from `agents/<name>.md`,
-in that order, 40 lines in total. Date measured numbers and use `roomia cost` or the benchmark data.
+in that order, 40 lines in total. Between the two come the newest eight lessons from `~/.config/roomia/agents/<name>.lessons.md`; the user notes leave room for them. `job_result` adds `cost_summary` (input, cached, output and time of the job against the median of that agent's last 30 jobs in the room, from `costs.log`; `cost_summary.rs`) and `lesson`, a request to note what the job taught with MCP `agent_lesson` or `roomia lesson AGENT TEXT` (leader or user only, one line of up to 300 characters, dated, newest 100 kept). A failed job gets both lines in its error. Date measured numbers and use `roomia cost` or the benchmark data.
 
 ## Roles and folder trust
 

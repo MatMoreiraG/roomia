@@ -31,7 +31,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work. After reading a job with job_result, note what its cost taught about the agent with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 
@@ -283,6 +283,12 @@ fn tools(room: &Room) -> Vec<Value> {
             &[],
         ),
         tool(
+            "agent_lesson",
+            "Note in one line what a finished job taught about an agent (input, cache reads, output, time, fit for the task). It shows on the agent's manual card in every room.",
+            json!({"agent": agent, "lesson": string}),
+            &["agent", "lesson"],
+        ),
+        tool(
             "backlog_approve",
             "Ask the user to approve the current contents of a queued backlog file. Use all for every currently queued file.",
             json!({"file": string}),
@@ -308,7 +314,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_result",
-            "Read a finished job's reply and usage (call_agent only starts the work). If the job ran past its estimate, the result says whether it counted as an estimating mistake or an error; an optional note says why it was slow.",
+            "Read a finished job's reply and usage, with its cost against the agent's earlier jobs (call_agent only starts the work). If the job ran past its estimate, the result says whether it counted as an estimating mistake or an error; an optional note says why it was slow.",
             json!({"id": job, "note": string}),
             &["id"],
         ),
@@ -589,6 +595,7 @@ fn call_tool(
             kind()?.as_deref(),
             &Settings::load(room.path())?,
         )?)?),
+        "agent_lesson" => manual::add_lesson(room, string("agent")?, string("lesson")?),
         "agent_manual" => manual::read(
             room,
             args.get("agent").map(|_| string("agent")).transpose()?,

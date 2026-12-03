@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use roomia_core::{
     quota::{Budgets, Quota},
@@ -19,6 +19,12 @@ use crate::instances::{self, Instance};
 
 /// Lines kept from the bundled card.
 const CARD_LINES: usize = 22;
+/// Newest lessons shown on the card.
+const CARD_LESSONS: usize = 8;
+/// Lessons kept in the file; older ones are dropped when a new one is added.
+const KEPT_LESSONS: usize = 100;
+/// Longest lesson kept, in characters.
+const LESSON_CHARS: usize = 300;
 /// The bundled card plus the notes; user and room notes share what the card leaves.
 const MAX_LINES: usize = 40;
 const OWN_ACCOUNTS: &str =
@@ -62,12 +68,17 @@ fn quota_state(quota: &Quota) -> String {
 
 /// The notes file `<dir>/agents/<name>.md`, if it is a regular file that stays inside `dir`.
 fn notes_file(dir: &Path, name: &str) -> Option<File> {
+    agents_file(dir, &format!("{name}.md"))
+}
+
+/// The lessons the leader noted about an agent after its jobs, `<dir>/agents/<name>.lessons.md`.
+fn lessons_file(dir: &Path, name: &str) -> Option<File> {
+    agents_file(dir, &format!("{name}.lessons.md"))
+}
+
+fn agents_file(dir: &Path, file: &str) -> Option<File> {
     let dir = dir.canonicalize().ok()?;
-    let path = dir
-        .join("agents")
-        .join(format!("{name}.md"))
-        .canonicalize()
-        .ok()?;
+    let path = dir.join("agents").join(file).canonicalize().ok()?;
     if !path.starts_with(&dir) {
         return None;
     }
@@ -79,31 +90,119 @@ fn notes_file(dir: &Path, name: &str) -> Option<File> {
     file.metadata().ok()?.is_file().then_some(file)
 }
 
-/// Appends a notes section, cut to the line budget; an empty or missing file adds nothing.
-fn push_notes(lines: &mut Vec<String>, title: &str, file: Option<File>) {
+/// Appends a notes section, cut so the card stays within `budget` lines; an empty or missing
+/// file adds nothing.
+fn push_notes(lines: &mut Vec<String>, title: &str, file: Option<File>, budget: usize) {
     let Some(file) = file else { return };
     let mut notes = BufReader::new(file.take(4096))
         .lines()
         .map_while(Result::ok)
         .peekable();
-    if notes.peek().is_some() && lines.len() + 1 < MAX_LINES {
+    if notes.peek().is_some() && lines.len() + 1 < budget {
         lines.push(title.into());
-        lines.extend(notes.take(MAX_LINES - lines.len()));
+        lines.extend(notes.take(budget - lines.len()));
     }
 }
 
+/// The newest lessons in `file`, oldest first.
+fn newest_lessons(file: Option<File>) -> Vec<String> {
+    let Some(file) = file else {
+        return Vec::new();
+    };
+    let lessons: Vec<String> = BufReader::new(file.take(64 * 1024))
+        .lines()
+        .map_while(Result::ok)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lessons[lessons.len().saturating_sub(CARD_LESSONS)..].to_vec()
+}
+
 /// The card for one agent: the bundled text, then the user's notes from
-/// `~/.config/roomia/agents/<name>.md` (seen in every room), then this room's notes.
+/// `~/.config/roomia/agents/<name>.md` and the newest lessons from `<name>.lessons.md` there
+/// (both seen in every room), then this room's notes. The user's notes leave room for the
+/// lessons.
 fn compose(card: &str, user: Option<&Path>, room: &Path, name: &str) -> String {
     let mut lines: Vec<_> = card.lines().take(CARD_LINES).map(str::to_owned).collect();
     lines.push(OWN_ACCOUNTS.into());
+    let lessons = newest_lessons(user.and_then(|dir| lessons_file(dir, name)));
+    let reserved = if lessons.is_empty() {
+        0
+    } else {
+        lessons.len() + 1
+    };
     push_notes(
         &mut lines,
         "## Your notes",
         user.and_then(|dir| notes_file(dir, name)),
+        MAX_LINES - reserved,
     );
-    push_notes(&mut lines, "## Room notes", notes_file(room, name));
+    if !lessons.is_empty() && lines.len() + 1 < MAX_LINES {
+        lines.push("## Lessons from past jobs".into());
+        let left = MAX_LINES - lines.len();
+        lines.extend(lessons.into_iter().take(left));
+    }
+    push_notes(
+        &mut lines,
+        "## Room notes",
+        notes_file(room, name),
+        MAX_LINES,
+    );
     lines.join("\n")
+}
+
+/// Records what a job taught about an agent in the user's config, so the agent's card shows it
+/// in every room. Only the leader or the user may write it.
+pub fn add_lesson(room: &Room, name: &str, lesson: &str) -> Result<Value> {
+    anyhow::ensure!(
+        std::env::var_os("ROOMIA_ROLE").is_none(),
+        "only the room leader or user can note lessons"
+    );
+    let settings = Settings::load(room.path())?;
+    anyhow::ensure!(
+        valid_agent_name(name) && Instance::resolve(room, &settings, name).is_ok(),
+        "unknown agent {name}"
+    );
+    let lesson: String = lesson
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(LESSON_CHARS)
+        .collect();
+    anyhow::ensure!(!lesson.is_empty(), "the lesson is empty");
+    let dir = roomia_core::quota::config_root()
+        .context("no config directory (set HOME)")?
+        .join("agents");
+    write_lesson(&dir, name, &lesson)?;
+    Ok(json!({"ok": true, "agent": name, "lesson": lesson}))
+}
+
+fn write_lesson(dir: &Path, name: &str, lesson: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    // Two leaders noting lessons at once must not drop each other's line.
+    let lock = File::open(dir)?;
+    lock.lock()?;
+    let path = dir.join(format!("{name}.lessons.md"));
+    anyhow::ensure!(
+        !path.is_symlink(),
+        "{} is a symlink; refusing to write it",
+        path.display()
+    );
+    let mut lessons: Vec<String> = match std::fs::read_to_string(&path) {
+        Ok(text) => text.lines().map(str::to_owned).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let date = chrono::Local::now().format("%Y-%m-%d");
+    lessons.push(format!("- {date}: {lesson}"));
+    let start = lessons.len().saturating_sub(KEPT_LESSONS);
+    let mut text = lessons[start..].join("\n");
+    text.push('\n');
+    let temp = dir.join(format!(".{name}.lessons.md.tmp"));
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, &path)?;
+    lock.unlock()?;
+    Ok(())
 }
 
 pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
@@ -182,6 +281,35 @@ mod tests {
         let card = compose("summary: test", Some(&user), &room, "codex");
         assert_eq!(card.lines().count(), MAX_LINES);
         assert!(!card.contains("## Room notes"), "{card}");
+    }
+
+    #[test]
+    fn lessons_show_the_newest_and_keep_room_after_long_notes() {
+        let root = tempfile::tempdir().unwrap();
+        let (user, room) = (root.path().join("user"), root.path().join("room"));
+        fs::create_dir_all(&room).unwrap();
+        for index in 0..12 {
+            write_lesson(&user.join("agents"), "claude3", &format!("lesson {index}")).unwrap();
+        }
+        let card = compose("summary: test", Some(&user), &room, "claude3");
+        assert!(card.contains("## Lessons from past jobs"), "{card}");
+        assert!(
+            card.contains(": lesson 11") && card.contains(": lesson 4"),
+            "{card}"
+        );
+        assert!(!card.contains(": lesson 3\n"), "{card}");
+        // Long user notes still leave the newest lessons on the card.
+        write_notes(&user, "claude3", &"line\n".repeat(100));
+        let card = compose("summary: test", Some(&user), &room, "claude3");
+        assert_eq!(card.lines().count(), MAX_LINES);
+        assert!(card.ends_with(": lesson 11"), "{card}");
+        // The file keeps only the newest lessons.
+        for index in 0..KEPT_LESSONS {
+            write_lesson(&user.join("agents"), "claude3", &format!("more {index}")).unwrap();
+        }
+        let text = fs::read_to_string(user.join("agents/claude3.lessons.md")).unwrap();
+        assert_eq!(text.lines().count(), KEPT_LESSONS);
+        assert!(!text.contains("lesson 11"));
     }
 
     #[test]
