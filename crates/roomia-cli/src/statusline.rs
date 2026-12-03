@@ -22,11 +22,10 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
     if !input.is_object() {
         return;
     }
-    let Some(room) = discover(explicit, &input) else {
-        return;
-    };
     let now = Utc::now();
     let home = env::var_os("HOME").map(PathBuf::from);
+    // The leader's own reading is account data, not room data: save it from any folder, even one
+    // without a room, so room_status and the leader briefing see it.
     if let Some(limits) = input.get("rate_limits")
         && (home.is_some()
             || env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute()))
@@ -37,6 +36,9 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
             now,
         );
     }
+    let Some(room) = discover(explicit, &input) else {
+        return;
+    };
     let config = Config::load(home.as_deref(), &room);
     let settings = Settings::load(&room).unwrap_or_default();
     let transcript = input["transcript_path"]
