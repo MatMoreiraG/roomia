@@ -968,7 +968,21 @@ fn call_tool(
             let started = Instant::now();
             let ready = jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?;
             ensure!(!cancelled(), "wait cancelled");
-            for (id, status) in ready {
+            if !ready.is_empty()
+                && ready
+                    .iter()
+                    .all(|(_, status, seen)| *seen && !status.pending())
+            {
+                // A repeat wait on delivered jobs would resend every reply, so only name them.
+                let ids: Vec<&str> = ready.iter().map(|(id, ..)| id.as_str()).collect();
+                return Ok(json!({
+                    "finished": [],
+                    "pending": [],
+                    "already_delivered": ids,
+                    "note": "These jobs were already delivered. Use job_result for their text.",
+                }));
+            }
+            for (id, status, _) in ready {
                 if status.pending() {
                     // Keep the explicit selector even for an ID made entirely of digits.
                     pending.push(format!("id {id}"));

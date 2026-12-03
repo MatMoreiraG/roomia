@@ -1886,12 +1886,13 @@ impl Jobs {
     }
 
     /// Follow the selected jobs through chair changes until any finish or the wait ends.
+    /// Each entry carries whether the leader already saw that job's result.
     pub fn wait_any(
         &self,
         selectors: &[String],
         timeout: Duration,
         cancelled: impl Fn() -> bool,
-    ) -> Result<Vec<(String, Status)>> {
+    ) -> Result<Vec<(String, Status, bool)>> {
         Ok(self
             .wait_jobs(
                 selectors.iter().map(String::as_str),
@@ -1900,7 +1901,7 @@ impl Jobs {
                 cancelled,
             )?
             .into_iter()
-            .map(|job| (job.id, job.status))
+            .map(|job| (job.id, job.status, job.seen_at.is_some()))
             .collect())
     }
 
