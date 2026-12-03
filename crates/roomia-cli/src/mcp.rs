@@ -7,7 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -941,18 +941,27 @@ fn call_tool(
             let jobs = Jobs::new(room);
             let mut finished = Vec::new();
             let mut pending = Vec::new();
+            let mut pending_status = Vec::new();
             let cancelled = || connection.wait_cancelled(rpc_id);
+            let started = Instant::now();
             let ready = jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?;
             ensure!(!cancelled(), "wait cancelled");
             for (id, status) in ready {
                 if status.pending() {
                     // Keep the explicit selector even for an ID made entirely of digits.
                     pending.push(format!("id {id}"));
+                    pending_status.push(json!({"id": id, "status": status}));
                     continue;
                 }
                 finished.push(json!({"id": id, "status": status}));
             }
-            Ok(json!({"finished": finished, "pending": pending}))
+            let mut result = json!({"finished": finished, "pending": pending});
+            if finished.is_empty() && seconds > 0 {
+                result["timed_out"] = true.into();
+                result["waited_seconds"] = started.elapsed().as_secs_f64().into();
+                result["pending_status"] = pending_status.into();
+            }
+            Ok(result)
         }
         "job_cancel" => Jobs::new(room).cancel(&job()?),
         "job_dismiss" => {
