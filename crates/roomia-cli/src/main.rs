@@ -718,6 +718,12 @@ fn main() -> Result<()> {
                 &Settings::load(room.path())?,
             )?;
             println!("{}", decision.reason);
+            let picks: Vec<_> = decision
+                .ranked
+                .iter()
+                .take(2)
+                .map(|candidate| candidate.agent.clone())
+                .collect();
             for candidate in decision.ranked {
                 println!(
                     "{} (model {}, weight {}, {})",
@@ -727,6 +733,9 @@ fn main() -> Result<()> {
                     candidate.headroom_description()
                 );
             }
+            let leader = env::var_os("CLAUDECODE").map(|_| "claude");
+            let picks: Vec<_> = picks.iter().map(String::as_str).collect();
+            println!("{}", briefing::estimate(&room, leader, &picks, &task)?);
         }
         #[cfg(target_os = "linux")]
         Action::Worker { once, max_hours } => {

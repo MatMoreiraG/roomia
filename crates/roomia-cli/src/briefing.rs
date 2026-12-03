@@ -5,6 +5,7 @@ use std::{env, path::PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
+    action_cost,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::Room,
@@ -102,6 +103,22 @@ pub fn setup(room: &Room, client: Option<&str>, rules: &Rules) -> Result<Setup> 
 
 fn is_free_plan(quota: &quota::Quota, adapter: &str) -> bool {
     posture::is_free(adapter, quota.plan.as_deref(), None)
+}
+
+/// A few lines comparing "do it yourself" with "delegate to" each of `agents`, from this room's
+/// job history and the paying accounts' windows (`roomia_core::action_cost`).
+pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) -> Result<String> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let rules = Rules::load(home.as_deref(), room.path());
+    let setup = setup(room, client, &rules)?;
+    let costs = room.cost_history()?;
+    Ok(action_cost::estimate(
+        &setup,
+        &costs,
+        agents,
+        task,
+        Utc::now(),
+    ))
 }
 
 /// The posture and the briefing text for the leader of `room`.

@@ -831,6 +831,76 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
     let called = data(&response[3]);
     assert_eq!(called["agent"], "codex");
     assert_eq!(called["session_id"], "review-thread");
+    // Without job history the estimate says so in one line, in route and in call_agent.
+    for reply in [data(&response[0]), called] {
+        let estimate = reply["cost_estimate"].as_str().unwrap();
+        assert!(estimate.contains("no finished jobs"), "{estimate}");
+    }
+    Ok(())
+}
+
+#[test]
+fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nenabled = false\n[codex]\nweight = 9\n",
+    )?;
+    let path = dir.path().join("codex");
+    fs::write(&path, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    let log: String = [("a", 100_000), ("b", 300_000)]
+        .into_iter()
+        .map(|(job, tokens)| {
+            format!(
+                "{}\n",
+                json!({"time": Utc::now(), "agent": "codex", "model": null, "effort": null,
+                       "input_tokens": tokens, "cached_tokens": 0, "output_tokens": 0,
+                       "seconds": 300.0, "session": "s", "job": job})
+            )
+        })
+        .collect();
+    fs::write(room.path().join("costs.log"), log)?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            request(
+                1,
+                "initialize",
+                json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code"}}),
+            ),
+            tool(2, "route", json!({"task": "Review the parser"})),
+        ],
+        false,
+    )?;
+    let route = data(&replies[1]);
+    assert_eq!(route["agent"], "codex");
+    let estimate = route["cost_estimate"].as_str().unwrap();
+    assert!(
+        estimate.starts_with("Cost estimate (very low confidence: median of 2 earlier jobs"),
+        "{estimate}"
+    );
+    assert!(
+        estimate.contains("\nYourself: ~200k tokens, claude"),
+        "{estimate}"
+    );
+    assert!(
+        estimate.contains("\nDelegate to codex: ~200k tokens (its median over 2 jobs)"),
+        "{estimate}"
+    );
+    assert!(estimate.lines().count() <= 4, "{estimate}");
+    let output = roomia_command()
+        .arg("--room")
+        .arg(room.path())
+        .args(["route", "Review the parser"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("PATH", dir.path())
+        .output()?;
+    let output = String::from_utf8(output.stdout)?;
+    assert!(output.contains("Delegate to codex: ~200k"), "{output}");
     Ok(())
 }
 
