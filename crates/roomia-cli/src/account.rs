@@ -246,6 +246,15 @@ impl Account {
             .map(|dir| canonical(&dir))
             .collect()
     }
+
+    /// The directory `roomia lead` runs an interactive session in: the first alias, else the
+    /// conventional one. Never the directory jobs use.
+    pub fn interactive_dir(&self) -> Option<PathBuf> {
+        self.aliases
+            .first()
+            .cloned()
+            .or_else(|| conventional_dir(&self.service, &self.name))
+    }
 }
 
 /// The registered account of `service` that a session running from `dir` signs in to: an exact
@@ -849,6 +858,10 @@ mod tests {
             assert!(owner("claude", &other).is_none());
             alias("claude2", &other, false).unwrap();
             assert_eq!(owner("claude", &other).unwrap().name, "claude2");
+            assert_eq!(
+                resolve("claude2").unwrap().interactive_dir(),
+                Some(other.canonicalize().unwrap())
+            );
             let taken = alias("claude3", &other, false).unwrap_err().to_string();
             assert!(
                 taken.contains("already belongs to account claude2"),

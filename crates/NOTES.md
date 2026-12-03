@@ -82,6 +82,28 @@ the provider CLI with the selected directory in its child environment. OpenCode 
 directory use separate XDG config, data, state and cache directories. In `hide-secrets` mode, Roomia
 masks other instance directories and mounts the selected provider's state for the call.
 
+Primary and leader (`account.rs`, `instances::session_account`, `lead.rs`): accounts live once per
+user in `~/.config/roomia/accounts.json`; rooms choose from them. The primary of a service is its
+built-in agent (`claude`, `codex`) on the CLI's default dir (`~/.claude`, `~/.codex`, or
+`ROOMIA_PRIMARY_CLAUDE_DIR` / `ROOMIA_PRIMARY_CODEX_DIR` when the main login lives elsewhere). It never
+follows the `CLAUDE_CONFIG_DIR` / `CODEX_HOME` roomia inherited: that belongs to the leader's session,
+which may be another account, so a built-in call drops that variable and the service's sign-in
+variables. `roomia account order claude3 claude2` sets the preference after the primary (default: by
+name); `account list` marks `primary`, `#2`... and the briefing shows `claude (primary)` when there are
+several. Routing passes instances in that order and breaks ties with it (same adapter only). The
+leader's account is found without reading credentials: `ROOMIA_LEADER` (set by `roomia lead`), then
+`[posture] leader`, then the session's config dir matched against the primary, each account's dir,
+its aliases (`roomia account alias claude2 DIR`) and `~/.SERVICE-NAME` by convention (the owner's
+`claude2` launcher uses `~/.claude-claude2`). The status line saves the reading under that account,
+so the leader's quota and the briefing agree; an unknown dir is shown as `claude (DIR)`, never as the
+primary. Aliases and conventional dirs are masked in sandboxed calls like account dirs. `roomia lead
+ACCOUNT [-- ARGS]` execs the CLI (`platform::exec`) in the account's interactive dir (first alias, else
+`~/.SERVICE-NAME`, created 0700; the primary in its default), never the dir jobs use, with
+`--mcp-config` for roomia (`-c mcp_servers.roomia.*` for Codex), `ROOMIA_LEADER`, `MCP_TOOL_TIMEOUT`
+and, for Claude outside `~/.claude`, `~/.claude/CLAUDE.md` via `--append-system-prompt`. Codex only
+prints a note when the dir lacks `AGENTS.md`. Not done: identity from the CLI's own status command
+(`claude auth status` could not be run here to confirm its output).
+
 Codex quota and usage fallback read rollouts under the selected directory. When a Codex run fails, roomia reads its rollout (the session file, never `auth.json`) for the provider error in `task_complete.error` (or an `error` event), such as a safety refusal that `codex exec` does not print, and puts it with the tokens used in the failure message; the cost log gets the same token counts. Claude's stream events and
 status line readings use a cache keyed by the canonical config directory. Legacy room readings apply
 to the default Claude login. `roomia quota` and MCP `quota` show one reading per account, including
