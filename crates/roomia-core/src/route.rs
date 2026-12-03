@@ -1227,7 +1227,7 @@ effort = "max"
         let settings = Settings::parse("[copilot]\npace_credits = 10\nweight = 1")?;
         assert_eq!(settings.copilot().pace_credits, 10.0);
         let large = "Implement the feature.\n".repeat(30);
-        let opencode = crate::adapters::opencode::quota();
+        let opencode = crate::adapters::opencode::fresh_quota();
         let ranking = |quota: Quota, task: &str| -> Result<Vec<String>> {
             let decision = route(
                 task,
@@ -1340,7 +1340,7 @@ effort = "max"
         assert!(settings.routes("agy").is_empty());
         let now = DateTime::from_timestamp_secs(0).unwrap();
         let quotas = [
-            crate::adapters::opencode::quota(),
+            crate::adapters::opencode::fresh_quota(),
             Quota {
                 agent: "codex".into(),
                 windows: Vec::new(),
@@ -1444,7 +1444,7 @@ effort = "max"
     fn skips_local_when_power_check_fails() -> Result<()> {
         let quotas = [
             crate::adapters::local::quota(),
-            crate::adapters::opencode::quota(),
+            crate::adapters::opencode::fresh_quota(),
         ];
         let settings = Settings::default();
         let now = Utc::now();

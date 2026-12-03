@@ -2413,7 +2413,9 @@ mod tests {
         let (_, unread) = jobs.overview_with_unread()?;
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0]["id"], "old06");
-        jobs.result("id old06")?;
+        let mut seen = jobs.read("old06")?;
+        seen.seen_at = Some(Utc::now());
+        jobs.save(&seen)?;
         assert!(jobs.overview_with_unread()?.1.is_empty());
         jobs.unsee(&["old06".to_owned()])?;
         assert_eq!(jobs.overview_with_unread()?.1.len(), 1);
