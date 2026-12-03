@@ -34,7 +34,6 @@ use crate::{
 const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(50);
-const OWED_AFTER_MINUTES: i64 = 5;
 const OWED_IDS: usize = 3;
 
 fn short_id(mut number: u32) -> String {
@@ -341,13 +340,13 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
         let Some(finished) = job.finished else {
             continue;
         };
-        if job.background == Some(false) || job.seen_at.is_some() || job.status.pending() {
+        if !job.unread_finish() {
             continue;
         }
-        let failure = job.status == Status::Failed;
-        if !failure && (now - finished).num_minutes() < OWED_AFTER_MINUTES {
-            continue;
-        }
+        let failure = matches!(
+            job.status,
+            Status::Failed | Status::Timeout | Status::LimitHit
+        );
         count += 1;
         failed += usize::from(failure);
         oldest.push((finished, job.id.as_str()));
@@ -373,6 +372,13 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
 }
 
 impl JobSummary {
+    pub fn unread_finish(&self) -> bool {
+        self.background != Some(false)
+            && self.seen_at.is_none()
+            && self.finished.is_some()
+            && !self.status.pending()
+    }
+
     pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
         if self.status == Status::Waiting {
             return 0;
@@ -520,7 +526,7 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
 pub struct Jobs(PathBuf);
 
 impl Jobs {
-    /// Overdue unread results and new unread failures, including jobs whose chair was reused.
+    /// Unread background results, including jobs whose chair was reused.
     pub fn owed(&self) -> Option<String> {
         let room = self.0.parent()?;
         owed_line(&statusline_jobs(room), Utc::now())
@@ -1868,7 +1874,7 @@ impl Jobs {
     }
 
     pub fn result(&self, id: &str) -> Result<Value> {
-        self.result_with_note(id, None)
+        self.read_result(id, None, false)
     }
 
     /// Mark finished jobs unread again, for a reply that was read but never delivered.
@@ -1885,6 +1891,10 @@ impl Jobs {
 
     /// Like `result`; a `note` from the leader is stored with the job's overrun, if it has one.
     pub fn result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
+        self.read_result(id, note, true)
+    }
+
+    fn read_result(&self, id: &str, note: Option<&str>, report_failure: bool) -> Result<Value> {
         let _lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
@@ -1908,6 +1918,18 @@ impl Jobs {
             Status::Running => bail!("{} is still running", job.label()),
             Status::Waiting => bail!("{}", job.label()),
             Status::Handoff => bail!("handoff is still running"),
+            _ if report_failure => {
+                let partial = self.path(&id, "md")?;
+                let log = self.path(&id, "log")?;
+                Ok(json!({
+                    "agent": job.agent,
+                    "status": job.status,
+                    "error": job.error.as_deref().unwrap_or("failed"),
+                    "changes": job.changes,
+                    "partial_reply": partial.is_file().then_some(partial),
+                    "log": log.is_file().then_some(log),
+                }))
+            }
             _ => Err(anyhow::anyhow!(
                 "{}: {}{}",
                 job.label(),
@@ -2758,9 +2780,9 @@ mod tests {
         ];
         assert_eq!(
             owed_line(&jobs, now).as_deref(),
-            Some("4 unread (old,failed,third,…), oldest 10m, 2 failed")
+            Some("5 unread (old,failed,third,…), oldest 10m, 2 failed")
         );
-        assert_eq!(owed_line(&jobs[4..], now), None);
+        assert_eq!(owed_line(&jobs[5..], now), None);
         Ok(())
     }
 

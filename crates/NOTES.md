@@ -320,6 +320,8 @@ On 2026-12-01, `codex exec -m gpt-6-luna` with `-c mcp_servers.roomia.*` ran `ro
 
 Roomia currently embeds chair markers in Claude Code's native footer through its command hook. Codex CLI's native footer supports built-in items only. The same room state is available through `roomia jobs` and MCP independently of the footer.
 
+The footer counts unread background results in the current room. MCP tool replies report pending reads as soon as a job finishes, and `job_result` returns failed jobs with their reason and any available output paths.
+
 Add this to Claude Code’s `settings.json` to show recent room jobs and share the leader’s rate limits with Roomia. Use the `settings.json` of the config dir the leader runs with (`$CLAUDE_CONFIG_DIR/settings.json` for an account made by `roomia account add`); without it the leader's own quota stays empty. The reading is saved per account from any folder, also one without a room. Roomia never reads Claude's credentials to fetch usage itself.
 
 ```json

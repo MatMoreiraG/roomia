@@ -367,7 +367,7 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
             object.remove("warnings");
         }
         if !full {
-            for (key, limit) in [("text", 4000), ("warning", 1200)] {
+            for (key, limit) in [("text", 4000), ("warning", 1200), ("error", 2000)] {
                 if !(merge_blocked && key == "warning")
                     && let Some(text) = object.get(key).and_then(Value::as_str)
                     && let Some(preview) = clipped(text, limit)
