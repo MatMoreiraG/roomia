@@ -78,6 +78,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
     let jobs = render(rooms, &settings, Some(&read_prompts), now, config, no_color);
     let quota = home
         .as_deref()
+        .filter(|_| config.show_quota)
         .map(|home| claude_quota(home, &room, &settings, now))
         .unwrap_or_default();
     let unread = if unread > 0 {

@@ -22,6 +22,8 @@ pub struct Config {
     /// `[on_finish] leave_after`: with `report` on, minutes a finished job stays on the status
     /// line after the leader read its result.
     pub leave_after_read_minutes: f64,
+    /// `[statusline] quota = false` hides the leader's quota readings and warnings.
+    pub show_quota: bool,
 }
 
 impl Default for Config {
@@ -34,6 +36,7 @@ impl Default for Config {
             leader_grace_minutes: 120.0,
             on_finish_report: true,
             leave_after_read_minutes: 2.0,
+            show_quota: true,
         }
     }
 }
@@ -110,6 +113,9 @@ impl Config {
             && value >= 0.0
         {
             self.leader_grace_minutes = value;
+        }
+        if let Ok(Some(value)) = field::<bool>(&mut table, "quota") {
+            self.show_quota = value;
         }
         match field::<String>(&mut table, "icons")
             .ok()
@@ -427,6 +433,16 @@ mod tests {
         assert!(!config.on_finish_report && config.leave_after_read_minutes == 5.0);
         config.apply("[on_finish]\nreport = true\nleave_after = -1", false);
         assert!(config.on_finish_report && config.leave_after_read_minutes == 5.0);
+    }
+
+    #[test]
+    fn quota_is_shown_unless_the_setting_hides_it() {
+        let mut config = Config::default();
+        assert!(config.show_quota);
+        config.apply("[statusline]\nquota = false", false);
+        assert!(!config.show_quota);
+        config.apply("[statusline]\nquota = true", false);
+        assert!(config.show_quota);
     }
 
     #[test]
