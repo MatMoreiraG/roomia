@@ -296,8 +296,21 @@ impl Worktree {
             &["rev-parse", "--absolute-git-dir"],
         )?))?;
         ensure_visible_index(project)?;
+        // Untracked files are the room's own business (notes, deliverables); Git still
+        // refuses a fast-forward that would overwrite one.
         ensure!(
-            status(project, false)?.is_empty(),
+            worktree_git(
+                project,
+                [
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=no",
+                    "--ignore-submodules=none"
+                ],
+            )?
+            .stdout
+            .is_empty(),
             "the room checkout has uncommitted changes"
         );
         git_text(project, &["rev-parse", "HEAD"])
