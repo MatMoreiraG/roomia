@@ -40,6 +40,10 @@ pub struct Sample {
     pub used: f32,
     #[serde(default)]
     pub resets_at: Option<DateTime<Utc>>,
+    /// When Roomia took the reading. `at` is the provider's own event time, which can be
+    /// older than a reading that was just captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured: Option<DateTime<Utc>>,
 }
 
 pub(crate) fn sample(window: &Window) -> Option<Sample> {
@@ -52,6 +56,7 @@ pub(crate) fn sample(window: &Window) -> Option<Sample> {
         window: window.name.clone(),
         used,
         resets_at: window.resets_at,
+        captured: None,
     })
 }
 

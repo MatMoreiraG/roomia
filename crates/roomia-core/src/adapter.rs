@@ -704,10 +704,15 @@ fn run_call(
         .then(|| Audit::capture(&role.protection))
         .transpose()?;
     let worktree_before = worktree.map(Worktree::snapshot).transpose()?;
-    let quota_attempt = quota
-        .as_ref()
-        .filter(|_| measured)
-        .map(|quota| crate::action_cost::QuotaAttempt::start(adapter, &config, quota, Utc::now()));
+    let quota_attempt = quota.as_ref().filter(|_| measured).map(|quota| {
+        crate::action_cost::QuotaAttempt::start(
+            adapter,
+            &config,
+            quota,
+            quota_checked_at,
+            Utc::now(),
+        )
+    });
     if let Some(attempt) = &quota_attempt {
         // Bookkeeping only: a failed write must not fail the job.
         let _ = jobs.record_quota_attempt(&job, attempt.clone());
