@@ -135,6 +135,28 @@ and, for Claude outside `~/.claude`, `~/.claude/CLAUDE.md` via `--append-system-
 prints a note when the dir lacks `AGENTS.md`. Not done: identity from the CLI's own status command
 (`claude auth status` could not be run here to confirm its output).
 
+`roomia lead opencode`, `copilot` and `agy` start that CLI's primary in its own default dirs and
+environment (no `AUTH_VARS` removed, no `CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`MCP_TOOL_TIMEOUT`).
+OpenCode gets `mcp.roomia` (`type = "local"`, `command` array, `environment`) merged into
+`OPENCODE_CONFIG_CONTENT`, the variable its adapter already uses; Copilot gets
+`--additional-mcp-config` with an `mcpServers.roomia` object. agy reads MCP servers only from
+`~/.gemini/config/mcp_config.json` (section below): until that file has a `roomia` server whose
+args name this room, `lead agy` prints the block to add, says agy was not started and exits 0. Every
+server block (Codex too, as `mcp_servers.roomia.env.ROOMIA_LEADER`) carries `ROOMIA_LEADER`, since a
+CLI may start MCP servers with only a few of its variables. Tested with fake executables
+(`tests/lead.rs`); the Copilot flag and the OpenCode config keys were not run against the real CLIs
+here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.json` (below) and
+set `ROOMIA_LEADER=agy` in that server's `env` if posture should use the agy account.
+
+Portable leader identity: any MCP client can name its account with `ROOMIA_LEADER=NAME` in the
+roomia server's `env` (one session), or `[posture] leader = "NAME"` (every session; the env var
+wins). NAME is a built-in agent (`agy`, `opencode`, `copilot`...) or a registered account. All six
+built-in adapters are always room instances (`route.rs` `Settings::default`, which `routing.toml`
+extends but never shrinks), so the named leader's quota comes from its own adapter's reader even
+when it is disabled or never routed (`names_a_leader_the_room_does_not_route_and_reads_its_quota`).
+Without a name or a recognised `clientInfo.name`, the briefing says posture unknown and suggests
+both settings.
+
 Codex quota and usage fallback read rollouts under the selected directory. When a Codex run fails, roomia reads its rollout (the session file, never `auth.json`) for the provider error in `task_complete.error` (or an `error` event), such as a safety refusal that `codex exec` does not print, and puts it with the tokens used in the failure message; the cost log gets the same token counts. Claude's stream events and
 status line readings use a cache keyed by the canonical config directory. Legacy room readings apply
 to the default Claude login. `roomia quota` and MCP `quota` show one reading per account, including
@@ -308,7 +330,7 @@ The line shows up to four jobs and a `+N` count. The agent icon accompanies the 
 
 Set `keep_prompts` (default 5), `keep_minutes` (default 15), and `icons = "nerd"` or `"text"` under `[statusline]` in `~/.config/roomia/config.toml` or `room.toml`. The room wins per field. Completed jobs stay until either the prompt count or the timer from the first subsequent user prompt runs out. Failed jobs stay until their result is read, and a seen job disappears on the next user prompt. With no prompts, finished jobs stay visible. With `[on_finish] report = true` (the default, in `~/.config/roomia/config.toml` or `room.toml`) the MCP instructions tell the leader to report every finished job without being asked, and a finished job whose result the leader has read leaves the line `leave_after` minutes later (default 2), in both dismiss modes; an unread failure stays. `dismiss = "leader"` (default `"auto"`, the rules above) lets the leader remove finished jobs with the MCP tool `job_dismiss` (about 100-150 tokens per job); finished jobs without a decision stay for `leader_grace` minutes (default 120), then the auto rules apply again. In leader mode the other-room filter and the registry window use the longer of `keep_minutes` and `leader_grace`. Each other room reads its own `dismiss` and `leader_grace` from its own `room.toml` (and the user config); the rest of the settings come from the session's room. A dismissed finished job is hidden even when its record has no `finished` time. MCP restricts `job_dismiss` to the leader or user. In auto mode `job_dismiss` still records the dismissal but returns `effective: false` and a `note`, because the status line ignores it until `dismiss = "leader"` is set.
 
-The line also shows jobs of other rooms, tagged with the room's project name (up to 12 characters), as in `claude-chat#1`. The name is the workspace from `room.toml`, else the room folder, or its parent when the room folder is `.roomia` or `room`. It shows their running, queued and handoff jobs, plus jobs that finished within `keep_minutes`. The same icon, colour and prompt rules apply, and each room keeps its own chairs, medians, estimates and agent icons. To find these rooms without scanning the disk, every job save maintains one small file per room under `$XDG_STATE_HOME/roomia/rooms/` (default `~/.local/state/roomia/rooms/`). The file holds the room path, the time of the last job event and the pid and start time of each running or queued job. A job save rewrites the file only when that content changes, which in practice means at job start and finish. The bar ignores entries whose room folder is gone, and entries that have no live process and no event within `keep_minutes`. The status line can add live jobs missing from its room’s registry, such as jobs started by an older binary. It reads the current job records under the room’s jobs lock before updating the registry.
+The line also shows jobs of other rooms, tagged with the room's project name (up to 12 characters), as in `webshop#1`. The name is the workspace from `room.toml`, else the room folder, or its parent when the room folder is `.roomia` or `room`. It shows their running, queued and handoff jobs, plus jobs that finished within `keep_minutes`. The same icon, colour and prompt rules apply, and each room keeps its own chairs, medians, estimates and agent icons. To find these rooms without scanning the disk, every job save maintains one small file per room under `$XDG_STATE_HOME/roomia/rooms/` (default `~/.local/state/roomia/rooms/`). The file holds the room path, the time of the last job event and the pid and start time of each running or queued job. A job save rewrites the file only when that content changes, which in practice means at job start and finish. The bar ignores entries whose room folder is gone, and entries that have no live process and no event within `keep_minutes`. The status line can add live jobs missing from its room’s registry, such as jobs started by an older binary. It reads the current job records under the room’s jobs lock before updating the registry.
 
 The Nerd Font icons are OpenAI U+EC81 for Codex, Claude U+EC82, Google U+F02AD for Gemini, terminal U+F120 for OpenCode, desktop U+F108 for LM Studio, and microchip U+F2DB for llama.cpp. Text mode uses `cx`, `cl`, `gm`, `oc`, `lm`, and `ll`. Set `icon` under any agent to override its symbol. Set `[local] backend = "lmstudio"` in `routing.toml` to identify an LM Studio backend. The default is `"llamacpp"`.
 
