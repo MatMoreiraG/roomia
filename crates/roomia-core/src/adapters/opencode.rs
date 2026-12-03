@@ -301,6 +301,25 @@ pub fn quota() -> Quota {
     read_opencode(&Config::default(), Utc::now())
 }
 
+/// A quota reading for tests that reads no cache, whatever the real account is doing.
+#[cfg(test)]
+pub(crate) fn fresh_quota() -> Quota {
+    use crate::quota::{Reading, Window};
+    Quota {
+        agent: "opencode".into(),
+        windows: vec![Window {
+            name: "Free".into(),
+            used: Reading::Unknown,
+            resets_at: None,
+            read_at: None,
+            credits: None,
+        }],
+        limits: Default::default(),
+        plan: Some("free".into()),
+        error: Some("No learned OpenCode free allowance".into()),
+    }
+}
+
 #[derive(Debug)]
 pub struct FreeLimit {
     until: Option<DateTime<Utc>>,
