@@ -18,9 +18,9 @@ struct JobCost {
 
 impl JobCost {
     fn add(&mut self, entry: &CostEntry) {
-        self.input += entry.input_tokens;
-        self.cached += entry.cached_tokens;
-        self.output += entry.output_tokens;
+        self.input = self.input.saturating_add(entry.input_tokens);
+        self.cached = self.cached.saturating_add(entry.cached_tokens);
+        self.output = self.output.saturating_add(entry.output_tokens);
         self.seconds += entry.seconds;
     }
 }
@@ -43,8 +43,11 @@ pub fn summary(costs: &[CostEntry], id: &str) -> Option<(String, String)> {
         *time = (*time).max(entry.time);
         cost.add(entry);
     }
-    let this = jobs.remove(id)?.1;
-    let mut earlier: Vec<_> = jobs.into_values().collect();
+    let (finished, this) = jobs.remove(id)?;
+    let mut earlier: Vec<_> = jobs
+        .into_values()
+        .filter(|(time, _)| *time < finished)
+        .collect();
     earlier.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     earlier.truncate(HISTORY);
     let mut line = format!(
@@ -152,6 +155,8 @@ mod tests {
             entry("claude3", "b", 100_000, 0, 0.0, 39),
             entry("codex", "c", 9_000_000, 90_000, 900.0, 30),
             entry("claude3", "d", 600_000, 6_000, 370.0, 10),
+            entry("claude3", "e", 12_000_000, 100_000, 1_000.0, 5),
+            entry("codex", "f", 12_000_000, 100_000, 1_000.0, 5),
         ];
         let (agent, line) = summary(&costs, "d").unwrap();
         assert_eq!(agent, "claude3");

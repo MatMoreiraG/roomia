@@ -348,7 +348,8 @@ pub(crate) fn warn_corrupt(path: &Path, line: Option<usize>, reason: &str) {
     }
 }
 
-pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+/// Replace a file atomically using a temporary file in the same directory.
+pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().context("file has no parent directory")?;
     let (temporary, mut file) = loop {
