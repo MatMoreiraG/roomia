@@ -347,6 +347,8 @@ fn tools(room: &Room) -> Vec<Value> {
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
     let effort = json!({"type": "string", "enum": Effort::ALL.map(Effort::name)});
+    let session = json!({"type": "number", "exclusiveMinimum": 0, "description": "Hours you expect your session to go on."});
+    let reason = json!({"type": "string", "description": "One line: why delegate, or do it yourself, here. Kept with the job."});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -364,7 +366,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -425,7 +427,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "route",
             "Preview which agent would take a task without calling any; use call_agent to actually delegate.",
-            json!({"task": string, "tier": tier, "kind": kind}),
+            json!({"task": string, "tier": tier, "kind": kind, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -486,6 +488,33 @@ fn call_tool(
         } else {
             string("id").map(str::to_owned)
         }
+    };
+    // The leader's side of a delegate-or-do choice: its session-length guess and one-line reason.
+    let ask = || -> Result<(action_cost::Ask, Option<String>)> {
+        let session_hours = args
+            .get("session_hours")
+            .map(|value| {
+                value
+                    .as_f64()
+                    .filter(|hours| hours.is_finite() && *hours > 0.0)
+                    .context("session_hours must be a positive number of hours")
+            })
+            .transpose()?;
+        let reason = args
+            .get("reason")
+            .map(|_| {
+                string("reason").map(|reason| {
+                    let line = reason.lines().next().unwrap_or_default().trim();
+                    line.chars().take(300).collect::<String>()
+                })
+            })
+            .transpose()?
+            .filter(|reason| !reason.is_empty());
+        let ask = action_cost::Ask {
+            session_hours,
+            reasoned: reason.is_some(),
+        };
+        Ok((ask, reason))
     };
 
     match name {
@@ -571,8 +600,8 @@ fn call_tool(
                 let settings = Settings::load(room.path())?;
                 let instance = instances::Instance::resolve(room, &settings, name)?;
                 let rules = settings.agent_roles(
-                    if settings.adapter(name).is_some() {
-                        name
+                    if settings.adapter(&instance.name).is_some() {
+                        &instance.name
                     } else {
                         instance.adapter.name()
                     },
@@ -585,6 +614,7 @@ fn call_tool(
                     );
                 }
             }
+            let (ask, reason) = ask()?;
             let trusted = connection.ensure_trust(room, write)?;
             let estimate_inputs = if matches!(
                 continuation,
@@ -616,20 +646,38 @@ fn call_tool(
                 |question| Ok(connection.ask(question, write)),
             );
             let result = result.map(|mut result| {
-                if let Some((setup, costs, now)) = estimate_inputs
+                let names = Names::load();
+                if let Some((setup, costs, now)) = &estimate_inputs
                     && let Some(agent) = result["agent"].as_str()
                 {
-                    let free_model = args["model"].as_str().and_then(|model| {
+                    let free = args["model"].as_str().and_then(|model| {
                         let settings = Settings::load(room.path()).ok()?;
                         (settings.adapter(agent) == Some("opencode"))
                             .then(|| posture::is_free("opencode", None, Some(model)))
                     });
+                    let delegate = action_cost::Delegate {
+                        agent,
+                        name: names.show(agent),
+                        free,
+                    };
                     result["cost_estimate"] =
-                        action_cost::estimate(&setup, &costs, [(agent, free_model)], task, now)
-                            .into();
+                        action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
+                }
+                // Keep the leader's reason and guess with the job, to compare with what happened.
+                if (reason.is_some() || ask.session_hours.is_some())
+                    && let Some(id) = result["id"].as_str()
+                {
+                    let decision = briefing::decision(
+                        estimate_inputs.as_ref().map(|(setup, _, _)| setup),
+                        ask,
+                        reason.as_deref(),
+                    );
+                    if let Err(error) = Jobs::new(room).record_decision(id, decision) {
+                        result["decision_error"] = error.to_string().into();
+                    }
                 }
                 if let Some(agent) = result["agent"].as_str() {
-                    result["agent"] = Names::load().show(agent).into();
+                    result["agent"] = names.show(agent).into();
                 }
                 result
             });
@@ -723,7 +771,9 @@ fn call_tool(
                 .take(2)
                 .map(|candidate| candidate.agent.as_str())
                 .collect();
-            let estimate = briefing::estimate(room, connection.client().as_deref(), &picks, task);
+            let (ask, _) = ask()?;
+            let estimate =
+                briefing::estimate(room, connection.client().as_deref(), &picks, task, ask);
             let mut value = serde_json::to_value(decision.shown(&Names::load()))?;
             if let Ok(estimate) = estimate {
                 value["cost_estimate"] = estimate.into();

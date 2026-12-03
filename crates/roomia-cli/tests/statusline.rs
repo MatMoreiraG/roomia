@@ -244,6 +244,15 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
         .spawn()?;
     child.stdin.take().unwrap().write_all(&reading(66)?)?;
     assert!(child.wait()?.success());
+    // Each account's readings also go to its history, for the leader's burn rate.
+    let histories: Vec<_> = fs::read_dir(home.join(".cache/roomia/readings"))?
+        .map(|entry| fs::read_to_string(entry?.path()))
+        .collect::<std::io::Result<_>>()?;
+    assert_eq!(histories.len(), 2, "{histories:?}");
+    assert!(
+        histories.iter().any(|text| text.contains("\"used\":66")),
+        "{histories:?}"
+    );
 
     // Run from claude2's session: the built-in claude still means the primary account.
     let quota = roomia(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])

@@ -2,6 +2,7 @@ pub mod action_cost;
 mod activity;
 pub mod adapter;
 pub mod adapters;
+pub mod burn;
 pub mod call_policy;
 pub mod cost_summary;
 pub mod estimates;

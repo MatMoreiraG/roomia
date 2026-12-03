@@ -5,7 +5,7 @@ use std::{env, path::PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
-    action_cost,
+    action_cost, burn,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::{CostEntry, Room},
@@ -85,9 +85,14 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         ));
     }
     let mut accounts: Vec<_> = accounts.into_iter().map(|(account, _)| account).collect();
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let history = home
+        .as_deref()
+        .zip(leader_key.as_ref())
+        .map(|(home, (adapter, dir))| burn::path(home, adapter, dir.as_deref()));
     if !accounts.iter().any(|account| account.leader)
         && let Some((adapter, dir)) = leader_key
-        && let Some(home) = env::var_os("HOME").map(PathBuf::from)
+        && let Some(home) = home
     {
         let now = Utc::now();
         let mut quota = match adapter {
@@ -125,9 +130,18 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             },
         );
     }
+    // Keep the leader's reading in its history; the burn rate needs a series.
+    let leader_readings = match (&history, accounts.iter().find(|account| account.leader)) {
+        (Some(path), Some(leader)) => {
+            let _ = burn::record(path, &leader.quota);
+            burn::load(path)
+        }
+        _ => Vec::new(),
+    };
     Ok(Setup {
         accounts,
         leader_adapter: adapter.map(str::to_owned),
+        leader_readings,
     })
 }
 
@@ -135,17 +149,63 @@ fn is_free_plan(quota: &quota::Quota, adapter: &str) -> bool {
     posture::is_free(adapter, quota.plan.as_deref(), None)
 }
 
-/// A few lines comparing "do it yourself" with "delegate to" each of `agents`, from this room's
-/// job history and the paying accounts' windows (`roomia_core::action_cost`).
-pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) -> Result<String> {
+/// At most three lines on doing the work itself against delegating it to each of `agents`
+/// (ids), from this room's job history, the leader's reading history and the paying accounts'
+/// windows (`roomia_core::action_cost`).
+pub fn estimate(
+    room: &Room,
+    client: Option<&str>,
+    agents: &[&str],
+    task: &str,
+    ask: action_cost::Ask,
+) -> Result<String> {
     let (setup, costs) = estimate_inputs(room, client)?;
+    let names = Names::load();
     Ok(action_cost::estimate(
         &setup,
         &costs,
-        agents.iter().map(|&agent| (agent, None)),
+        agents.iter().map(|&agent| action_cost::Delegate {
+            agent,
+            name: names.show(agent),
+            free: None,
+        }),
         task,
+        ask,
         Utc::now(),
     ))
+}
+
+/// The leader's note on a delegate-or-do choice, kept with the job: its reason, its guess of the
+/// session left and its own windows now, to compare later with what happened.
+pub fn decision(
+    setup: Option<&Setup>,
+    ask: action_cost::Ask,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    let leader = setup.and_then(Setup::leader);
+    let windows: Vec<_> = leader
+        .map(|leader| {
+            leader
+                .quota
+                .windows
+                .iter()
+                .map(|window| {
+                    serde_json::json!({
+                        "name": window.name,
+                        "used": window.used.to_string(),
+                        "resets_at": window.resets_at,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "at": Utc::now(),
+        "leader": leader.map(|leader| &leader.quota.agent),
+        "reason": reason,
+        "session_hours": ask.session_hours,
+        "windows": windows,
+    })
 }
 
 /// Capture the estimate inputs before a call adds any of its own usage.
