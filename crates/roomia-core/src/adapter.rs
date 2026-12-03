@@ -1224,7 +1224,12 @@ pub(crate) fn spawn_checked(
     if jobs::cancellable() {
         jobs::check_cancelled()?;
     }
-    let mut child = cmd.spawn().context("could not start CLI")?;
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let dir = cmd.get_current_dir().map(|dir| dir.display().to_string());
+    let mut child = cmd.spawn().with_context(|| match &dir {
+        Some(dir) => format!("could not start {program} in {dir}"),
+        None => format!("could not start {program}"),
+    })?;
     if limits.cli {
         jobs::update_cli(|cli| cli.spawned = true);
     }
@@ -1410,6 +1415,23 @@ fn terminate(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_program_is_named_in_the_start_error() {
+        let error = spawn_checked(
+            Command::new("/nonexistent/roomia-test-cli"),
+            Duration::from_secs(5),
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .err()
+        .expect("a missing program cannot start");
+        assert!(
+            error
+                .to_string()
+                .contains("could not start /nonexistent/roomia-test-cli")
+        );
+    }
 
     #[test]
     fn a_result_carries_its_warning_in_one_field_only() -> Result<()> {

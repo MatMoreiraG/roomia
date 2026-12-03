@@ -1909,7 +1909,9 @@ impl Jobs {
             })),
             Status::Done => {
                 let mut result = job.result.clone().context("missing job result")?;
-                let text = fs::read_to_string(self.path(&id, "md")?)?;
+                let path = self.path(&id, "md")?;
+                let text = fs::read_to_string(&path)
+                    .with_context(|| format!("could not read {}", path.display()))?;
                 if let Some(tests) = test_counts(&text) {
                     result["tests"] = tests.into();
                 }
