@@ -18,6 +18,27 @@ use crate::{Agent, choices::Choices, instances::Instance, mcp::check_quota, rout
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
 use roomia_core::quota::GEMINI_HANDOFF_HINT as AGY_QUOTA_SUGGESTION;
+const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
+
+/// A small role stops at a hard token cap, which one review of a large diff can pass; say so
+/// before the job starts instead of after it fails.
+fn token_cap_note(room: &Room, attempt: &Attempt) -> Option<String> {
+    let role = attempt.config.role.as_deref()?;
+    let policy = roomia_core::roles::Policy::load(room).ok()?;
+    let capabilities = policy.capabilities(role).ok()?;
+    let cap = capabilities
+        .hard_max_tokens
+        .unwrap_or(capabilities.max_tokens);
+    small_cap_note(role, cap)
+}
+
+fn small_cap_note(role: &str, cap: u64) -> Option<String> {
+    (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
+        format!(
+            "Role {role} fails at {cap} weighted tokens; a large diff or many files can pass that, so split the review or use a role with a higher cap."
+        )
+    })
+}
 
 fn agy_quota_refusal(result: Result<()>, agent: Agent) -> Result<()> {
     result.map_err(|error| {
@@ -430,6 +451,11 @@ pub fn call(
                 .flatten(),
         )
         .chain(quota_warnings)
+        .chain(
+            attempts
+                .first()
+                .and_then(|attempt| token_cap_note(room, attempt)),
+        )
         .collect::<Vec<_>>()
         .join(" ");
     let result = if background {
@@ -641,6 +667,13 @@ mod tests {
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
     };
     use std::fs;
+
+    #[test]
+    fn only_small_role_caps_are_announced_before_the_call() {
+        let note = small_cap_note("intern", 120_000).unwrap();
+        assert!(note.contains("intern") && note.contains("120000"));
+        assert_eq!(small_cap_note("junior", 3_000_000), None);
+    }
 
     #[test]
     fn agy_quota_refusals_suggest_gemini_handoff_without_changing_other_agents() {
