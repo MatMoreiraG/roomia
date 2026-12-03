@@ -219,12 +219,20 @@ impl Room {
     }
 }
 
-/// The folder holding the room (its workspace), shortened to twelve characters.
+/// The project of a room, shortened to twelve characters: the workspace set in `room.toml`, or
+/// the folder holding the room when the room folder has a generic name (`.roomia`, `room`).
 fn room_name(room: &Path) -> String {
-    let folder = if room.file_name().is_some_and(|name| name == ".roomia") {
-        room.parent().unwrap_or(room)
+    let workspace = roomia_core::room::Room::open(room)
+        .ok()
+        .map(|room| room.workspace());
+    let folder = workspace.as_deref().unwrap_or(room);
+    let folder = if folder
+        .file_name()
+        .is_some_and(|name| name == ".roomia" || name == "room")
+    {
+        folder.parent().unwrap_or(folder)
     } else {
-        room
+        folder
     };
     let name = folder
         .file_name()
@@ -233,6 +241,15 @@ fn room_name(room: &Path) -> String {
         format!("{}…", name.chars().take(11).collect::<String>())
     } else {
         name
+    }
+}
+
+/// `14s`, or `2m08s` from a minute on.
+fn seconds(elapsed: i64) -> String {
+    if elapsed >= 60 {
+        format!("{}m{:02}s", elapsed / 60, elapsed % 60)
+    } else {
+        format!("{elapsed}s")
     }
 }
 
@@ -278,20 +295,34 @@ fn render(
                 Status::Failed | Status::Timeout => 203,
                 Status::LimitHit => 214,
             };
-            let elapsed = job.elapsed(now);
-            let duration = if elapsed >= 60 {
-                format!("{}m{:02}s", elapsed / 60, elapsed % 60)
-            } else {
-                format!("{elapsed}s")
+            // A failure keeps its run time and adds how long ago it failed: `41s (5s)`.
+            let failed_for = job
+                .finished
+                .filter(|_| {
+                    matches!(
+                        job.status,
+                        Status::Failed | Status::Timeout | Status::LimitHit
+                    )
+                })
+                .map(|finished| (now - finished).num_seconds().max(0));
+            let duration = match failed_for {
+                Some(since) => format!("{} ({})", seconds(job.elapsed(now)), seconds(since)),
+                None => seconds(job.elapsed(now)),
             };
             let role = job
                 .role
                 .as_deref()
                 .map_or_else(String::new, |role| format!(" ({role})"));
-            let marker = match &room.tag {
-                Some(tag) => format!("{tag}:{}", job.marker()),
-                None => job.marker(),
+            // Chairs read as `#1`, and as `project#1` for another room.
+            let marker = job.marker();
+            let marker = if marker.starts_with(|c: char| c.is_ascii_digit()) {
+                format!("#{marker}")
+            } else if room.tag.is_some() {
+                format!(":{marker}")
+            } else {
+                marker
             };
+            let marker = format!("{}{marker}", room.tag.as_deref().unwrap_or_default());
             let text = format!(
                 "{} {} {}{role}",
                 paint(&agent_icon(&job.agent, config, settings), color),
@@ -368,14 +399,21 @@ mod tests {
         };
         assert_eq!(
             line(true),
-            "cx 1 10s · gm 2 1m14s · cx Q 2s · cl 6F 2m08s · +2"
+            "cx #1 10s · gm #2 1m14s · cx Q 2s · cl #6F 2m08s · +2"
         );
         let ansi = line(false);
-        for (color, text) in [(75, "cx"), (214, "gm"), (243, "1"), (243, "Q"), (107, "cl")] {
+        for (color, text) in [
+            (75, "cx"),
+            (214, "gm"),
+            (243, "#1"),
+            (243, "Q"),
+            (107, "cl"),
+        ] {
             assert!(ansi.contains(&format!("\x1b[38;5;{color}m{text}\x1b[0m")));
         }
         fs::remove_file(jobs.join("stand.json"))?;
-        assert!(line(true).contains("ll 4X"));
+        // A failure shows its run time and the time since it failed.
+        assert!(line(true).contains("ll #4X 15s (5s)"));
         assert!(!line(true).contains("out"));
         Ok(())
     }
@@ -441,18 +479,27 @@ mod tests {
         let line = render(rooms, &Settings::default(), None, now, config, true);
         assert_eq!(
             line,
-            "cx2 claude-chat:5 5s · cl claude-chat:2 30s · cl claude-chat:1 1m30s · \
-             cx claude-chat:3X 4m40s · +1"
+            "cx2 claude-chat#5 5s · cl claude-chat#2 30s · cl claude-chat#1 1m30s · \
+             cx claude-chat#3X 4m40s (2m00s) · +1"
         );
         let rooms = vec![own_room(&sala), Room::other(chat, now, config, None)];
         let ansi = render(rooms, &Settings::default(), None, now, config, false);
-        assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mclaude-chat:1\x1b[0m"));
-        assert!(!ansi.contains("stale") && !ansi.contains(":4"));
+        assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mclaude-chat#1\x1b[0m"));
+        assert!(!ansi.contains("stale") && !ansi.contains("#4"));
         assert_eq!(
             room_name(Path::new("/w/a-very-long-project/.roomia")),
             "a-very-long…"
         );
         assert_eq!(room_name(Path::new("/w/rooms/plain")), "plain");
+        assert_eq!(room_name(Path::new("/w/worktree/room")), "worktree");
+        // A room with its own workspace is named after that workspace.
+        let project = dir.path().join("project");
+        fs::create_dir(&project)?;
+        let room = roomia_core::room::Room::init_with_workspace(
+            dir.path().join("rooms/room"),
+            Some(&project),
+        )?;
+        assert_eq!(room_name(room.path()), "project");
         Ok(())
     }
 
@@ -495,7 +542,7 @@ mod tests {
         let other = Room::other(chat.clone(), now, config, None);
         assert_eq!(other.since, Some(now - TimeDelta::minutes(120)));
         let line = line_of(vec![own_room(&sala), other], now, config);
-        assert_eq!(line, "cx chat:1F 3m20s");
+        assert_eq!(line, "cx chat#1F 3m20s");
         // In auto mode the same job is left out after keep_minutes.
         fs::write(chat.join("room.toml"), "")?;
         let other = Room::other(chat, now, config, None);
@@ -525,7 +572,7 @@ mod tests {
         // Auto mode ignores the dismissal; both jobs inside no window are gone, the running one stays.
         assert_eq!(
             line_of(vec![own_room(&sala), other], now, session),
-            "cx chat:3 20s"
+            "cx chat#3 20s"
         );
         // The session's room is in auto mode; the other room hides what the leader dismissed.
         let session = Config {
@@ -540,7 +587,7 @@ mod tests {
         let other = Room::other(chat, now, session, None);
         assert!(other.config.leader_dismiss && other.config.leader_grace_minutes == 90.0);
         let line = line_of(vec![own_room(&sala), other], now, session);
-        assert_eq!(line, "cx chat:3 20s · cx chat:1F 3m20s");
+        assert_eq!(line, "cx chat#3 20s · cx chat#1F 3m20s");
         Ok(())
     }
 

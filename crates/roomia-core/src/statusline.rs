@@ -24,6 +24,11 @@ pub struct Config {
     pub leader_dismiss: bool,
     /// Minutes an undecided job stays before the automatic rules apply again.
     pub leader_grace_minutes: f64,
+    /// `[on_finish] report`: the leader reports on every finished job (on by default).
+    pub on_finish_report: bool,
+    /// `[on_finish] leave_after`: with `report` on, minutes a finished job stays on the status
+    /// line after the leader read its result.
+    pub leave_after_read_minutes: f64,
 }
 
 impl Default for Config {
@@ -34,6 +39,8 @@ impl Default for Config {
             text_icons: false,
             leader_dismiss: false,
             leader_grace_minutes: 120.0,
+            on_finish_report: true,
+            leave_after_read_minutes: 2.0,
         }
     }
 }
@@ -67,6 +74,17 @@ impl Config {
             return;
         };
         let section = root.remove("statusline");
+        if let Some(toml::Value::Table(mut table)) = root.remove("on_finish") {
+            if let Ok(Some(value)) = field(&mut table, "report") {
+                self.on_finish_report = value;
+            }
+            if let Ok(Some(value)) = field::<f64>(&mut table, "leave_after")
+                && value.is_finite()
+                && value >= 0.0
+            {
+                self.leave_after_read_minutes = value;
+            }
+        }
         if user_defaults {
             self.apply_fields(root);
         }
@@ -129,6 +147,19 @@ pub fn visible_jobs(
     now: DateTime<Utc>,
     config: Config,
 ) {
+    // When the leader reports on every finished job, a job it has read leaves a little later,
+    // whatever its status; an unread failure stays for the rules below.
+    if config.on_finish_report {
+        let keep = config.leave_after_read_minutes * 60_000.0;
+        jobs.retain(|job| {
+            let read = job
+                .finished
+                .filter(|_| !job.status.pending())
+                .zip(job.seen_at)
+                .map(|(finished, seen)| seen.max(finished));
+            read.is_none_or(|read| ((now - read).num_milliseconds() as f64) < keep)
+        });
+    }
     // In leader mode the leader decides: dismissed jobs go, undecided ones stay
     // until the grace runs out, then the automatic rules below take them.
     let mut kept = Vec::new();
@@ -486,6 +517,45 @@ mod tests {
             ..leader
         };
         assert_eq!(short.retention_minutes(), 15.0);
+    }
+
+    #[test]
+    fn a_read_job_leaves_two_minutes_after_the_leader_read_it() {
+        let mut read = job(Status::Done, 600, Some(500));
+        read.seen_at = Some(at(119));
+        let mut failed = job(Status::Failed, 600, Some(500));
+        failed.id = "failed".into();
+        failed.seen_at = Some(at(121));
+        let mut unread = job(Status::Failed, 600, Some(500));
+        unread.id = "unread".into();
+        let all = vec![read, failed, unread];
+        for leader_dismiss in [false, true] {
+            let config = Config {
+                leader_dismiss,
+                ..Config::default()
+            };
+            let mut jobs = all.clone();
+            visible_jobs(&mut jobs, None, at(0), config);
+            let ids = jobs.iter().map(|job| job.id.as_str()).collect::<Vec<_>>();
+            assert_eq!(ids, ["test", "unread"]);
+        }
+        // Without the preference a read job keeps the old rules.
+        let off = Config {
+            on_finish_report: false,
+            ..Config::default()
+        };
+        let mut jobs = all;
+        visible_jobs(&mut jobs, None, at(0), off);
+        assert_eq!(jobs.len(), 3);
+    }
+
+    #[test]
+    fn reads_on_finish_settings() {
+        let mut config = Config::default();
+        config.apply("[on_finish]\nreport = false\nleave_after = 5", true);
+        assert!(!config.on_finish_report && config.leave_after_read_minutes == 5.0);
+        config.apply("[on_finish]\nreport = true\nleave_after = -1", false);
+        assert!(config.on_finish_report && config.leave_after_read_minutes == 5.0);
     }
 
     #[test]

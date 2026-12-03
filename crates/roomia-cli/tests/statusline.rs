@@ -50,13 +50,13 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
     assert!(
         statusline(home, &args, &input)?
             .stdout
-            .starts_with("\u{ec81} 1 ".as_bytes())
+            .starts_with("\u{ec81} #1 ".as_bytes())
     );
     let cwd = serde_json::to_vec(&json!({"cwd":home.join("project")}))?;
     assert!(
         statusline(home, &args, &cwd)?
             .stdout
-            .starts_with("\u{ec81} 1 ".as_bytes())
+            .starts_with("\u{ec81} #1 ".as_bytes())
     );
     let explicit = [
         "statusline",
@@ -67,7 +67,7 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
     assert!(
         statusline(home, &explicit, &input)?
             .stdout
-            .starts_with("\u{ec81} 2 ".as_bytes())
+            .starts_with("\u{ec81} #2 ".as_bytes())
     );
     assert!(statusline(home, &explicit, b"{garbage")?.stdout.is_empty());
     Ok(())

@@ -148,7 +148,7 @@ fn dispatch(
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}, "prompts": {}},
-                "instructions": INSTRUCTIONS,
+                "instructions": instructions(room),
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
         }
@@ -156,7 +156,7 @@ fn dispatch(
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools(room)}),
         "prompts/list" => json!({"prompts": prompts()}),
-        "prompts/get" => match prompt(params) {
+        "prompts/get" => match prompt(room, params) {
             Ok(result) => result,
             Err(message) => return Some(rpc_error(id, -32602, &message)),
         },
@@ -171,6 +171,19 @@ fn dispatch(
         _ => return Some(rpc_error(id, -32601, "Method not found")),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+const ON_FINISH: &str = "\nWhen a job finishes, done or failed, read it with job_result and tell the user what happened without waiting to be asked.";
+
+/// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default).
+fn instructions(room: &Room) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
+    if config.on_finish_report {
+        format!("{INSTRUCTIONS}{ON_FINISH}")
+    } else {
+        INSTRUCTIONS.to_owned()
+    }
 }
 
 fn prompts() -> Vec<Value> {
@@ -190,9 +203,9 @@ fn prompts() -> Vec<Value> {
     ]
 }
 
-fn prompt(params: &Value) -> Result<Value, String> {
+fn prompt(room: &Room, params: &Value) -> Result<Value, String> {
     let text = match params["name"].as_str() {
-        Some("lead") => INSTRUCTIONS.to_owned(),
+        Some("lead") => instructions(room),
         Some("handoff") => {
             let task_arg = match params.get("arguments") {
                 None => None,

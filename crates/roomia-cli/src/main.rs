@@ -408,7 +408,13 @@ fn main() -> Result<()> {
     let located = if init && cli.room.is_some() {
         cli.room.clone().unwrap_or_default()
     } else if init {
-        PathBuf::from("./room")
+        // A project keeps its room in `.roomia`; an existing `./room` is still re-initialized.
+        let legacy = PathBuf::from("./room");
+        if legacy.join("sessions.json").is_file() {
+            legacy
+        } else {
+            PathBuf::from("./.roomia")
+        }
     } else {
         Room::locate(cli.room.as_deref(), &cwd)
     };
@@ -427,6 +433,20 @@ fn main() -> Result<()> {
         Action::Init { workspace } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
+            // A new `.roomia` room works on the project folder that holds it, not on itself.
+            let workspace = workspace.or_else(|| {
+                (room_path.file_name().is_some_and(|name| name == ".roomia")
+                    && !room_path.join("room.toml").try_exists().unwrap_or(true))
+                .then(|| room_path.parent().map(Path::to_owned))
+                .flatten()
+                .map(|dir| {
+                    if dir.as_os_str().is_empty() {
+                        cwd.clone()
+                    } else {
+                        dir
+                    }
+                })
+            });
             let room = Room::init_with_workspace(room_path, workspace.as_deref())?;
             if !trust::is_trusted(&room)? {
                 if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {

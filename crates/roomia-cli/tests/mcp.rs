@@ -282,6 +282,30 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 }
 
 #[test]
+fn init_without_a_room_creates_dot_roomia_working_on_the_project() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let init = || {
+        roomia_command()
+            .current_dir(dir.path())
+            .env("HOME", dir.path())
+            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
+            .stdin(std::process::Stdio::null())
+            .arg("init")
+            .output()
+    };
+    assert!(init()?.status.success());
+    assert!(!dir.path().join("room").exists());
+    let room = Room::open(dir.path().join(".roomia"))?;
+    assert_eq!(room.workspace(), dir.path().canonicalize()?);
+    // An existing `./room` is re-initialized instead.
+    let legacy = Room::init(dir.path().join("room"))?;
+    fs::remove_file(legacy.path().join("minutes.md"))?;
+    assert!(init()?.status.success());
+    assert!(legacy.path().join("minutes.md").is_file());
+    Ok(())
+}
+
+#[test]
 fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let workspace = dir.path().join("project");
@@ -1316,6 +1340,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "gemini_handoff",
             "verbatim",
+            "When a job finishes, done or failed, read it with job_result",
         ] {
             assert!(instructions.contains(fragment));
         }
