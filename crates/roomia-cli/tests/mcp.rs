@@ -3196,3 +3196,83 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     assert!(started["text"].is_null(), "{started}");
     Ok(())
 }
+
+#[test]
+fn job_result_compares_cost_with_the_agents_history_and_lessons_reach_every_room() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    let other = Room::init(home.join("other"))?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+case "$*" in
+*big*) tokens=300000 ;;
+*) tokens=100000 ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"t"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1000}}\n' "$tokens"
+"#,
+    )?;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    let call = |id: u32, task: &str| {
+        tool(
+            id,
+            "call_agent",
+            json!({"agent": "codex", "task": task, "background": false}),
+        )
+    };
+    let responses = transcript(
+        &room,
+        home,
+        &[call(1, "small one"), call(2, "big one")],
+        false,
+    )?;
+    let job = data(&responses[1])["id"].as_str().unwrap().to_owned();
+    let responses = transcript(
+        &room,
+        home,
+        &[
+            tool(3, "job_result", json!({"id": job})),
+            tool(
+                4,
+                "agent_lesson",
+                json!({"agent": "codex", "lesson": "big tasks\nread 3x the input"}),
+            ),
+        ],
+        false,
+    )?;
+    let result = data(&responses[0]);
+    let summary = result["cost_summary"].as_str().unwrap();
+    assert!(summary.starts_with("Cost: 300k input"), "{summary}");
+    assert!(
+        summary.contains("codex's median over 1 earlier job: 100k input"),
+        "{summary}"
+    );
+    assert!(summary.contains("input 3.0x"), "{summary}");
+    assert!(result["lesson"].as_str().unwrap().contains("agent_lesson"));
+    assert_eq!(data(&responses[1])["lesson"], "big tasks read 3x the input");
+
+    let responses = transcript(
+        &other,
+        home,
+        &[tool(5, "agent_manual", json!({"agent": "codex"}))],
+        false,
+    )?;
+    let card = data(&responses[0])["card"].as_str().unwrap().to_owned();
+    assert!(
+        card.contains("## Lessons from past jobs\n- ")
+            && card.ends_with(": big tasks read 3x the input"),
+        "{card}"
+    );
+
+    // A called agent cannot write lessons.
+    let output = cli(&room, home)
+        .env("ROOMIA_ROLE", "senior")
+        .args(["lesson", "codex", "self praise"])
+        .output()?;
+    assert!(!output.status.success());
+    Ok(())
+}

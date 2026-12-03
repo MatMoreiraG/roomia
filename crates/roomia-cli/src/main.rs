@@ -62,6 +62,11 @@ enum Action {
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         manual: Option<String>,
     },
+    /// Note what a job taught about an agent; it shows on the agent's manual card in every room.
+    Lesson {
+        agent: String,
+        lesson: String,
+    },
     /// Add and manage extra accounts of a service (claude2, codex2, ...).
     Account {
         #[command(subcommand)]
@@ -544,6 +549,14 @@ fn main() -> Result<()> {
             serde_json::to_string_pretty(&manual::read(
                 &Room::open(room_path)?,
                 (!name.is_empty()).then_some(name.as_str())
+            )?)?
+        ),
+        Action::Lesson { agent, lesson } => println!(
+            "{}",
+            serde_json::to_string_pretty(&manual::add_lesson(
+                &Room::open(room_path)?,
+                &agent,
+                &lesson
             )?)?
         ),
         Action::Agents { manual: None } => println!(

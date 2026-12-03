@@ -1607,6 +1607,23 @@ impl Jobs {
         if dirty {
             self.save(&job)?;
         }
+        // Cost against the agent's history, with a request to note what it teaches. A missing
+        // or unreadable cost log only drops the summary.
+        let summary = (!job.handoff && !job.status.pending())
+            .then(|| self.0.parent().and_then(|room| Room::open(room).ok()))
+            .flatten()
+            .and_then(|room| room.cost_history().ok())
+            .and_then(|costs| crate::cost_summary::summary(&costs, &job.id));
+        if let Some((agent, line)) = summary {
+            let ask = crate::cost_summary::lesson_request(&agent);
+            match &mut result {
+                Ok(result) => {
+                    result["cost_summary"] = line.into();
+                    result["lesson"] = ask.into();
+                }
+                Err(error) => *error = anyhow::anyhow!("{error}\n{line}\n{ask}"),
+            }
+        }
         if let Ok(result) = &mut result {
             if let Some(overrun) = &job.overrun {
                 result["overrun"] = overrun.clone();
