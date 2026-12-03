@@ -119,7 +119,9 @@ Use accounts you own. Only one agy instance is allowed: Google's Antigravity ter
 entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.
 
 Use `roomia agents --manual [agent]` or the MCP `agent_manual` tool to read the bundled cards. Instances
-inherit their adapter's card. Add `agents/<name>.md` inside the room to include notes for that agent.
+inherit their adapter's card. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md`
+(or `$XDG_CONFIG_HOME/roomia/agents/<name>.md`): every room shows it. Notes that only matter for one
+project go in `agents/<name>.md` inside that room.
 
 ## Safety
 

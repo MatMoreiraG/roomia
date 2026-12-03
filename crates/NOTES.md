@@ -90,8 +90,9 @@ retries skip other instances of the same adapter unless `[accounts] failover = t
 `room.toml`. Explicit calls stay on the named agent.
 
 Read the bundled cards in `crates/roomia-core/agents/` via `roomia agents --manual [agent]` or MCP
-`agent_manual {agent?}`. Instances inherit the adapter's card and can append room notes from
-`agents/<name>.md`. Date measured numbers and use `roomia cost` or the benchmark data.
+`agent_manual {agent?}`. Instances inherit the adapter's card. The card then adds the user's notes from
+`~/.config/roomia/agents/<name>.md` (shared by every room) and the room's notes from `agents/<name>.md`,
+in that order, 40 lines in total. Date measured numbers and use `roomia cost` or the benchmark data.
 
 ## Roles and folder trust
 
