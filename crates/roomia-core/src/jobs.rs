@@ -124,6 +124,8 @@ struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     seen_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     dismissed: Option<DateTime<Utc>>,
     task: String,
     started: DateTime<Utc>,
@@ -178,6 +180,7 @@ impl Job {
             timeout_seconds: Some(config.timeout.as_secs_f64()),
             hard_timeout_seconds: Some(config.hard_timeout.as_secs_f64()),
             seen_at: None,
+            background: Some(false),
             dismissed: None,
             task: task.into(),
             started: Utc::now(),
@@ -881,6 +884,7 @@ impl Jobs {
             timeout_seconds: None,
             hard_timeout_seconds: None,
             seen_at: None,
+            background: Some(true),
             dismissed: None,
             task: task.into(),
             started,
@@ -947,6 +951,7 @@ impl Jobs {
             .context("could not start job runner")
             .map_err(|error| self.discard_start(&id, error))?;
         let mut job = Job::queued(id, agent, config, task, child.id());
+        job.background = Some(true);
         job.plan = Some(plan);
         if let Err(error) = self
             .save(&job)
@@ -1513,11 +1518,19 @@ impl Jobs {
         self.poll_view(&job, progress_chars, polls)
     }
 
-    fn listed(&self) -> Result<Vec<Job>> {
+    fn refreshed(&self) -> Result<Vec<Job>> {
         let mut jobs = self.records()?;
         for job in &mut jobs {
             self.refresh(job)?;
         }
+        Ok(jobs)
+    }
+
+    fn listed(&self) -> Result<Vec<Job>> {
+        Ok(Self::visible(self.refreshed()?))
+    }
+
+    fn visible(mut jobs: Vec<Job>) -> Vec<Job> {
         let assignments = Self::assignments(&jobs);
         let hidden: HashSet<_> = jobs
             .iter()
@@ -1541,16 +1554,47 @@ impl Jobs {
                 true
             }
         });
-        Ok(jobs)
+        jobs
     }
 
     pub fn overview(&self) -> Result<Vec<Value>> {
         let _lock = self.lock()?;
-        self.listed().map(|jobs| jobs.iter().map(|job| json!({
+        Ok(self.listed()?.iter().map(Self::overview_entry).collect())
+    }
+
+    fn overview_entry(job: &Job) -> Value {
+        json!({
             "id": job.id, "chair": job.chair, "label": job.label(),
             "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on,
             "task": job.task.lines().next().unwrap_or_default().chars().take(100).collect::<String>(),
-        })).collect())
+        })
+    }
+
+    pub fn overview_with_unread(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+        let _lock = self.lock()?;
+        let jobs = self.refreshed()?;
+        let since = Utc::now() - chrono::TimeDelta::days(1);
+        let mut unread: Vec<_> = jobs
+            .iter()
+            .filter(|job| {
+                job.background != Some(false)
+                    && !job.status.pending()
+                    && job.finished.is_some_and(|time| time >= since)
+                    && job.seen_at.is_none()
+            })
+            .collect();
+        unread.sort_unstable_by_key(|job| (std::cmp::Reverse(job.finished), &job.id));
+        let unread = unread
+            .into_iter()
+            .take(10)
+            .map(Self::overview_entry)
+            .collect();
+        let active = Self::visible(jobs)
+            .iter()
+            .filter(|job| job.status.pending())
+            .map(Self::overview_entry)
+            .collect();
+        Ok((active, unread))
     }
 
     fn poll_view(
@@ -1595,30 +1639,71 @@ impl Jobs {
     }
 
     pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
-        let id = {
+        let mut jobs = self.wait_jobs([prefix], timeout, Duration::from_millis(50), || false)?;
+        let job = jobs.pop().context("missing job")?;
+        ensure!(
+            !job.status.pending(),
+            "timed out waiting for {}",
+            job.label()
+        );
+        self.result(&format!("id {}", job.id))
+    }
+
+    /// Follow the selected jobs through chair changes until any finish or the wait ends.
+    pub fn wait_any(
+        &self,
+        selectors: &[String],
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<(String, Status)>> {
+        Ok(self
+            .wait_jobs(
+                selectors.iter().map(String::as_str),
+                Some(timeout),
+                Duration::from_millis(250),
+                cancelled,
+            )?
+            .into_iter()
+            .map(|job| (job.id, job.status))
+            .collect())
+    }
+
+    fn wait_jobs<'a>(
+        &self,
+        selectors: impl IntoIterator<Item = &'a str>,
+        timeout: Option<Duration>,
+        interval: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<Job>> {
+        let ids = {
             let _lock = self.lock()?;
-            self.resolve(prefix)?
+            let mut ids = selectors
+                .into_iter()
+                .map(|selector| self.resolve(selector))
+                .collect::<Result<Vec<_>>>()?;
+            let mut seen = HashSet::new();
+            ids.retain(|id| seen.insert(id.clone()));
+            ids
         };
         let started = Instant::now();
         loop {
-            let (pending, label) = {
+            ensure!(!cancelled(), "wait cancelled");
+            let jobs = {
                 let _lock = self.lock()?;
-                let mut job = self.read(&id)?;
-                self.refresh(&mut job)?;
-                (job.status.pending(), job.label())
+                ids.iter()
+                    .map(|id| {
+                        let mut job = self.read(id)?;
+                        self.refresh(&mut job)?;
+                        Ok(job)
+                    })
+                    .collect::<Result<Vec<_>>>()?
             };
-            if !pending {
-                return self.result(&format!("id {id}"));
+            let sleep = timeout.map_or(interval, |timeout| {
+                interval.min(timeout.saturating_sub(started.elapsed()))
+            });
+            if sleep.is_zero() || jobs.iter().any(|job| !job.status.pending()) {
+                return Ok(jobs);
             }
-            let interval = Duration::from_millis(50);
-            let sleep = match timeout {
-                Some(timeout) => {
-                    let remaining = timeout.saturating_sub(started.elapsed());
-                    ensure!(!remaining.is_zero(), "timed out waiting for {label}");
-                    interval.min(remaining)
-                }
-                None => interval,
-            };
             thread::sleep(sleep);
         }
     }
@@ -2228,6 +2313,7 @@ mod tests {
         done.started -= chrono::TimeDelta::minutes(1);
         done.finished = Some(Utc::now());
         done.status = Status::Done;
+        done.background = Some(true);
         jobs.save(&done)?;
         assert_eq!(jobs.resolve("6F")?, "old06");
 
@@ -2257,6 +2343,10 @@ mod tests {
         assert!(ambiguous.contains("chair 00006") && ambiguous.contains("id 00006"));
         assert_eq!(jobs.resolve("chair 00006")?, "new06");
         assert_eq!(jobs.resolve("id 00006")?, "00006");
+        drop(_lock);
+        let (_, unread) = jobs.overview_with_unread()?;
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0]["id"], "old06");
         Ok(())
     }
 

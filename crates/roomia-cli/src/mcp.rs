@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     io::{BufRead, Write},
     sync::{
@@ -6,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -34,9 +36,12 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Read room_status first for the board, recent minutes, and agent availability. Delegate work with call_agent and use job_result to read completed work. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work. After reading a job with job_result, note what its cost taught about the agent with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nDon't poll job_status; wait for the estimate or use roomia job wait.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true) for active jobs, unread finishes, and agent availability. Read the board and minutes as needed. Delegate work with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work. Note what a result's cost taught about the agent with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together. Use job_result for a specific finished job.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
+const DEFAULT_WAIT_SECONDS: u64 = 30;
+const MAX_WAIT_SECONDS: u64 = 600;
+const MAX_WAIT_JOBS: usize = 8;
 
 #[derive(Default)]
 struct Connection {
@@ -53,9 +58,15 @@ struct Connection {
     replies: Mutex<()>,
     /// Set by initialize: only a client that connected properly leads and gets reminders.
     initialized: AtomicBool,
+    closed: AtomicBool,
+    waits: Mutex<HashMap<String, bool>>,
 }
 
 impl Connection {
+    fn wait_cancelled(&self, id: &str) -> bool {
+        self.closed.load(Ordering::Relaxed) || self.waits.lock().unwrap().get(id) == Some(&true)
+    }
+
     fn client(&self) -> Option<String> {
         self.client.lock().unwrap().clone()
     }
@@ -133,7 +144,23 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
                     Ok(request) if request["method"] == "tools/call" => {
                         let write = &write;
                         let connection = &connection;
-                        scope.spawn(move || dispatch(room, request, connection, write));
+                        let wait = (request["params"]["name"] == "job_wait")
+                            .then(|| request["id"].to_string());
+                        if let Some(id) = &wait {
+                            connection.waits.lock().unwrap().insert(id.clone(), false);
+                        }
+                        scope.spawn(move || {
+                            dispatch(room, request, connection, write);
+                            if let Some(id) = wait {
+                                connection.waits.lock().unwrap().remove(&id);
+                            }
+                        });
+                    }
+                    Ok(request) if request["method"] == "notifications/cancelled" => {
+                        let id = request["params"]["requestId"].to_string();
+                        if let Some(cancelled) = connection.waits.lock().unwrap().get_mut(&id) {
+                            *cancelled = true;
+                        }
                     }
                     Ok(reply)
                         if reply.get("method").is_none()
@@ -148,6 +175,7 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
             }
             Ok(())
         })();
+        connection.closed.store(true, Ordering::Relaxed);
         connection.elicitation.close();
         read
     });
@@ -181,8 +209,14 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     };
     let params = &request["params"];
     // Tools can run concurrently and request elicitation before they are ready to reply.
-    let tool_reply = (method == "tools/call").then(|| call_tool(room, params, connection, write));
+    let rpc_id = id.to_string();
+    let tool_reply =
+        (method == "tools/call").then(|| call_tool(room, params, connection, write, &rpc_id));
     let _replies = connection.replies.lock().unwrap();
+    if method == "tools/call" && params["name"] == "job_wait" && connection.wait_cancelled(&rpc_id)
+    {
+        return;
+    }
     let result = match method {
         "initialize" => {
             let requested = params["protocolVersion"].as_str();
@@ -229,7 +263,8 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     write(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
 }
 
-const ON_FINISH: &str = "\nWhen a job finishes, done or failed, read it with job_result and tell the user what happened without waiting to be asked.";
+const ON_FINISH: &str =
+    "\nWhen a job finishes, tell the user what happened without waiting to be asked.";
 
 /// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
 /// then the live briefing: the leader's posture from the room's setup and its own quota.
@@ -267,6 +302,73 @@ fn reply_text(reply: Result<Value>, reminder: Option<String>) -> (String, bool) 
         Some(line) => (format!("{text}\n\n{line}"), is_error),
         None => (text, is_error),
     }
+}
+
+fn clipped(text: &str, limit: usize) -> Option<String> {
+    let count = text.chars().count();
+    if count <= limit {
+        return None;
+    }
+    let tail_chars = limit / 4;
+    let head = text.char_indices().nth(limit - tail_chars)?.0;
+    let tail = text.char_indices().rev().nth(tail_chars - 1)?.0;
+    Some(format!(
+        "{}\n[… {} characters omitted …]\n{}",
+        &text[..head],
+        count - limit,
+        &text[tail..]
+    ))
+}
+
+fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
+    let mut value = reply.map_err(|error| {
+        if full {
+            return error;
+        }
+        let message = format!("{error:#}");
+        match clipped(&message, 2000) {
+            Some(message) => anyhow::anyhow!("{message}\nFull details are in the job record."),
+            None => error,
+        }
+    })?;
+    if let Some(object) = value.as_object_mut() {
+        if let Some(warning) = object.get("warning").and_then(Value::as_str)
+            && object
+                .get("warnings")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|item| warning.contains(item)))
+                })
+        {
+            object.remove("warnings");
+        }
+        if !full {
+            for (key, limit) in [("text", 4000), ("warning", 1200)] {
+                if let Some(text) = object.get(key).and_then(Value::as_str)
+                    && let Some(preview) = clipped(text, limit)
+                {
+                    object.insert(key.into(), preview.into());
+                    object.insert(
+                        "full_result".into(),
+                        "Use job_result with full=true.".into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
+fn job_selector(value: &Value) -> Result<String> {
+    if let Some(chair) = value.as_u64() {
+        return Ok(chair.to_string());
+    }
+    value
+        .as_str()
+        .map(str::to_owned)
+        .context("job selector must be a chair number or a string")
 }
 
 fn prompts() -> Vec<Value> {
@@ -359,14 +461,14 @@ fn tools(room: &Room) -> Vec<Value> {
     vec![
         tool(
             "room_status",
-            "Read the board, recent minutes, chairs, queued jobs, installed agents, sessions and quotas.",
-            json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}}),
+            "Read room state. Use compact for active jobs, unread finishes, quotas, and paths to the board and minutes.",
+            json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}, "compact": {"type": "boolean", "default": false}}),
             &[],
         ),
         tool(
             "call_agent",
             "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -407,9 +509,15 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_result",
-            "Read a finished job's reply and usage, with its cost against the agent's earlier jobs (call_agent only starts the work). If the job ran past its estimate, the result says whether it counted as an estimating mistake or an error; an optional note says why it was slow.",
-            json!({"id": job, "note": string}),
+            "Read a finished job's reply, usage, and cost comparison. Use full for the complete reply and diagnostics. Use note to explain an overrun.",
+            json!({"id": job, "note": string, "full": {"type": "boolean", "default": false}}),
             &["id"],
+        ),
+        tool(
+            "job_wait",
+            "Wait until any selected job finishes. Read all ready results and the IDs still pending. Use those IDs for the next wait.",
+            json!({"ids": {"type": "array", "items": job, "minItems": 1, "maxItems": MAX_WAIT_JOBS}, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS, "default": DEFAULT_WAIT_SECONDS}}),
+            &["ids"],
         ),
         tool(
             "job_cancel",
@@ -462,6 +570,7 @@ fn call_tool(
     params: &Value,
     connection: &Connection,
     write: &impl Fn(Option<Value>),
+    rpc_id: &str,
 ) -> Result<Value> {
     let name = params["name"].as_str().context("expected a tool name")?;
     let empty = json!({});
@@ -482,12 +591,16 @@ fn call_tool(
             .map(|_| string("kind").map(str::to_owned))
             .transpose()
     };
-    let job = || {
-        if let Some(chair) = args["id"].as_u64() {
-            Ok(chair.to_string())
-        } else {
-            string("id").map(str::to_owned)
-        }
+    let job = || job_selector(&args["id"]);
+    let flag = |key: &str| -> Result<bool> {
+        args.get(key)
+            .map(|value| {
+                value
+                    .as_bool()
+                    .with_context(|| format!("{key} must be a boolean"))
+            })
+            .transpose()
+            .map(|value| value.unwrap_or(false))
     };
     // The leader's side of a delegate-or-do choice: its session-length guess and one-line reason.
     let ask = || -> Result<(action_cost::Ask, Option<String>)> {
@@ -519,6 +632,7 @@ fn call_tool(
 
     match name {
         "room_status" => {
+            let compact = flag("compact")?;
             let n = match args.get("n") {
                 Some(n) => n
                     .as_u64()
@@ -536,14 +650,19 @@ fn call_tool(
                 .filter(|agent| agent.installed(room))
                 .map(|agent| &agent.name)
                 .collect();
+            let jobs = Jobs::new(room);
+            let (jobs, unread) = if compact {
+                let (jobs, unread) = jobs.overview_with_unread()?;
+                (jobs, Some(unread))
+            } else {
+                (jobs.overview()?, None)
+            };
             let Value::Object(status) = json!({
                 "workspace": room.workspace(),
-                "board": room.read_board()?,
-                "minutes": room.recent_minutes(n)?,
                 "installed_agents": installed,
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
-                "jobs": Jobs::new(room).overview()?,
+                "jobs": jobs,
                 "quotas": quotas_json(room, &settings, &quota_agents)?
             }) else {
                 unreachable!()
@@ -552,6 +671,14 @@ fn call_tool(
                 .as_object_mut()
                 .expect("agent status is an object")
                 .extend(status);
+            if let Some(unread) = unread {
+                permissions["board_path"] = json!(room.path().join("board.md"));
+                permissions["minutes_path"] = json!(room.path().join("minutes.md"));
+                permissions["unread_jobs"] = json!(unread);
+            } else {
+                permissions["board"] = room.read_board()?.into();
+                permissions["minutes"] = room.recent_minutes(n)?.into();
+            }
             Ok(permissions)
         }
         "call_agent" => {
@@ -682,10 +809,10 @@ fn call_tool(
                 result
             });
             if trusted || connection.sent_trust_notice.swap(true, Ordering::Relaxed) {
-                return result;
+                return job_reply(result, false);
             }
             let notice = trust::notice(room);
-            let mut result = result.with_context(|| notice.clone())?;
+            let mut result = job_reply(result.with_context(|| notice.clone()), false)?;
             let permissions = agent_roles(room)?;
             result["trust_notice"] = notice.into();
             result["ignored_settings"] = permissions["ignored_settings"].clone();
@@ -738,10 +865,53 @@ fn call_tool(
             RoomPolicy::load(room.path())?.progress_chars,
             &mut connection.polls.lock().unwrap(),
         ),
-        "job_result" => Jobs::new(room).result_with_note(
-            &job()?,
-            args.get("note").map(|_| string("note")).transpose()?,
-        ),
+        "job_result" => {
+            let full = flag("full")?;
+            let result = Jobs::new(room).result_with_note(
+                &job()?,
+                args.get("note").map(|_| string("note")).transpose()?,
+            );
+            job_reply(result, full)
+        }
+        "job_wait" => {
+            let ids = args["ids"].as_array().context("ids must be an array")?;
+            ensure!(
+                (1..=MAX_WAIT_JOBS).contains(&ids.len()),
+                "ids must contain 1 to {MAX_WAIT_JOBS} job selectors"
+            );
+            let selectors = ids.iter().map(job_selector).collect::<Result<Vec<_>>>()?;
+            let seconds = match args.get("timeout_seconds") {
+                Some(value) => value
+                    .as_u64()
+                    .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
+                    .with_context(|| {
+                        format!("timeout_seconds must be an integer from 0 to {MAX_WAIT_SECONDS}")
+                    })?,
+                None => DEFAULT_WAIT_SECONDS,
+            };
+            let jobs = Jobs::new(room);
+            let mut finished = Vec::new();
+            let mut pending = Vec::new();
+            let cancelled = || connection.wait_cancelled(rpc_id);
+            for (id, status) in
+                jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?
+            {
+                ensure!(!cancelled(), "wait cancelled");
+                if status.pending() {
+                    // Keep the explicit selector even for an ID made entirely of digits.
+                    pending.push(format!("id {id}"));
+                    continue;
+                }
+                let result = job_reply(jobs.result(&format!("id {id}")), false);
+                finished.push(match result {
+                    Ok(result) => json!({"id": id, "status": status, "result": result}),
+                    Err(error) => {
+                        json!({"id": id, "status": status, "error": format!("{error:#}")})
+                    }
+                });
+            }
+            Ok(json!({"finished": finished, "pending": pending}))
+        }
         "job_cancel" => Jobs::new(room).cancel(&job()?),
         "job_dismiss" => {
             human_command()?;
