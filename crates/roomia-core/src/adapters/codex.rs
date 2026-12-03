@@ -1,21 +1,23 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     adapter::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
         json_lines, spawn, tokens, turn,
     },
-    quota::{Quota, codex_sessions, read_codex_sessions, rollouts},
+    quota::{Quota, cache_codex_rates, codex_sessions, read_codex_account, rollouts},
     room::Room,
 };
 
@@ -199,7 +201,7 @@ impl Adapter for Codex {
     }
 
     fn quota(&self, _room: &Room) -> Quota {
-        read_codex_sessions(&self.sessions(), Utc::now())
+        read_codex_account(&self.0.home, self.0.config_dir.as_deref(), Utc::now())
     }
 }
 
@@ -400,10 +402,156 @@ impl Requests {
     }
 }
 
+/// The three lines that make `codex app-server` answer the rate limits without calling a model.
+const APP_SERVER_REQUESTS: &str = concat!(
+    r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"roomia","title":"roomia","version":"0"}}}"#,
+    "\n",
+    r#"{"method":"initialized"}"#,
+    "\n",
+    r#"{"id":2,"method":"account/rateLimits/read"}"#,
+    "\n"
+);
+
+/// Ask the account's Codex CLI for its rate limits and cache them. No model is called and no
+/// stored credential is read here; only the CLI's own app-server answers.
+pub fn refresh_quota(config: &Config) -> Result<()> {
+    let mut cmd = command("codex", &std::env::temp_dir());
+    config.env_args(&mut cmd, "codex");
+    cmd.arg("app-server");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().context("could not start codex app-server")?;
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let (send, recv) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let result = stdin
+        .write_all(APP_SERVER_REQUESTS.as_bytes())
+        .and_then(|()| stdin.flush())
+        .context("could not talk to codex app-server")
+        .and_then(|()| {
+            rate_limits_reply(|| {
+                recv.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .ok()
+            })
+        });
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+    let rates = result?;
+    cache_codex_rates(
+        &config.home,
+        config.config_dir.as_deref(),
+        &rates,
+        Utc::now(),
+    )
+}
+
+/// Read lines until the reply to request 2 and turn it into the session-file shape. Other lines
+/// (the initialize reply, notifications) are ignored.
+fn rate_limits_reply(mut next_line: impl FnMut() -> Option<String>) -> Result<Value> {
+    while let Some(line) = next_line() {
+        let Ok(reply) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if reply["id"] != 2 {
+            continue;
+        }
+        if let Some(message) = reply["error"]["message"].as_str() {
+            bail!("codex app-server: {message}");
+        }
+        let limits = &reply["result"]["rateLimits"];
+        let mut rates = serde_json::Map::new();
+        for key in ["primary", "secondary"] {
+            let window = &limits[key];
+            if let Some(used) = window["usedPercent"].as_f64() {
+                rates.insert(
+                    key.into(),
+                    json!({"used_percent": used, "resets_at": window["resetsAt"]}),
+                );
+            }
+        }
+        ensure!(
+            !rates.is_empty(),
+            "codex app-server reported no rate-limit windows"
+        );
+        if let Some(plan) = limits["planType"].as_str() {
+            rates.insert("plan_type".into(), plan.into());
+        }
+        return Ok(Value::Object(rates));
+    }
+    bail!("codex app-server sent no rate-limit reply within 20 s")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, io::Write};
+    use std::fs;
+
+    const REPLY: &str = r#"{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"limitId":"codex","primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1796359418},"secondary":{"usedPercent":28,"windowDurationMins":10080,"resetsAt":1796890480},"credits":{"hasCredits":false,"unlimited":false,"balance":"0"},"spendControlReached":false,"planType":"plus","rateLimitReachedType":null}}}"#;
+
+    fn lines(lines: &[&str]) -> impl FnMut() -> Option<String> {
+        let mut lines = lines
+            .iter()
+            .map(|line| (*line).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter();
+        move || lines.next()
+    }
+
+    #[test]
+    fn app_server_reply_becomes_two_windows() -> Result<()> {
+        let rates = rate_limits_reply(lines(&[REPLY]))?;
+        let now = "2026-12-03T10:00:00Z".parse()?;
+        let home = tempfile::tempdir()?;
+        let (sessions, cache) = (home.path().join("sessions"), home.path().join("cache"));
+        crate::quota::write_codex_cache(&cache, &rates, now)?;
+        let quota = crate::quota::read_codex_in(&sessions, &cache, now);
+        assert_eq!(quota.plan.as_deref(), Some("plus"));
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].name, "5 h");
+        assert_eq!(quota.windows[0].used.to_string(), "0%");
+        assert_eq!(
+            quota.windows[0].resets_at.map(|t| t.timestamp()),
+            Some(1796359418)
+        );
+        assert_eq!(quota.windows[1].name, "Weekly");
+        assert_eq!(quota.windows[1].used.to_string(), "28%");
+        assert_eq!(
+            quota.windows[1].resets_at.map(|t| t.timestamp()),
+            Some(1796890480)
+        );
+        assert_eq!(quota.windows[1].read_at, Some(now));
+        Ok(())
+    }
+
+    #[test]
+    fn noise_is_ignored_and_a_missing_reply_is_an_error() {
+        let noise = [
+            r#"{"id":1,"result":{"userAgent":"codex"}}"#,
+            "not json",
+            r#"{"method":"remoteControl/status/changed","params":{}}"#,
+            r#"{"method":"account/updated","params":{}}"#,
+        ];
+        let mut all = noise.to_vec();
+        all.push(REPLY);
+        assert!(rate_limits_reply(lines(&all)).is_ok());
+        let error = rate_limits_reply(lines(&noise)).unwrap_err();
+        assert!(error.to_string().contains("no rate-limit reply"));
+        let failed = r#"{"id":2,"error":{"code":-32600,"message":"not logged in"}}"#;
+        let error = rate_limits_reply(lines(&[failed])).unwrap_err();
+        assert!(error.to_string().contains("not logged in"));
+        let empty = r#"{"id":2,"result":{"rateLimits":{"primary":null}}}"#;
+        assert!(rate_limits_reply(lines(&[empty])).is_err());
+    }
 
     #[test]
     fn counts_requests_from_events_and_new_rollout_records() -> Result<()> {
