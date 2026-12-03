@@ -182,6 +182,8 @@ impl std::fmt::Debug for SecretEnv {
 pub struct Config {
     pub home: PathBuf,
     pub role: Option<String>,
+    /// The caller asked for a read-only call; a write is reported even if the role may edit.
+    pub read_only: bool,
     pub model: Option<String>,
     pub args: Vec<String>,
     pub effort: Option<Effort>,
@@ -210,6 +212,7 @@ impl Default for Config {
         Self {
             home: env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
             role: None,
+            read_only: false,
             model: None,
             args: Vec::new(),
             effort: None,
@@ -777,7 +780,12 @@ fn run_call(
     }
     let report = report?;
     let mut violation = if let Some(before) = before {
-        before.violation(&Audit::capture(&role.protection)?, &role, &report)
+        before.violation(
+            &Audit::capture(&role.protection)?,
+            &role,
+            &report,
+            config.read_only,
+        )
     } else {
         None
     };

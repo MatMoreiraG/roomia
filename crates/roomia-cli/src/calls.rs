@@ -326,6 +326,7 @@ pub fn config(
         override_quota_prediction: options.override_quota_prediction,
         confirm_quota: options.confirm_quota,
         worktree: options.worktree,
+        read_only: options.kind.as_deref() == Some("review"),
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
