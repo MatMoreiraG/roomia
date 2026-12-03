@@ -221,8 +221,12 @@ impl Rules {
     }
 
     pub fn advice(&self, mode: Mode) -> &str {
+        self.custom_advice(mode).unwrap_or(mode.advice())
+    }
+
+    fn custom_advice(&self, mode: Mode) -> Option<&str> {
         let index = Mode::ALL.iter().position(|known| *known == mode).unwrap();
-        self.texts[index].as_deref().unwrap_or(mode.advice())
+        self.texts[index].as_deref()
     }
 }
 
@@ -360,7 +364,11 @@ fn leader_mode(leader: Option<&Account>, rules: &Rules, now: DateTime<Utc>) -> (
         .filter_map(|window| Some((window, load(&leader.quota, window, now)?)))
         .collect();
     if loads.is_empty() {
-        return (Mode::Unknown, "no reading of your quota".into());
+        return if leader.free {
+            (Mode::Balanced, "your account is free".into())
+        } else {
+            (Mode::Unknown, "no reading of your quota".into())
+        };
     }
     for (window, load) in &loads {
         if load.used >= rules.tight_used {
@@ -445,11 +453,16 @@ pub fn reminder(
         }
         Some(_) => return None,
     };
-    Some(format!(
-        "{lead} ({}): {}.",
-        posture.reason,
-        posture.mode.hint()
-    ))
+    let advice = rules.custom_advice(posture.mode).map_or_else(
+        || posture.mode.hint().to_owned(),
+        |text| text.split_whitespace().collect::<Vec<_>>().join(" "),
+    );
+    let end = if advice.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    Some(format!("{lead} ({}): {advice}{end}", posture.reason))
 }
 
 fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
@@ -784,6 +797,15 @@ mod tests {
     }
 
     #[test]
+    fn a_free_leader_without_quota_has_no_need_to_conserve() {
+        let mut local = account("local", vec![], true);
+        local.free = true;
+        let posture = assess(&setup(vec![local]), &Rules::default(), now());
+        assert_eq!(posture.mode, Mode::Balanced);
+        assert_eq!(posture.reason, "your account is free");
+    }
+
+    #[test]
     fn a_zero_share_blocks_calls_and_posture_without_a_reading() {
         let room = tempfile::tempdir().unwrap();
         let dir = room.path();
@@ -832,6 +854,12 @@ mod tests {
         assert_eq!(quiet.remind_minutes, 0);
         assert_eq!(reminder(&tight, old, &quiet, now()), None);
         assert!(reminder(&tight, changed, &quiet, now()).is_some());
+        quiet.apply("[posture]\nconserve = \"Dispatch long jobs.\\nDo quick checks.\"\n");
+        let line = reminder(&tight, changed, &quiet, now()).unwrap();
+        assert!(
+            line.ends_with("Dispatch long jobs. Do quick checks."),
+            "{line}"
+        );
     }
 
     #[test]
