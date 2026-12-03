@@ -416,11 +416,16 @@ fn leader_line(
                 part.push_str(&format!(" {}", per_hour(rate)));
                 let limit = leader.quota.limits.for_window(window);
                 let cap = limit.map_or(100.0, |limit| f64::from(limit.cap));
-                let reach = (rate > 0.0).then(|| (cap - f64::from(used)).max(0.0) / rate);
-                if let Some(reach) = reach.filter(|reach| resets.is_none_or(|reset| *reach < reset))
-                {
-                    let what = if limit.is_some() { "share" } else { "cap" };
-                    part.push_str(&format!(", {what} in {}", span(reach)));
+                let what = if limit.is_some() { "share" } else { "cap" };
+                if f64::from(used) >= cap {
+                    part.push_str(&format!(", {what} already reached"));
+                } else {
+                    let reach = (rate > 0.0).then(|| (cap - f64::from(used)) / rate);
+                    if let Some(reach) =
+                        reach.filter(|reach| resets.is_none_or(|reset| *reach < reset))
+                    {
+                        part.push_str(&format!(", {what} in {}", span(reach)));
+                    }
                 }
             }
             None => part.push_str(" (no rate yet)"),
@@ -906,6 +911,22 @@ mod tests {
         assert!(text.contains("session length not given."), "{text}");
         assert!(!text.contains("one-line reason"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    #[test]
+    fn says_the_cap_is_already_reached_instead_of_reaching_it_in_a_minute() {
+        let mut setup = leader_setup(vec![]);
+        setup.accounts[0].quota.windows[0].used = Reading::Exact(100.0);
+        let costs = vec![entry("codex", "a", 100_000, 60.0, 10)];
+        let ask = Ask {
+            session_hours: None,
+            reasoned: true,
+        };
+        let text = estimate(&setup, &costs, [], "t", ask, now());
+        assert!(text.contains("5h 100%"), "{text}");
+        assert!(text.contains("cap already reached"), "{text}");
+        assert!(!text.contains("5h 100% +72%/h, cap in"), "{text}");
+        assert!(!text.contains("cap in 1 min"), "{text}");
     }
 
     #[test]
