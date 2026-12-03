@@ -94,7 +94,6 @@ pub struct Turn {
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
     pub(crate) warning: Option<String>,
-    pub(crate) token_warning: Option<String>,
     pub(crate) cost_note: Option<String>,
 }
 
@@ -121,13 +120,8 @@ impl Turn {
         if let Some(warning) = &self.warning {
             result["warning"] = warning.as_str().into();
         }
-        let warnings = self
-            .warning
-            .iter()
-            .chain(&self.token_warning)
-            .collect::<Vec<_>>();
-        if !warnings.is_empty() {
-            result["warnings"] = json!(warnings);
+        if let Some(warning) = &self.warning {
+            result["warnings"] = json!([warning]);
         }
         result
     }
@@ -664,8 +658,14 @@ pub(crate) fn call(
     } else {
         session.measured
     };
-    if let Ok(turn) = &mut result {
-        turn.token_warning = role.usage_warning(turn.usage);
+    // Passing the role's soft token threshold is normal for a large job that works; it is
+    // only worth saying when the job also failed. Past the hard cap the violation says it.
+    if let Some(measurement) = &measurement
+        && role.check_usage(measurement.usage).is_ok()
+        && let Some(warning) = role.usage_warning(measurement.usage)
+        && let Err(error) = result
+    {
+        result = Err(error.context(warning));
     }
     let session_id = result
         .as_ref()
@@ -773,7 +773,6 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         metrics: CallMetrics::default(),
         session_totals: None,
         warning: None,
-        token_warning: None,
         cost_note: None,
     })
 }

@@ -70,7 +70,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # chairs = false
 # max_time = "60m"
 # max_effort = "max"
-# max_tokens = 300000  # warning threshold, in new input + output + a tenth of cache reads
+# max_tokens = 300000  # warning threshold shown when a job fails, in new input + output + a tenth of cache reads
 # hard_max_tokens = 3000000
 # [roles.junior]
 # enabled = true

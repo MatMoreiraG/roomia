@@ -2930,7 +2930,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 }
 
 #[test]
-fn senior_token_warning_preserves_the_result_and_the_hard_cap_is_configurable() -> Result<()> {
+fn senior_token_warning_shows_only_on_failure_and_the_hard_cap_is_configurable() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -2939,6 +2939,12 @@ fn senior_token_warning_preserves_the_result_and_the_hard_cap_is_configurable() 
         &codex,
         r#"#!/bin/sh
 printf '%s\n' '{"type":"thread.started","thread_id":"big-job"}'
+case "$*" in
+*broken*)
+  printf '%s\n' '{"type":"model.request.completed","usage":{"input_tokens":400000,"output_tokens":1000}}'
+  printf '%s\n' '{"type":"turn.failed","error":{"message":"stream ended"}}'
+  exit 1 ;;
+esac
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}'
 printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_tokens":1000}}'
 "#,
@@ -2956,11 +2962,18 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
         roomia_core::jobs::Jobs::new(&room).wait(id, Some(std::time::Duration::from_secs(5)))?;
     assert_eq!(result["text"], "finished");
     assert_eq!(result["account"], "codex");
+    // A large job that works gets no token warning.
+    assert!(result.get("warnings").is_none(), "{result}");
+    // A failed one names the threshold next to the failure.
+    let output = cli(&room, home)
+        .args(["call", "codex", "broken job"])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
     assert!(
-        result["warnings"][0]
-            .as_str()
-            .unwrap()
-            .contains("401000 > 300000")
+        stderr.contains("token warning threshold exceeded: 401000 > 300000")
+            && stderr.contains("stream ended"),
+        "{stderr}"
     );
 
     fs::write(
