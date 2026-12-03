@@ -257,16 +257,20 @@ fn length(window: &Window) -> Option<TimeDelta> {
 }
 
 fn load(quota: &Quota, window: &Window, now: DateTime<Utc>) -> Option<Load> {
-    let used = match window.used {
-        Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(_, value) => value,
-        Reading::Limited => 100.0,
-        Reading::Unknown => return None,
-    };
     let share = quota
         .limits
         .for_window(window)
-        .map_or(100.0, |limit| f32::from(limit.percent.max(1)));
-    let used = (100.0 * used / share).clamp(0.0, 100.0);
+        .map_or(100.0, |limit| f32::from(limit.percent));
+    let used = if share == 0.0 {
+        100.0
+    } else {
+        let used = match window.used {
+            Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(_, value) => value,
+            Reading::Limited => 100.0,
+            Reading::Unknown => return None,
+        };
+        (100.0 * used / share).clamp(0.0, 100.0)
+    };
     let until_reset = window
         .resets_at
         .map(|reset| reset - now)
@@ -435,7 +439,7 @@ pub fn reminder(
             format!("Posture now {mode}, was {}", before.name())
         }
         Some((_, at))
-            if rules.remind_minutes > 0 && now - at >= TimeDelta::minutes(rules.remind_minutes) =>
+            if rules.remind_minutes > 0 && (now - at).num_minutes() >= rules.remind_minutes =>
         {
             format!("Posture still {mode}")
         }
@@ -539,7 +543,7 @@ pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<U
             .filter_map(|window| window.read_at)
             .min();
         if let Some(read) = oldest
-            && now - read > TimeDelta::minutes(rules.stale_minutes)
+            && TimeDelta::try_minutes(rules.stale_minutes).is_some_and(|age| now - read > age)
         {
             let _ = write!(text, " (read {} ago)", duration(now - read));
         }
@@ -780,6 +784,23 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_share_blocks_calls_and_posture_without_a_reading() {
+        let room = tempfile::tempdir().unwrap();
+        let dir = room.path();
+        fs::write(dir.join("routing.toml"), "[claude.limits]\nfive_hour = 0").unwrap();
+        let settings = crate::route::Settings::load(dir).unwrap();
+        let limits = settings.account_limits(dir, "claude", "claude", None, &Default::default());
+        let mut lead = account("claude", vec![], true);
+        lead.quota = lead.quota.with_limits(limits.clone());
+        assert!(lead.quota.check_limits().is_err());
+        let mut agent = account("claude2", vec![], false);
+        agent.quota = agent.quota.with_limits(limits);
+        let posture = assess(&setup(vec![lead, agent]), &Rules::default(), now());
+        assert_eq!(posture.mode, Mode::Conserve);
+        assert_eq!(posture.avoid, ["claude2 (5h limit)"]);
+    }
+
+    #[test]
     fn reminds_on_a_change_or_after_a_while_in_one_line() {
         let rules = Rules::default();
         let tight = assess(
@@ -811,6 +832,20 @@ mod tests {
         assert_eq!(quiet.remind_minutes, 0);
         assert_eq!(reminder(&tight, old, &quiet, now()), None);
         assert!(reminder(&tight, changed, &quiet, now()).is_some());
+    }
+
+    #[test]
+    fn accepts_large_posture_intervals_without_panicking() {
+        let mut rules = Rules::default();
+        rules.apply("[posture]\nstale_minutes = 9223372036854775807\nremind_minutes = 9223372036854775807\n");
+        let setup = setup(vec![leader(85.0, 40.0, TimeDelta::days(3))]);
+        let posture = assess(&setup, &rules, now());
+        let before = now() - TimeDelta::hours(1);
+        assert_eq!(
+            reminder(&posture, Some((posture.mode, before)), &rules, now()),
+            None
+        );
+        assert!(!briefing(&setup, &posture, &rules, now()).contains("(read "));
     }
 
     #[test]

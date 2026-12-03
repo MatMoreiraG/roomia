@@ -158,10 +158,11 @@ impl Limit {
     }
 
     pub fn reached(&self, reading: Reading) -> bool {
-        self.percent < 100
-            && reading
-                .minimum_used()
-                .is_some_and(|used| used >= f32::from(self.percent))
+        self.percent == 0
+            || self.percent < 100
+                && reading
+                    .minimum_used()
+                    .is_some_and(|used| used >= f32::from(self.percent))
     }
 
     pub fn share_used(&self, reading: Reading) -> Option<f32> {
