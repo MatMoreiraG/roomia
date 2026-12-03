@@ -279,6 +279,17 @@ const ON_FINISH: &str =
 
 /// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
 /// then the live briefing: the leader's posture from the room's setup and its own quota.
+/// A leader that calls the account it runs on pays about what doing the work costs and then
+/// waits, so the call must say why: a stronger model, work in parallel with its own, or reading
+/// that would fill its context.
+fn require_reason_for_own_account(own_agents: &[String], called: &str) -> Result<()> {
+    ensure!(
+        !own_agents.iter().any(|agent| agent == called),
+        "{called} is the account you run on. Add a reason: a stronger model is needed, the work runs in parallel with yours, or it would fill your context with reading you do not need."
+    );
+    Ok(())
+}
+
 fn instructions(room: &Room, connection: &Connection) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
@@ -783,6 +794,17 @@ fn call_tool(
                 )?;
             }
             let (ask, reason) = ask()?;
+            if reason.is_none()
+                && let Some(name) = name.filter(|name| *name != "auto")
+                && let Ok((setup, _)) =
+                    briefing::estimate_inputs(room, connection.client().as_deref())
+            {
+                let own = setup
+                    .leader()
+                    .map(|leader| leader.agents.as_slice())
+                    .unwrap_or_default();
+                require_reason_for_own_account(own, name)?;
+            }
             let trusted = connection.ensure_trust(room, write)?;
             let estimate_inputs = if matches!(
                 continuation,
@@ -1146,6 +1168,15 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calling_the_leaders_own_account_needs_a_reason() {
+        let own = vec!["claude2".to_owned()];
+        let error = super::require_reason_for_own_account(&own, "claude2").unwrap_err();
+        assert!(error.to_string().contains("Add a reason"));
+        assert!(super::require_reason_for_own_account(&own, "copilot").is_ok());
+        assert!(super::require_reason_for_own_account(&[], "claude2").is_ok());
+    }
+
     use super::*;
     use roomia_core::quota::Window;
 
