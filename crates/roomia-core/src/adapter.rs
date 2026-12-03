@@ -696,7 +696,8 @@ fn run_call(
         .filter(|_| measured)
         .map(|quota| crate::action_cost::QuotaAttempt::start(adapter, &config, quota, Utc::now()));
     if let Some(attempt) = &quota_attempt {
-        jobs.record_quota_attempt(&job, attempt.clone())?;
+        // Bookkeeping only: a failed write must not fail the job.
+        let _ = jobs.record_quota_attempt(&job, attempt.clone());
     }
     let workspace_call = workspace
         .as_ref()
@@ -724,7 +725,7 @@ fn run_call(
     if let Some(mut attempt) = quota_attempt {
         let finished = Utc::now();
         attempt.finish(&read_quota(finished), finished);
-        jobs.record_quota_attempt(&job, attempt)?;
+        let _ = jobs.record_quota_attempt(&job, attempt);
     }
     if result
         .as_ref()

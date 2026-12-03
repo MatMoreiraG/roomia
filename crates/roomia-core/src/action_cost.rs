@@ -79,7 +79,7 @@ impl QuotaAttempt {
             && finished < reset.min(next_reset)
             && burn::same_period(Some(reset), Some(next_reset))
             && points.is_finite()
-            && points > 0.0)
+            && points >= 0.0)
             .then_some(points)
     }
 }
