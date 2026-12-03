@@ -1827,6 +1827,60 @@ fn briefs_the_leader_from_its_own_quota_on_connect() -> Result<()> {
     Ok(())
 }
 
+/// A leader whose CLI the room never routes (agy here, with only codex in `routing.toml`) is still
+/// found by `ROOMIA_LEADER` or `[posture] leader`, with no MCP client name, and its own adapter's
+/// quota reader gives its posture.
+#[test]
+fn names_a_leader_the_room_does_not_route_and_reads_its_quota() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(room.path().join("routing.toml"), "[codex]\nchairs = 1\n")?;
+    let cache = dir.path().join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join("agy-quota.json"),
+        json!({"reading": {
+            "remaining": 10.0,
+            "resets_at": Utc::now() + Duration::days(3),
+            "read_at": Utc::now(),
+        }})
+        .to_string(),
+    )?;
+    let briefing = |env: Option<&str>| -> Result<String> {
+        let mut command = cli(&room, dir.path());
+        command.arg("briefing");
+        if let Some(name) = env {
+            command.env("ROOMIA_LEADER", name);
+        }
+        let output = command.output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = briefing(Some("agy"))?;
+    assert!(text.contains("agy (leader): week 90%"), "{text}");
+    assert!(!text.contains("posture unknown"), "{text}");
+
+    // The explicit setting works the same way when the session sets nothing.
+    let text = briefing(None)?;
+    assert!(text.contains("posture unknown"), "{text}");
+    assert!(text.contains("Set ROOMIA_LEADER in this session"), "{text}");
+    fs::write(
+        room.path().join("room.toml"),
+        "[posture]\nleader = \"agy\"\n",
+    )?;
+    let text = briefing(None)?;
+    assert!(text.contains("agy (leader): week 90%"), "{text}");
+    // `ROOMIA_LEADER` (one session) wins over the setting (every session).
+    let text = briefing(Some("codex"))?;
+    assert!(text.contains("codex (leader)"), "{text}");
+    assert!(!text.contains("agy (leader)"), "{text}");
+    Ok(())
+}
+
 #[test]
 fn reminds_the_leader_of_its_posture_only_when_it_has_not_seen_it() -> Result<()> {
     let dir = fixture_dir()?;

@@ -88,7 +88,7 @@ agent. A call waits in the queue if the room is full or its agent is busy.
 When the chair fills again, use the job ID to retrieve the earlier result. `roomia jobs --json` gives
 scripts the job ID and the chair number. The status line shows the agent's icon with `#3`, `#3F`, `#3X`,
 or `Q` for a queued call; a failed call shows its run time and how long ago it failed, as in `41s (5s)`.
-Jobs of another room carry its project name, as in `claude-chat#1`.
+Jobs of another room carry its project name, as in `webshop#1`.
 
 Headless calls lock the workspace across rooms. Senior roles share the lock by default, other roles take it
 exclusively, and shared calls can report overlapping changes. `roomia open` prints a command to resume a session
