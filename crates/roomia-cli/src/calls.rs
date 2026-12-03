@@ -231,7 +231,8 @@ pub fn call(
     let checked = !auto
         && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy));
     // Only Claude and Codex report a 5 h window to measure the estimate against.
-    let quota_warnings = if checked || matches!(agents[0].adapter, Agent::Claude | Agent::Codex) {
+    let mut quota_warnings = if checked || matches!(agents[0].adapter, Agent::Claude | Agent::Codex)
+    {
         let quota = agents[0].quota(room.path(), &settings, &Budgets::load()?);
         if checked {
             quota.check_limits()?;
@@ -277,6 +278,17 @@ pub fn call(
         });
     }
     let first = attempts.first().context("no agent to call")?;
+    if options.mcp {
+        background |= policy.max_block.is_some_and(|limit| total > limit);
+        // A blocking call would only show the quota warning once the work is done; start it in
+        // the background so the leader reads the warning first and can cancel the job.
+        background |= !quota_warnings.is_empty();
+    } else if !background {
+        // The CLI prints the warning before a blocking call starts, not after it ends.
+        for warning in quota_warnings.drain(..) {
+            eprintln!("Warning: {warning}");
+        }
+    }
     let warning = policy
         .account_failover
         .then_some(FAILOVER_WARNING.to_owned())
@@ -285,9 +297,6 @@ pub fn call(
         .chain(quota_warnings)
         .collect::<Vec<_>>()
         .join(" ");
-    if options.mcp {
-        background |= policy.max_block.is_some_and(|limit| total > limit);
-    }
     let result = if background {
         let plan = json!({
             "attempts": attempts.iter().map(Attempt::to_json).collect::<Vec<_>>(),

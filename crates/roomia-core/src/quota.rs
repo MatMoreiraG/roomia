@@ -82,7 +82,8 @@ impl Quota {
             && window.used != Reading::Unknown
         {
             warnings.push(format!(
-                "{}: the 5 h quota reading is {} old; check roomia quota before a long job.",
+                "{}: the 5 h quota reading is {} old and misses any use since; a short call to this \
+                 account refreshes it before a long job.",
                 self.agent,
                 window.age(now).trim_end_matches(" ago")
             ));
