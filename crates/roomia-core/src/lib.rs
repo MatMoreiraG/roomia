@@ -24,6 +24,34 @@ pub mod worker;
 pub mod workspace;
 mod workspace_diff;
 
+/// The first of `candidates` that the sandbox leaves visible: it masks /tmp, and /var/tmp in
+/// native mode.
+#[cfg(test)]
+fn sandbox_visible(
+    candidates: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    candidates.into_iter().find_map(|path| {
+        let path = path.canonicalize().ok()?;
+        (!path.starts_with("/tmp") && !path.starts_with("/var/tmp")).then_some(path)
+    })
+}
+
+/// A temporary directory that sandboxed test commands can see, wherever the checkout lives.
+#[cfg(test)]
+fn sandbox_fixture_dir() -> std::io::Result<tempfile::TempDir> {
+    let base = sandbox_visible(
+        std::iter::once(env!("CARGO_MANIFEST_DIR").into())
+            .chain(std::env::var_os("HOME").map(Into::into)),
+    )
+    .ok_or_else(|| {
+        std::io::Error::other(
+            "sandbox fixtures need a directory outside /tmp and /var/tmp, which the sandbox \
+             masks, but both the checkout and HOME are inside them",
+        )
+    })?;
+    tempfile::tempdir_in(base)
+}
+
 /// Run real Git against the fixture without user configuration or discovery above its temp root.
 #[cfg(test)]
 fn test_git(workspace: &std::path::Path) -> std::process::Command {
@@ -38,4 +66,21 @@ fn test_git(workspace: &std::path::Path) -> std::process::Command {
         )
         .current_dir(workspace);
     git
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sandbox_fixtures_skip_masked_candidates() -> std::io::Result<()> {
+        let masked = tempfile::tempdir_in("/tmp")?;
+        let visible = super::sandbox_fixture_dir()?;
+        let path = visible.path().canonicalize()?;
+        assert!(!path.starts_with("/tmp") && !path.starts_with("/var/tmp"));
+        assert_eq!(
+            super::sandbox_visible([masked.path().into(), "/var/tmp".into(), path.clone()]),
+            Some(path)
+        );
+        assert_eq!(super::sandbox_visible([masked.path().into()]), None);
+        Ok(())
+    }
 }
