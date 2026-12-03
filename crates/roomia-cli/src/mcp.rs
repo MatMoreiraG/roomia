@@ -11,6 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use roomia_core::{
+    action_cost,
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     jobs::{JobPolls, Jobs},
@@ -426,35 +427,6 @@ fn tools(room: &Room) -> Vec<Value> {
     ]
 }
 
-/// The cost estimate for a call, made before it starts: "do it yourself" against the agent named,
-/// or the one auto routing picks. None when continuing a job or when routing fails (the call
-/// reports that itself).
-fn call_estimate(
-    room: &Room,
-    connection: &Connection,
-    name: Option<&str>,
-    continues_job: bool,
-    task: &str,
-    route: impl FnOnce() -> Result<(Option<Tier>, Option<String>)>,
-) -> Option<String> {
-    if continues_job {
-        return None;
-    }
-    let agent = match name.filter(|name| *name != "auto") {
-        Some(name) => name.to_owned(),
-        None => {
-            let (tier, kind) = route().ok()?;
-            let tier =
-                tier.or_else(|| kind.is_none().then(|| roomia_core::route::infer_tier(task)));
-            let settings = Settings::load(room.path()).ok()?;
-            route_task(room, task, tier, kind.as_deref(), &settings)
-                .ok()?
-                .agent
-        }
-    };
-    briefing::estimate(room, connection.client().as_deref(), &[&agent], task).ok()
-}
-
 fn call_tool(
     room: &Room,
     params: &Value,
@@ -592,21 +564,21 @@ fn call_tool(
                 }
             }
             let trusted = connection.ensure_trust(room, write)?;
-            let cost_estimate = call_estimate(
-                room,
-                connection,
-                name,
-                matches!(
-                    continuation,
-                    Some(roomia_core::call_policy::Continue::Job(_))
-                ),
-                string("task")?,
-                || Ok((tier()?, kind()?)),
-            );
+            let estimate_inputs = if matches!(
+                continuation,
+                Some(roomia_core::call_policy::Continue::Job(_))
+            ) {
+                None
+            } else {
+                briefing::estimate_inputs(room, connection.client().as_deref())
+                    .ok()
+                    .map(|(setup, costs)| (setup, costs, Utc::now()))
+            };
+            let task = string("task")?;
             let result = calls::call(
                 room,
                 name.unwrap_or("auto"),
-                string("task")?,
+                task,
                 calls::Options {
                     model,
                     role,
@@ -622,8 +594,11 @@ fn call_tool(
                 |question| Ok(connection.ask(question, write)),
             );
             let result = result.map(|mut result| {
-                if let Some(estimate) = cost_estimate {
-                    result["cost_estimate"] = estimate.into();
+                if let Some((setup, costs, now)) = estimate_inputs
+                    && let Some(agent) = result["agent"].as_str()
+                {
+                    result["cost_estimate"] =
+                        action_cost::estimate(&setup, &costs, &[agent], task, now).into();
                 }
                 result
             });
