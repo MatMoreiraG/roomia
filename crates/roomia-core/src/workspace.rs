@@ -108,6 +108,7 @@ impl Worktree {
     }
 
     pub(crate) fn report(&self, before: &WorkspaceDiff) -> Result<Report> {
+        self.verify_admin()?;
         let changes = before
             .changes(&self.snapshot()?, &self.path)
             .context("could not compare changes in the job worktree")?;
@@ -161,7 +162,37 @@ impl Worktree {
         )
     }
 
+    /// The job can write its own admin directory. Roomia runs Git there outside the
+    /// sandbox, so refuse when the job redirected it or planted per-worktree config
+    /// (filters, hooks, fsmonitor) that Git would execute.
+    fn verify_admin(&self) -> Result<()> {
+        let common = fs::read_to_string(self.git_dir.join("commondir"))
+            .context("the job worktree lost its commondir file")?;
+        ensure!(
+            self.git_dir.join(common.trim()).canonicalize()? == self.common_git_dir,
+            "the job changed the common Git directory of its worktree"
+        );
+        let back = fs::read_to_string(self.git_dir.join("gitdir"))
+            .context("the job worktree lost its gitdir file")?;
+        ensure!(
+            Path::new(back.trim()) == self.path.join(".git"),
+            "the job changed where its worktree admin directory points"
+        );
+        let link = fs::read_to_string(self.path.join(".git"))
+            .context("the job worktree lost its .git file")?;
+        ensure!(
+            link.trim().strip_prefix("gitdir:").map(str::trim) == self.git_dir.to_str(),
+            "the job changed the .git file of its worktree"
+        );
+        ensure!(
+            !self.git_dir.join("config.worktree").try_exists()?,
+            "the job added per-worktree Git configuration"
+        );
+        Ok(())
+    }
+
     fn integrate(&self, room: &Room, id: &str) -> Result<()> {
+        self.verify_admin()?;
         let branch = format!("refs/heads/{}", self.branch);
         ensure!(
             git_text(&self.path, &["symbolic-ref", "HEAD"])? == branch,
@@ -931,6 +962,66 @@ fn intersection(a: &Paths, b: &Paths) -> Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_a_worktree_whose_admin_directory_was_tampered_with() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().canonicalize()?.join("project");
+        fs::create_dir(&project)?;
+        let run = |cwd: &Path, args: &[&str]| -> Result<()> {
+            let out = git_command(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+        run(&project, &["init", "-q", "-b", "main"])?;
+        run(&project, &["commit", "-q", "--allow-empty", "-m", "base"])?;
+        let path = dir.path().canonicalize()?.join("wt");
+        run(
+            &project,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "roomia/x/work",
+                path.to_str().unwrap(),
+            ],
+        )?;
+        let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
+        let tree = Worktree {
+            path: path.clone(),
+            git_dir: git_dir.clone(),
+            common_git_dir: project.join(".git").canonicalize()?,
+            project,
+            target: "refs/heads/main".into(),
+            branch: "roomia/x/work".into(),
+            base: String::new(),
+        };
+        tree.verify_admin()?;
+
+        fs::write(
+            git_dir.join("config.worktree"),
+            "[filter \"x\"]\n\tclean = true\n",
+        )?;
+        assert!(
+            tree.verify_admin()
+                .unwrap_err()
+                .to_string()
+                .contains("per-worktree")
+        );
+        fs::remove_file(git_dir.join("config.worktree"))?;
+
+        fs::write(git_dir.join("commondir"), "/elsewhere\n")?;
+        assert!(tree.verify_admin().is_err());
+        Ok(())
+    }
 
     #[test]
     fn reaps_dead_writers_with_or_without_a_birth_time() -> Result<()> {
