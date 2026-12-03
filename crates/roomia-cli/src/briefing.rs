@@ -12,16 +12,26 @@ use roomia_core::{
     route::Settings,
 };
 
-use crate::instances;
+use crate::{account, instances};
+
+/// The account a leader session asks for by name: `ROOMIA_LEADER` (set by `roomia lead`) first,
+/// then `[posture] leader`.
+fn named_leader(rules: &Rules) -> Option<String> {
+    env::var(instances::LEADER_VAR)
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| rules.leader.clone())
+}
 
 /// Installed accounts, plus the leader's own even when the room never calls it. `client` is the
-/// MCP client name, which tells the leader's adapter; its config dir comes from the environment
-/// the client started roomia with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+/// MCP client name, which tells the leader's adapter; its account comes from the session the
+/// client started roomia in (`instances::session_account`), so a leader running from its own
+/// interactive config dir is still recognised as that account and not listed again as an agent.
 fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
     let settings = Settings::load(room.path())?;
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load()?;
-    let named = rules.leader.as_deref().and_then(|name| {
+    let named = named_leader(rules).and_then(|name| {
         instances
             .iter()
             .find(|instance| instance.name == name || instance.account_name() == name)
@@ -29,9 +39,13 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
     let adapter = named
         .map(|instance| instance.adapter.name())
         .or_else(|| client.and_then(posture::leader_adapter));
+    let session = named
+        .is_none()
+        .then(|| adapter.map(instances::session_account))
+        .flatten();
     let leader_key = named
         .map(instances::Instance::quota_key)
-        .or_else(|| adapter.map(|adapter| (adapter, quota::session_dir(adapter))));
+        .or_else(|| adapter.map(|adapter| (adapter, session.clone().and_then(|(_, dir)| dir))));
     let mut accounts = Vec::<(Account, _)>::new();
     for instance in &instances {
         let key = instance.quota_key();
@@ -51,12 +65,16 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         }
         let quota = instance.quota(room.path(), &settings, &budgets);
         let free = free || is_free_plan(&quota, instance.adapter.name());
+        let primary = instance.dir.is_none()
+            && quota::primary_dir(instance.adapter.name()).is_some()
+            && account::preference(instance.adapter.name()).len() > 1;
         accounts.push((
             Account {
                 quota,
                 agents: vec![instance.name.clone()],
                 free,
                 leader,
+                primary,
             },
             key,
         ));
@@ -78,10 +96,18 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
                 error: None,
             },
         };
-        quota.agent = dir
-            .as_deref()
-            .and_then(|dir| instances::registered_name(adapter, dir))
-            .unwrap_or_else(|| adapter.to_owned());
+        // Not an account roomia knows: name it by its directory so it is not mistaken for the
+        // primary.
+        quota.agent = session
+            .and_then(|(name, _)| name)
+            .or_else(|| {
+                dir.as_deref()
+                    .and_then(|dir| instances::registered_name(adapter, dir))
+            })
+            .unwrap_or_else(|| match dir.as_deref() {
+                Some(dir) => format!("{adapter} ({})", dir.display()),
+                None => adapter.to_owned(),
+            });
         accounts.insert(
             0,
             Account {
@@ -89,6 +115,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
                 quota,
                 free: false,
                 leader: true,
+                primary: false,
             },
         );
     }

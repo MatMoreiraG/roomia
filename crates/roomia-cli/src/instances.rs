@@ -155,7 +155,8 @@ impl Instance {
                     account.name
                 );
             }
-            config.hidden_account_dirs.push(account.dir);
+            // Aliases and `~/.SERVICE-NAME` hold logins too.
+            config.hidden_account_dirs.extend(account.session_dirs());
         }
         Ok(())
     }
@@ -174,6 +175,8 @@ impl Instance {
                     .context("login needs an isolated config_dir")?,
                 auth: "login".into(),
                 scoped: false,
+                aliases: Vec::new(),
+                order: None,
             },
             yes,
         )
@@ -233,13 +236,52 @@ impl Instance {
     }
 }
 
+/// The registered account a config directory signs in to: its own directory, an alias or the
+/// conventional `~/.SERVICE-NAME`.
 pub fn registered_name(adapter: &str, dir: &Path) -> Option<String> {
-    account::all()
-        .into_iter()
-        .find(|account| {
-            account.service == adapter && account.dir.canonicalize().as_deref().ok() == Some(dir)
-        })
-        .map(|account| account.name)
+    account::owner(adapter, dir).map(|account| account.name)
+}
+
+/// Set by `roomia lead`: the account the leader session runs on.
+pub const LEADER_VAR: &str = "ROOMIA_LEADER";
+
+/// The account the session that started roomia (the leader's MCP client or status line) runs on,
+/// as the account name and the directory that keys its quota. `ROOMIA_LEADER` decides when it
+/// names an account of `adapter`; otherwise the session's config dir is matched against the
+/// primary, each account's directory, its aliases and `~/.SERVICE-NAME`. Credentials are never
+/// read. An unknown directory gives no name and the directory itself.
+pub fn session_account(adapter: &str) -> (Option<String>, Option<PathBuf>) {
+    if let Ok(name) = std::env::var(LEADER_VAR) {
+        if name == adapter {
+            return (Some(name), quota::primary_dir(adapter));
+        }
+        if let Ok(Some(account)) = account::find(&name)
+            && account.service == adapter
+        {
+            return (Some(name), quota::account_dir(adapter, Some(&account.dir)));
+        }
+    }
+    let Some(dir) = quota::session_dir(adapter) else {
+        return (None, None);
+    };
+    if Some(&dir) == quota::primary_dir(adapter).as_ref() {
+        return (Some(adapter.to_owned()), Some(dir));
+    }
+    match account::owner(adapter, &dir) {
+        Some(account) => (
+            Some(account.name),
+            quota::account_dir(adapter, Some(&account.dir)),
+        ),
+        None => (None, Some(dir)),
+    }
+}
+
+/// Place of the instance's account in the user's preference for its service (primary first).
+pub fn preference_rank(instance: &Instance) -> usize {
+    account::preference(instance.adapter.name())
+        .iter()
+        .position(|name| name == instance.account_name())
+        .unwrap_or(usize::MAX)
 }
 
 // Keep the established order for built-in agents in CLI and MCP output.

@@ -764,6 +764,9 @@ pub struct Candidate {
     /// Copilot only: the surplus is kept, so it ranks last.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub demoted: bool,
+    /// Adapter and place in the input, the user's account preference among equals.
+    #[serde(skip)]
+    pub preference: (String, usize),
 }
 
 /// A long, written-out task: the only kind worth spending Copilot credits on.
@@ -804,6 +807,8 @@ pub struct Decision {
     pub ranked: Vec<Candidate>,
 }
 
+/// Rank the eligible agents. `quotas` come in the user's preference order: among otherwise equal
+/// accounts of one service, the earlier one (the primary first) wins.
 pub fn route(
     task: &str,
     tier: Option<Tier>,
@@ -823,7 +828,8 @@ pub fn route(
     let mut limited = Vec::new();
     let mut ranked: Vec<_> = quotas
         .iter()
-        .filter_map(|quota| {
+        .enumerate()
+        .filter_map(|(position, quota)| {
             let strength = settings.0.get(&quota.agent)?;
             if !strength.enabled
                 || tier_filter.is_some_and(|tier| !strength.tiers.contains(&tier))
@@ -886,6 +892,7 @@ pub fn route(
                 pace_credits_per_day: pace,
                 preferred,
                 demoted: pace.is_some() && !preferred,
+                preference: (strength.adapter.clone(), position),
             })
         })
         .collect();
@@ -905,7 +912,7 @@ pub fn route(
             .cmp(&class(b))
             .then_with(|| b.weight.cmp(&a.weight))
             .then_with(|| score(b).total_cmp(&score(a)))
-            .then_with(|| a.agent.cmp(&b.agent))
+            .then_with(|| a.preference.cmp(&b.preference))
     });
     let Some(chosen) = ranked.first() else {
         if let Some(error) = limited.into_iter().next() {
@@ -1265,6 +1272,40 @@ effort = "max"
             "{error}"
         );
         assert!(Settings::parse("[codex]\npace_credits = 1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_preferred_account_wins_among_equals() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings = Settings::parse(&format!(
+            "[claude]\n[claude2]\nadapter = 'claude'\nconfig_dir = '{}'\n[codex]\nweight = 0",
+            dir.path().display()
+        ))?;
+        let now = DateTime::from_timestamp_secs(0).unwrap();
+        let quota = |agent: &str| Quota {
+            agent: agent.into(),
+            windows: Vec::new(),
+            limits: Limits::default(),
+            plan: None,
+            error: None,
+        };
+        let pick = |order: &[&str]| {
+            let quotas: Vec<_> = order.iter().map(|agent| quota(agent)).collect();
+            route(
+                "Design a cache",
+                Some(Tier::Senior),
+                None,
+                &quotas,
+                &settings,
+                now,
+                || true,
+            )
+            .map(|decision| decision.agent)
+        };
+        // The input order is the user's preference (primary first); it only breaks ties.
+        assert_eq!(pick(&["claude", "claude2"])?, "claude");
+        assert_eq!(pick(&["claude2", "claude"])?, "claude2");
         Ok(())
     }
 
