@@ -82,7 +82,7 @@ the provider CLI with the selected directory in its child environment. OpenCode 
 directory use separate XDG config, data, state and cache directories. In `hide-secrets` mode, Roomia
 masks other instance directories and mounts the selected provider's state for the call.
 
-Codex quota and usage fallback read rollouts under the selected directory. Claude's stream events and
+Codex quota and usage fallback read rollouts under the selected directory. When a Codex run fails, roomia reads its rollout (the session file, never `auth.json`) for the provider error in `task_complete.error` (or an `error` event), such as a safety refusal that `codex exec` does not print, and puts it with the tokens used in the failure message; the cost log gets the same token counts. Claude's stream events and
 status line readings use a cache keyed by the canonical config directory. Legacy room readings apply
 to the default Claude login. `roomia quota` and MCP `quota` show one reading per account, including
 the agent names that share it. Automatic routing ranks eligible instances independently. MCP automatic
