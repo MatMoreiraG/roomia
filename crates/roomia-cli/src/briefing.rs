@@ -17,7 +17,7 @@ use crate::instances;
 /// Installed accounts, plus the leader's own even when the room never calls it. `client` is the
 /// MCP client name, which tells the leader's adapter; its config dir comes from the environment
 /// the client started roomia with (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
-pub fn setup(room: &Room, client: Option<&str>, rules: &Rules) -> Result<Setup> {
+fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
     let settings = Settings::load(room.path())?;
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load()?;
@@ -32,19 +32,21 @@ pub fn setup(room: &Room, client: Option<&str>, rules: &Rules) -> Result<Setup> 
     let leader_key = named
         .map(instances::Instance::quota_key)
         .or_else(|| adapter.map(|adapter| (adapter, quota::account_dir(adapter, None))));
-    let mut accounts = Vec::<(Account, bool, _)>::new();
+    let mut accounts = Vec::<(Account, _)>::new();
     for instance in &instances {
         let key = instance.quota_key();
+        let leader = Some(&key) == leader_key.as_ref();
+        if !leader && (leader_only || !instance.installed(room)) {
+            continue;
+        }
         let free = posture::is_free(
             instance.adapter.name(),
             None,
             settings.model(&instance.name),
         );
-        let installed = instance.installed(room);
-        if let Some((account, seen, _)) = accounts.iter_mut().find(|(_, _, other)| *other == key) {
+        if let Some((account, _)) = accounts.iter_mut().find(|(_, other)| *other == key) {
             account.agents.push(instance.name.clone());
             account.free &= free || is_free_plan(&account.quota, instance.adapter.name());
-            *seen |= installed;
             continue;
         }
         let quota = instance.quota(room.path(), &settings, &budgets);
@@ -54,17 +56,12 @@ pub fn setup(room: &Room, client: Option<&str>, rules: &Rules) -> Result<Setup> 
                 quota,
                 agents: vec![instance.name.clone()],
                 free,
-                leader: Some(&key) == leader_key.as_ref(),
+                leader,
             },
-            installed,
             key,
         ));
     }
-    let mut accounts: Vec<_> = accounts
-        .into_iter()
-        .filter(|(account, installed, _)| account.leader || *installed)
-        .map(|(account, _, _)| account)
-        .collect();
+    let mut accounts: Vec<_> = accounts.into_iter().map(|(account, _)| account).collect();
     if !accounts.iter().any(|account| account.leader)
         && let Some((adapter, dir)) = leader_key
         && let Some(home) = env::var_os("HOME").map(PathBuf::from)
@@ -122,14 +119,14 @@ pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) 
 pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<CostEntry>)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    Ok((setup(room, client, &rules)?, room.cost_history()?))
+    Ok((setup(room, client, &rules, false)?, room.cost_history()?))
 }
 
 /// The leader's posture now and the rules behind it, without the briefing text.
 pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    let setup = setup(room, client, &rules)?;
+    let setup = setup(room, client, &rules, true)?;
     Ok((posture::assess(&setup, &rules, Utc::now()), rules))
 }
 
@@ -137,7 +134,7 @@ pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
 pub fn brief(room: &Room, client: Option<&str>) -> Result<(Posture, String)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    let setup = setup(room, client, &rules)?;
+    let setup = setup(room, client, &rules, false)?;
     let now = Utc::now();
     let posture = posture::assess(&setup, &rules, now);
     let text = posture::briefing(&setup, &posture, &rules, now);

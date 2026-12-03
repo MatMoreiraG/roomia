@@ -39,6 +39,7 @@ const DEFAULT_MINUTES: usize = 20;
 
 #[derive(Default)]
 struct Connection {
+    called_agent: bool,
     polls: Mutex<JobPolls>,
     elicitation: Elicitation,
     asked_trust: Mutex<bool>,
@@ -47,6 +48,8 @@ struct Connection {
     client: Mutex<Option<String>>,
     /// The posture the leader last saw on this connection, and when.
     shown: Mutex<Option<(Mode, DateTime<Utc>)>>,
+    /// Keep posture updates in the same order as their replies on the wire.
+    replies: Mutex<()>,
     /// Set by initialize: only a client that connected properly leads and gets reminders.
     initialized: AtomicBool,
 }
@@ -60,11 +63,17 @@ impl Connection {
         *self.shown.lock().unwrap() = Some((mode, Utc::now()));
     }
 
+    fn brief(&self, room: &Room) -> Option<String> {
+        let (posture, text) = briefing::brief(room, self.client().as_deref()).ok()?;
+        self.shown(posture.mode);
+        Some(text)
+    }
+
     /// One line on the leader's posture for a tool reply, when it changed since the leader last
     /// saw it or has not been shown for a while. Called agents do not lead and get none, nor does
     /// a raw client that never initialized.
     fn reminder(&self, room: &Room) -> Option<String> {
-        if env::var_os("ROOMIA_ROLE").is_some() || !self.initialized.load(Ordering::Relaxed) {
+        if self.called_agent || !self.initialized.load(Ordering::Relaxed) {
             return None;
         }
         let (posture, rules) = briefing::posture(room, self.client().as_deref()).ok()?;
@@ -76,7 +85,7 @@ impl Connection {
     }
 
     fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {
-        if env::var_os("ROOMIA_ROLE").is_some() {
+        if self.called_agent {
             return None;
         }
         self.elicitation.ask(message, write)
@@ -101,7 +110,10 @@ impl Connection {
 
 pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) -> Result<()> {
     let mut line = Vec::new();
-    let connection = Connection::default();
+    let connection = Connection {
+        called_agent: env::var_os("ROOMIA_ROLE").is_some(),
+        ..Connection::default()
+    };
     let writer = Mutex::new(Ok(output));
     let write = |response: Option<Value>| {
         if let Some(response) = response {
@@ -120,7 +132,7 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
                     Ok(request) if request["method"] == "tools/call" => {
                         let write = &write;
                         let connection = &connection;
-                        scope.spawn(move || write(dispatch(room, request, connection, write)));
+                        scope.spawn(move || dispatch(room, request, connection, write));
                     }
                     Ok(reply)
                         if reply.get("method").is_none()
@@ -128,7 +140,7 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
                     {
                         connection.elicitation.response(reply);
                     }
-                    Ok(request) => write(dispatch(room, request, &connection, &write)),
+                    Ok(request) => dispatch(room, request, &connection, &write),
                     Err(_) => write(Some(rpc_error(&Value::Null, -32700, "Parse error"))),
                 }
                 line.clear();
@@ -153,23 +165,24 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn dispatch(
-    room: &Room,
-    request: Value,
-    connection: &Connection,
-    write: &impl Fn(Option<Value>),
-) -> Option<Value> {
+fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl Fn(Option<Value>)) {
     let method = request["method"].as_str();
     let id = request.get("id");
     if request["jsonrpc"] != "2.0"
         || method.is_none()
         || id.is_some_and(|id| !(id.is_string() || id.is_number() || id.is_null()))
     {
-        return Some(rpc_error(&Value::Null, -32600, "Invalid Request"));
+        write(Some(rpc_error(&Value::Null, -32600, "Invalid Request")));
+        return;
     }
-    let id = id?;
+    let (Some(id), Some(method)) = (id, method) else {
+        return;
+    };
     let params = &request["params"];
-    let result = match method? {
+    // Tools can run concurrently and request elicitation before they are ready to reply.
+    let tool_reply = (method == "tools/call").then(|| call_tool(room, params, connection, write));
+    let _replies = connection.replies.lock().unwrap();
+    let result = match method {
         "initialize" => {
             let requested = params["protocolVersion"].as_str();
             let version = requested
@@ -186,26 +199,33 @@ fn dispatch(
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
         }
-        "notifications/initialized" => return None,
+        "notifications/initialized" => return,
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools(room)}),
         "prompts/list" => json!({"prompts": prompts()}),
         "prompts/get" => match prompt(room, params, connection) {
             Ok(result) => result,
-            Err(message) => return Some(rpc_error(id, -32602, &message)),
+            Err(message) => return write(Some(rpc_error(id, -32602, &message))),
         },
         "tools/call" => {
-            let reply = call_tool(room, params, connection, write);
-            // room_status carries the whole briefing already.
-            let reminder = (params["name"] != "room_status")
-                .then(|| connection.reminder(room))
-                .flatten();
+            let mut reply = tool_reply.expect("tool ran before locking replies");
+            let reminder = if params["name"] == "room_status" {
+                if let Ok(Value::Object(status)) = &mut reply {
+                    status.insert(
+                        "briefing".into(),
+                        connection.brief(room).unwrap_or_default().into(),
+                    );
+                }
+                None
+            } else {
+                connection.reminder(room)
+            };
             let (text, is_error) = reply_text(reply, reminder);
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
         }
-        _ => return Some(rpc_error(id, -32601, "Method not found")),
+        _ => return write(Some(rpc_error(id, -32601, "Method not found"))),
     };
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    write(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
 }
 
 const ON_FINISH: &str = "\nWhen a job finishes, done or failed, read it with job_result and tell the user what happened without waiting to be asked.";
@@ -221,10 +241,9 @@ fn instructions(room: &Room, connection: &Connection) -> String {
         INSTRUCTIONS.to_owned()
     };
     // A setup that cannot be read must not keep the leader from connecting.
-    if let Ok((posture, briefing)) = briefing::brief(room, connection.client().as_deref()) {
+    if let Some(briefing) = connection.brief(room) {
         text.push_str("\n\n");
         text.push_str(&briefing);
-        connection.shown(posture.mode);
     }
     text
 }
@@ -487,13 +506,7 @@ fn call_tool(
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
                 "jobs": Jobs::new(room).overview()?,
-                "quotas": quotas_json(room, &settings, &quota_agents)?,
-                "briefing": briefing::brief(room, connection.client().as_deref())
-                    .map(|(posture, text)| {
-                        connection.shown(posture.mode);
-                        text
-                    })
-                    .unwrap_or_default()
+                "quotas": quotas_json(room, &settings, &quota_agents)?
             }) else {
                 unreachable!()
             };
@@ -820,6 +833,77 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
 mod tests {
     use super::*;
     use roomia_core::quota::Window;
+
+    #[test]
+    fn posture_replies_are_written_in_the_order_they_are_assessed() -> Result<()> {
+        use std::{
+            fs,
+            sync::mpsc::{self, RecvTimeoutError},
+            time::Duration,
+        };
+
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let connection = Connection::default();
+        connection.initialized.store(true, Ordering::Relaxed);
+        let config = room.path().join("room.toml");
+        fs::write(&config, "[posture]\nmode = 'balanced'\n")?;
+        let request = |id| {
+            json!({"id": id, "jsonrpc": "2.0", "method": "tools/call", "params": {
+                "name": "job_status", "arguments": {}
+            }})
+        };
+        let (entered, waiting) = mpsc::channel();
+        let (release, gated) = mpsc::channel();
+        let (written, replies) = mpsc::channel();
+        thread::scope(|scope| -> Result<()> {
+            let first = written.clone();
+            let room = &room;
+            let connection = &connection;
+            scope.spawn(move || {
+                dispatch(room, request(1), connection, &|reply| {
+                    entered.send(()).unwrap();
+                    if gated.recv().is_ok() {
+                        first.send(reply.unwrap()).unwrap();
+                    }
+                });
+            });
+            let pending = (|| -> Result<_> {
+                waiting.recv_timeout(Duration::from_secs(5))?;
+                fs::write(&config, "[posture]\nmode = 'conserve'\n")?;
+                scope.spawn(move || {
+                    dispatch(room, request(2), connection, &|reply| {
+                        written.send(reply.unwrap()).unwrap();
+                    });
+                });
+                Ok(replies.recv_timeout(Duration::from_millis(100)))
+            })();
+            let _ = release.send(());
+            assert!(matches!(pending?, Err(RecvTimeoutError::Timeout)));
+            let first = replies.recv_timeout(Duration::from_secs(5))?;
+            let second = replies.recv_timeout(Duration::from_secs(5))?;
+            assert_eq!(first["id"], 1);
+            assert_eq!(second["id"], 2);
+            let content = |reply: Value| -> Result<Value> {
+                Ok(serde_json::from_str(
+                    reply["result"]["content"][0]["text"].as_str().unwrap(),
+                )?)
+            };
+            assert!(
+                content(first)?["posture"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Posture balanced")
+            );
+            assert!(
+                content(second)?["posture"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Posture now conserve, was balanced")
+            );
+            Ok(())
+        })
+    }
 
     #[test]
     fn the_posture_reminder_is_a_field_on_objects_and_a_last_line_elsewhere() {
