@@ -328,6 +328,19 @@ pub fn call(
         });
     }
     let first = attempts.first().context("no agent to call")?;
+    // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
+    // exists, so it never shows as a failed job. The backlog worker waits for the machine instead.
+    if !auto
+        && first.agent == Agent::Local
+        && !roomia_core::adapters::Local(first.config.clone()).available(room)
+    {
+        return Err(
+            anyhow::Error::new(roomia_core::adapters::local::LocalPowerUnavailable).context(
+                "local model unavailable now; no job was started. Queue the task with \
+                 `roomia backlog add --agent local` and the worker runs it once the machine allows",
+            ),
+        );
+    }
     if options.mcp {
         background |= policy.max_block.is_some_and(|limit| total > limit);
         // A blocking call would only show the quota warning once the work is done; start it in

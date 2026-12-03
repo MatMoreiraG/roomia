@@ -1,5 +1,6 @@
 use std::{
     collections::{HashSet, VecDeque},
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
@@ -27,6 +28,10 @@ use approvals::Approval;
 const POLL: Duration = Duration::from_secs(60);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
 const TIMESTAMP: &str = "%Y%m%dT%H%M%S%9fZ";
+/// How long a task waits for the local machine (power, lid, heat) before it fails.
+const LOCAL_WAIT_CAP: Duration = Duration::from_secs(24 * 3600);
+/// Checks that a documentation draft names only identifiers found in the Rust sources.
+pub const DOC_CHECK: &str = "scripts/check-doc.sh";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Task<'a> {
@@ -117,6 +122,60 @@ pub fn add(
     Ok(path)
 }
 
+/// The draft a documentation task writes for `module`, such as
+/// `crates/roomia-core/src/state.rs` -> `deliverables/docs/core-state.md`.
+pub fn doc_output(module: &str) -> Result<String> {
+    let path = Path::new(module);
+    ensure!(
+        path.is_relative()
+            && path.extension().is_some_and(|ext| ext == "rs")
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "module must be a relative path to a .rs file: {module}"
+    );
+    let name = match module
+        .strip_prefix("crates/roomia-")
+        .and_then(|rest| rest.split_once("/src/"))
+    {
+        Some((krate, file)) => format!("{krate}-{file}"),
+        None => module.to_owned(),
+    };
+    let name = name.trim_end_matches(".rs").replace('/', "-");
+    ensure!(
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte)),
+        "module path must use letters, digits, '_', '-' and '.': {module}"
+    );
+    Ok(format!("deliverables/docs/{name}.md"))
+}
+
+/// Queues the standard documentation task for the local agent, checked by [`DOC_CHECK`].
+pub fn add_doc(room: &Room, module: &str) -> Result<PathBuf> {
+    let output = doc_output(module)?;
+    ensure!(
+        room.workspace().join(module).is_file(),
+        "no such file in the workspace: {module}"
+    );
+    let prompt = format!(
+        "Read only the file {module}. Document it for a maintainer who is new to the project: \
+         its purpose, the public types and functions first, how they fit together, and one short \
+         example of a caller. List only items you can quote from the file: every type, function, \
+         method, field or constant you put in backticks must appear in {module} exactly as \
+         written, and anything you cannot quote stays out. Explain terms a junior would not \
+         know; do not guess at behaviour the code does not show. Plain English, under 80 lines. \
+         Write the result to {output} in the workspace root and nowhere else. After you finish, \
+         {DOC_CHECK} fails the task if a backticked identifier does not exist in the sources."
+    );
+    add(
+        room,
+        &prompt,
+        Some("local"),
+        Some(&format!("sh {DOC_CHECK} {output}")),
+        false,
+    )
+}
+
 fn timestamp() -> String {
     Utc::now().format(TIMESTAMP).to_string()
 }
@@ -153,6 +212,45 @@ pub fn list(room: &Room) -> Result<Vec<(PathBuf, bool)>> {
             Ok((path, approved))
         })
         .collect()
+}
+
+/// Why a queued task is waiting, for example for the local machine to be plugged in.
+pub fn waiting(room: &Room, task: &Path) -> Result<Option<String>> {
+    let Some(name) = task.file_name() else {
+        return Ok(None);
+    };
+    let file = room.path().join("backlog/waiting").join(name);
+    match fs::read_to_string(file) {
+        Ok(text) => {
+            let (since, reason) = text.split_once('\n').unwrap_or((&text, ""));
+            Ok(Some(format!("waiting since {since}: {}", reason.trim())))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Records that `name` waits for the local machine. Returns how long it has waited once that
+/// reaches `cap`, so the task fails instead of waiting forever.
+fn wait_local(backlog: &Path, name: &OsStr, reason: &str, cap: Duration) -> Result<Option<String>> {
+    let file = backlog.join("waiting").join(name);
+    let now = Utc::now();
+    let since = fs::read_to_string(&file).ok().and_then(|text| {
+        let since = text.lines().next()?;
+        chrono::DateTime::parse_from_rfc3339(since).ok()
+    });
+    let since = since.map_or(now, |since| since.with_timezone(&Utc));
+    let waited = (now - since).to_std().unwrap_or_default();
+    if waited >= cap {
+        let _ = fs::remove_file(&file);
+        return Ok(Some(format!("{:.1} h", waited.as_secs_f64() / 3600.0)));
+    }
+    let record = format!("{}\n{reason}\n", since.to_rfc3339());
+    if fs::read_to_string(&file).ok().as_deref() != Some(record.as_str()) {
+        eprintln!("{}: waiting: {reason}", name.to_string_lossy());
+        atomic_write(&file, record.as_bytes())?;
+    }
+    Ok(None)
 }
 
 pub fn approve(room: &Room, target: &str, mut output: impl Write) -> Result<()> {
@@ -226,8 +324,19 @@ pub fn run(
     stop: impl Fn() -> bool,
     resolve: impl Fn(&str, &str) -> Result<Box<dyn Adapter>>,
 ) -> Result<()> {
+    run_capped(room, once, max_duration, stop, resolve, LOCAL_WAIT_CAP)
+}
+
+fn run_capped(
+    room: &Room,
+    once: bool,
+    max_duration: Option<Duration>,
+    stop: impl Fn() -> bool,
+    resolve: impl Fn(&str, &str) -> Result<Box<dyn Adapter>>,
+    local_wait_cap: Duration,
+) -> Result<()> {
     let backlog = room.path().join("backlog");
-    for dir in ["done", "failed", "log"] {
+    for dir in ["done", "failed", "log", "waiting"] {
         fs::create_dir_all(backlog.join(dir))?;
     }
     let lock = OpenOptions::new()
@@ -265,10 +374,20 @@ pub fn run(
         }
         match next {
             Some((path, content)) if !stopping() => {
-                if run_task(room, &backlog, &approval_file, &path, &content, &resolve)? {
-                    if once {
-                        break;
-                    }
+                let ran = run_task(
+                    room,
+                    &backlog,
+                    &approval_file,
+                    &path,
+                    &content,
+                    &resolve,
+                    local_wait_cap,
+                )?;
+                if once {
+                    // A task waiting for the local machine stays queued for the next run.
+                    break;
+                }
+                if ran {
                     continue;
                 }
             }
@@ -296,6 +415,7 @@ fn run_task(
     path: &Path,
     contents: &[u8],
     resolve: &impl Fn(&str, &str) -> Result<Box<dyn Adapter>>,
+    local_wait_cap: Duration,
 ) -> Result<bool> {
     let started = Instant::now();
     let name = path.file_name().context("missing backlog filename")?;
@@ -310,7 +430,7 @@ fn run_task(
         Ok(task) => {
             agent = task.agent.to_owned();
             let mut merge_blocked = false;
-            let reply = (|| {
+            let mut reply = (|| {
                 ensure!(!task.prompt.is_empty(), "task must have a prompt");
                 let adapter = resolve(task.agent, task.prompt)?;
                 agent = adapter.name().to_owned();
@@ -321,11 +441,18 @@ fn run_task(
                 }
                 Ok(turn.text)
             })();
-            if reply
-                .as_ref()
-                .is_err_and(|err| err.is::<LocalPowerUnavailable>())
+            if let Err(error) = &reply
+                && error.is::<LocalPowerUnavailable>()
             {
-                return Ok(false);
+                let reason = format!("{error:#}");
+                match wait_local(backlog, name, &reason, local_wait_cap)? {
+                    None => return Ok(false),
+                    Some(waited) => {
+                        reply = Err(anyhow::anyhow!(
+                            "gave up after waiting {waited} for the local machine: {reason}"
+                        ));
+                    }
+                }
             }
             if let Some(cmd) = task.verify {
                 if merge_blocked {
@@ -355,6 +482,10 @@ fn run_task(
     );
     let lock = File::open(backlog)?;
     lock.lock()?;
+    match fs::remove_file(backlog.join("waiting").join(name)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
     if !fs::read(path).is_ok_and(|current| current == contents) {
         // A replacement task will need approval for its own contents.
         return Ok(true);
@@ -618,6 +749,187 @@ mod tests {
         let done = room.path().join("backlog/done");
         let result = fs::read_to_string(fs::read_dir(done)?.next().unwrap()?.path())?;
         assert!(result.contains("skipped (untrusted workspace)"));
+        Ok(())
+    }
+
+    type Reply = Box<dyn Fn(&Room) -> Result<String>>;
+
+    /// An adapter whose reply is computed by a closure, for local-agent fixtures.
+    struct Scripted(Reply);
+
+    impl Adapter for Scripted {
+        fn name(&self) -> &str {
+            "local"
+        }
+        fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
+            let mut turn = Fake.call(room, prompt)?;
+            turn.text = (self.0)(room)?;
+            Ok(turn)
+        }
+        fn interactive_cmd(&self, _: &Room) -> Option<Command> {
+            None
+        }
+        fn quota(&self, _: &Room) -> Quota {
+            unreachable!()
+        }
+    }
+
+    fn run_local(
+        room: &Room,
+        cap: Duration,
+        reply: impl Fn(&Room) -> Result<String> + Clone + 'static,
+    ) -> Result<()> {
+        run_capped(
+            room,
+            true,
+            None,
+            || false,
+            |agent, _| {
+                assert_eq!(agent, "local");
+                Ok(Box::new(Scripted(Box::new(reply.clone()))))
+            },
+            cap,
+        )
+    }
+
+    #[test]
+    fn a_local_task_waits_for_the_machine_and_fails_after_the_cap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let task = add(&room, "summarise", None, None, false)?;
+        let unplugged = |_: &Room| -> Result<String> { Err(LocalPowerUnavailable.into()) };
+        // A guard that refuses keeps the task queued and says why, instead of failing it.
+        run_local(&room, LOCAL_WAIT_CAP, unplugged)?;
+        run_local(&room, LOCAL_WAIT_CAP, unplugged)?;
+        assert!(task.exists());
+        let reason = waiting(&room, &task)?.context("task should be waiting")?;
+        assert!(reason.contains("local model unavailable"), "{reason}");
+        let failed = room.path().join("backlog/failed");
+        assert_eq!(fs::read_dir(&failed)?.count(), 0);
+
+        // Past the cap the task fails with the reason.
+        run_local(&room, Duration::ZERO, unplugged)?;
+        assert!(!task.exists());
+        assert_eq!(waiting(&room, &task)?, None);
+        let result = fs::read_to_string(failed.join(task.file_name().unwrap()))?;
+        assert!(result.contains("gave up after waiting"), "{result}");
+
+        // Once the machine allows it, a waiting task runs and stops showing as waiting.
+        let later = add(&room, "later", None, None, false)?;
+        run_local(&room, LOCAL_WAIT_CAP, unplugged)?;
+        assert!(waiting(&room, &later)?.is_some());
+        run_local(&room, LOCAL_WAIT_CAP, |_| Ok("plugged in".into()))?;
+        assert_eq!(waiting(&room, &later)?, None);
+        let done = room
+            .path()
+            .join("backlog/done")
+            .join(later.file_name().unwrap());
+        assert!(fs::read_to_string(done)?.contains("plugged in"));
+        Ok(())
+    }
+
+    #[test]
+    fn names_doc_drafts_after_the_crate_and_module() -> Result<()> {
+        assert_eq!(
+            doc_output("crates/roomia-core/src/state.rs")?,
+            "deliverables/docs/core-state.md"
+        );
+        assert_eq!(
+            doc_output("crates/roomia-core/src/adapters/local.rs")?,
+            "deliverables/docs/core-adapters-local.md"
+        );
+        assert_eq!(
+            doc_output("crates/roomia-cli/src/main.rs")?,
+            "deliverables/docs/cli-main.md"
+        );
+        for bad in ["/etc/passwd.rs", "../x.rs", "crates/a.md", "crates/a b.rs"] {
+            assert!(doc_output(bad).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    const CHECK_DOC: &str = include_str!("../../../scripts/check-doc.sh");
+
+    fn doc_fixture(dir: &Path) -> Result<()> {
+        let src = dir.join("crates/roomia-core/src");
+        fs::create_dir_all(&src)?;
+        fs::write(
+            src.join("state.rs"),
+            "pub struct RoomState;\nimpl RoomState {\n    pub fn open_room() {}\n}\n",
+        )?;
+        fs::create_dir_all(dir.join("scripts"))?;
+        fs::write(dir.join(DOC_CHECK), CHECK_DOC)?;
+        fs::create_dir_all(dir.join("deliverables/docs"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn check_doc_fails_invented_identifiers_and_passes_faithful_drafts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        doc_fixture(dir.path())?;
+        let check = |draft: &str| -> Result<(bool, String)> {
+            let output = Command::new("/bin/sh")
+                .arg(DOC_CHECK)
+                .arg(draft)
+                .current_dir(dir.path())
+                .output()?;
+            Ok((
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+            ))
+        };
+        let docs = dir.path().join("deliverables/docs");
+        fs::write(
+            docs.join("good.md"),
+            "`RoomState::open_room` opens it; see `RoomState` and `fn`.\n",
+        )?;
+        fs::write(
+            docs.join("bad.md"),
+            "`RoomState` has `close_room` and `Registry::lookup_agent`.\n",
+        )?;
+        let (passed, output) = check("deliverables/docs/good.md")?;
+        assert!(passed, "{output}");
+        let (passed, output) = check("deliverables/docs/bad.md")?;
+        assert!(!passed);
+        assert!(output.contains("missing: close_room"), "{output}");
+        assert!(output.contains("missing: lookup_agent"), "{output}");
+        assert!(!output.contains("missing: RoomState"), "{output}");
+        assert!(!check("deliverables/docs/absent.md")?.0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_doc_task_fails_when_its_draft_names_an_invented_identifier() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init_with_workspace(dir.path().join("room"), Some(dir.path()))?;
+        trust::set(&room.workspace(), true)?;
+        doc_fixture(dir.path())?;
+        assert!(add_doc(&room, "crates/roomia-core/src/missing.rs").is_err());
+        let draft = |text: &'static str| {
+            move |room: &Room| -> Result<String> {
+                fs::write(
+                    room.workspace().join("deliverables/docs/core-state.md"),
+                    text,
+                )?;
+                Ok("written".into())
+            }
+        };
+
+        let invented = add_doc(&room, "crates/roomia-core/src/state.rs")?;
+        let task = fs::read_to_string(&invented)?;
+        assert!(task.starts_with(
+            "agent: local\nverify: sh scripts/check-doc.sh deliverables/docs/core-state.md\n"
+        ));
+        assert!(task.contains("List only items you can quote from the file"));
+        run_local(&room, LOCAL_WAIT_CAP, draft("`RoomState::lookup_agent`"))?;
+        let name = invented.file_name().unwrap();
+        let failed = fs::read_to_string(room.path().join("backlog/failed").join(name))?;
+        assert!(failed.contains("missing: lookup_agent"), "{failed}");
+
+        let faithful = add_doc(&room, "crates/roomia-core/src/state.rs")?;
+        run_local(&room, LOCAL_WAIT_CAP, draft("`RoomState::open_room`"))?;
+        let name = faithful.file_name().unwrap();
+        assert!(room.path().join("backlog/done").join(name).is_file());
         Ok(())
     }
 
