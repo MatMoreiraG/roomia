@@ -8,7 +8,7 @@ use roomia_core::{
     action_cost,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
-    room::Room,
+    room::{CostEntry, Room},
     route::Settings,
 };
 
@@ -108,10 +108,7 @@ fn is_free_plan(quota: &quota::Quota, adapter: &str) -> bool {
 /// A few lines comparing "do it yourself" with "delegate to" each of `agents`, from this room's
 /// job history and the paying accounts' windows (`roomia_core::action_cost`).
 pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) -> Result<String> {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let rules = Rules::load(home.as_deref(), room.path());
-    let setup = setup(room, client, &rules)?;
-    let costs = room.cost_history()?;
+    let (setup, costs) = estimate_inputs(room, client)?;
     Ok(action_cost::estimate(
         &setup,
         &costs,
@@ -119,6 +116,13 @@ pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) 
         task,
         Utc::now(),
     ))
+}
+
+/// Capture the estimate inputs before a call adds any of its own usage.
+pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<CostEntry>)> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let rules = Rules::load(home.as_deref(), room.path());
+    Ok((setup(room, client, &rules)?, room.cost_history()?))
 }
 
 /// The leader's posture now and the rules behind it, without the briefing text.

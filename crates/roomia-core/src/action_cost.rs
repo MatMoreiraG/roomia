@@ -26,33 +26,34 @@ const REPLY_TOKENS: u64 = 2_000;
 /// Fewest tokens logged in a window before its reading calibrates the account's rate.
 const CALIBRATE_TOKENS: u64 = 20_000;
 
-/// One finished job: the agent that ran it and what it spent.
+/// Usage recorded for a job, optionally limited to one agent's attempts.
 #[derive(Clone, Debug, PartialEq)]
 struct Job {
-    agent: String,
     tokens: u64,
     seconds: f64,
 }
 
 /// Jobs from the cost log, newest first, with calls of the same job summed.
-fn jobs(costs: &[CostEntry]) -> Vec<Job> {
+fn jobs(costs: &[CostEntry], agent: Option<&str>) -> Vec<Job> {
     let mut by_id: BTreeMap<&str, (DateTime<Utc>, Job)> = BTreeMap::new();
-    for entry in costs {
+    for entry in costs
+        .iter()
+        .filter(|entry| agent.is_none_or(|agent| entry.agent == agent))
+    {
         let Some(id) = entry.job.as_deref() else {
             continue;
         };
-        let (time, job) = by_id.entry(id).or_insert_with(|| {
-            (
-                entry.time,
-                Job {
-                    agent: entry.agent.clone(),
-                    tokens: 0,
-                    seconds: 0.0,
-                },
-            )
-        });
+        let (time, job) = by_id.entry(id).or_insert((
+            entry.time,
+            Job {
+                tokens: 0,
+                seconds: 0.0,
+            },
+        ));
         *time = (*time).max(entry.time);
-        job.tokens += entry.input_tokens + entry.output_tokens;
+        job.tokens = job
+            .tokens
+            .saturating_add(entry.input_tokens.saturating_add(entry.output_tokens));
         job.seconds += entry.seconds;
     }
     let mut jobs: Vec<_> = by_id
@@ -106,21 +107,24 @@ enum Basis {
 }
 
 /// Percent of the 5 h window per token for `account`, from its reading against the tokens this
-/// room logged for its agents since the window began. Use from outside the room also counts in the
-/// reading, so the rate can only overstate the cost.
-fn calibrated(account: &Account, costs: &[CostEntry]) -> Option<f64> {
+/// room logged for it since the window began. The reading also includes use outside the room,
+/// and the room timestamps tokens when each call ends.
+fn calibrated(account: &Account, costs: &[CostEntry], now: DateTime<Utc>) -> Option<f64> {
     let window = account.quota.windows.iter().find(|w| w.name == "5 h")?;
     let Reading::Exact(used) = window.used else {
         return None;
     };
     let (reset, read) = (window.resets_at?, window.read_at?);
-    let start = reset - TimeDelta::hours(5);
+    let start = reset.checked_sub_signed(TimeDelta::hours(5))?;
+    if reset <= now || read < start || read > now {
+        return None;
+    }
     let logged: u64 = costs
         .iter()
-        .filter(|entry| account.agents.contains(&entry.agent))
-        .filter(|entry| entry.time > start && entry.time <= read)
-        .map(|entry| entry.input_tokens + entry.output_tokens)
-        .sum();
+        .filter(|entry| entry.account.as_deref().unwrap_or(&entry.agent) == account.quota.agent)
+        .filter(|entry| entry.time >= start && entry.time <= read)
+        .map(|entry| entry.input_tokens.saturating_add(entry.output_tokens))
+        .fold(0, u64::saturating_add);
     (used >= 1.0 && logged >= CALIBRATE_TOKENS).then(|| f64::from(used) / logged as f64)
 }
 
@@ -141,7 +145,7 @@ fn share(
     let Some(window) = account.quota.windows.iter().find(|w| w.name == "5 h") else {
         return "no 5h window to measure".into();
     };
-    let rate = calibrated(account, costs)
+    let rate = calibrated(account, costs, now)
         .map(|rate| (rate, Basis::Window))
         .or(rough.map(|rate| (rate, Basis::Rough)));
     let Some((rate, basis)) = rate else {
@@ -154,10 +158,26 @@ fn share(
         format!("~{percent:.0}% of 5h")
     };
     let current = window.resets_at.is_none_or(|reset| reset > now);
-    if let Reading::Exact(used) | Reading::Estimate(used) = window.used
-        && current
-    {
-        text.push_str(&format!(", {:.0}% left", (100.0 - used).max(0.0)));
+    let cap = account
+        .quota
+        .limits
+        .for_window(window)
+        .map_or(100, |limit| limit.percent);
+    let remaining = match window.used {
+        _ if cap == 0 => Some(0.0),
+        Reading::Exact(used) | Reading::Estimate(used) if current => {
+            Some((f32::from(cap) - used).max(0.0))
+        }
+        Reading::Limited if current => Some(0.0),
+        _ => None,
+    };
+    if let Some(remaining) = remaining {
+        let basis = if cap < 100 {
+            " left under the share"
+        } else {
+            " left"
+        };
+        text.push_str(&format!(", {remaining:.0}%{basis}"));
     }
     if basis == Basis::Rough {
         text.push_str(", rough rate");
@@ -192,8 +212,8 @@ pub fn estimate(
     task: &str,
     now: DateTime<Utc>,
 ) -> String {
-    let jobs = jobs(costs);
-    let Some(room) = typical(jobs.iter()) else {
+    let room_jobs = jobs(costs, None);
+    let Some(room) = typical(room_jobs.iter()) else {
         return "Cost estimate: no finished jobs in this room yet, so no estimate; the first small delegation gives one.".into();
     };
     // The rough rate turns the jobs' median time into percent of a window, per token.
@@ -214,9 +234,9 @@ pub fn estimate(
         leader.map_or_else(String::new, |leader| format!("{} ", leader.quota.agent)),
         share(leader, room.tokens, costs, rough, now)
     ));
-    let brief = (task.len() / 4) as u64 + REPLY_TOKENS;
+    let brief = task.chars().count().div_ceil(4) as u64 + REPLY_TOKENS;
     for agent in agents {
-        let own = typical(jobs.iter().filter(|job| job.agent == *agent));
+        let own = typical(jobs(costs, Some(agent)).iter());
         let work = own.map_or(room.tokens, |own| own.tokens);
         let basis = match own {
             Some(own) => format!(
@@ -308,12 +328,43 @@ mod tests {
         let costs = vec![
             entry("codex", "a", 100_000, 60.0, 50),
             entry("codex", "a", 50_000, 30.0, 49),
+            entry("claude2", "a", 30_000, 20.0, 48),
             entry("claude2", "b", 10_000, 10.0, 40),
         ];
-        let found = jobs(&costs);
+        let found = jobs(&costs, None);
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].agent, "claude2");
-        assert_eq!((found[1].tokens, found[1].seconds), (150_000, 90.0));
+        assert_eq!(found[0].tokens, 10_000);
+        assert_eq!((found[1].tokens, found[1].seconds), (180_000, 110.0));
+        let codex = jobs(&costs, Some("codex"));
+        assert_eq!(codex.len(), 1);
+        assert_eq!((codex[0].tokens, codex[0].seconds), (150_000, 90.0));
+        let claude = jobs(&costs, Some("claude2"));
+        assert_eq!(
+            claude.iter().map(|job| job.tokens).collect::<Vec<_>>(),
+            [10_000, 30_000]
+        );
+    }
+
+    #[test]
+    fn calibrates_against_the_paying_account_and_shows_share_headroom() {
+        let mut account = account("codex", Some(75.0), true);
+        account.agents.push("reviewer".into());
+        let mut previous = entry("reviewer", "first", 300_000, 120.0, 60);
+        previous.account = Some("codex2".into());
+        let mut shared = entry("other_alias", "second", 100_000, 20.0, 50);
+        shared.account = Some("codex".into());
+        let costs = [previous, shared];
+        assert_eq!(calibrated(&account, &costs, now()), Some(75.0 / 100_000.0));
+        let reset = account.quota.windows[0].resets_at.unwrap();
+        assert_eq!(calibrated(&account, &costs, reset), None);
+
+        let dir = std::path::Path::new("room");
+        account.quota.limits = Limits(vec![(
+            crate::quota::limits::Period::FiveHour,
+            crate::quota::Limit::routing(dir, "codex", crate::quota::limits::Period::FiveHour, 80),
+        )]);
+        let text = share(Some(&account), 10_000.0, &costs, None, now());
+        assert!(text.contains("5% left under the share"), "{text}");
     }
 
     #[test]

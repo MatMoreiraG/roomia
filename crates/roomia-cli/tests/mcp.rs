@@ -924,6 +924,7 @@ fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
 printf '%s\n' "$@" >> codex-args
 printf '%s\n' '{"type":"thread.started","thread_id":"fallback-thread"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_tokens":1000}}'
 "#,
         ),
     ] {
@@ -965,6 +966,19 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"D
         assert_eq!(data(reply)["session_id"], "fallback-thread");
         assert_eq!(data(reply)["agent"], "codex");
     }
+    let first = data(&response[0]);
+    let second = data(&response[1]);
+    assert!(
+        first["cost_estimate"]
+            .as_str()
+            .unwrap()
+            .contains("no finished jobs")
+    );
+    let estimate = second["cost_estimate"].as_str().unwrap();
+    assert!(
+        estimate.contains("Delegate to codex: ~31k tokens (its median over 1 job)"),
+        "{estimate}"
+    );
     let opencode_args = fs::read_to_string(dir.path().join("opencode-args"))?;
     assert!(opencode_args.contains("--model\nexample/open\n"));
     assert!(opencode_args.contains("--model\nexample/explicit\n"));
