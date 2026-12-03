@@ -10,7 +10,7 @@ use chrono::Utc;
 use roomia_core::{
     quota::{Budgets, Quota},
     roles,
-    room::Room,
+    room::{Room, atomic_write},
     route::{Settings, valid_agent_name},
 };
 use serde_json::{Value, json};
@@ -25,6 +25,8 @@ const CARD_LESSONS: usize = 8;
 const KEPT_LESSONS: usize = 100;
 /// Longest lesson kept, in characters.
 const LESSON_CHARS: usize = 300;
+/// Allow four UTF-8 bytes per character plus the date and line delimiters.
+const LESSON_FILE_BYTES: u64 = (KEPT_LESSONS * (LESSON_CHARS * 4 + 16)) as u64;
 /// The bundled card plus the notes; user and room notes share what the card leaves.
 const MAX_LINES: usize = 40;
 const OWN_ACCOUNTS: &str =
@@ -109,7 +111,7 @@ fn newest_lessons(file: Option<File>) -> Vec<String> {
     let Some(file) = file else {
         return Vec::new();
     };
-    let lessons: Vec<String> = BufReader::new(file.take(64 * 1024))
+    let lessons: Vec<String> = BufReader::new(file.take(LESSON_FILE_BYTES))
         .lines()
         .map_while(Result::ok)
         .filter(|line| !line.trim().is_empty())
@@ -198,9 +200,7 @@ fn write_lesson(dir: &Path, name: &str, lesson: &str) -> Result<()> {
     let start = lessons.len().saturating_sub(KEPT_LESSONS);
     let mut text = lessons[start..].join("\n");
     text.push('\n');
-    let temp = dir.join(format!(".{name}.lessons.md.tmp"));
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, &path)?;
+    atomic_write(&path, text.as_bytes())?;
     lock.unlock()?;
     Ok(())
 }
@@ -310,6 +310,22 @@ mod tests {
         let text = fs::read_to_string(user.join("agents/claude3.lessons.md")).unwrap();
         assert_eq!(text.lines().count(), KEPT_LESSONS);
         assert!(!text.contains("lesson 11"));
+    }
+
+    #[test]
+    fn newest_lessons_survive_a_full_file_of_multibyte_text() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let prefix = "𐐀".repeat(LESSON_CHARS - 3);
+        for index in 0..KEPT_LESSONS {
+            write_lesson(dir, "codex", &format!("{prefix} {index:02}")).unwrap();
+        }
+        let path = dir.join("codex.lessons.md");
+        assert!(path.metadata().unwrap().len() > 64 * 1024);
+        let lessons = newest_lessons(Some(File::open(path).unwrap()));
+        assert_eq!(lessons.len(), CARD_LESSONS);
+        assert!(lessons[0].ends_with(" 92"));
+        assert!(lessons[7].ends_with(" 99"));
     }
 
     #[test]
