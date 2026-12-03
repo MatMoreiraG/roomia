@@ -10,6 +10,7 @@ secrets/
 
 # Rust
 /target/
+/crates/**/target/
 
 # editor / sistema
 .idea/

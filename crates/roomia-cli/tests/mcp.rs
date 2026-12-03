@@ -1481,12 +1481,12 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "lead this room",
             "room_status",
             "call_agent",
-            "Don't poll job_status; wait for the estimate or use roomia job wait.",
+            "Use job_wait to receive background results together.",
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "gemini_handoff",
             "verbatim",
-            "When a job finishes, done or failed, read it with job_result",
+            "When a job finishes, tell the user what happened",
         ] {
             assert!(instructions.contains(fragment));
         }
@@ -1573,6 +1573,168 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let cli = run(&["handoff", "gemini", "Second task"])?.wait_with_output()?;
     assert!(cli.status.success());
     assert!(String::from_utf8(cli.stdout)?.starts_with("Open agy and paste: "));
+    Ok(())
+}
+
+#[test]
+fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let handoff = |task: &str| -> Result<String> {
+        jobs.gemini_handoff(&room, task)?;
+        Ok(jobs
+            .overview()?
+            .into_iter()
+            .find(|job| job["task"] == task)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned())
+    };
+    let finish = |id: &str| {
+        fs::write(
+            room.path()
+                .join(format!("deliverables/handoff/{id}.result.md")),
+            "Reviewed.",
+        )
+    };
+    let first = handoff("first")?;
+    let second = handoff("second")?;
+    let wait = tool(
+        1,
+        "job_wait",
+        json!({"ids":[first, second], "timeout_seconds":5}),
+    );
+    let mut child = mcp(&room, dir.path())?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, "{wait}")?;
+    writeln!(input, "{}", request(2, "ping", json!({})))?;
+    assert_eq!(response(&mut output)?["id"], 2);
+    finish(&second)?;
+    let ready = data(&response(&mut output)?);
+    assert_eq!(ready["finished"][0]["id"], second);
+    assert_eq!(ready["finished"][0]["result"]["text"], "Reviewed.");
+    assert_eq!(ready["pending"], json!([format!("id {first}")]));
+
+    let pending = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            3,
+            "job_wait",
+            json!({"ids":ready["pending"], "timeout_seconds":0}),
+        )],
+        false,
+    )?;
+    assert_eq!(data(&pending[0])["finished"], json!([]));
+    assert_eq!(data(&pending[0])["pending"], ready["pending"]);
+
+    writeln!(
+        input,
+        "{}",
+        tool(
+            7,
+            "job_wait",
+            json!({"ids":ready["pending"], "timeout_seconds":5})
+        )
+    )?;
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})
+    )?;
+    writeln!(input, "{}", request(8, "ping", json!({})))?;
+    assert_eq!(response(&mut output)?["id"], 8);
+    jobs.cancel(&format!("id {first}"))?;
+    drop(input);
+    assert!(child.wait()?.success());
+    let mut trailing = String::new();
+    assert_eq!(output.read_line(&mut trailing)?, 0, "{trailing}");
+
+    let third = handoff("third")?;
+    finish(&third)?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(4, "room_status", json!({"compact":true})),
+            tool(
+                5,
+                "job_wait",
+                json!({"ids":[first, third, third], "timeout_seconds":0}),
+            ),
+            tool(6, "room_status", json!({"compact":true})),
+        ],
+        false,
+    )?;
+    let status = data(&replies[0]);
+    assert!(status.get("board").is_none() && status.get("minutes").is_none());
+    assert_eq!(status["board_path"], json!(room.path().join("board.md")));
+    assert_eq!(status["jobs"], json!([]));
+    let unread = status["unread_jobs"].as_array().unwrap();
+    assert_eq!(unread.len(), 2);
+    assert!(unread.iter().any(|job| job["id"] == first));
+    assert!(unread.iter().any(|job| job["id"] == third));
+    let batch = data(&replies[1]);
+    assert_eq!(batch["pending"], json!([]));
+    let finished = batch["finished"].as_array().unwrap();
+    assert_eq!(finished.len(), 2);
+    assert_eq!(finished[0]["status"], "failed");
+    assert!(finished[0]["error"].as_str().unwrap().contains("cancelled"));
+    assert_eq!(finished[1]["status"], "done");
+    assert_eq!(data(&replies[2])["unread_jobs"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn job_result_bounds_legacy_warnings_and_keeps_the_full_result_available() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    jobs.gemini_handoff(&room, "fixture")?;
+    let overview = jobs.overview()?;
+    let id = overview[0]["id"].as_str().unwrap();
+    let record = room.path().join(format!("jobs/{id}.json"));
+    let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
+    let warning = format!(
+        "Overlapping files: {}last.txt",
+        "src/árvore.rs, ".repeat(20_000)
+    );
+    let reply = "résultat\n".repeat(700);
+    job["status"] = "done".into();
+    job["handoff"] = false.into();
+    job["finished"] = json!(Utc::now());
+    job["result"] = json!({"warning":warning, "warnings":[warning]});
+    fs::write(&record, serde_json::to_vec(&job)?)?;
+    fs::write(room.path().join(format!("jobs/{id}.md")), &reply)?;
+
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "job_result", json!({"id":id})),
+            tool(2, "job_result", json!({"id":id, "full":true})),
+        ],
+        false,
+    )?;
+    assert!(content(&replies[0]).len() < 7_000);
+    let preview = data(&replies[0]);
+    let shortened = preview["warning"].as_str().unwrap();
+    assert!(shortened.starts_with("Overlapping files: "));
+    assert!(shortened.contains("characters omitted") && shortened.ends_with("last.txt"));
+    assert!(
+        preview["text"]
+            .as_str()
+            .unwrap()
+            .contains("characters omitted")
+    );
+    assert!(preview.get("warnings").is_none());
+    let full = data(&replies[1]);
+    assert_eq!(full["text"], reply);
+    assert_eq!(full["warning"], warning);
+    assert!(full.get("warnings").is_none());
     Ok(())
 }
 

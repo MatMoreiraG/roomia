@@ -190,7 +190,7 @@ Shared calls use snapshots at call boundaries. Roomia credits net changes observ
 
 Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with absolute paths. Stdio uses newline-delimited JSON-RPC. Tool calls run concurrently and replies can arrive in any order. Match them by JSON-RPC ID. Supported revisions are `2024-11-05`, `2025-03-26`, `2025-06-18` and `2025-11-25`, negotiated at initialize.
 
-- `room_status {n?}` returns the workspace path, board, last `n` minutes entries in order (default 20), chairs and queued jobs, adapters on PATH, stored session IDs and quotas.
+- `room_status {n?, compact?}` returns the workspace path, board, last `n` minutes entries in order (default 20), chairs and queued jobs, adapters on PATH, stored session IDs and quotas. With `compact: true` it returns paths to the board and minutes, active jobs, and up to 10 unread background or handoff finishes from the past day. This includes finishes whose chairs have been reused. Older records without a saved call mode can also appear.
 - `route {task, tier?, kind?, session_hours?, reason?}` returns the pick, reason and ranking.
 - `call_agent {task, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?, session_hours?, reason?}` returns a chair, job ID, session ID and usage, or a background job's chair, ID and state. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `cost {since?, by?}` shows recorded usage and roles by job or agent.
@@ -320,7 +320,7 @@ from the workspace tracking report and deliverables modified since the job start
 
 In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
 
-Use MCP `job_status {id?}`, `job_result {id}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job 3`,
+Use MCP `job_status {id?}`, `job_result {id, note?, full?}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job 3`,
 and `roomia job cancel 3`. Use `3` for the current call, `3F` for the last terminal call and `3X` for
 an unsuccessful marker. Seating another job clears that marker. Use the job ID to look up older records
 and jobs with no chair. Use `id PREFIX` for a numeric ID prefix or `chair 3` to force a chair lookup.
@@ -331,6 +331,16 @@ returns the chair, job ID and elapsed time. `roomia jobs --json` includes progre
 Run `roomia job wait 3 [--timeout D]` with a chair, full job ID or unique prefix. It follows the selected
 job through completion and exits 0 on success or 1 on failure, cancellation, or timeout. A wait timeout
 leaves the job running. The room’s `jobs/` directory stores the record, raw output, and completed reply.
+
+MCP `job_wait {ids, timeout_seconds?}` accepts up to eight job IDs or chair references. It waits for
+any of them to finish, returns all results ready at that point, and gives stable selectors for the
+jobs still pending. The wait defaults to 30 seconds and accepts 0–600 seconds. Set a wait shorter
+than the MCP client's tool timeout. Other MCP requests can run during a wait. Reading finished
+results through either tool marks them as read across leader sessions. A wait needs an active MCP
+request. A leader sitting idle in the client will see unread finishes when it next checks the room.
+
+MCP call and result replies show previews for long agent text, workspace warnings and failures.
+Use `job_result {id, full: true}` for the full text and warnings, or read the job files on disk.
 
 ## Call prompts
 
