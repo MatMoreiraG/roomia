@@ -2026,7 +2026,13 @@ impl Jobs {
         }
         self.save(&job)?;
         drop(lock);
-        self.view(&job, DEFAULT_PROGRESS_CHARS)
+        Ok(json!({
+            "id": job.id,
+            "chair": job.chair,
+            "label": job.label(),
+            "status": job.status,
+            "error": job.error,
+        }))
     }
 
     /// Hide a finished job from the status line when `dismiss = "leader"`.
