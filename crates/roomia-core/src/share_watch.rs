@@ -8,6 +8,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -18,6 +19,13 @@ use crate::quota::{Limits, Quota};
 /// How often a running call re-reads its account quota.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 
+/// The most points of use the watch will assume arrive before the next reading. A big job can
+/// climb several points between readings, so stopping at the share itself overshoots it.
+const MAX_AHEAD: f32 = 10.0;
+
+/// Last reading per window: points used and when it was taken.
+type Last = HashMap<String, (f32, DateTime<Utc>)>;
+
 type Read = Box<dyn Fn(DateTime<Utc>) -> Quota>;
 
 struct Watch {
@@ -25,6 +33,7 @@ struct Watch {
     limits: Limits,
     checked_at: DateTime<Utc>,
     next: Instant,
+    last: Last,
 }
 
 thread_local! {
@@ -70,6 +79,7 @@ pub(crate) fn start(
             limits,
             checked_at,
             next: first,
+            last: Last::new(),
         });
     });
     Guard
@@ -88,8 +98,59 @@ pub(crate) fn check() -> Result<(), ShareReached> {
         }
         watch.next = now + INTERVAL;
         let utc = Utc::now();
-        reached(&(watch.read)(utc), &watch.limits, watch.checked_at, utc)
+        let quota = (watch.read)(utc);
+        reached(&quota, &watch.limits, watch.checked_at, utc)?;
+        approaching(
+            &quota,
+            &watch.limits,
+            watch.checked_at,
+            utc,
+            &mut watch.last,
+        )
     })
+}
+
+/// Errors when the rate seen between the last two readings would carry a window past its share
+/// before the next reading, so the job stops at the share instead of after it.
+fn approaching(
+    quota: &Quota,
+    limits: &Limits,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+    last: &mut Last,
+) -> Result<(), ShareReached> {
+    for window in &quota.windows {
+        let Some(read_at) = window.read_at else {
+            continue;
+        };
+        if read_at < since || window.resets_at.is_some_and(|reset| reset <= now) {
+            continue;
+        }
+        let Some(used) = window.used.minimum_used() else {
+            continue;
+        };
+        let before = last.insert(window.name.clone(), (used, read_at));
+        let (Some((before_used, before_at)), Some(limit)) = (before, limits.for_window(window))
+        else {
+            continue;
+        };
+        if read_at <= before_at || used <= before_used {
+            continue;
+        }
+        let rate = (used - before_used) / (read_at - before_at).num_seconds().max(1) as f32;
+        let wait = (now - read_at).num_seconds().max(0) as f32 + INTERVAL.as_secs_f32();
+        let ahead = (rate * wait).min(MAX_AHEAD);
+        if limit.reached_by(window.used, ahead) {
+            return Err(ShareReached(format!(
+                "{} is rising about {:.1} points a minute and would cross its share before the \
+                 next reading: {}",
+                quota.agent,
+                rate * 60.0,
+                limit.display(window)
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn reached(
@@ -175,6 +236,32 @@ mod tests {
         assert!(reached(&quota(95.0, fresh, gone), &share(80), since, now).is_ok());
         // No share set: the provider's own limit applies.
         assert!(reached(&quota(99.0, fresh, reset), &share(100), since, now).is_ok());
+    }
+
+    #[test]
+    fn stops_before_the_share_when_the_rate_would_cross_it() {
+        let now = Utc::now();
+        let since = now - TimeDelta::minutes(10);
+        let reset = now + TimeDelta::hours(2);
+        let mut last = Last::new();
+        let share = share(90);
+        // First reading only sets the baseline.
+        let first = now - TimeDelta::seconds(60);
+        assert!(approaching(&quota(80.0, first, reset), &share, since, first, &mut last).is_ok());
+        // 80 -> 84 in a minute: 4 points a minute, 30 s to the next reading is 2 more, still short
+        // of 90; the stop comes once the next reading would carry it past.
+        assert!(approaching(&quota(84.0, now, reset), &share, since, now, &mut last).is_ok());
+        let later = now + TimeDelta::seconds(60);
+        let error =
+            approaching(&quota(88.0, later, reset), &share, since, later, &mut last).unwrap_err();
+        assert!(
+            error.to_string().contains("rising about 4.0 points"),
+            "{error}"
+        );
+        // A flat window never trips it.
+        let mut flat = Last::new();
+        assert!(approaching(&quota(88.0, first, reset), &share, since, first, &mut flat).is_ok());
+        assert!(approaching(&quota(88.0, now, reset), &share, since, now, &mut flat).is_ok());
     }
 
     #[test]

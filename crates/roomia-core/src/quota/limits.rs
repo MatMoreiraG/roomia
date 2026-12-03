@@ -165,6 +165,16 @@ impl Limit {
                     .is_some_and(|used| used >= f32::from(self.percent))
     }
 
+    /// Like [`Limit::reached`], counting `ahead` more points of use that are expected before the
+    /// next reading.
+    pub(crate) fn reached_by(&self, reading: Reading, ahead: f32) -> bool {
+        self.percent == 0
+            || self.percent < 100
+                && reading
+                    .minimum_used()
+                    .is_some_and(|used| used + ahead >= f32::from(self.percent))
+    }
+
     pub fn share_used(&self, reading: Reading) -> Option<f32> {
         let used = reading.minimum_used()?;
         (self.percent > 0).then(|| 100.0 * used / f32::from(self.percent))

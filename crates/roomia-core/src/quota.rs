@@ -152,7 +152,7 @@ pub enum Reading {
 }
 
 impl Reading {
-    fn minimum_used(self) -> Option<f32> {
+    pub(crate) fn minimum_used(self) -> Option<f32> {
         match self {
             Self::Exact(value) | Self::Estimate(value) | Self::Range(value, _) => Some(value),
             Self::Limited => Some(100.0),
