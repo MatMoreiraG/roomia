@@ -68,6 +68,53 @@ fn idle_agents_note(agent: &str, ahead: usize, idle: &[String]) -> Option<String
     })
 }
 
+/// A role limited to the deliverables folder cannot write to a path the brief names elsewhere;
+/// the agent has once written to the repository root instead. Say so before the job starts.
+fn output_path_note(room: &Room, attempt: &Attempt, task: &str) -> Option<String> {
+    let role = attempt.config.role.as_deref()?;
+    let policy = roomia_core::roles::Policy::load(room).ok()?;
+    let scope = policy.capabilities(role).ok()?.scope();
+    outside_deliverables(role, scope, task)
+}
+
+fn outside_deliverables(
+    role: &str,
+    scope: roomia_core::roles::EditScope,
+    task: &str,
+) -> Option<String> {
+    use roomia_core::roles::EditScope;
+    if scope == EditScope::Workspace {
+        return None;
+    }
+    let lower = task.to_lowercase();
+    let path = [
+        "write to ",
+        "save to ",
+        "output to ",
+        "write it to ",
+        "put it in ",
+    ]
+    .iter()
+    .filter_map(|cue| lower.find(cue).map(|at| at + cue.len()))
+    .filter_map(|at| {
+        task[at..].split_whitespace().next().map(|word| {
+            word.trim_start_matches(|c: char| "`'\"(".contains(c))
+                .trim_end_matches(|c: char| "`'\".,;:)".contains(c))
+        })
+    })
+    .find(|path| path.contains('/') || path.contains('.'))?;
+    let allowed = path.starts_with(".roomia/deliverables") || path.starts_with("deliverables/");
+    (!allowed).then(|| {
+        if scope == EditScope::ReadOnly {
+            format!("Role {role} is read-only, but the brief asks it to write to {path}.")
+        } else {
+            format!(
+                "Role {role} can write only under .roomia/deliverables, but the brief asks it to write to {path}."
+            )
+        }
+    })
+}
+
 fn small_cap_note(role: &str, cap: u64) -> Option<String> {
     (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
         format!(
@@ -493,6 +540,11 @@ pub fn call(
                 .first()
                 .and_then(|attempt| token_cap_note(room, attempt)),
         )
+        .chain(
+            attempts
+                .first()
+                .and_then(|attempt| output_path_note(room, attempt, task)),
+        )
         .collect::<Vec<_>>()
         .join(" ");
     let result = if background {
@@ -719,6 +771,35 @@ mod tests {
         assert!(note.contains("claude3 already has 1 running") && note.contains("copilot, local"));
         assert_eq!(idle_agents_note("claude3", 0, &idle), None);
         assert_eq!(idle_agents_note("claude3", 1, &[]), None);
+    }
+
+    #[test]
+    fn an_output_path_the_role_cannot_write_is_flagged_before_the_call() {
+        use roomia_core::roles::EditScope::{Deliverables, ReadOnly, Workspace};
+        let outside = "Review it and write to docs/review.md when done.";
+        assert!(
+            outside_deliverables("intern", Deliverables, outside)
+                .unwrap()
+                .contains("docs/review.md")
+        );
+        assert!(
+            outside_deliverables("intern", ReadOnly, outside)
+                .unwrap()
+                .contains("read-only")
+        );
+        assert_eq!(outside_deliverables("junior", Workspace, outside), None);
+        assert_eq!(
+            outside_deliverables(
+                "intern",
+                Deliverables,
+                "Write to `.roomia/deliverables/a.md`."
+            ),
+            None
+        );
+        assert_eq!(
+            outside_deliverables("intern", Deliverables, "Read crates/a.rs."),
+            None
+        );
     }
 
     #[test]
