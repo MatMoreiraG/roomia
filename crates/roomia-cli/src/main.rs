@@ -24,6 +24,7 @@ use roomia_core::{
 };
 
 mod account;
+mod briefing;
 mod calls;
 mod cost;
 mod handoff;
@@ -165,6 +166,12 @@ enum Action {
     },
     Quota {
         agent: Option<String>,
+    },
+    /// Print the leader's posture and briefing, as MCP gives it on connect.
+    Briefing {
+        /// The leader's CLI (claude, codex, agy...); defaults to claude inside Claude Code.
+        #[arg(long)]
+        leader: Option<String>,
     },
     Mcp,
     Open {
@@ -840,6 +847,11 @@ fn main() -> Result<()> {
                 }
                 println!("{name:<16} {}", details.join(" · "));
             }
+        }
+        Action::Briefing { leader } => {
+            let room = Room::open(room_path)?;
+            let leader = leader.or_else(|| env::var_os("CLAUDECODE").map(|_| "claude".into()));
+            println!("{}", briefing::brief(&room, leader.as_deref())?.1);
         }
         Action::Open { agent, run } => {
             let room = Room::open(room_path)?;

@@ -1431,6 +1431,74 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
 }
 
 #[test]
+fn briefs_the_leader_from_its_own_quota_on_connect() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let cache = dir.path().join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    let reset = (Utc::now() + chrono::TimeDelta::hours(2)).timestamp();
+    fs::write(
+        cache.join("claude-rate.json"),
+        format!(
+            "{}\n",
+            json!({"type": "rate_limit_event", "written_at": Utc::now(), "rate_limit_info": {
+                "rateLimitType": "five_hour", "utilization": 0.85, "resetsAt": reset
+            }})
+        ),
+    )?;
+    let requests = [
+        request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code"}}),
+        ),
+        request(2, "prompts/get", json!({"name": "lead"})),
+        tool(3, "room_status", json!({"n": 0})),
+    ];
+    let replies = transcript(&room, dir.path(), &requests, false)?;
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    let (rules, briefing) = instructions.split_once("\n\nRoom briefing").unwrap();
+    assert!(rules.contains("lead this room"));
+    assert!(
+        briefing.contains("posture conserve (5h 85% used)"),
+        "{briefing}"
+    );
+    assert!(briefing.contains("\nYou (claude): 5h 85% →"), "{briefing}");
+    assert!(briefing.contains("only dispatch, check results and commit"));
+    assert!(briefing.split_whitespace().count() < 100, "{briefing}");
+    assert_eq!(
+        replies[1]["result"]["messages"][0]["content"]["text"],
+        instructions
+    );
+    let status = data(&replies[2]);
+    assert!(
+        status["briefing"]
+            .as_str()
+            .unwrap()
+            .contains("posture conserve")
+    );
+
+    // The user's thresholds win, and a client that is not a known CLI leaves the posture unknown.
+    fs::write(
+        room.path().join("room.toml"),
+        "[posture]\ntight_used = 90\n",
+    )?;
+    let replies = transcript(&room, dir.path(), &requests[..1], false)?;
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("posture balanced"), "{instructions}");
+    let other = request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "some-ide"}}),
+    );
+    let replies = transcript(&room, dir.path(), &[other], false)?;
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("posture unknown"), "{instructions}");
+    assert!(instructions.contains("[posture] leader"), "{instructions}");
+    Ok(())
+}
+
+#[test]
 fn serves_lead_and_handoff_prompts() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let room = Room::init(dir.path().join("room"))?;
