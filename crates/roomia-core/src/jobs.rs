@@ -1759,6 +1759,18 @@ impl Jobs {
         self.result_with_note(id, None)
     }
 
+    /// Mark finished jobs unread again, for a reply that was read but never delivered.
+    pub fn unsee(&self, ids: &[String]) -> Result<()> {
+        let _lock = self.lock()?;
+        for id in ids {
+            let mut job = self.read(id)?;
+            if job.seen_at.take().is_some() {
+                self.save(&job)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Like `result`; a `note` from the leader is stored with the job's overrun, if it has one.
     pub fn result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
         let _lock = self.lock()?;
@@ -2394,6 +2406,10 @@ mod tests {
         let (_, unread) = jobs.overview_with_unread()?;
         assert_eq!(unread.len(), 1);
         assert_eq!(unread[0]["id"], "old06");
+        jobs.result("id old06")?;
+        assert!(jobs.overview_with_unread()?.1.is_empty());
+        jobs.unsee(&["old06".to_owned()])?;
+        assert_eq!(jobs.overview_with_unread()?.1.len(), 1);
         Ok(())
     }
 

@@ -215,6 +215,16 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     let _replies = connection.replies.lock().unwrap();
     if method == "tools/call" && params["name"] == "job_wait" && connection.wait_cancelled(&rpc_id)
     {
+        // The results were read, and so marked seen, but the client will never get them.
+        if let Some(Ok(reply)) = &tool_reply {
+            let ids: Vec<String> = reply["finished"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|job| job["id"].as_str().map(str::to_owned))
+                .collect();
+            let _ = Jobs::new(room).unsee(&ids);
+        }
         return;
     }
     let result = match method {
