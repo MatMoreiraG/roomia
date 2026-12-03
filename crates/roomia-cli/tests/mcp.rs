@@ -19,34 +19,39 @@ fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
 
-/// The binary under test without roomia variables inherited from a job that runs the tests.
-fn roomia_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
-    for name in [
-        "ROOMIA_ROLE",
-        "ROOMIA_CAN",
-        "ROOMIA_DELEGATE",
-        "ROOMIA_ROOM_WRITES",
-        "ROOMIA_LOCAL_CTL",
-        "CLAUDE_CONFIG_DIR",
-        "CODEX_HOME",
-    ] {
-        command.env_remove(name);
-    }
+// Bubblewrap masks /tmp. Place tools and fixtures where both sandbox modes can see them.
+fn fixture_dir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Only the fake tools installed by the fixture are visible to Roomia.
+fn fixture_command(program: &str, fixture: &Path) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .env("HOME", fixture)
+        .env("XDG_CONFIG_HOME", fixture.join(".config"))
+        .env("XDG_DATA_HOME", fixture.join(".local/share"))
+        .env("XDG_CACHE_HOME", fixture.join("cache"))
+        .env("XDG_STATE_HOME", fixture.join("state"))
+        .env("TMPDIR", fixture)
+        .env("PATH", fixture)
+        .env("TZ", "UTC")
+        .stdin(Stdio::null())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", fixture.parent().unwrap())
+        .current_dir(fixture);
     command
 }
 
-fn mcp(room: &Room, path: &Path) -> std::io::Result<std::process::Child> {
-    roomia_command()
-        .args(["--room"])
-        .arg(room.path())
+fn roomia_command(fixture: &Path) -> Command {
+    fixture_command(env!("CARGO_BIN_EXE_roomia"), fixture)
+}
+
+fn mcp(room: &Room, fixture: &Path) -> std::io::Result<std::process::Child> {
+    cli(room, fixture)
         .arg("mcp")
-        .current_dir(path)
-        .env_clear()
-        .env("PATH", path)
-        .env("HOME", path)
-        .env("XDG_STATE_HOME", path.join("state"))
-        .env("XDG_CACHE_HOME", path.join("cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -54,16 +59,18 @@ fn mcp(room: &Room, path: &Path) -> std::io::Result<std::process::Child> {
 }
 
 fn cli(room: &Room, fixture: &Path) -> Command {
-    let mut command = roomia_command();
+    let mut command = roomia_command(fixture);
+    command.arg("--room").arg(room.path());
     command
-        .arg("--room")
-        .arg(room.path())
-        .current_dir(fixture)
-        .env("HOME", fixture)
-        .env("XDG_CONFIG_HOME", fixture.join(".config"))
-        .env("XDG_CACHE_HOME", fixture.join("cache"))
-        .env("XDG_STATE_HOME", fixture.join("state"))
-        .env("PATH", fixture);
+}
+
+fn fixture_git(workspace: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/git");
+    command
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .current_dir(workspace);
     command
 }
 
@@ -126,7 +133,7 @@ fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
         time::{Duration, Instant},
     };
 
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let fixture = dir.path();
     let room = Room::init(fixture.join("room"))?;
     fs::write(
@@ -283,12 +290,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
 
 #[test]
 fn init_without_a_room_creates_dot_roomia_working_on_the_project() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let init = || {
-        roomia_command()
+        roomia_command(dir.path())
             .current_dir(dir.path())
-            .env("HOME", dir.path())
-            .env("XDG_CONFIG_HOME", dir.path().join(".config"))
             .stdin(std::process::Stdio::null())
             .arg("init")
             .output()
@@ -307,11 +312,11 @@ fn init_without_a_room_creates_dot_roomia_working_on_the_project() -> Result<()>
 
 #[test]
 fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let workspace = dir.path().join("project");
     fs::create_dir(&workspace)?;
     assert!(
-        roomia_command()
+        roomia_command(dir.path())
             .current_dir(dir.path())
             .args(["--room", "room", "init", "--workspace", "./project"])
             .status()?
@@ -333,10 +338,10 @@ fn init_records_canonical_workspace_and_status_reports_it() -> Result<()> {
 
 #[test]
 fn init_creates_missing_room_parents() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let path = dir.path().join("x/y/room");
     assert!(
-        roomia_command()
+        roomia_command(dir.path())
             .arg("--room")
             .arg(&path)
             .arg("init")
@@ -350,7 +355,7 @@ fn init_creates_missing_room_parents() -> Result<()> {
 
 #[test]
 fn scripted_conversation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     room.set_session("codex", "thread-1")?;
     room.append_minutes("tester", "Earlier entry")?;
@@ -448,7 +453,7 @@ fn scripted_conversation() -> Result<()> {
 
 #[test]
 fn delegates_and_refuses_exhausted_quota() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let fake = dir.path().join("codex");
     let reply = "é".repeat(201);
@@ -549,19 +554,12 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
 
 #[test]
 fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace)?;
-    let git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-        .map(|dir| dir.join("git"))
-        .find(|path| path.is_file())
-        .unwrap();
-    std::os::unix::fs::symlink(&git, dir.path().join("git"))?;
+    std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
     let run_git = |args: &[&str]| -> Result<()> {
-        let output = Command::new(&git)
-            .current_dir(&workspace)
-            .args(args)
-            .output()?;
+        let output = fixture_git(&workspace).args(args).output()?;
         assert!(
             output.status.success(),
             "{}",
@@ -645,13 +643,10 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     assert_eq!(third["steps"], 2);
 
     let cli = |args: &[&str]| -> Result<String> {
-        let output = roomia_command()
+        let output = roomia_command(dir.path())
             .arg("--room")
             .arg(room.path())
             .args(args)
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", dir.path())
             .output()?;
         assert!(
             output.status.success(),
@@ -723,7 +718,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
 
 #[test]
 fn uses_claude_compaction_when_supported_and_records_fallback() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
@@ -783,7 +778,7 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
 
 #[test]
 fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -841,7 +836,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
 
 #[test]
 fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
@@ -899,13 +894,10 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         "{estimate}"
     );
     assert!(estimate.lines().count() <= 3, "{estimate}");
-    let output = roomia_command()
+    let output = roomia_command(dir.path())
         .arg("--room")
         .arg(room.path())
         .args(["route", "Review the parser"])
-        .env_clear()
-        .env("HOME", dir.path())
-        .env("PATH", dir.path())
         .output()?;
     let output = String::from_utf8(output.stdout)?;
     assert!(output.contains("codex: ~200k tok"), "{output}");
@@ -970,7 +962,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
 
 #[test]
 fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -1057,13 +1049,10 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert_eq!(minutes.matches("fixture failed").count(), 2);
     assert_eq!(minutes.matches("codex did:").count(), 2);
     let cli = |args: &[&str]| {
-        roomia_command()
+        roomia_command(dir.path())
             .arg("--room")
             .arg(room.path())
             .args(args)
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", dir.path())
             .output()
     };
     let preview = cli(&["route", "Format files", "--tier", "senior"])?;
@@ -1124,7 +1113,7 @@ fn detached_calls_stream_finish_timeout_and_cancel() -> Result<()> {
         time::{Duration as Wait, Instant},
     };
 
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let fake = dir.path().join("codex");
     fs::write(
@@ -1171,13 +1160,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
     let cli = |args: &[&str]| {
-        roomia_command()
+        roomia_command(dir.path())
             .arg("--room")
             .arg(room.path())
             .args(args)
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", dir.path())
             .output()
     };
     let status = |id: &str| -> Result<Value> {
@@ -1448,7 +1434,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
 
 #[test]
 fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let clipboard = room.path().join("clipboard");
     let copier = dir.path().join("wl-copy");
@@ -1519,13 +1505,10 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     assert!(written.contains(result.to_str().unwrap()));
 
     let run = |args: &[&str]| {
-        roomia_command()
+        roomia_command(dir.path())
             .arg("--room")
             .arg(room.path())
             .args(args)
-            .env_clear()
-            .env("HOME", dir.path())
-            .env("PATH", dir.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1533,12 +1516,10 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     };
     // Statusline reads the marker directly without requiring an MCP or CLI refresh.
     let rendered = |color: u16| -> Result<()> {
-        let mut process = roomia_command()
+        let mut process = roomia_command(dir.path())
             .arg("--room")
             .arg(room.path())
             .arg("statusline")
-            // Other rooms register in the shared state dir; keep their jobs out of this output.
-            .env("XDG_STATE_HOME", dir.path().join("state"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -1577,7 +1558,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
 
 #[test]
 fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let jobs = roomia_core::jobs::Jobs::new(&room);
     let handoff = |task: &str| -> Result<String> {
@@ -1689,7 +1670,7 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
 
 #[test]
 fn job_result_bounds_legacy_warnings_and_keeps_the_full_result_available() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let jobs = roomia_core::jobs::Jobs::new(&room);
     jobs.gemini_handoff(&room, "fixture")?;
@@ -1739,7 +1720,7 @@ fn job_result_bounds_legacy_warnings_and_keeps_the_full_result_available() -> Re
 
 #[test]
 fn briefs_the_leader_from_its_own_quota_on_connect() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let cache = dir.path().join("cache/roomia");
     fs::create_dir_all(&cache)?;
@@ -1810,7 +1791,7 @@ fn briefs_the_leader_from_its_own_quota_on_connect() -> Result<()> {
 
 #[test]
 fn reminds_the_leader_of_its_posture_only_when_it_has_not_seen_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let initialize = request(
         1,
@@ -1845,7 +1826,7 @@ fn reminds_the_leader_of_its_posture_only_when_it_has_not_seen_it() -> Result<()
 
 #[test]
 fn serves_lead_and_handoff_prompts() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let replies = transcript(
         &room,
@@ -1899,7 +1880,7 @@ fn serves_lead_and_handoff_prompts() -> Result<()> {
 
 #[test]
 fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let requests = [
         json!(["Review this plan."]),
@@ -1930,7 +1911,7 @@ fn handoff_prompt_refuses_malformed_arguments_and_blank_tasks() -> Result<()> {
 
 #[test]
 fn job_status_and_quota_answer_while_a_sync_call_is_running() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let fake = dir.path().join("codex");
     fs::write(
@@ -1979,7 +1960,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
 #[test]
 fn auto_does_not_retry_edits_replies_or_successful_processes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -2087,7 +2068,7 @@ struct WorktreeFixture {
 
 impl WorktreeFixture {
     fn new(enabled: bool, sandbox: &str) -> Result<Self> {
-        let root = tempfile::tempdir()?;
+        let root = fixture_dir()?;
         let project = root.path().join("chair project");
         fs::create_dir(&project)?;
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
@@ -2170,7 +2151,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     }
 
     fn git(&self, path: &Path, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
+        let output = fixture_git(path)
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -2178,8 +2159,6 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
                 "user.email=fixture@example.invalid",
             ])
             .args(args)
-            .current_dir(path)
-            .env("HOME", self.root.path())
             .output()?;
         anyhow::ensure!(
             output.status.success(),
@@ -2569,7 +2548,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
 #[test]
 fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = workspace_lock_fixture(dir.path())?;
     let mut config = fs::OpenOptions::new()
         .append(true)
@@ -2638,7 +2617,7 @@ fn start_workspace_job(room: &Room, root: &Path, agent: &str, task: &str) -> Res
 
 #[test]
 fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
     let jobs = roomia_core::jobs::Jobs::new(&room);
@@ -2662,7 +2641,7 @@ fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result
 
     let pid = jobs.status(Some(&a))?["pid"].as_u64().unwrap();
     assert!(
-        Command::new("kill")
+        Command::new("/bin/kill")
             .args(["-s", "KILL", &pid.to_string()])
             .status()?
             .success()
@@ -2689,7 +2668,7 @@ fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result
 
 #[test]
 fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
     let jobs = roomia_core::jobs::Jobs::new(&room);
@@ -2724,7 +2703,7 @@ fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<(
 
 #[test]
 fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
     let jobs = roomia_core::jobs::Jobs::new(&room);
@@ -2739,12 +2718,26 @@ printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}
     )?;
     fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
     let control = root.join("llm-local");
-    fs::write(&control, "#!/bin/sh\nexit 0\n")?;
+    fs::write(
+        &control,
+        r#"#!/bin/sh
+case "$1" in
+    ok) exit 0 ;;
+    start) : > "$HOME/local-started" ;;
+    *) exit 2 ;;
+esac
+"#,
+    )?;
     fs::set_permissions(control, fs::Permissions::from_mode(0o700))?;
     let writer = start_workspace_job(&room, root, "codex", "hold-workspace")?;
     wait_for_file(&room.path().join("writer-started"))?;
 
-    let background = cli(&room, root)
+    // Give the detached runner its own network namespace so the host's health port is unreachable.
+    let background = fixture_command("/usr/bin/unshare", root)
+        .args(["--user", "--map-current-user", "--net", "--"])
+        .arg(env!("CARGO_BIN_EXE_roomia"))
+        .arg("--room")
+        .arg(room.path())
         .env("PATH", std::env::join_paths([root, room.path()])?)
         .args(["call", "local", "write deliverable", "--background"])
         .output()?;
@@ -2766,6 +2759,7 @@ printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}
         jobs.wait(local, Some(std::time::Duration::from_secs(4)))?["text"],
         "done"
     );
+    assert!(root.join("local-started").is_file());
     assert_eq!(fs::read_to_string(deliverable)?, "local result\n");
     let status = jobs.status(Some(local))?;
     assert_eq!(status["role"], "intern");
@@ -2776,7 +2770,7 @@ printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}
 
 #[test]
 fn trusted_intern_with_workspace_access_waits_and_is_audited() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let root = dir.path();
     let room = workspace_lock_fixture(root)?;
     let jobs = roomia_core::jobs::Jobs::new(&room);
@@ -2814,7 +2808,7 @@ fn trusted_intern_with_workspace_access_waits_and_is_audited() -> Result<()> {
 
 #[test]
 fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = workspace_lock_fixture(dir.path())?;
     let writer = data(
         &transcript(
@@ -2905,7 +2899,7 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
 fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
     use std::os::unix::fs::symlink;
 
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let work = dir.path().join("project");
     fs::create_dir(&work)?;
     let a = Room::init_with_workspace(dir.path().join("a"), Some(&work))?;
@@ -3027,8 +3021,9 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
 
 #[test]
 fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path().join("home");
+    fs::create_dir(&home)?;
     let codex = dir.path().join("custom-codex");
     let sessions = codex.join("sessions");
     fs::create_dir_all(&sessions)?;
@@ -3040,11 +3035,9 @@ fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
         .to_string(),
     )?;
     let codex_line = |variable: &str| -> Result<bool> {
-        let output = roomia_command()
-            .env_clear()
-            .env("HOME", &home)
+        let output = roomia_command(&home)
             .env(variable, &codex)
-            .arg("quota")
+            .args(["--room", "absent-room", "quota"])
             .output()?;
         assert!(output.status.success());
         Ok(String::from_utf8(output.stdout)?
@@ -3060,7 +3053,7 @@ fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
 
 #[test]
 fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
     trust_fixture(&room, home)?;
@@ -3183,7 +3176,7 @@ exit 4
 
 #[test]
 fn isolated_login_and_call_preserve_the_default_home() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
     trust_fixture(&room, home)?;
@@ -3285,7 +3278,7 @@ fi
 
 #[test]
 fn routes_instances_and_requires_opt_in_for_sibling_failover() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
     trust_fixture(&room, home)?;
@@ -3399,7 +3392,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"p
 
 #[test]
 fn account_setup_registers_only_the_current_room_until_linked() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path();
     let first = Room::init(home.join("first"))?;
     let second = Room::init(home.join("second"))?;
@@ -3453,10 +3446,10 @@ fn account_setup_registers_only_the_current_room_until_linked() -> Result<()> {
 
 #[test]
 fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path())?;
     room.set_session("codex", "fixture")?;
-    let output = roomia_command()
+    let output = roomia_command(dir.path())
         .arg("--room")
         .arg(room.path())
         .args(["open", "codex"])
@@ -3475,7 +3468,7 @@ fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()>
 
 #[test]
 fn untrusted_rooms_ignore_widening_and_keep_manual_locks() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
@@ -3598,7 +3591,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
 #[test]
 fn elicitation_handles_trust_promotion_and_exact_backlog_approval() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("routing.toml"),
@@ -3715,7 +3708,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 fn cli_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     use std::os::unix::fs::symlink;
 
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -3730,10 +3723,7 @@ fn cli_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     fs::write(room.path().join("deploy/settings.txt"), "before")?;
     symlink("/usr/bin/git", dir.path().join("git"))?;
     let git = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(room.path())
-            .output()?;
+        let output = fixture_git(room.path()).args(args).output()?;
         anyhow::ensure!(
             output.status.success(),
             "{}",
@@ -3833,7 +3823,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
 
 #[test]
 fn opencode_free_limit_falls_back_and_learns_from_stats() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
     trust_fixture(&room, home)?;
@@ -3976,10 +3966,12 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
 
 #[test]
 fn agy_quota_uses_supported_probe_and_routing_uses_the_cache() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
     let agy = home.join("agy");
+    let reset = (Utc::now() + Duration::days(3)).to_rfc3339();
+    fs::write(home.join("agy-reset"), format!("{reset}\n"))?;
     fs::write(
         &agy,
         r#"#!/bin/sh
@@ -3989,7 +3981,8 @@ case "$2" in
     *) exit 12 ;;
 esac
 printf 'probe\n' >> "$HOME/agy-probes"
-printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"2099-12-08T20:07:57Z"}}}\n'
+IFS= read -r reset < "$HOME/agy-reset" || exit 13
+printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}\n' "$reset"
 "#,
     )?;
     fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
@@ -4012,7 +4005,7 @@ printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"2099-1
 
 #[test]
 fn quota_lists_unlinked_accounts_and_uses_routing_caps_per_window() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     let config = home.join(".config/roomia");
@@ -4117,7 +4110,7 @@ limits = { five_hour = 75 }
 
 #[test]
 fn named_and_auto_calls_observe_account_caps_even_in_an_untrusted_room() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     fs::write(
@@ -4190,7 +4183,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
 
 #[test]
 fn senior_token_warning_shows_only_on_failure_and_the_hard_cap_is_configurable() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     let codex = home.join("codex");
@@ -4249,7 +4242,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
 
 #[test]
 fn a_job_that_fails_by_token_cap_timeout_or_a_429_names_the_files_it_wrote() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     let codex = home.join("codex");
@@ -4305,7 +4298,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
 
 #[test]
 fn job_dismiss_rejects_a_non_leader_even_with_delegation() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     fs::write(
         room.path().join("room.toml"),
@@ -4348,7 +4341,7 @@ fn job_dismiss_rejects_a_non_leader_even_with_delegation() -> Result<()> {
 
 #[test]
 fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let jobs = room.path().join("jobs");
     fs::create_dir_all(&jobs)?;
@@ -4395,7 +4388,7 @@ fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()
 
 #[test]
 fn measured_quota_blocks_a_tight_share_and_both_callers_can_override() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -4560,7 +4553,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
 
 #[test]
 fn a_call_that_does_not_fit_the_share_warns_before_the_work_starts() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     fs::write(
@@ -4619,6 +4612,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     );
     assert!(started["text"].is_null(), "{started}");
 
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let wait = |job: &Value| {
+        let id = job["id"].as_str().context("missing background job ID")?;
+        jobs.wait(id, Some(std::time::Duration::from_secs(5)))
+    };
+    assert_eq!(wait(&started)?["text"], "done");
+
     // A healthy primary can still fall back to an account with little quota.
     let opencode = home.join("opencode");
     fs::write(&opencode, "#!/bin/sh\nexit 1\n")?;
@@ -4647,12 +4647,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
                 && warning.contains("80% share")),
         "{planned}"
     );
+    assert_eq!(wait(&planned)?["text"], "done");
     Ok(())
 }
 
 #[test]
 fn job_result_compares_cost_with_the_agents_history_and_lessons_reach_every_room() -> Result<()> {
-    let temp = tempfile::tempdir()?;
+    let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     let other = Room::init(home.join("other"))?;

@@ -1447,7 +1447,7 @@ effort = "max"
             crate::adapters::opencode::fresh_quota(),
         ];
         let settings = Settings::default();
-        let now = Utc::now();
+        let now = "2026-12-02T12:00:00Z".parse()?;
         let decision = route("format", None, None, &quotas, &settings, now, || false)?;
         assert_eq!(decision.agent, "opencode");
         assert_eq!(decision.ranked.len(), 1);

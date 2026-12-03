@@ -1390,6 +1390,28 @@ mod tests {
 
     #[test]
     fn built_in_agents_run_on_the_primary_even_from_another_accounts_session() {
+        const CHILD: &str = "ROOMIA_PRIMARY_ENV_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "adapter::tests::built_in_agents_run_on_the_primary_even_from_another_accounts_session",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .env("TMPDIR", home.path())
+                .current_dir(home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
         let removed = |adapter: &str, session: Option<PathBuf>| {
             let mut cmd = Command::new("true");
             primary_env(&mut cmd, adapter, session);
@@ -1398,7 +1420,8 @@ mod tests {
                 .map(|(key, _)| key.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
-        let other = Some(PathBuf::from("/nonexistent/.claude-claude2"));
+        let home = tempfile::tempdir().unwrap();
+        let other = Some(home.path().join("other-account"));
         let claude = removed("claude", other.clone());
         for name in [
             "CLAUDE_CONFIG_DIR",

@@ -177,7 +177,7 @@ mod tests {
         room.log_cost(entry("codex", None, 50, 5, 8, now))?;
         room.log_cost(entry("claude", None, 30, 7, 4, now))?;
 
-        let output = table(&room, None, By::Agent)?;
+        let output = named_table(&room, None, By::Agent, &Names::default())?;
 
         assert!(output.lines().any(|line| {
             line.starts_with("claude")
@@ -202,7 +202,7 @@ mod tests {
         room.log_cost(entry("codex", Some("work"), 80, 10, 12, now))?;
         room.log_cost(entry("codex", Some("personal"), 40, 5, 6, now))?;
 
-        let output = table(&room, None, By::Agent)?;
+        let output = named_table(&room, None, By::Agent, &Names::default())?;
 
         assert!(output.lines().any(|line| line.starts_with("work")));
         let renamed = named_table(
@@ -228,7 +228,7 @@ mod tests {
         room.log_cost(entry("codex", None, 100, 20, 10, now))?;
         room.log_cost(entry("claude", None, 30, 7, 4, now))?;
 
-        let output = table(&room, None, By::Agent)?;
+        let output = named_table(&room, None, By::Agent, &Names::default())?;
 
         assert!(output.lines().any(|line| {
             line.starts_with("TOTAL")
@@ -254,7 +254,12 @@ mod tests {
             now - TimeDelta::minutes(30),
         ))?;
 
-        let output = table(&room, Some(Duration::from_secs(60 * 60)), By::Agent)?;
+        let output = named_table(
+            &room,
+            Some(Duration::from_secs(60 * 60)),
+            By::Agent,
+            &Names::default(),
+        )?;
 
         assert!(!output.lines().any(|line| line.starts_with("codex")));
         assert!(output.lines().any(|line| line.starts_with("claude")));

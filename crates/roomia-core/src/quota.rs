@@ -927,7 +927,7 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T07:00:00Z");
-        let quota = read_codex_sessions(&codex_sessions(home.path()), now);
+        let quota = read_codex_account(home.path(), Some(&home.path().join(".codex")), now);
         assert_eq!(quota.plan.as_deref(), Some("fixture"));
         assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
@@ -949,7 +949,7 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T17:40:00Z");
-        let quota = read_codex_sessions(&codex_sessions(home.path()), now);
+        let quota = read_codex_account(home.path(), Some(&home.path().join(".codex")), now);
         assert_eq!(quota.error, None);
         assert_eq!(quota.windows[0].used, Reading::Limited);
         assert_eq!(

@@ -9,12 +9,25 @@ use anyhow::Result;
 use chrono::{TimeDelta, Utc};
 use serde_json::json;
 
-fn statusline(home: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia"))
-        .args(args)
+fn roomia(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+    command
         .env_clear()
         .env("HOME", home)
-        .current_dir(home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("PATH", home)
+        .env("TMPDIR", home)
+        .env("TZ", "UTC")
+        .current_dir(home);
+    command
+}
+
+fn statusline(home: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
+    let mut child = roomia(home)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -95,10 +108,8 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
             .stdout
             .is_empty()
     );
-    let quota = Command::new(env!("CARGO_BIN_EXE_roomia"))
+    let quota = roomia(home)
         .args(["--room", room.to_str().unwrap(), "quota"])
-        .env_clear()
-        .env("HOME", home)
         .output()?;
     assert!(quota.status.success());
     let quota = String::from_utf8(quota.stdout)?;
@@ -154,30 +165,27 @@ fn caches_claude_statusline_readings_per_account() -> Result<()> {
         "[claude2]\nadapter = 'claude'\nconfig_dir = '~/second'\n\
          [claude-review]\nadapter = 'claude'\n",
     )?;
+    let reset = (Utc::now() + TimeDelta::hours(4)).timestamp();
     let reading = |used| {
         serde_json::to_vec(&json!({
             "cwd": home,
             "rate_limits": {"five_hour": {
-                "used_percentage": used, "resets_at": (Utc::now() + TimeDelta::hours(4)).timestamp()
+                "used_percentage": used, "resets_at": reset
             }}
         }))
     };
     statusline(home, &["statusline"], &reading(21)?)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_roomia"))
+    let mut child = roomia(home)
         .arg("statusline")
-        .env_clear()
-        .env("HOME", home)
         .env("CLAUDE_CONFIG_DIR", &second)
         .stdin(Stdio::piped())
         .spawn()?;
     child.stdin.take().unwrap().write_all(&reading(66)?)?;
     assert!(child.wait()?.success());
-    let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+    let output = roomia(home)
         .arg("--room")
         .arg(room.path())
         .arg("quota")
-        .env_clear()
-        .env("HOME", home)
         .output()?;
     assert!(output.status.success());
     let output = String::from_utf8(output.stdout)?;
@@ -217,28 +225,25 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
         bin.join("claude"),
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )?;
+    let reset = (Utc::now() + TimeDelta::hours(4)).timestamp();
     let reading = |used| {
         serde_json::to_vec(&json!({
             "cwd": home,
             "rate_limits": {"five_hour": {
-                "used_percentage": used, "resets_at": (Utc::now() + TimeDelta::hours(4)).timestamp()
+                "used_percentage": used, "resets_at": reset
             }}
         }))
     };
-    let roomia = |envs: &[(&str, &Path)]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
-        command
-            .env_clear()
-            .env("HOME", home)
-            .env("PATH", &bin)
-            .current_dir(home);
+    let account_cli = |envs: &[(&str, &Path)]| {
+        let mut command = roomia(home);
+        command.env("PATH", &bin);
         for (key, value) in envs {
             command.env(key, value);
         }
         command
     };
     statusline(home, &["statusline"], &reading(21)?)?;
-    let mut child = roomia(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])
+    let mut child = account_cli(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])
         .arg("statusline")
         .stdin(Stdio::piped())
         .spawn()?;
@@ -255,7 +260,7 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
     );
 
     // Run from claude2's session: the built-in claude still means the primary account.
-    let quota = roomia(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])
+    let quota = account_cli(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])
         .arg("--room")
         .arg(room.path())
         .arg("quota")
@@ -275,7 +280,7 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
     );
 
     let briefing = |envs: &[(&str, &Path)]| -> Result<String> {
-        let output = roomia(envs)
+        let output = account_cli(envs)
             .arg("--room")
             .arg(room.path())
             .args(["briefing", "--leader", "claude"])
@@ -305,10 +310,12 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
     // Names chosen once for every room, the primary's included; the role only adds a mark, and
     // a name is accepted wherever the id is.
     for (id, new) in [("claude", "mat"), ("claude2", "work")] {
-        let output = roomia(&[]).args(["account", "rename", id, new]).output()?;
+        let output = account_cli(&[])
+            .args(["account", "rename", id, new])
+            .output()?;
         assert!(output.status.success(), "{output:?}");
     }
-    let refused = roomia(&[])
+    let refused = account_cli(&[])
         .args(["account", "rename", "work", "claude"])
         .output()?;
     assert!(!refused.status.success(), "{refused:?}");
@@ -317,7 +324,7 @@ fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result
     assert!(text.contains("mat (primary) 5h 21%"), "{text}");
     let text = briefing(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])?;
     assert!(text.contains("\nwork (leader): 5h 66%"), "{text}");
-    let quota = roomia(&[])
+    let quota = account_cli(&[])
         .arg("--room")
         .arg(room.path())
         .args(["quota", "work"])

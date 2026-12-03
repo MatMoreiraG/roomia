@@ -138,7 +138,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn checks_control_command_and_refuses_calls_when_unavailable() -> Result<()> {
+    fn checks_control_command_and_reports_unavailable_power() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let ctl = dir.path().join("fake-ctl");
@@ -152,7 +152,7 @@ mod tests {
         fs::write(&ctl, "#!/bin/sh\nexit 1\n")?;
         assert!(!local.available(&room));
         assert_eq!(
-            local.call(&room, "fixture").unwrap_err().to_string(),
+            local.check_power(&room).unwrap_err().to_string(),
             UNAVAILABLE
         );
         Ok(())

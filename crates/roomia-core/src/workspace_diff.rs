@@ -347,6 +347,9 @@ fn git_head(workspace: &Path) -> Option<String> {
 }
 
 fn git(workspace: &Path) -> Command {
+    #[cfg(test)]
+    let mut cmd = crate::test_git(workspace);
+    #[cfg(not(test))]
     let mut cmd = Command::new("git");
     cmd.current_dir(workspace)
         .stdin(Stdio::null())
