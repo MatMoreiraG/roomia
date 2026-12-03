@@ -28,6 +28,7 @@ mod calls;
 mod cost;
 mod handoff;
 mod instances;
+mod lead;
 mod manual;
 mod mcp;
 mod statusline;
@@ -173,6 +174,15 @@ enum Action {
         leader: Option<String>,
     },
     Mcp,
+    /// Open an interactive leader session on ACCOUNT (claude, codex or an extra account such as
+    /// claude2) with roomia's MCP server for this room and your global instructions. It runs in the
+    /// account's interactive config dir (`~/.claude-NAME` or its first alias), not the one jobs use.
+    Lead {
+        account: String,
+        /// Extra arguments for the CLI, after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     Open {
         #[arg(value_parser = parse_agent_name)]
         agent: String,
@@ -563,6 +573,11 @@ fn main() -> Result<()> {
                     account::list(false)?;
                 }
             }
+        }
+        Action::Lead { account, args } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            lead::run(room.path(), &account, &args)?;
         }
         Action::Login { agent, yes } => {
             human_command()?;
