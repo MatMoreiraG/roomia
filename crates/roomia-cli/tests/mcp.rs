@@ -1380,7 +1380,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(timed["seen_at"].is_null());
     assert_eq!(
         mcp("job_result", json!({"id":timed_id}))?["result"]["isError"],
-        true
+        false
     );
     assert!(status(timed_id)?["seen_at"].is_string());
     let waited = cli(&["job", "wait", timed_id])?;
@@ -5649,14 +5649,26 @@ fn owed_is_present_across_tools_and_clears_when_results_are_read() -> Result<()>
             fs::write(room.path().join(format!("jobs/{id}.md")), "done")?;
         } else {
             job["error"] = "fixture failed".into();
+            job["changes"] = "M src/lib.rs".into();
+            fs::write(room.path().join(format!("jobs/{id}.md")), "partial reply")?;
         }
         fs::write(record, serde_json::to_vec(&job)?)?;
         Ok(id)
     };
-    let fresh = fixture("fresh", "done", 0)?;
+    let fresh = fixture("fresh", "done", 1)?;
     let old = fixture("old", "done", 8)?;
     let failed = fixture("failed", "failed", 0)?;
-    let owed = format!("2 unread ({old},{failed}), oldest 8m, 1 failed");
+    let owed = format!("3 unread ({old},{fresh},{failed}), oldest 8m, 1 failed");
+    let bar = || -> Result<String> {
+        let mut child = cli(&room, home)
+            .args(["statusline", "--no-color"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(b"{}")?;
+        Ok(String::from_utf8(child.wait_with_output()?.stdout)?)
+    };
+    assert!(bar()?.contains("3 unread"));
     let called_agent = cli(&room, home)
         .env("ROOMIA_ROLE", "junior")
         .args(["job", &old])
@@ -5695,14 +5707,23 @@ fn owed_is_present_across_tools_and_clears_when_results_are_read() -> Result<()>
     }
     assert_eq!(
         data(&replies[4])["owed"],
-        format!("1 unread ({failed}), oldest 0m, 1 failed")
+        format!("2 unread ({fresh},{failed}), oldest 1m, 1 failed")
     );
     for reply in &replies[5..7] {
-        assert_eq!(reply["result"]["isError"], true);
-        assert!(content(reply).contains("fixture failed") && !content(reply).contains("owed:"));
+        assert_eq!(reply["result"]["isError"], false);
+        let result = data(reply);
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["error"], "fixture failed");
+        assert_eq!(result["changes"], "M src/lib.rs");
+        assert_eq!(
+            result["partial_reply"],
+            json!(room.path().join(format!("jobs/{failed}.md")))
+        );
+        assert_eq!(result["owed"], format!("1 unread ({fresh}), oldest 1m"));
     }
+    assert!(bar()?.contains("1 unread"));
     let status = data(&replies[7]);
-    assert!(status.get("owed").is_none());
+    assert_eq!(status["owed"], format!("1 unread ({fresh}), oldest 1m"));
     assert_eq!(status["unread_jobs"][0]["id"], fresh);
     let lessons = fs::read_to_string(home.join(".config/roomia/agents/codex.lessons.md"))?;
     assert_eq!(lessons.lines().count(), 2, "{lessons}");

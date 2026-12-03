@@ -54,6 +54,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         .filter(|path| !path.is_empty())
         .map(Path::new);
     let own = statusline_jobs(&room);
+    let unread = own.iter().filter(|job| job.unread_finish()).count();
     let canonical = room.canonicalize().unwrap_or_else(|_| room.clone());
     register_pending(&canonical, &own, now);
     let mut rooms = vec![Room {
@@ -79,7 +80,12 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         .as_deref()
         .map(|home| claude_quota(home, &room, &settings, now))
         .unwrap_or_default();
-    let line = [jobs, quota]
+    let unread = if unread > 0 {
+        format!("{unread} unread")
+    } else {
+        String::new()
+    };
+    let line = [jobs, unread, quota]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
