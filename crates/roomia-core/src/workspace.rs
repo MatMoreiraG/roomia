@@ -1150,7 +1150,7 @@ impl Call<'_> {
                 let remaining =
                     paths.map_or_else(|| observed.clone(), |paths| intersection(observed, paths));
                 if !remaining.is_empty() {
-                    let paths = workspace_diff::display(&remaining).replace('\n', ", ");
+                    let paths = workspace_diff::summary(&remaining, &self.workspace.root);
                     let peer = ledger.labels.get(peer).map_or("another job", String::as_str);
                     warnings.push(format!(
                         "Workspace changes between snapshots shared with {peer} (attribution uncertain): {paths}"
@@ -1607,6 +1607,27 @@ mod tests {
         assert!(warning.contains("another job") && warning.contains("during-overlap"));
         assert!(!warning.contains("idle"));
         assert!(!warning.contains("before-peer"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_huge_ambiguous_interval_gives_a_bounded_warning() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let workspace = Workspace::lock(&room, Access::Shared)?;
+        let first = workspace.start(&room, "first")?;
+        let second = workspace.start(&room, "second")?;
+        let name = "x".repeat(200);
+        for n in 0..2_000 {
+            fs::write(room.path().join(format!("{name}-{n:04}")), "")?;
+        }
+        let warning = second.finish()?.warning.unwrap();
+        assert!(warning.len() < 2_000, "{} characters", warning.len());
+        assert!(warning.contains("2000 paths: "), "{warning}");
+        assert!(warning.contains(&format!("{name}-0000")), "{warning}");
+        assert!(warning.contains("and 1995 more (see `git -C "), "{warning}");
+        assert!(!warning.contains(&format!("{name}-0005")), "{warning}");
+        assert!(first.finish()?.warning.unwrap().len() < 2_000);
         Ok(())
     }
 

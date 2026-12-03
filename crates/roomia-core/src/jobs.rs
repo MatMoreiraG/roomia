@@ -1884,7 +1884,11 @@ impl Jobs {
             })),
             Status::Done => {
                 let mut result = job.result.clone().context("missing job result")?;
-                result["text"] = fs::read_to_string(self.path(&id, "md")?)?.into();
+                let text = fs::read_to_string(self.path(&id, "md")?)?;
+                if let Some(tests) = test_counts(&text) {
+                    result["tests"] = tests.into();
+                }
+                result["text"] = text.into();
                 Ok(result)
             }
             Status::Queued => bail!("job is queued"),
@@ -2101,6 +2105,37 @@ fn factual_lesson(
         date,
         format!("{flags}{model}, effort {effort}, {role}, wall {wall}, {usage}"),
     )
+}
+
+/// Totals of the `cargo test` summary lines quoted in a reply
+/// (`test result: ok. 5 passed; 0 failed; 2 ignored; ...`), so "tests pass" never hides tests
+/// that failed or were ignored or skipped (for example inside a sandbox).
+fn test_counts(text: &str) -> Option<String> {
+    let (mut runs, mut passed, mut failed, mut ignored) = (0, 0u64, 0u64, 0u64);
+    for line in text.lines() {
+        let Some((_, summary)) = line.split_once("test result: ") else {
+            continue;
+        };
+        let mut counts = BTreeMap::new();
+        for part in summary.split(';') {
+            let mut words = part.split_whitespace().rev();
+            if let (Some(label), Some(Ok(count))) = (words.next(), words.next().map(str::parse)) {
+                counts.insert(label, count);
+            }
+        }
+        if let (Some(p), Some(f)) = (counts.get("passed"), counts.get("failed")) {
+            runs += 1;
+            passed += p;
+            failed += f;
+            ignored += counts.get("ignored").copied().unwrap_or_default();
+        }
+    }
+    (runs > 0).then(|| {
+        format!(
+            "{passed} passed, {failed} failed, {ignored} ignored or skipped \
+             (from {runs} cargo test summary lines in the reply)"
+        )
+    })
 }
 
 /// One line saying whether an overrun counted as an estimating mistake or as an error.
@@ -2884,6 +2919,35 @@ mod tests {
     }
 
     #[test]
+    fn a_result_states_passed_failed_and_ignored_tests_quoted_in_the_reply() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for (id, reply) in [
+            (
+                "ran",
+                "All tests pass.\n```\ntest result: ok. 197 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.02s\n\
+                 test result: FAILED. 48 passed; 8 failed; 3 ignored; 0 measured; 0 filtered out\n```\n",
+            ),
+            ("claimed", "All tests pass."),
+        ] {
+            let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+            job.status = Status::Done;
+            job.finished = Some(Utc::now());
+            job.result = Some(json!({"agent": "codex"}));
+            jobs.save(&job)?;
+            jobs.save_reply(id, reply)?;
+        }
+        assert_eq!(
+            jobs.result("id ran")?["tests"],
+            "245 passed, 8 failed, 4 ignored or skipped (from 2 cargo test summary lines in the reply)"
+        );
+        assert!(jobs.result("id claimed")?.get("tests").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn a_fallback_must_take_the_global_lock_before_claiming_a_capped_agent() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let first = Room::init(dir.path().join("first"))?;
@@ -3156,6 +3220,37 @@ mod tests {
         jobs.save(&job)
     }
 
+    /// Waits until no open file description holds the runner lock at `path`. A process that a
+    /// concurrent test spawns while the lock is held inherits the descriptor (fork copies the fd
+    /// table) and keeps the lock until it execs, so the lock can outlive the `File` for a moment.
+    fn wait_until_unlocked(path: &Path) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runner_lock_held(&File::open(path)?) {
+            ensure!(
+                Instant::now() < deadline,
+                "{} is still locked",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    /// Stands in for another test thread spawning a process while a lock is held: a forked child
+    /// shares every open file description until it execs or exits, here `delay` later.
+    /// (`Command::spawn` cannot stand in: it waits for the child's exec before returning.)
+    fn fork_holding_descriptors(delay: Duration) -> Result<nix::unistd::Pid> {
+        use nix::unistd::{ForkResult, fork};
+        // SAFETY: the child only sleeps and exits, both async-signal-safe.
+        match unsafe { fork() }? {
+            ForkResult::Child => {
+                thread::sleep(delay);
+                unsafe { nix::libc::_exit(0) }
+            }
+            ForkResult::Parent { child } => Ok(child),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_liveness_probe_cannot_exclude_the_starting_runner() -> Result<()> {
@@ -3179,6 +3274,7 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(60))?;
         assert!(runner_alive(&jobs.0, "start", u32::MAX - 1, Some(1)));
         drop(runner);
+        wait_until_unlocked(&path)?;
         assert!(!runner_alive(&jobs.0, "start", u32::MAX - 1, Some(1)));
         Ok(())
     }
@@ -3193,6 +3289,8 @@ mod tests {
         // The runner holds its lock; the observer cannot see its pid, as from inside a sandbox.
         let runner = jobs.hold_runner_lock("live1")?;
         assert!(jobs.hold_runner_lock("live1").is_err());
+        // Under a parallel test run another thread may fork right now; make that deterministic.
+        let child = fork_holding_descriptors(Duration::from_millis(300))?;
         let mut job = jobs.read("live1")?;
         jobs.refresh(&mut job)?;
         assert_eq!(job.status, Status::Running);
@@ -3202,9 +3300,11 @@ mod tests {
         assert_eq!(jobs.read("live1")?.status, Status::Running);
         // The runner dies (the lock goes with it): now it is stale, once the start grace is over.
         drop(runner);
+        let run = jobs.path("live1", "run")?;
+        wait_until_unlocked(&run)?;
         File::options()
             .write(true)
-            .open(jobs.path("live1", "run")?)?
+            .open(&run)?
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))?;
         assert_eq!(statusline_jobs(room.path())[0].status, Status::Failed);
         jobs.refresh(&mut job)?;
@@ -3213,6 +3313,7 @@ mod tests {
             jobs.read("live1")?.error.as_deref(),
             Some("stale job: runner exited without recording a result")
         );
+        nix::sys::wait::waitpid(child, None)?;
         Ok(())
     }
 
@@ -3246,6 +3347,7 @@ mod tests {
         legacy.try_lock()?;
         assert!(runner_alive(&jobs.0, "legacy", u32::MAX - 1, Some(1)));
         drop(legacy);
+        wait_until_unlocked(&jobs.path("legacy", "run")?)?;
         assert!(!runner_alive(&jobs.0, "legacy", u32::MAX - 1, Some(1)));
         Ok(())
     }

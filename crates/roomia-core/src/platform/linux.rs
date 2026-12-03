@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn home_policies_mask_fixture_paths_and_keep_agent_state() -> Result<()> {
         // The sandbox mounts its own /tmp, so put this mock HOME elsewhere.
-        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let home = crate::sandbox_fixture_dir()?;
         let workspace = home.path().join("project");
         let room = home.path().join("room");
         let config = home.path().join(".config/opencode");
@@ -964,11 +964,11 @@ mod tests {
         }
 
         // Keep the fake home outside the private /tmp so its cache is visible read-only.
-        let home = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let home = crate::sandbox_fixture_dir()?;
         let cache = home.path().join(".cache");
         let tool_cache = cache.join("opencode");
         fs::create_dir_all(&tool_cache)?;
-        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let temp = crate::sandbox_fixture_dir()?;
         let outside = temp.path().join("roomia-sbx-test.txt");
         let workspace = temp.path().join("workspace");
         let room = workspace.join(".roomia");
