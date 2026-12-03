@@ -1738,6 +1738,21 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
     assert!(finished[0]["error"].as_str().unwrap().contains("cancelled"));
     assert_eq!(finished[1]["status"], "done");
     assert_eq!(data(&replies[2])["unread_jobs"], json!([]));
+
+    let again = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            9,
+            "job_wait",
+            json!({"ids":[first, third], "timeout_seconds":0}),
+        )],
+        false,
+    )?;
+    let repeat = data(&again[0]);
+    assert_eq!(repeat["finished"], json!([]));
+    assert_eq!(repeat["already_delivered"], json!([first, third]));
+    assert!(repeat["note"].as_str().unwrap().contains("job_result"));
     Ok(())
 }
 
