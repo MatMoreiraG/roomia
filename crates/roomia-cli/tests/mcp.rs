@@ -3381,6 +3381,35 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         "{started}"
     );
     assert!(started["text"].is_null(), "{started}");
+
+    // A healthy primary can still fall back to an account with little quota.
+    let opencode = home.join("opencode");
+    fs::write(&opencode, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nweight = 9\n[codex]\nlimits = { five_hour = 80 }\n",
+    )?;
+    let responses = transcript(
+        &room,
+        home,
+        &[tool(
+            2,
+            "call_agent",
+            json!({"agent":"auto","task":"Format files","tier":"junior","estimate":30,"background":false}),
+        )],
+        false,
+    )?;
+    let planned = data(&responses[0]);
+    assert_eq!(planned["agent"], "opencode", "{planned}");
+    assert!(planned["text"].is_null(), "{planned}");
+    assert!(
+        planned["warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("If used as a fallback, codex:")
+                && warning.contains("80% share")),
+        "{planned}"
+    );
     Ok(())
 }
 
