@@ -31,6 +31,9 @@ const LESSON_FILE_BYTES: u64 = (KEPT_LESSONS * (LESSON_CHARS * 4 + 16)) as u64;
 const MAX_LINES: usize = 40;
 const OWN_ACCOUNTS: &str =
     "Use accounts you own. Each instance with a separate login is for one of your own accounts.";
+const TEST_COUNTS: &str = "\"Tests pass\" is not a result: a sandbox can skip tests. Ask for passed, \
+     failed and ignored/skipped counts; job_result shows `tests` when the reply quotes cargo's \
+     `test result:` lines.";
 
 fn card(adapter: &str) -> Option<&'static str> {
     Some(match adapter {
@@ -126,6 +129,7 @@ fn newest_lessons(file: Option<File>) -> Vec<String> {
 fn compose(card: &str, user: Option<&Path>, room: &Path, name: &str) -> String {
     let mut lines: Vec<_> = card.lines().take(CARD_LINES).map(str::to_owned).collect();
     lines.push(OWN_ACCOUNTS.into());
+    lines.push(TEST_COUNTS.into());
     let lessons = newest_lessons(user.and_then(|dir| lessons_file(dir, name)));
     let reserved = if lessons.is_empty() {
         0
@@ -276,6 +280,7 @@ mod tests {
         fs::create_dir_all(&room).unwrap();
         let card = compose("summary: test", Some(&user), &room, "codex");
         assert!(!card.contains("notes"), "{card}");
+        assert!(card.contains("failed and ignored/skipped counts"), "{card}");
         write_notes(&user, "codex", &"line\n".repeat(100));
         write_notes(&room, "codex", "room line");
         let card = compose("summary: test", Some(&user), &room, "codex");

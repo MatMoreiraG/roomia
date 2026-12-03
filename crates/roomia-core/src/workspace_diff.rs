@@ -184,6 +184,29 @@ pub(crate) fn display(paths: &Paths) -> String {
         .join("\n")
 }
 
+/// Paths a warning names before it summarises the rest.
+const WARNING_PATHS: usize = 5;
+
+/// A bounded, single-line list of `paths` for a warning: the count, the first few paths and where
+/// to see the others, so a call that touched thousands of files cannot flood a job result.
+pub(crate) fn summary(paths: &Paths, workspace: &Path) -> String {
+    let shown = paths
+        .iter()
+        .take(WARNING_PATHS)
+        .map(|path| String::from_utf8_lossy(path).replace(['\r', '\n'], " "))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = paths.len().saturating_sub(WARNING_PATHS);
+    if more == 0 {
+        return shown;
+    }
+    format!(
+        "{} paths: {shown} and {more} more (see `git -C {} status`)",
+        paths.len(),
+        crate::trust::shell_quote(&workspace.to_string_lossy())
+    )
+}
+
 fn walk(
     workspace: &Path,
     dir: &Path,
