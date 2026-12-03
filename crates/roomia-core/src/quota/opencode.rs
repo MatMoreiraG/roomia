@@ -1,4 +1,9 @@
-use std::{env, path::PathBuf, process::Command, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use anyhow::Result;
 use chrono::{DateTime, Local, NaiveDate, Utc};
@@ -23,6 +28,7 @@ struct Cache {
     stats_since: Option<NaiveDate>,
     tokens_at_hit: Option<u64>,
     allowances: Vec<u64>,
+    allowance_at: Option<DateTime<Utc>>,
 }
 
 fn path(config: &Config) -> PathBuf {
@@ -47,6 +53,10 @@ pub(crate) fn opencode_limited(config: &Config, now: DateTime<Utc>) -> Option<Da
 
 pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
     let cache = read_json::<Cache>(&path(config)).unwrap_or_default();
+    build(cache, now, |since| stats(config, since, now))
+}
+
+fn build(cache: Cache, now: DateTime<Utc>, usage: impl FnOnce(NaiveDate) -> Option<u64>) -> Quota {
     let mut window = Window {
         name: "Free".into(),
         used: Reading::Unknown,
@@ -57,6 +67,11 @@ pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
     let mut error = None;
     if window.resets_at.is_some() {
         window.used = Reading::Limited;
+    } else if !cache.allowances.is_empty()
+        && (cache.allowance_at.is_none() || cache.allowance_at != cache.hit_at)
+    {
+        error =
+            Some("OpenCode free allowance unknown: no sample verified for the latest limit hit");
     } else if cache
         .estimate_for_ms
         .zip(cache.limited_until)
@@ -68,9 +83,7 @@ pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
         cache.tokens_at_hit,
         median(cache.allowances),
     ) {
-        if let Some(used) =
-            stats(config, since, now).and_then(|tokens| tokens.checked_sub(baseline))
-        {
+        if let Some(used) = usage(since).and_then(|tokens| tokens.checked_sub(baseline)) {
             window.used = Reading::Estimate((100.0 * used as f64 / allowance).min(100.0) as f32);
             window.read_at = Some(now);
         } else {
@@ -122,7 +135,11 @@ pub(crate) fn record_opencode_limit(
 impl LimitSample {
     pub(crate) fn collect(self, config: &Config) -> Result<()> {
         let reading = stats(config, self.since, self.hit_at);
-        edit_json(&path(config), |cache: &mut Cache| {
+        self.store_reading(&path(config), reading)
+    }
+
+    fn store_reading(self, path: &Path, reading: Option<u64>) -> Result<()> {
+        edit_json(path, |cache: &mut Cache| {
             if cache.hit_at != Some(self.hit_at) {
                 return Ok(());
             }
@@ -133,11 +150,13 @@ impl LimitSample {
                     .filter(|used| *used > 0)
                 {
                     cache.allowances.push(sample);
+                    cache.allowance_at = Some(self.hit_at);
                     if cache.allowances.len() > SAMPLES {
                         cache.allowances.remove(0);
                     }
                 } else if baseline.is_some_and(|baseline| total < baseline) {
                     cache.allowances.clear();
+                    cache.allowance_at = None;
                 }
             }
             cache.tokens_at_hit = reading;
@@ -191,4 +210,80 @@ fn stats_tokens(data: &Value) -> Option<u64> {
             .saturating_add(tokens["output"].as_u64()?)
             .saturating_add(tokens["reasoning"].as_u64().unwrap_or_default()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeDelta;
+
+    fn stored_sample() -> Cache {
+        serde_json::from_str(
+            r#"{
+                "limited_until": "2026-12-04T00:33:35.481718879Z",
+                "estimate_for_ms": 60170000,
+                "hit_at": "2026-12-03T07:50:45.481718879Z",
+                "stats_since": "2026-12-03",
+                "tokens_at_hit": 1798466,
+                "allowances": [1798466]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn legacy_sample_preserves_reported_cooldown_but_cannot_verify_a_percentage() {
+        let cache = stored_sample();
+        let now = cache.limited_until.unwrap();
+        let quota = build(cache, now - TimeDelta::seconds(1), |_| panic!("read stats"));
+        assert_eq!(quota.windows[0].used, Reading::Limited);
+        let quota = build(stored_sample(), now, |_| panic!("read stats"));
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
+        assert!(quota.error.unwrap().contains("free allowance unknown"));
+    }
+
+    #[test]
+    fn latest_limit_hit_requires_a_fresh_positive_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE);
+        let mut cache = stored_sample();
+        cache.allowance_at = cache.hit_at;
+        let reset = cache.limited_until.unwrap();
+        let baseline = cache.tokens_at_hit.unwrap();
+        std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
+        let quota = build(cache, reset, |_| Some(baseline + baseline / 2));
+        assert_eq!(quota.windows[0].used, Reading::Estimate(50.0));
+
+        let new_hit = reset + TimeDelta::hours(1);
+        let new_reset = new_hit + TimeDelta::hours(2);
+        edit_json(&path, |cache: &mut Cache| {
+            cache.hit_at = Some(new_hit);
+            cache.limited_until = Some(new_reset);
+            Ok(())
+        })
+        .unwrap();
+        let quota = build(read_json(&path).unwrap(), new_reset, |_| {
+            panic!("read stale stats")
+        });
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
+        assert!(quota.error.unwrap().contains("latest limit hit"));
+
+        let since = read_json::<Cache>(&path).unwrap().stats_since.unwrap();
+        let sample = || LimitSample {
+            hit_at: new_hit,
+            since,
+            first: false,
+        };
+        sample().store_reading(&path, Some(baseline)).unwrap();
+        let quota = build(read_json(&path).unwrap(), new_reset, |_| {
+            panic!("read stale stats")
+        });
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
+
+        sample().store_reading(&path, Some(2 * baseline)).unwrap();
+        let quota = build(read_json(&path).unwrap(), new_reset, |_| {
+            Some(2 * baseline + baseline / 2)
+        });
+        assert_eq!(quota.windows[0].used, Reading::Estimate(50.0));
+    }
 }

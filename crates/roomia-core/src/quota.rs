@@ -14,7 +14,7 @@ mod agy;
 pub mod copilot;
 pub(crate) mod limits;
 
-pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
+pub use limits::{Budgets, Limit, LimitReached, Limits, Threshold, config_root};
 mod opencode;
 
 pub use opencode::read_opencode;
@@ -27,9 +27,9 @@ const CLAUDE_CACHE: &str = "claude-rate.json";
 /// A rough share of the 5 h window one minute of agent work uses, to tell whether an estimate
 /// fits; real use varies widely with the model and effort.
 pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
-/// A 5 h reading older than this may hide work done since.
+/// A Claude or Codex reading older than this may hide work done since.
 const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
-/// A predicted overrun blocks dispatch in the last ten points of a configured 5 h share.
+/// The sizing check considers the last ten points of configured 5 h headroom.
 const SMALL_HEADROOM: f64 = 10.0;
 
 #[derive(Clone, Debug)]
@@ -45,26 +45,121 @@ impl Quota {
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.windows
             .extend(limits.missing_windows(&self.windows).collect::<Vec<_>>());
+        for diagnostic in limits.error().into_iter().chain(limits.warning()) {
+            self.error = Some(match self.error {
+                Some(error) => format!("{error}; {diagnostic}"),
+                None => diagnostic.to_owned(),
+            });
+        }
         self.limits = limits;
         self
     }
 
     pub fn check_limits(&self) -> Result<()> {
-        for window in &self.windows {
-            if let Some(limit) = self.limits.for_window(window)
-                && limit.reached(window.used)
-            {
-                return Err(LimitReached(format!(
-                    "{}: {}. Edit {} in {} to change the limit.",
-                    self.agent,
-                    limit.display(window),
-                    limit.key,
-                    limit.path.display()
-                ))
-                .into());
-            }
+        self.check_thresholds(false, Default::default(), Utc::now())
+    }
+
+    pub fn check_thresholds(
+        &self,
+        confirmed: bool,
+        forecast: crate::action_cost::QuotaForecast,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.check_caps(forecast, now)?;
+        if !confirmed && let Some(details) = self.crossing(forecast, now, Limit::asks_by) {
+            return Err(LimitReached(format!(
+                "{}: quota ask threshold {details}. Please ask the user; they can rerun the call in their \
+                 terminal with `roomia call --confirm-quota`.",
+                self.agent,
+            )).into());
         }
         Ok(())
+    }
+
+    pub(crate) fn check_caps(
+        &self,
+        forecast: crate::action_cost::QuotaForecast,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.check_reported_caps(forecast, now)?;
+        for window in &self.windows {
+            let Some(limit) = self.limits.for_window(window) else {
+                continue;
+            };
+            let max_age = if self.agent == "agy" {
+                agy::READ_INTERVAL
+            } else {
+                STALE_READING
+            };
+            let reason = if window.resets_at.is_some_and(|reset| reset <= now) {
+                "predates the window reset"
+            } else if window.used == Reading::Unknown || window.read_at.is_none() {
+                "is unavailable"
+            } else if window
+                .read_at
+                .is_some_and(|read| read > now || now - read >= max_age)
+            {
+                "is stale or has an invalid timestamp"
+            } else {
+                continue;
+            };
+            return Err(LimitReached(format!(
+                "{}: cannot verify cap {} because the {} quota reading {reason}. Refresh quota before calling.",
+                self.agent, limit.cap, window.name,
+            )).into());
+        }
+        Ok(())
+    }
+
+    /// Quota refresh is allowed when readings are missing, but respects a reported cap.
+    pub fn check_reported_caps(
+        &self,
+        forecast: crate::action_cost::QuotaForecast,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.limits.validate(&self.agent)?;
+        if let Some(details) = self.crossing(forecast, now, Limit::reached_by) {
+            return Err(LimitReached(format!("{}: quota cap {details}.", self.agent)).into());
+        }
+        Ok(())
+    }
+
+    fn crossing(
+        &self,
+        forecast: crate::action_cost::QuotaForecast,
+        now: DateTime<Utc>,
+        crosses: fn(&Limit, Reading, f32) -> bool,
+    ) -> Option<String> {
+        self.windows.iter().find_map(|window| {
+            let limit = self.limits.for_window(window)?;
+            let used = if window.resets_at.is_some_and(|reset| reset <= now) {
+                Reading::Exact(0.0)
+            } else {
+                window.used
+            };
+            let prediction = forecast.for_window(&window.name);
+            let status = if crosses(limit, used, 0.0) {
+                "reached".into()
+            } else if let Some(prediction) = prediction
+                && crosses(limit, used, prediction.high as f32)
+            {
+                format!(
+                    "would be reached (recent jobs cost {} points)",
+                    prediction.range()
+                )
+            } else {
+                return None;
+            };
+            let routing = limit.routing_cap.as_ref().map_or_else(String::new, |path| {
+                format!(", capped by {}", path.display())
+            });
+            Some(format!(
+                "{status}: {} ({} in {}{routing})",
+                limit.display(window),
+                limit.key,
+                limit.path.display()
+            ))
+        })
     }
 
     pub(crate) fn five_hour(&self) -> Option<&Window> {
@@ -79,8 +174,8 @@ impl Quota {
         let limit = self
             .limits
             .for_window(window)
-            .filter(|limit| limit.percent < 100);
-        let cap = limit.map_or(100.0, |limit| f64::from(limit.percent));
+            .filter(|limit| limit.cap < 100);
+        let cap = limit.map_or(100.0, |limit| f64::from(limit.cap));
         let left = (cap - f64::from(window.used.minimum_used()?)).max(0.0);
         Some((left, limit.is_some()))
     }
@@ -90,18 +185,18 @@ impl Quota {
         prediction: crate::action_cost::Prediction,
         now: DateTime<Utc>,
     ) -> Option<(String, bool)> {
-        let (left, shared) = self.five_hour_headroom(now)?;
+        let (left, capped) = self.five_hour_headroom(now)?;
         if prediction.high <= left {
             return None;
         }
-        let budget = if shared { "share" } else { "window" };
+        let budget = if capped { "cap" } else { "window" };
         let message = format!(
             "{}: recent jobs cost {} points of the 5 h window (median to p90). {:.1} points left under the {budget}.",
             self.agent,
             prediction.range(),
             left
         );
-        Some((message, shared && left <= SMALL_HEADROOM))
+        Some((message, capped && left <= SMALL_HEADROOM))
     }
 
     pub fn check_prediction(
@@ -117,7 +212,7 @@ impl Quota {
         Ok(())
     }
 
-    /// Warn about stale readings and jobs that may cross the 5 h share. Use the rough
+    /// Warn about stale readings and jobs that may reach the 5 h cap. Use the rough
     /// time-based rate only while measured jobs are unavailable.
     pub fn call_warnings(
         &self,
@@ -130,8 +225,9 @@ impl Quota {
         };
         let mut warnings = Vec::new();
         let reset = window.resets_at.filter(|&reset| reset > now);
-        if let Some(read_at) = window.read_at
-            && now - read_at > STALE_READING
+        if self.limits.for_window(window).is_none()
+            && let Some(read_at) = window.read_at
+            && now - read_at >= STALE_READING
             && window.resets_at.is_none_or(|reset| reset > now)
             && window.used != Reading::Unknown
         {
@@ -148,10 +244,10 @@ impl Quota {
             }
             return warnings;
         }
-        let share = self
+        let cap = self
             .limits
             .for_window(window)
-            .map_or(100.0, |limit| f64::from(limit.percent));
+            .map_or(100.0, |limit| f64::from(limit.cap));
         if let Some(minutes) = estimate
             && let Some(used) = window.used.minimum_used()
         {
@@ -160,10 +256,10 @@ impl Quota {
                 minutes.min((reset - now).num_seconds() as f64 / 60.0)
             });
             let needed = until_reset * FIVE_HOUR_PERCENT_PER_MINUTE;
-            let left = (share - f64::from(used)).max(0.0);
+            let left = (cap - f64::from(used)).max(0.0);
             if needed > left {
-                let of = if share < 100.0 {
-                    format!(" of your {share:.0}% share")
+                let of = if cap < 100.0 {
+                    format!(" below the {cap:.0}% cap")
                 } else {
                     String::new()
                 };
@@ -172,7 +268,7 @@ impl Quota {
                 });
                 warnings.push(format!(
                     "{}: an estimate of {minutes}m may need about {needed:.0}% of the 5 h window (rough rate), \
-                     but only {left:.0}%{of} is left{resets}.",
+                     but only {left:.0}% is left{of}{resets}.",
                     self.agent
                 ));
             }
@@ -823,7 +919,7 @@ mod tests {
         };
         let mut quota = quota("claude3", vec![window], None, None);
         if let Some(percent) = share {
-            quota.limits = Limits(vec![(
+            quota.limits.windows = vec![(
                 limits::Period::FiveHour,
                 Limit::routing(
                     Path::new("/r"),
@@ -831,7 +927,7 @@ mod tests {
                     limits::Period::FiveHour,
                     percent,
                 ),
-            )]);
+            )];
         }
         quota
     }
@@ -843,7 +939,10 @@ mod tests {
         let full = five_hour(Reading::Exact(72.0), 5, 200, Some(80));
         let warnings = full.call_warnings(Some(45.0), None, now);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("about 45%") && warnings[0].contains("8% of your 80% share"));
+        assert!(
+            warnings[0].contains("about 45%")
+                && warnings[0].contains("8% is left below the 80% cap")
+        );
         assert!(full.call_warnings(Some(5.0), None, now).is_empty());
         assert!(full.call_warnings(None, None, now).is_empty());
         // Only the minutes before the reset count.

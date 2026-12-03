@@ -1,6 +1,6 @@
 //! The leader's posture: what the room's setup says about how the leader should work right now,
 //! and the short briefing that tells it. The setup is every installed account, whether it is free,
-//! its windows (5 h, weekly, monthly) with usage, share and reset, and above all the leader's own
+//! its windows (5 h, weekly, monthly) with usage, thresholds and reset, and above all the leader's own
 //! account. Every rule lives in [`assess`]; `[posture]` in `~/.config/roomia/config.toml` and
 //! `room.toml` (the room wins per field) tunes the thresholds, forces a mode or replaces a text.
 //!
@@ -302,7 +302,7 @@ fn load(quota: &Quota, window: &Window, now: DateTime<Utc>) -> Option<Load> {
     let share = quota
         .limits
         .for_window(window)
-        .map_or(100.0, |limit| f32::from(limit.percent));
+        .map_or(100.0, |limit| f32::from(limit.cap));
     let used = if share == 0.0 {
         100.0
     } else {
@@ -514,7 +514,7 @@ fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-/// `5h 42% →16:00 · week 78% →Fri 09:00`, in percent of the window (and of the share, if set).
+/// Window usage, configured thresholds, and reset times.
 fn windows(account: &Account, now: DateTime<Utc>) -> String {
     if account.free
         && account
@@ -530,18 +530,23 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
         .windows
         .iter()
         .map(|window| {
-            let mut text = format!("{} {}", short(window), used(window));
-            if let Some(limit) = account.quota.limits.for_window(window)
-                && limit.percent < 100
-            {
-                let _ = write!(text, "/{}", limit.percent);
-            }
+            let mut text = account.quota.limits.for_window(window).map_or_else(
+                || format!("{} {}", short(window), used(window)),
+                |limit| match limit.room_source() {
+                    Some(source) => format!("{} [{source}]", limit.display(window)),
+                    None => limit.display(window),
+                },
+            );
             if let Some(reset) = window.resets_at.filter(|reset| *reset > now) {
                 let _ = write!(text, " →{}", reset_time(reset, now));
             }
             text
         })
         .collect();
+    let mut parts = parts;
+    if let Some(warning) = account.quota.limits.warning() {
+        parts.push(format!("Warning: {warning}"));
+    }
     if parts.is_empty() {
         "no reading".into()
     } else {
@@ -721,14 +726,15 @@ mod tests {
     #[test]
     fn a_share_counts_as_the_whole_window() {
         let mut account = leader(70.0, 10.0, TimeDelta::days(3));
-        account.quota.limits = Limits(vec![(
+        account.quota.limits.windows = vec![(
             crate::quota::limits::Period::FiveHour,
-            Limit {
-                percent: 80,
-                key: "claude.limits.5h".into(),
-                path: "routing.toml".into(),
-            },
-        )]);
+            Limit::routing(
+                std::path::Path::new("."),
+                "claude",
+                crate::quota::limits::Period::FiveHour,
+                80,
+            ),
+        )];
         // 70 of an 80% share is 87.5% of it.
         assert_eq!(mode(vec![account], &Rules::default()), Mode::Conserve);
     }

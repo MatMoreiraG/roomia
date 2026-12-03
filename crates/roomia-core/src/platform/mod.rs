@@ -8,6 +8,14 @@ use anyhow::Result;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+#[cfg(target_os = "linux")]
+pub use linux::user_terminal;
+
+#[cfg(not(target_os = "linux"))]
+pub fn user_terminal() -> Result<std::fs::File> {
+    anyhow::bail!("verifying an interactive terminal requires Linux")
+}
+
 pub(crate) const SECRET_PATHS: &[&str] = &[
     ".ssh",
     ".gnupg",

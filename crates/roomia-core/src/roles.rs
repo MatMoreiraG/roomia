@@ -441,6 +441,9 @@ impl Policy {
         }
         known_fields(&protect, "protect")?;
         if !trusted {
+            if root.contains_key("limits") {
+                ignored.push("limits".into());
+            }
             let mut sandbox = field(&mut root, "sandbox")?.unwrap_or_default();
             if field::<String>(&mut sandbox, "home")?.is_some_and(|home| home != "hide-secrets") {
                 ignored.push("sandbox.home".into());
@@ -455,9 +458,12 @@ impl Policy {
     }
 
     pub fn capabilities(&self, name: &str) -> Result<&Capabilities> {
-        self.roles
-            .get(name)
-            .with_context(|| format!("unknown or disabled called role {name:?}"))
+        self.roles.get(name).with_context(|| {
+            format!(
+                "unknown or disabled called role {name:?}; enabled roles: {}",
+                self.roles.keys().cloned().collect::<Vec<_>>().join(", ")
+            )
+        })
     }
 
     pub(crate) fn agent(&self, agent: &str, assignment: &Assignment) -> Result<AgentRoles> {
@@ -547,6 +553,36 @@ impl Policy {
         })
     }
 
+    pub(crate) fn call_rules(
+        &self,
+        agent: &str,
+        adapter: &str,
+        assignment: &Assignment,
+        requested: Option<&str>,
+    ) -> Result<AgentRoles> {
+        let rules = self.agent(adapter, assignment)?;
+        if let Some(name) = requested {
+            let allowed = || {
+                if rules.allowed_roles.is_empty() {
+                    "none".into()
+                } else {
+                    rules.allowed_roles.join(", ")
+                }
+            };
+            ensure!(
+                self.roles.contains_key(name),
+                "{agent}: unknown or disabled called role {name:?} (allowed: {})",
+                allowed()
+            );
+            ensure!(
+                !rules.locked || rules.allowed_roles.iter().any(|role| role == name),
+                "{agent} role is locked; {name:?} is disallowed (allowed: {})",
+                allowed()
+            );
+        }
+        Ok(rules)
+    }
+
     pub(crate) fn resolve(
         &self,
         room: &Room,
@@ -556,18 +592,19 @@ impl Policy {
         requested: Option<&str>,
         ask: impl FnOnce(&str) -> Result<Option<bool>>,
     ) -> Result<Resolved> {
-        let rules = self.agent(adapter, assignment)?;
+        let rules = self.call_rules(agent, adapter, assignment, requested)?;
         let name = requested.unwrap_or(&rules.default_role);
         if !rules.allowed_roles.iter().any(|role| role == name) {
             ensure!(
                 !rules.locked,
-                "{agent} role is locked; {name:?} is disallowed (allowed: {})",
+                "{agent} role is locked (allowed: {})",
                 rules.allowed_roles.join(", ")
             );
             self.capabilities(name)?;
             ensure!(
                 self.trusted,
-                "role {name:?} exceeds the untrusted default. {}",
+                "{agent}: role {name:?} exceeds the untrusted default (allowed: {}). {}",
+                rules.allowed_roles.join(", "),
                 trust::notice(room)
             );
             self.approve_elevation(room, agent, name, ask)?;

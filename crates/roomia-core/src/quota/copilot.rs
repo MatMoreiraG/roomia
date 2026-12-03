@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,6 +41,7 @@ const PLAN_NAMES: [&str; 8] = [
 const CACHE_FILE: &str = "copilot-quota.json";
 const REFRESH_SECONDS: i64 = 300;
 const NANO: f64 = 1e9;
+const MIN_MODEL_SAMPLES: usize = 10;
 pub const WINDOW: &str = "Month";
 
 /// `[copilot]` keys in routing.toml. They only change preference and the displayed quota, never permissions.
@@ -143,6 +144,93 @@ fn read_ledger() -> Vec<Entry> {
         .collect()
 }
 
+struct CallEstimate {
+    low: f64,
+    high: f64,
+    samples: usize,
+    matching: usize,
+}
+
+fn call_estimate(ledger: &[Entry], model: &str) -> CallEstimate {
+    let measured = ledger
+        .iter()
+        .filter(|entry| entry.exit_code == 0 && !entry.limit_hit && entry.nano_aiu > 0);
+    let mut matching: Vec<_> = measured
+        .clone()
+        .filter(|entry| entry.model == model)
+        .map(Entry::credits)
+        .collect();
+    let same_model = matching.len();
+    let (low, high, samples) = if same_model >= MIN_MODEL_SAMPLES {
+        matching.sort_unstable_by(f64::total_cmp);
+        let low = matching[same_model.div_ceil(10) - 1];
+        let high = matching[(same_model * 9).div_ceil(10) - 1];
+        (low, high, same_model)
+    } else {
+        let mut all: Vec<_> = measured.map(Entry::credits).collect();
+        all.sort_unstable_by(f64::total_cmp);
+        // Small or pooled samples get a broad planning range, not a fitted percentile.
+        match (all.first(), all.last()) {
+            (Some(low), Some(high)) => (low / 2.0, high * 2.0, all.len()),
+            _ => (0.0, f64::INFINITY, 0),
+        }
+    };
+    CallEstimate {
+        low: (low * 10.0).floor() / 10.0,
+        high: (high * 10.0).ceil() / 10.0,
+        samples,
+        matching: same_model,
+    }
+}
+
+/// Estimated low and high credits for a completed call. The ledger records billed AI credits
+/// separately from premium requests and API duration. It has no prompt lengths, so prompt size
+/// cannot refine the estimate yet. An infinite high end means there are no usable samples.
+pub fn estimate_call_credits(model: &str, _prompt_chars: usize) -> (f64, f64) {
+    let estimate = call_estimate(&read_ledger(), model);
+    (estimate.low, estimate.high)
+}
+
+/// Checks the estimate's high end against the remaining credits and explains the result.
+pub fn fits(remaining: f64, model: &str, _prompt_chars: usize) -> (bool, String) {
+    call_estimate(&read_ledger(), model).fits(remaining)
+}
+
+impl CallEstimate {
+    fn fits(&self, remaining: f64) -> (bool, String) {
+        if self.samples == 0 {
+            return (
+                false,
+                "Insufficient data to assess Copilot fit (0 billed calls)".into(),
+            );
+        }
+        if !remaining.is_finite() || remaining < 0.0 {
+            return (false, "Copilot credits remaining are unknown".into());
+        }
+        let fits = self.high <= remaining;
+        let result = if fits {
+            "fits estimate"
+        } else {
+            "exceeds remaining at high end"
+        };
+        let evidence = if self.matching >= MIN_MODEL_SAMPLES {
+            format!("p10–p90 from {} calls for this model", self.matching)
+        } else {
+            format!(
+                "insufficient data for this model, {} of {} calls match, widened observed range",
+                self.matching, self.samples
+            )
+        };
+        (
+            fits,
+            format!(
+                "Copilot {:.1}–{:.1} credits estimated, {remaining:.2} left ({result}, {evidence})",
+                self.low, self.high
+            ),
+        )
+    }
+}
+
 /// Finds a number under any of `keys`, at any depth.
 pub fn find_number(value: &Value, keys: &[&str]) -> Option<f64> {
     match value {
@@ -179,6 +267,8 @@ struct Snapshot {
     overage_permitted: bool,
     overage_count: f64,
     reset: Option<DateTime<Utc>>,
+    #[serde(default)]
+    verified: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -186,58 +276,105 @@ struct Cache {
     attempted_at: Option<DateTime<Utc>>,
     read_at: Option<DateTime<Utc>>,
     snapshot: Option<Snapshot>,
+    unverified: Option<String>,
 }
 
 /// Keeps only plan and quota fields: `premium_interactions` when it has quota, else `chat`.
-fn snapshot_from(value: &Value) -> Option<Snapshot> {
-    let snapshots = value.get("quota_snapshots")?;
-    let premium = &snapshots["premium_interactions"];
-    let pick = if premium["has_quota"].as_bool() == Some(true) {
-        premium
+fn snapshot_from(value: &Value) -> Result<Snapshot> {
+    let snapshots = value["quota_snapshots"]
+        .as_object()
+        .context("missing or invalid quota_snapshots")?;
+    let name = if let Some(premium) = snapshots.get("premium_interactions")
+        && premium["has_quota"]
+            .as_bool()
+            .context("missing or invalid quota_snapshots.premium_interactions.has_quota")?
+    {
+        "premium_interactions"
     } else {
-        &snapshots["chat"]
+        "chat"
     };
-    if !pick.is_object() {
-        return None;
-    }
+    let missing = |field| format!("missing or invalid quota_snapshots.{name}.{field}");
+    let pick = snapshots
+        .get(name)
+        .and_then(Value::as_object)
+        .with_context(|| format!("missing or invalid quota_snapshots.{name}"))?;
+    let flag = |field| {
+        pick.get(field)
+            .and_then(Value::as_bool)
+            .with_context(|| missing(field))
+    };
+    let number = |field| pick.get(field).and_then(Value::as_f64);
+    let entitlement = number("entitlement")
+        .filter(|cap| *cap >= 0.0)
+        .with_context(|| missing("entitlement"))?;
+    let has_quota = flag("has_quota")?;
+    let unlimited = flag("unlimited")?;
+    ensure!(
+        unlimited || has_quota || entitlement == 0.0,
+        "inconsistent quota_snapshots.{name}.has_quota and entitlement"
+    );
+    ensure!(
+        flag("token_based_billing")?,
+        "quota_snapshots.{name} has no AI credit counter"
+    );
+    let remaining = number("quota_remaining")
+        .filter(|remaining| *remaining <= entitlement)
+        .or_else(|| {
+            let percent = number("percent_remaining").filter(|p| (0.0..=100.0).contains(p))?;
+            Some(entitlement * (percent / 100.0))
+        })
+        .with_context(|| missing("quota_remaining and percent_remaining"))?;
+    let overage_permitted = flag("overage_permitted")?;
+    let overage_count = number("overage_count")
+        .filter(|count| *count >= 0.0)
+        .with_context(|| missing("overage_count"))?;
     let sku = value["access_type_sku"]
         .as_str()
         .or_else(|| value["copilot_plan"].as_str())
-        .unwrap_or("unknown")
+        .filter(|sku| !sku.is_empty())
+        .context("missing or invalid access_type_sku and copilot_plan")?
         .to_lowercase();
-    let reset = value["quota_reset_date"].as_str().and_then(|text| {
-        DateTime::parse_from_rfc3339(text)
-            .ok()
-            .map(|time| time.to_utc())
-            .or_else(|| {
-                NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                    .ok()
-                    .map(|date| Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap()))
-            })
-    });
-    Some(Snapshot {
+    let reset = value["quota_reset_date"]
+        .as_str()
+        .and_then(|text| {
+            DateTime::parse_from_rfc3339(text)
+                .ok()
+                .map(|time| time.to_utc())
+                .or_else(|| {
+                    NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                        .ok()
+                        .map(|date| Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).unwrap()))
+                })
+        })
+        .context("missing or invalid quota_reset_date")?;
+    Ok(Snapshot {
         sku,
-        entitlement: pick["entitlement"].as_f64().unwrap_or(0.0),
-        remaining: pick["remaining"].as_f64().unwrap_or(0.0),
-        unlimited: pick["unlimited"].as_bool().unwrap_or(false),
-        overage_permitted: pick["overage_permitted"].as_bool().unwrap_or(false),
-        overage_count: pick["overage_count"].as_f64().unwrap_or(0.0),
-        reset,
+        entitlement,
+        remaining,
+        unlimited,
+        overage_permitted,
+        overage_count,
+        reset: Some(reset),
+        verified: true,
     })
 }
 
-fn fetch_gh() -> Option<Value> {
+fn fetch_gh() -> Option<serde_json::Result<Value>> {
     let mut cmd = Command::new("gh");
     cmd.args(["api", "copilot_internal/user"]);
     let output = crate::adapter::capture(cmd, Duration::from_secs(15)).ok()?;
     if !output.status.success() {
         return None;
     }
-    serde_json::from_slice(&output.stdout).ok()
+    Some(serde_json::from_slice(&output.stdout))
 }
 
 /// Reads the cached snapshot and refreshes it at most once every few minutes (a failed attempt counts too).
-fn load_snapshot(path: &Path, now: DateTime<Utc>, fetch: impl FnOnce() -> Option<Value>) -> Cache {
+fn load_snapshot(
+    path: &Path,
+    now: DateTime<Utc>,
+    fetch: impl FnOnce() -> Option<serde_json::Result<Value>>,
+) -> Cache {
     let mut cache: Cache = fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -249,9 +386,22 @@ fn load_snapshot(path: &Path, now: DateTime<Utc>, fetch: impl FnOnce() -> Option
         return cache;
     }
     cache.attempted_at = Some(now);
-    if let Some(snapshot) = fetch().as_ref().and_then(snapshot_from) {
-        cache.snapshot = Some(snapshot);
-        cache.read_at = Some(now);
+    if let Some(response) = fetch() {
+        match response
+            .context("invalid JSON response")
+            .and_then(|value| snapshot_from(&value))
+        {
+            Ok(snapshot) => {
+                cache.snapshot = Some(snapshot);
+                cache.read_at = Some(now);
+                cache.unverified = None;
+            }
+            Err(error) => {
+                cache.snapshot = None;
+                cache.read_at = Some(now);
+                cache.unverified = Some(error.to_string());
+            }
+        }
     }
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -298,6 +448,27 @@ pub fn read(settings: &CopilotSettings, home: &Path, now: DateTime<Utc>) -> Quot
 }
 
 fn build(settings: &CopilotSettings, ledger: &[Entry], cache: &Cache, now: DateTime<Utc>) -> Quota {
+    let unverified = cache.unverified.as_deref().or_else(|| {
+        cache
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.verified)
+            .then_some("cached counter predates field verification")
+    });
+    if let Some(reason) = unverified {
+        return quota(
+            "copilot",
+            vec![Window {
+                name: WINDOW.into(),
+                used: Reading::Unknown,
+                resets_at: None,
+                read_at: cache.read_at,
+                credits: None,
+            }],
+            None,
+            Some(&format!("{WINDOW} counter unverified: {reason}")),
+        );
+    }
     let period = month_start(now);
     if let Some(snapshot) = &cache.snapshot
         && let Some(read_at) = cache.read_at
@@ -332,7 +503,7 @@ fn live(
     let overage = settings.overage || snapshot.overage_permitted;
     let cap = snapshot.entitlement;
     let mut used = (cap - snapshot.remaining).max(0.0);
-    if overage {
+    if overage && snapshot.overage_count > 0.0 {
         used = used.max(cap + snapshot.overage_count);
     }
     // The counter lags about a minute and is cached for a few minutes: add the calls made since the reading.
@@ -358,28 +529,8 @@ fn live(
             credits: Some(Credits { cap, used }),
         }],
         plan,
-        None,
+        (!since.is_empty()).then_some("Month includes calls from the shared local ledger"),
     )
-}
-
-/// The next plan allowance above `cap`, if any.
-fn next_allowance(cap: f64) -> Option<(&'static str, f64)> {
-    PLANS.into_iter().find(|(_, allowance)| *allowance > cap)
-}
-
-/// Cap learned from the last limit error of a past month: the credits used up to that call.
-fn learned_cap(ledger: &[Entry], period: DateTime<Utc>) -> Option<f64> {
-    let hit = ledger
-        .iter()
-        .filter(|entry| entry.limit_hit && entry.time < period)
-        .max_by_key(|entry| entry.time)?;
-    let start = month_start(hit.time);
-    let sum: f64 = ledger
-        .iter()
-        .filter(|entry| entry.time >= start && entry.time <= hit.time)
-        .map(Entry::credits)
-        .sum();
-    (sum > 0.0).then_some(sum)
 }
 
 fn estimate(
@@ -393,49 +544,27 @@ fn estimate(
     let hit = month.iter().any(|entry| entry.limit_hit);
     let read_at = month.iter().map(|entry| entry.time).max();
     let reset = next_month_start(now);
-    let mut label = settings.plan.clone();
-    let mut note = String::from("estimate from the local ledger; gh quota unavailable");
-    let mut cap = settings.monthly_cap;
-    if let Some((_, table)) = PLANS.iter().find(|(name, _)| *name == settings.plan) {
-        cap = cap.or(Some(*table));
-    } else if settings.plan == "auto" && cap.is_none() {
-        let learned = learned_cap(ledger, period);
-        let mut value = learned.unwrap_or(PLANS[0].1);
-        label = "free".into();
-        if learned.is_some() {
-            note.push_str(&format!("; cap {value:.0} learned from a past limit error"));
-        } else {
-            note.push_str("; default Free cap 200 credits");
-        }
-        // A call that pushed the month past the cap means a bigger plan.
-        while used > value
-            && let Some((name, allowance)) = next_allowance(value)
-        {
-            value = allowance;
-            label = name.into();
-            note = format!(
-                "looks like {}: {allowance:.0} credits/month ({note})",
-                name.replace("pro+", "Pro+").replace("pro", "Pro")
-            );
-        }
-        cap = Some(value);
-    }
-    let plan = Some(label);
-    let Some(cap) = cap else {
-        return quota(
-            "copilot",
-            Vec::new(),
-            plan,
-            Some(&format!(
-                "{used:.1} credits used this month; set monthly_cap for a percentage ({note})"
-            )),
-        );
+    // The ledger has no account identifiers. Even a past limit cannot identify an account's cap.
+    let plan = (settings.plan != "auto").then(|| settings.plan.clone());
+    let cap = settings.monthly_cap.or_else(|| {
+        PLANS
+            .iter()
+            .find(|(name, _)| *name == settings.plan)
+            .map(|(_, cap)| *cap)
+    });
+    let note = if cap.is_some() {
+        "gh quota unavailable; estimate from the shared local ledger and configured cap".into()
+    } else {
+        format!(
+            "gh quota unavailable; account cap unknown ({used:.1} credits in the shared local ledger this month)"
+        )
     };
-    let percent = (used / cap * 100.0) as f32;
-    let reading = if hit || (!settings.overage && used >= cap) {
+    let reading = if hit || (!settings.overage && cap.is_some_and(|cap| used >= cap)) {
         Reading::Limited
     } else {
-        Reading::Estimate(percent)
+        cap.map_or(Reading::Unknown, |cap| {
+            Reading::Estimate((used / cap * 100.0) as f32)
+        })
     };
     quota(
         "copilot",
@@ -444,7 +573,7 @@ fn estimate(
             used: reading,
             resets_at: Some(reset),
             read_at,
-            credits: Some(Credits { cap, used }),
+            credits: cap.map(|cap| Credits { cap, used }),
         }],
         plan,
         Some(&note),
@@ -475,12 +604,115 @@ mod tests {
             "quota_reset_date": "2027-01-01",
             "login": "must-not-be-kept",
             "quota_snapshots": {
-                "chat": {"entitlement": 200, "remaining": 150.5, "overage_permitted": false,
-                    "overage_count": 0, "unlimited": false, "has_quota": true},
+                "chat": {"entitlement": 200, "quota_remaining": 150.5, "overage_permitted": false,
+                    "overage_count": 0, "unlimited": false, "has_quota": true, "token_based_billing": true},
                 "completions": {"entitlement": 0, "unlimited": true},
                 "premium_interactions": {"entitlement": 0, "remaining": 0, "has_quota": false}
             }
         })
+    }
+
+    fn live_sample() -> Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.roomia/deliverables/quota-honesty/copilot-live-sample.json");
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            // The room fixture is gitignored. Keep the relevant captured values for clean checkouts.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut value = free_account();
+                value["quota_snapshots"]["chat"] = json!({
+                    "entitlement": 200, "quota_remaining": 175.9, "percent_remaining": 87.9,
+                    "remaining": 175, "credits_used": 24, "overage_permitted": false,
+                    "overage_count": 0, "unlimited": false, "has_quota": true, "token_based_billing": true
+                });
+                value
+            }
+            Err(error) => panic!("could not read the captured Copilot quota: {error}"),
+        }
+    }
+
+    #[test]
+    fn live_sample_prefers_fractional_counter_then_percent() {
+        let mut response = live_sample();
+        let snapshot = snapshot_from(&response).unwrap();
+        assert_eq!((snapshot.entitlement, snapshot.remaining), (200.0, 175.9));
+        let report = live(&CopilotSettings::default(), &[], &snapshot, at(3), at(3));
+        let window = &report.windows[0];
+        assert_eq!(report.plan.as_deref(), Some("free"));
+        assert_eq!(window.used, Reading::Exact(12.05));
+        assert!(window.label("copilot", at(3)).contains("24.1/200 credits"));
+
+        response["quota_snapshots"]["chat"]
+            .as_object_mut()
+            .unwrap()
+            .remove("quota_remaining");
+        let percentage = snapshot_from(&response).unwrap();
+        assert!((percentage.remaining - 175.8).abs() < 1e-10);
+    }
+
+    #[test]
+    fn missing_renamed_or_invalid_fields_are_unverified() {
+        for field in [
+            "entitlement",
+            "unlimited",
+            "has_quota",
+            "token_based_billing",
+            "overage_permitted",
+            "overage_count",
+        ] {
+            let mut response = live_sample();
+            response["quota_snapshots"]["chat"][field] = Value::Null;
+            assert!(
+                snapshot_from(&response)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(field)
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE_FILE);
+        let saved = load_snapshot(&path, at(3), || Some(Ok(live_sample())));
+        assert!(saved.snapshot.is_some());
+        let read_at = at(3) + chrono::Duration::minutes(6);
+        let mut renamed = live_sample();
+        let chat = renamed["quota_snapshots"]["chat"].as_object_mut().unwrap();
+        let remaining = chat.remove("quota_remaining").unwrap();
+        chat.insert("remaining_credits".into(), remaining);
+        chat.remove("percent_remaining");
+        let invalid = load_snapshot(&path, read_at, || Some(Ok(renamed)));
+        let reused = load_snapshot(&path, read_at, || panic!("retried"));
+        for cache in [invalid, reused] {
+            let quota = build(
+                &CopilotSettings::default(),
+                &[entry(at(2), 20.0, false)],
+                &cache,
+                read_at,
+            );
+            assert_eq!(quota.windows[0].used, Reading::Unknown);
+            assert!(quota.windows[0].credits.is_none());
+            assert!(quota.error.unwrap().contains(
+                "Month counter unverified: missing or invalid quota_snapshots.chat.quota_remaining"
+            ));
+        }
+        let refreshed = load_snapshot(&path, read_at + chrono::Duration::minutes(6), || {
+            Some(Ok(live_sample()))
+        });
+        assert!(refreshed.unverified.is_none());
+        assert!(refreshed.snapshot.is_some());
+    }
+
+    #[test]
+    fn old_cached_counter_is_unverified_until_refreshed() {
+        let mut old = serde_json::to_value(snapshot_from(&free_account()).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("verified");
+        let cache = Cache {
+            snapshot: Some(serde_json::from_value(old).unwrap()),
+            read_at: Some(at(10)),
+            ..Cache::default()
+        };
+        let quota = build(&CopilotSettings::default(), &[], &cache, at(10));
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
+        assert!(quota.error.unwrap().contains("unverified"));
     }
 
     #[test]
@@ -499,7 +731,9 @@ mod tests {
         );
         let mut paid = free_account();
         paid["quota_snapshots"]["premium_interactions"] = json!({
-            "entitlement": 1500, "remaining": 1000, "has_quota": true, "unlimited": false
+            "entitlement": 1500, "quota_remaining": 1000, "has_quota": true,
+            "unlimited": false, "overage_permitted": false, "overage_count": 0,
+            "token_based_billing": true
         });
         let snapshot = snapshot_from(&paid).unwrap();
         assert_eq!((snapshot.entitlement, snapshot.remaining), (1500.0, 1000.0));
@@ -513,6 +747,7 @@ mod tests {
             attempted_at: Some(at(10)),
             read_at: Some(at(10)),
             snapshot: Some(snapshot),
+            ..Cache::default()
         };
         // The ledger holds far more than the account says: the account wins.
         let ledger = [entry(at(9), 300.0, false)];
@@ -537,13 +772,19 @@ mod tests {
     #[test]
     fn overage_counts_past_one_hundred_percent_and_only_a_limit_error_limits() {
         let mut account = free_account();
-        account["quota_snapshots"]["chat"]["remaining"] = json!(0);
         account["quota_snapshots"]["chat"]["overage_permitted"] = json!(true);
+        let cache = Cache {
+            read_at: Some(at(10)),
+            snapshot: Some(snapshot_from(&account).unwrap()),
+            ..Cache::default()
+        };
+        let quota = build(&CopilotSettings::default(), &[], &cache, at(10));
+        assert_eq!(quota.windows[0].used, Reading::Exact(24.75));
+        account["quota_snapshots"]["chat"]["quota_remaining"] = json!(0);
         account["quota_snapshots"]["chat"]["overage_count"] = json!(10);
         let cache = Cache {
-            attempted_at: Some(at(10)),
-            read_at: Some(at(10)),
-            snapshot: snapshot_from(&account),
+            snapshot: Some(snapshot_from(&account).unwrap()),
+            ..cache
         };
         let quota = build(&CopilotSettings::default(), &[], &cache, at(10));
         assert_eq!(quota.windows[0].used, Reading::Exact(105.0));
@@ -554,7 +795,7 @@ mod tests {
         // Without overage, an exhausted counter is spent.
         account["quota_snapshots"]["chat"]["overage_permitted"] = json!(false);
         let cache = Cache {
-            snapshot: snapshot_from(&account),
+            snapshot: Some(snapshot_from(&account).unwrap()),
             ..cache
         };
         let quota = build(&CopilotSettings::default(), &[], &cache, at(10));
@@ -562,18 +803,22 @@ mod tests {
     }
 
     #[test]
-    fn ledger_estimate_learns_a_bigger_plan_and_a_past_cap() {
+    fn shared_ledger_cannot_infer_a_plan_or_learn_a_cap() {
         let settings = CopilotSettings::default();
         let cache = Cache::default();
         let window = |ledger: &[Entry]| build(&settings, ledger, &cache, at(10));
-        let quota = window(&[entry(at(2), 50.0, false)]);
-        assert_eq!(quota.windows[0].used, Reading::Estimate(25.0));
-        assert!(quota.error.unwrap().contains("default Free cap"));
+        // Two Free accounts could each have spent these amounts.
         let quota = window(&[entry(at(2), 150.0, false), entry(at(3), 100.0, false)]);
-        assert_eq!(quota.plan.as_deref(), Some("pro"));
-        assert_eq!(quota.windows[0].credits.unwrap().cap, 1500.0);
-        assert!(quota.error.unwrap().starts_with("looks like Pro: 1500"));
-        // Last month ended with a limit error after 120 credits: that is the cap now.
+        assert_eq!(quota.plan, None);
+        assert_eq!(quota.windows[0].credits, None);
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
+        assert!(
+            quota
+                .error
+                .unwrap()
+                .contains("250.0 credits in the shared local ledger")
+        );
+        // A past limit after 120 credits gives no way to attribute those credits to one account.
         let november = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
         let ledger = [
             entry(november, 100.0, false),
@@ -581,8 +826,8 @@ mod tests {
             entry(at(2), 60.0, false),
         ];
         let quota = window(&ledger);
-        assert_eq!(quota.windows[0].credits.unwrap().cap, 120.0);
-        assert_eq!(quota.windows[0].used, Reading::Estimate(50.0));
+        assert_eq!(quota.windows[0].credits, None);
+        assert_eq!(quota.windows[0].used, Reading::Unknown);
         // This month's limit error limits until the reset.
         let ledger = [entry(at(2), 60.0, true)];
         assert_eq!(window(&ledger).windows[0].used, Reading::Limited);
@@ -613,13 +858,73 @@ mod tests {
     }
 
     #[test]
+    fn three_billed_calls_produce_a_wide_range_and_a_fit_reason() {
+        assert_eq!(estimate_call_credits("auto", 10), (0.0, f64::INFINITY));
+        let (fit, reason) = fits(175.9, "auto", 10);
+        assert!(!fit);
+        assert!(reason.contains("0 billed calls"));
+
+        for (nano_aiu, api_ms) in [
+            (1_145_674_000, 55_659),
+            (2_529_748_000, 126_694),
+            (2_628_980_000, 186_779),
+        ] {
+            record(&Entry {
+                time: at(3),
+                model: "auto".into(),
+                premium_requests: 1.0,
+                nano_aiu,
+                api_ms,
+                ..Entry::default()
+            });
+        }
+        record(&Entry {
+            time: at(3),
+            model: "auto".into(),
+            premium_requests: 1.0,
+            api_ms: 4,
+            ..Entry::default()
+        });
+        record(&Entry {
+            exit_code: 1,
+            ..entry(at(3), 100.0, false)
+        });
+        assert_eq!(estimate_call_credits("auto", 50_000), (0.5, 5.3));
+        assert_eq!(estimate_call_credits("unseen-model", 10), (0.5, 5.3));
+        let (fit, reason) = fits(5.3, "auto", 50_000);
+        assert!(fit);
+        assert!(reason.contains("insufficient data"));
+        assert!(reason.contains("3 of 3 calls match"));
+        let (fit, reason) = fits(5.29, "unseen-model", 10);
+        assert!(!fit);
+        assert!(reason.contains("0 of 3 calls match"));
+        assert_eq!(reason.lines().count(), 1);
+    }
+
+    #[test]
+    fn enough_measurements_use_the_requested_models_percentiles() {
+        let mut ledger: Vec<_> = (1..=10)
+            .map(|credits| Entry {
+                model: "requested".into(),
+                ..entry(at(3), f64::from(credits), false)
+            })
+            .collect();
+        ledger.push(entry(at(3), 100.0, false));
+        let estimate = call_estimate(&ledger, "requested");
+        assert_eq!((estimate.low, estimate.high), (1.0, 9.0));
+        let (fit, reason) = estimate.fits(9.0);
+        assert!(fit);
+        assert!(reason.contains("p10–p90 from 10 calls"));
+    }
+
+    #[test]
     fn snapshot_cache_is_refreshed_at_most_every_few_minutes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub/copilot-quota.json");
         let calls = std::cell::Cell::new(0);
         let fetch = || {
             calls.set(calls.get() + 1);
-            Some(free_account())
+            Some(Ok(free_account()))
         };
         let first = load_snapshot(&path, at(10), fetch);
         assert!(first.snapshot.is_some());

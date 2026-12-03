@@ -1189,6 +1189,221 @@ mod tests {
         Ok((dir, project))
     }
 
+    fn commit_file(path: &Path, name: &str, content: &str) -> Result<String> {
+        fs::write(path.join(name), content)?;
+        worktree_git(path, ["add", "--", name])?;
+        worktree_git(path, ["commit", "-qm", name])?;
+        git_text(path, &["rev-parse", "HEAD"])
+    }
+
+    fn assert_worktree_retained(job: &Worktree, head: &str) -> Result<()> {
+        assert!(job.path.join(".git").is_file());
+        assert!(job.git_dir.is_dir());
+        let branch = format!("refs/heads/{}", job.branch);
+        assert_eq!(
+            git_text(&job.common_git_dir, &["rev-parse", &branch])?,
+            head
+        );
+        let (prefix, suffix) = head.split_at(2);
+        assert!(
+            job.common_git_dir
+                .join("objects")
+                .join(prefix)
+                .join(suffix)
+                .is_file()
+        );
+        assert_eq!(
+            fs::read(job.common_git_dir.join("objects/info/alternates"))?,
+            job.alternates
+        );
+        assert_eq!(
+            git_text(&job.project, &["rev-parse", &job.base_ref])?,
+            job.base
+        );
+        Ok(())
+    }
+
+    fn assert_worktree_removed(job: &Worktree) {
+        assert!(!job.common_git_dir.parent().unwrap().exists());
+        assert!(worktree_git(&job.project, ["show-ref", "--verify", &job.base_ref]).is_err());
+    }
+
+    #[test]
+    fn merge_conflict_preserves_job_and_retry_merges() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "conflict")?;
+        let head = commit_file(&job.path, "seed", "job edit\n")?;
+        let current = commit_file(&project, "seed", "room edit\n")?;
+        assert!(worktree_git(&project, ["cat-file", "-e", &head]).is_err());
+
+        let error = job.finish(&room, "conflict").unwrap_err().to_string();
+        assert!(
+            error.contains("could not merge the job branch cleanly"),
+            "{error}"
+        );
+        assert!(error.contains(&job.recovery()), "{error}");
+        assert_worktree_retained(&job, &head)?;
+        worktree_git(&project, ["cat-file", "-e", &head])?;
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, current);
+        assert_eq!(fs::read_to_string(project.join("seed"))?, "room edit\n");
+        assert_eq!(fs::read_to_string(job.path.join("seed"))?, "job edit\n");
+        assert!(!job.shared_git_dir.join("MERGE_HEAD").exists());
+
+        let current = commit_file(&project, "seed", "shared object")?;
+        assert!(job.finish(&room, "conflict")?.is_none());
+        assert_eq!(
+            git_text(&project, &["show", "-s", "--format=%P", "HEAD"])?,
+            format!("{current} {head}")
+        );
+        assert_eq!(fs::read_to_string(project.join("seed"))?, "job edit\n");
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
+    #[test]
+    fn advanced_room_branch_merges_and_locked_cleanup_can_be_retried() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "locked-cleanup")?;
+        let head = commit_file(&job.path, "job-result", "job work")?;
+        let current = commit_file(&project, "room-result", "room work")?;
+        let checkout = job.path.to_str().unwrap();
+        worktree_git(&job.common_git_dir, ["worktree", "lock", checkout])?;
+
+        let warning = job
+            .finish(&room, "locked-cleanup")?
+            .expect("cleanup was locked");
+        assert!(warning.contains("locked working tree"), "{warning}");
+        assert!(warning.contains(&job.branch), "{warning}");
+        assert!(warning.contains(&job.base_ref), "{warning}");
+        assert!(
+            warning.contains(job.common_git_dir.to_str().unwrap()),
+            "{warning}"
+        );
+        assert_worktree_retained(&job, &head)?;
+        let merged = git_text(&project, &["rev-parse", "HEAD"])?;
+        assert_eq!(
+            git_text(&project, &["show", "-s", "--format=%P", &merged])?,
+            format!("{current} {head}")
+        );
+        assert_eq!(fs::read_to_string(project.join("job-result"))?, "job work");
+        assert_eq!(
+            fs::read_to_string(project.join("room-result"))?,
+            "room work"
+        );
+
+        worktree_git(&job.common_git_dir, ["worktree", "unlock", checkout])?;
+        assert!(job.finish(&room, "locked-cleanup")?.is_none());
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, merged);
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
+    #[test]
+    fn rewritten_room_branch_refuses_to_import_job_commit() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "rewritten")?;
+        let head = commit_file(&job.path, "result", "job work")?;
+        let tree = git_text(&project, &["write-tree"])?;
+        let rewritten = git_text(&project, &["commit-tree", &tree, "-m", "new root"])?;
+        worktree_git(&project, ["reset", "--hard", &rewritten])?;
+
+        let error = job.finish(&room, "rewritten").unwrap_err().to_string();
+        assert!(
+            error.contains("the room branch moved away from the job's starting commit"),
+            "{error}"
+        );
+        assert!(error.contains(&job.recovery()), "{error}");
+        assert_worktree_retained(&job, &head)?;
+        assert!(worktree_git(&project, ["cat-file", "-e", &head]).is_err());
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, rewritten);
+        assert_eq!(git_text(&job.path, &["show", "HEAD:result"])?, "job work");
+
+        worktree_git(&project, ["reset", "--hard", &job.base])?;
+        assert!(job.finish(&room, "rewritten")?.is_none());
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, head);
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
+    #[test]
+    fn integration_refuses_job_filter_config_before_staging() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "filter-config")?;
+        let head = commit_file(&job.path, ".gitattributes", "result filter=fixture\n")?;
+        fs::write(job.path.join("result"), "uncommitted job work")?;
+        let config = job.git_dir.join("config.worktree");
+        // A required filter that exits nonzero would make staging fail if invoked.
+        fs::write(
+            &config,
+            "[core]\n\tbare = false\n[filter \"fixture\"]\n\tclean = false\n\trequired = true\n",
+        )?;
+        worktree_git(
+            &job.common_git_dir,
+            ["config", "extensions.worktreeConfig", "true"],
+        )?;
+        assert_eq!(
+            git_text(&job.path, &["config", "--get", "filter.fixture.clean"])?,
+            "false"
+        );
+        assert_eq!(
+            git_text(&job.path, &["check-attr", "filter", "--", "result"])?,
+            "result: filter: fixture"
+        );
+
+        let error = job.finish(&room, "filter-config").unwrap_err().to_string();
+        assert!(
+            error.contains("the job added per-worktree Git configuration"),
+            "{error}"
+        );
+        assert_worktree_retained(&job, &head)?;
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, job.base);
+        assert_eq!(
+            fs::read_to_string(job.path.join("result"))?,
+            "uncommitted job work"
+        );
+
+        fs::remove_file(config)?;
+        worktree_git(
+            &job.common_git_dir,
+            ["config", "--unset", "extensions.worktreeConfig"],
+        )?;
+        assert!(job.finish(&room, "filter-config")?.is_none());
+        assert_eq!(
+            fs::read_to_string(project.join("result"))?,
+            "uncommitted job work"
+        );
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
+    #[test]
+    fn integration_imports_executable_without_running_it_as_a_hook() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, project) = worktree_project()?;
+        worktree_git(&project, ["config", "core.hooksPath", ".githooks"])?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "executable")?;
+        let hook = ".githooks/pre-commit";
+        fs::create_dir(job.path.join(".githooks"))?;
+        fs::write(job.path.join(hook), "#!/bin/sh\nexit 1\n")?;
+        fs::set_permissions(job.path.join(hook), fs::Permissions::from_mode(0o755))?;
+
+        // The automatic commit must succeed even though the new hook would abort it.
+        assert!(job.finish(&room, "executable")?.is_none());
+        assert_eq!(
+            git_text(&project, &["show", "HEAD:.githooks/pre-commit"])?,
+            "#!/bin/sh\nexit 1"
+        );
+        assert!(fs::metadata(project.join(hook))?.permissions().mode() & 0o111 != 0);
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
     #[test]
     fn refuses_a_worktree_whose_admin_directory_was_tampered_with() -> Result<()> {
         let (_dir, project) = worktree_project()?;

@@ -435,6 +435,7 @@ mod tests {
             started: at(started),
             finished: finished.map(at),
             seen_at: None,
+            background: None,
             dismissed: None,
             estimate: None,
             timeout_seconds: Some(100.0),

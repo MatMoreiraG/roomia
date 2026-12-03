@@ -1,15 +1,18 @@
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::Serialize;
 
 use super::{Reading, Window};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Period {
     Weekly,
     FiveHour,
@@ -45,84 +48,472 @@ pub fn config_root() -> Option<PathBuf> {
         .map(|path| path.join("roomia"))
 }
 
+const UNTIL_FORMAT: &str = "%Y-%m-%dT%H:%M";
+
+fn expiration(text: &str) -> Result<DateTime<Utc>> {
+    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        return Ok(time.to_utc());
+    }
+    let local = NaiveDateTime::parse_from_str(text, UNTIL_FORMAT)
+        .context("until must be RFC 3339 with an offset or local YYYY-MM-DDTHH:MM")?;
+    ensure!(
+        local.format(UNTIL_FORMAT).to_string() == text,
+        "until must be a local time in YYYY-MM-DDTHH:MM format"
+    );
+    Local
+        .from_local_datetime(&local)
+        .single()
+        .map(|time| time.to_utc())
+        .context("until must be an unambiguous local time")
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Threshold {
+    ask: u8,
+    cap: u8,
+}
+
+impl Threshold {
+    pub fn new(ask: u8, cap: u8) -> Result<Self> {
+        ensure!(
+            1 <= ask && ask < cap && cap <= 100,
+            "require 1 <= ask < cap <= 100 (got {ask}, {cap})"
+        );
+        Ok(Self { ask, cap })
+    }
+
+    fn migrated(cap: u8) -> Result<Self> {
+        Self::new(cap.saturating_sub(20).max(1), cap)
+    }
+}
+
+type Levels = [Threshold; 2];
+type Entry = Result<Levels, String>;
+
 #[derive(Clone, Debug, Default)]
 pub struct Budgets {
     path: PathBuf,
-    accounts: BTreeMap<String, [u8; 2]>,
+    accounts: BTreeMap<String, Entry>,
+    error: Option<String>,
+    room_path: PathBuf,
+    overrides: BTreeMap<String, (Entry, Option<String>)>,
+    warnings: BTreeMap<String, String>,
+    room_error: Option<String>,
 }
 
 impl Budgets {
-    pub fn load() -> Result<Self> {
-        let Some(path) = config_root().map(|dir| dir.join("budgets")) else {
-            return Ok(Self::default());
-        };
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        let mut accounts = BTreeMap::new();
-        for (line, text) in text.lines().enumerate() {
-            let text = text.split('#').next().unwrap_or_default();
-            let mut fields = text.split_whitespace();
-            let Some(name) = fields.next() else { continue };
-            let parse = || -> Result<[u8; 2]> {
-                let mut fields = fields;
-                let mut values = [100; 2];
-                for (value, period) in values.iter_mut().zip(Period::ALL) {
-                    let key = period.key();
-                    *value = fields
-                        .next()
-                        .and_then(|field| field.parse::<u8>().ok())
-                        .filter(|value| *value <= 100)
-                        .with_context(|| {
-                            format!("{name} {key} must be an integer from 0 to 100")
-                        })?;
-                }
-                ensure!(
-                    fields.next().is_none(),
-                    "expected name weekly_cap five_hour_cap"
-                );
-                Ok(values)
-            };
-            let values = parse().with_context(|| format!("{}:{}", path.display(), line + 1))?;
-            ensure!(
-                accounts.insert(name.to_owned(), values).is_none(),
-                "{}:{}: duplicate budget for {name}",
-                path.display(),
-                line + 1
-            );
+    pub fn load(room: Option<&Path>) -> Self {
+        let mut budgets = Self::default();
+        if let Some(path) = config_root().map(|dir| dir.join("budgets")) {
+            match read(&path) {
+                Ok(text) => budgets.parse_general(&path, &text),
+                Err(error) => budgets.error = Some(format!("{error:#}")),
+            }
+            budgets.path = path;
         }
-        Ok(Self { path, accounts })
+        if let Some(room) = room {
+            let path = room.join("room.toml");
+            match read(&path).and_then(|text| {
+                text.parse::<toml::Table>()
+                    .with_context(|| format!("reading {}", path.display()))
+            }) {
+                Ok(table) if table.contains_key("limits") => {
+                    match crate::room::Room::open(room)
+                        .and_then(|room| crate::trust::is_trusted(&room))
+                    {
+                        Ok(trusted) => budgets.parse_room(&path, &table, Utc::now(), trusted),
+                        Err(error) => {
+                            budgets.room_error = Some(format!("checking room trust: {error:#}"))
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => budgets.room_error = Some(format!("{error:#}")),
+            }
+            budgets.room_path = path;
+        }
+        budgets
+    }
+
+    fn parse_general(&mut self, path: &Path, text: &str) {
+        for (line, text) in text.lines().enumerate() {
+            let mut fields = fields(text);
+            let Some(name) = fields.next() else { continue };
+            let location = format!("{}:{}", path.display(), line + 1);
+            if !crate::route::valid_agent_name(name) {
+                self.accounts.insert(
+                    name.into(),
+                    Err(format!("{location}: invalid account name {name:?}")),
+                );
+                continue;
+            }
+            let values = fields
+                .map(str::parse::<u8>)
+                .collect::<Result<Vec<_>, _>>()
+                .context("expected integer percentages")
+                .and_then(|values| match values.as_slice() {
+                    [weekly, five_hour] => Ok([
+                        Threshold::migrated(*weekly)?,
+                        Threshold::migrated(*five_hour)?,
+                    ]),
+                    [five_ask, five_cap, weekly_ask, weekly_cap] => Ok([
+                        Threshold::new(*weekly_ask, *weekly_cap).context("weekly")?,
+                        Threshold::new(*five_ask, *five_cap).context("5 h")?,
+                    ]),
+                    _ => bail!("expected account five_ask five_cap weekly_ask weekly_cap"),
+                })
+                .map_err(|error| format!("{location}: {name}: {error:#}"));
+            match self.accounts.entry(name.into()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(values);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    *entry.get_mut() = Err(format!("{location}: duplicate budget for {name}"));
+                }
+            }
+        }
+    }
+
+    fn parse_room(&mut self, path: &Path, table: &toml::Table, now: DateTime<Utc>, trusted: bool) {
+        let Some(limits) = table.get("limits") else {
+            return;
+        };
+        let Some(limits) = limits.as_table() else {
+            if trusted {
+                self.room_error = Some(format!("{}: limits must be a table", path.display()));
+            } else {
+                self.warnings.insert(
+                    String::new(),
+                    format!(
+                        "ignoring limits in {} until the workspace is trusted with `roomia trust`",
+                        path.display()
+                    ),
+                );
+            }
+            return;
+        };
+        for (name, value) in limits {
+            let location = format!("{} [limits.{name}]", path.display());
+            if !trusted {
+                self.warnings.insert(
+                    name.to_owned(),
+                    format!(
+                        "ignoring {location} until the workspace is trusted with `roomia trust`"
+                    ),
+                );
+                continue;
+            }
+            let parse = || -> Result<_> {
+                ensure!(
+                    crate::route::valid_agent_name(name),
+                    "invalid account name {name:?}"
+                );
+                let value = value.as_table().context("account limits must be a table")?;
+                for key in value.keys() {
+                    ensure!(
+                        matches!(
+                            key.as_str(),
+                            "until"
+                                | "weekly_ask"
+                                | "weekly_cap"
+                                | "five_hour_ask"
+                                | "five_hour_cap"
+                        ),
+                        "unknown key {key:?}"
+                    );
+                }
+                let until = value
+                    .get("until")
+                    .map(|value| {
+                        let text = value.as_str().context("until must be a quoted datetime")?;
+                        Ok::<_, anyhow::Error>((text.to_owned(), expiration(text)?))
+                    })
+                    .transpose()?;
+                let percent = |key| {
+                    value
+                        .get(key)
+                        .and_then(toml::Value::as_integer)
+                        .and_then(|number| u8::try_from(number).ok())
+                        .with_context(|| format!("{key} must be an integer from 1 to 100"))
+                };
+                let levels = [
+                    Threshold::new(percent("weekly_ask")?, percent("weekly_cap")?)
+                        .context("weekly")?,
+                    Threshold::new(percent("five_hour_ask")?, percent("five_hour_cap")?)
+                        .context("5 h")?,
+                ];
+                Ok((levels, until))
+            };
+            match parse() {
+                Ok((_, Some((text, deadline)))) if deadline <= now => {
+                    self.warnings.insert(
+                        name.to_owned(),
+                        format!("ignoring {location}: until {text} has expired"),
+                    );
+                }
+                Ok((levels, until)) => {
+                    self.overrides
+                        .insert(name.to_owned(), (Ok(levels), until.map(|(text, _)| text)));
+                }
+                Err(error) => {
+                    self.overrides.insert(
+                        name.to_owned(),
+                        (Err(format!("{location}: {error:#}")), None),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn accounts(&self) -> impl Iterator<Item = &str> {
+        self.accounts
+            .keys()
+            .chain(self.overrides.keys())
+            .chain(self.warnings.keys())
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
+    }
+
+    pub fn error(&self, account: &str) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or(self.room_error.as_deref())
+            .or_else(|| {
+                self.accounts
+                    .get(account)?
+                    .as_ref()
+                    .err()
+                    .map(String::as_str)
+            })
+            .or_else(|| {
+                self.overrides
+                    .get(account)?
+                    .0
+                    .as_ref()
+                    .err()
+                    .map(String::as_str)
+            })
+    }
+
+    pub fn warning(&self, account: &str) -> Option<&str> {
+        self.warnings
+            .get(account)
+            .or_else(|| self.warnings.get(""))
+            .map(String::as_str)
+    }
+
+    pub fn effective(&self, account: &str, adapter: &str) -> Limits {
+        Limits::new(
+            Period::ALL
+                .into_iter()
+                .filter(|period| period.supported(adapter))
+                .filter_map(|period| self.limit(account, period).map(|limit| (period, limit)))
+                .collect(),
+            self,
+            account,
+        )
     }
 
     pub(crate) fn limit(&self, account: &str, period: Period) -> Option<Limit> {
-        let percent = self.accounts.get(account)?[period as usize];
+        let (levels, path, until) = if let Some((levels, until)) = self.overrides.get(account) {
+            (levels.as_ref().ok()?, &self.room_path, until.clone())
+        } else {
+            (self.accounts.get(account)?.as_ref().ok()?, &self.path, None)
+        };
+        let Threshold { ask, cap } = levels[period as usize];
         Some(Limit {
-            percent,
+            ask: Some(ask),
+            cap,
             key: format!("{account} {}", period.key()),
-            path: self.path.clone(),
+            path: path.clone(),
+            until,
+            routing_cap: None,
         })
+    }
+
+    pub fn set(
+        account: &str,
+        five_hour: Threshold,
+        weekly: Threshold,
+        room: Option<(&Path, Option<&str>)>,
+    ) -> Result<()> {
+        ensure!(
+            crate::route::valid_agent_name(account),
+            "invalid account name {account:?}"
+        );
+        if let Some((room, until)) = room {
+            let until = until.map(expiration).transpose()?;
+            ensure!(
+                until.is_none_or(|until| until > Utc::now()),
+                "until must be in the future"
+            );
+            let _lock = directory_lock(room)?;
+            let path = room.join("room.toml");
+            let mut config = read(&path)?.parse::<toml_edit::DocumentMut>()?;
+            let entry = config
+                .entry("limits")
+                .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+                .as_table_like_mut()
+                .context("limits must be a table")?
+                .entry(account)
+                .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+                .as_table_like_mut()
+                .context("account limits must be a table")?;
+            for (key, number) in [
+                ("five_hour_ask", five_hour.ask),
+                ("five_hour_cap", five_hour.cap),
+                ("weekly_ask", weekly.ask),
+                ("weekly_cap", weekly.cap),
+            ] {
+                entry.insert(key, toml_edit::value(i64::from(number)));
+            }
+            if let Some(until) = until {
+                entry.insert(
+                    "until",
+                    toml_edit::value(until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                );
+            } else {
+                entry.remove("until");
+            }
+            return crate::room::atomic_write(&path, config.to_string().as_bytes());
+        }
+        let root = config_root().context("HOME or XDG_CONFIG_HOME is required")?;
+        fs::create_dir_all(&root)?;
+        let _lock = directory_lock(&root)?;
+        let path = root.join("budgets");
+        let text = read(&path)?;
+        let mut replacement = Some(format!(
+            "{account} {} {} {} {}",
+            five_hour.ask, five_hour.cap, weekly.ask, weekly.cap
+        ));
+        let mut updated = String::new();
+        for line in text.lines() {
+            if fields(line).next() == Some(account) {
+                if let Some(row) = replacement.take() {
+                    updated.push_str(&row);
+                    if let Some((_, comment)) = line.split_once('#') {
+                        updated.push_str(" #");
+                        updated.push_str(comment);
+                    }
+                    updated.push('\n');
+                }
+            } else {
+                updated.push_str(line);
+                updated.push('\n');
+            }
+        }
+        if let Some(row) = replacement {
+            updated.push_str(&row);
+            updated.push('\n');
+        }
+        crate::room::atomic_write(&path, updated.as_bytes())
+    }
+
+    pub fn clear_room(room: &Path, account: &str) -> Result<()> {
+        let _lock = directory_lock(room)?;
+        let path = room.join("room.toml");
+        let mut config = read(&path)?.parse::<toml_edit::DocumentMut>()?;
+        if let Some(limits) = config.get_mut("limits") {
+            let limits = limits
+                .as_table_like_mut()
+                .context("limits must be a table")?;
+            if limits.remove(account).is_some() {
+                crate::room::atomic_write(&path, config.to_string().as_bytes())?;
+            }
+        }
+        Ok(())
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct Limit {
-    pub percent: u8,
-    pub key: String,
-    pub path: PathBuf,
+fn read(path: &Path) -> Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Limits(pub(crate) Vec<(Period, Limit)>);
+fn directory_lock(path: &Path) -> Result<File> {
+    let lock = File::open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn fields(text: &str) -> impl Iterator<Item = &str> {
+    text.split('#')
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Limit {
+    pub ask: Option<u8>,
+    pub cap: u8,
+    pub key: String,
+    pub path: PathBuf,
+    pub until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing_cap: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Limits {
+    pub(crate) windows: Vec<(Period, Limit)>,
+    pub(crate) error: Option<String>,
+    pub(crate) warning: Option<String>,
+}
 
 impl Limits {
+    pub(crate) fn new(windows: Vec<(Period, Limit)>, budgets: &Budgets, account: &str) -> Self {
+        Self {
+            windows,
+            error: budgets.error(account).map(str::to_owned),
+            warning: budgets.warning(account).map(str::to_owned),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.windows.is_empty()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(crate) fn validate(&self, account: &str) -> Result<()> {
+        if let Some(error) = self.error() {
+            return Err(LimitReached(format!("{account}: invalid quota limits: {error}")).into());
+        }
+        Ok(())
+    }
+
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
+    pub fn descriptions(&self) -> impl Iterator<Item = String> + '_ {
+        self.windows.iter().map(|(period, limit)| {
+            let mut source = limit.room_source().unwrap_or_else(|| {
+                if limit.path.ends_with("routing.toml") {
+                    "routing.toml".into()
+                } else {
+                    "general".into()
+                }
+            });
+            if limit.routing_cap.is_some() {
+                source.push_str(", cap from routing.toml");
+            }
+            format!(
+                "{} {} [{source}]",
+                period.label().to_lowercase(),
+                limit.levels()
+            )
+        })
     }
 
     pub fn for_window(&self, window: &Window) -> Option<&Limit> {
-        self.0
+        self.windows
             .iter()
             .find_map(|(period, limit)| (period.label() == window.name).then_some(limit))
     }
@@ -131,7 +522,7 @@ impl Limits {
         &'a self,
         windows: &'a [Window],
     ) -> impl Iterator<Item = Window> + 'a {
-        self.0
+        self.windows
             .iter()
             .filter(|(period, _)| !windows.iter().any(|window| window.name == period.label()))
             .map(|(period, _)| Window {
@@ -149,39 +540,68 @@ impl Limits {
 }
 
 impl Limit {
-    pub(crate) fn routing(path: &Path, instance: &str, period: Period, percent: u8) -> Self {
+    pub(crate) fn routing(path: &Path, instance: &str, period: Period, cap: u8) -> Self {
         Self {
-            percent,
+            ask: None,
+            cap,
             key: format!("{instance}.limits.{}", period.key()),
             path: path.join("routing.toml"),
+            until: None,
+            routing_cap: None,
         }
     }
 
-    pub fn reached(&self, reading: Reading) -> bool {
-        self.percent == 0
-            || self.percent < 100
-                && reading
-                    .minimum_used()
-                    .is_some_and(|used| used >= f32::from(self.percent))
+    fn is_room_override(&self) -> bool {
+        self.path.ends_with("room.toml")
     }
 
-    /// Like [`Limit::reached`], counting `ahead` more points of use that are expected before the
-    /// next reading.
+    pub(crate) fn room_source(&self) -> Option<String> {
+        self.is_room_override().then(|| {
+            self.until.as_ref().map_or_else(
+                || "room override, no expiry".into(),
+                |until| format!("room override until {until}"),
+            )
+        })
+    }
+
+    pub fn reached(&self, reading: Reading) -> bool {
+        self.reached_by(reading, 0.0)
+    }
+
     pub(crate) fn reached_by(&self, reading: Reading, ahead: f32) -> bool {
-        self.percent == 0
-            || self.percent < 100
-                && reading
-                    .minimum_used()
-                    .is_some_and(|used| used + ahead >= f32::from(self.percent))
+        self.cap == 0 || Self::reaches(reading, ahead, self.cap)
+    }
+
+    pub fn ask_reached(&self, reading: Reading) -> bool {
+        self.asks_by(reading, 0.0)
+    }
+
+    pub(crate) fn asks_by(&self, reading: Reading, ahead: f32) -> bool {
+        self.ask
+            .is_some_and(|ask| Self::reaches(reading, ahead, ask))
+    }
+
+    fn reaches(reading: Reading, ahead: f32, threshold: u8) -> bool {
+        let used = match reading {
+            Reading::Range(_, high) => Some(high),
+            _ => reading.minimum_used(),
+        };
+        used.is_some_and(|used| used + ahead >= f32::from(threshold))
     }
 
     pub fn share_used(&self, reading: Reading) -> Option<f32> {
         let used = reading.minimum_used()?;
-        (self.percent > 0).then(|| 100.0 * used / f32::from(self.percent))
+        (self.cap > 0).then(|| 100.0 * used / f32::from(self.cap))
+    }
+
+    fn levels(&self) -> String {
+        self.ask.map_or_else(
+            || format!("cap {}", self.cap),
+            |ask| format!("ask {ask}, cap {}", self.cap),
+        )
     }
 
     pub fn display(&self, window: &Window) -> String {
-        let share = self.percent;
         let reading = match window.used {
             Reading::Exact(value) => format!("{value:.0}%"),
             Reading::Estimate(value) => format!("~{value:.0}%"),
@@ -189,36 +609,11 @@ impl Limit {
             Reading::Limited => "100%".into(),
             Reading::Unknown => "unknown".into(),
         };
-        let name = if window.name == "Weekly" {
-            "weekly"
-        } else {
-            "5 h"
-        };
-        let mut display = format!("{name} {reading} of your {share}% share");
-        if share > 0 {
-            match window.used {
-                Reading::Range(low, high) => {
-                    let scale = 100.0 / f32::from(share);
-                    display.push_str(&format!(
-                        " used ({:.0}–{:.0}%)",
-                        (low * scale).floor(),
-                        (high * scale).ceil()
-                    ));
-                }
-                _ => {
-                    if let Some(relative) = self.share_used(window.used) {
-                        display.push_str(&format!(" used ({relative:.0}%)"));
-                    }
-                }
-            }
-        }
-        if matches!(window.used, Reading::Estimate(_) | Reading::Range(..)) {
-            display.push_str(" (estimate)");
-        }
-        if self.reached(window.used) {
-            display.push_str(" · limit reached (reserved for you)");
-        }
-        display
+        format!(
+            "{} {reading} ({})",
+            window.name.to_lowercase(),
+            self.levels()
+        )
     }
 }
 
@@ -239,7 +634,28 @@ mod tests {
     use crate::{quota::quota, route::Settings};
 
     #[test]
-    fn estimated_readings_use_the_current_usage_and_unknown_does_not_block() -> Result<()> {
+    fn migrates_old_columns_and_rejects_invalid_or_duplicate_rows() {
+        let mut budgets = Budgets::default();
+        budgets.parse_general(
+            Path::new("budgets"),
+            "# comment\nclaude2 70 60 # old\nclaude3 1 2 50 70\n\
+             zero 0 70\ntiny 1 70\nfull 100 100\nbad/name 50 70 50 70\nreversed 70 50 30 70\nlarge 50 101 50 70\n\
+             duplicate 50 70 50 70\nduplicate 40 70 40 70\n",
+        );
+        let old = budgets.limit("claude2", Period::FiveHour).unwrap();
+        assert_eq!((old.ask, old.cap), (Some(40), 60));
+        let old = budgets.limit("claude2", Period::Weekly).unwrap();
+        assert_eq!((old.ask, old.cap), (Some(50), 70));
+        assert!(budgets.error("claude2").is_none());
+        assert!(budgets.error("claude3").is_none());
+        assert_eq!(budgets.limit("full", Period::Weekly).unwrap().ask, Some(80));
+        for name in ["zero", "tiny", "bad/name", "reversed", "large", "duplicate"] {
+            assert!(budgets.error(name).unwrap().contains(name));
+        }
+    }
+
+    #[test]
+    fn caps_require_fresh_readings_and_use_estimated_usage() -> Result<()> {
         let room = tempfile::tempdir()?;
         fs::write(
             room.path().join("routing.toml"),
@@ -249,17 +665,37 @@ mod tests {
         let limits = settings.account_limits(room.path(), "agy", "agy", None, &Budgets::default());
         let mut quota = quota("agy", vec![], None, None).with_limits(limits);
         assert_eq!(quota.windows[0].used, Reading::Unknown);
-        quota.check_limits()?;
+        let error = quota.check_limits().unwrap_err().to_string();
+        assert!(error.contains("cannot verify cap 10") && error.contains("is unavailable"));
         quota.windows[0].used = Reading::Exact(4.0);
+        let now = Utc::now();
+        quota.windows[0].read_at = Some(now - chrono::TimeDelta::hours(7));
+        assert!(
+            quota
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("stale")
+        );
+        quota.windows[0].read_at = Some(now);
+        quota.windows[0].resets_at = Some(now - chrono::TimeDelta::minutes(1));
+        assert!(
+            quota
+                .check_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("predates")
+        );
+        quota.windows[0].resets_at = None;
         let label =
             |quota: &crate::quota::Quota| quota.display(&quota.windows[0], chrono::Utc::now());
-        assert_eq!(label(&quota), "weekly 4% of your 10% share used (40%)");
+        assert_eq!(label(&quota), "weekly 4% (cap 10)");
         quota.windows[0].used = Reading::Estimate(9.9);
-        assert!(label(&quota).contains("(estimate)"));
+        assert!(label(&quota).contains("~10%"));
         quota.check_limits()?;
         quota.windows[0].used = Reading::Estimate(10.0);
         let error = quota.check_limits().unwrap_err().to_string();
-        assert!(error.contains("(estimate)") && error.contains("agy.limits.weekly"));
+        assert!(error.contains("~10%") && error.contains("agy.limits.weekly"));
         Ok(())
     }
 

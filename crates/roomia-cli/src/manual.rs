@@ -5,28 +5,27 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
+    adapter::Effort,
+    lessons::{self, LESSON_CHARS},
     quota::{Budgets, Quota},
     roles,
-    room::{Room, atomic_write},
+    room::Room,
     route::{Settings, valid_agent_name},
 };
 use serde_json::{Value, json};
 
-use crate::instances::{self, Instance};
+use crate::{
+    choices::Choices,
+    instances::{self, Instance},
+};
 
 /// Lines kept from the bundled card.
 const CARD_LINES: usize = 22;
 /// Newest lessons shown on the card.
 const CARD_LESSONS: usize = 8;
-/// Lessons kept in the file; older ones are dropped when a new one is added.
-const KEPT_LESSONS: usize = 100;
-/// Longest lesson kept, in characters.
-const LESSON_CHARS: usize = 300;
-/// Allow four UTF-8 bytes per character plus the date and line delimiters.
-const LESSON_FILE_BYTES: u64 = (KEPT_LESSONS * (LESSON_CHARS * 4 + 16)) as u64;
 /// The bundled card plus the notes; user and room notes share what the card leaves.
 const MAX_LINES: usize = 40;
 const OWN_ACCOUNTS: &str =
@@ -37,6 +36,7 @@ fn card(adapter: &str) -> Option<&'static str> {
         "agy" => include_str!("../../roomia-core/agents/agy.md"),
         "claude" => include_str!("../../roomia-core/agents/claude.md"),
         "codex" => include_str!("../../roomia-core/agents/codex.md"),
+        "copilot" => include_str!("../../roomia-core/agents/copilot.md"),
         "local" => include_str!("../../roomia-core/agents/local.md"),
         "opencode" => include_str!("../../roomia-core/agents/opencode.md"),
         _ => return None,
@@ -111,12 +111,15 @@ fn newest_lessons(file: Option<File>) -> Vec<String> {
     let Some(file) = file else {
         return Vec::new();
     };
-    let lessons: Vec<String> = BufReader::new(file.take(LESSON_FILE_BYTES))
+    let lessons: Vec<String> = BufReader::new(file.take(lessons::FILE_BYTES))
         .lines()
         .map_while(Result::ok)
         .filter(|line| !line.trim().is_empty())
         .collect();
-    lessons[lessons.len().saturating_sub(CARD_LESSONS)..].to_vec()
+    lessons[lessons.len().saturating_sub(CARD_LESSONS)..]
+        .iter()
+        .map(|line| lessons::display(line))
+        .collect()
 }
 
 /// The card for one agent: the bundled text, then the user's notes from
@@ -160,10 +163,8 @@ pub fn add_lesson(room: &Room, name: &str, lesson: &str) -> Result<Value> {
         "only the room leader or user can note lessons"
     );
     let settings = Settings::load(room.path())?;
-    anyhow::ensure!(
-        valid_agent_name(name) && Instance::resolve(room, &settings, name).is_ok(),
-        "unknown agent {name}"
-    );
+    anyhow::ensure!(valid_agent_name(name), "unknown agent {name}");
+    let agent = Instance::resolve(room, &settings, name)?;
     let lesson: String = lesson
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -172,37 +173,8 @@ pub fn add_lesson(room: &Room, name: &str, lesson: &str) -> Result<Value> {
         .take(LESSON_CHARS)
         .collect();
     anyhow::ensure!(!lesson.is_empty(), "the lesson is empty");
-    let dir = roomia_core::quota::config_root()
-        .context("no config directory (set HOME)")?
-        .join("agents");
-    write_lesson(&dir, name, &lesson)?;
+    lessons::add_judgment(&agent.name, &lesson)?;
     Ok(json!({"ok": true, "agent": name, "lesson": lesson}))
-}
-
-fn write_lesson(dir: &Path, name: &str, lesson: &str) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
-    // Two leaders noting lessons at once must not drop each other's line.
-    let lock = File::open(dir)?;
-    lock.lock()?;
-    let path = dir.join(format!("{name}.lessons.md"));
-    anyhow::ensure!(
-        !path.is_symlink(),
-        "{} is a symlink; refusing to write it",
-        path.display()
-    );
-    let mut lessons: Vec<String> = match std::fs::read_to_string(&path) {
-        Ok(text) => text.lines().map(str::to_owned).collect(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let date = chrono::Local::now().format("%Y-%m-%d");
-    lessons.push(format!("- {date}: {lesson}"));
-    let start = lessons.len().saturating_sub(KEPT_LESSONS);
-    let mut text = lessons[start..].join("\n");
-    text.push('\n');
-    atomic_write(&path, text.as_bytes())?;
-    lock.unlock()?;
-    Ok(())
 }
 
 pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
@@ -238,18 +210,39 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         return Ok(json!({"agent": name, "card": summary("")}));
     };
     let card = card(agent.adapter.name()).unwrap_or_default();
-    let quota = agent.quota(room.path(), &settings, &Budgets::load()?);
+    let quota = agent.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
     let user = roomia_core::quota::config_root();
-    let card = compose(card, user.as_deref(), room.path(), name);
+    let card = compose(card, user.as_deref(), room.path(), &agent.name);
+    let choices = Choices::load(&agent, &settings);
+    let rules = settings
+        .agent_roles(
+            if settings.adapter(&agent.name).is_some() {
+                &agent.name
+            } else {
+                agent.adapter.name()
+            },
+            &policy,
+        )
+        .ok();
+    let max = rules
+        .as_ref()
+        .and_then(|rules| policy.capabilities(&rules.default_role).ok())
+        .map_or(Effort::Max, |capabilities| capabilities.max_effort);
+    let model = settings.model(&agent.name);
     Ok(json!({
         "agent": name, "label": settings.label(name), "card": card,
-        "quota": quota_state(&quota)
+        "quota": quota_state(&quota),
+        "quota_policy": "At ask, ask the user to rerun the call in their terminal with roomia call --confirm-quota. At cap, Roomia refuses or stops the call. Run roomia limits for effective levels.",
+        "model": model, "models": choices.models(),
+        "efforts": choices.efforts(model, max).into_iter().map(|effort| effort.name()).collect::<Vec<_>>(),
+        "roles": rules,
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roomia_core::lessons::{KEPT_LESSONS, write_judgment as write_lesson};
     use std::fs;
 
     fn write_notes(dir: &Path, name: &str, text: &str) {

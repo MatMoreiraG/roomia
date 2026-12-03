@@ -32,7 +32,7 @@ fn named_leader(rules: &Rules) -> Option<String> {
 fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
     let settings = Settings::load(room.path())?;
     let instances = instances::quota_instances(room.path(), &settings, None)?;
-    let budgets = Budgets::load()?;
+    let budgets = Budgets::load(Some(room.path()));
     let names = Names::load();
     let named = named_leader(rules).and_then(|name| {
         let name = instances::id(&settings, &names, &name).to_owned();
@@ -119,6 +119,9 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
                 Some(dir) => format!("{adapter} ({})", dir.display()),
                 None => adapter.to_owned(),
             });
+        let limits =
+            settings.account_limits(room.path(), adapter, &quota.agent, dir.as_deref(), &budgets);
+        let quota = quota.with_limits(limits);
         accounts.insert(
             0,
             Account {

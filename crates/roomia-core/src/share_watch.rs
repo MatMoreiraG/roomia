@@ -1,9 +1,9 @@
-//! Stops a running agent CLI when its account crosses the user's quota share.
+//! Stops a running agent CLI when its account crosses the quota cap.
 //!
-//! The share (`limits` in `routing.toml` or the account budgets) is checked before a call starts,
+//! The cap is checked before a call starts,
 //! but a long job can cross it while it runs and then die on the provider's 429 with its work
 //! left uncommitted. While a call runs, `spawn_checked` asks [`check`] every
-//! [`INTERVAL`]; a reading taken after the job started that reaches the share stops the CLI
+//! [`INTERVAL`]; a reading taken after the job started that reaches the cap stops the CLI
 //! with [`ShareReached`], and the call reports the files the job left behind.
 
 use std::{
@@ -20,7 +20,7 @@ use crate::quota::{Limits, Quota};
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 
 /// The most points of use the watch will assume arrive before the next reading. A big job can
-/// climb several points between readings, so stopping at the share itself overshoots it.
+/// climb several points between readings, so stopping at the cap itself overshoots it.
 const MAX_AHEAD: f32 = 10.0;
 
 /// Last reading per window: points used and when it was taken.
@@ -40,7 +40,7 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
-/// The account reached the user's share while the job ran; roomia stopped the CLI.
+/// The account reached the cap while the job ran; roomia stopped the CLI.
 #[derive(Debug)]
 pub struct ShareReached(pub String);
 
@@ -48,8 +48,7 @@ impl std::fmt::Display for ShareReached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}. Roomia stopped the job at the share instead of letting it run into the \
-             account limit; check the files it left before continuing the job after the reset",
+            "{}. Roomia stopped the job. Check the files it left before continuing after the reset.",
             self.0
         )
     }
@@ -85,7 +84,7 @@ pub(crate) fn start(
     Guard
 }
 
-/// Errors once a reading taken since the call's initial quota check reaches the share. Cheap between
+/// Errors once a reading taken since the call's initial quota check reaches the cap. Cheap between
 /// readings.
 pub(crate) fn check() -> Result<(), ShareReached> {
     WATCH.with_borrow_mut(|watch| {
@@ -99,6 +98,21 @@ pub(crate) fn check() -> Result<(), ShareReached> {
         watch.next = now + INTERVAL;
         let utc = Utc::now();
         let quota = (watch.read)(utc);
+        let caps = |limits: &Limits| {
+            let mut caps = [None; 2];
+            for (period, limit) in &limits.windows {
+                caps[*period as usize] = Some(limit.cap);
+            }
+            caps
+        };
+        if caps(&watch.limits) != caps(&quota.limits)
+            || watch.limits.error() != quota.limits.error()
+        {
+            quota
+                .check_caps(Default::default(), utc)
+                .map_err(|error| ShareReached(error.to_string()))?;
+        }
+        watch.limits = quota.limits.clone();
         reached(&quota, &watch.limits, watch.checked_at, utc)?;
         approaching(
             &quota,
@@ -110,8 +124,8 @@ pub(crate) fn check() -> Result<(), ShareReached> {
     })
 }
 
-/// Errors when the rate seen between the last two readings would carry a window past its share
-/// before the next reading, so the job stops at the share instead of after it.
+/// Errors when the rate seen between the last two readings would carry a window past its cap
+/// before the next reading, so the job stops at the cap instead of after it.
 fn approaching(
     quota: &Quota,
     limits: &Limits,
@@ -142,7 +156,7 @@ fn approaching(
         let ahead = (rate * wait).min(MAX_AHEAD);
         if limit.reached_by(window.used, ahead) {
             return Err(ShareReached(format!(
-                "{} is rising about {:.1} points a minute and would cross its share before the \
+                "{} is rising about {:.1} points a minute and would cross its cap before the \
                  next reading: {}",
                 quota.agent,
                 rate * 60.0,
@@ -173,7 +187,7 @@ fn reached(
                 format!(", resets {}", reset.with_timezone(&Local).format("%H:%M"))
             });
             return Err(ShareReached(format!(
-                "{} crossed its share during the job: {}{resets}",
+                "{} crossed its cap during the job: {}{resets}",
                 quota.agent,
                 limit.display(window)
             )));
@@ -210,66 +224,72 @@ mod tests {
         }
     }
 
-    fn share(percent: u8) -> Limits {
-        Limits(vec![(
-            Period::FiveHour,
-            Limit::routing(Path::new("/r"), "claude3", Period::FiveHour, percent),
-        )])
+    fn cap(percent: u8) -> Limits {
+        Limits {
+            windows: vec![(
+                Period::FiveHour,
+                Limit::routing(Path::new("/r"), "claude3", Period::FiveHour, percent),
+            )],
+            ..Limits::default()
+        }
     }
 
     #[test]
-    fn stops_only_on_a_fresh_reading_at_or_over_the_share() {
+    fn stops_only_on_a_fresh_reading_at_or_over_the_cap() {
         let now: DateTime<Utc> = "2026-12-02T12:00:00Z".parse().unwrap();
         let since = now - TimeDelta::minutes(10);
         let reset = now + TimeDelta::hours(2);
         let fresh = now - TimeDelta::minutes(1);
-        let error = reached(&quota(81.0, fresh, reset), &share(80), since, now).unwrap_err();
+        let mut limits = cap(80);
+        limits.windows[0].1.ask = Some(50);
+        assert!(reached(&quota(50.0, fresh, reset), &limits, since, now).is_ok());
+        assert!(reached(&quota(79.0, fresh, reset), &limits, since, now).is_ok());
+        let error = reached(&quota(80.0, fresh, reset), &limits, since, now).unwrap_err();
         assert!(
-            error.to_string().contains("claude3 crossed its share"),
+            error.to_string().contains("claude3 crossed its cap"),
             "{error}"
         );
-        assert!(reached(&quota(79.0, fresh, reset), &share(80), since, now).is_ok());
         // A reading from before the job, or for a window that has reset since, does not count.
         let old = since - TimeDelta::minutes(1);
-        assert!(reached(&quota(95.0, old, reset), &share(80), since, now).is_ok());
+        assert!(reached(&quota(95.0, old, reset), &cap(80), since, now).is_ok());
         let gone = now - TimeDelta::seconds(1);
-        assert!(reached(&quota(95.0, fresh, gone), &share(80), since, now).is_ok());
-        // No share set: the provider's own limit applies.
-        assert!(reached(&quota(99.0, fresh, reset), &share(100), since, now).is_ok());
+        assert!(reached(&quota(95.0, fresh, gone), &cap(80), since, now).is_ok());
+        // A cap at 100 allows a reading of 99.
+        assert!(reached(&quota(99.0, fresh, reset), &cap(100), since, now).is_ok());
     }
 
     #[test]
-    fn stops_before_the_share_when_the_rate_would_cross_it() {
+    fn stops_before_the_cap_when_the_rate_would_cross_it() {
         let now: DateTime<Utc> = "2026-12-02T12:00:00Z".parse().unwrap();
         let since = now - TimeDelta::minutes(10);
         let reset = now + TimeDelta::hours(2);
         let mut last = Last::new();
-        let share = share(90);
+        let limit = cap(90);
         // First reading only sets the baseline.
         let first = now - TimeDelta::seconds(60);
-        assert!(approaching(&quota(80.0, first, reset), &share, since, first, &mut last).is_ok());
+        assert!(approaching(&quota(80.0, first, reset), &limit, since, first, &mut last).is_ok());
         // 80 -> 84 in a minute: 4 points a minute, 30 s to the next reading is 2 more, still short
         // of 90; the stop comes once the next reading would carry it past.
-        assert!(approaching(&quota(84.0, now, reset), &share, since, now, &mut last).is_ok());
+        assert!(approaching(&quota(84.0, now, reset), &limit, since, now, &mut last).is_ok());
         let later = now + TimeDelta::seconds(60);
         let error =
-            approaching(&quota(88.0, later, reset), &share, since, later, &mut last).unwrap_err();
+            approaching(&quota(88.0, later, reset), &limit, since, later, &mut last).unwrap_err();
         assert!(
             error.to_string().contains("rising about 4.0 points"),
             "{error}"
         );
         // A flat window never trips it.
         let mut flat = Last::new();
-        assert!(approaching(&quota(88.0, first, reset), &share, since, first, &mut flat).is_ok());
-        assert!(approaching(&quota(88.0, now, reset), &share, since, now, &mut flat).is_ok());
+        assert!(approaching(&quota(88.0, first, reset), &limit, since, first, &mut flat).is_ok());
+        assert!(approaching(&quota(88.0, now, reset), &limit, since, now, &mut flat).is_ok());
     }
 
     #[test]
-    fn a_running_cli_stops_when_the_share_is_crossed() {
+    fn a_running_cli_stops_when_the_cap_is_crossed() {
         let reset = Utc::now() + TimeDelta::hours(2);
         let _guard = start(
-            Box::new(move |now| quota(85.0, now, reset)),
-            share(80),
+            Box::new(move |now| quota(85.0, now, reset).with_limits(cap(80))),
+            cap(80),
             Utc::now(),
             Instant::now(),
         );
@@ -288,11 +308,11 @@ mod tests {
     }
 
     #[test]
-    fn an_exited_cli_can_finish_draining_output_after_crossing_the_share() {
+    fn an_exited_cli_can_finish_draining_output_after_crossing_the_cap() {
         let reset = Utc::now() + TimeDelta::hours(2);
         let _guard = start(
-            Box::new(move |now| quota(85.0, now, reset)),
-            share(80),
+            Box::new(move |now| quota(85.0, now, reset).with_limits(cap(80))),
+            cap(80),
             Utc::now(),
             Instant::now() + Duration::from_millis(250),
         );
@@ -313,8 +333,8 @@ mod tests {
         let read = Utc::now() - TimeDelta::seconds(1);
         let reset = read + TimeDelta::hours(2);
         let _guard = start(
-            Box::new(move |_| quota(85.0, read, reset)),
-            share(80),
+            Box::new(move |_| quota(85.0, read, reset).with_limits(cap(80))),
+            cap(80),
             read - TimeDelta::seconds(1),
             Instant::now(),
         );
@@ -322,11 +342,26 @@ mod tests {
     }
 
     #[test]
+    fn a_lower_cap_applies_to_a_running_call_after_an_override_expires() {
+        let checked = Utc::now();
+        let initial_read = checked - TimeDelta::seconds(1);
+        let reset = checked + TimeDelta::hours(2);
+        let _guard = start(
+            Box::new(move |_| quota(75.0, initial_read, reset).with_limits(cap(70))),
+            cap(80),
+            checked,
+            Instant::now(),
+        );
+        let error = check().unwrap_err();
+        assert!(error.to_string().contains("cap reached"), "{error}");
+    }
+
+    #[test]
     fn checks_wait_for_the_interval_and_end_with_the_guard() {
         let reset = Utc::now() + TimeDelta::hours(2);
         let guard = start(
-            Box::new(move |now| quota(85.0, now, reset)),
-            share(80),
+            Box::new(move |now| quota(85.0, now, reset).with_limits(cap(80))),
+            cap(80),
             Utc::now(),
             Instant::now() + INTERVAL,
         );

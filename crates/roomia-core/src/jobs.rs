@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::{
     adapter::{Config, Effort},
@@ -33,6 +34,8 @@ use crate::{
 const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(50);
+const OWED_AFTER_MINUTES: i64 = 5;
+const OWED_IDS: usize = 3;
 
 fn short_id(mut number: u32) -> String {
     let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -123,6 +126,8 @@ struct Job {
     hard_timeout_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seen_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    lesson_recorded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     background: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,6 +187,7 @@ impl Job {
             timeout_seconds: Some(config.timeout.as_secs_f64()),
             hard_timeout_seconds: Some(config.hard_timeout.as_secs_f64()),
             seen_at: None,
+            lesson_recorded: false,
             background: Some(false),
             dismissed: None,
             task: task.into(),
@@ -317,6 +323,7 @@ pub struct JobSummary {
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
     pub seen_at: Option<DateTime<Utc>>,
+    pub(crate) background: Option<bool>,
     pub dismissed: Option<DateTime<Utc>>,
     pub estimate: Option<f64>,
     pub timeout_seconds: Option<f64>,
@@ -324,6 +331,45 @@ pub struct JobSummary {
     pub(crate) birth: Option<u64>,
     #[serde(default)]
     pub(crate) handoff: bool,
+}
+
+fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
+    let mut oldest = Vec::with_capacity(OWED_IDS + 1);
+    let mut count = 0;
+    let mut failed = 0;
+    for job in jobs {
+        let Some(finished) = job.finished else {
+            continue;
+        };
+        if job.background == Some(false) || job.seen_at.is_some() || job.status.pending() {
+            continue;
+        }
+        let failure = job.status == Status::Failed;
+        if !failure && (now - finished).num_minutes() < OWED_AFTER_MINUTES {
+            continue;
+        }
+        count += 1;
+        failed += usize::from(failure);
+        oldest.push((finished, job.id.as_str()));
+        oldest.sort_unstable();
+        oldest.truncate(OWED_IDS);
+    }
+    let (time, _) = oldest.first()?;
+    let age = (now - *time).num_minutes().max(0);
+    let ids = oldest
+        .iter()
+        .map(|(_, id)| *id)
+        .collect::<Vec<_>>()
+        .join(",");
+    let more = if count > oldest.len() { ",…" } else { "" };
+    let failed = if failed > 0 {
+        format!(", {failed} failed")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{count} unread ({ids}{more}), oldest {age}m{failed}"
+    ))
 }
 
 impl JobSummary {
@@ -474,6 +520,11 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
 pub struct Jobs(PathBuf);
 
 impl Jobs {
+    /// Overdue unread results and new unread failures, including jobs whose chair was reused.
+    pub fn owed(&self) -> Option<String> {
+        let room = self.0.parent()?;
+        owed_line(&statusline_jobs(room), Utc::now())
+    }
     pub fn new(room: &Room) -> Self {
         Self(room.path().join("jobs"))
     }
@@ -894,6 +945,7 @@ impl Jobs {
             timeout_seconds: None,
             hard_timeout_seconds: None,
             seen_at: None,
+            lesson_recorded: false,
             background: Some(true),
             dismissed: None,
             task: task.into(),
@@ -987,13 +1039,26 @@ impl Jobs {
             .context("cannot find an executable roomia job runner")?;
         let _lock = self.lock()?;
         let (id, log) = self.reserve_id(job_seed())?;
+        // The runner verifies its live Roomia parent before reading this digest.
+        // Keep the submitter alive until the runner has authenticated it.
+        let prepare_confirmation = || -> Result<_> {
+            if !config.confirm_quota {
+                return Ok((Stdio::null(), Stdio::null(), None));
+            }
+            let (reader, mut writer) = io::pipe()?;
+            writer.write_all(&quota_confirmation(room.path(), &id, task, &plan)?)?;
+            let (ack, signal) = io::pipe()?;
+            Ok((Stdio::from(reader), Stdio::from(signal), Some(ack)))
+        };
+        let (input, output, mut confirmation) =
+            prepare_confirmation().map_err(|error| self.discard_start(&id, error))?;
         let mut command = Command::new(runner);
         command
             .arg("--room")
             .arg(room.path())
             .args(["job-run", &id])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdin(input)
+            .stdout(output)
             .stderr(log);
         detach(&mut command)?;
         // The runner locks this file for its whole life, so any observer can tell a live runner
@@ -1007,8 +1072,11 @@ impl Jobs {
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
         job.plan = Some(plan);
-        if let Err(error) = self
-            .save(&job)
+        let ready = confirmation
+            .as_mut()
+            .map_or(Ok(()), wait_quota_confirmation);
+        if let Err(error) = ready
+            .and_then(|()| self.save(&job))
             .and_then(|()| self.schedule(capacity, &settings))
         {
             // The child cannot enter its adapter while this room's jobs lock is held.
@@ -1026,8 +1094,13 @@ impl Jobs {
         )
     }
 
-    pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
+    pub fn run(
+        &self,
+        id: &str,
+        execute: impl FnOnce(&str, Value, bool) -> Result<Value>,
+    ) -> Result<()> {
         install_cancel_handler()?;
+        let proof = runner_quota_confirmation();
         let _runner = self.hold_runner_lock(id)?;
         let (task, plan) = {
             let _lock = self.lock()?;
@@ -1046,12 +1119,24 @@ impl Jobs {
             }
             (job.task, job.plan.context("missing job plan")?)
         };
+        let confirmed = match proof {
+            Some(proof) => {
+                proof
+                    == quota_confirmation(
+                        self.0.parent().context("missing room")?,
+                        id,
+                        &task,
+                        &plan,
+                    )?
+            }
+            None => false,
+        };
         let log = OpenOptions::new()
             .append(true)
             .open(self.path(id, "log")?)?;
         let run = with_output(id, log, true, || {
             self.await_chair(id)?;
-            execute(&task, plan)
+            execute(&task, plan, confirmed)
         });
         self.finish(id, run.as_ref().map(Value::clone))
     }
@@ -1819,35 +1904,52 @@ impl Jobs {
             )),
         };
         let mut dirty = false;
+        let leader = std::env::var_os("ROOMIA_ROLE").is_none();
         if let Some(note) = note.map(str::trim).filter(|note| !note.is_empty())
             && let Some(overrun) = job.overrun.as_mut()
         {
             overrun["reason"]["note"] = note.chars().take(500).collect::<String>().into();
             dirty = true;
         }
-        if job.seen_at.is_none() {
+        if leader && job.seen_at.is_none() {
             job.seen_at = Some(Utc::now());
             dirty = true;
         }
+        // The cost log is optional, including for failures that never started an adapter.
+        if !job.handoff
+            && let Some(room) = self.0.parent()
+        {
+            let comparison = Room::open(room)
+                .and_then(|room| room.cost_history())
+                .ok()
+                .and_then(|costs| crate::cost_summary::compare(&costs, &job.id))
+                .filter(|comparison| comparison.agent == job.agent);
+            if let Some(comparison) = &comparison {
+                let line = comparison.summary();
+                match &mut result {
+                    Ok(result) => result["cost_summary"] = line.into(),
+                    Err(error) => *error = anyhow::anyhow!("{error}\n{line}"),
+                }
+            }
+            if leader && !job.lesson_recorded {
+                let (date, lesson) = factual_lesson(&job, comparison.as_ref());
+                match crate::lessons::add_fact(room, &job.agent, &job.id, date, &lesson) {
+                    Ok(()) => {
+                        job.lesson_recorded = true;
+                        dirty = true;
+                    }
+                    Err(error) => {
+                        let warning = format!("Could not save the automatic lesson: {error:#}");
+                        match &mut result {
+                            Ok(result) => result["lesson_warning"] = warning.into(),
+                            Err(error) => *error = anyhow::anyhow!("{error}\n{warning}"),
+                        }
+                    }
+                }
+            }
+        }
         if dirty {
             self.save(&job)?;
-        }
-        // Cost against the agent's history, with a request to note what it teaches. A missing
-        // or unreadable cost log only drops the summary.
-        let summary = (!job.handoff && !job.status.pending())
-            .then(|| self.0.parent().and_then(|room| Room::open(room).ok()))
-            .flatten()
-            .and_then(|room| room.cost_history().ok())
-            .and_then(|costs| crate::cost_summary::summary(&costs, &job.id));
-        if let Some((agent, line)) = summary {
-            let ask = crate::cost_summary::lesson_request(&agent);
-            match &mut result {
-                Ok(result) => {
-                    result["cost_summary"] = line.into();
-                    result["lesson"] = ask.into();
-                }
-                Err(error) => *error = anyhow::anyhow!("{error}\n{line}\n{ask}"),
-            }
         }
         if let Ok(result) = &mut result {
             if let Some(overrun) = &job.overrun {
@@ -1938,6 +2040,67 @@ impl Jobs {
             "overrun": job.overrun, "decision": job.decision,
         }))
     }
+}
+
+fn factual_lesson(
+    job: &Job,
+    comparison: Option<&crate::cost_summary::Comparison>,
+) -> (chrono::NaiveDate, String) {
+    use crate::cost_summary::{duration, lesson_usage};
+
+    let mut flags = String::new();
+    match job.status {
+        Status::Done => {}
+        Status::Timeout => flags.push_str("FAILED (timeout), "),
+        Status::LimitHit => flags.push_str("FAILED (limit), "),
+        _ => flags.push_str("FAILED, "),
+    }
+    let wall = job
+        .finished
+        .map(|finished| (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0);
+    if let Some((actual, estimate)) = wall.zip(job.estimate)
+        && actual > estimate * 60.0
+    {
+        flags.push_str(&format!("OVER ESTIMATE ({}), ", duration(estimate * 60.0)));
+    }
+    let model: String = job
+        .model
+        .as_deref()
+        .unwrap_or("default")
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(72)
+        .collect();
+    let usage = comparison.map_or_else(
+        || {
+            let counts = job.result.as_ref().and_then(|result| {
+                Some(lesson_usage(
+                    result["input_tokens"].as_u64()?,
+                    result["cached_tokens"].as_u64()?,
+                    result["output_tokens"].as_u64()?,
+                ))
+            });
+            format!(
+                "{}, median unavailable",
+                counts
+                    .as_deref()
+                    .unwrap_or("input/cache/output unavailable")
+            )
+        },
+        crate::cost_summary::Comparison::lesson,
+    );
+    let date = job
+        .finished
+        .unwrap_or(job.started)
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let effort = job.effort.map_or("default", Effort::name);
+    let role = job.role.as_deref().unwrap_or("unknown");
+    let wall = wall.map_or_else(|| "unknown".into(), duration);
+    (
+        date,
+        format!("{flags}{model}, effort {effort}, {role}, wall {wall}, {usage}"),
+    )
 }
 
 /// One line saying whether an overrun counted as an estimating mistake or as an error.
@@ -2318,6 +2481,76 @@ pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
     }
 }
 
+fn quota_confirmation(room: &Path, id: &str, task: &str, plan: &Value) -> Result<[u8; 32]> {
+    Ok(Sha256::digest(serde_json::to_vec(&(
+        room.as_os_str().as_bytes(),
+        id,
+        task,
+        plan,
+    ))?)
+    .into())
+}
+
+#[cfg(target_os = "linux")]
+fn runner_quota_confirmation() -> Option<[u8; 32]> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    if !fs::metadata("/proc/self/fd/0").ok()?.file_type().is_fifo()
+        || !fs::metadata("/proc/self/fd/1").ok()?.file_type().is_fifo()
+    {
+        return None;
+    }
+    let parent = u32::try_from(nix::unistd::getppid().as_raw()).ok()?;
+    if parent <= 1 {
+        return None;
+    }
+    let launcher = fs::metadata(format!("/proc/{parent}/exe")).ok()?;
+    let runner = fs::metadata("/proc/self/exe").ok()?;
+    if (launcher.dev(), launcher.ino()) != (runner.dev(), runner.ino()) {
+        return None;
+    }
+    crate::platform::linux::verify_user_terminal(parent).ok()?;
+    let mut proof = [0; 32];
+    io::stdin().read_exact(&mut proof).ok()?;
+    let mut ack = io::stdout().lock();
+    ack.write_all(&[1]).ok()?;
+    ack.flush().ok()?;
+    Some(proof)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_quota_confirmation(reader: &mut io::PipeReader) -> Result<()> {
+    use nix::libc;
+    use std::os::fd::AsRawFd;
+
+    let mut poll = libc::pollfd {
+        fd: reader.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // The runner acknowledges before it acquires the job lock held by its parent.
+    ensure!(
+        unsafe { libc::poll(&mut poll, 1, 5_000) } > 0,
+        "job runner could not verify quota confirmation"
+    );
+    let mut ack = [0];
+    reader
+        .read_exact(&mut ack)
+        .context("job runner could not verify quota confirmation")?;
+    ensure!(ack == [1], "job runner rejected quota confirmation");
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_quota_confirmation(_: &mut io::PipeReader) -> Result<()> {
+    bail!("background quota confirmation requires Linux")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn runner_quota_confirmation() -> Option<[u8; 32]> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn detach(command: &mut Command) -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -2453,6 +2686,34 @@ mod tests {
         };
         jobs.finish(id, run.as_ref().map(Value::clone))?;
         jobs.read(id)
+    }
+
+    #[test]
+    fn owed_counts_each_unread_job_once_and_limits_the_ids() -> Result<()> {
+        let now = Utc::now();
+        let job = |id: &str, status: &str, minutes: i64, seen: bool, background: bool| {
+            serde_json::from_value(json!({
+                "id": id, "agent": "codex", "status": status, "started": now,
+                "finished": now - chrono::TimeDelta::minutes(minutes),
+                "seen_at": seen.then_some(now), "background": background,
+            }))
+        };
+        let jobs = [
+            job("old", "done", 10, false, true)?,
+            job("failed", "failed", 9, false, true)?,
+            job("third", "done", 8, false, true)?,
+            job("newfail", "failed", 1, false, true)?,
+            job("fresh", "done", 4, false, true)?,
+            job("read", "failed", 15, true, true)?,
+            job("sync", "failed", 15, false, false)?,
+            job("pending", "queued", 15, false, true)?,
+        ];
+        assert_eq!(
+            owed_line(&jobs, now).as_deref(),
+            Some("4 unread (old,failed,third,…), oldest 10m, 2 failed")
+        );
+        assert_eq!(owed_line(&jobs[4..], now), None);
+        Ok(())
     }
 
     #[test]
@@ -2739,7 +3000,7 @@ mod tests {
         jobs.save(&job)?;
         assert_eq!(registry::seated_elsewhere(temp.path(), "codex"), 1);
 
-        jobs.run(id, |_, _| panic!("cancelled job started its adapter"))?;
+        jobs.run(id, |_, _, _| panic!("cancelled job started its adapter"))?;
 
         let job = jobs.read(id)?;
         assert!(!job.stopping);

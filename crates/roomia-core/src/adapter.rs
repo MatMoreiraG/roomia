@@ -189,6 +189,7 @@ pub struct Config {
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
+    pub confirm_quota: bool,
     pub worktree: Option<bool>,
     pub timeout: Duration,
     pub hard_timeout: Duration,
@@ -216,6 +217,7 @@ impl Default for Config {
             effort: None,
             estimate: None,
             override_quota_prediction: false,
+            confirm_quota: false,
             worktree: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
@@ -541,8 +543,9 @@ fn run_call(
         adapter,
         config.account_name(adapter),
         config.config_dir.as_deref(),
-        &Budgets::load()?,
+        &Budgets::load(Some(room.path())),
     );
+    limits.validate(config.account_name(adapter))?;
     let read_quota = {
         let (adapter, home, room, dir) = (
             adapter.to_owned(),
@@ -567,10 +570,19 @@ fn run_call(
     let quota = (measured || !limits.is_empty())
         .then(|| read_quota(quota_checked_at).with_limits(limits.clone()));
     if let Some(quota) = &quota {
-        quota.check_limits()?;
-        if measured && !limits.is_empty() && !config.override_quota_prediction {
-            let prediction = jobs.quota_history()?.for_call(adapter, &config);
-            quota.check_prediction(prediction, quota_checked_at)?;
+        let forecast = if measured && !limits.is_empty() {
+            jobs.quota_history()?.forecast(adapter, &config)
+        } else {
+            Default::default()
+        };
+        let check = quota.check_thresholds(config.confirm_quota, forecast, quota_checked_at);
+        if let Some(warning) = quota.limits.warning() {
+            check.with_context(|| format!("Warning: {warning}"))?;
+        } else {
+            check?;
+        }
+        if !config.override_quota_prediction {
+            quota.check_prediction(forecast.five_hour, quota_checked_at)?;
         }
     }
     let options = &config.sessions;
@@ -709,11 +721,24 @@ fn run_call(
     session.save_to = Some((Jobs::new(room), job.clone()));
     let mut result = {
         let _watch = writes_workspace.then(|| activity::watch_room(run_room));
-        // Claude and Codex readings move while the job runs (stream events, rollouts); agy's
-        // only move on a probe, so watching it would not see the share being crossed.
-        let _share = (!limits.is_empty() && matches!(adapter, "claude" | "codex")).then(|| {
+        // Claude and Codex update during calls. Agy can only use externally refreshed readings.
+        let _share = (measured || adapter == "agy").then(|| {
+            let read = read_quota.clone();
+            let path = room.path().to_owned();
+            let dir = config.config_dir.clone();
+            let adapter = adapter.to_owned();
             crate::share_watch::start(
-                Box::new(read_quota.clone()),
+                Box::new(move |now| {
+                    let quota = read(now);
+                    let limits = settings.account_limits(
+                        &path,
+                        &adapter,
+                        &quota.agent,
+                        dir.as_deref(),
+                        &Budgets::load(Some(&path)),
+                    );
+                    quota.with_limits(limits)
+                }),
                 limits,
                 quota_checked_at,
                 Instant::now() + crate::share_watch::INTERVAL,

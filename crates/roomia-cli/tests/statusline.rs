@@ -128,6 +128,13 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
     assert_eq!(original.iter().filter(|&&byte| byte == b'\n').count(), 2);
     statusline(home, &["statusline"], &payload)?;
     assert_eq!(fs::read(cache)?, original);
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("budgets"), "claude 50 70 50 90\n")?;
+    let output = statusline(home, &["statusline"], &payload)?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(text.contains("5 h 42% (ask 50, cap 70)"), "{text}");
+    assert!(text.contains("weekly 81% (ask 50, cap 90)"), "{text}");
     Ok(())
 }
 

@@ -27,6 +27,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # Supported tiers are "junior" and "senior". Omitted settings use defaults.
 # Agents inherit calls settings from room.toml unless overridden here.
 # An omitted model or effort uses the provider default unless noted.
+# Set models = ["model-a", "model-b"] in an agent table to restrict its model choices.
 # An omitted icon uses the provider's built-in status line icon.
 # An omitted chairs setting adds no cap for the agent.
 # Add an instance with a new table and adapter = "codex" (or another adapter).
@@ -197,6 +198,7 @@ struct Strength {
     enabled: bool,
     weight: i64,
     model: Option<String>,
+    models: Option<Vec<String>>,
     calls: Overrides,
     args: Vec<String>,
     effort: Option<Effort>,
@@ -237,6 +239,7 @@ impl Default for Settings {
                         enabled: true,
                         weight,
                         model: None,
+                        models: None,
                         calls: Overrides::default(),
                         args: Vec::new(),
                         effort: None,
@@ -297,20 +300,29 @@ impl Settings {
             entry.adapter == adapter
                 && entry.config_dir.as_deref().or(default.as_deref()) == selected
         });
-        Limits(
+        Limits::new(
             Limits::periods()
                 .filter(|period| period.supported(adapter))
                 .filter_map(|period| {
                     let routing = entries
                         .clone()
-                        .filter_map(|(name, entry)| Some((name, *entry.limits.get(period.key())?)));
-                    let limit = routing
-                        .min_by_key(|(_, percent)| *percent)
-                        .map(|(name, percent)| Limit::routing(room, name, period, percent))
-                        .or_else(|| budgets.limit(account, period))?;
+                        .filter_map(|(name, entry)| Some((name, *entry.limits.get(period.key())?)))
+                        .min_by_key(|(_, cap)| *cap)
+                        .map(|(name, cap)| Limit::routing(room, name, period, cap));
+                    let limit = match (budgets.limit(account, period), routing) {
+                        (Some(mut budget), Some(routing)) if routing.cap < budget.cap => {
+                            budget.cap = routing.cap;
+                            budget.ask = budget.ask.filter(|&ask| ask < routing.cap);
+                            budget.routing_cap = Some(routing.path);
+                            budget
+                        }
+                        (budget, routing) => budget.or(routing)?,
+                    };
                     Some((period, limit))
                 })
                 .collect(),
+            budgets,
+            account,
         )
     }
 
@@ -329,6 +341,10 @@ impl Settings {
             .model
             .as_deref()
             .or_else(|| (entry.adapter == "local").then_some(crate::adapters::local::DEFAULT_MODEL))
+    }
+
+    pub fn models(&self, agent: &str) -> Option<&[String]> {
+        self.0.get(agent)?.models.as_deref()
     }
 
     pub fn icon(&self, agent: &str) -> Option<&str> {
@@ -423,6 +439,23 @@ impl Settings {
         Ok(self
             .resolve_adapter_role(room, policy, agent, adapter, requested, ask)?
             .name)
+    }
+
+    pub fn validate_call_role(
+        &self,
+        policy: &roles::Policy,
+        agent: &str,
+        adapter: &str,
+        requested: &str,
+    ) -> Result<()> {
+        let default = roles::Assignment::default();
+        policy.call_rules(
+            agent,
+            adapter,
+            self.0.get(agent).map_or(&default, |entry| &entry.role),
+            Some(requested),
+        )?;
+        Ok(())
     }
 
     pub(crate) fn resolve_adapter_role(
@@ -588,6 +621,17 @@ impl Settings {
                     );
                 }
                 strength.model = field(&mut table, "model")?;
+                strength.models = field::<Vec<String>>(&mut table, "models")?;
+                if let Some(models) = &mut strength.models {
+                    ensure!(
+                        !models.is_empty()
+                            && models.iter().all(|model| !model.trim().is_empty()
+                                && !model.chars().any(char::is_control)),
+                        "models must contain at least one nonempty model name"
+                    );
+                    models.sort();
+                    models.dedup();
+                }
                 strength.effort = parsed(&mut table, "effort")?;
                 strength.workspace = field(&mut table, "workspace")?;
                 strength.role = roles::Assignment::take(&mut table)?;
@@ -840,6 +884,30 @@ pub fn route(
     now: DateTime<Utc>,
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
+    route_for_call(
+        task,
+        tier,
+        kind,
+        quotas,
+        settings,
+        now,
+        local_available,
+        false,
+    )
+}
+
+/// Rank candidates that can start a call with the supplied quota confirmation.
+#[allow(clippy::too_many_arguments)]
+pub fn route_for_call(
+    task: &str,
+    tier: Option<Tier>,
+    kind: Option<&str>,
+    quotas: &[Quota],
+    settings: &Settings,
+    now: DateTime<Utc>,
+    local_available: impl Fn() -> bool,
+    confirmed: bool,
+) -> Result<Decision> {
     if let Some(kind) = kind {
         ensure!(valid_kind(kind), "invalid kind {kind:?}");
     }
@@ -862,7 +930,7 @@ pub fn route(
             if strength.adapter == "local" && !local_available() {
                 return None;
             }
-            if let Err(error) = quota.check_limits() {
+            if let Err(error) = quota.check_thresholds(confirmed, Default::default(), now) {
                 limited.push(error);
                 return None;
             }
@@ -878,7 +946,7 @@ pub fn route(
                 let limit = quota
                     .limits
                     .for_window(window)
-                    .filter(|limit| limit.percent < 100);
+                    .filter(|limit| limit.cap < 100);
                 let reset = window.resets_at.map(|reset| reset - now);
                 match window.name.as_str() {
                     "5 h" | "Free" if used >= 90.0 => return None,

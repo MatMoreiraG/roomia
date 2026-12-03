@@ -36,7 +36,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true) for active jobs, unread finishes, and agent availability. Read the board and minutes as needed. Delegate work with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work. Note what a result's cost taught about the agent with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together. Use job_result for a specific finished job.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true) for active jobs, unread finishes, and agent availability. Read the board and minutes as needed. Delegate work with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nTalk to the user about chairs, for example 'chair 3 is done'. Keep job IDs for your own references. Include an ID in parentheses only if two jobs on the same agent or chair could be confused. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before choosing an agent for non-trivial work. Roomia records measured job lessons. Use agent_lesson for your own judgment about the agent.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together. Use job_result for a specific finished job.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -213,18 +213,8 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     let tool_reply =
         (method == "tools/call").then(|| call_tool(room, params, connection, write, &rpc_id));
     let _replies = connection.replies.lock().unwrap();
-    if method == "tools/call" && params["name"] == "job_wait" && connection.wait_cancelled(&rpc_id)
-    {
-        // The results were read, and so marked seen, but the client will never get them.
-        if let Some(Ok(reply)) = &tool_reply {
-            let ids: Vec<String> = reply["finished"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|job| job["id"].as_str().map(str::to_owned))
-                .collect();
-            let _ = Jobs::new(room).unsee(&ids);
-        }
+    let is_wait = method == "tools/call" && params["name"] == "job_wait";
+    if is_wait && connection.wait_cancelled(&rpc_id) {
         return;
     }
     let result = match method {
@@ -254,6 +244,17 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
         },
         "tools/call" => {
             let mut reply = tool_reply.expect("tool ran before locking replies");
+            // A wait first finds jobs, then reads their results once the reply can be sent.
+            if is_wait && let Ok(reply) = &mut reply {
+                let jobs = Jobs::new(room);
+                for finished in reply["finished"].as_array_mut().into_iter().flatten() {
+                    let id = finished["id"].as_str().expect("wait returned a job ID");
+                    match job_reply(jobs.result(&format!("id {id}")), false) {
+                        Ok(result) => finished["result"] = result,
+                        Err(error) => finished["error"] = format!("{error:#}").into(),
+                    }
+                }
+            }
             let reminder = if params["name"] == "room_status" {
                 if let Ok(Value::Object(status)) = &mut reply {
                     status.insert(
@@ -265,7 +266,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             } else {
                 connection.reminder(room)
             };
-            let (text, is_error) = reply_text(reply, reminder);
+            let (text, is_error) = reply_text(reply, reminder, Jobs::new(room).owed());
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
         }
         _ => return write(Some(rpc_error(id, -32601, "Method not found"))),
@@ -296,11 +297,18 @@ fn instructions(room: &Room, connection: &Connection) -> String {
 
 /// A tool reply as MCP text, with the posture reminder when one is due: a `posture` field on an
 /// object, else a last line.
-fn reply_text(reply: Result<Value>, reminder: Option<String>) -> (String, bool) {
-    let (text, is_error) = match reply {
+fn reply_text(
+    reply: Result<Value>,
+    reminder: Option<String>,
+    owed: Option<String>,
+) -> (String, bool) {
+    let (mut text, is_error) = match reply {
         Ok(Value::Object(mut object)) => {
             if let Some(line) = reminder {
                 object.insert("posture".into(), line.into());
+            }
+            if let Some(line) = owed {
+                object.insert("owed".into(), line.into());
             }
             return (Value::Object(object).to_string(), false);
         }
@@ -308,10 +316,13 @@ fn reply_text(reply: Result<Value>, reminder: Option<String>) -> (String, bool) 
         Ok(value) => (value.to_string(), false),
         Err(error) => (format!("{error:#}"), true),
     };
-    match reminder {
-        Some(line) => (format!("{text}\n\n{line}"), is_error),
-        None => (text, is_error),
+    if let Some(line) = reminder {
+        text.push_str(&format!("\n\n{line}"));
     }
+    if let Some(line) = owed {
+        text.push_str(&format!("\nowed: {line}"));
+    }
+    (text, is_error)
 }
 
 fn clipped(text: &str, limit: usize) -> Option<String> {
@@ -460,7 +471,7 @@ fn tools(room: &Room) -> Vec<Value> {
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
-    let effort = json!({"type": "string", "enum": Effort::ALL.map(Effort::name)});
+    let effort = json!({"type": "string", "description": "Reasoning effort. See agent_manual for the agent’s supported values."});
     let session = json!({"type": "number", "exclusiveMinimum": 0, "description": "Hours you expect your session to go on."});
     let reason = json!({"type": "string", "description": "One line: why delegate, or do it yourself, here. Kept with the job."});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -480,7 +491,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Proceed despite a predicted 5 h share overrun."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. Ask and cap still apply."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -491,7 +502,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "agent_lesson",
-            "Note in one line what a finished job taught about an agent (input, cache reads, output, time, fit for the task). It shows on the agent's manual card in every room.",
+            "Add your judgment about an agent in one line, such as its fit for a task. It shows alongside automatically measured lessons on the manual card.",
             json!({"agent": agent, "lesson": string}),
             &["agent", "lesson"],
         ),
@@ -701,8 +712,12 @@ fn call_tool(
                 .transpose()?;
             let effort = args
                 .get("effort")
-                .map(|_| string("effort")?.parse())
+                .map(|_| string("effort").map(str::to_owned))
                 .transpose()?;
+            let estimated_effort = effort
+                .as_deref()
+                .and_then(|value| value.parse::<Effort>().ok());
+            let allow_unknown_model = flag("allow_unknown_model")?;
             let name = args.get("agent").map(|_| string("agent")).transpose()?;
             let role = args
                 .get("role")
@@ -751,20 +766,12 @@ fn call_tool(
                 let policy = roles::Policy::load(room)?;
                 let settings = Settings::load(room.path())?;
                 let instance = instances::Instance::resolve(room, &settings, name)?;
-                let rules = settings.agent_roles(
-                    if settings.adapter(&instance.name).is_some() {
-                        &instance.name
-                    } else {
-                        instance.adapter.name()
-                    },
+                settings.validate_call_role(
                     &policy,
+                    &instance.name,
+                    instance.adapter.name(),
+                    role,
                 )?;
-                if rules.locked && !rules.allowed_roles.iter().any(|allowed| allowed == role) {
-                    bail!(
-                        "{name} role is locked; {role:?} is disallowed (allowed: {})",
-                        rules.allowed_roles.join(", ")
-                    );
-                }
             }
             let (ask, reason) = ask()?;
             let trusted = connection.ensure_trust(room, write)?;
@@ -785,10 +792,12 @@ fn call_tool(
                 task,
                 calls::Options {
                     model,
+                    allow_unknown_model,
                     role,
                     effort,
                     estimate,
                     override_quota_prediction,
+                    confirm_quota: false,
                     worktree,
                     tier: tier()?,
                     kind: kind()?,
@@ -816,7 +825,7 @@ fn call_tool(
                         model: args["model"]
                             .as_str()
                             .or_else(|| settings.as_ref()?.model(agent)),
-                        effort: effort.or_else(|| settings.as_ref()?.effort(agent)),
+                        effort: estimated_effort.or_else(|| settings.as_ref()?.effort(agent)),
                     };
                     result["cost_estimate"] =
                         action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
@@ -924,22 +933,15 @@ fn call_tool(
             let mut finished = Vec::new();
             let mut pending = Vec::new();
             let cancelled = || connection.wait_cancelled(rpc_id);
-            for (id, status) in
-                jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?
-            {
-                ensure!(!cancelled(), "wait cancelled");
+            let ready = jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?;
+            ensure!(!cancelled(), "wait cancelled");
+            for (id, status) in ready {
                 if status.pending() {
                     // Keep the explicit selector even for an ID made entirely of digits.
                     pending.push(format!("id {id}"));
                     continue;
                 }
-                let result = job_reply(jobs.result(&format!("id {id}")), false);
-                finished.push(match result {
-                    Ok(result) => json!({"id": id, "status": status, "result": result}),
-                    Err(error) => {
-                        json!({"id": id, "status": status, "error": format!("{error:#}")})
-                    }
-                });
+                finished.push(json!({"id": id, "status": status}));
             }
             Ok(json!({"finished": finished, "pending": pending}))
         }
@@ -1104,6 +1106,7 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
                 value["limit"] = json!(limit);
                 value["share_used_percent"] = json!(limit.share_used(window.used));
                 value["limit_reached"] = limit.reached(window.used).into();
+                value["ask_reached"] = limit.ask_reached(window.used).into();
             }
             value
         })
@@ -1196,18 +1199,18 @@ mod tests {
     #[test]
     fn the_posture_reminder_is_a_field_on_objects_and_a_last_line_elsewhere() {
         let line = || Some("Posture now conserve, was balanced (5h 85% used): x.".to_owned());
-        let (text, error) = reply_text(Ok(json!({"id": "a"})), line());
+        let (text, error) = reply_text(Ok(json!({"id": "a"})), line(), None);
         assert!(!error);
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap()["posture"],
             line().unwrap()
         );
-        let (text, _) = reply_text(Ok("table".into()), line());
+        let (text, _) = reply_text(Ok("table".into()), line(), None);
         assert_eq!(text, format!("table\n\n{}", line().unwrap()));
-        let (text, error) = reply_text(Err(anyhow::anyhow!("quota reached")), line());
+        let (text, error) = reply_text(Err(anyhow::anyhow!("quota reached")), line(), None);
         assert!(error && text.starts_with("quota reached\n\nPosture now conserve"));
         assert_eq!(
-            reply_text(Ok("table".into()), None),
+            reply_text(Ok("table".into()), None, None),
             ("table".into(), false)
         );
     }

@@ -22,6 +22,7 @@ use crate::{
 };
 
 const ERROR_PREFIX: &str = "OpenCode reported an error";
+pub const DEFAULT_FREE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
 
 #[derive(Default)]
 pub struct OpenCode(pub Config);
