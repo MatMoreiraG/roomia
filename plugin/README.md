@@ -19,7 +19,7 @@ cl c1 Fix the round 2 experiment harness so a round 3 is trustworthy; no agen
 - Keyboard select: Tab walks the row Buttons while the pane has the keyboard, Enter toggles the preview.
 - Refresh: `$.clock.every(2000)` runs `roomia jobs --json` (`POLL_MS` in `hooks/register.tsx`).
 
-Files: `.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/register.tsx`, `types/index.d.ts` (the `$.state` contract). To try it: `claude --plugin-dir /home/user/lab/project/plugin` (reloads on save in an interactive session).
+Files: `.claude-plugin/plugin.json`, `hooks/hooks.json`, `hooks/register.tsx`, `types/index.d.ts` (the `$.state` contract). To try it: `claude --plugin-dir <roomia checkout>/plugin` (reloads on save in an interactive session).
 
 ## Status
 
