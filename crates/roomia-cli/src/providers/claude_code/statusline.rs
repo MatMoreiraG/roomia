@@ -11,7 +11,7 @@ use roomia_core::{
     quota::{Budgets, cache_claude_status, read_claude_account},
     registry::{other_rooms, register_pending},
     route::{LocalBackend, Settings},
-    statusline::{Config, limit_for, medians, overdue, visible_jobs},
+    statusline::{Config, PromptHistory, limit_for, medians, overdue, visible_jobs},
 };
 use serde_json::Value;
 
@@ -71,7 +71,10 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         .into_iter()
         .map(|path| Room::other(path, now, config, home.as_deref())),
     );
-    let jobs = render(rooms, &settings, transcript, now, config, no_color);
+    let read_prompts = |cutoff, now, limit| {
+        transcript.and_then(|path| super::transcript::recent_prompts(path, cutoff, now, limit).ok())
+    };
+    let jobs = render(rooms, &settings, Some(&read_prompts), now, config, no_color);
     let quota = home
         .as_deref()
         .map(|home| claude_quota(home, &room, &settings, now))
@@ -274,7 +277,7 @@ fn seconds(elapsed: i64) -> String {
 fn render(
     rooms: Vec<Room>,
     settings: &Settings,
-    transcript: Option<&Path>,
+    history: Option<PromptHistory<'_>>,
     now: DateTime<Utc>,
     config: Config,
     no_color: bool,
@@ -297,7 +300,7 @@ fn render(
                 job.status.pending() || job.finished.is_some_and(|finished| finished >= since)
             });
         }
-        visible_jobs(&mut room.jobs, transcript, now, room.config);
+        visible_jobs(&mut room.jobs, history, now, room.config);
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
             let color = match job.status {
