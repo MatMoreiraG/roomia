@@ -65,13 +65,11 @@ impl<'a> Event<'a> {
         birth: Option<u64>,
         finished: Option<DateTime<Utc>>,
     ) -> Self {
-        let process = (matches!(status, Status::Running | Status::Queued) && pid != 0)
+        let process = ((status.seated() || status == Status::Queued) && pid != 0)
             .then_some(Process { pid, birth });
         Self {
             id,
-            seated: process
-                .and(Some(agent))
-                .filter(|_| status == Status::Running),
+            seated: process.and(Some(agent)).filter(|_| status.seated()),
             process,
             finished,
         }

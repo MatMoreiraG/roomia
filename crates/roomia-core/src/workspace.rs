@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions, TryLockError},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     process, thread,
     time::Duration,
@@ -34,15 +34,18 @@ pub(crate) fn acquire(file: &File, access: Access) -> Result<()> {
     }
     loop {
         jobs::check_cancelled()?;
-        let attempt = match access {
-            Access::Exclusive => file.try_lock(),
-            Access::Shared => file.try_lock_shared(),
-        };
-        match attempt {
+        match try_acquire(file, access) {
             Ok(()) => return jobs::check_cancelled(),
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
             Err(error) => return Err(error.into()),
         }
+    }
+}
+
+fn try_acquire(file: &File, access: Access) -> Result<(), TryLockError> {
+    match access {
+        Access::Exclusive => file.try_lock(),
+        Access::Shared => file.try_lock_shared(),
     }
 }
 
@@ -55,15 +58,80 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+// The gate serializes lock acquisition and holder publication. Each record is
+// locked while its owner is alive, so a killed runner leaves no live holder.
+struct Holder {
+    gate: File,
+    path: PathBuf,
+    lease: UnlockOnDrop,
+}
+
+impl Holder {
+    fn active_in(directory: &Path) -> Result<String> {
+        let mut labels = BTreeSet::new();
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let file = File::open(&path)?;
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    file.unlock()?;
+                    fs::remove_file(&path)?;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let label = fs::read_to_string(&path)?;
+                    labels.insert(label);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(if labels.is_empty() {
+            "the workspace lock".into()
+        } else {
+            labels.into_iter().collect::<Vec<_>>().join(", ")
+        })
+    }
+}
+
+struct WorkspaceLock {
+    lock: Option<UnlockOnDrop>,
+    holder: Option<Holder>,
+}
+
+impl Drop for WorkspaceLock {
+    fn drop(&mut self) {
+        if let Some(holder) = self.holder.take()
+            && holder.gate.lock().is_ok()
+        {
+            let _gate = UnlockOnDrop(holder.gate);
+            drop(self.lock.take());
+            drop(holder.lease);
+            let _ = fs::remove_file(holder.path);
+        }
+    }
+}
+
 pub(crate) struct Workspace {
     root: PathBuf,
     state: PathBuf,
     access: Access,
-    _lock: UnlockOnDrop,
+    _lock: WorkspaceLock,
 }
 
 impl Workspace {
     pub(crate) fn lock(room: &Room, access: Access) -> Result<Self> {
+        Self::lock_with(room, access, None)
+    }
+
+    pub(crate) fn lock_for_job(
+        room: &Room,
+        access: Access,
+        jobs: &jobs::Jobs,
+        id: &str,
+    ) -> Result<Self> {
+        Self::lock_with(room, access, Some((jobs, id)))
+    }
+
+    fn lock_with(room: &Room, access: Access, job: Option<(&jobs::Jobs, &str)>) -> Result<Self> {
         let root = room
             .workspace()
             .canonicalize()
@@ -75,13 +143,82 @@ impl Workspace {
         );
         let state = directory.join(state::path_digest(&root));
         let file = open_lock(&state.with_extension("lock"))?;
-        acquire(&file, access)?;
+        let lock = if let Some((jobs, id)) = job {
+            Self::acquire_for_job(file, &state, room, access, jobs, id)?
+        } else {
+            acquire(&file, access)?;
+            WorkspaceLock {
+                lock: Some(UnlockOnDrop(file)),
+                holder: None,
+            }
+        };
         Ok(Self {
             root,
             state,
             access,
-            _lock: UnlockOnDrop(file),
+            _lock: lock,
         })
+    }
+
+    fn acquire_for_job(
+        file: File,
+        state: &Path,
+        room: &Room,
+        access: Access,
+        jobs: &jobs::Jobs,
+        id: &str,
+    ) -> Result<WorkspaceLock> {
+        let label = jobs
+            .workspace_label(id, room)
+            .context("workspace job has no chair")?;
+        let directory = state.with_extension("holders");
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("{}-{id}", state::path_digest(room.path())));
+        let mut previous = None;
+        loop {
+            if jobs::cancellable() {
+                jobs::check_cancelled()?;
+            }
+            let gate = open_lock(&state.with_extension("holders.lock"))?;
+            acquire(&gate, Access::Exclusive)?;
+            let gate = UnlockOnDrop(gate);
+            match try_acquire(&file, access) {
+                Ok(()) => {
+                    let lock = UnlockOnDrop(file);
+                    Holder::active_in(&directory)?;
+                    let lease = open_lock(&path)?;
+                    lease.lock()?;
+                    let mut lease = UnlockOnDrop(lease);
+                    lease.0.set_len(0)?;
+                    lease.0.write_all(label.as_bytes())?;
+                    let holder_gate = gate.0.try_clone()?;
+                    if let Err(error) = jobs.start_workspace_run(id) {
+                        drop(lease);
+                        let _ = fs::remove_file(&path);
+                        return Err(error);
+                    }
+                    let holder = Holder {
+                        gate: holder_gate,
+                        path,
+                        lease,
+                    };
+                    return Ok(WorkspaceLock {
+                        lock: Some(lock),
+                        holder: Some(holder),
+                    });
+                }
+                Err(TryLockError::WouldBlock) => {
+                    let holder = Holder::active_in(&directory)?;
+                    if previous.as_ref() != Some(&holder) {
+                        jobs.wait_for_workspace(id, &holder)?;
+                        previous = Some(holder);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+            drop(gate);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub(crate) fn start(&self, room: &Room, id: &str) -> Result<Call<'_>> {
@@ -273,6 +410,21 @@ pub(crate) struct Report {
     /// Another job ran, or may have run, while this one did, so a change that cannot be placed in
     /// the workspace (for example in a room outside it) has no sure author.
     pub overlapped: bool,
+}
+
+impl Report {
+    pub(crate) fn read_only() -> Self {
+        // Concurrent writers may change the workspace during this call.
+        Self {
+            unchanged: true,
+            changes: None,
+            warning: None,
+            blame: None,
+            committed: Paths::new(),
+            commit_blame: Paths::new(),
+            overlapped: true,
+        }
+    }
 }
 
 impl Call<'_> {

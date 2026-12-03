@@ -49,6 +49,7 @@ fn short_id(mut number: u32) -> String {
 pub enum Status {
     Queued,
     Running,
+    Waiting,
     Handoff,
     Done,
     Failed,
@@ -58,13 +59,19 @@ pub enum Status {
 
 impl Status {
     pub fn pending(self) -> bool {
-        matches!(self, Self::Queued | Self::Running | Self::Handoff)
+        matches!(self, Self::Queued | Self::Handoff) || self.seated()
+    }
+
+    pub(crate) fn seated(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
     }
 
     pub fn label(self, chair: Option<usize>) -> String {
         match (self, chair) {
             (Self::Queued, _) => "queued".into(),
             (Self::Running, Some(chair)) => format!("chair {chair}"),
+            (Self::Waiting, Some(chair)) => format!("chair {chair} (waiting)"),
+            (Self::Waiting, None) => "waiting".into(),
             (Self::Done, Some(chair)) => format!("chair {chair} (done)"),
             (_, Some(chair)) => format!("chair {chair} (failed)"),
             (Self::Running, None) => "running".into(),
@@ -76,7 +83,7 @@ impl Status {
 
     fn display_order(self) -> u8 {
         match self {
-            Self::Running | Self::Handoff => 0,
+            Self::Running | Self::Waiting | Self::Handoff => 0,
             Self::Queued => 1,
             _ => 2,
         }
@@ -84,7 +91,7 @@ impl Status {
 
     fn marker(self, chair: usize) -> String {
         match self {
-            Self::Running => chair.to_string(),
+            Self::Running | Self::Waiting => chair.to_string(),
             Self::Done => format!("{chair}F"),
             _ => format!("{chair}X"),
         }
@@ -122,6 +129,8 @@ struct Job {
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
     status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    waiting_on: Option<String>,
     pid: u32,
     session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +183,7 @@ impl Job {
             started: Utc::now(),
             finished: None,
             status: Status::Running,
+            waiting_on: None,
             pid,
             session: None,
             session_at: None,
@@ -198,7 +208,7 @@ impl Job {
     }
 
     fn occupies_chair(&self) -> bool {
-        self.status == Status::Running || self.stopping
+        self.status.seated() || self.stopping
     }
 
     fn registry_event(&self) -> registry::Event<'_> {
@@ -219,7 +229,19 @@ impl Job {
     }
 
     fn label(&self) -> String {
-        self.status.label(self.chair)
+        let label = self.status.label(self.chair);
+        match &self.waiting_on {
+            Some(holder) => format!("{label} for {holder}"),
+            None => label,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        let now = Utc::now();
+        if self.waiting_on.take().is_some() {
+            self.started = now;
+        }
+        self.finished = Some(now);
     }
 }
 
@@ -277,6 +299,8 @@ pub struct JobSummary {
     pub agent: String,
     pub role: Option<String>,
     pub status: Status,
+    #[serde(default)]
+    pub waiting_on: Option<String>,
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
     pub seen_at: Option<DateTime<Utc>>,
@@ -291,6 +315,9 @@ pub struct JobSummary {
 
 impl JobSummary {
     pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
+        if self.status == Status::Waiting {
+            return 0;
+        }
         (self.finished.unwrap_or(now) - self.started)
             .num_seconds()
             .max(0)
@@ -412,12 +439,16 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
                     job.finished = Some(finished);
                     job.status = Status::Done;
                 }
-            } else if matches!(job.status, Status::Running | Status::Queued)
+            } else if (job.status.seated() || job.status == Status::Queued)
                 && job
                     .pid
                     .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
             {
-                job.finished = Some(Utc::now());
+                let now = Utc::now();
+                if job.waiting_on.take().is_some() {
+                    job.started = now;
+                }
+                job.finished = Some(now);
                 job.status = Status::Failed;
             }
             Some(job)
@@ -501,7 +532,7 @@ impl Jobs {
     pub(crate) fn register_pending(room: &Path, snapshot: &[JobSummary], now: DateTime<Utc>) {
         let mut pending = snapshot
             .iter()
-            .filter(|job| matches!(job.status, Status::Running | Status::Queued))
+            .filter(|job| job.status.seated() || job.status == Status::Queued)
             .peekable();
         if pending.peek().is_none() {
             return;
@@ -630,12 +661,12 @@ impl Jobs {
         let selected = current.filter(|job| match suffix {
             Some('F') => !job.status.pending(),
             Some('X') => !job.status.pending() && job.status != Status::Done,
-            _ => job.status == Status::Running,
+            _ => job.status.seated(),
         });
         if let Some(job) = selected {
             let competing: Vec<_> = jobs
                 .iter()
-                .filter(|other| other.chair == Some(chair) && other.status == Status::Running)
+                .filter(|other| other.chair == Some(chair) && other.status.seated())
                 .collect();
             if competing.len() > 1 {
                 let choices = competing
@@ -855,6 +886,7 @@ impl Jobs {
             started,
             finished: None,
             status: Status::Handoff,
+            waiting_on: None,
             pid: 0,
             session: None,
             session_at: None,
@@ -941,7 +973,7 @@ impl Jobs {
         let (task, plan) = {
             let _lock = self.lock()?;
             let mut job = self.read(id)?;
-            if !matches!(job.status, Status::Running | Status::Queued) && !job.stopping {
+            if !(job.status.seated() || job.status == Status::Queued) && !job.stopping {
                 return Ok(());
             }
             ensure!(
@@ -1010,10 +1042,10 @@ impl Jobs {
             job.stopping = false;
             return self.save(&job);
         }
-        if !matches!(job.status, Status::Running | Status::Queued) {
+        if !(job.status.seated() || job.status == Status::Queued) {
             return Ok(());
         }
-        job.finished = Some(Utc::now());
+        job.mark_finished();
         job.plan = None;
         let recorded = match run {
             Ok(result) => self.complete(&mut job, result),
@@ -1169,6 +1201,25 @@ impl Jobs {
             session,
             label,
         })
+    }
+
+    pub(crate) fn wait_for_workspace(&self, id: &str, holder: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        ensure!(job.status.seated(), "job cancelled");
+        job.status = Status::Waiting;
+        job.waiting_on = Some(holder.into());
+        self.save(&job)
+    }
+
+    pub(crate) fn start_workspace_run(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        ensure!(job.status.seated(), "job cancelled");
+        job.status = Status::Running;
+        job.waiting_on = None;
+        job.started = Utc::now();
+        self.save(&job)
     }
 
     pub(crate) fn workspace_label(&self, id: &str, room: &Room) -> Option<String> {
@@ -1411,7 +1462,7 @@ impl Jobs {
             job.finished = Some(finished);
             self.save(job)?;
         }
-        if (matches!(job.status, Status::Running | Status::Queued) || job.stopping)
+        if (job.occupies_chair() || job.status == Status::Queued)
             && !runner_alive(&self.0, &job.id, job.pid, job.birth)
         {
             if job.stopping {
@@ -1419,7 +1470,7 @@ impl Jobs {
             } else {
                 job.status = Status::Failed;
                 job.error = Some("stale job: runner exited without recording a result".into());
-                job.finished = Some(Utc::now());
+                job.mark_finished();
                 job.plan = None;
             }
             self.save(job)?;
@@ -1497,7 +1548,7 @@ impl Jobs {
         let _lock = self.lock()?;
         self.listed().map(|jobs| jobs.iter().map(|job| json!({
             "id": job.id, "chair": job.chair, "label": job.label(),
-            "agent": job.agent, "status": job.status,
+            "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on,
             "task": job.task.lines().next().unwrap_or_default().chars().take(100).collect::<String>(),
         })).collect())
     }
@@ -1595,6 +1646,7 @@ impl Jobs {
             }
             Status::Queued => bail!("job is queued"),
             Status::Running => bail!("{} is still running", job.label()),
+            Status::Waiting => bail!("{}", job.label()),
             Status::Handoff => bail!("handoff is still running"),
             _ => Err(anyhow::anyhow!(
                 "{}: {}{}",
@@ -1660,7 +1712,7 @@ impl Jobs {
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(job.status.pending(), "{} is no longer running", job.label());
-        if job.status == Status::Running {
+        if job.status.seated() {
             ensure!(job.plan.is_some(), "only background jobs can be cancelled");
             interrupt(&job)?;
             job.stopping = true;
@@ -1668,7 +1720,7 @@ impl Jobs {
         let was_running = job.status == Status::Running;
         job.status = Status::Failed;
         job.error = Some("cancelled".into());
-        job.finished = Some(Utc::now());
+        job.mark_finished();
         job.plan = None;
         if was_running {
             self.note_overrun(&mut job);
@@ -1693,7 +1745,12 @@ impl Jobs {
 
     fn view(&self, job: &Job, progress_chars: usize) -> Result<Value> {
         let finished = job.finished.unwrap_or_else(Utc::now);
-        let elapsed = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
+        let started = (job.status != Status::Waiting).then_some(job.started);
+        let elapsed = if job.status == Status::Waiting {
+            0.0
+        } else {
+            (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0
+        };
         let progress = if job.handoff {
             let mut text = String::new();
             if job.status == Status::Done {
@@ -1712,10 +1769,10 @@ impl Jobs {
         };
         Ok(json!({
             "id": job.id, "chair": job.chair, "label": job.label(), "agent": job.agent, "account": job.account, "model": job.model, "effort": job.effort, "task": job.task,
-            "started": job.started, "finished": job.finished, "status": job.status, "pid": job.pid,
+            "started": started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
             "hard_timeout_seconds": job.hard_timeout_seconds,
-            "session": job.session, "error": job.error, "elapsed": elapsed,
+            "session": job.session, "error": job.error, "elapsed": elapsed, "waiting_on": job.waiting_on,
             "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
             "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,

@@ -1899,6 +1899,435 @@ fn wait_for_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn wait_for_job_status(room: &Room, id: &str, expected: &str) -> Result<Value> {
+    wait_for_job_state(room, id, |status| status["status"] == expected)
+}
+
+fn wait_for_job_state(room: &Room, id: &str, ready: impl Fn(&Value) -> bool) -> Result<Value> {
+    let jobs = roomia_core::jobs::Jobs::new(room);
+    let start = std::time::Instant::now();
+    loop {
+        let status = jobs.status(Some(id))?;
+        if ready(&status) {
+            return Ok(status);
+        }
+        anyhow::ensure!(
+            start.elapsed().as_secs() < 4 && status["finished"].is_null(),
+            "timed out waiting for job {id}: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn workspace_lock_fixture(root: &Path) -> Result<Room> {
+    let room = Room::init(root.join("room"))?;
+    trust_fixture(&room, root)?;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(room.path().join("room.toml"))?;
+    writeln!(
+        config,
+        "\n[roles.reader]\ncan = []\nprotected_paths = ['deliverables/writer.md']"
+    )?;
+    fs::write(
+        room.path().join("routing.toml"),
+        r#"[codex]
+role = "junior"
+workspace = "exclusive"
+
+[codex-intern]
+adapter = "codex"
+role = "intern"
+
+[codex-shared-a]
+adapter = "codex"
+role = "junior"
+workspace = "shared"
+
+[codex-shared-b]
+adapter = "codex"
+role = "junior"
+workspace = "shared"
+
+[codex-reader]
+adapter = "codex"
+role = "reader"
+
+[codex-waiter]
+adapter = "codex"
+role = "junior"
+hard_timeout = "2s"
+"#,
+    )?;
+    let codex = root.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+case "$*" in
+  *hold-workspace-audit*)
+    : > writer-started
+    while test ! -f ../release-audit; do /bin/sleep 0.01; done
+    printf 'written by the writer\n' > deliverables/writer.md
+    while test ! -f ../release-writer; do /bin/sleep 0.01; done ;;
+  *hold-workspace*)
+    : > writer-started
+    while test ! -f ../release-writer; do /bin/sleep 0.01; done ;;
+  *wait-workspace*)
+    : > waiter-started
+    while test ! -f ../release-waiter; do /bin/sleep 0.01; done ;;
+  *hold-shared-a*)
+    : > shared-a-started
+    while test ! -f ../release-shared-a; do /bin/sleep 0.01; done ;;
+  *hold-shared-b*)
+    : > shared-b-started
+    while test ! -f ../release-shared-b; do /bin/sleep 0.01; done ;;
+  *fail-read*)
+    printf '%s\n' '{"type":"thread.started","thread_id":"failed-reader"}'
+    while test ! -f deliverables/writer.md; do /bin/sleep 0.01; done
+    exit 7 ;;
+  *intern-protected*) printf 'changed\n' > protected.txt ;;
+esac
+printf '%s\n' '{"type":"thread.started","thread_id":"workspace-fixture"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    Ok(room)
+}
+
+#[test]
+fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = workspace_lock_fixture(dir.path())?;
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(room.path().join("room.toml"))?;
+    writeln!(config, "\n[roles.intern]\ncan = []")?;
+    let writer = data(
+        &transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
+            )],
+            false,
+        )?[0],
+    );
+    wait_for_file(&room.path().join("writer-started"))?;
+
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let readers = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex-intern","task":"read","background":true}),
+            ),
+            tool(
+                2,
+                "call_agent",
+                json!({"agent":"codex-reader","task":"read","background":true}),
+            ),
+        ],
+        false,
+    )?;
+    for reader in &readers {
+        let reader = data(reader);
+        let result = jobs.wait(
+            reader["id"].as_str().unwrap(),
+            Some(std::time::Duration::from_secs(3)),
+        )?;
+        assert_eq!(result["text"], "done");
+    }
+    let writer_id = writer["id"].as_str().unwrap();
+    assert_eq!(jobs.status(Some(writer_id))?["status"], "running");
+    fs::write(dir.path().join("release-writer"), "")?;
+    jobs.wait(writer_id, Some(std::time::Duration::from_secs(3)))?;
+    Ok(())
+}
+
+fn start_workspace_job(room: &Room, root: &Path, agent: &str, task: &str) -> Result<String> {
+    let replies = transcript(
+        room,
+        root,
+        &[tool(
+            1,
+            "call_agent",
+            json!({"agent":agent,"task":task,"timeout":"10s","background":true}),
+        )],
+        false,
+    )?;
+    Ok(data(&replies[0])["id"].as_str().unwrap().into())
+}
+
+#[test]
+fn workspace_waiter_lists_live_shared_holders_after_a_runner_crashes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let room = workspace_lock_fixture(root)?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let a = start_workspace_job(&room, root, "codex-shared-a", "hold-shared-a")?;
+    wait_for_file(&room.path().join("shared-a-started"))?;
+    let b = start_workspace_job(&room, root, "codex-shared-b", "hold-shared-b")?;
+    wait_for_file(&room.path().join("shared-b-started"))?;
+
+    let waiter = start_workspace_job(&room, root, "codex-waiter", "wait-workspace")?;
+    let waiting = wait_for_job_status(&room, &waiter, "waiting")?;
+    let holders = waiting["waiting_on"].as_str().unwrap();
+    for id in [&a, &b] {
+        let job = jobs.status(Some(id))?;
+        let chair = job["chair"].as_u64().unwrap();
+        let agent = job["agent"].as_str().unwrap();
+        assert!(holders.contains(&format!(
+            "chair {chair} in {} ({agent})",
+            room.path().display()
+        )));
+    }
+
+    let pid = jobs.status(Some(&a))?["pid"].as_u64().unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-s", "KILL", &pid.to_string()])
+            .status()?
+            .success()
+    );
+    fs::write(root.join("release-shared-a"), "")?;
+    let waiting = wait_for_job_state(&room, &waiter, |status| {
+        status["waiting_on"].as_str().is_some_and(|holders| {
+            holders.contains("codex-shared-b") && !holders.contains("codex-shared-a")
+        })
+    })?;
+    assert_eq!(waiting["status"], "waiting");
+    assert!(!room.path().join("waiter-started").exists());
+
+    fs::write(root.join("release-shared-b"), "")?;
+    jobs.wait(&b, Some(std::time::Duration::from_secs(4)))?;
+    wait_for_file(&room.path().join("waiter-started"))?;
+    fs::write(root.join("release-waiter"), "")?;
+    assert_eq!(
+        jobs.wait(&waiter, Some(std::time::Duration::from_secs(4)))?["text"],
+        "done"
+    );
+    Ok(())
+}
+
+#[test]
+fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let room = workspace_lock_fixture(root)?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let writer = start_workspace_job(&room, root, "codex", "hold-workspace-audit")?;
+    wait_for_file(&room.path().join("writer-started"))?;
+    let reader = start_workspace_job(&room, root, "codex-reader", "fail-read")?;
+    wait_for_job_state(&room, &reader, |status| {
+        status["session"] == "failed-reader"
+    })?;
+
+    fs::write(root.join("release-audit"), "")?;
+    let failed = wait_for_job_status(&room, &reader, "failed")?;
+    assert!(failed["changes"].is_null());
+    assert!(failed["violation"].is_null());
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("exit status: 7"), "{error}");
+    assert!(
+        !error.contains("writer.md") && !error.contains("usable result"),
+        "{error}"
+    );
+    assert_eq!(jobs.status(Some(&writer))?["status"], "running");
+    fs::write(root.join("release-writer"), "")?;
+    jobs.wait(&writer, Some(std::time::Duration::from_secs(4)))?;
+    assert!(
+        jobs.status(Some(&writer))?["changes"]
+            .as_str()
+            .unwrap()
+            .contains("deliverables/writer.md")
+    );
+    Ok(())
+}
+
+#[test]
+fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let room = workspace_lock_fixture(root)?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let opencode = room.path().join("opencode");
+    fs::write(
+        &opencode,
+        r#"#!/bin/sh
+test "$ROOMIA_ROLE" = intern || exit 2
+printf 'local result\n' > deliverables/local.md || exit 3
+printf '%s\n' '{"type":"text","sessionID":"local-intern","part":{"text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+    let control = root.join("llm-local");
+    fs::write(&control, "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(control, fs::Permissions::from_mode(0o700))?;
+    let writer = start_workspace_job(&room, root, "codex", "hold-workspace")?;
+    wait_for_file(&room.path().join("writer-started"))?;
+
+    let background = cli(&room, root)
+        .env("PATH", std::env::join_paths([root, room.path()])?)
+        .args(["call", "local", "write deliverable", "--background"])
+        .output()?;
+    assert!(
+        background.status.success(),
+        "{}",
+        String::from_utf8_lossy(&background.stderr)
+    );
+    let local: Value = serde_json::from_slice(&background.stdout)?;
+    let local = local["id"].as_str().unwrap();
+    let waiting = wait_for_job_status(&room, local, "waiting")?;
+    assert!(waiting["waiting_on"].as_str().unwrap().contains("(codex)"));
+    let deliverable = room.path().join("deliverables/local.md");
+    assert!(!deliverable.exists());
+
+    fs::write(root.join("release-writer"), "")?;
+    jobs.wait(&writer, Some(std::time::Duration::from_secs(4)))?;
+    assert_eq!(
+        jobs.wait(local, Some(std::time::Duration::from_secs(4)))?["text"],
+        "done"
+    );
+    assert_eq!(fs::read_to_string(deliverable)?, "local result\n");
+    let status = jobs.status(Some(local))?;
+    assert_eq!(status["role"], "intern");
+    assert_eq!(status["changes"], "deliverables/local.md");
+    assert!(status["violation"].is_null());
+    Ok(())
+}
+
+#[test]
+fn trusted_intern_with_workspace_access_waits_and_is_audited() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let room = workspace_lock_fixture(root)?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(room.path().join("room.toml"))?;
+    writeln!(
+        config,
+        "\n[roles.intern]\nedit_scope = 'workspace'\nprotected_paths = ['protected.txt']"
+    )?;
+    let routing = room.path().join("routing.toml");
+    fs::write(
+        &routing,
+        fs::read_to_string(&routing)?
+            .replace("role = \"intern\"", "role = \"intern\"\nsandbox = \"off\""),
+    )?;
+    fs::write(room.path().join("protected.txt"), "before\n")?;
+    let writer = start_workspace_job(&room, root, "codex", "hold-workspace")?;
+    wait_for_file(&room.path().join("writer-started"))?;
+    let intern = start_workspace_job(&room, root, "codex-intern", "intern-protected")?;
+    wait_for_job_status(&room, &intern, "waiting")?;
+
+    fs::write(root.join("release-writer"), "")?;
+    let failed = wait_for_job_status(&room, &intern, "failed")?;
+    assert_eq!(failed["changes"], "protected.txt");
+    assert!(
+        failed["violation"]
+            .as_str()
+            .unwrap()
+            .contains("protected path changed")
+    );
+    jobs.wait(&writer, Some(std::time::Duration::from_secs(4)))?;
+    Ok(())
+}
+
+#[test]
+fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = workspace_lock_fixture(dir.path())?;
+    let writer = data(
+        &transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
+            )],
+            false,
+        )?[0],
+    );
+    wait_for_file(&room.path().join("writer-started"))?;
+
+    let waiter = data(
+        &transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex-waiter","task":"wait-workspace","estimate":0.025,"background":true}),
+            )],
+            false,
+        )?[0],
+    );
+    let id = waiter["id"].as_str().unwrap();
+    wait_for_job_status(&room, id, "waiting")?;
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+
+    let chair = waiter["chair"].to_string();
+    let views = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(1, "job_status", json!({"id":chair})),
+            tool(2, "room_status", json!({})),
+        ],
+        false,
+    )?;
+    let waiting = data(&views[0]);
+    assert_eq!(waiting["id"], id);
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(waiting["elapsed"], 0.0);
+    assert!(waiting["started"].is_null());
+    let holder = waiting["waiting_on"].as_str().unwrap();
+    assert!(holder.contains("codex") && holder.contains(&format!("chair {}", writer["chair"])));
+    let overview = data(&views[1]);
+    assert!(
+        overview["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|job| job["id"] == id
+                && job["status"] == "waiting"
+                && job["waiting_on"] == holder)
+    );
+    let listing = cli(&room, dir.path()).arg("jobs").output()?;
+    assert!(listing.status.success());
+    let listing = String::from_utf8(listing.stdout)?;
+    assert!(
+        listing
+            .lines()
+            .any(|line| line.contains("waiting") && line.contains(holder))
+    );
+    assert!(!room.path().join("waiter-started").exists());
+
+    let released = Utc::now();
+    fs::write(dir.path().join("release-writer"), "")?;
+    wait_for_file(&room.path().join("waiter-started"))?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let running = jobs.status(Some(id))?;
+    assert_eq!(running["status"], "running");
+    assert!(running["waiting_on"].is_null());
+    assert!(running["overrun"].is_null());
+    let started: chrono::DateTime<Utc> = serde_json::from_value(running["started"].clone())?;
+    assert!(started >= released);
+    fs::write(dir.path().join("release-waiter"), "")?;
+    let result = jobs.wait(id, Some(std::time::Duration::from_secs(3)))?;
+    assert_eq!(result["text"], "done");
+    assert!(jobs.status(Some(id))?["overrun"].is_null());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
@@ -1982,6 +2411,7 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
     let second = [data(&second[0]), data(&second[1])];
     assert!(second[0]["warning"].as_str().unwrap().contains("common"));
     let queued = second[1]["id"].as_str().unwrap();
+    wait_for_job_status(&b, queued, "waiting")?;
     let queued_responses = transcript(
         &b,
         dir.path(),
@@ -1996,7 +2426,9 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
         ],
         false,
     )?;
-    assert_eq!(data(&queued_responses[0])["status"], "running");
+    let blocked = data(&queued_responses[0]);
+    assert_eq!(blocked["status"], "waiting");
+    assert!(blocked["waiting_on"].as_str().unwrap().contains("codex"));
     assert_eq!(data(&queued_responses[1])["error"], "cancelled");
     assert!(!work.join("exclusive-ran").exists());
 
