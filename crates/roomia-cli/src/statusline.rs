@@ -222,17 +222,21 @@ impl Room {
 /// The project of a room, shortened to twelve characters: the workspace set in `room.toml`, or
 /// the folder holding the room when the room folder has a generic name (`.roomia`, `room`).
 fn room_name(room: &Path) -> String {
+    // A room without a workspace of its own reports its canonical path as the workspace; name it
+    // from the path it was found at instead, so a symlinked `.roomia` keeps its project's name.
     let workspace = roomia_core::room::Room::open(room)
         .ok()
-        .map(|room| room.workspace());
-    let folder = workspace.as_deref().unwrap_or(room);
-    let folder = if folder
-        .file_name()
-        .is_some_and(|name| name == ".roomia" || name == "room")
-    {
-        folder.parent().unwrap_or(folder)
-    } else {
-        folder
+        .map(|room| room.workspace())
+        .filter(|workspace| workspace.canonicalize().ok() != room.canonicalize().ok());
+    let folder = match &workspace {
+        Some(workspace) => workspace.as_path(),
+        None if room
+            .file_name()
+            .is_some_and(|name| name == ".roomia" || name == "room") =>
+        {
+            room.parent().unwrap_or(room)
+        }
+        None => room,
     };
     let name = folder
         .file_name()
@@ -354,6 +358,27 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn room_name_keeps_the_project_for_symlinked_rooms_and_projects_named_room()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        // A `.roomia` that links to a room stored elsewhere is named after its project.
+        let stored = roomia_core::room::Room::init(dir.path().join("store/a1b2"))?;
+        fs::create_dir(dir.path().join("proj"))?;
+        let link = dir.path().join("proj/.roomia");
+        std::os::unix::fs::symlink(stored.path(), &link)?;
+        assert_eq!(room_name(&link), "proj");
+        // A workspace set in room.toml keeps its own name, even a generic one.
+        let project = dir.path().join("room");
+        fs::create_dir(&project)?;
+        let room = roomia_core::room::Room::init_with_workspace(
+            dir.path().join("rooms/room"),
+            Some(&project),
+        )?;
+        assert_eq!(room_name(room.path()), "room");
+        Ok(())
+    }
 
     #[test]
     fn orders_jobs_and_formats_the_four_most_relevant() -> anyhow::Result<()> {
