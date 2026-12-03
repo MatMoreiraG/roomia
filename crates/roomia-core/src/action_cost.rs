@@ -318,6 +318,7 @@ mod tests {
             agents: vec![name.into()],
             free: false,
             leader,
+            primary: false,
         }
     }
 

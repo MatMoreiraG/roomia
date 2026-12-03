@@ -26,6 +26,11 @@ pub struct Account {
     /// "login" (the CLI's own login), "token" (subscription token) or "key" (API key).
     pub auth: String,
     pub scoped: bool,
+    /// Other config directories signed in to the same subscription, such as the one an
+    /// interactive session uses (`roomia account alias`).
+    pub aliases: Vec<PathBuf>,
+    /// The user's preference among accounts of the service, after the primary (lower first).
+    pub order: Option<u64>,
 }
 
 /// Permissions written into a new claude account so headless calls can edit and run dev tools without
@@ -201,6 +206,14 @@ fn decode(name: String, value: &Value) -> Option<Account> {
         dir: PathBuf::from(value["dir"].as_str()?),
         auth: value["auth"].as_str().unwrap_or("login").to_owned(),
         scoped: value["scoped"].as_bool().unwrap_or(false),
+        aliases: value["aliases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .collect(),
+        order: value["order"].as_u64(),
     })
 }
 
@@ -210,6 +223,142 @@ pub fn find(name: &str) -> Result<Option<Account>> {
         .get(name)
         .map(|value| decode(name.into(), value).with_context(|| format!("invalid account {name}")))
         .transpose()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+/// `~/.claude-NAME` or `~/.codex-NAME`: by convention, the interactive config directory of account
+/// NAME (the one a `claude2` launcher script uses), kept apart from the directory jobs use.
+pub fn conventional_dir(service: &str, name: &str) -> Option<PathBuf> {
+    env::var_os("HOME").map(|home| PathBuf::from(home).join(format!(".{service}-{name}")))
+}
+
+impl Account {
+    /// Every config directory that signs in to this account: its own, its aliases and the
+    /// conventional `~/.SERVICE-NAME`. Identity comes from where a session runs, never from
+    /// the credentials inside.
+    pub fn session_dirs(&self) -> Vec<PathBuf> {
+        std::iter::once(self.dir.clone())
+            .chain(self.aliases.iter().cloned())
+            .chain(conventional_dir(&self.service, &self.name))
+            .map(|dir| canonical(&dir))
+            .collect()
+    }
+}
+
+/// The registered account of `service` that a session running from `dir` signs in to: an exact
+/// match of the account's own directory first, then an alias or the conventional directory.
+pub fn owner(service: &str, dir: &Path) -> Option<Account> {
+    let dir = canonical(dir);
+    let accounts: Vec<_> = all()
+        .into_iter()
+        .filter(|account| account.service == service)
+        .collect();
+    let exact = accounts
+        .iter()
+        .position(|account| canonical(&account.dir) == dir);
+    let index = exact.or_else(|| {
+        accounts
+            .iter()
+            .position(|account| account.session_dirs().contains(&dir))
+    })?;
+    accounts.into_iter().nth(index)
+}
+
+/// Account names of `service` in the user's preference order: the primary (the built-in agent,
+/// named after the service) first, then registered accounts by `order`, then by name.
+pub fn preference(service: &str) -> Vec<String> {
+    let mut accounts: Vec<_> = all()
+        .into_iter()
+        .filter(|account| account.service == service)
+        .collect();
+    accounts.sort_by(|a, b| {
+        (a.order.unwrap_or(u64::MAX), &a.name).cmp(&(b.order.unwrap_or(u64::MAX), &b.name))
+    });
+    std::iter::once(service.to_owned())
+        .chain(accounts.into_iter().map(|account| account.name))
+        .collect()
+}
+
+/// Recognise `dir` as another config directory of account `name` (for example the one an
+/// interactive session uses), or forget it with `remove`.
+pub fn alias(name: &str, dir: &Path, remove: bool) -> Result<()> {
+    let account = find(name)?.with_context(|| format!("no account named {name}"))?;
+    let dir = canonical(&std::path::absolute(dir)?);
+    let mut map = load()?;
+    let entry = map.get_mut(name).context("account vanished")?;
+    let mut aliases: Vec<PathBuf> = account
+        .aliases
+        .iter()
+        .map(|alias| canonical(alias))
+        .collect();
+    if remove {
+        let before = aliases.len();
+        aliases.retain(|alias| alias != &dir);
+        ensure!(
+            aliases.len() < before,
+            "{} is not an alias of {name}",
+            dir.display()
+        );
+    } else {
+        check_dir(&dir)?;
+        ensure!(
+            dir != canonical(&account.dir),
+            "{} is already the directory of {name}",
+            dir.display()
+        );
+        if let Some(other) = all().into_iter().find(|other| {
+            other.name != name
+                && (canonical(&other.dir) == dir
+                    || other.aliases.iter().any(|alias| canonical(alias) == dir))
+        }) {
+            bail!(
+                "{} already belongs to account {}",
+                dir.display(),
+                other.name
+            );
+        }
+        if !aliases.contains(&dir) {
+            aliases.push(dir);
+        }
+    }
+    entry["aliases"] = aliases
+        .iter()
+        .map(|alias| Value::from(alias.display().to_string()))
+        .collect();
+    if aliases.is_empty() {
+        entry.as_object_mut().map(|entry| entry.remove("aliases"));
+    }
+    save(&map)
+}
+
+/// Set the preference order of extra accounts: `names` come first, in that order, right after the
+/// primary; accounts not named follow by name.
+pub fn order(names: &[String]) -> Result<()> {
+    let mut map = load()?;
+    for (index, name) in names.iter().enumerate() {
+        ensure!(
+            find(name)?.is_some(),
+            "no account named {name}; the primary (the built-in agent) always comes first"
+        );
+        ensure!(!names[..index].contains(name), "{name} is listed twice");
+    }
+    for (name, entry) in map.iter_mut() {
+        let Some(entry) = entry.as_object_mut() else {
+            continue;
+        };
+        match names.iter().position(|listed| listed == name) {
+            Some(index) => {
+                entry.insert("order".into(), (index as u64 + 1).into());
+            }
+            None => {
+                entry.remove("order");
+            }
+        }
+    }
+    save(&map)
 }
 
 /// Variables inherited from the parent that could override this account's sign-in.
@@ -499,14 +648,43 @@ pub fn list(json_output: bool) -> Result<()> {
     if accounts.is_empty() {
         println!("no extra accounts. Add one with: roomia account add claude");
     }
-    for account in accounts {
-        println!(
-            "{:<12} {:<8} {:<6} {}",
-            account.name,
-            account.service,
-            account.auth,
-            account.dir.display()
-        );
+    for service in ["claude", "codex"] {
+        let names = preference(service);
+        if names.len() < 2 {
+            continue;
+        }
+        for (rank, name) in names.iter().enumerate() {
+            let place = if rank == 0 {
+                "primary".to_owned()
+            } else {
+                format!("#{}", rank + 1)
+            };
+            let Some(account) = accounts.iter().find(|account| &account.name == name) else {
+                let dir = roomia_core::quota::primary_dir(service).unwrap_or_default();
+                println!(
+                    "{name:<12} {service:<8} {place:<8} {:<6} {}",
+                    "login",
+                    dir.display()
+                );
+                continue;
+            };
+            println!(
+                "{:<12} {:<8} {:<8} {:<6} {}",
+                account.name,
+                account.service,
+                place,
+                account.auth,
+                account.dir.display()
+            );
+            for alias in &account.aliases {
+                println!("{:<36} also {}", "", alias.display());
+            }
+            if let Some(dir) = conventional_dir(service, name).filter(|dir| dir.is_dir())
+                && !account.aliases.contains(&canonical(&dir))
+            {
+                println!("{:<36} also {} (by its name)", "", dir.display());
+            }
+        }
     }
     Ok(())
 }
@@ -653,6 +831,44 @@ mod tests {
     }
 
     #[test]
+    fn identifies_accounts_by_dir_alias_or_name_and_keeps_the_preference() {
+        with_home(|home| {
+            for name in ["claude2", "claude3"] {
+                add("claude", Some(name), Some("login"), true, true, None).unwrap();
+            }
+            let jobs = resolve("claude2").unwrap().dir;
+            assert_eq!(owner("claude", &jobs).unwrap().name, "claude2");
+            // `~/.claude-claude3` is claude3's by its name, even before it exists.
+            assert_eq!(
+                owner("claude", &home.join(".claude-claude3")).unwrap().name,
+                "claude3"
+            );
+            assert!(owner("codex", &home.join(".codex-claude3")).is_none());
+            let other = home.join("work-claude");
+            fs::create_dir(&other).unwrap();
+            assert!(owner("claude", &other).is_none());
+            alias("claude2", &other, false).unwrap();
+            assert_eq!(owner("claude", &other).unwrap().name, "claude2");
+            let taken = alias("claude3", &other, false).unwrap_err().to_string();
+            assert!(
+                taken.contains("already belongs to account claude2"),
+                "{taken}"
+            );
+            assert!(alias("claude3", &home.join(".claude"), false).is_err());
+            alias("claude2", &other, true).unwrap();
+            assert!(owner("claude", &other).is_none());
+            assert!(alias("claude2", &other, true).is_err());
+
+            assert_eq!(preference("claude"), ["claude", "claude2", "claude3"]);
+            order(&["claude3".into()]).unwrap();
+            assert_eq!(preference("claude"), ["claude", "claude3", "claude2"]);
+            assert!(order(&["claude".into()]).is_err());
+            assert!(order(&["claude3".into(), "claude3".into()]).is_err());
+            assert_eq!(preference("codex"), ["codex"]);
+        });
+    }
+
+    #[test]
     fn json_list_contains_public_fields_only() {
         let dir = tempfile::tempdir().unwrap();
         let account_dir = dir.path().join("account");
@@ -664,6 +880,8 @@ mod tests {
             dir: account_dir.clone(),
             auth: "key".into(),
             scoped: false,
+            aliases: Vec::new(),
+            order: None,
         };
 
         let output = json_list(&[account]).unwrap();

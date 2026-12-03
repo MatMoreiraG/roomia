@@ -193,3 +193,101 @@ fn caches_claude_statusline_readings_per_account() -> Result<()> {
     );
     Ok(())
 }
+
+/// A leader session running from `~/.claude-claude2` (the owner's interactive launcher) is the
+/// registered account claude2, not an unknown account or the primary: its status line reading
+/// lands on claude2, the briefing names it as the leader and lists the primary as an agent.
+#[test]
+fn recognises_a_leader_running_from_an_interactive_dir_of_an_account() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path();
+    let room = roomia_core::room::Room::init(home.join("project/.roomia"))?;
+    let jobs_dir = home.join(".config/roomia/accounts/claude2");
+    fs::create_dir_all(&jobs_dir)?;
+    fs::create_dir_all(home.join(".claude"))?;
+    fs::create_dir_all(home.join(".claude-claude2"))?;
+    fs::write(
+        home.join(".config/roomia/accounts.json"),
+        json!({"claude2": {"service": "claude", "dir": jobs_dir, "auth": "login"}}).to_string(),
+    )?;
+    let bin = home.join("bin");
+    fs::create_dir(&bin)?;
+    fs::write(bin.join("claude"), "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(
+        bin.join("claude"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    let reading = |used| {
+        serde_json::to_vec(&json!({
+            "cwd": home,
+            "rate_limits": {"five_hour": {
+                "used_percentage": used, "resets_at": (Utc::now() + TimeDelta::hours(4)).timestamp()
+            }}
+        }))
+    };
+    let roomia = |envs: &[(&str, &Path)]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", &bin)
+            .current_dir(home);
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command
+    };
+    statusline(home, &["statusline"], &reading(21)?)?;
+    let mut child = roomia(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])
+        .arg("statusline")
+        .stdin(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(&reading(66)?)?;
+    assert!(child.wait()?.success());
+
+    // Run from claude2's session: the built-in claude still means the primary account.
+    let quota = roomia(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])
+        .arg("--room")
+        .arg(room.path())
+        .arg("quota")
+        .output()?;
+    let quota = String::from_utf8(quota.stdout)?;
+    assert!(
+        quota
+            .lines()
+            .any(|line| line.starts_with("claude2 ") && line.contains("66%")),
+        "{quota}"
+    );
+    assert!(
+        quota
+            .lines()
+            .any(|line| line.starts_with("claude ") && line.contains("21%")),
+        "{quota}"
+    );
+
+    let briefing = |envs: &[(&str, &Path)]| -> Result<String> {
+        let output = roomia(envs)
+            .arg("--room")
+            .arg(room.path())
+            .args(["briefing", "--leader", "claude"])
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let text = briefing(&[("CLAUDE_CONFIG_DIR", &home.join(".claude-claude2"))])?;
+    assert!(text.contains("\nYou (claude2): 5h 66%"), "{text}");
+    let agents = text
+        .lines()
+        .find(|line| line.starts_with("Agents:"))
+        .unwrap_or_default();
+    assert!(agents.contains("claude (primary) 5h 21%"), "{text}");
+    assert!(!agents.contains("claude2"), "{text}");
+
+    // `roomia lead claude2` names the account outright; the primary's own session is the primary.
+    let text = briefing(&[("ROOMIA_LEADER", Path::new("claude2"))])?;
+    assert!(text.contains("\nYou (claude2): 5h 66%"), "{text}");
+    let text = briefing(&[])?;
+    assert!(text.contains("\nYou (claude (primary)): 5h 21%"), "{text}");
+    assert!(text.contains("claude2 5h 66%"), "{text}");
+    Ok(())
+}

@@ -78,6 +78,19 @@ pub struct Account {
     /// Free or local: using it spends no provider quota.
     pub free: bool,
     pub leader: bool,
+    /// The primary of several accounts of one service (the built-in agent): marked in the briefing.
+    pub primary: bool,
+}
+
+impl Account {
+    /// The account name as the briefing shows it.
+    pub fn label(&self) -> String {
+        if self.primary {
+            format!("{} (primary)", self.quota.agent)
+        } else {
+            self.quota.agent.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -551,12 +564,7 @@ pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<U
         posture.reason
     );
     if let Some(leader) = setup.leader() {
-        let _ = write!(
-            text,
-            "\nYou ({}): {}",
-            leader.quota.agent,
-            windows(leader, now)
-        );
+        let _ = write!(text, "\nYou ({}): {}", leader.label(), windows(leader, now));
         let oldest = leader
             .quota
             .windows
@@ -578,7 +586,7 @@ pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<U
         .accounts
         .iter()
         .filter(|account| !account.leader)
-        .map(|account| format!("{} {}", account.quota.agent, windows(account, now)))
+        .map(|account| format!("{} {}", account.label(), windows(account, now)))
         .collect();
     if !others.is_empty() {
         let _ = write!(text, "\nAgents: {}", others.join(" · "));
@@ -626,6 +634,7 @@ mod tests {
             agents: vec![name.into()],
             free: false,
             leader,
+            primary: false,
         }
     }
 

@@ -4,7 +4,6 @@ use std::{
     fs,
     io::{self, IsTerminal},
     os::unix::fs::PermissionsExt,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -243,6 +242,22 @@ enum AccountAction {
         #[arg(long)]
         yes: bool,
     },
+    /// Recognise DIR as another config directory of account NAME (for example the one an
+    /// interactive session runs in), so a leader there is known as NAME. `~/.claude-NAME` and
+    /// `~/.codex-NAME` are recognised without this.
+    Alias {
+        name: String,
+        dir: PathBuf,
+        /// Forget the alias instead.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Set your preference among extra accounts: the primary (claude, codex) always comes first,
+    /// then NAMES in order, then the rest by name. Among equals, routing picks the earlier.
+    Order {
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -324,10 +339,12 @@ fn route_task(
     kind: Option<&str>,
     settings: &Settings,
 ) -> Result<Decision> {
-    let installed: Vec<_> = instances::all(room, settings)?
+    let mut installed: Vec<_> = instances::all(room, settings)?
         .into_iter()
         .filter(|instance| instance.installed(room))
         .collect();
+    // Among equals, routing keeps this order: the user's account preference, primary first.
+    installed.sort_by_cached_key(instances::preference_rank);
     let quotas: Vec<_> = instances::quotas(room.path(), settings, &installed)?
         .into_iter()
         .flat_map(|group| {
@@ -537,6 +554,13 @@ fn main() -> Result<()> {
                     } else {
                         link_account(&Room::open(room_path)?, &name, None)?;
                     }
+                }
+                AccountAction::Alias { name, dir, remove } => {
+                    account::alias(&name, &dir, remove)?;
+                }
+                AccountAction::Order { names } => {
+                    account::order(&names)?;
+                    account::list(false)?;
                 }
             }
         }
@@ -872,7 +896,7 @@ fn main() -> Result<()> {
                 instance.bind_login(&mut config)?;
                 let mut command = interactive_command(&instance, &config, &room)?;
                 config.env_args(&mut command, instance.adapter.name());
-                return Err(command.exec().into());
+                return Err(roomia_core::platform::exec(command).into());
             }
             let command = open_command(&agent, &room)?;
             eprintln!("Interactive sessions do not take workspace locks.");
