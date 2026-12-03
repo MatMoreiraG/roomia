@@ -23,6 +23,7 @@ pub struct Options {
     pub model: Option<String>,
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
+    pub override_quota_prediction: bool,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -49,6 +50,7 @@ impl Attempt {
             "args": self.config.args,
             "effort": self.config.effort,
             "estimate": self.config.estimate,
+            "override_quota_prediction": self.config.override_quota_prediction,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
             "hard_timeout": self.config.hard_timeout,
@@ -91,6 +93,7 @@ impl Attempt {
                     .unwrap_or_default(),
                 effort: serde_json::from_value(value["effort"].clone())?,
                 estimate: value["estimate"].as_f64(),
+                override_quota_prediction: value["override_quota_prediction"] == true,
                 timeout: Duration::new(seconds, nanos as u32),
                 hard_timeout: value
                     .get("hard_timeout")
@@ -154,6 +157,7 @@ pub fn config(
         args: settings.args(agent).to_vec(),
         effort: options.effort.or_else(|| settings.effort(agent)),
         estimate: options.estimate,
+        override_quota_prediction: options.override_quota_prediction,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
@@ -233,20 +237,22 @@ pub fn call(
     };
     let checked = !auto
         && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy));
-    // Only Claude and Codex report a 5 h window to measure the estimate against.
-    let mut quota_warnings = if checked || matches!(agents[0].adapter, Agent::Claude | Agent::Codex)
-    {
-        let quota = agents[0].quota(room.path(), &settings, &Budgets::load()?);
-        if checked {
-            quota.check_limits()?;
-            if options.mcp {
-                check_quota(&quota)?;
-            }
+    let measured = |instance: &Instance| matches!(instance.adapter, Agent::Claude | Agent::Codex);
+    let budgets = Budgets::load()?;
+    let primary_quota = (checked || measured(&agents[0]))
+        .then(|| agents[0].quota(room.path(), &settings, &budgets));
+    if checked && let Some(quota) = &primary_quota {
+        quota.check_limits()?;
+        if options.mcp {
+            check_quota(quota)?;
         }
-        quota.call_warnings(options.estimate, Utc::now())
-    } else {
-        Vec::new()
-    };
+    }
+    let quota_history = agents
+        .iter()
+        .any(measured)
+        .then(|| jobs.quota_history())
+        .transpose()?;
+    let mut quota_warnings = Vec::new();
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
@@ -269,13 +275,39 @@ pub fn call(
             Err(error) if index == 0 => return Err(error),
             Err(_) => continue,
         }
-        if index != 0 && matches!(instance.adapter, Agent::Claude | Agent::Codex) {
-            let quota = instance.quota(room.path(), &settings, &Budgets::load()?);
+        let fallback_quota = (index != 0 && measured(instance))
+            .then(|| instance.quota(room.path(), &settings, &budgets));
+        let quota = if index == 0 {
+            primary_quota.as_ref()
+        } else {
+            fallback_quota.as_ref()
+        };
+        if let Some(quota) = quota {
+            let now = Utc::now();
+            let prediction = quota_history
+                .as_ref()
+                .and_then(|history| history.for_call(instance.adapter.name(), &config));
+            if index == 0 && !options.override_quota_prediction {
+                quota.check_prediction(prediction, now).map_err(|error| {
+                    let flag = if options.mcp {
+                        "override_quota_prediction=true"
+                    } else {
+                        "--override-quota-prediction"
+                    };
+                    anyhow::anyhow!("{error} To proceed, pass {flag}.")
+                })?;
+            }
             quota_warnings.extend(
                 quota
-                    .call_warnings(options.estimate, Utc::now())
+                    .call_warnings(options.estimate, prediction, now)
                     .into_iter()
-                    .map(|warning| format!("If used as a fallback, {warning}")),
+                    .map(|warning| {
+                        if index == 0 {
+                            warning
+                        } else {
+                            format!("If used as a fallback, {warning}")
+                        }
+                    }),
             );
         }
         if index < count {

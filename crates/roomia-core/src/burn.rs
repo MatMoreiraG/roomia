@@ -42,7 +42,7 @@ pub struct Sample {
     pub resets_at: Option<DateTime<Utc>>,
 }
 
-fn sample(window: &Window) -> Option<Sample> {
+pub(crate) fn sample(window: &Window) -> Option<Sample> {
     let used = match window.used {
         Reading::Exact(used) | Reading::Estimate(used) => used,
         _ => return None,
@@ -117,7 +117,7 @@ pub fn record(path: &Path, quota: &Quota) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn same_period(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+pub(crate) fn same_period(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => (a - b).abs() < TimeDelta::minutes(SAME_PERIOD_MINUTES),
         (None, None) => true,

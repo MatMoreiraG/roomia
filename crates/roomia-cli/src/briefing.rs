@@ -77,6 +77,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
                 name: names.show(&quota.agent).to_owned(),
                 quota,
                 agents: vec![instance.name.clone()],
+                config_dir: key.1.clone(),
                 free,
                 leader,
                 primary,
@@ -123,6 +124,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             Account {
                 name: names.show(&quota.agent).to_owned(),
                 agents: vec![quota.agent.clone()],
+                config_dir: dir,
                 quota,
                 free: false,
                 leader: true,
@@ -142,6 +144,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         accounts,
         leader_adapter: adapter.map(str::to_owned),
         leader_readings,
+        ..Setup::default()
     })
 }
 
@@ -161,6 +164,7 @@ pub fn estimate(
 ) -> Result<String> {
     let (setup, costs) = estimate_inputs(room, client)?;
     let names = Names::load();
+    let settings = Settings::load(room.path())?;
     Ok(action_cost::estimate(
         &setup,
         &costs,
@@ -168,6 +172,8 @@ pub fn estimate(
             agent,
             name: names.show(agent),
             free: None,
+            model: settings.model(agent),
+            effort: settings.effort(agent),
         }),
         task,
         ask,
@@ -212,7 +218,9 @@ pub fn decision(
 pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<CostEntry>)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    Ok((setup(room, client, &rules, false)?, room.cost_history()?))
+    let mut setup = setup(room, client, &rules, false)?;
+    setup.quota_history = roomia_core::jobs::Jobs::new(room).quota_history()?;
+    Ok((setup, room.cost_history()?))
 }
 
 /// The leader's posture now and the rules behind it, without the briefing text.

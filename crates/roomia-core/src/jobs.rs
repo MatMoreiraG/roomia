@@ -161,6 +161,8 @@ struct Job {
     /// its own windows at that moment, to compare later with what happened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    quota_attempts: Vec<crate::action_cost::QuotaAttempt>,
 }
 
 impl Job {
@@ -201,6 +203,7 @@ impl Job {
             result: None,
             overrun: None,
             decision: None,
+            quota_attempts: Vec::new(),
         }
     }
 
@@ -905,6 +908,7 @@ impl Jobs {
             result: None,
             overrun: None,
             decision: None,
+            quota_attempts: Vec::new(),
         })?;
         Ok(instruction)
     }
@@ -915,6 +919,49 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         job.decision = Some(decision);
+        self.save(&job)
+    }
+
+    pub fn quota_history(&self) -> Result<crate::action_cost::QuotaHistory> {
+        let attempts = self.records()?.into_iter().flat_map(|job| {
+            job.quota_attempts.into_iter().map(move |mut attempt| {
+                // A runner can die before writing the final reading. Bound the
+                // possible overlap by its finish time or the adapter's hard timeout.
+                if attempt.finished.is_none() {
+                    attempt.finished = job.finished.or_else(|| {
+                        attempt
+                            .started
+                            .checked_add_signed(chrono::TimeDelta::seconds(
+                                job.hard_timeout_seconds
+                                    .unwrap_or(
+                                        crate::call_policy::DEFAULT_HARD_TIMEOUT.as_secs_f64(),
+                                    )
+                                    .ceil()
+                                    .clamp(0.0, i32::MAX as f64)
+                                    as i64,
+                            ))
+                    });
+                }
+                attempt
+            })
+        });
+        Ok(crate::action_cost::QuotaHistory::new(attempts.collect()))
+    }
+
+    pub(crate) fn record_quota_attempt(
+        &self,
+        id: &str,
+        attempt: crate::action_cost::QuotaAttempt,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if let Some(last) = job.quota_attempts.last_mut()
+            && last.started == attempt.started
+        {
+            *last = attempt;
+        } else {
+            job.quota_attempts.push(attempt);
+        }
         self.save(&job)
     }
 
