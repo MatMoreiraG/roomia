@@ -760,63 +760,53 @@ fn json_list(accounts: &[Account], names: &Names) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV: Mutex<()> = Mutex::new(());
-
-    fn with_home(test: impl FnOnce(&Path)) {
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
-        let home = tempfile::tempdir().unwrap();
-        // SAFETY: the mutex serialises every test that touches the environment.
-        unsafe {
-            env::set_var("HOME", home.path());
-            env::set_var("XDG_CONFIG_HOME", home.path().join(".config"));
-        }
-        test(home.path());
+    fn with_home(test: &str, run: impl FnOnce(&Path)) {
+        crate::with_test_home(&format!("account::tests::{test}"), run);
     }
 
     #[test]
     fn add_creates_private_dir_and_runs_login_with_isolated_env() {
-        with_home(|home| {
-            let out = home.join("login.txt");
-            let fake = home.join("fake-claude");
-            fs::write(
-                &fake,
-                format!(
-                    "#!/bin/sh\necho \"$CLAUDE_CONFIG_DIR $@\" > {}\n",
-                    out.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        with_home(
+            "add_creates_private_dir_and_runs_login_with_isolated_env",
+            |home| {
+                let out = home.join("login.txt");
+                let fake = home.join("claude");
+                fs::write(
+                    &fake,
+                    r#"#!/bin/sh
+printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
+"#,
+                )
                 .unwrap();
-            unsafe { env::set_var("ROOMIA_ACCOUNT_CLI_CLAUDE", &fake) };
-            let inherited = env::var_os("CLAUDE_CONFIG_DIR");
-            let name = add("claude", None, Some("login"), true, false, None).unwrap();
-            assert_eq!(name, "claude2");
-            let account = resolve("claude2").unwrap();
-            let mode = fs::metadata(&account.dir).unwrap().permissions();
-            assert_eq!(
-                std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
-                0o700
-            );
-            let line = fs::read_to_string(out).unwrap();
-            assert!(line.starts_with(&account.dir.display().to_string()));
-            assert!(line.contains("auth login"));
-            assert_eq!(account.env().unwrap()[0].0, "CLAUDE_CONFIG_DIR");
-            assert_eq!(
-                add("claude", None, Some("login"), true, true, None).unwrap(),
-                "claude3"
-            );
-            remove("claude2").unwrap();
-            assert!(resolve("claude2").is_none() && !account.dir.exists());
-            assert_eq!(env::var_os("CLAUDE_CONFIG_DIR"), inherited);
-        });
+                fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                    .unwrap();
+                let inherited = env::var_os("CLAUDE_CONFIG_DIR");
+                let name = add("claude", None, Some("login"), true, false, None).unwrap();
+                assert_eq!(name, "claude2");
+                let account = resolve("claude2").unwrap();
+                let mode = fs::metadata(&account.dir).unwrap().permissions();
+                assert_eq!(
+                    std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+                    0o700
+                );
+                let line = fs::read_to_string(out).unwrap();
+                assert!(line.starts_with(&account.dir.display().to_string()));
+                assert!(line.contains("auth login"));
+                assert_eq!(account.env().unwrap()[0].0, "CLAUDE_CONFIG_DIR");
+                assert_eq!(
+                    add("claude", None, Some("login"), true, true, None).unwrap(),
+                    "claude3"
+                );
+                remove("claude2").unwrap();
+                assert!(resolve("claude2").is_none() && !account.dir.exists());
+                assert_eq!(env::var_os("CLAUDE_CONFIG_DIR"), inherited);
+            },
+        );
     }
 
     #[test]
     fn token_account_passes_secret_only_in_env() {
-        with_home(|_| {
+        with_home("token_account_passes_secret_only_in_env", |_| {
             let name = add("claude", None, Some("token"), true, true, None).unwrap();
             let account = resolve(&name).unwrap();
             assert!(account.env().is_err(), "no secret saved yet");
@@ -841,38 +831,41 @@ mod tests {
 
     #[test]
     fn rejects_loose_or_linked_secret_and_clears_inherited_keys() {
-        with_home(|home| {
-            let name = add("claude", None, Some("key"), true, true, None).unwrap();
-            let account = resolve(&name).unwrap();
-            save_secret(&account.dir, "k").unwrap();
-            let path = account.dir.join(SECRET);
-            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
-                .unwrap();
-            assert!(
-                account.env().is_err(),
-                "world-readable secret must be refused"
-            );
-            save_secret(&account.dir, "k").unwrap();
-            assert!(account.env().is_ok(), "saving repairs the mode");
-            fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink(home.join("elsewhere"), &path).unwrap();
-            assert!(
-                save_secret(&account.dir, "k").is_err(),
-                "symlink is not followed"
-            );
-            let login = add("claude", None, Some("login"), true, true, None).unwrap();
-            let removed = env_remove(&resolve(&login).unwrap());
-            assert!(removed.contains(&"ANTHROPIC_API_KEY".to_string()));
-            fs::remove_file(&path).unwrap();
-            save_secret(&account.dir, "k").unwrap();
-            let keyed = env_remove(&account);
-            assert!(!keyed.contains(&"ANTHROPIC_API_KEY".to_string()));
-        });
+        with_home(
+            "rejects_loose_or_linked_secret_and_clears_inherited_keys",
+            |home| {
+                let name = add("claude", None, Some("key"), true, true, None).unwrap();
+                let account = resolve(&name).unwrap();
+                save_secret(&account.dir, "k").unwrap();
+                let path = account.dir.join(SECRET);
+                fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                    .unwrap();
+                assert!(
+                    account.env().is_err(),
+                    "world-readable secret must be refused"
+                );
+                save_secret(&account.dir, "k").unwrap();
+                assert!(account.env().is_ok(), "saving repairs the mode");
+                fs::remove_file(&path).unwrap();
+                std::os::unix::fs::symlink(home.join("elsewhere"), &path).unwrap();
+                assert!(
+                    save_secret(&account.dir, "k").is_err(),
+                    "symlink is not followed"
+                );
+                let login = add("claude", None, Some("login"), true, true, None).unwrap();
+                let removed = env_remove(&resolve(&login).unwrap());
+                assert!(removed.contains(&"ANTHROPIC_API_KEY".to_string()));
+                fs::remove_file(&path).unwrap();
+                save_secret(&account.dir, "k").unwrap();
+                let keyed = env_remove(&account);
+                assert!(!keyed.contains(&"ANTHROPIC_API_KEY".to_string()));
+            },
+        );
     }
 
     #[test]
     fn refuses_agy_and_main_logins() {
-        with_home(|home| {
+        with_home("refuses_agy_and_main_logins", |home| {
             let error = add("agy", None, None, true, true, None)
                 .unwrap_err()
                 .to_string();
@@ -885,72 +878,78 @@ mod tests {
 
     #[test]
     fn identifies_accounts_by_dir_alias_or_name_and_keeps_the_preference() {
-        with_home(|home| {
-            for name in ["claude2", "claude3"] {
-                add("claude", Some(name), Some("login"), true, true, None).unwrap();
-            }
-            let jobs = resolve("claude2").unwrap().dir;
-            assert_eq!(owner("claude", &jobs).unwrap().name, "claude2");
-            // `~/.claude-claude3` is claude3's by its name, even before it exists.
-            assert_eq!(
-                owner("claude", &home.join(".claude-claude3")).unwrap().name,
-                "claude3"
-            );
-            assert!(owner("codex", &home.join(".codex-claude3")).is_none());
-            let other = home.join("work-claude");
-            fs::create_dir(&other).unwrap();
-            assert!(owner("claude", &other).is_none());
-            alias("claude2", &other, false).unwrap();
-            assert_eq!(owner("claude", &other).unwrap().name, "claude2");
-            assert_eq!(
-                resolve("claude2").unwrap().interactive_dir(),
-                Some(other.canonicalize().unwrap())
-            );
-            let taken = alias("claude3", &other, false).unwrap_err().to_string();
-            assert!(
-                taken.contains("already belongs to account claude2"),
-                "{taken}"
-            );
-            assert!(alias("claude3", &home.join(".claude"), false).is_err());
-            alias("claude2", &other, true).unwrap();
-            assert!(owner("claude", &other).is_none());
-            assert!(alias("claude2", &other, true).is_err());
+        with_home(
+            "identifies_accounts_by_dir_alias_or_name_and_keeps_the_preference",
+            |home| {
+                for name in ["claude2", "claude3"] {
+                    add("claude", Some(name), Some("login"), true, true, None).unwrap();
+                }
+                let jobs = resolve("claude2").unwrap().dir;
+                assert_eq!(owner("claude", &jobs).unwrap().name, "claude2");
+                // `~/.claude-claude3` is claude3's by its name, even before it exists.
+                assert_eq!(
+                    owner("claude", &home.join(".claude-claude3")).unwrap().name,
+                    "claude3"
+                );
+                assert!(owner("codex", &home.join(".codex-claude3")).is_none());
+                let other = home.join("work-claude");
+                fs::create_dir(&other).unwrap();
+                assert!(owner("claude", &other).is_none());
+                alias("claude2", &other, false).unwrap();
+                assert_eq!(owner("claude", &other).unwrap().name, "claude2");
+                assert_eq!(
+                    resolve("claude2").unwrap().interactive_dir(),
+                    Some(other.canonicalize().unwrap())
+                );
+                let taken = alias("claude3", &other, false).unwrap_err().to_string();
+                assert!(
+                    taken.contains("already belongs to account claude2"),
+                    "{taken}"
+                );
+                assert!(alias("claude3", &home.join(".claude"), false).is_err());
+                alias("claude2", &other, true).unwrap();
+                assert!(owner("claude", &other).is_none());
+                assert!(alias("claude2", &other, true).is_err());
 
-            assert_eq!(preference("claude"), ["claude", "claude2", "claude3"]);
-            order(&["claude3".into()]).unwrap();
-            assert_eq!(preference("claude"), ["claude", "claude3", "claude2"]);
-            assert!(order(&["claude".into()]).is_err());
-            assert!(order(&["claude3".into(), "claude3".into()]).is_err());
-            assert_eq!(preference("codex"), ["codex"]);
-        });
+                assert_eq!(preference("claude"), ["claude", "claude2", "claude3"]);
+                order(&["claude3".into()]).unwrap();
+                assert_eq!(preference("claude"), ["claude", "claude3", "claude2"]);
+                assert!(order(&["claude".into()]).is_err());
+                assert!(order(&["claude3".into(), "claude3".into()]).is_err());
+                assert_eq!(preference("codex"), ["codex"]);
+            },
+        );
     }
 
     #[test]
     fn renaming_keeps_the_id_and_takes_the_name_everywhere() {
-        with_home(|home| {
-            add("claude", Some("claude2"), Some("login"), true, true, None).unwrap();
-            rename("claude2", "work").unwrap();
-            rename("claude", "mat").unwrap();
-            // The id stays the key; the name finds it, as does `~/.claude-work`.
-            assert_eq!(find("work").unwrap().unwrap().name, "claude2");
-            assert_eq!(find("claude2").unwrap().unwrap().name, "claude2");
-            assert_eq!(
-                owner("claude", &home.join(".claude-work")).unwrap().name,
-                "claude2"
-            );
-            assert_eq!(preference("claude"), ["claude", "claude2"]);
-            order(&["work".into()]).unwrap();
-            // Names may not hide another id or name, nor be reused by a new account.
-            assert!(rename("work", "claude").is_err());
-            assert!(rename("work", "mat").is_err());
-            assert!(add("claude", Some("work"), Some("login"), true, true, None).is_err());
-            rename("work", "job").unwrap();
-            assert_eq!(find("job").unwrap().unwrap().name, "claude2");
-            assert!(find("work").unwrap().is_none());
-            rename("job", "claude2").unwrap();
-            assert_eq!(Names::load().show("claude2"), "claude2");
-            assert_eq!(Names::load().show("claude"), "mat");
-        });
+        with_home(
+            "renaming_keeps_the_id_and_takes_the_name_everywhere",
+            |home| {
+                add("claude", Some("claude2"), Some("login"), true, true, None).unwrap();
+                rename("claude2", "work").unwrap();
+                rename("claude", "mat").unwrap();
+                // The id stays the key; the name finds it, as does `~/.claude-work`.
+                assert_eq!(find("work").unwrap().unwrap().name, "claude2");
+                assert_eq!(find("claude2").unwrap().unwrap().name, "claude2");
+                assert_eq!(
+                    owner("claude", &home.join(".claude-work")).unwrap().name,
+                    "claude2"
+                );
+                assert_eq!(preference("claude"), ["claude", "claude2"]);
+                order(&["work".into()]).unwrap();
+                // Names may not hide another id or name, nor be reused by a new account.
+                assert!(rename("work", "claude").is_err());
+                assert!(rename("work", "mat").is_err());
+                assert!(add("claude", Some("work"), Some("login"), true, true, None).is_err());
+                rename("work", "job").unwrap();
+                assert_eq!(find("job").unwrap().unwrap().name, "claude2");
+                assert!(find("work").unwrap().is_none());
+                rename("job", "claude2").unwrap();
+                assert_eq!(Names::load().show("claude2"), "claude2");
+                assert_eq!(Names::load().show("claude"), "mat");
+            },
+        );
     }
 
     #[test]

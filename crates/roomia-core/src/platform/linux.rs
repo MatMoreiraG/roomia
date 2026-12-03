@@ -619,7 +619,7 @@ mod tests {
             "-c",
             r#"
           set -eu
-          test "$(cat deploy/settings)" = protected
+          test "$(/bin/cat deploy/settings)" = protected
           ! (printf x > deploy/settings)
           ! (printf x > .git/illegal)
           ! (printf x > room.toml)
@@ -666,14 +666,14 @@ mod tests {
         let cache = home.path().join(".cache");
         let tool_cache = cache.join("opencode");
         fs::create_dir_all(&tool_cache)?;
-        let outside = cache.join("roomia-sbx-test.txt");
-        let temp = tempfile::tempdir()?;
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let outside = temp.path().join("roomia-sbx-test.txt");
         let workspace = temp.path().join("workspace");
         let room = workspace.join(".roomia");
         fs::create_dir_all(&room)?;
         let policy = room.join("routing.toml");
         fs::write(&policy, "trusted policy")?;
-        fs::write(temp.path().join("host-only"), "")?;
+        fs::write(home.path().join("host-only"), "")?;
         let wrap = |cmd| -> Result<_> {
             Ok(prepare_sandbox(
                 &room,
@@ -686,7 +686,7 @@ mod tests {
                 },
                 HomeMounts {
                     home: home.path(),
-                    mode: SandboxHome::Real,
+                    mode: SandboxHome::Private,
                     hide: &[],
                 },
                 || Ok(vec![tool_cache.clone()]),
@@ -704,11 +704,12 @@ if (echo changed > .roomia/routing.toml); then exit 1; fi
 echo hi > inside.txt
 echo hi > .roomia/deliverable.txt
 echo hi > "$HOME/.cache/opencode/state"
-echo hi > "$HOME/.cache/roomia-sbx-test.txt""#,
+echo hi > "$3""#,
                 "sh",
             ])
             .arg(&workspace)
-            .arg(temp.path().join("host-only"))
+            .arg(home.path().join("host-only"))
+            .arg(&outside)
             .env("HOME", home.path());
         let output = spawn(wrap(shell)?, Duration::from_secs(5), |_| Ok(()))?;
         assert!(!output.status.success());
@@ -722,7 +723,7 @@ echo hi > "$HOME/.cache/roomia-sbx-test.txt""#,
         let mut shell = Command::new("/bin/sh");
         shell.args([
             "-c",
-            r#"(sleep 2; echo survived > escaped) & echo ready; wait"#,
+            r#"(/bin/sleep 2; echo survived > escaped) & echo ready; wait"#,
         ]);
         let mut ready = false;
         let result = spawn(wrap(shell)?, Duration::from_secs(1), |line| {

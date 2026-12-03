@@ -234,7 +234,11 @@ fn git_output<'a>(
     workspace: &Path,
     args: impl IntoIterator<Item = &'a str>,
 ) -> Result<Option<String>> {
-    let result = Command::new("git")
+    #[cfg(test)]
+    let mut command = crate::test_git(workspace);
+    #[cfg(not(test))]
+    let mut command = Command::new("git");
+    let result = command
         .args(args)
         .current_dir(workspace)
         .stdin(Stdio::null())
@@ -462,7 +466,7 @@ mod tests {
     use crate::workspace::{Access, Call, Workspace};
 
     fn git(path: &Path, args: &[&str]) -> Result<()> {
-        let output = Command::new("git")
+        let output = crate::test_git(path)
             .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
             .args(args)
             .current_dir(path)

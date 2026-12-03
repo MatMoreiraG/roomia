@@ -390,6 +390,9 @@ fn worktree_git(
 }
 
 fn git_command(path: &Path) -> Command {
+    #[cfg(test)]
+    let mut cmd = crate::test_git(path);
+    #[cfg(not(test))]
     let mut cmd = Command::new("git");
     cmd.current_dir(path)
         .stdin(Stdio::null())

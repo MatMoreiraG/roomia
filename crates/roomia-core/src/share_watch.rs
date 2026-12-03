@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn stops_only_on_a_fresh_reading_at_or_over_the_share() {
-        let now = Utc::now();
+        let now: DateTime<Utc> = "2026-12-02T12:00:00Z".parse().unwrap();
         let since = now - TimeDelta::minutes(10);
         let reset = now + TimeDelta::hours(2);
         let fresh = now - TimeDelta::minutes(1);
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn stops_before_the_share_when_the_rate_would_cross_it() {
-        let now = Utc::now();
+        let now: DateTime<Utc> = "2026-12-02T12:00:00Z".parse().unwrap();
         let since = now - TimeDelta::minutes(10);
         let reset = now + TimeDelta::hours(2);
         let mut last = Last::new();
@@ -273,7 +273,7 @@ mod tests {
             Utc::now(),
             Instant::now(),
         );
-        let mut cmd = Command::new("sleep");
+        let mut cmd = Command::new("/bin/sleep");
         cmd.arg("20");
         let started = Instant::now();
         let Err(error) = crate::adapter::spawn(
@@ -296,8 +296,8 @@ mod tests {
             Utc::now(),
             Instant::now() + Duration::from_millis(250),
         );
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "(sleep 1; printf late-output) & exit 0"]);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "(/bin/sleep 1; printf late-output) & exit 0"]);
         let output = crate::adapter::spawn(
             cmd,
             crate::adapter::ProcessLimits::from(Duration::from_secs(5)).for_cli(),

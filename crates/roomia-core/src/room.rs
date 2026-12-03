@@ -418,7 +418,8 @@ mod tests {
             project.join(".roomia")
         );
         assert_eq!(Room::locate(None, &deep), project.join(".roomia"));
-        assert_eq!(Room::locate(None, dir.path()), dir.path().join("room"));
+        let legacy = Room::init(dir.path().join("room"))?;
+        assert_eq!(Room::locate(None, dir.path()), legacy.path());
         assert!(Room::open(Room::locate(None, &deep)).is_ok());
         drop(room);
         Ok(())

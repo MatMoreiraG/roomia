@@ -224,20 +224,18 @@ mod tests {
 
     #[test]
     fn primary_leads_in_the_default_dir_without_repeating_instructions() {
-        let home = tempfile::tempdir().unwrap();
-        fs::create_dir_all(home.path().join(".claude")).unwrap();
-        fs::write(home.path().join(".claude/CLAUDE.md"), "Be terse.").unwrap();
-        let lead = resolve("claude").unwrap();
-        let cmd = command(
-            &lead,
-            Path::new("/r"),
-            Path::new("/bin/roomia"),
-            home.path(),
-            &[],
+        crate::with_test_home(
+            "lead::tests::primary_leads_in_the_default_dir_without_repeating_instructions",
+            |home| {
+                fs::create_dir_all(home.join(".claude")).unwrap();
+                fs::write(home.join(".claude/CLAUDE.md"), "Be terse.").unwrap();
+                let lead = resolve("claude").unwrap();
+                let cmd = command(&lead, Path::new("/r"), Path::new("/bin/roomia"), home, &[]);
+                assert!(envs(&cmd).contains(&("CLAUDE_CONFIG_DIR".into(), None)));
+                assert!(envs(&cmd).contains(&(LEADER_VAR.into(), Some("claude".into()))));
+                assert!(!args(&cmd).iter().any(|arg| arg == "--append-system-prompt"));
+            },
         );
-        assert!(envs(&cmd).contains(&("CLAUDE_CONFIG_DIR".into(), None)));
-        assert!(envs(&cmd).contains(&(LEADER_VAR.into(), Some("claude".into()))));
-        assert!(!args(&cmd).iter().any(|arg| arg == "--append-system-prompt"));
     }
 
     #[test]

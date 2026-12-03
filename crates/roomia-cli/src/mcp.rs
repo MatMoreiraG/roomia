@@ -1117,15 +1117,21 @@ mod tests {
     use roomia_core::quota::Window;
 
     #[test]
-    fn posture_replies_are_written_in_the_order_they_are_assessed() -> Result<()> {
+    fn posture_replies_are_written_in_the_order_they_are_assessed() {
+        crate::with_test_home(
+            "mcp::tests::posture_replies_are_written_in_the_order_they_are_assessed",
+            |home| check_posture_reply_order(home).unwrap(),
+        );
+    }
+
+    fn check_posture_reply_order(home: &std::path::Path) -> Result<()> {
         use std::{
             fs,
             sync::mpsc::{self, RecvTimeoutError},
             time::Duration,
         };
 
-        let dir = tempfile::tempdir()?;
-        let room = Room::init(dir.path().join("room"))?;
+        let room = Room::init(home.join("room"))?;
         let connection = Connection::default();
         connection.initialized.store(true, Ordering::Relaxed);
         let config = room.path().join("room.toml");

@@ -22,3 +22,19 @@ pub mod trust;
 pub mod worker;
 pub mod workspace;
 mod workspace_diff;
+
+/// Run real Git against the fixture without user configuration or discovery above its temp root.
+#[cfg(test)]
+fn test_git(workspace: &std::path::Path) -> std::process::Command {
+    let temp = std::env::temp_dir();
+    let mut git = std::process::Command::new("/usr/bin/git");
+    git.env_clear()
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            temp.canonicalize().unwrap_or(temp),
+        )
+        .current_dir(workspace);
+    git
+}
