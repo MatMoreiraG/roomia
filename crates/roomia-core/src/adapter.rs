@@ -226,6 +226,36 @@ impl Default for Config {
     }
 }
 
+/// Sign-in variables per service that another account's session may carry.
+const AUTH_VARS: &[(&str, &[&str])] = &[
+    ("claude", &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]),
+    ("codex", &["OPENAI_API_KEY", "CODEX_API_KEY"]),
+];
+
+/// The built-in `claude` and `codex` always run on the primary login. When roomia was started from
+/// a session of another account (its `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points elsewhere), the
+/// child must not inherit that directory nor the session's sign-in variables.
+fn primary_env(cmd: &mut Command, adapter: &str, session: Option<PathBuf>) {
+    let Some(variable) = quota::dir_variable(adapter) else {
+        return;
+    };
+    let primary = quota::primary_dir(adapter);
+    if session.is_none() || session == primary {
+        return;
+    }
+    match quota::primary_override(adapter) {
+        Some(primary) => cmd.env(variable, primary),
+        None => cmd.env_remove(variable),
+    };
+    for (service, names) in AUTH_VARS {
+        if *service == adapter {
+            for name in *names {
+                cmd.env_remove(name);
+            }
+        }
+    }
+}
+
 impl Config {
     pub fn agent<'a>(&'a self, adapter: &'a str) -> &'a str {
         self.instance.as_deref().unwrap_or(adapter)
@@ -332,6 +362,11 @@ impl Config {
         }
         for (key, value) in &self.env.0 {
             cmd.env(key, value);
+        }
+        // A called agent is never the leader `roomia lead` named.
+        cmd.env_remove("ROOMIA_LEADER");
+        if self.config_dir.is_none() {
+            primary_env(cmd, adapter, quota::session_dir(adapter));
         }
         if let Some(dir) = &self.config_dir {
             match adapter {
@@ -1240,6 +1275,41 @@ fn terminate(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_agents_run_on_the_primary_even_from_another_accounts_session() {
+        let removed = |adapter: &str, session: Option<PathBuf>| {
+            let mut cmd = Command::new("true");
+            primary_env(&mut cmd, adapter, session);
+            cmd.get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(key, _)| key.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        let other = Some(PathBuf::from("/nonexistent/.claude-claude2"));
+        let claude = removed("claude", other.clone());
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+        ] {
+            assert!(claude.iter().any(|key| key == name), "{claude:?}");
+        }
+        assert!(!claude.iter().any(|key| key == "OPENAI_API_KEY"));
+        let codex = removed("codex", other);
+        assert!(codex.iter().any(|key| key == "CODEX_HOME"));
+        assert!(codex.iter().any(|key| key == "OPENAI_API_KEY"));
+        // The primary's own session (or an explicit `CLAUDE_CONFIG_DIR=~/.claude`) is kept.
+        assert!(removed("claude", quota::primary_dir("claude")).is_empty());
+        assert!(removed("opencode", Some("/x".into())).is_empty());
+        // Every call drops the leader's name so a called agent never takes the leader's place.
+        let mut cmd = Command::new("true");
+        Config::default().env_args(&mut cmd, "opencode");
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "ROOMIA_LEADER" && value.is_none())
+        );
+    }
 
     #[test]
     fn prompt_appends_the_selected_notes_and_reply_budget() -> Result<()> {

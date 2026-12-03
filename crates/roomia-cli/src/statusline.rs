@@ -8,7 +8,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use roomia_core::{
     estimates::Estimates,
     jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
-    quota::{Budgets, account_dir, cache_claude_status, read_claude_account},
+    quota::{Budgets, cache_claude_status, read_claude_account, session_dir},
     registry::{other_rooms, register_pending},
     route::{LocalBackend, Settings},
     statusline::{Config, limit_for, medians, overdue, visible_jobs},
@@ -30,8 +30,11 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         && (home.is_some()
             || env::var_os("XDG_CACHE_HOME").is_some_and(|dir| Path::new(&dir).is_absolute()))
     {
+        // Keyed by the session's own config dir, not the primary's.
+        let dir = session_dir("claude");
         let _ = cache_claude_status(
             home.as_deref().unwrap_or_else(|| Path::new("")),
+            dir.as_deref(),
             limits,
             now,
         );
@@ -82,7 +85,7 @@ fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc
     let Ok(budgets) = Budgets::load() else {
         return String::new();
     };
-    let dir = account_dir("claude", None);
+    let dir = session_dir("claude");
     let account = dir
         .as_deref()
         .and_then(|dir| crate::instances::registered_name("claude", dir))

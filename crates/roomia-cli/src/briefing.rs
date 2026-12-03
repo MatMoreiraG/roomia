@@ -31,7 +31,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         .or_else(|| client.and_then(posture::leader_adapter));
     let leader_key = named
         .map(instances::Instance::quota_key)
-        .or_else(|| adapter.map(|adapter| (adapter, quota::account_dir(adapter, None))));
+        .or_else(|| adapter.map(|adapter| (adapter, quota::session_dir(adapter))));
     let mut accounts = Vec::<(Account, _)>::new();
     for instance in &instances {
         let key = instance.quota_key();
