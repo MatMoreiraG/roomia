@@ -374,6 +374,76 @@ pub fn refresh_quotas(
     Ok(())
 }
 
+/// A reading older than this, or none at all, counts as stale (the same hour `quota` flags).
+const STALE_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
+fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
+    quota.windows.is_empty()
+        || quota
+            .windows
+            .iter()
+            .any(|window| window.read_at.is_none_or(|read| now - read > STALE_AFTER))
+}
+
+/// Claude instances with a stale reading, one per underlying account.
+fn stale_claude(
+    instances: &[Instance],
+    quota: impl Fn(&Instance) -> Quota,
+    now: chrono::DateTime<Utc>,
+) -> Vec<&Instance> {
+    let mut seen = Vec::new();
+    instances
+        .iter()
+        .filter(|instance| instance.adapter == Agent::Claude)
+        .filter(|instance| {
+            let key = instance.quota_key();
+            let fresh = seen.contains(&key);
+            seen.push(key);
+            !fresh && is_stale(&quota(instance), now)
+        })
+        .collect()
+}
+
+/// Make a minimal paid call on each stale Claude account so the provider reports its quota.
+/// Returns one line per Claude account (and per other adapter when `named`); one failure never
+/// stops the rest.
+pub fn refresh_claude(
+    path: &Path,
+    settings: &Settings,
+    instances: &[Instance],
+    named: bool,
+) -> Vec<String> {
+    let budgets = Budgets::load(Some(path));
+    let now = Utc::now();
+    let stale = stale_claude(instances, |i| i.quota(path, settings, &budgets), now);
+    let mut lines = Vec::new();
+    for instance in instances {
+        let name = instance.account_name();
+        if instance.adapter == Agent::Agy {
+            continue;
+        } else if instance.adapter != Agent::Claude {
+            if named {
+                lines.push(format!("{name}: refresh is not supported for this agent"));
+            }
+        } else if !stale.iter().any(|s| s.quota_key() == instance.quota_key()) {
+            lines.push(format!("{name}: reading is fresh, not refreshed"));
+        } else if !stale.iter().any(|s| s.name == instance.name) {
+            lines.push(format!("{name}: shares an account refreshed above"));
+        } else {
+            let mut config = Config::default();
+            instance.configure(&mut config);
+            let result = instance
+                .bind_login(&mut config)
+                .and_then(|()| roomia_core::adapters::claude::refresh_quota(&config));
+            lines.push(match result {
+                Ok(()) => format!("{name}: refreshed"),
+                Err(error) => format!("{name}: not refreshed: {error:#}"),
+            });
+        }
+    }
+    lines
+}
+
 pub fn quotas(
     path: &Path,
     settings: &Settings,
@@ -394,4 +464,58 @@ pub fn quotas(
         groups[index].agents.push(instance.name.clone());
     }
     Ok(groups)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+    use roomia_core::quota::{Limits, Reading, Window};
+
+    use super::*;
+
+    fn instance(name: &str, adapter: Agent, dir: &str) -> Instance {
+        Instance {
+            name: name.into(),
+            adapter,
+            dir: Some(PathBuf::from(dir)),
+            login: None,
+            account: name.into(),
+        }
+    }
+
+    #[test]
+    fn selects_only_stale_claude_instances() {
+        let now = Utc::now();
+        let quota = |name: &str, age: Option<TimeDelta>| Quota {
+            agent: name.into(),
+            windows: vec![Window {
+                name: "5 h".into(),
+                used: Reading::Exact(10.0),
+                resets_at: None,
+                read_at: age.map(|age| now - age),
+                credits: None,
+            }],
+            limits: Limits::default(),
+            plan: None,
+            error: None,
+        };
+        let all = [
+            instance("claude", Agent::Claude, "/tmp/roomia-a"),
+            instance("claude2", Agent::Claude, "/tmp/roomia-b"),
+            instance("claude3", Agent::Claude, "/tmp/roomia-c"),
+            instance("codex", Agent::Codex, "/tmp/roomia-d"),
+        ];
+        let picked = stale_claude(
+            &all,
+            |instance| match instance.name.as_str() {
+                "claude" => quota("claude", Some(TimeDelta::minutes(59))),
+                "claude2" => quota("claude2", Some(TimeDelta::minutes(61))),
+                "claude3" => quota("claude3", None),
+                _ => quota("codex", Some(TimeDelta::hours(9))),
+            },
+            now,
+        );
+        let names: Vec<_> = picked.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["claude2", "claude3"]);
+    }
 }

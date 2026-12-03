@@ -109,6 +109,62 @@ impl Adapter for Claude {
     }
 }
 
+/// One-word prompt for the bare call that only makes the provider send a rate-limit event.
+const REFRESH_PROMPT: &str = "ok";
+
+/// The cheapest bare call: no tools, MCP servers, user settings, slash commands or saved session.
+fn refresh_cmd(config: &Config, cwd: &Path) -> Command {
+    let mut cmd = command("claude", cwd);
+    for (key, _) in env::vars_os() {
+        if key == "CLAUDECODE" || key.to_string_lossy().starts_with("CLAUDE_CODE_") {
+            cmd.env_remove(key);
+        }
+    }
+    config.env_args(&mut cmd, "claude");
+    cmd.args(["--model", "haiku", "--tools", "", "--strict-mcp-config"]);
+    cmd.args(["--setting-sources", "project", "--disable-slash-commands"]);
+    cmd.args(["--no-session-persistence"]);
+    cmd.args(["--system-prompt", "Reply with one word."]);
+    cmd.args(["--output-format", "stream-json", "--verbose"]);
+    cmd.args(["-p", REFRESH_PROMPT]);
+    cmd
+}
+
+/// Make the account's provider send a fresh rate-limit event and cache it. The call runs in an
+/// empty temporary directory and only starts the CLI; no stored credential is read here.
+pub fn refresh_quota(config: &Config) -> Result<()> {
+    let cwd = env::temp_dir().join(format!(
+        "roomia-quota-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    std::fs::create_dir(&cwd)?;
+    let result = refresh_in(config, &cwd);
+    let _ = std::fs::remove_dir(&cwd);
+    result
+}
+
+fn refresh_in(config: &Config, cwd: &Path) -> Result<()> {
+    let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
+    let mut seen = false;
+    let mut error = None;
+    let output = spawn(refresh_cmd(config, cwd), Duration::from_secs(60), |line| {
+        if let Ok(event) = serde_json::from_slice(line) {
+            seen |= claude_info(&event).is_some();
+            if error.is_none() {
+                error = cache_rate_event(&cache, &event).err();
+            }
+        }
+        Ok(())
+    })?;
+    output.ensure_success("Claude")?;
+    if let Some(error) = error {
+        return Err(error);
+    }
+    ensure!(seen, "the provider sent no rate-limit event");
+    Ok(())
+}
+
 pub(crate) fn supports_compact(room: &Room, limit: u64, config: &Config) -> bool {
     if limit < 100_000 {
         return false;
@@ -365,6 +421,41 @@ mod tests {
         ];
         assert_eq!(&args[args.len() - expected.len()..], expected);
         Ok(())
+    }
+
+    #[test]
+    fn refresh_call_is_bare() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            config_dir: Some(dir.path().join("account")),
+            ..Config::default()
+        };
+        let cmd = refresh_cmd(&config, dir.path());
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        for pair in [
+            ["--model", "haiku"],
+            ["--tools", ""],
+            ["--setting-sources", "project"],
+            ["-p", "ok"],
+        ] {
+            assert!(args.windows(2).any(|found| found == pair), "{pair:?}");
+        }
+        for flag in [
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--disable-slash-commands",
+        ] {
+            assert!(args.contains(&flag), "{flag}");
+        }
+        assert!(!args.contains(&"--mcp-config") && !args.contains(&"--add-dir"));
+        assert_eq!(args.iter().filter(|arg| **arg == "-p").count(), 1);
+        assert_eq!(args.last(), Some(&"ok"));
+        assert_eq!(cmd.get_current_dir(), Some(dir.path()));
+        let account = Some(dir.path().join("account").into_os_string());
+        assert!(
+            cmd.get_envs()
+                .any(|(key, value)| key == "CLAUDE_CONFIG_DIR" && value == account.as_deref())
+        );
     }
 
     #[test]
