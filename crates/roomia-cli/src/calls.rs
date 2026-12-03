@@ -176,6 +176,9 @@ pub fn call(
     ask: impl Fn(&str) -> Result<Option<bool>>,
 ) -> Result<Value> {
     let settings = Settings::load(room.path())?;
+    // The user may call an account by the name it chose; history and settings use the id.
+    let names = roomia_core::names::Names::load();
+    let name = crate::instances::id(&settings, &names, name);
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
     let jobs = Jobs::new(room);

@@ -146,6 +146,10 @@ struct Job {
     /// Set when the job ran past its limit: see `Jobs::note_overrun`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     overrun: Option<Value>,
+    /// The leader's delegate-or-do note: its one-line reason and session-length guess, with
+    /// its own windows at that moment, to compare later with what happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision: Option<Value>,
 }
 
 impl Job {
@@ -183,6 +187,7 @@ impl Job {
             plan: None,
             result: None,
             overrun: None,
+            decision: None,
         }
     }
 
@@ -863,8 +868,18 @@ impl Jobs {
             plan: None,
             result: None,
             overrun: None,
+            decision: None,
         })?;
         Ok(instruction)
+    }
+
+    /// Keep the leader's delegate-or-do note with job `id` (see `Job::decision`).
+    pub fn record_decision(&self, id: &str, decision: Value) -> Result<()> {
+        let _lock = self.lock()?;
+        let id = self.resolve(id)?;
+        let mut job = self.read(&id)?;
+        job.decision = Some(decision);
+        self.save(&job)
     }
 
     pub fn start(
@@ -1705,7 +1720,7 @@ impl Jobs {
             "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
             "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
-            "overrun": job.overrun,
+            "overrun": job.overrun, "decision": job.decision,
         }))
     }
 }

@@ -115,6 +115,12 @@ enum Action {
         /// Resume the latest session or the session of a specific job.
         #[arg(long = "continue", num_args = 0..=1, default_missing_value = "true", value_name = "JOB|true|false")]
         continuation: Option<Continue>,
+        /// Hours the leader expects its session to go on; kept with the job.
+        #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
+        session_hours: Option<f64>,
+        /// One line: why delegate here rather than do it yourself; kept with the job.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Show how long jobs take per agent and role, and the margin learned from overruns.
     Estimates,
@@ -133,6 +139,9 @@ enum Action {
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
         #[arg(long)]
         kind: Option<String>,
+        /// Hours the leader expects its session to go on, for the cost estimate.
+        #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
+        session_hours: Option<f64>,
     },
     #[cfg(target_os = "linux")]
     Worker {
@@ -394,6 +403,15 @@ fn parse_cli_timeout(value: &str) -> Result<Duration> {
     parse_duration(value)
 }
 
+fn parse_session_hours(value: &str) -> Result<f64> {
+    let hours: f64 = value.parse().context("session hours must be a number")?;
+    anyhow::ensure!(
+        hours.is_finite() && hours > 0.0,
+        "session hours must be positive"
+    );
+    Ok(hours)
+}
+
 fn trust_path(path: Option<PathBuf>, room_path: Option<&Path>) -> Result<PathBuf> {
     match (path, room_path) {
         (Some(path), _) => Ok(path),
@@ -647,6 +665,8 @@ fn main() -> Result<()> {
             timeout,
             background,
             continuation,
+            session_hours,
+            reason,
         } => {
             can_delegate()?;
             let room = Room::open(room_path)?;
@@ -657,6 +677,23 @@ fn main() -> Result<()> {
                     permissions["ignored_settings"]
                 );
             }
+            let reason = reason
+                .as_deref()
+                .and_then(|reason| reason.lines().next())
+                .map(|line| line.trim().chars().take(300).collect::<String>())
+                .filter(|line| !line.is_empty());
+            // The leader's windows before the call, kept with its reason and guess.
+            let decision = (reason.is_some() || session_hours.is_some()).then(|| {
+                let leader = env::var_os("CLAUDECODE").map(|_| "claude");
+                let setup = briefing::estimate_inputs(&room, leader)
+                    .ok()
+                    .map(|(setup, _)| setup);
+                let ask = roomia_core::action_cost::Ask {
+                    session_hours,
+                    reasoned: reason.is_some(),
+                };
+                briefing::decision(setup.as_ref(), ask, reason.as_deref())
+            });
             let result = calls::call(
                 &room,
                 &agent,
@@ -673,6 +710,12 @@ fn main() -> Result<()> {
                 },
                 |_| Ok(None),
             )?;
+            if let Some(decision) = decision
+                && let Some(id) = result["id"].as_str()
+                && let Err(error) = Jobs::new(&room).record_decision(id, decision)
+            {
+                eprintln!("Warning: could not keep the reason with {id}: {error}");
+            }
             if let Some(text) = result["text"].as_str() {
                 if let Some(role) = result["role"].as_str() {
                     eprintln!("Role: {role}");
@@ -752,7 +795,12 @@ fn main() -> Result<()> {
             }
         }
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
-        Action::Route { task, tier, kind } => {
+        Action::Route {
+            task,
+            tier,
+            kind,
+            session_hours,
+        } => {
             let room = Room::open(room_path)?;
             let decision = route_task(
                 &room,
@@ -780,7 +828,11 @@ fn main() -> Result<()> {
             }
             let leader = env::var_os("CLAUDECODE").map(|_| "claude");
             let picks: Vec<_> = picks.iter().map(String::as_str).collect();
-            if let Ok(estimate) = briefing::estimate(&room, leader, &picks, &task) {
+            let ask = roomia_core::action_cost::Ask {
+                session_hours,
+                reasoned: false,
+            };
+            if let Ok(estimate) = briefing::estimate(&room, leader, &picks, &task, ask) {
                 println!("{estimate}");
             }
         }

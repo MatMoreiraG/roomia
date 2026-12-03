@@ -871,7 +871,11 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
                 "initialize",
                 json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code"}}),
             ),
-            tool(2, "route", json!({"task": "Review the parser"})),
+            tool(
+                2,
+                "route",
+                json!({"task": "Review the parser", "session_hours": 2.5}),
+            ),
         ],
         false,
     )?;
@@ -879,18 +883,23 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     assert_eq!(route["agent"], "codex");
     let estimate = route["cost_estimate"].as_str().unwrap();
     assert!(
-        estimate.starts_with("Cost estimate (very low confidence: median of 2 earlier jobs"),
+        estimate.starts_with("claude (leader): no quota reading; session ~2.5 h left."),
         "{estimate}"
     );
     assert!(
-        estimate.contains("\nYourself: ~200k tokens, claude"),
+        estimate
+            .contains("\nDo it: ~200k tok (median of 2 jobs here, 150k-250k) = 5h ~5% (rough)."),
         "{estimate}"
     );
     assert!(
-        estimate.contains("\nDelegate to codex: ~200k tokens (its median over 2 jobs)"),
+        estimate.contains("\nDelegate: ~2k of yours (5h <1% (rough)); codex ~200k, "),
         "{estimate}"
     );
-    assert!(estimate.lines().count() <= 4, "{estimate}");
+    assert!(
+        estimate.ends_with("Your call: weigh these and give a one-line reason."),
+        "{estimate}"
+    );
+    assert!(estimate.lines().count() <= 3, "{estimate}");
     let output = roomia_command()
         .arg("--room")
         .arg(room.path())
@@ -900,7 +909,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         .env("PATH", dir.path())
         .output()?;
     let output = String::from_utf8(output.stdout)?;
-    assert!(output.contains("Delegate to codex: ~200k"), "{output}");
+    assert!(output.contains("codex ~200k"), "{output}");
 
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -925,25 +934,38 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
             tool(
                 4,
                 "call_agent",
-                json!({"agent":"opencode","task":"Format files","model":"example/paid"}),
+                json!({"agent":"opencode","task":"Format files","model":"example/paid",
+                       "session_hours": 3, "reason": "Junior formatting; my 5h is busy\nignored"}),
             ),
         ],
         false,
     )?;
     let configured = data(&replies[0]);
     let overridden = data(&replies[1]);
+    let configured = configured["cost_estimate"].as_str().unwrap();
+    assert!(configured.contains("; opencode ~"), "{configured}");
+    assert!(configured.contains(", free."), "{configured}");
+    let overridden_estimate = overridden["cost_estimate"].as_str().unwrap();
     assert!(
-        configured["cost_estimate"]
-            .as_str()
-            .unwrap()
-            .contains(", free +")
+        overridden_estimate.contains(", no 5h window to measure."),
+        "{overridden_estimate}"
     );
+    // A reason given: the closing request is left out, and the job keeps the reason and guess.
     assert!(
-        overridden["cost_estimate"]
-            .as_str()
-            .unwrap()
-            .contains(", no 5h window to measure +")
+        !overridden_estimate.contains("one-line reason"),
+        "{overridden_estimate}"
     );
+    let id = overridden["id"].as_str().unwrap();
+    let status = transcript(
+        &room,
+        dir.path(),
+        &[tool(5, "job_status", json!({"id": id}))],
+        false,
+    )?;
+    let decision = &data(&status[0])["decision"];
+    assert_eq!(decision["reason"], "Junior formatting; my 5h is busy");
+    assert_eq!(decision["session_hours"], 3.0);
+    assert!(decision["at"].is_string() && decision["windows"].is_array());
     Ok(())
 }
 
@@ -1018,10 +1040,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             .contains("no finished jobs")
     );
     let estimate = second["cost_estimate"].as_str().unwrap();
-    assert!(
-        estimate.contains("Delegate to codex: ~31k tokens (its median over 1 job)"),
-        "{estimate}"
-    );
+    assert!(estimate.contains("; codex ~31k, "), "{estimate}");
     let opencode_args = fs::read_to_string(dir.path().join("opencode-args"))?;
     assert!(opencode_args.contains("--model\nexample/open\n"));
     assert!(opencode_args.contains("--model\nexample/explicit\n"));

@@ -1,12 +1,19 @@
-//! Per-action estimate for the leader: do the work itself, or delegate it to an agent. Both sides
-//! come from this room's job history (`costs.log`) and the paying accounts' windows in the
-//! posture [`Setup`]. A token is worth the same on every provider, so the comparison is in tokens
-//! (input plus output) and in the share of the paying account's 5 h window.
+//! Per-action estimate for the leader: do the work itself, or delegate it to an agent. Computed in
+//! code from stored numbers, never by a model, in at most three short lines:
 //!
-//! The work of a task is unknown before it runs, so the estimate is the median of earlier jobs and
-//! always says how little it rests on. Percent of a window comes from the account's own reading
-//! against the tokens this room logged for it since the window began, when there are enough;
-//! otherwise from the rough [`FIVE_HOUR_PERCENT_PER_MINUTE`] rate over the jobs' median time.
+//! 1. The leader's windows: use, burn per hour from its stored readings (`crate::burn`), when it
+//!    reaches its cap or share at that rate if that comes before the reset, the reset, and the
+//!    session length the leader expects (`Ask`).
+//! 2. Doing it: the median job of this room (`costs.log`) as a share of the leader's 5 h window,
+//!    and of its week through the ratio of the two burn rates.
+//! 3. Delegating: the leader's cost to brief and read, and each agent's median on its paying account.
+//!
+//! The lines state facts and no threshold; unless the leader already gave one, they end by asking
+//! for its judgement and a one-line reason. A token is worth the same on every provider. A task's
+//! size is unknown before it runs, so the work is the median of earlier jobs with its middle half.
+//! Percent of 5 h comes from the account's own reading against the tokens this room logged for it
+//! since the window began, when there are enough; otherwise from the rough
+//! [`FIVE_HOUR_PERCENT_PER_MINUTE`] rate over the jobs' median time, marked "rough".
 
 use std::collections::BTreeMap;
 
@@ -192,76 +199,216 @@ fn account<'a>(setup: &'a Setup, agent: &str) -> Option<&'a Account> {
         .find(|account| account.agents.iter().any(|name| name == agent))
 }
 
-fn confidence(count: usize, typical: &Typical) -> &'static str {
-    // The task's size is unknown, so a wide spread keeps confidence low however many jobs there are.
-    if count >= 15 && typical.high <= 3.0 * typical.low.max(1.0) {
-        "medium"
-    } else if count >= 5 {
-        "low"
-    } else {
-        "very low"
+/// What the leader says about its own side in `route` or `call_agent`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ask {
+    /// How much longer the leader expects its session to run, in hours.
+    pub session_hours: Option<f64>,
+    /// The leader already gave its one-line reason, so the closing request is left out.
+    pub reasoned: bool,
+}
+
+/// One agent the work could go to: its id (as history records it), the name to show, and
+/// whether an explicit model overrides the configured free status.
+#[derive(Clone, Copy, Debug)]
+pub struct Delegate<'a> {
+    pub agent: &'a str,
+    pub name: &'a str,
+    pub free: Option<bool>,
+}
+
+fn short(window: &str) -> &str {
+    match window {
+        "5 h" => "5h",
+        "Weekly" => "week",
+        other => other,
     }
 }
 
-/// A few lines comparing "do it yourself" with each delegate, or one line when history is empty.
-/// A delegate's optional flag says whether an explicit model overrides the configured free status.
+/// Hours as the estimate prints them: minutes under an hour, days from two days on.
+fn span(hours: f64) -> String {
+    if hours < 1.0 {
+        format!("{:.0} min", (hours * 60.0).max(1.0))
+    } else if hours < 10.0 {
+        format!("{hours:.1} h")
+    } else if hours < 48.0 {
+        format!("{hours:.0} h")
+    } else {
+        format!("{:.0} d", hours / 24.0)
+    }
+}
+
+fn percent(value: f64) -> String {
+    if value < 1.0 {
+        "<1%".into()
+    } else {
+        format!("~{value:.0}%")
+    }
+}
+
+fn per_hour(rate: f64) -> String {
+    if rate < 10.0 {
+        format!("+{rate:.1}%/h")
+    } else {
+        format!("+{rate:.0}%/h")
+    }
+}
+
+/// The leader's windows: use, burn per hour from its stored readings, when it reaches its cap or
+/// share at that rate (if before the reset) and when it resets. Returns the rates by window.
+fn leader_line(
+    leader: Option<&Account>,
+    setup: &Setup,
+    ask: Ask,
+    now: DateTime<Utc>,
+) -> (String, BTreeMap<String, f64>) {
+    let mut rates = BTreeMap::new();
+    let Some(leader) = leader else {
+        return ("Your account is unknown.".into(), rates);
+    };
+    let mut parts = Vec::new();
+    for window in &leader.quota.windows {
+        let used = match window.used {
+            Reading::Exact(used) | Reading::Estimate(used) => used,
+            Reading::Limited => 100.0,
+            _ => continue,
+        };
+        let mut part = format!("{} {used:.0}%", short(&window.name));
+        let resets = window
+            .resets_at
+            .filter(|reset| *reset > now)
+            .map(|reset| (reset - now).num_minutes() as f64 / 60.0);
+        match crate::burn::rate(&setup.leader_readings, window, now) {
+            Some(rate) => {
+                rates.insert(window.name.clone(), rate);
+                part.push_str(&format!(" {}", per_hour(rate)));
+                let limit = leader.quota.limits.for_window(window);
+                let cap = limit.map_or(100.0, |limit| f64::from(limit.percent));
+                let reach = (rate > 0.0).then(|| (cap - f64::from(used)).max(0.0) / rate);
+                if let Some(reach) = reach.filter(|reach| resets.is_none_or(|reset| *reach < reset))
+                {
+                    let what = if limit.is_some() { "share" } else { "cap" };
+                    part.push_str(&format!(", {what} in {}", span(reach)));
+                }
+            }
+            None => part.push_str(" (no rate yet)"),
+        }
+        if let Some(resets) = resets {
+            part.push_str(&format!(", resets in {}", span(resets)));
+        }
+        parts.push(part);
+    }
+    let mut text = format!("{}: ", leader.label());
+    text.push_str(&if parts.is_empty() {
+        "no quota reading".to_owned()
+    } else {
+        parts.join("; ")
+    });
+    match ask.session_hours {
+        Some(hours) => text.push_str(&format!("; session ~{} left.", span(hours))),
+        None => text.push_str("; session length not given."),
+    }
+    (text, rates)
+}
+
+/// At most three short lines for a delegate-or-do choice, computed without any model call: the
+/// leader's windows and burn rate, what doing the work itself would take from its 5 h and weekly
+/// windows, and what delegating takes from its own and the agent's. Facts only, no threshold:
+/// the leader decides and gives a one-line reason.
 pub fn estimate<'a>(
     setup: &Setup,
     costs: &[CostEntry],
-    delegates: impl IntoIterator<Item = (&'a str, Option<bool>)>,
+    delegates: impl IntoIterator<Item = Delegate<'a>>,
     task: &str,
+    ask: Ask,
     now: DateTime<Utc>,
 ) -> String {
+    let leader = setup.leader();
+    let (mut text, rates) = leader_line(leader, setup, ask, now);
+    let closing = if ask.reasoned {
+        ""
+    } else {
+        " Your call: weigh these and give a one-line reason."
+    };
     let room_jobs = jobs(costs, None);
     let Some(room) = typical(room_jobs.iter()) else {
-        return "Cost estimate: no finished jobs in this room yet, so no estimate; the first small delegation gives one.".into();
+        text.push_str("\nDo it: no finished jobs here yet to size the work.");
+        text.push_str(closing);
+        return text;
     };
     // The rough rate turns the jobs' median time into percent of a window, per token.
     let rough = (room.tokens > 0.0)
         .then(|| room.seconds / 60.0 * FIVE_HOUR_PERCENT_PER_MINUTE / room.tokens);
-    let leader = setup.leader();
-    let mut text = format!(
-        "Cost estimate ({} confidence: median of {} earlier job{} here, {}-{} tokens for the middle half; this task's size is not known):",
-        confidence(room.count, &room),
+    // The leader's own share per token of 5 h, and of the week through the ratio of its burn rates.
+    let own = leader.filter(|leader| !leader.free).and_then(|leader| {
+        calibrated(leader, costs, now)
+            .map(|rate| (rate, false))
+            .or(rough.map(|rate| (rate, true)))
+    });
+    let week_ratio = match (rates.get("5 h"), rates.get("Weekly")) {
+        (Some(&five), Some(&week)) if five > 0.0 => Some(week / five),
+        _ => None,
+    };
+    let cost = |amount: f64| -> String {
+        if leader.is_some_and(|leader| leader.free) {
+            return "free".into();
+        }
+        let Some((rate, rough)) = own else {
+            return "share unknown".into();
+        };
+        let five = amount * rate;
+        // Without both burn rates the week's share is not known, so it is left out.
+        let week = week_ratio.map_or_else(String::new, |ratio| {
+            format!(", week {}", percent(five * ratio))
+        });
+        format!(
+            "5h {}{week}{}",
+            percent(five),
+            if rough { " (rough)" } else { "" }
+        )
+    };
+    text.push_str(&format!(
+        "\nDo it: ~{} tok (median of {} job{} here, {}-{}) = {}.",
+        tokens(room.tokens as u64),
         room.count,
         if room.count == 1 { "" } else { "s" },
         tokens(room.low as u64),
         tokens(room.high as u64),
-    );
-    text.push_str(&format!(
-        "\nYourself: ~{} tokens, {}{}.",
-        tokens(room.tokens as u64),
-        leader.map_or_else(String::new, |leader| format!("{} ", leader.name)),
-        share(leader, room.tokens, costs, rough, now)
+        cost(room.tokens)
     ));
     let brief = task.chars().count().div_ceil(4) as u64 + REPLY_TOKENS;
-    for (agent, free_model) in delegates {
-        let own = typical(jobs(costs, Some(agent)).iter());
-        let work = own.map_or(room.tokens, |own| own.tokens);
-        let basis = match own {
-            Some(own) => format!(
-                "its median over {} job{}",
-                own.count,
-                if own.count == 1 { "" } else { "s" }
-            ),
-            None => "no jobs of its own yet, room median".into(),
-        };
+    let mut others = Vec::new();
+    for Delegate { agent, name, free } in delegates {
+        let mine = typical(jobs(costs, Some(agent)).iter());
+        let work = mine.map_or(room.tokens, |mine| mine.tokens);
         let paying = account(setup, agent);
         let same = paying.is_some_and(|paying| paying.leader);
-        let override_account = paying.zip(free_model).map(|(account, free)| Account {
+        let override_account = paying.zip(free).map(|(account, free)| Account {
             free,
             ..account.clone()
         });
         let paying = override_account.as_ref().or(paying);
-        text.push_str(&format!(
-            "\nDelegate to {agent}: ~{} tokens ({basis}), {}{} + ~{} of yours to brief and read ({}).",
+        others.push(format!(
+            "{name} ~{}{}, {}{}",
             tokens(work as u64),
-            if same { "your account, " } else { "" },
-            share(paying, work, costs, rough, now),
-            tokens(brief),
-            share(leader, brief as f64, costs, rough, now)
+            if mine.is_none() { " (room median)" } else { "" },
+            if same { "your account: " } else { "" },
+            if same {
+                cost(work)
+            } else {
+                share(paying, work, costs, rough, now)
+            },
         ));
     }
+    if !others.is_empty() {
+        text.push_str(&format!(
+            "\nDelegate: ~{} of yours ({}); {}.",
+            tokens(brief),
+            cost(brief as f64),
+            others.join("; ")
+        ));
+    }
+    text.push_str(closing);
     text
 }
 
@@ -327,6 +474,7 @@ mod tests {
         Setup {
             accounts,
             leader_adapter: Some("claude".into()),
+            ..Setup::default()
         }
     }
 
@@ -374,11 +522,56 @@ mod tests {
         assert!(text.contains("5% left under the share"), "{text}");
     }
 
+    fn delegate(agent: &str) -> Delegate<'_> {
+        Delegate {
+            agent,
+            name: agent,
+            free: None,
+        }
+    }
+
+    fn sample(window: &str, used: f32, ago: i64, reset_in: TimeDelta) -> crate::burn::Sample {
+        crate::burn::Sample {
+            at: now() - TimeDelta::minutes(ago),
+            window: window.into(),
+            used,
+            resets_at: Some(now() + reset_in),
+        }
+    }
+
+    /// The leader on claude2: 5 h at 40% after 28% an hour ago, the week at 21% after 20%.
+    fn leader_setup(others: Vec<Account>) -> Setup {
+        let mut leader = account("claude2", Some(40.0), true);
+        leader.quota.windows.push(Window {
+            name: "Weekly".into(),
+            used: Reading::Exact(21.0),
+            resets_at: Some(now() + TimeDelta::days(4)),
+            read_at: Some(now()),
+            credits: None,
+        });
+        let mut setup = setup(std::iter::once(leader).chain(others).collect());
+        setup.leader_readings = vec![
+            sample("5 h", 28.0, 60, TimeDelta::hours(3)),
+            sample("Weekly", 20.0, 60, TimeDelta::days(4)),
+        ];
+        setup
+    }
+
     #[test]
-    fn without_history_it_says_so_in_one_line() {
-        let text = estimate(&setup(vec![]), &[], [("codex", None)], "task", now());
-        assert_eq!(text.lines().count(), 1);
+    fn without_history_it_gives_the_leader_line_and_says_so() {
+        let text = estimate(
+            &leader_setup(vec![]),
+            &[],
+            [delegate("codex")],
+            "task",
+            Ask::default(),
+            now(),
+        );
+        assert_eq!(text.lines().count(), 2, "{text}");
         assert!(text.contains("no finished jobs"), "{text}");
+        assert!(text.ends_with("give a one-line reason."), "{text}");
+        let text = estimate(&setup(vec![]), &[], [], "t", Ask::default(), now());
+        assert!(text.starts_with("Your account is unknown."), "{text}");
     }
 
     #[test]
@@ -391,85 +584,90 @@ mod tests {
         ];
         let mut opencode = account("opencode", None, false);
         opencode.free = true;
-        let setup = setup(vec![
-            account("claude", Some(40.0), true),
-            account("codex", Some(10.0), false),
-            opencode,
-        ]);
+        let setup = leader_setup(vec![account("codex", Some(10.0), false), opencode]);
         let text = estimate(
             &setup,
             &costs,
-            [("codex", None), ("opencode", None)],
+            [delegate("codex"), delegate("opencode")],
             &"x".repeat(4_000),
+            Ask {
+                session_hours: Some(4.0),
+                reasoned: false,
+            },
             now(),
         );
-        assert_eq!(text.lines().count(), 4, "{text}");
+        assert_eq!(text.lines().count(), 3, "{text}");
+        // 12 points an hour on 5 h: 60% left lasts 5 h, past the reset in 3 h, so no cap time.
         assert!(
-            text.contains("very low confidence: median of 3 earlier jobs"),
+            text.starts_with(
+                "claude2 (leader): 5h 40% +12%/h, resets in 3.0 h; week 21% +1.0%/h, cap in 3 d, resets in 4 d; session ~4.0 h left."
+            ),
             "{text}"
         );
-        // Room median 240k tokens over 10 min: rough rate 10% per 240k for the uncalibrated leader.
+        // Room median 240k tokens over 10 min: rough rate 10% of 5 h per 240k for the leader,
+        // and the week burns 1/12 of what 5 h does.
         assert!(
-            text.contains("Yourself: ~240k tokens, claude ~10% of 5h, 60% left, rough rate."),
+            text.contains(
+                "\nDo it: ~240k tok (median of 3 jobs here, 170k-270k) = 5h ~10%, week <1% (rough)."
+            ),
             "{text}"
         );
         // codex: median of its own 2 jobs is 170k, at 24k per percent.
         assert!(
-            text.contains("Delegate to codex: ~170k tokens (its median over 2 jobs), ~7% of 5h, 90% left + ~3k of yours"),
+            text.contains("\nDelegate: ~3k of yours (5h <1%, week <1% (rough)); codex ~170k, ~7% of 5h, 90% left; opencode ~300k, free."),
             "{text}"
         );
-        assert!(
-            text.contains("Delegate to opencode: ~300k tokens (its median over 1 job), free"),
-            "{text}"
-        );
-        assert!(
-            text.contains("of yours to brief and read (<1% of 5h"),
-            "{text}"
-        );
+        assert!(text.ends_with("give a one-line reason."), "{text}");
+        // Under 150 tokens with the leader's own reason and guess (about four characters a token).
+        assert!(text.len() / 4 + 30 < 150, "{} chars: {text}", text.len());
     }
 
     #[test]
-    fn confidence_grows_only_with_many_similar_jobs() {
-        let similar: Vec<_> = (0..20)
-            .map(|index| {
-                entry(
-                    "codex",
-                    &index.to_string(),
-                    100_000 + index * 2_000,
-                    60.0,
-                    10,
-                )
-            })
-            .collect();
-        let text = estimate(&setup(vec![]), &similar, [], "t", now());
-        assert!(
-            text.starts_with("Cost estimate (medium confidence"),
-            "{text}"
+    fn shows_when_the_cap_comes_before_the_reset_and_drops_the_request_once_reasoned() {
+        let mut setup = leader_setup(vec![]);
+        // 5 h rose from 28% to 70% in an hour: 42 points an hour, the cap in about 43 minutes.
+        setup.accounts[0].quota.windows[0].used = Reading::Exact(70.0);
+        let costs = vec![entry("codex", "a", 100_000, 60.0, 10)];
+        let text = estimate(
+            &setup,
+            &costs,
+            [],
+            "t",
+            Ask {
+                session_hours: None,
+                reasoned: true,
+            },
+            now(),
         );
         assert!(
-            text.contains("Yourself: ~119k tokens, account unknown."),
+            text.contains("5h 70% +42%/h, cap in 43 min, resets in 3.0 h"),
             "{text}"
         );
-        let spread: Vec<_> = (0..20_u64)
-            .map(|index| {
-                entry(
-                    "codex",
-                    &index.to_string(),
-                    10_000 * (index + 1).pow(2),
-                    60.0,
-                    10,
-                )
-            })
-            .collect();
-        let text = estimate(&setup(vec![]), &spread, [], "t", now());
-        assert!(text.starts_with("Cost estimate (low confidence"), "{text}");
+        assert!(text.contains("session length not given."), "{text}");
+        assert!(!text.contains("one-line reason"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
     }
 
     #[test]
-    fn delegating_to_an_agent_on_the_leaders_account_says_so() {
-        let costs = vec![entry("claude", "a", 100_000, 60.0, 10)];
-        let setup = setup(vec![account("claude", Some(30.0), true)]);
-        let text = estimate(&setup, &costs, [("claude", None)], "t", now());
-        assert!(text.contains("Delegate to claude: ~100k tokens (its median over 1 job), your account, ~30% of 5h, 70% left + ~2k"), "{text}");
+    fn delegating_to_an_agent_on_the_leaders_account_says_so_by_its_name() {
+        let costs = vec![entry("claude2", "a", 100_000, 60.0, 10)];
+        let setup = leader_setup(vec![]);
+        let text = estimate(
+            &setup,
+            &costs,
+            [Delegate {
+                agent: "claude2",
+                name: "work",
+                free: None,
+            }],
+            "t",
+            Ask::default(),
+            now(),
+        );
+        // The leader's 40% against the 100k its account logged in this window: 0.4% per 1k.
+        assert!(
+            text.contains("; work ~100k, your account: 5h ~40%, week ~3%."),
+            "{text}"
+        );
     }
 }

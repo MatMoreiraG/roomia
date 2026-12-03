@@ -106,6 +106,8 @@ pub struct Setup {
     pub accounts: Vec<Account>,
     /// The leader's adapter, when known; used for the advice on how to get a reading.
     pub leader_adapter: Option<String>,
+    /// Earlier readings of the leader's own windows, for its burn rate (`crate::burn`).
+    pub leader_readings: Vec<crate::burn::Sample>,
 }
 
 impl Setup {
@@ -662,6 +664,7 @@ mod tests {
         Setup {
             accounts,
             leader_adapter: Some("claude".into()),
+            ..Setup::default()
         }
     }
 
@@ -817,6 +820,7 @@ mod tests {
         let blind = Setup {
             accounts: vec![account("claude", vec![], true)],
             leader_adapter: Some("claude".into()),
+            ..Setup::default()
         };
         let text = briefing(&blind, &assess(&blind, &rules, now()), &rules, now());
         assert!(text.contains("posture unknown"));
