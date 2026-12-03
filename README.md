@@ -1,34 +1,66 @@
 # roomia
 
-A shared room for the AI coding CLIs you already use. One of them leads, the others take jobs, and everything
-they say and produce lands in plain files that any of them can read.
+Your subscriptions, working together.
 
-roomia does not call model APIs. It drives the CLIs (`claude`, `codex`, `agy`, `opencode`, `copilot`, a local llama.cpp
-model) the way you would from a terminal, keeps one room of notes and results between them, and keeps track of
-what each call cost and how much quota is left. It runs as a command line tool and as an MCP server, so you can
-use it from a terminal, from a leader CLI, or both.
+roomia lets the AI coding CLIs you already pay for work on your project at the same time. You talk to one
+leader, say Claude Code. It hands jobs to the other agents you have (Codex, Gemini through agy, Copilot,
+OpenCode's free models, a local llama.cpp model), several at once, each in its own copy of the project. The
+results come back to the leader, which checks them and tells you what happened. It is for people who have
+more than one of these tools and are tired of using them one at a time.
+
+The name is room + IA (Portuguese for AI).
 
 Status: early. The core works on Linux. The desktop app is only a prototype in `spikes/gpui-term`.
 
+## Before and after
+
+Without roomia: you work in one agent until its 5-hour window runs out. Then you open another terminal with
+another agent, ask it to re-read the project, find where you stopped and carry on. One agent after the other,
+while the windows of the others sit idle. If you want two of them working at once, you split folders, decide
+who does what and merge by hand.
+
+With roomia: you talk to one leader. It gives the tests to Codex, the docs to a free model and a review to
+Copilot, up to four jobs at once, while it keeps working itself. Each agent uses its own subscription's window,
+so the work runs in parallel instead of in a queue. The windows you already pay for get used instead of
+waiting, and you keep one conversation instead of five terminals.
+
+Limits are respected, not dodged. roomia shows each agent's quota, and you decide how much of each window it
+may spend.
+
 ## What it does
 
+- Parallel jobs. A call can run in the background in one of the room's chairs (four by default). The leader
+  starts several and keeps going; `roomia job wait ID` blocks on one. Each job has an idle timeout and a hard
+  cap per agent, and a job that times out keeps its session so you can resume it.
+- Isolated copies. With `worktrees = true` under `[workspace]` in `room.toml` (or `--worktree` per call), a
+  writing job gets its own Git worktree and object store. When it finishes, roomia checks the job did not
+  tamper with Git, commits its changes and merges them into your branch under the workspace lock. A merge
+  that does not apply cleanly keeps the job's worktree. Without worktrees, calls lock the shared checkout:
+  senior roles share the lock by default, other roles take it exclusively, and shared calls can report
+  overlapping changes.
+- One leader. roomia runs as an MCP server (`roomia mcp`) with concurrent tool calls, so status and quota
+  queries answer while a delegation runs. `roomia lead ACCOUNT` starts a leader attached to the room, and
+  `roomia statusline` shows running jobs in Claude Code's status line.
+- Visible limits. Codex and Claude read quota from their logs and rate-limit events. agy shows its weekly quota
+  remaining and estimates it between readings. Copilot reads its premium credits, or keeps a ledger when it
+  cannot. OpenCode tracks free-tier cooldowns and estimates usage from local stats. `roomia quota` shows one
+  reading per account; `roomia cost` prints tokens per call, job or agent. Per-window limits are being built:
+  for each account you set an `ask` level, where roomia asks you before spending more, and a `cap` it never
+  crosses. A call that would pass the cap is refused or stopped.
+- A room of plain files: minutes, a board, deliverables, a backlog, a cost log and the session ids. Every agent,
+  including a new leader, starts by reading it.
 - Headless calls to each agent, with a fresh session per call by default and `--continue` to resume one.
-- A room of files: minutes, a board, deliverables, a backlog, a cost log and the session ids. Switching leaders
-  means the new one reads the room.
-- Jobs: a call can run in the background, with an idle timeout and a hard cap per agent. `roomia job wait ID`
-  blocks on one. A job that times out keeps its session, so you can resume it.
-- Codex and Claude read quota from their logs and rate-limit events. agy shows its weekly quota remaining and
-  estimates it between readings. OpenCode tracks free-tier cooldowns and estimates usage from local stats.
-  `roomia cost` prints tokens per call, job or agent.
-- `roomia route` and `call auto` use task tier and skip agents near or at a known limit. Weights in
-  `routing.toml` set the order, with quota headroom breaking ties. If OpenCode refuses a call before work starts
-  because of its free limit, automatic calls try the next eligible agent.
 - Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a
   bubblewrap sandbox. See "Safety" below for what each layer does and does not do.
-- Extra accounts of the same service, so a second Claude or Codex subscription can be a separate agent.
 - A background worker that feeds approved backlog tasks to the local model while power and temperature allow.
-- An MCP server (`roomia mcp`) with concurrent tool calls, so status and quota queries answer while a delegation
-  runs, plus a status line for Claude Code (`roomia statusline`).
+- Picking the agent for a task. `roomia route` and `call auto` choose by task tier, with weights in
+  `routing.toml` setting the order and quota headroom breaking ties. Agents near or at a known limit are not
+  picked. If OpenCode refuses a call before work starts because of its free limit, an automatic call goes to
+  the next eligible agent.
+
+roomia does not call model APIs and never handles your credentials. It drives the official CLIs (`claude`,
+`codex`, `agy`, `opencode`, `copilot`, a local llama.cpp model) the way you would from a terminal, with your own
+login.
 
 ## Try it
 
@@ -53,8 +85,9 @@ target/release/roomia --room ./room backlog add "summarize today's minutes" --ag
 ```
 
 `--room` defaults to `./room`, or the nearest `.roomia` above the current folder; `roomia init` without
-`--room` creates `./.roomia` for the current folder. To use roomia from a leader CLI, register `roomia mcp --room <path>` as an MCP
-server there. `crates/NOTES.md` has the setup for each CLI and the details of every adapter.
+`--room` creates `./.roomia` for the current folder. To use roomia from a leader CLI, register
+`roomia mcp --room <path>` as an MCP server there. `crates/NOTES.md` has the setup for each CLI and the details
+of every adapter.
 
 ## The room
 
@@ -73,15 +106,16 @@ room/
 ```
 
 Workers don't listen in real time. Before a task they read the minutes and the board, do the work and leave the
-result in `deliverables/`. The leader reads it and moves on. Since the state lives in the room and not in the
-leader's head, you can change leaders when one runs out of quota.
+result in `deliverables/`. The leader reads it and moves on. The state lives in the room and not in the leader's
+head, so you can also change leaders and the new one picks up from the files.
 
 Calls keep context cheap: a short prompt that points at the notes, bounded status replies, an optional
 `max_context` with `on_max_context`, and per-call usage in `roomia cost`.
 
-Headless jobs take the lowest free chair. Rooms have four chairs by default. Set `chairs` under `[room]`
-in `room.toml` to change capacity, or under an agent such as `[local]` in `routing.toml` to cap that
-agent. A call waits in the queue if the room is full or its agent is busy.
+Headless jobs take the lowest free chair. Set `chairs` under `[room]` in `room.toml` to change capacity, or
+under an agent such as `[local]` in `routing.toml` to cap that agent. A `[chairs]` table in
+`~/.config/roomia/config.toml` caps an agent across all rooms. A call waits in the queue if the room is full or
+its agent is busy.
 
 `roomia jobs` lists chairs and queued jobs. Use `roomia job 3` for the running call in chair 3,
 `roomia job 3F` for its latest finished call, or `roomia job 3X` for a failure or cancellation.
@@ -90,35 +124,8 @@ scripts the job ID and the chair number. The status line shows the agent's icon 
 or `Q` for a queued call; a failed call shows its run time and how long ago it failed, as in `41s (5s)`.
 Jobs of another room carry its project name, as in `claude-chat#1`.
 
-Headless calls lock the workspace across rooms. Senior roles share the lock by default, other roles take it
-exclusively, and shared calls can report overlapping changes. `roomia open` prints a command to resume a session
-by hand as the leader, outside the locks and the role controls.
-
-## Extra accounts
-
-`roomia account add claude` makes a second Claude agent (`claude2`). It creates a private config directory
-(mode 0700), asks how to sign in (the CLI's own browser login, an API key, or for Claude only a subscription token from
-`claude setup-token`; codex uses login or key) and registers the name. Then `roomia call claude2 "task"` runs on that account. `codex` works the same
-way. Run the command from an initialized room to add the instance to its `routing.toml`. Use
-`roomia account link claude2` to make that login available in another room.
-
-Only the child process sees the account: roomia sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` and, for a token or
-key, the matching variable, and removes variables it inherited that could pick the wrong account. A token or key
-is typed hidden and kept in a 0600 file inside the account directory. It never goes into `accounts.json`, job
-records or logs. roomia does not read the CLIs' own credential files and refuses `~/.claude` and `~/.codex` as
-account directories. New Claude accounts start with a permission profile for headless work (edit, build and test
-tools, local git; no sudo, no push). It denies `curl` and `wget`, but `npm`, `python3` and `cargo` can still
-reach the network, so it is not a network block.
-
-Instances have their own job records, session histories and routing settings. An instance table such as
-`[claude-review]` with `adapter = "claude"` and its own model or role shares the default Claude account.
-Add a separate `config_dir` for a separate login. `roomia quota` shows one reading per account and lists
-the agents that share it. Automatic routing can pick any eligible instance. By default, a retry skips
-other instances of the same service. Setting `failover = true` under `[accounts]` in `room.toml` enables
-those retries and displays a warning about provider terms.
-
-Use accounts you own. Only one agy instance is allowed: Google's Antigravity terms prohibit pooling
-entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.
+`roomia open` prints a command to resume a session by hand as the leader, outside the locks and the role
+controls.
 
 Use `roomia agents --manual [agent]` or the MCP `agent_manual` tool to read the bundled cards. Instances
 inherit their adapter's card. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md`
@@ -173,6 +180,34 @@ for an approved file in a trusted workspace, with the worker's own permissions.
 This is a guard against mistakes and prompt injection from a model, not a security boundary against a hostile
 program running as you.
 
+## More than one account
+
+If you have more than one account of a service yourself, say a work and a personal Claude login, roomia can
+run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory
+(mode 0700), asks how to sign in (the CLI's own browser login, an API key, or for Claude only a subscription
+token from `claude setup-token`; codex uses login or key) and registers the name. Then
+`roomia call claude2 "task"` runs on that account. `codex` works the same way. Run the command from an
+initialized room to add the instance to its `routing.toml`. Use `roomia account link claude2` to make that
+login available in another room.
+
+Only the child process sees the account: roomia sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` and, for a token or
+key, the matching variable, and removes variables it inherited that could pick the wrong account. A token or key
+is typed hidden and kept in a 0600 file inside the account directory. It never goes into `accounts.json`, job
+records or logs. roomia does not read the CLIs' own credential files and refuses `~/.claude` and `~/.codex` as
+account directories. New Claude accounts start with a permission profile for headless work (edit, build and test
+tools, local git; no sudo, no push). It denies `curl` and `wget`, but `npm`, `python3` and `cargo` can still
+reach the network, so it is not a network block.
+
+Instances have their own job records, session histories and routing settings. An instance table such as
+`[claude-review]` with `adapter = "claude"` and its own model or role shares the default Claude account.
+Add a separate `config_dir` for a separate login. `roomia quota` lists the agents that share each account.
+By default, a retry never moves to another account of the same service. Setting `failover = true` under
+`[accounts]` in `room.toml` allows it and displays a warning about provider terms.
+
+Use only accounts you own, and read your provider's terms. Only one agy instance is allowed: Google's
+Antigravity terms prohibit pooling entitlements and its staff say orchestrating several Pro accounts is a
+violation that can suspend the accounts.
+
 ## Benchmarks
 
 `bench/` has a small suite that compares agents on tasks with a hidden check. The results are narrow: tasks were
@@ -182,7 +217,7 @@ vague specs, long sessions or how much a bigger plan is worth. Results are in `b
 
 ## Plans
 
-- Usage limits (for example, use at most half of an account's weekly window).
+- Finish the `ask` and `cap` limits per account and window.
 - The GPUI app: the leader's terminal, the other agents a click away, a live output panel.
 - Windows once Linux is solid.
 
