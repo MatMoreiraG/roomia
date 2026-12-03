@@ -129,15 +129,28 @@ fn sandbox_command(
         wrapper.arg("--tmpfs").arg(home).env("HOME", home);
     }
 
-    if let Some(isolated) = isolated {
+    if isolated.is_some() {
         let state = crate::state::base()?;
         valid_mount(&state)?;
         wrapper.arg("--ro-bind").arg(&state).arg(&state);
-        valid_mount(&isolated.common_git)?;
-        wrapper
-            .arg("--ro-bind")
-            .arg(&isolated.common_git)
-            .arg(&isolated.common_git);
+    }
+    for dir in dirs {
+        if private.as_ref().is_some_and(|home| home.starts_with(dir)) {
+            continue;
+        }
+        valid_mount(dir)?;
+        wrapper.arg(mount(dir)).arg(dir).arg(dir);
+    }
+    if let Some(isolated) = isolated {
+        // A room bind at the checkout root can hide earlier mounts beneath it.
+        for dir in [
+            &isolated.shared_git,
+            &isolated.shared_objects,
+            &isolated.common_git,
+        ] {
+            valid_mount(dir)?;
+            wrapper.arg("--ro-bind").arg(dir).arg(dir);
+        }
         if policy
             .role
             .is_some_and(|role| role.capabilities.can.contains(&Action::Commit))
@@ -146,14 +159,12 @@ fn sandbox_command(
                 valid_mount(dir)?;
                 wrapper.arg("--bind").arg(dir).arg(dir);
             }
+            valid_mount(&isolated.objects_info)?;
+            wrapper
+                .arg("--ro-bind")
+                .arg(&isolated.objects_info)
+                .arg(&isolated.objects_info);
         }
-    }
-    for dir in dirs {
-        if private.as_ref().is_some_and(|home| home.starts_with(dir)) {
-            continue;
-        }
-        valid_mount(dir)?;
-        wrapper.arg(mount(dir)).arg(dir).arg(dir);
     }
     let mut hidden = Default::default();
     if home.mode == SandboxHome::HideSecrets {
@@ -179,7 +190,13 @@ fn sandbox_command(
                     && !dir.starts_with(room)
                     && !dir.starts_with(workspace)
                     && isolated.is_none_or(|isolated| {
-                        !dir.starts_with(&isolated.project) && !isolated.project.starts_with(dir)
+                        [
+                            &isolated.project,
+                            &isolated.shared_git,
+                            &isolated.shared_objects,
+                        ]
+                        .into_iter()
+                        .all(|path| !dir.starts_with(path) && !path.starts_with(dir))
                     }),
                 "provider state overlaps roomia state or the project: {}",
                 dir.display()
@@ -329,6 +346,121 @@ pub fn install_worker_shutdown() -> Result<()> {
 mod tests {
     use super::*;
     use crate::adapter::spawn;
+
+    #[test]
+    fn checkout_root_room_keeps_the_private_git_mounts() -> Result<()> {
+        use crate::{roles, room::Room, route::Settings, workspace::Worktree};
+
+        let fixture = tempfile::tempdir()?;
+        let project = fixture.path().join("project");
+        let room = Room::init(&project)?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output = crate::test_git(room.path()).args(args).output()?;
+            assert!(output.status.success(), "{:?}", output.stderr);
+        }
+        let worktree = Worktree::create(&room, "mounts")?;
+        let settings = Settings::load(room.path())?;
+        let policy = roles::Policy::load(&room)?;
+        let mut role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("senior"),
+            |_| Ok(None),
+        )?;
+        assert!(role.capabilities.can.contains(&Action::Commit));
+        role.protection.use_worktree(&worktree);
+        let wrapper = sandbox_command(
+            room.path(),
+            &worktree.path,
+            SandboxPolicy {
+                routing: &room.path().join("routing.toml"),
+                role: Some(&role),
+                hooks: None,
+                native: true,
+            },
+            HomeMounts {
+                home: fixture.path(),
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
+            &[],
+        )?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        let mount_position = |kind, path: &Path| {
+            args.windows(3)
+                .position(|entry| {
+                    entry
+                        == [
+                            std::ffi::OsStr::new(kind),
+                            path.as_os_str(),
+                            path.as_os_str(),
+                        ]
+                })
+                .unwrap_or_else(|| panic!("missing {kind} {}", path.display()))
+        };
+        let mounts = worktree.mounts();
+        let room_bind = mount_position("--ro-bind", room.path());
+        let shared = mount_position("--ro-bind", &mounts.shared_objects);
+        let private = mount_position("--ro-bind", &mounts.common_git);
+        assert!(room_bind < shared && room_bind < private);
+        for dir in &mounts.writable_git {
+            assert!(private < mount_position("--bind", dir));
+            assert!(!dir.starts_with(&mounts.shared_git));
+        }
+        assert!(
+            mount_position("--bind", &mounts.common_git.join("objects"))
+                < mount_position("--ro-bind", &mounts.objects_info)
+        );
+
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
+            let mut shell = Command::new("/bin/sh");
+            shell
+                .args([
+                    "-eu",
+                    "-c",
+                    r#"
+                test -w "$(/usr/bin/git rev-parse --absolute-git-dir)"
+                test -w "$2/objects"
+                test ! -w "$2/objects/info/alternates"
+                test ! -w "$1"
+                /usr/bin/git -c user.name=Fixture -c user.email=fixture@example.invalid \
+                    commit --allow-empty -m 'sandbox commit'
+            "#,
+                    "sh",
+                ])
+                .arg(&mounts.shared_objects)
+                .arg(&mounts.common_git)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            spawn(wrap(wrapper, shell), Duration::from_secs(5), |_| Ok(()))?
+                .ensure_success("checkout-root room Git mounts")?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn builds_bwrap_arguments() -> Result<()> {
