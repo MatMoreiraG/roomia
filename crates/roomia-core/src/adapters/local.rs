@@ -274,16 +274,18 @@ mod tests {
     fn checks_control_command_and_reports_unavailable_power() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let ctl = dir.path().join("fake-ctl");
+        let workspace = room.workspace();
+        // Execute the existing shell so parallel forks cannot keep a new executable open for writing.
+        fs::write(workspace.join("ok"), "[ -f available ]\n")?;
+        let available = workspace.join("available");
+        fs::write(&available, "")?;
         let local = Local(Config {
-            local_ctl: ctl.clone(),
+            local_ctl: "/bin/sh".into(),
             ..Config::default()
         });
-        fs::write(&ctl, "#!/bin/sh\n[ \"$1\" = ok ]\n")?;
-        fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700))?;
         assert!(local.available(&room));
         assert!(local.status(&room)?.ready);
-        fs::write(&ctl, "#!/bin/sh\nexit 1\n")?;
+        fs::remove_file(available)?;
         assert!(!local.available(&room));
         assert!(!local.status(&room)?.ready);
         assert_eq!(
