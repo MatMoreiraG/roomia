@@ -52,7 +52,8 @@ target/release/roomia --room ./room call auto "write unit tests for parse_header
 target/release/roomia --room ./room backlog add "summarize today's minutes" --agent local --repeat
 ```
 
-`--room` defaults to `./room`. To use roomia from a leader CLI, register `roomia mcp --room <path>` as an MCP
+`--room` defaults to `./room`, or the nearest `.roomia` above the current folder; `roomia init` without
+`--room` creates `./.roomia` for the current folder. To use roomia from a leader CLI, register `roomia mcp --room <path>` as an MCP
 server there. `crates/NOTES.md` has the setup for each CLI and the details of every adapter.
 
 ## The room
@@ -85,8 +86,9 @@ agent. A call waits in the queue if the room is full or its agent is busy.
 `roomia jobs` lists chairs and queued jobs. Use `roomia job 3` for the running call in chair 3,
 `roomia job 3F` for its latest finished call, or `roomia job 3X` for a failure or cancellation.
 When the chair fills again, use the job ID to retrieve the earlier result. `roomia jobs --json` gives
-scripts the job ID and the chair number. The status line shows the agent's icon with `3`, `3F`, `3X`,
-or `Q` for a queued call.
+scripts the job ID and the chair number. The status line shows the agent's icon with `#3`, `#3F`, `#3X`,
+or `Q` for a queued call; a failed call shows its run time and how long ago it failed, as in `41s (5s)`.
+Jobs of another room carry its project name, as in `claude-chat#1`.
 
 Headless calls lock the workspace across rooms. Senior roles share the lock by default, other roles take it
 exclusively, and shared calls can report overlapping changes. `roomia open` prints a command to resume a session
