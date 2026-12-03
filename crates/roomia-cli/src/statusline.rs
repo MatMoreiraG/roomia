@@ -296,7 +296,7 @@ fn render(
         let settings = room.settings.as_ref().unwrap_or(settings);
         entries.extend(room.jobs.iter().map(|job| {
             let color = match job.status {
-                Status::Queued => 243,
+                Status::Queued | Status::Waiting => 243,
                 Status::Running | Status::Handoff => {
                     if overdue(job, limit_for(job, &medians, &estimates), now) {
                         214
@@ -318,9 +318,13 @@ fn render(
                     )
                 })
                 .map(|finished| (now - finished).num_seconds().max(0));
-            let duration = match failed_for {
-                Some(since) => format!("{} ({})", seconds(job.elapsed(now)), seconds(since)),
-                None => seconds(job.elapsed(now)),
+            let duration = match (job.status, failed_for) {
+                (Status::Waiting, _) => job.waiting_on.as_ref().map_or_else(
+                    || "waiting".into(),
+                    |holder| format!("waiting for {holder}"),
+                ),
+                (_, Some(since)) => format!("{} ({})", seconds(job.elapsed(now)), seconds(since)),
+                _ => seconds(job.elapsed(now)),
             };
             let role = job
                 .role

@@ -484,6 +484,7 @@ pub(crate) fn call(
             |turn| turn.result(adapter, &config),
         );
     };
+    jobs.attempt(&job, adapter, &config)?;
     let lock = OpenOptions::new()
         .write(true)
         .create(true)
@@ -491,8 +492,20 @@ pub(crate) fn call(
         .open(room.path().join(format!(".{agent}.lock")))?;
     workspace::acquire(&lock, Access::Exclusive)?;
     let _lock = crate::state::UnlockOnDrop(lock);
-    let access = settings.role_access(agent, &policy, &role_policy, &role);
-    let workspace = Workspace::lock(room, access)?;
+    let capabilities = &role.capabilities;
+    // Adapters enforce the resolved scope. Even deliverables-only roles can write to
+    // workspace/deliverables, which other writers can also edit.
+    let writes_workspace = capabilities.scope() != roles::EditScope::ReadOnly
+        || capabilities.can.contains(&roles::Action::Commit);
+    let workspace = writes_workspace
+        .then(|| {
+            let access = settings.role_access(agent, &policy, &role_policy, &role);
+            Workspace::lock_for_job(room, access, &jobs, &job)
+        })
+        .transpose()?;
+    if workspace.is_none() {
+        jobs.start_workspace_run(&job)?;
+    }
     anyhow::ensure!(
         configured == revision()? && role.trusted == crate::trust::is_trusted(room)?,
         "room settings or trust changed while waiting for the workspace; retry the call"
@@ -622,15 +635,20 @@ pub(crate) fn call(
     } else {
         prompt
     };
-    Jobs::new(room).attempt(&job, adapter, &config)?;
-    let before = Audit::capture(&role.protection)?;
-    let workspace = workspace.start(room, &job)?;
+    let before = workspace
+        .as_ref()
+        .map(|_| Audit::capture(&role.protection))
+        .transpose()?;
+    let workspace_call = workspace
+        .as_ref()
+        .map(|workspace| workspace.start(room, &job))
+        .transpose()?;
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
     let started_at = SystemTime::now();
     session.save_to = Some((Jobs::new(room), job.clone()));
     let mut result = {
-        let _watch = activity::watch_room(room);
+        let _watch = writes_workspace.then(|| activity::watch_room(room));
         // Claude and Codex readings move while the job runs (stream events, rollouts); agy's
         // only move on a probe, so watching it would not see the share being crossed.
         let _share = (!limits.is_empty() && matches!(adapter, "claude" | "codex")).then(|| {
@@ -650,7 +668,10 @@ pub(crate) fn call(
     {
         jobs.record_limit_hit(&job)?;
     }
-    let report = workspace.finish();
+    let report = workspace_call.map_or_else(
+        || Ok(workspace::Report::read_only()),
+        workspace::Call::finish,
+    );
     if let Ok(turn) = &mut result {
         jobs.save_reply(&job, &turn.text)?;
         if let Ok(report) = &report {
@@ -664,21 +685,28 @@ pub(crate) fn call(
         }
     }
     let report = report?;
-    let after = Audit::capture(&role.protection)?;
-    let mut violation = before.violation(&after, &role, &report);
+    let mut violation = if let Some(before) = before {
+        before.violation(&Audit::capture(&role.protection)?, &role, &report)
+    } else {
+        None
+    };
     if let Some(warning) = &report.warning
         && let Err(error) = result
     {
         result = Err(error.context(warning.clone()));
     }
-    let left_behind = || activity::failure_note(room, report.changes.as_deref(), started_at);
+    let left_behind = || {
+        writes_workspace
+            .then(|| activity::failure_note(room, report.changes.as_deref(), started_at))
+            .flatten()
+    };
     // Any failure can leave work on disk: a timeout, a stop at the quota share, or the CLI
     // dying on the provider's 429 halfway through.
-    if result.is_err()
-        && let Some(note) = left_behind()
+    let failure_note = result.is_err().then(left_behind).flatten();
+    if let Some(note) = &failure_note
         && let Err(error) = result
     {
-        result = Err(error.context(note));
+        result = Err(error.context(note.clone()));
     }
     let cancelled = if jobs::cancellable() {
         jobs::check_cancelled()
@@ -805,8 +833,10 @@ pub(crate) fn call(
                 } else {
                     !cli.succeeded && (!cli.spawned || !cli.replied || refused)
                 };
-            cli.retry_safe =
-                report.unchanged && can_retry && !error.is::<crate::share_watch::ShareReached>();
+            cli.retry_safe = report.unchanged
+                && failure_note.is_none()
+                && can_retry
+                && !error.is::<crate::share_watch::ShareReached>();
         });
     }
     result

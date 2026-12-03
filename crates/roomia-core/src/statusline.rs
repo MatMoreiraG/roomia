@@ -271,6 +271,9 @@ pub fn limit_for(job: &JobSummary, medians: &Medians, estimates: &Estimates) -> 
 }
 
 pub fn overdue(job: &JobSummary, limit: Option<Limit>, now: DateTime<Utc>) -> bool {
+    if job.status == Status::Waiting {
+        return false;
+    }
     let elapsed = (now - job.started).num_milliseconds() as f64 / 1000.0;
     if let Some(limit) = limit {
         elapsed > limit.margin_s
@@ -428,6 +431,7 @@ mod tests {
             vacated_chairs: Default::default(),
             agent: "codex".into(),
             status,
+            waiting_on: None,
             started: at(started),
             finished: finished.map(at),
             seen_at: None,

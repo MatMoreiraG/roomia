@@ -173,7 +173,16 @@ line displays the role inline.
 
 ## Workspace locks
 
-Headless calls use one lock per canonical workspace under `$XDG_STATE_HOME/roomia/workspaces/` (default `~/.local/state/roomia/workspaces/`). Senior roles use `shared` by default and other roles use `exclusive`. Override this per agent with `workspace = "shared"` or `"exclusive"` in `routing.toml`, or change the room defaults under `[workspace]` with `default_junior` and `default_senior`. For a separate project, use `path = "/absolute/project"` inside the table. The original top-level `workspace = "/absolute/project"` still works for rooms without the table.
+Headless calls with edit or commit permissions use one lock per canonical workspace under `$XDG_STATE_HOME/roomia/workspaces/` (default `~/.local/state/roomia/workspaces/`). Senior roles use `shared` by default and other roles use `exclusive`. Override this per agent with `workspace = "shared"` or `"exclusive"` in `routing.toml`, or change the room defaults under `[workspace]` with `default_junior` and `default_senior`. For a separate project, use `path = "/absolute/project"` inside the table. The original top-level `workspace = "/absolute/project"` still works for rooms without the table.
+
+The resolved edit scope and commit permission determine whether a call needs the lock.
+Deliverables-only roles, including the default local intern, use the configured lock because
+workspace writers can edit the same `deliverables/` directory. Read-only calls without commit
+permission skip the workspace lock, change attribution, and file audit. They still use their
+agent's session lock. A failing reader does not list a concurrent writer's files.
+A job waiting for a workspace lock keeps its chair. `job_status`, `room_status`, and `roomia jobs`
+show `waiting` with the agent and chair holding the lock, including every holder when the lock
+is shared. Waiting time is excluded from runtime, estimate overruns, and call timeouts.
 
 Shared calls use snapshots at call boundaries. Roomia credits net changes observed while a call was the only active writer. When several calls could have produced a change, a warning names the paths and other jobs. Roomia keeps the last good snapshot if a later capture fails and accounts for jobs that ended during the gap. Background jobs can be cancelled while waiting. `roomia open` prints a command for an interactive session, which runs outside the locks.
 
