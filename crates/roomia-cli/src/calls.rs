@@ -32,6 +32,42 @@ fn token_cap_note(room: &Room, attempt: &Attempt) -> Option<String> {
     small_cap_note(role, cap)
 }
 
+/// The job just started shares its agent with a running one while other installed agents hold no
+/// chair: the leader should see that before it queues more work behind the busy one.
+fn busy_agent_note(room: &Room, jobs: &Jobs, agent: &str, started: &Value) -> Option<String> {
+    let id = started["id"].as_str().unwrap_or_default();
+    let ahead = jobs
+        .seated_for(agent)
+        .ok()?
+        .into_iter()
+        .filter(|label| !label.starts_with(id))
+        .count();
+    if ahead == 0 {
+        return None;
+    }
+    let settings = Settings::load(room.path()).ok()?;
+    let idle: Vec<String> = crate::instances::all(room, &settings)
+        .ok()?
+        .into_iter()
+        .filter(|instance| instance.installed(room) && instance.name != agent)
+        .filter(|instance| {
+            jobs.seated_for(&instance.name)
+                .is_ok_and(|seated| seated.is_empty())
+        })
+        .map(|instance| instance.name)
+        .collect();
+    idle_agents_note(agent, ahead, &idle)
+}
+
+fn idle_agents_note(agent: &str, ahead: usize, idle: &[String]) -> Option<String> {
+    (ahead > 0 && !idle.is_empty()).then(|| {
+        format!(
+            "{agent} already has {ahead} running; idle now: {}. Check route or quota before queuing more behind {agent}.",
+            idle.join(", ")
+        )
+    })
+}
+
 fn small_cap_note(role: &str, cap: u64) -> Option<String> {
     (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
         format!(
@@ -405,6 +441,7 @@ pub fn call(
         });
     }
     let first = attempts.first().context("no agent to call")?;
+    let first_name = first.agent.name();
     // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
     // exists, so it never shows as a failed job. The backlog worker waits for the machine instead.
     if !auto
@@ -474,6 +511,13 @@ pub fn call(
             Value::clone,
         )
     };
+    let mut result = result;
+    if background
+        && let Ok(value) = result.as_mut()
+        && let Some(note) = busy_agent_note(room, &jobs, first_name, value)
+    {
+        append_warning(value, note);
+    }
     if warning.is_empty() {
         return result;
     }
@@ -667,6 +711,15 @@ mod tests {
         Notes, OnMaxContext, PromptOptions, SessionOptions, parse_duration,
     };
     use std::fs;
+
+    #[test]
+    fn a_busy_agent_note_names_the_idle_ones_and_stays_quiet_otherwise() {
+        let idle = vec!["copilot".to_owned(), "local".to_owned()];
+        let note = idle_agents_note("claude3", 1, &idle).unwrap();
+        assert!(note.contains("claude3 already has 1 running") && note.contains("copilot, local"));
+        assert_eq!(idle_agents_note("claude3", 0, &idle), None);
+        assert_eq!(idle_agents_note("claude3", 1, &[]), None);
+    }
 
     #[test]
     fn only_small_role_caps_are_announced_before_the_call() {
