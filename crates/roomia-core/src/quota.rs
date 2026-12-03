@@ -331,7 +331,17 @@ impl fmt::Display for Reading {
     }
 }
 
+pub const GEMINI_HANDOFF_HINT: &str =
+    "For text-only work, use gemini_handoff. Gemini chat has a separate quota.";
+
 impl Window {
+    pub fn gemini_chat_hint(&self, is_agy: bool) -> Option<&'static str> {
+        (is_agy
+            && self.name == "Weekly"
+            && self.used.minimum_used().is_some_and(|used| used >= 95.0))
+        .then_some(GEMINI_HANDOFF_HINT)
+    }
+
     pub fn age(&self, now: DateTime<Utc>) -> String {
         self.read_at.map_or_else(
             || "age unknown".into(),
@@ -398,6 +408,9 @@ impl Window {
     }
 
     pub fn note(&self, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
+        if let Some(hint) = self.gemini_chat_hint(agent == "agy") {
+            return Some(hint);
+        }
         (agent == "codex"
             && self.used == Reading::Exact(0.0)
             && self.resets_at.is_some_and(|reset| reset <= now))
@@ -930,6 +943,29 @@ mod tests {
             )];
         }
         quota
+    }
+
+    #[test]
+    fn gemini_hint_only_for_agy_with_a_nearly_spent_weekly_window() {
+        let window = |name: &str, used: f32| Window {
+            name: name.into(),
+            used: Reading::Exact(used),
+            resets_at: None,
+            read_at: None,
+            credits: None,
+        };
+        let now = time("2026-12-02T12:00:00Z");
+        assert_eq!(
+            window("Weekly", 96.0).gemini_chat_hint(true),
+            Some(GEMINI_HANDOFF_HINT)
+        );
+        assert_eq!(
+            window("Weekly", 96.0).note("agy", now),
+            Some(GEMINI_HANDOFF_HINT)
+        );
+        assert_eq!(window("Weekly", 94.0).gemini_chat_hint(true), None);
+        assert_eq!(window("5 h", 99.0).gemini_chat_hint(true), None);
+        assert_eq!(window("Weekly", 99.0).gemini_chat_hint(false), None);
     }
 
     #[test]

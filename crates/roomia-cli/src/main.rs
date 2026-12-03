@@ -451,7 +451,7 @@ fn route_task_for_call(
             })
         })
         .collect();
-    route_for_call(
+    let decision = route_for_call(
         task,
         tier,
         kind,
@@ -460,7 +460,26 @@ fn route_task_for_call(
         Utc::now(),
         || Local::default().available(room),
         confirmed,
-    )
+    );
+    let hint = quotas.iter().find_map(|quota| {
+        let is_agy = installed
+            .iter()
+            .any(|agent| agent.name == quota.agent && agent.adapter.name() == "agy");
+        quota
+            .windows
+            .iter()
+            .find_map(|window| window.gemini_chat_hint(is_agy))
+    });
+    match (decision, hint) {
+        (Ok(mut decision), Some(hint)) => {
+            decision.reason.push_str(&format!(" · {hint}"));
+            Ok(decision)
+        }
+        (Err(error), Some(hint)) if error.to_string().starts_with("no eligible installed") => {
+            Err(anyhow::anyhow!("{error}. {hint}"))
+        }
+        (decision, _) => decision,
+    }
 }
 
 fn shell_quote(arg: &str) -> String {
