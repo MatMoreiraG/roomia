@@ -1,21 +1,425 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
     path::{Path, PathBuf},
-    process, thread,
+    process::{self, Command, Stdio},
+    thread,
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     jobs,
     room::{Room, atomic_write, warn_corrupt},
     state::{self, UnlockOnDrop},
+    trust::shell_quote,
     workspace_diff::{self, Paths, WorkspaceDiff},
 };
+
+pub(crate) struct Worktree {
+    pub path: PathBuf,
+    git_dir: PathBuf,
+    common_git_dir: PathBuf,
+    project: PathBuf,
+    target: String,
+    branch: String,
+    base: String,
+}
+
+impl Worktree {
+    pub(crate) fn create(room: &Room, id: &str) -> Result<Self> {
+        let project = room.workspace().canonicalize()?;
+        ensure!(
+            Path::new(&git_text(&project, &["rev-parse", "--show-toplevel"])?).canonicalize()?
+                == project,
+            "worktree mode requires the workspace to be the Git checkout root"
+        );
+        let target = git_text(&project, &["symbolic-ref", "HEAD"])
+            .context("worktree mode needs a checked-out branch")?;
+        let base = git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        ensure!(
+            worktree_git(&project, ["ls-tree", &base, "--", ".roomia"])?
+                .stdout
+                .is_empty(),
+            "worktree mode requires .roomia to be outside the tracked project files"
+        );
+        let common_git_dir = PathBuf::from(git_text(
+            &project,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?)
+        .canonicalize()?;
+        let directory = state::directory("worktrees")?;
+        state::external(&directory, room)?;
+        let key = format!("{}-{id}", state::path_digest(room.path()));
+        let path = directory.join(&key);
+        let branch = format!("roomia/{key}/work");
+        ensure!(
+            project.to_str().is_some() && path.to_str().is_some(),
+            "worktree paths must be UTF-8"
+        );
+        worktree_git(
+            &project,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-b"),
+                OsStr::new(&branch),
+                path.as_os_str(),
+                OsStr::new(&base),
+            ],
+        )
+        .with_context(|| format!("creating worktree {} on {branch}", path.display()))?;
+        let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
+        Ok(Self {
+            path,
+            git_dir,
+            common_git_dir,
+            project,
+            target,
+            branch,
+            base,
+        })
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<WorkspaceDiff> {
+        WorkspaceDiff::capture(&self.path, None).context("could not snapshot the job worktree")
+    }
+
+    pub(crate) fn mounts(&self) -> WorktreeMounts {
+        let parent = Path::new(&self.branch)
+            .parent()
+            .expect("namespaced worktree branch");
+        let mut writable_git = vec![self.git_dir.clone(), self.common_git_dir.join("objects")];
+        for prefix in ["refs/heads", "logs/refs/heads"] {
+            let path = self.common_git_dir.join(prefix).join(parent);
+            if path.is_dir() {
+                writable_git.push(path);
+            }
+        }
+        WorktreeMounts {
+            project: self.project.clone(),
+            common_git: self.common_git_dir.clone(),
+            writable_git,
+        }
+    }
+
+    pub(crate) fn report(&self, before: &WorkspaceDiff) -> Result<Report> {
+        let changes = before
+            .changes(&self.snapshot()?, &self.path)
+            .context("could not compare changes in the job worktree")?;
+        Ok(Report::exclusive(Some(changes), true))
+    }
+
+    pub(crate) fn recovery(&self) -> String {
+        let worktree = shell_quote(&self.path.to_string_lossy());
+        let project = shell_quote(&self.project.to_string_lossy());
+        let branch = shell_quote(&self.branch);
+        let target = shell_quote(
+            self.target
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&self.target),
+        );
+        format!(
+            "Job worktree retained at {worktree} on {branch}.\n\
+             Inspect it with `git -C {worktree} status`.\n\
+             If there are job changes to save, review them, then run `git -C {worktree} add -A` \
+             and `git -C {worktree} commit -m 'Save chair work'`.\n\
+             Once the room checkout is clean, run `git -C {project} switch -- {target}` \
+             and `git -C {project} merge --no-autostash --no-overwrite-ignore -- {branch}`. \
+             Resolve any conflicts before removing the worktree."
+        )
+    }
+
+    pub(crate) fn finish(&self, room: &Room, id: &str) -> Result<Option<String>> {
+        self.integrate(room, id).map_err(|error| {
+            anyhow::anyhow!("Automatic merge blocked: {error:#}\n{}", self.recovery())
+        })?;
+        if let Err(error) = self.remove() {
+            return Ok(Some(format!(
+                "Merged into {}, but kept worktree {} and branch {}: {error:#}\n\
+                 After saving remaining files, run `git -C {} worktree remove -- {}`.",
+                self.target,
+                self.path.display(),
+                self.branch,
+                shell_quote(&self.project.to_string_lossy()),
+                shell_quote(&self.path.to_string_lossy()),
+            )));
+        }
+        Ok(
+            worktree_git(&self.project, ["branch", "-d", "--", &self.branch])
+                .err()
+                .map(|error| {
+                    format!(
+                        "Merged and removed the worktree. Branch {} remains: {error:#}",
+                        self.branch
+                    )
+                }),
+        )
+    }
+
+    fn integrate(&self, room: &Room, id: &str) -> Result<()> {
+        let branch = format!("refs/heads/{}", self.branch);
+        ensure!(
+            git_text(&self.path, &["symbolic-ref", "HEAD"])? == branch,
+            "the job changed branches"
+        );
+        ensure_idle(&self.git_dir)?;
+        ensure_visible_index(&self.path)?;
+        let head = git_text(&self.path, &["rev-parse", "HEAD"])?;
+        ensure!(
+            is_ancestor(&self.path, &self.base, &head)?,
+            "the job branch no longer descends from its starting commit"
+        );
+        if !status(&self.path, false)?.is_empty() {
+            // Save the index separately so a partially staged file keeps both versions.
+            self.commit_index(&format!("Roomia chair job {id} (staged changes)"))?;
+            worktree_git(&self.path, ["add", "-A", "--", "."])?;
+            self.commit_index(&format!("Roomia chair job {id}"))?;
+        }
+        ensure!(
+            status(&self.path, false)?.is_empty(),
+            "the job worktree still has uncommitted changes"
+        );
+        let head = git_text(&self.path, &["rev-parse", "HEAD"])?;
+
+        // Shared-checkout writers and backlog verification use the same lock.
+        let _lock = Workspace::lock(room, Access::Exclusive)?;
+        let project = &self.project;
+        let current = self.clean_target()?;
+        ensure!(
+            is_ancestor(project, &self.base, &current)?,
+            "the room branch moved away from the job's starting commit"
+        );
+        if is_ancestor(project, &head, &current)? {
+            return Ok(());
+        }
+        let merged = if is_ancestor(project, &current, &head)? {
+            head
+        } else {
+            // Compute the merge without modifying either checkout or introducing conflict files.
+            let tree = git_text(project, &["merge-tree", "--write-tree", &current, &head])
+                .context("could not merge the job branch cleanly")?;
+            git_text(
+                project,
+                &[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    &current,
+                    "-p",
+                    &head,
+                    "-m",
+                    &format!("Merge roomia chair job {id}"),
+                ],
+            )?
+        };
+        ensure!(
+            self.clean_target()? == current,
+            "the room branch advanced while preparing the merge"
+        );
+        if jobs::cancellable() {
+            jobs::check_cancelled()?;
+        }
+        worktree_git(
+            project,
+            [
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-overwrite-ignore",
+                "--no-squash",
+                "--",
+                &merged,
+            ],
+        )?;
+        ensure!(
+            git_text(project, &["symbolic-ref", "HEAD"])? == self.target
+                && git_text(project, &["rev-parse", "HEAD"])? == merged,
+            "the room branch did not reach the prepared merge"
+        );
+        Ok(())
+    }
+
+    fn commit_index(&self, message: &str) -> Result<()> {
+        if !worktree_git(&self.path, ["diff", "--cached", "--name-only", "-z"])?
+            .stdout
+            .is_empty()
+        {
+            worktree_git(&self.path, ["commit", "-m", message])?;
+        }
+        Ok(())
+    }
+
+    fn clean_target(&self) -> Result<String> {
+        let project = &self.project;
+        ensure!(
+            git_text(project, &["symbolic-ref", "HEAD"])? == self.target,
+            "the room checkout switched branches"
+        );
+        ensure_idle(Path::new(&git_text(
+            project,
+            &["rev-parse", "--absolute-git-dir"],
+        )?))?;
+        ensure_visible_index(project)?;
+        ensure!(
+            status(project, false)?.is_empty(),
+            "the room checkout has uncommitted changes"
+        );
+        git_text(project, &["rev-parse", "HEAD"])
+    }
+
+    fn remove(&self) -> Result<()> {
+        // Git can remove ignored files as part of an ordinary worktree removal.
+        ensure!(
+            status(&self.path, true)?.is_empty(),
+            "files remain in the job worktree"
+        );
+        worktree_git(
+            &self.project,
+            [
+                OsStr::new("worktree"),
+                OsStr::new("remove"),
+                OsStr::new("--"),
+                self.path.as_os_str(),
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WorktreeMounts {
+    pub project: PathBuf,
+    pub common_git: PathBuf,
+    pub writable_git: Vec<PathBuf>,
+}
+
+fn ensure_idle(git_dir: &Path) -> Result<()> {
+    for name in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+    ] {
+        ensure!(
+            !git_dir.join(name).try_exists()?,
+            "a Git operation is in progress in {}",
+            git_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn status(path: &Path, ignored: bool) -> Result<Vec<u8>> {
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    if ignored {
+        args.push("--ignored=matching");
+    }
+    Ok(worktree_git(path, args)?.stdout)
+}
+
+fn ensure_visible_index(path: &Path) -> Result<()> {
+    let output = worktree_git(path, ["ls-files", "-v", "-z"])?;
+    ensure!(
+        !output.stdout.split(|byte| *byte == 0).any(|entry| {
+            entry
+                .first()
+                .is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase())
+        }),
+        "Git index hides paths marked skip-worktree or assume-unchanged in {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn is_ancestor(path: &Path, older: &str, newer: &str) -> Result<bool> {
+    let output = git_command(path)
+        .args(["merge-base", "--is-ancestor", older, newer])
+        .output()?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => anyhow::bail!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+fn git_text(path: &Path, args: &[&str]) -> Result<String> {
+    Ok(String::from_utf8(worktree_git(path, args)?.stdout)?
+        .trim_end_matches('\n')
+        .into())
+}
+
+fn worktree_git(
+    path: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<process::Output> {
+    let mut args = args.into_iter();
+    let operation = args.next().context("missing Git operation")?;
+    let mut cmd = git_command(path);
+    cmd.arg(operation.as_ref()).args(args);
+    if matches!(operation.as_ref().to_str(), Some("commit" | "commit-tree")) {
+        cmd.env("GIT_AUTHOR_NAME", "Roomia")
+            .env("GIT_AUTHOR_EMAIL", "roomia@localhost")
+            .env("GIT_COMMITTER_NAME", "Roomia")
+            .env("GIT_COMMITTER_EMAIL", "roomia@localhost");
+    }
+    let output = cmd.output().context("could not run git")?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}{}",
+        operation.as_ref().to_string_lossy(),
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    Ok(output)
+}
+
+fn git_command(path: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(path)
+        .stdin(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "maintenance.auto=false",
+        ]);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -413,6 +817,30 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    fn exclusive(change: Option<workspace_diff::Changes>, isolated: bool) -> Self {
+        let unchanged = change
+            .as_ref()
+            .is_some_and(|change| change.paths.is_empty());
+        let blame = change.as_ref().map(|change| change.working.clone());
+        let changes = if isolated {
+            change.as_ref().map(|change| &change.paths)
+        } else {
+            blame.as_ref()
+        }
+        .filter(|paths| !paths.is_empty())
+        .map(workspace_diff::display);
+        let committed = change.map(|change| change.committed).unwrap_or_default();
+        Self {
+            unchanged,
+            changes,
+            warning: None,
+            blame,
+            commit_blame: committed.clone(),
+            committed,
+            overlapped: false,
+        }
+    }
+
     pub(crate) fn read_only() -> Self {
         // Concurrent writers may change the workspace during this call.
         Self {
@@ -436,24 +864,10 @@ impl Call<'_> {
                 .and_then(|(before, after)| before.changes(after, &self.workspace.root))
         };
         if self.workspace.access == Access::Exclusive {
-            let change = changes(self.workspace.capture().ok().as_ref());
-            let unchanged = change
-                .as_ref()
-                .is_some_and(|change| change.paths.is_empty());
-            let blame = change.as_ref().map(|change| change.working.clone());
-            let committed = change.map(|change| change.committed).unwrap_or_default();
-            return Ok(Report {
-                unchanged,
-                changes: blame
-                    .as_ref()
-                    .filter(|paths| !paths.is_empty())
-                    .map(workspace_diff::display),
-                warning: None,
-                blame,
-                commit_blame: committed.clone(),
-                committed,
-                overlapped: false,
-            });
+            return Ok(Report::exclusive(
+                changes(self.workspace.capture().ok().as_ref()),
+                false,
+            ));
         }
         self.workspace.update(false, |ledger, snapshot| {
             let index = ledger

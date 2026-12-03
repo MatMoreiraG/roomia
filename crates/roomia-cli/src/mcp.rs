@@ -341,6 +341,7 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
             None => error,
         }
     })?;
+    let merge_blocked = value["worktree_merge_blocked"] == true;
     if let Some(object) = value.as_object_mut() {
         if let Some(warning) = object.get("warning").and_then(Value::as_str)
             && object
@@ -356,7 +357,8 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
         }
         if !full {
             for (key, limit) in [("text", 4000), ("warning", 1200)] {
-                if let Some(text) = object.get(key).and_then(Value::as_str)
+                if !(merge_blocked && key == "warning")
+                    && let Some(text) = object.get(key).and_then(Value::as_str)
                     && let Some(preview) = clipped(text, limit)
                 {
                     object.insert(key.into(), preview.into());
@@ -478,7 +480,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Proceed despite a predicted 5 h share overrun."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Proceed despite a predicted 5 h share overrun."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -733,6 +735,10 @@ fn call_tool(
                 .get("background")
                 .map(|value| value.as_bool().context("background must be a boolean"))
                 .transpose()?;
+            let worktree = args
+                .get("worktree")
+                .map(|value| value.as_bool().context("worktree must be a boolean"))
+                .transpose()?;
             let continuation = args
                 .get("continue")
                 .map(|value| {
@@ -783,6 +789,7 @@ fn call_tool(
                     effort,
                     estimate,
                     override_quota_prediction,
+                    worktree,
                     tier: tier()?,
                     kind: kind()?,
                     timeout,

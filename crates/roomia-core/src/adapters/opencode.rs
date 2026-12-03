@@ -57,7 +57,7 @@ pub(super) fn call(
         room,
         config,
         prompt,
-        |config, role, session, prompt| {
+        |room, config, role, session, prompt| {
             if agent == "opencode"
                 && let Some(until) = opencode_limited(config, Utc::now())
             {

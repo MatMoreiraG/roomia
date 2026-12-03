@@ -92,7 +92,7 @@ impl Adapter for Codex {
             room,
             &self.0,
             prompt,
-            |config, role, session, prompt| {
+            |room, config, role, session, prompt| {
                 let sessions = self.sessions();
                 let before = session.resume.as_deref().and_then(|id| {
                     let path = rollout(&sessions, id)?;

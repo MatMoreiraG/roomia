@@ -309,11 +309,17 @@ fn run_task(
         Err(error) => Err(anyhow::anyhow!("{error:#}")),
         Ok(task) => {
             agent = task.agent.to_owned();
+            let mut merge_blocked = false;
             let reply = (|| {
                 ensure!(!task.prompt.is_empty(), "task must have a prompt");
                 let adapter = resolve(task.agent, task.prompt)?;
                 agent = adapter.name().to_owned();
-                adapter.call(room, task.prompt).map(|turn| turn.text)
+                let turn = adapter.call(room, task.prompt)?;
+                merge_blocked = turn.worktree_merge_blocked;
+                if merge_blocked {
+                    bail!("{}\n\n{}", turn.text, turn.warning.unwrap_or_default());
+                }
+                Ok(turn.text)
             })();
             if reply
                 .as_ref()
@@ -322,7 +328,9 @@ fn run_task(
                 return Ok(false);
             }
             if let Some(cmd) = task.verify {
-                if !trust::is_trusted(room)? {
+                if merge_blocked {
+                    verification = "skipped (the job branch could not be merged)".into();
+                } else if !trust::is_trusted(room)? {
                     verification =
                         format!("skipped (untrusted workspace): {}", trust::notice(room));
                 } else {
@@ -449,6 +457,7 @@ mod tests {
                 metrics: Default::default(),
                 session_totals: None,
                 warning: None,
+                worktree_merge_blocked: false,
                 cost_note: None,
             })
         }

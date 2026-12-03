@@ -71,7 +71,11 @@ fn sandbox_command(
         wrapper.arg("--disable-userns");
     }
     wrapper.args(["--unshare-pid", "--die-with-parent"]);
+    let isolated = policy
+        .role
+        .and_then(|role| role.protection.isolated.as_ref());
     let native_workspace = policy.native
+        && isolated.is_none()
         && policy
             .role
             .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
@@ -95,7 +99,7 @@ fn sandbox_command(
     let mount = |dir: &Path| {
         if policy.role.is_none_or(|role| {
             role.capabilities.scope() == EditScope::Workspace
-                && (dir == workspace || role.capabilities.room_writes)
+                && (dir == workspace || (isolated.is_none() && role.capabilities.room_writes))
         }) {
             "--bind"
         } else {
@@ -125,6 +129,25 @@ fn sandbox_command(
         wrapper.arg("--tmpfs").arg(home).env("HOME", home);
     }
 
+    if let Some(isolated) = isolated {
+        let state = crate::state::base()?;
+        valid_mount(&state)?;
+        wrapper.arg("--ro-bind").arg(&state).arg(&state);
+        valid_mount(&isolated.common_git)?;
+        wrapper
+            .arg("--ro-bind")
+            .arg(&isolated.common_git)
+            .arg(&isolated.common_git);
+        if policy
+            .role
+            .is_some_and(|role| role.capabilities.can.contains(&Action::Commit))
+        {
+            for dir in &isolated.writable_git {
+                valid_mount(dir)?;
+                wrapper.arg("--bind").arg(dir).arg(dir);
+            }
+        }
+    }
     for dir in dirs {
         if private.as_ref().is_some_and(|home| home.starts_with(dir)) {
             continue;
@@ -154,7 +177,10 @@ fn sandbox_command(
                     && !room.starts_with(dir)
                     && !workspace.starts_with(dir)
                     && !dir.starts_with(room)
-                    && !dir.starts_with(workspace),
+                    && !dir.starts_with(workspace)
+                    && isolated.is_none_or(|isolated| {
+                        !dir.starts_with(&isolated.project) && !isolated.project.starts_with(dir)
+                    }),
                 "provider state overlaps roomia state or the project: {}",
                 dir.display()
             );
@@ -186,9 +212,11 @@ fn sandbox_command(
     }
     if let Some(path) = policy.hooks {
         valid_mount(path)?;
-        let state = crate::state::base()?;
-        valid_mount(&state)?;
-        wrapper.arg("--ro-bind").arg(&state).arg(&state);
+        if isolated.is_none() {
+            let state = crate::state::base()?;
+            valid_mount(&state)?;
+            wrapper.arg("--ro-bind").arg(&state).arg(&state);
+        }
         wrapper.arg("--ro-bind").arg(path).arg(path);
     }
     wrapper

@@ -6,7 +6,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use roomia_core::room::Room;
 use serde_json::{Value, json};
@@ -2078,6 +2078,417 @@ fn wait_for_job_state(room: &Room, id: &str, ready: impl Fn(&Value) -> bool) -> 
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+struct WorktreeFixture {
+    root: tempfile::TempDir,
+    room: Room,
+}
+
+impl WorktreeFixture {
+    fn new(enabled: bool, sandbox: &str) -> Result<Self> {
+        let root = tempfile::tempdir()?;
+        let project = root.path().join("chair project");
+        fs::create_dir(&project)?;
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        let fixture = Self { root, room };
+        fs::write(project.join(".gitignore"), "/.roomia/\n/ignored/\n")?;
+        for name in ["shared", "protected", "leader"] {
+            fs::write(project.join(name), "original\n")?;
+        }
+        fixture.git(&project, &["init", "-b", "room-target"])?;
+        fixture.git(&project, &["add", "."])?;
+        fixture.git(&project, &["commit", "-m", "initial"])?;
+        let worktrees = if enabled { "worktrees = true\n" } else { "" };
+        fs::write(
+            fixture.room.path().join("room.toml"),
+            format!(
+                "[workspace]\npath = {}\n{worktrees}\n[roles.reader]\ncan = []\n[protect]\npaths = ['protected']\n",
+                serde_json::to_string(&project)?,
+            ),
+        )?;
+        let mut routing = String::new();
+        for agent in ["chair-a", "chair-b", "chair-reader"] {
+            fs::create_dir(fixture.root.path().join(agent))?;
+            routing.push_str(&format!("[{agent}]\nadapter = 'codex'\nconfig_dir = '~/{agent}'\nroles = ['junior', 'senior', 'reader']\nsandbox = '{sandbox}'\n"));
+        }
+        fs::write(fixture.room.path().join("routing.toml"), routing)?;
+        trust_fixture(&fixture.room, fixture.root.path())?;
+        std::os::unix::fs::symlink("/usr/bin/git", fixture.root.path().join("git"))?;
+        let script = fixture.root.path().join("codex");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+name=${CODEX_HOME##*/}
+printf '%s' "$PWD" > "$CODEX_HOME/cwd"
+if [ -f .git ]; then
+    test ! -e .roomia
+    git branch --show-current > "$CODEX_HOME/branch"
+fi
+case "$*" in
+    *parallel*)
+        test "$ROOMIA_ROLE" = junior
+        if (printf 'escaped\n' > "$HOME/chair project/leader") 2>/dev/null; then exit 7; fi
+        printf '%s\n' "$name" > "$name"
+        for attempt in $(/usr/bin/seq 1 120); do
+            [ -e "$CODEX_HOME/release" ] && break
+            /bin/sleep 0.05
+        done
+        test -e "$CODEX_HOME/release" ;;
+    *conflict*)
+        printf '%s\n' "$name" > shared
+        for attempt in $(/usr/bin/seq 1 120); do
+            [ -e "$CODEX_HOME/release" ] && break
+            /bin/sleep 0.05
+        done
+        test -e "$CODEX_HOME/release" ;;
+    *dirty*) printf 'job change\n' > saved ;;
+    *ignored-collision*)
+        printf '/.roomia/\n' > .gitignore
+        /bin/mkdir -p ignored
+        printf 'job copy\n' > ignored/data ;;
+    *read-only*) test "$ROOMIA_CAN" = '' ;;
+    *protected*) printf 'forbidden\n' > protected ;;
+    *ignored*) /bin/mkdir -p ignored; printf 'keep me\n' > ignored/data; printf 'merged\n' > saved ;;
+    *staged*)
+        printf 'staged version\n' > shared
+        git add shared
+        printf 'working version\n' > shared ;;
+    *commit*)
+        printf 'worker commit\n' > saved
+        git add saved
+        git -c user.name=Worker -c user.email=worker@example.invalid commit -m 'Worker commit' ;;
+    *ordinary*) printf 'shared checkout\n' > ordinary ;;
+esac
+printf '{"type":"thread.started","thread_id":"session-%s"}\n' "$name"
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        Ok(fixture)
+    }
+
+    fn git(&self, path: &Path, args: &[&str]) -> Result<String> {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .current_dir(path)
+            .env("HOME", self.root.path())
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+
+    fn command(&self) -> Command {
+        cli(&self.room, self.root.path())
+    }
+
+    fn call(&self, args: &[&str]) -> Result<Value> {
+        let output = self.command().arg("call").args(args).output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if args.contains(&"--background") {
+            return Ok(serde_json::from_slice(&output.stdout)?);
+        }
+        assert_eq!(output.stdout, b"done\n");
+        let jobs = roomia_core::jobs::Jobs::new(&self.room);
+        let current = jobs.overview()?;
+        let id = current[0]["id"].as_str().context("missing job id")?;
+        let result = jobs.result(id)?;
+        if let Some(warning) = result["warning"].as_str() {
+            assert!(String::from_utf8_lossy(&output.stderr).contains(warning));
+        }
+        Ok(result)
+    }
+
+    fn cwd(&self, agent: &str) -> Result<std::path::PathBuf> {
+        let branch = self.root.path().join(agent).join("branch");
+        wait_for_file(&branch)?;
+        Ok(fs::read_to_string(self.root.path().join(agent).join("cwd"))?.into())
+    }
+
+    fn release(&self, agent: &str) -> Result<()> {
+        fs::write(self.root.path().join(agent).join("release"), "")?;
+        Ok(())
+    }
+
+    fn wait(&self, job: &Value) -> Result<Value> {
+        let id = job["id"].as_str().context("missing job id")?;
+        roomia_core::jobs::Jobs::new(&self.room).wait(id, Some(std::time::Duration::from_secs(8)))
+    }
+}
+
+#[test]
+fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    let a = fixture.call(&["chair-a", "parallel", "--role", "junior", "--background"])?;
+    let b = fixture.call(&["chair-b", "parallel", "--role", "junior", "--background"])?;
+    let a_path = fixture.cwd("chair-a")?;
+    let b_path = fixture.cwd("chair-b")?;
+    assert_ne!(a_path, b_path);
+    assert_ne!(a_path, project);
+    assert_ne!(b_path, project);
+    for name in ["chair-a", "chair-b"] {
+        assert!(!project.join(name).exists());
+    }
+    let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
+    let mut statusline = fixture
+        .command()
+        .args(["statusline", "--no-color"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    writeln!(
+        statusline.stdin.take().unwrap(),
+        "{}",
+        json!({"cwd":project})
+    )?;
+    let output = statusline.wait_with_output()?;
+    assert!(output.status.success());
+    let statusline = String::from_utf8(output.stdout)?;
+    for job in [&a, &b] {
+        let live = jobs.status(job["id"].as_str())?;
+        assert_eq!(live["chair"], job["chair"]);
+        assert_eq!(live["status"], "running");
+        assert!(
+            statusline.contains(&format!(" #{} ", job["chair"])),
+            "{statusline}"
+        );
+    }
+    fixture.release("chair-a")?;
+    fixture.release("chair-b")?;
+    for (name, job, path) in [("chair-a", a, a_path), ("chair-b", b, b_path)] {
+        let result = fixture.wait(&job)?;
+        assert_eq!(result["text"], "done");
+        assert!(result["warning"].is_null(), "{result}");
+        assert_eq!(jobs.status(job["id"].as_str())?["changes"], name);
+        assert_eq!(fs::read_to_string(project.join(name))?, format!("{name}\n"));
+        assert!(!path.exists());
+    }
+    assert_eq!(fixture.git(&project, &["status", "--porcelain"])?, "");
+    assert_eq!(
+        fixture.git(&project, &["branch", "--list", "roomia/*"])?,
+        ""
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_merge_conflict_keeps_the_losing_branch_and_both_versions() -> Result<()> {
+    let fixture = WorktreeFixture::new(false, "required")?;
+    let project = fixture.room.workspace();
+    let a = fixture.call(&["chair-a", "conflict", "--worktree", "--background"])?;
+    let b = data(
+        &transcript(
+            &fixture.room,
+            fixture.root.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"agent":"chair-b", "task":"conflict", "worktree":true, "background":true}),
+            )],
+            false,
+        )?[0],
+    );
+    fixture.cwd("chair-a")?;
+    let b_path = fixture.cwd("chair-b")?;
+    fixture.release("chair-a")?;
+    assert!(fixture.wait(&a)?["warning"].is_null());
+    fixture.release("chair-b")?;
+    let result = fixture.wait(&b)?;
+    assert_eq!(result["worktree_merge_blocked"], true);
+    let warning = result["warning"]
+        .as_str()
+        .context("missing conflict warning")?;
+    let branch = fixture.git(&b_path, &["branch", "--show-current"])?;
+    assert!(
+        warning.contains("CONFLICT") && warning.contains(branch.trim()),
+        "{warning}"
+    );
+    assert!(
+        warning.contains(&format!("git -C {} status", b_path.display())),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("switch -- room-target")
+            && warning.contains("merge --no-autostash --no-overwrite-ignore")
+    );
+    assert_eq!(fixture.git(&project, &["status", "--porcelain"])?, "");
+    assert_eq!(fs::read_to_string(project.join("shared"))?, "chair-a\n");
+    assert_eq!(fixture.git(&b_path, &["show", "HEAD:shared"])?, "chair-b\n");
+    assert_eq!(fs::read_to_string(b_path.join("shared"))?, "chair-b\n");
+    Ok(())
+}
+
+#[test]
+fn isolated_merge_leaves_the_dirty_main_index_and_working_files_intact() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    let head = fixture.git(&project, &["rev-parse", "HEAD"])?;
+    fs::write(project.join("leader"), "staged by leader\n")?;
+    fixture.git(&project, &["add", "leader"])?;
+    fs::write(project.join("leader"), "unstaged by leader\n")?;
+    fs::write(project.join("untracked"), "untracked by leader\n")?;
+    let index = fs::read(project.join(".git/index"))?;
+    let result = fixture.call(&["chair-a", "dirty"])?;
+    let warning = result["warning"]
+        .as_str()
+        .context("missing dirty tree warning")?;
+    assert!(
+        warning.contains("the room checkout has uncommitted changes"),
+        "{warning}"
+    );
+    let path = fixture.cwd("chair-a")?;
+    assert_eq!(fixture.git(&path, &["show", "HEAD:saved"])?, "job change\n");
+    assert!(!project.join("saved").exists());
+    assert_eq!(fixture.git(&project, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(fs::read(project.join(".git/index"))?, index);
+    assert_eq!(
+        fs::read_to_string(project.join("leader"))?,
+        "unstaged by leader\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("untracked"))?,
+        "untracked by leader\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn default_mode_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
+    for enabled in [false, true] {
+        let fixture = WorktreeFixture::new(enabled, "required")?;
+        let project = fixture.room.workspace();
+        let head = fixture.git(&project, &["rev-parse", "HEAD"])?;
+        let args = if enabled {
+            vec!["chair-a", "ordinary", "--worktree=false"]
+        } else {
+            vec!["chair-a", "ordinary"]
+        };
+        let result = fixture.call(&args)?;
+        assert_eq!(result["text"], "done");
+        assert_eq!(
+            fs::read_to_string(project.join("ordinary"))?,
+            "shared checkout\n"
+        );
+        assert_eq!(fixture.git(&project, &["rev-parse", "HEAD"])?, head);
+        let reader = fixture.call(&[
+            "chair-reader",
+            "read-only",
+            "--role",
+            "reader",
+            "--worktree",
+        ])?;
+        assert_eq!(reader["text"], "done");
+        for name in ["chair-a", "chair-reader"] {
+            assert_eq!(
+                fs::read_to_string(fixture.root.path().join(name).join("cwd"))?,
+                project.to_str().unwrap()
+            );
+        }
+        assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn isolated_merge_refuses_to_overwrite_a_main_file_git_ignores() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    fs::create_dir(project.join("ignored"))?;
+    fs::write(project.join("ignored/data"), "main copy\n")?;
+    let head = fixture.git(&project, &["rev-parse", "HEAD"])?;
+    let result = fixture.call(&["chair-a", "ignored-collision"])?;
+    assert_eq!(result["worktree_merge_blocked"], true, "{result}");
+    assert_eq!(fixture.git(&project, &["rev-parse", "HEAD"])?, head);
+    assert_eq!(
+        fs::read_to_string(project.join("ignored/data"))?,
+        "main copy\n"
+    );
+    let path = fixture.cwd("chair-a")?;
+    assert_eq!(
+        fixture.git(&path, &["show", "HEAD:ignored/data"])?,
+        "job copy\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let output = fixture
+        .command()
+        .args(["call", "chair-a", "protected", "--role", "junior"])
+        .output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    let path = fixture.cwd("chair-a")?;
+    assert!(
+        error.contains(&format!(
+            "protected path changed: {}/protected",
+            path.display()
+        )),
+        "{error}"
+    );
+    assert_eq!(fs::read_to_string(path.join("protected"))?, "forbidden\n");
+    assert_eq!(
+        fs::read_to_string(fixture.room.workspace().join("protected"))?,
+        "original\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn isolated_merge_saves_commits_and_preserves_staged_and_ignored_work() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    for task in ["commit", "staged", "ignored"] {
+        let result = fixture.call(&["chair-a", task, "--role", "senior"])?;
+        assert_eq!(result["text"], "done");
+        if task != "ignored" {
+            assert!(result["warning"].is_null(), "{result}");
+        } else {
+            assert!(
+                result["warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("but kept worktree")
+            );
+        }
+    }
+    assert!(
+        fixture
+            .git(&project, &["log", "--format=%s"])?
+            .contains("Worker commit\n")
+    );
+    assert_eq!(
+        fixture.git(&project, &["show", "HEAD~2:shared"])?,
+        "staged version\n"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("shared"))?,
+        "working version\n"
+    );
+    assert_eq!(fs::read_to_string(project.join("saved"))?, "merged\n");
+    assert_eq!(
+        fs::read_to_string(fixture.cwd("chair-a")?.join("ignored/data"))?,
+        "keep me\n"
+    );
+    Ok(())
 }
 
 fn workspace_lock_fixture(root: &Path) -> Result<Room> {

@@ -1360,6 +1360,13 @@ impl Jobs {
         atomic_write(&self.path(id, "md")?, text.as_bytes())
     }
 
+    pub(crate) fn record_workspace_warning(&self, id: &str, warning: Option<String>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.workspace_warning = warning;
+        self.save(&job)
+    }
+
     pub(crate) fn previous_task(&self, id: &str, session: &str) -> Result<String> {
         let Some(job) = self.scanned(id) else {
             return Ok("Previous task and reply are unavailable.".into());

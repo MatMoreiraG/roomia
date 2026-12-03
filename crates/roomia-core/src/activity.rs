@@ -51,7 +51,7 @@ pub(crate) fn watch(workspace: &Path, roots: Vec<PathBuf>, interval: Duration) -
 pub(crate) fn watch_room(room: &Room) -> WatchGuard {
     let workspace = room.workspace();
     let mut roots = vec![workspace.clone()];
-    let deliverables = room.path().join("deliverables");
+    let deliverables = room.deliverables();
     if !deliverables.starts_with(&workspace) {
         roots.push(deliverables);
     }
@@ -111,7 +111,7 @@ pub(crate) fn failure_note(
         .flat_map(str::lines)
         .map(str::to_owned)
         .collect();
-    let deliverables = room.path().join("deliverables");
+    let deliverables = room.deliverables();
     workspace_diff::scan(&workspace, &deliverables, |path, modified| {
         if modified >= since {
             let shown = path.strip_prefix(&workspace).unwrap_or(path);

@@ -211,6 +211,7 @@ pub struct RoomPolicy {
     pub notes_path: Option<PathBuf>,
     pub default_junior: Access,
     pub default_senior: Access,
+    pub worktrees: bool,
 }
 
 impl Default for RoomPolicy {
@@ -229,6 +230,7 @@ impl Default for RoomPolicy {
             notes_path: None,
             default_junior: Access::Exclusive,
             default_senior: Access::Shared,
+            worktrees: false,
         }
     }
 }
@@ -282,6 +284,7 @@ impl RoomPolicy {
                 field(&mut workspace, "default_junior")?.unwrap_or(policy.default_junior);
             policy.default_senior =
                 field(&mut workspace, "default_senior")?.unwrap_or(policy.default_senior);
+            policy.worktrees = field(&mut workspace, "worktrees")?.unwrap_or_default();
             known_fields(&workspace, "workspace")?;
         }
         Ok(policy)

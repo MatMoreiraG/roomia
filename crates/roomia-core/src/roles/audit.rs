@@ -18,6 +18,7 @@ use crate::{
     room::{Room, atomic_write},
     state,
     trust::shell_quote,
+    workspace::{Worktree, WorktreeMounts},
 };
 
 const CONFIG_FILES: &[&str] = &["room.toml", "routing.toml", "approvals", "approvals.json"];
@@ -44,6 +45,7 @@ pub(crate) struct Protection {
     room: PathBuf,
     patterns: Vec<Pattern>,
     fixed: Vec<PathBuf>,
+    pub(crate) isolated: Option<WorktreeMounts>,
 }
 
 impl Protection {
@@ -81,7 +83,22 @@ impl Protection {
             room: room.path().into(),
             patterns,
             fixed,
+            isolated: None,
         })
+    }
+
+    pub(crate) fn use_worktree(&mut self, worktree: &Worktree) {
+        self.fixed.extend(
+            self.fixed
+                .iter()
+                .filter_map(|path| {
+                    Some(worktree.path.join(path.strip_prefix(&self.workspace).ok()?))
+                })
+                .collect::<Vec<_>>(),
+        );
+        self.fixed.push(worktree.path.join(".roomia"));
+        self.workspace.clone_from(&worktree.path);
+        self.isolated = Some(worktree.mounts());
     }
 
     fn matches(&self, path: &Path) -> bool {
@@ -144,7 +161,9 @@ impl Protection {
 
     pub(crate) fn mounts(&self, can_commit: bool) -> Result<Vec<PathBuf>> {
         let mut paths = self.paths()?;
-        if !can_commit {
+        if self.isolated.is_some() {
+            paths.insert(self.workspace.join(".git"));
+        } else if !can_commit {
             let marker = self.workspace.join(".git");
             if marker.try_exists()? {
                 paths.insert(marker);
@@ -179,6 +198,7 @@ impl Protection {
     fn hashes(&self) -> Result<BTreeMap<PathBuf, (u32, String)>> {
         self.paths()?
             .into_iter()
+            .filter(|path| self.isolated.is_none() || path.starts_with(&self.workspace))
             .map(|path| {
                 let meta = fs::symlink_metadata(&path)?;
                 let content = if meta.is_file() {
@@ -196,6 +216,9 @@ impl Protection {
     }
 
     pub(crate) fn delivery_dirs(&self) -> Vec<PathBuf> {
+        if self.isolated.is_some() {
+            return vec![self.workspace.join("deliverables")];
+        }
         [
             self.workspace.join("deliverables"),
             self.room.join("deliverables"),
@@ -249,10 +272,9 @@ impl Audit {
         report: &crate::workspace::Report,
     ) -> Option<String> {
         let capabilities = &role.capabilities;
-        let commits = capabilities
-            .can
-            .contains(&Action::Commit)
-            .then_some(&report.commit_blame);
+        let can_commit = capabilities.can.contains(&Action::Commit);
+        let isolated = role.protection.isolated.is_some();
+        let commits = (can_commit || isolated).then_some(&report.commit_blame);
         let workspace_path =
             |bytes: &[u8]| role.protection.workspace.join(OsStr::from_bytes(bytes));
         let dirty_on_committed_paths = report
@@ -272,6 +294,9 @@ impl Audit {
             shell_quote(&role.protection.workspace.to_string_lossy())
         );
         let mut changes = Vec::new();
+        if isolated && !can_commit && !report.commit_blame.is_empty() {
+            changes.push("the job committed files without commit permission".into());
+        }
         let mut undo = Vec::new();
         for path in self
             .files

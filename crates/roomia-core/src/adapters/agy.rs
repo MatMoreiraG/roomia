@@ -74,7 +74,7 @@ impl Adapter for Agy {
             room,
             &self.0,
             prompt,
-            |config, role, session, prompt| {
+            |room, config, role, session, prompt| {
                 let cmd = Self(config.clone()).headless_cmd(
                     room,
                     session.resume.as_deref(),

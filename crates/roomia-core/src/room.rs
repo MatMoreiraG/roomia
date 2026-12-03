@@ -53,6 +53,7 @@ impl CostEntry {
 pub struct Room {
     path: PathBuf,
     workspace: PathBuf,
+    isolated: bool,
 }
 
 impl Room {
@@ -154,7 +155,11 @@ impl Room {
             Err(error) => return Err(error.into()),
         };
         let workspace = workspace.unwrap_or_else(|| path.clone());
-        Ok(Self { path, workspace })
+        Ok(Self {
+            path,
+            workspace,
+            isolated: false,
+        })
     }
 
     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
@@ -185,6 +190,23 @@ impl Room {
 
     pub fn workspace(&self) -> PathBuf {
         self.workspace.clone()
+    }
+
+    pub(crate) fn in_worktree(&self, workspace: &Path) -> Self {
+        Self {
+            path: self.path.clone(),
+            workspace: workspace.into(),
+            isolated: true,
+        }
+    }
+
+    pub(crate) fn deliverables(&self) -> PathBuf {
+        if self.isolated {
+            &self.workspace
+        } else {
+            &self.path
+        }
+        .join("deliverables")
     }
 
     pub(crate) fn notes_dir(&self) -> Option<&Path> {
