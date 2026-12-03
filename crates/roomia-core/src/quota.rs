@@ -29,6 +29,8 @@ const CLAUDE_CACHE: &str = "claude-rate.json";
 pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
 /// A 5 h reading older than this may hide work done since.
 const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+/// A predicted overrun blocks dispatch in the last ten points of a configured 5 h share.
+const SMALL_HEADROOM: f64 = 10.0;
 
 #[derive(Clone, Debug)]
 pub struct Quota {
@@ -65,11 +67,65 @@ impl Quota {
         Ok(())
     }
 
-    /// Warnings before a call of `estimate` minutes: the work likely does not fit in what is
-    /// left of the 5 h share before the window resets, or the 5 h reading is too old to trust.
-    /// The fit uses a rough rate of [`FIVE_HOUR_PERCENT_PER_MINUTE`] of the window per minute.
-    pub fn call_warnings(&self, estimate: Option<f64>, now: DateTime<Utc>) -> Vec<String> {
-        let Some(window) = self.windows.iter().find(|window| window.name == "5 h") else {
+    pub(crate) fn five_hour(&self) -> Option<&Window> {
+        self.windows.iter().find(|window| window.name == "5 h")
+    }
+
+    pub(crate) fn five_hour_headroom(&self, now: DateTime<Utc>) -> Option<(f64, bool)> {
+        let window = self.five_hour()?;
+        if window.resets_at.is_some_and(|reset| reset <= now) {
+            return None;
+        }
+        let limit = self
+            .limits
+            .for_window(window)
+            .filter(|limit| limit.percent < 100);
+        let cap = limit.map_or(100.0, |limit| f64::from(limit.percent));
+        let left = (cap - f64::from(window.used.minimum_used()?)).max(0.0);
+        Some((left, limit.is_some()))
+    }
+
+    fn predicted_overrun(
+        &self,
+        prediction: crate::action_cost::Prediction,
+        now: DateTime<Utc>,
+    ) -> Option<(String, bool)> {
+        let (left, shared) = self.five_hour_headroom(now)?;
+        if prediction.high <= left {
+            return None;
+        }
+        let budget = if shared { "share" } else { "window" };
+        let message = format!(
+            "{}: recent jobs cost {} points of the 5 h window (median to p90). {:.1} points left under the {budget}.",
+            self.agent,
+            prediction.range(),
+            left
+        );
+        Some((message, shared && left <= SMALL_HEADROOM))
+    }
+
+    pub fn check_prediction(
+        &self,
+        prediction: Option<crate::action_cost::Prediction>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if let Some((message, true)) =
+            prediction.and_then(|prediction| self.predicted_overrun(prediction, now))
+        {
+            return Err(LimitReached(message).into());
+        }
+        Ok(())
+    }
+
+    /// Warn about stale readings and jobs that may cross the 5 h share. Use the rough
+    /// time-based rate only while measured jobs are unavailable.
+    pub fn call_warnings(
+        &self,
+        estimate: Option<f64>,
+        prediction: Option<crate::action_cost::Prediction>,
+        now: DateTime<Utc>,
+    ) -> Vec<String> {
+        let Some(window) = self.five_hour() else {
             return Vec::new();
         };
         let mut warnings = Vec::new();
@@ -85,6 +141,12 @@ impl Quota {
                 self.agent,
                 window.age(now).trim_end_matches(" ago")
             ));
+        }
+        if let Some(prediction) = prediction {
+            if let Some((message, _)) = self.predicted_overrun(prediction, now) {
+                warnings.push(message);
+            }
+            return warnings;
         }
         let share = self
             .limits
@@ -109,7 +171,7 @@ impl Quota {
                     format!(" (resets {})", reset.with_timezone(&Local).format("%H:%M"))
                 });
                 warnings.push(format!(
-                    "{}: an estimate of {minutes}m likely needs about {needed:.0}% of the 5 h window, \
+                    "{}: an estimate of {minutes}m may need about {needed:.0}% of the 5 h window (rough rate), \
                      but only {left:.0}%{of} is left{resets}.",
                     self.agent
                 ));
@@ -779,35 +841,74 @@ mod tests {
         let now = time("2026-12-02T12:00:00Z");
         // 72% used of an 80% share leaves 8%; 45 minutes needs about 45%.
         let full = five_hour(Reading::Exact(72.0), 5, 200, Some(80));
-        let warnings = full.call_warnings(Some(45.0), now);
+        let warnings = full.call_warnings(Some(45.0), None, now);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("about 45%") && warnings[0].contains("8% of your 80% share"));
-        assert!(full.call_warnings(Some(5.0), now).is_empty());
-        assert!(full.call_warnings(None, now).is_empty());
+        assert!(full.call_warnings(Some(5.0), None, now).is_empty());
+        assert!(full.call_warnings(None, None, now).is_empty());
         // Only the minutes before the reset count.
         let resets_soon = five_hour(Reading::Exact(72.0), 5, 4, Some(80));
-        assert!(resets_soon.call_warnings(Some(45.0), now).is_empty());
+        assert!(resets_soon.call_warnings(Some(45.0), None, now).is_empty());
         // Without a share the whole window counts.
         let plain = five_hour(Reading::Exact(40.0), 5, 200, None);
-        assert!(plain.call_warnings(Some(45.0), now).is_empty());
-        let warnings = plain.call_warnings(Some(90.0), now);
+        assert!(plain.call_warnings(Some(45.0), None, now).is_empty());
+        let warnings = plain.call_warnings(Some(90.0), None, now);
         assert!(warnings[0].contains("only 60% is left"), "{warnings:?}");
         // A reading from 2h 30m ago is flagged, even without an estimate.
         let old = five_hour(Reading::Exact(10.0), 150, 100, None);
-        let warnings = old.call_warnings(None, now);
+        let warnings = old.call_warnings(None, None, now);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("2h 30m old"), "{warnings:?}");
         // Not when the window has reset since, or nothing was ever read.
         assert!(
             five_hour(Reading::Exact(10.0), 400, -10, None)
-                .call_warnings(None, now)
+                .call_warnings(None, None, now)
                 .is_empty()
         );
         assert!(
             five_hour(Reading::Unknown, 150, 100, None)
-                .call_warnings(Some(500.0), now)
+                .call_warnings(Some(500.0), None, now)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_measured_overrun_blocks_only_when_the_share_is_tight() {
+        use crate::action_cost::Prediction;
+        let now = time("2026-12-02T12:00:00Z");
+        let prediction = Some(Prediction {
+            low: 4.0,
+            high: 16.0,
+        });
+        let tight = five_hour(Reading::Exact(84.0), 5, 200, Some(90));
+        let error = tight
+            .check_prediction(prediction, now)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("4.0–16.0 points") && error.contains("6.0 points left"),
+            "{error}"
+        );
+        assert_eq!(tight.call_warnings(Some(1.0), prediction, now), [error]);
+        let roomy = five_hour(Reading::Exact(75.0), 5, 200, Some(90));
+        assert!(roomy.check_prediction(prediction, now).is_ok());
+        assert_eq!(roomy.call_warnings(None, prediction, now).len(), 1);
+        let at_reset = five_hour(Reading::Exact(84.0), 5, 0, Some(90));
+        let uncapped = five_hour(Reading::Exact(94.0), 5, 200, Some(100));
+        assert!(at_reset.check_prediction(prediction, now).is_ok());
+        assert!(uncapped.check_prediction(prediction, now).is_ok());
+        assert!(
+            tight
+                .check_prediction(
+                    Some(Prediction {
+                        low: 4.0,
+                        high: 6.0
+                    }),
+                    now
+                )
+                .is_ok()
+        );
+        assert!(tight.check_prediction(None, now).is_ok());
     }
 
     #[test]

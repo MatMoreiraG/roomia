@@ -468,7 +468,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Proceed despite a predicted 5 h share overrun."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -710,6 +710,15 @@ fn call_tool(
                     )
                 })
                 .transpose()?;
+            let override_quota_prediction = args
+                .get("override_quota_prediction")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .context("override_quota_prediction must be a boolean")
+                })
+                .transpose()?
+                .unwrap_or_default();
             let background = args
                 .get("background")
                 .map(|value| value.as_bool().context("background must be a boolean"))
@@ -763,6 +772,7 @@ fn call_tool(
                     role,
                     effort,
                     estimate,
+                    override_quota_prediction,
                     tier: tier()?,
                     kind: kind()?,
                     timeout,
@@ -777,15 +787,19 @@ fn call_tool(
                 if let Some((setup, costs, now)) = &estimate_inputs
                     && let Some(agent) = result["agent"].as_str()
                 {
+                    let settings = Settings::load(room.path()).ok();
                     let free = args["model"].as_str().and_then(|model| {
-                        let settings = Settings::load(room.path()).ok()?;
-                        (settings.adapter(agent) == Some("opencode"))
+                        (settings.as_ref()?.adapter(agent) == Some("opencode"))
                             .then(|| posture::is_free("opencode", None, Some(model)))
                     });
                     let delegate = action_cost::Delegate {
                         agent,
                         name: names.show(agent),
                         free,
+                        model: args["model"]
+                            .as_str()
+                            .or_else(|| settings.as_ref()?.model(agent)),
+                        effort: effort.or_else(|| settings.as_ref()?.effort(agent)),
                     };
                     result["cost_estimate"] =
                         action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();

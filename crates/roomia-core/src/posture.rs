@@ -7,7 +7,11 @@
 //! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and
 //! [`briefing`] are pure, so they can run at any time.
 
-use std::{fmt::Write, fs, path::Path};
+use std::{
+    fmt::Write,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use serde::Serialize;
@@ -79,6 +83,7 @@ pub struct Account {
     /// with the role.
     pub name: String,
     pub agents: Vec<String>,
+    pub config_dir: Option<PathBuf>,
     /// Free or local: using it spends no provider quota.
     pub free: bool,
     pub leader: bool,
@@ -108,6 +113,7 @@ pub struct Setup {
     pub leader_adapter: Option<String>,
     /// Earlier readings of the leader's own windows, for its burn rate (`crate::burn`).
     pub leader_readings: Vec<crate::burn::Sample>,
+    pub quota_history: crate::action_cost::QuotaHistory,
 }
 
 impl Setup {
@@ -643,6 +649,7 @@ mod tests {
             },
             name: name.into(),
             agents: vec![name.into()],
+            config_dir: None,
             free: false,
             leader,
             primary: false,

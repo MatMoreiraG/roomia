@@ -107,6 +107,9 @@ enum Action {
         effort: Option<Effort>,
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
+        /// Proceed despite a predicted 5 h share overrun.
+        #[arg(long)]
+        override_quota_prediction: bool,
         /// Stop the call after this long without CLI output.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
@@ -662,6 +665,7 @@ fn main() -> Result<()> {
             role,
             effort,
             estimate,
+            override_quota_prediction,
             timeout,
             background,
             continuation,
@@ -703,6 +707,7 @@ fn main() -> Result<()> {
                     role,
                     effort,
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
+                    override_quota_prediction,
                     timeout,
                     background: background.then_some(true),
                     continuation,

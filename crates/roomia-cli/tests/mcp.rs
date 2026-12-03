@@ -887,12 +887,11 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         "{estimate}"
     );
     assert!(
-        estimate
-            .contains("\nDo it: ~200k tok (median of 2 jobs here, 150k-250k) = 5h ~5% (rough)."),
+        estimate.contains("\nDo it: ~200k tok (room median) = no 5h window to measure."),
         "{estimate}"
     );
     assert!(
-        estimate.contains("\nDelegate: ~2k of yours (5h <1% (rough)); codex ~200k, "),
+        estimate.contains("\nDelegate: ~2k tok of yours to brief/read. codex: ~200k tok, "),
         "{estimate}"
     );
     assert!(
@@ -909,7 +908,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         .env("PATH", dir.path())
         .output()?;
     let output = String::from_utf8(output.stdout)?;
-    assert!(output.contains("codex ~200k"), "{output}");
+    assert!(output.contains("codex: ~200k tok"), "{output}");
 
     trust_fixture(&room, dir.path())?;
     fs::write(
@@ -943,7 +942,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let configured = data(&replies[0]);
     let overridden = data(&replies[1]);
     let configured = configured["cost_estimate"].as_str().unwrap();
-    assert!(configured.contains("; opencode ~"), "{configured}");
+    assert!(configured.contains("opencode: ~"), "{configured}");
     assert!(configured.contains(", free."), "{configured}");
     let overridden_estimate = overridden["cost_estimate"].as_str().unwrap();
     assert!(
@@ -1040,7 +1039,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             .contains("no finished jobs")
     );
     let estimate = second["cost_estimate"].as_str().unwrap();
-    assert!(estimate.contains("; codex ~31k, "), "{estimate}");
+    assert!(estimate.contains("codex: ~31k tok, "), "{estimate}");
     let opencode_args = fs::read_to_string(dir.path().join("opencode-args"))?;
     assert!(opencode_args.contains("--model\nexample/open\n"));
     assert!(opencode_args.contains("--model\nexample/explicit\n"));
@@ -3980,6 +3979,171 @@ fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()
     assert_eq!(result["ok"], true);
     assert_eq!(result["effective"], true);
     assert!(result.get("note").is_none());
+    Ok(())
+}
+
+#[test]
+fn measured_quota_blocks_a_tight_share_and_both_callers_can_override() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude]\nlimits = { five_hour = 90 }\n",
+    )?;
+    let cache = dir.path().join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    let reset = (Utc::now() + Duration::hours(2)).timestamp();
+    fs::write(
+        cache.join("claude-rate.json"),
+        format!(
+            "{}\n",
+            json!({"type":"rate_limit_event", "written_at": Utc::now(), "rate_limit_info":{
+                "rateLimitType":"five_hour", "utilization":0.58, "resetsAt":reset
+            }})
+        ),
+    )?;
+    let fake = dir.path().join("claude");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo ran >> runs
+IFS= read -r event < reading
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$event" \
+  '{"type":"result","result":"Done","usage":{"input_tokens":1000,"output_tokens":10}}'
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let next_reading = |used| {
+        fs::write(
+            room.path().join("reading"),
+            format!(
+                "{}\n",
+                json!({"type":"rate_limit_event", "rate_limit_info":{
+                    "rateLimitType":"five_hour", "utilization":used, "resetsAt":reset
+                }})
+            ),
+        )
+    };
+    for used in [0.62, 0.68, 0.84] {
+        next_reading(used)?;
+        let output = cli(&room, dir.path())
+            .args(["call", "claude", "warm up"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let last = jobs
+        .overview()?
+        .into_iter()
+        .find(|job| job["status"] == "done")
+        .unwrap();
+    let id = last["id"].as_str().unwrap();
+    let record: Value =
+        serde_json::from_slice(&fs::read(room.path().join(format!("jobs/{id}.json")))?)?;
+    let observed = &record["quota_attempts"][0];
+    assert_eq!(observed["account"], "claude");
+    assert!(observed["before"]["used"].is_number());
+    assert!(observed["after"]["used"].is_number());
+
+    let blocked = cli(&room, dir.path())
+        .args(["call", "claude", "would overshoot"])
+        .output()?;
+    assert!(!blocked.status.success());
+    let error = String::from_utf8(blocked.stderr)?;
+    assert!(
+        error.contains("6.0–16.0 points") && error.contains("6.0 points left"),
+        "{error}"
+    );
+    assert!(error.contains("--override-quota-prediction"), "{error}");
+    let request = json!({"agent":"claude","task":"would overshoot"});
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "call_agent", request.clone())],
+        false,
+    )?;
+    let error = content(&replies[0]);
+    assert_eq!(replies[0]["result"]["isError"], true, "{error}");
+    assert!(
+        error.contains("6.0–16.0 points") && error.contains("override_quota_prediction=true"),
+        "{error}"
+    );
+    assert_eq!(
+        fs::read_to_string(room.path().join("runs"))?
+            .lines()
+            .count(),
+        3
+    );
+
+    next_reading(0.85)?;
+    let output = cli(&room, dir.path())
+        .args([
+            "call",
+            "claude",
+            "user override",
+            "--override-quota-prediction",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    next_reading(0.90)?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            1,
+            "call_agent",
+            json!({
+                "agent":"claude", "task":"leader override", "override_quota_prediction":true
+            }),
+        )],
+        false,
+    )?;
+    let result = data(&replies[0]);
+    let estimate = result["cost_estimate"].as_str().unwrap();
+    // The override added a one-point sample, moving the median to five points.
+    assert!(
+        estimate.contains("5.0–16.0 points of 5h, 5.0 points left"),
+        "{estimate}"
+    );
+    let output = cli(&room, dir.path())
+        .args([
+            "job",
+            "wait",
+            result["id"].as_str().unwrap(),
+            "--timeout",
+            "10s",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let blocked = cli(&room, dir.path())
+        .args([
+            "call",
+            "claude",
+            "hard share",
+            "--override-quota-prediction",
+        ])
+        .output()?;
+    assert!(!blocked.status.success());
+    assert_eq!(
+        fs::read_to_string(room.path().join("runs"))?
+            .lines()
+            .count(),
+        5
+    );
     Ok(())
 }
 

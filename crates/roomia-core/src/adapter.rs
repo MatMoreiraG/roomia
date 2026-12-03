@@ -184,6 +184,7 @@ pub struct Config {
     pub args: Vec<String>,
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
+    pub override_quota_prediction: bool,
     pub timeout: Duration,
     pub hard_timeout: Duration,
     pub local_ctl: PathBuf,
@@ -209,6 +210,7 @@ impl Default for Config {
             args: Vec::new(),
             effort: None,
             estimate: None,
+            override_quota_prediction: false,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
@@ -536,11 +538,16 @@ pub(crate) fn call(
             quota
         }
     };
+    let measured = matches!(adapter, "claude" | "codex");
     let quota_checked_at = Utc::now();
-    if !limits.is_empty() {
-        read_quota(quota_checked_at)
-            .with_limits(limits.clone())
-            .check_limits()?;
+    let quota = (measured || !limits.is_empty())
+        .then(|| read_quota(quota_checked_at).with_limits(limits.clone()));
+    if let Some(quota) = &quota {
+        quota.check_limits()?;
+        if measured && !limits.is_empty() && !config.override_quota_prediction {
+            let prediction = jobs.quota_history()?.for_call(adapter, &config);
+            quota.check_prediction(prediction, quota_checked_at)?;
+        }
     }
     let options = &config.sessions;
     let costs = if options.continuation == Continue::Latest(false) {
@@ -639,6 +646,13 @@ pub(crate) fn call(
         .as_ref()
         .map(|_| Audit::capture(&role.protection))
         .transpose()?;
+    let quota_attempt = quota
+        .as_ref()
+        .filter(|_| measured)
+        .map(|quota| crate::action_cost::QuotaAttempt::start(adapter, &config, quota, Utc::now()));
+    if let Some(attempt) = &quota_attempt {
+        jobs.record_quota_attempt(&job, attempt.clone())?;
+    }
     let workspace_call = workspace
         .as_ref()
         .map(|workspace| workspace.start(room, &job))
@@ -653,7 +667,7 @@ pub(crate) fn call(
         // only move on a probe, so watching it would not see the share being crossed.
         let _share = (!limits.is_empty() && matches!(adapter, "claude" | "codex")).then(|| {
             crate::share_watch::start(
-                Box::new(read_quota),
+                Box::new(read_quota.clone()),
                 limits,
                 quota_checked_at,
                 Instant::now() + crate::share_watch::INTERVAL,
@@ -662,6 +676,11 @@ pub(crate) fn call(
         run(&config, &role, &mut session, &prompt)
     };
     let seconds = started.elapsed().as_secs_f64();
+    if let Some(mut attempt) = quota_attempt {
+        let finished = Utc::now();
+        attempt.finish(&read_quota(finished), finished);
+        jobs.record_quota_attempt(&job, attempt)?;
+    }
     if result
         .as_ref()
         .is_err_and(|error| error.is::<crate::adapters::opencode::FreeLimit>())
