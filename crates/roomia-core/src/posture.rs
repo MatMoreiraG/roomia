@@ -566,7 +566,9 @@ fn reading_tip(adapter: Option<&str>) -> &'static str {
             " Add `roomia statusline` as statusLine in the settings.json of the config dir you run with."
         }
         Some("codex") => " Codex records it in its session files after your next turn.",
-        _ => " Set [posture] leader to your account name if it is in room_status quotas.",
+        _ => {
+            " Set ROOMIA_LEADER in this session or [posture] leader to your account name if it is in room_status quotas."
+        }
     }
 }
 

@@ -1,10 +1,17 @@
 //! `roomia lead ACCOUNT`: an interactive leader session on any account, with roomia's MCP server
 //! for the room and the user's global instructions.
 //!
-//! The session runs in the account's interactive config directory (its first alias, else
+//! Each CLI takes the MCP server its own way: Claude by `--mcp-config`, Codex by `-c
+//! mcp_servers.*`, OpenCode by `OPENCODE_CONFIG_CONTENT` (as its adapter passes config), Copilot by
+//! `--additional-mcp-config`. agy reads MCP servers only from `~/.gemini/config/mcp_config.json`,
+//! so until roomia is registered there `lead agy` prints the block to add instead of starting it.
+//!
+//! A Claude or Codex account runs in its interactive config directory (its first alias, else
 //! `~/.SERVICE-NAME`), never in the directory roomia's jobs use, so nothing done there reaches the
-//! jobs. The primary runs in the CLI's own default directory. `ROOMIA_LEADER` tells the MCP server
-//! and the status line which account leads.
+//! jobs. The primary runs in the CLI's own default directory; the other CLIs have only their
+//! primary and keep their own environment, sign-in variables included. `ROOMIA_LEADER` tells the
+//! MCP server and the status line which account leads; it is also put in the server's own
+//! environment, since a CLI may start MCP servers with only a few of its variables.
 
 use std::{
     env, fs,
@@ -15,12 +22,18 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use roomia_core::quota;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{account, instances::LEADER_VAR};
 
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
 const MCP_TOOL_TIMEOUT_MS: &str = "660000";
+
+/// The CLIs `roomia lead` can start, by their built-in agent name.
+pub const LEADERS: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
+
+/// Where agy reads its MCP servers (`crates/NOTES.md`, Gemini CLI and Antigravity).
+const AGY_MCP_CONFIG: &str = ".gemini/config/mcp_config.json";
 
 #[derive(Debug)]
 pub struct Lead {
@@ -32,12 +45,19 @@ pub struct Lead {
     env: Vec<(String, String)>,
 }
 
-/// The account `name` leads as: `claude` or `codex` is the primary, anything else a registered
-/// account of either service.
+/// What `roomia lead` does: start the CLI, or print the one-time setup it needs first.
+#[derive(Debug)]
+pub enum Launch {
+    Run(Command),
+    Setup(String),
+}
+
+/// The account `name` leads as: a built-in agent name ([`LEADERS`]) is that CLI's primary,
+/// anything else a registered account.
 pub fn resolve(name: &str) -> Result<Lead> {
     let names = roomia_core::names::Names::load();
     let name = names.id(name);
-    if matches!(name, "claude" | "codex") {
+    if LEADERS.contains(&name) {
         return Ok(Lead {
             name: name.into(),
             service: name.into(),
@@ -46,11 +66,15 @@ pub fn resolve(name: &str) -> Result<Lead> {
         });
     }
     let account = account::find(name)?.with_context(|| {
-        format!("no account named {name}; see `roomia account list` or lead with claude or codex")
+        format!(
+            "no account named {name}; see `roomia account list` or lead with {}",
+            LEADERS.join(", ")
+        )
     })?;
     ensure!(
-        matches!(account.service.as_str(), "claude" | "codex"),
-        "roomia lead supports claude and codex accounts, not {}",
+        LEADERS.contains(&account.service.as_str()),
+        "roomia lead supports {} accounts, not {}",
+        LEADERS.join(", "),
         account.service
     );
     let dir = account
@@ -74,58 +98,131 @@ pub fn resolve(name: &str) -> Result<Lead> {
     })
 }
 
-/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server.
-pub fn command(lead: &Lead, room: &Path, exe: &Path, home: &Path, extra: &[String]) -> Command {
+/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server, or the
+/// setup to do first when the CLI takes MCP servers only from a file.
+pub fn command(
+    lead: &Lead,
+    room: &Path,
+    exe: &Path,
+    home: &Path,
+    extra: &[String],
+) -> Result<Launch> {
     let service = lead.service.as_str();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
         .unwrap_or_else(|_| service.to_owned());
     let mut cmd = Command::new(program);
-    for variable in account::AUTH_VARS {
-        cmd.env_remove(variable);
+    // Only Claude and Codex have accounts in their own config dir; the others keep theirs.
+    if let Some(variable) = quota::dir_variable(service) {
+        for variable in account::AUTH_VARS {
+            cmd.env_remove(variable);
+        }
+        match lead
+            .dir
+            .clone()
+            .or_else(|| quota::primary_override(service))
+        {
+            Some(dir) => cmd.env(variable, dir),
+            None => cmd.env_remove(variable),
+        };
     }
     for (key, value) in &lead.env {
         cmd.env(key, value);
     }
-    let variable = quota::dir_variable(service).expect("claude or codex");
-    match lead
-        .dir
-        .clone()
-        .or_else(|| quota::primary_override(service))
-    {
-        Some(dir) => cmd.env(variable, dir),
-        None => cmd.env_remove(variable),
-    };
     cmd.env(LEADER_VAR, &lead.name);
-    if env::var_os("MCP_TOOL_TIMEOUT").is_none() {
-        cmd.env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS);
-    }
     let exe = exe.display().to_string();
-    let room = room.display().to_string();
-    if service == "claude" {
-        let servers = json!({"mcpServers": {"roomia": {
-            "type": "stdio", "command": exe, "args": ["--room", room, "mcp"],
-        }}});
-        cmd.arg("--mcp-config").arg(servers.to_string());
-        // A config dir other than the default does not load `~/.claude/CLAUDE.md`.
-        if lead.dir.is_some()
-            && let Ok(text) = fs::read_to_string(home.join(".claude/CLAUDE.md"))
-            && !text.trim().is_empty()
-        {
-            cmd.arg("--append-system-prompt").arg(text);
+    let room_text = room.display().to_string();
+    let args = json!(["--room", room_text, "mcp"]);
+    let server_env = json!({LEADER_VAR: lead.name});
+    match service {
+        "claude" => {
+            if env::var_os("MCP_TOOL_TIMEOUT").is_none() {
+                cmd.env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS);
+            }
+            let servers = json!({"mcpServers": {"roomia": {
+                "type": "stdio", "command": exe, "args": args,
+            }}});
+            cmd.arg("--mcp-config").arg(servers.to_string());
+            // A config dir other than the default does not load `~/.claude/CLAUDE.md`.
+            if lead.dir.is_some()
+                && let Ok(text) = fs::read_to_string(home.join(".claude/CLAUDE.md"))
+                && !text.trim().is_empty()
+            {
+                cmd.arg("--append-system-prompt").arg(text);
+            }
         }
-    } else {
-        // JSON strings and arrays of strings are valid TOML values.
-        let args = json!(["--room", room, "mcp"]);
-        for setting in [
-            format!("mcp_servers.roomia.command={}", json!(exe)),
-            format!("mcp_servers.roomia.args={args}"),
-            "mcp_servers.roomia.tool_timeout_sec=660".to_owned(),
-        ] {
-            cmd.arg("-c").arg(setting);
+        "codex" => {
+            // JSON strings and arrays of strings are valid TOML values. Codex passes MCP servers
+            // only a few of its variables, so the leader's name goes in the server's `env`.
+            for setting in [
+                format!("mcp_servers.roomia.command={}", json!(exe)),
+                format!("mcp_servers.roomia.args={args}"),
+                "mcp_servers.roomia.tool_timeout_sec=660".to_owned(),
+                format!("mcp_servers.roomia.env.{LEADER_VAR}={}", json!(lead.name)),
+            ] {
+                cmd.arg("-c").arg(setting);
+            }
         }
+        "opencode" => {
+            // Added to any config the user already passes this way.
+            let existing = env::var("OPENCODE_CONFIG_CONTENT").ok();
+            let mut config = match existing.as_deref().map(serde_json::from_str::<Value>) {
+                None => json!({}),
+                Some(Ok(config)) if config.is_object() => config,
+                Some(_) => bail!("OPENCODE_CONFIG_CONTENT is not a JSON object"),
+            };
+            if !config["mcp"].is_object() {
+                config["mcp"] = json!({});
+            }
+            config["mcp"]["roomia"] = json!({
+                "type": "local",
+                "command": [exe.as_str(), "--room", room_text.as_str(), "mcp"],
+                "environment": server_env,
+                "enabled": true,
+            });
+            cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        }
+        "copilot" => {
+            let servers = json!({"mcpServers": {"roomia": {
+                "type": "local", "command": exe, "args": args, "env": server_env, "tools": ["*"],
+            }}});
+            cmd.arg("--additional-mcp-config").arg(servers.to_string());
+        }
+        "agy" => {
+            let file = home.join(AGY_MCP_CONFIG);
+            if !registered(&file, room) {
+                let block = json!({"mcpServers": {"roomia": {
+                    "command": exe, "args": args, "env": server_env, "timeoutSeconds": 660,
+                }}});
+                return Ok(Launch::Setup(format!(
+                    "agy reads MCP servers only from a file. Add this once to {} (or to \
+                     <workspace>/.agents/mcp_config.json), next to any servers already there:\n{}",
+                    file.display(),
+                    serde_json::to_string_pretty(&block).expect("JSON")
+                )));
+            }
+        }
+        other => bail!("roomia lead cannot start {other}"),
     }
     cmd.args(extra);
-    cmd
+    Ok(Launch::Run(cmd))
+}
+
+/// Whether the MCP config `file` has a `roomia` server for `room`.
+fn registered(file: &Path, room: &Path) -> bool {
+    let Ok(config) = fs::read_to_string(file)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| Ok(serde_json::from_str::<Value>(&text)?))
+    else {
+        return false;
+    };
+    let real = |path: &str| Path::new(path).canonicalize().ok();
+    config["mcpServers"]["roomia"]["args"]
+        .as_array()
+        .is_some_and(|args| {
+            args.iter()
+                .filter_map(Value::as_str)
+                .any(|arg| arg == room.to_string_lossy() || real(arg).as_deref() == Some(room))
+        })
 }
 
 /// Codex reads global instructions from `$CODEX_HOME/AGENTS.md`; say so when a lead session in
@@ -158,9 +255,20 @@ pub fn run(room: &Path, name: &str, extra: &[String]) -> Result<()> {
     let room = room
         .canonicalize()
         .with_context(|| format!("no room at {}", room.display()))?;
-    let cmd = command(&lead, &room, &env::current_exe()?, &home, extra);
-    let error = roomia_core::platform::exec(cmd);
-    bail!("could not start {}: {error}", lead.service)
+    match command(&lead, &room, &env::current_exe()?, &home, extra)? {
+        Launch::Run(cmd) => {
+            let error = roomia_core::platform::exec(cmd);
+            bail!("could not start {}: {error}", lead.service)
+        }
+        Launch::Setup(text) => {
+            println!("{text}");
+            eprintln!(
+                "{} was not started: do the setup above once, then run `roomia lead {}` again.",
+                lead.service, lead.name
+            );
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +285,13 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    fn started(launch: Result<Launch>) -> Command {
+        match launch.unwrap() {
+            Launch::Run(cmd) => cmd,
+            Launch::Setup(text) => panic!("asked for setup: {text}"),
+        }
     }
 
     fn args(cmd: &Command) -> Vec<String> {
@@ -196,13 +311,13 @@ mod tests {
             dir: Some(home.path().join(".claude-claude2")),
             env: Vec::new(),
         };
-        let cmd = command(
+        let cmd = started(command(
             &lead,
             Path::new("/r/.roomia"),
             Path::new("/bin/roomia"),
             home.path(),
             &["--resume".into()],
-        );
+        ));
         let envs = envs(&cmd);
         let dir = home.path().join(".claude-claude2").display().to_string();
         assert!(envs.contains(&("CLAUDE_CONFIG_DIR".into(), Some(dir))));
@@ -230,7 +345,13 @@ mod tests {
                 fs::create_dir_all(home.join(".claude")).unwrap();
                 fs::write(home.join(".claude/CLAUDE.md"), "Be terse.").unwrap();
                 let lead = resolve("claude").unwrap();
-                let cmd = command(&lead, Path::new("/r"), Path::new("/bin/roomia"), home, &[]);
+                let cmd = started(command(
+                    &lead,
+                    Path::new("/r"),
+                    Path::new("/bin/roomia"),
+                    home,
+                    &[],
+                ));
                 assert!(envs(&cmd).contains(&("CLAUDE_CONFIG_DIR".into(), None)));
                 assert!(envs(&cmd).contains(&(LEADER_VAR.into(), Some("claude".into()))));
                 assert!(!args(&cmd).iter().any(|arg| arg == "--append-system-prompt"));
@@ -249,13 +370,13 @@ mod tests {
             dir: Some(home.path().join(".codex-codex2")),
             env: Vec::new(),
         };
-        let cmd = command(
+        let cmd = started(command(
             &lead,
             Path::new("/r"),
             Path::new("/bin/roomia"),
             home.path(),
             &[],
-        );
+        ));
         assert_eq!(
             args(&cmd),
             [
@@ -265,6 +386,8 @@ mod tests {
                 "mcp_servers.roomia.args=[\"--room\",\"/r\",\"mcp\"]",
                 "-c",
                 "mcp_servers.roomia.tool_timeout_sec=660",
+                "-c",
+                "mcp_servers.roomia.env.ROOMIA_LEADER=\"codex2\"",
             ]
         );
         assert_eq!(

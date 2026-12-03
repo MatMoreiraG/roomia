@@ -189,9 +189,11 @@ enum Action {
         leader: Option<String>,
     },
     Mcp,
-    /// Open an interactive leader session on ACCOUNT (claude, codex or an extra account such as
-    /// claude2) with roomia's MCP server for this room and your global instructions. It runs in the
-    /// account's interactive config dir (`~/.claude-NAME` or its first alias), not the one jobs use.
+    /// Open an interactive leader session on ACCOUNT (claude, codex, opencode, copilot, agy or an
+    /// extra account such as claude2) with roomia's MCP server for this room. A Claude or Codex
+    /// account runs in its interactive config dir (`~/.SERVICE-NAME` or its first alias), not the
+    /// one jobs use. agy takes MCP servers only from a file: until roomia is there, this prints the
+    /// block to add.
     Lead {
         account: String,
         /// Extra arguments for the CLI, after `--`.
