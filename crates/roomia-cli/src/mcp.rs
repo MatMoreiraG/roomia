@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use roomia_core::{
     action_cost,
     adapter::Effort,
@@ -1093,10 +1093,22 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
                 Reading::Limited => json!({"kind": "limited", "used_percent": 100.0}),
                 Reading::Unknown => json!({"kind": "unknown"}),
             };
+            let mut display = quota.display(window, now);
+            let age = window.read_at.map(|time| (now - time).num_seconds().max(0));
+            if let Some(reset) = window.resets_at
+                && !matches!(window.used, Reading::Limited)
+                && window.credits.is_none()
+            {
+                display.push_str(&format!(" · resets {} local", posture::reset_time(reset, now)));
+            }
+            if age.is_some_and(|seconds| seconds > 3600) {
+                display.push_str(" · stale reading");
+            }
             let mut value = json!({
                 "name": window.name, "used": used, "resets_at": window.resets_at,
-                "read_at": window.read_at, "display": quota.display(window, now),
-                "age_seconds": window.read_at.map(|time| (now - time).num_seconds().max(0)),
+                "resets_at_local": window.resets_at.map(|time| time.with_timezone(&Local)),
+                "resets_in": window.resets_at.map(|time| (time - now).num_seconds().max(0)),
+                "read_at": window.read_at, "display": display, "age_seconds": age,
                 "note": window.note(&quota.agent, now)
             });
             if let Some(credits) = window.credits {
@@ -1235,6 +1247,36 @@ mod tests {
             quota_json(quota, now)["windows"][0]["used"],
             json!({"kind": "range", "used_percent_low": 80.0, "used_percent_high": 90.0, "estimate": true})
         );
+    }
+
+    #[test]
+    fn quota_json_reports_local_reset_and_stale_reading() {
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let reset = now + chrono::TimeDelta::hours(3);
+        let quota = Quota {
+            agent: "codex".into(),
+            windows: vec![Window {
+                name: "5 h".into(),
+                used: Reading::Exact(70.0),
+                resets_at: Some(reset),
+                read_at: Some(now - chrono::TimeDelta::hours(2)),
+                credits: None,
+            }],
+            limits: Default::default(),
+            plan: None,
+            error: None,
+        };
+        let value = quota_json(quota, now);
+        let window = &value["windows"][0];
+        assert_eq!(window["resets_at"], json!(reset));
+        assert_eq!(
+            window["resets_at_local"],
+            json!(reset.with_timezone(&Local))
+        );
+        assert_eq!(window["resets_in"], 10_800);
+        let display = window["display"].as_str().unwrap();
+        assert!(display.contains(&format!("resets {} local", posture::reset_time(reset, now))));
+        assert!(display.contains("stale reading"));
     }
 
     #[test]
