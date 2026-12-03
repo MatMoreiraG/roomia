@@ -7,6 +7,9 @@ use anyhow::Result;
 use roomia_core::room::Room;
 use serde_json::{Value, json};
 
+mod terminal;
+use terminal::terminal_output;
+
 struct Fixture {
     dir: tempfile::TempDir,
     room: Room,
@@ -95,7 +98,7 @@ impl Fixture {
 }
 
 fn run(command: &mut Command) -> Result<std::process::Output> {
-    let output = command.output()?;
+    let output = terminal_output(command)?;
     anyhow::ensure!(
         output.status.success(),
         "{}",
@@ -209,7 +212,7 @@ fn agy_prints_its_one_time_mcp_setup_until_roomia_is_registered() -> Result<()> 
 #[test]
 fn an_unknown_leader_names_the_supported_clis() -> Result<()> {
     let fixture = Fixture::new()?;
-    let output = fixture.lead("nobody", &[]).output()?;
+    let output = terminal_output(&mut fixture.lead("nobody", &[]))?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
     assert!(
