@@ -140,7 +140,10 @@ impl Adapter for Codex {
                     fallback = rollout_requests(&path, offset);
                 }
                 session.measured = fallback.measurement().or_else(|| requests.measurement());
-                let mut reply = parsed?;
+                let mut reply = parsed.map_err(|error| {
+                    let used = session.measured.map(|measured| measured.usage);
+                    explain_failure(error, fallback.error.take(), used)
+                })?;
                 let metrics = &mut reply.metrics;
                 metrics.context_start = metrics.context_start.or(fallback.metrics.context_start);
                 metrics.context_end = metrics.context_end.or(fallback.metrics.context_end);
@@ -169,6 +172,46 @@ impl Adapter for Codex {
     fn quota(&self, _room: &Room) -> Quota {
         read_codex_sessions(&self.sessions(), Utc::now())
     }
+}
+
+/// Adds what the session file says to a failed run: the provider's error (a safety refusal, for
+/// example, which `codex exec` does not print) and the tokens the run used before it stopped.
+fn explain_failure(
+    error: anyhow::Error,
+    provider: Option<String>,
+    used: Option<Usage>,
+) -> anyhow::Error {
+    let tokens = used
+        .filter(|used| used.input_tokens + used.output_tokens > 0)
+        .map(|used| {
+            format!(
+                " after using {} input tokens ({} cached) and {} output tokens",
+                used.input_tokens, used.cached_tokens, used.output_tokens
+            )
+        });
+    match (provider, tokens) {
+        (Some(message), tokens) => error.context(format!(
+            "Codex stopped{}: {message}",
+            tokens.unwrap_or_default()
+        )),
+        (None, Some(tokens)) => error.context(format!("Codex failed{tokens}")),
+        (None, None) => error,
+    }
+}
+
+/// The text of an error in a session record: a string, or an object with a message.
+fn error_text(error: &Value) -> Option<String> {
+    let text = match error {
+        Value::Null => return None,
+        Value::String(text) => text.clone(),
+        Value::Object(fields) => fields
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| error.to_string(), str::to_owned),
+        other => other.to_string(),
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(500).collect())
 }
 
 /// The error message of a `turn.failed` event, if the run had one.
@@ -267,6 +310,8 @@ struct Requests {
     last_total: Option<Usage>,
     metrics: CallMetrics,
     usage: Usage,
+    /// The provider's error from the session file: `task_complete.error`, else an `error` event.
+    error: Option<String>,
 }
 
 impl Requests {
@@ -280,6 +325,16 @@ impl Requests {
             self.metrics
                 .request(event["usage"]["input_tokens"].as_u64());
             self.usage.add(usage(&event["usage"]));
+        }
+        if event["type"] == "task_complete"
+            && let Some(error) = error_text(&event["error"])
+        {
+            self.error = Some(error);
+        } else if event["type"] == "error"
+            && self.error.is_none()
+            && let Some(error) = error_text(&event["message"])
+        {
+            self.error = Some(error);
         }
         if event["type"] != "token_count" {
             return;
@@ -360,6 +415,51 @@ mod tests {
                 steps: Some(2)
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_run_reports_the_provider_error_and_tokens_from_the_session_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-date-refused.jsonl");
+        fs::write(
+            &path,
+            br#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":916000,"cached_input_tokens":800000,"output_tokens":2000},"last_token_usage":{"input_tokens":916000,"cached_input_tokens":800000,"output_tokens":2000}}}}
+{"type":"event_msg","payload":{"type":"error","message":"stream error"}}
+{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"This request was flagged for possible cybersecurity risk."}}}
+"#,
+        )?;
+        let requests = rollout_requests(&path, 0);
+        let used = requests.measurement().map(|measured| measured.usage);
+        let error = explain_failure(
+            anyhow::anyhow!("Codex exited with status 1: Reading additional input from stdin..."),
+            requests.error,
+            used,
+        );
+        let text = format!("{error:#}");
+        assert!(
+            text.starts_with(
+                "Codex stopped after using 916000 input tokens (800000 cached) and 2000 output \
+                 tokens: This request was flagged for possible cybersecurity risk."
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Reading additional input"), "{text}");
+        // Without a provider error the tokens still show; with neither the error is unchanged.
+        let error = explain_failure(anyhow::anyhow!("exit 1"), None, used);
+        assert!(format!("{error:#}").starts_with("Codex failed after using 916000"));
+        let error = explain_failure(anyhow::anyhow!("exit 1"), None, None);
+        assert_eq!(format!("{error:#}"), "exit 1");
+        assert_eq!(
+            error_text(&serde_json::json!("plain")).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            error_text(&serde_json::json!({"code": 1})).as_deref(),
+            Some(r#"{"code":1}"#)
+        );
+        assert_eq!(error_text(&Value::Null), None);
         Ok(())
     }
 
