@@ -4,8 +4,8 @@
 //! account. Every rule lives in [`assess`]; `[posture]` in `~/.config/roomia/config.toml` and
 //! `room.toml` (the room wins per field) tunes the thresholds, forces a mode or replaces a text.
 //!
-//! Seam for what comes next: a per-action cost estimator or a periodic reminder takes the same
-//! [`Setup`] and [`Posture`]. [`assess`] and [`briefing`] are pure, so they can run at any time.
+//! The per-action cost estimate (`action_cost`) takes the same [`Setup`]. [`assess`] and
+//! [`briefing`] are pure, so they can run at any time.
 
 use std::{fmt::Write, fs, path::Path};
 

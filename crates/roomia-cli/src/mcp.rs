@@ -379,6 +379,35 @@ fn tools(room: &Room) -> Vec<Value> {
     ]
 }
 
+/// The cost estimate for a call, made before it starts: "do it yourself" against the agent named,
+/// or the one auto routing picks. None when continuing a job or when routing fails (the call
+/// reports that itself).
+fn call_estimate(
+    room: &Room,
+    connection: &Connection,
+    name: Option<&str>,
+    continues_job: bool,
+    task: &str,
+    route: impl FnOnce() -> Result<(Option<Tier>, Option<String>)>,
+) -> Option<String> {
+    if continues_job {
+        return None;
+    }
+    let agent = match name.filter(|name| *name != "auto") {
+        Some(name) => name.to_owned(),
+        None => {
+            let (tier, kind) = route().ok()?;
+            let tier =
+                tier.or_else(|| kind.is_none().then(|| roomia_core::route::infer_tier(task)));
+            let settings = Settings::load(room.path()).ok()?;
+            route_task(room, task, tier, kind.as_deref(), &settings)
+                .ok()?
+                .agent
+        }
+    };
+    briefing::estimate(room, connection.client().as_deref(), &[&agent], task).ok()
+}
+
 fn call_tool(
     room: &Room,
     params: &Value,
@@ -513,6 +542,17 @@ fn call_tool(
                 }
             }
             let trusted = connection.ensure_trust(room, write)?;
+            let cost_estimate = call_estimate(
+                room,
+                connection,
+                name,
+                matches!(
+                    continuation,
+                    Some(roomia_core::call_policy::Continue::Job(_))
+                ),
+                string("task")?,
+                || Ok((tier()?, kind()?)),
+            );
             let result = calls::call(
                 room,
                 name.unwrap_or("auto"),
@@ -531,6 +571,12 @@ fn call_tool(
                 },
                 |question| Ok(connection.ask(question, write)),
             );
+            let result = result.map(|mut result| {
+                if let Some(estimate) = cost_estimate {
+                    result["cost_estimate"] = estimate.into();
+                }
+                result
+            });
             if trusted || connection.sent_trust_notice.swap(true, Ordering::Relaxed) {
                 return result;
             }
@@ -606,13 +652,28 @@ fn call_tool(
             }
             Ok(result)
         }
-        "route" => Ok(serde_json::to_value(route_task(
-            room,
-            string("task")?,
-            tier()?,
-            kind()?.as_deref(),
-            &Settings::load(room.path())?,
-        )?)?),
+        "route" => {
+            let task = string("task")?;
+            let decision = route_task(
+                room,
+                task,
+                tier()?,
+                kind()?.as_deref(),
+                &Settings::load(room.path())?,
+            )?;
+            let picks: Vec<_> = decision
+                .ranked
+                .iter()
+                .take(2)
+                .map(|candidate| candidate.agent.as_str())
+                .collect();
+            let estimate = briefing::estimate(room, connection.client().as_deref(), &picks, task);
+            let mut value = serde_json::to_value(decision)?;
+            if let Ok(estimate) = estimate {
+                value["cost_estimate"] = estimate.into();
+            }
+            Ok(value)
+        }
         "agent_lesson" => manual::add_lesson(room, string("agent")?, string("lesson")?),
         "agent_manual" => manual::read(
             room,
