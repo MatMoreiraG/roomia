@@ -251,6 +251,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     assert_eq!(tool_data("job_status", json!({"id": 2}))?["id"], running[1]);
     let removed = tool_data("job_cancel", json!({"id":cancelled["id"]}))?;
     assert_eq!(removed["error"], "cancelled");
+    assert!(removed.get("task").is_none());
     assert_eq!(
         tool_data("room_status", json!({"n": 0}))?["jobs"]
             .as_array()
