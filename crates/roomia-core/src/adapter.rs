@@ -118,11 +118,9 @@ impl Turn {
         {
             result.extend(metrics);
         }
+        // One field only: a `warnings` copy of the same text doubled large results.
         if let Some(warning) = &self.warning {
             result["warning"] = warning.as_str().into();
-        }
-        if let Some(warning) = &self.warning {
-            result["warnings"] = json!([warning]);
         }
         if self.worktree_merge_blocked {
             result["worktree_merge_blocked"] = true.into();
@@ -1387,6 +1385,16 @@ fn terminate(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_carries_its_warning_in_one_field_only() -> Result<()> {
+        let mut turn = turn(Some("s"), Some("reply"), Usage::default())?;
+        turn.warning = Some("Workspace changes between snapshots shared with chair 2".into());
+        let result = turn.result("codex", &Config::default());
+        assert_eq!(result["warning"], turn.warning.unwrap().as_str());
+        assert!(result.get("warnings").is_none(), "{result}");
+        Ok(())
+    }
 
     #[test]
     fn built_in_agents_run_on_the_primary_even_from_another_accounts_session() {
