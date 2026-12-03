@@ -469,21 +469,29 @@ pub(crate) fn call(
         config.config_dir.as_deref(),
         &Budgets::load()?,
     );
+    let read_quota = {
+        let (adapter, home, room, dir) = (
+            adapter.to_owned(),
+            config.home.clone(),
+            room.path().to_owned(),
+            config.config_dir.clone(),
+        );
+        let account = config.account_name(&adapter).to_owned();
+        move |now| {
+            let mut quota = match adapter.as_str() {
+                "claude" => quota::read_claude_account(&home, &room, dir.as_deref(), now),
+                "codex" => quota::read_codex_account(&home, dir.as_deref(), now),
+                "agy" => quota::read_agy(&home, &room, now),
+                _ => unreachable!("unsupported quota limits"),
+            };
+            quota.agent.clone_from(&account);
+            quota
+        }
+    };
     if !limits.is_empty() {
-        let now = Utc::now();
-        let mut quota = match adapter {
-            "claude" => quota::read_claude_account(
-                &config.home,
-                room.path(),
-                config.config_dir.as_deref(),
-                now,
-            ),
-            "codex" => quota::read_codex_account(&config.home, config.config_dir.as_deref(), now),
-            "agy" => quota::read_agy(&config.home, room.path(), now),
-            _ => unreachable!("unsupported quota limits"),
-        };
-        quota.agent = config.account_name(adapter).to_owned();
-        quota.with_limits(limits).check_limits()?;
+        read_quota(Utc::now())
+            .with_limits(limits.clone())
+            .check_limits()?;
     }
     let options = &config.sessions;
     let costs = if options.continuation == Continue::Latest(false) {
@@ -587,6 +595,15 @@ pub(crate) fn call(
     session.save_to = Some((Jobs::new(room), job.clone()));
     let mut result = {
         let _watch = activity::watch_room(room);
+        // Claude and Codex readings move while the job runs (stream events, rollouts); agy's
+        // only move on a probe, so watching it would not see the share being crossed.
+        let _share = (!limits.is_empty() && matches!(adapter, "claude" | "codex")).then(|| {
+            crate::share_watch::start(
+                Box::new(read_quota),
+                limits,
+                Instant::now() + crate::share_watch::INTERVAL,
+            )
+        });
         run(&config, &role, &mut session, &prompt)
     };
     let seconds = started.elapsed().as_secs_f64();
@@ -618,9 +635,9 @@ pub(crate) fn call(
         result = Err(error.context(warning.clone()));
     }
     let left_behind = || activity::failure_note(room, report.changes.as_deref(), started_at);
-    if result
-        .as_ref()
-        .is_err_and(|error| error.is::<CallTimeout>())
+    // Any failure can leave work on disk: a timeout, a stop at the quota share, or the CLI
+    // dying on the provider's 429 halfway through.
+    if result.is_err()
         && let Some(note) = left_behind()
         && let Err(error) = result
     {
@@ -699,12 +716,14 @@ pub(crate) fn call(
         )?;
     }
     if let Some(id) = session_id {
-        let changed =
-            if cancelled.is_err() || result.as_ref().is_err_and(|err| err.is::<CallTimeout>()) {
-                interrupted.insert(id.to_owned())
-            } else {
-                result.is_ok() && had_interruption && interrupted.remove(id)
-            };
+        let changed = if cancelled.is_err()
+            || result.as_ref().is_err_and(|err| {
+                err.is::<CallTimeout>() || err.is::<crate::share_watch::ShareReached>()
+            }) {
+            interrupted.insert(id.to_owned())
+        } else {
+            result.is_ok() && had_interruption && interrupted.remove(id)
+        };
         if changed {
             atomic_write(&marker, &serde_json::to_vec(&interrupted)?)?;
         }
@@ -1109,6 +1128,9 @@ pub(crate) fn spawn_checked(
                 jobs::check_cancelled()?;
             }
             check()?;
+            if limits.cli {
+                crate::share_watch::check()?;
+            }
             if stdout_done
                 && stderr_done
                 && let Some(status) = status

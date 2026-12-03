@@ -2989,7 +2989,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
 }
 
 #[test]
-fn a_job_that_fails_by_token_cap_or_idle_timeout_names_the_files_it_wrote() -> Result<()> {
+fn a_job_that_fails_by_token_cap_timeout_or_a_429_names_the_files_it_wrote() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -3000,6 +3000,7 @@ fn a_job_that_fails_by_token_cap_or_idle_timeout_names_the_files_it_wrote() -> R
 echo report > deliverables/report.md
 case "$*" in
 *silent*) /bin/sleep 5 ;;
+*limited*) echo 'ERROR: 429 usage limit reached' >&2; exit 1 ;;
 esac
 printf '%s\n' '{"type":"thread.started","thread_id":"big-job"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"finished"}}'
@@ -3030,6 +3031,15 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("without output"), "{stderr}");
     assert!(stderr.contains("usable result may exist"), "{stderr}");
+    assert!(stderr.contains("deliverables/report.md"), "{stderr}");
+
+    // A CLI that dies on the provider's 429 halfway also leaves its work reported.
+    let output = cli(&room, home)
+        .args(["call", "codex", "limited"])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("usage limit"), "{stderr}");
     assert!(stderr.contains("deliverables/report.md"), "{stderr}");
     Ok(())
 }

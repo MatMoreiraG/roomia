@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 mod agy;
 pub mod copilot;
-mod limits;
+pub(crate) mod limits;
 
 pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
 mod opencode;
