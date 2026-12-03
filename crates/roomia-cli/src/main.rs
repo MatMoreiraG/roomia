@@ -199,6 +199,9 @@ enum Action {
     },
     Quota {
         agent: Option<String>,
+        /// Make a minimal paid call on each Claude account whose reading is over an hour old.
+        #[arg(long)]
+        refresh: bool,
     },
     /// Print the leader's posture and briefing, as MCP gives it on connect.
     Briefing {
@@ -1148,7 +1151,7 @@ fn main() -> Result<()> {
             human_command()?;
             worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
         }
-        Action::Quota { agent } => {
+        Action::Quota { agent, refresh } => {
             let room = room_path
                 .join("sessions.json")
                 .is_file()
@@ -1161,6 +1164,13 @@ fn main() -> Result<()> {
                 .as_ref()
                 .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
             instances::refresh_quotas(path, &workspace, &settings, &selected)?;
+            if refresh {
+                for line in
+                    instances::refresh_claude(path, &settings, &selected, agent.is_some())
+                {
+                    println!("{line}");
+                }
+            }
             let quotas = instances::quotas(path, &settings, &selected)?;
             let now = Utc::now();
             println!("{:<16} Quota", "Account");
