@@ -24,10 +24,14 @@ pub(crate) struct Worktree {
     pub path: PathBuf,
     git_dir: PathBuf,
     common_git_dir: PathBuf,
+    shared_git_dir: PathBuf,
+    shared_objects: PathBuf,
+    alternates: Vec<u8>,
     project: PathBuf,
     target: String,
     branch: String,
     base: String,
+    base_ref: String,
 }
 
 impl Worktree {
@@ -41,47 +45,104 @@ impl Worktree {
         let target = git_text(&project, &["symbolic-ref", "HEAD"])
             .context("worktree mode needs a checked-out branch")?;
         let base = git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-        ensure!(
-            worktree_git(&project, ["ls-tree", &base, "--", ".roomia"])?
-                .stdout
-                .is_empty(),
-            "worktree mode requires .roomia to be outside the tracked project files"
-        );
-        let common_git_dir = PathBuf::from(git_text(
+        ensure_untracked_room(room, &project, &base)?;
+        let shared_git_dir = PathBuf::from(git_text(
             &project,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
         )?)
         .canonicalize()?;
+        let shared_objects = shared_git_dir.join("objects").canonicalize()?;
         let directory = state::directory("worktrees")?;
         state::external(&directory, room)?;
         let key = format!("{}-{id}", state::path_digest(room.path()));
-        let path = directory.join(&key);
+        let job_dir = directory.join(&key);
+        let path = job_dir.join("checkout");
+        let common_git_dir = job_dir.join("git");
         let branch = format!("roomia/{key}/work");
+        let base_ref = format!("refs/roomia/worktrees/{key}");
         ensure!(
             project.to_str().is_some() && path.to_str().is_some(),
             "worktree paths must be UTF-8"
         );
-        worktree_git(
-            &project,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-b"),
-                OsStr::new(&branch),
-                path.as_os_str(),
-                OsStr::new(&base),
-            ],
-        )
-        .with_context(|| format!("creating worktree {} on {branch}", path.display()))?;
-        let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
+        fs::create_dir(&job_dir)?;
+        let mut pinned = false;
+        let setup: Result<_> = (|| {
+            // Keep the alternate's starting objects reachable if the room branch is rewritten.
+            worktree_git(&project, ["update-ref", &base_ref, &base, ""])?;
+            pinned = true;
+            // Keep the job's ref and its objects together in a private common Git directory.
+            // A local shared clone reads the project's objects through an alternate.
+            worktree_git(
+                &project,
+                [
+                    OsStr::new("clone"),
+                    OsStr::new("--shared"),
+                    OsStr::new("--mirror"),
+                    OsStr::new("--origin=roomia-source"),
+                    OsStr::new("--"),
+                    project.as_os_str(),
+                    common_git_dir.as_os_str(),
+                ],
+            )?;
+            worktree_git(
+                &common_git_dir,
+                [
+                    "config",
+                    "--local",
+                    "--remove-section",
+                    "remote.roomia-source",
+                ],
+            )?;
+            worktree_git(
+                &common_git_dir,
+                [
+                    OsStr::new("config"),
+                    OsStr::new("--local"),
+                    OsStr::new("--add"),
+                    OsStr::new("include.path"),
+                    shared_git_dir.join("config").as_os_str(),
+                ],
+            )?;
+            // The included config usually belongs to a non-bare repository.
+            worktree_git(
+                &common_git_dir,
+                ["config", "--local", "--add", "core.bare", "true"],
+            )?;
+            let alternates = fs::read(common_git_dir.join("objects/info/alternates"))?;
+            worktree_git(
+                &common_git_dir,
+                [
+                    OsStr::new("worktree"),
+                    OsStr::new("add"),
+                    OsStr::new("-b"),
+                    OsStr::new(&branch),
+                    path.as_os_str(),
+                    OsStr::new(&base),
+                ],
+            )?;
+            let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
+            Ok((git_dir, alternates))
+        })();
+        if setup.is_err() {
+            let _ = fs::remove_dir_all(&job_dir);
+            if pinned {
+                let _ = worktree_git(&project, ["update-ref", "-d", &base_ref, &base]);
+            }
+        }
+        let (git_dir, alternates) =
+            setup.with_context(|| format!("creating worktree {} on {branch}", path.display()))?;
         Ok(Self {
             path,
             git_dir,
             common_git_dir,
+            shared_git_dir,
+            shared_objects,
+            alternates,
             project,
             target,
             branch,
             base,
+            base_ref,
         })
     }
 
@@ -93,7 +154,8 @@ impl Worktree {
         let parent = Path::new(&self.branch)
             .parent()
             .expect("namespaced worktree branch");
-        let mut writable_git = vec![self.git_dir.clone(), self.common_git_dir.join("objects")];
+        let objects = self.common_git_dir.join("objects");
+        let mut writable_git = vec![self.git_dir.clone(), objects.clone()];
         for prefix in ["refs/heads", "logs/refs/heads"] {
             let path = self.common_git_dir.join(prefix).join(parent);
             if path.is_dir() {
@@ -103,12 +165,16 @@ impl Worktree {
         WorktreeMounts {
             project: self.project.clone(),
             common_git: self.common_git_dir.clone(),
+            shared_git: self.shared_git_dir.clone(),
+            shared_objects: self.shared_objects.clone(),
+            objects_info: objects.join("info"),
             writable_git,
         }
     }
 
     pub(crate) fn report(&self, before: &WorkspaceDiff) -> Result<Report> {
         self.verify_admin()?;
+        self.verify_objects()?;
         let changes = before
             .changes(&self.snapshot()?, &self.path)
             .context("could not compare changes in the job worktree")?;
@@ -117,8 +183,10 @@ impl Worktree {
 
     pub(crate) fn recovery(&self) -> String {
         let worktree = shell_quote(&self.path.to_string_lossy());
+        let private_git = shell_quote(&self.common_git_dir.to_string_lossy());
         let project = shell_quote(&self.project.to_string_lossy());
         let branch = shell_quote(&self.branch);
+        let base_ref = shell_quote(&self.base_ref);
         let target = shell_quote(
             self.target
                 .strip_prefix("refs/heads/")
@@ -130,8 +198,11 @@ impl Worktree {
              If there are job changes to save, review them, then run `git -C {worktree} add -A` \
              and `git -C {worktree} commit -m 'Save chair work'`.\n\
              Once the room checkout is clean, run `git -C {project} switch -- {target}` \
+             and `git -C {project} -c fetch.fsckObjects=true fetch --no-tags -- {private_git} {branch}:{branch}` \
              and `git -C {project} merge --no-autostash --no-overwrite-ignore -- {branch}`. \
-             Resolve any conflicts before removing the worktree."
+             Resolve any conflicts before removing the worktree. Once recovered, release the starting \
+             commit with `git -C {project} update-ref -d {base_ref} {}`.",
+            self.base,
         )
     }
 
@@ -142,24 +213,24 @@ impl Worktree {
         if let Err(error) = self.remove() {
             return Ok(Some(format!(
                 "Merged into {}, but kept worktree {} and branch {}: {error:#}\n\
-                 After saving remaining files, run `git -C {} worktree remove -- {}`.",
+                 After saving remaining files, run `git -C {} worktree remove -- {}`. \
+                 Then remove the private Git directory and run `git -C {} update-ref -d {} {}`.",
                 self.target,
                 self.path.display(),
                 self.branch,
-                shell_quote(&self.project.to_string_lossy()),
+                shell_quote(&self.common_git_dir.to_string_lossy()),
                 shell_quote(&self.path.to_string_lossy()),
+                shell_quote(&self.project.to_string_lossy()),
+                shell_quote(&self.base_ref),
+                self.base,
             )));
         }
-        Ok(
-            worktree_git(&self.project, ["branch", "-d", "--", &self.branch])
-                .err()
-                .map(|error| {
-                    format!(
-                        "Merged and removed the worktree. Branch {} remains: {error:#}",
-                        self.branch
-                    )
-                }),
-        )
+        Ok(self.remove_state().err().map(|error| {
+            format!(
+                "Merged and removed the checkout. Cleanup of Git state at {} failed: {error:#}",
+                self.common_git_dir.display()
+            )
+        }))
     }
 
     /// The job can write its own admin directory. Roomia runs Git there outside the
@@ -193,6 +264,7 @@ impl Worktree {
 
     fn integrate(&self, room: &Room, id: &str) -> Result<()> {
         self.verify_admin()?;
+        self.verify_objects()?;
         let branch = format!("refs/heads/{}", self.branch);
         ensure!(
             git_text(&self.path, &["symbolic-ref", "HEAD"])? == branch,
@@ -225,6 +297,10 @@ impl Worktree {
             is_ancestor(project, &self.base, &current)?,
             "the room branch moved away from the job's starting commit"
         );
+        if head == self.base || head == current {
+            return Ok(());
+        }
+        self.import_head(&head)?;
         if is_ancestor(project, &head, &current)? {
             return Ok(());
         }
@@ -275,6 +351,71 @@ impl Worktree {
         Ok(())
     }
 
+    fn verify_objects(&self) -> Result<()> {
+        let objects = self.common_git_dir.join("objects");
+        ensure!(
+            fs::symlink_metadata(&objects)?.is_dir(),
+            "invalid job object directory"
+        );
+        let mut dirs = vec![objects.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                } else {
+                    ensure!(
+                        kind.is_file(),
+                        "invalid job object entry: {}",
+                        entry.path().display()
+                    );
+                }
+            }
+        }
+        ensure!(
+            fs::read(objects.join("info/alternates"))? == self.alternates,
+            "the job changed its Git object alternates"
+        );
+        Ok(())
+    }
+
+    fn import_head(&self, head: &str) -> Result<()> {
+        let output = git_command(&self.path)
+            .args([
+                "rev-list",
+                "--objects",
+                "--no-object-names",
+                "--missing=error",
+                head,
+            ])
+            .stdout(Stdio::null())
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "job commit has incomplete Git objects: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        // Fetch only the checked tip without updating a project ref or FETCH_HEAD.
+        worktree_git(
+            &self.project,
+            [
+                OsStr::new("-c"),
+                OsStr::new("fetch.fsckObjects=true"),
+                OsStr::new("fetch"),
+                OsStr::new("--no-tags"),
+                OsStr::new("--no-recurse-submodules"),
+                OsStr::new("--no-auto-maintenance"),
+                OsStr::new("--no-write-fetch-head"),
+                OsStr::new("--"),
+                self.common_git_dir.as_os_str(),
+                OsStr::new(head),
+            ],
+        )
+        .context("could not import the job commit")?;
+        Ok(())
+    }
+
     fn commit_index(&self, message: &str) -> Result<()> {
         if !worktree_git(&self.path, ["diff", "--cached", "--name-only", "-z"])?
             .stdout
@@ -317,13 +458,14 @@ impl Worktree {
     }
 
     fn remove(&self) -> Result<()> {
+        ensure_no_nested_git(&self.path)?;
         // Git can remove ignored files as part of an ordinary worktree removal.
         ensure!(
             status(&self.path, true)?.is_empty(),
             "files remain in the job worktree"
         );
         worktree_git(
-            &self.project,
+            &self.common_git_dir,
             [
                 OsStr::new("worktree"),
                 OsStr::new("remove"),
@@ -333,13 +475,73 @@ impl Worktree {
         )?;
         Ok(())
     }
+
+    fn remove_state(&self) -> Result<()> {
+        worktree_git(
+            &self.project,
+            ["update-ref", "-d", &self.base_ref, &self.base],
+        )?;
+        fs::remove_dir_all(&self.common_git_dir)?;
+        fs::remove_dir(
+            self.common_git_dir
+                .parent()
+                .context("missing job state directory")?,
+        )?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorktreeMounts {
     pub project: PathBuf,
     pub common_git: PathBuf,
+    pub shared_git: PathBuf,
+    pub shared_objects: PathBuf,
+    pub objects_info: PathBuf,
     pub writable_git: Vec<PathBuf>,
+}
+
+fn ensure_untracked_room(room: &Room, project: &Path, base: &str) -> Result<()> {
+    if let Ok(relative) = room.path().strip_prefix(project)
+        && !relative.as_os_str().is_empty()
+    {
+        ensure!(
+            worktree_git(
+                project,
+                [
+                    OsStr::new("--literal-pathspecs"),
+                    OsStr::new("ls-tree"),
+                    OsStr::new(base),
+                    OsStr::new("--"),
+                    relative.as_os_str(),
+                ],
+            )?
+            .stdout
+            .is_empty(),
+            "worktree mode requires the room directory {} to be outside the tracked project files",
+            room.path().display()
+        );
+    }
+    Ok(())
+}
+
+fn ensure_no_nested_git(root: &Path) -> Result<()> {
+    let mut dirs = vec![root.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name().eq_ignore_ascii_case(".git") {
+                ensure!(
+                    dir == root,
+                    "nested Git metadata remains at {}",
+                    entry.path().display()
+                );
+            } else if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_idle(git_dir: &Path) -> Result<()> {
@@ -976,47 +1178,23 @@ fn intersection(a: &Paths, b: &Paths) -> Paths {
 mod tests {
     use super::*;
 
-    #[test]
-    fn refuses_a_worktree_whose_admin_directory_was_tampered_with() -> Result<()> {
+    fn worktree_project() -> Result<(tempfile::TempDir, PathBuf)> {
         let dir = tempfile::tempdir()?;
         let project = dir.path().canonicalize()?.join("project");
         fs::create_dir(&project)?;
-        let run = |cwd: &Path, args: &[&str]| -> Result<()> {
-            let out = git_command(cwd)
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(args)
-                .output()?;
-            ensure!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            Ok(())
-        };
-        run(&project, &["init", "-q", "-b", "main"])?;
-        run(&project, &["commit", "-q", "--allow-empty", "-m", "base"])?;
-        let path = dir.path().canonicalize()?.join("wt");
-        run(
-            &project,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "-b",
-                "roomia/x/work",
-                path.to_str().unwrap(),
-            ],
-        )?;
-        let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
-        let tree = Worktree {
-            path: path.clone(),
-            git_dir: git_dir.clone(),
-            common_git_dir: project.join(".git").canonicalize()?,
-            project,
-            target: "refs/heads/main".into(),
-            branch: "roomia/x/work".into(),
-            base: String::new(),
-        };
+        worktree_git(&project, ["init", "-q", "-b", "main"])?;
+        fs::write(project.join("seed"), "shared object")?;
+        worktree_git(&project, ["add", "seed"])?;
+        worktree_git(&project, ["commit", "-q", "-m", "base"])?;
+        Ok((dir, project))
+    }
+
+    #[test]
+    fn refuses_a_worktree_whose_admin_directory_was_tampered_with() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(project)?;
+        let tree = Worktree::create(&room, "admin")?;
+        let git_dir = &tree.git_dir;
         tree.verify_admin()?;
 
         fs::write(
@@ -1033,6 +1211,130 @@ mod tests {
 
         fs::write(git_dir.join("commondir"), "/elsewhere\n")?;
         assert!(tree.verify_admin().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn job_objects_stay_private_until_integration() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "private")?;
+        let other = Worktree::create(&room, "other")?;
+        let base = git_text(&project, &["rev-parse", "HEAD"])?;
+        assert_eq!(git_text(&project, &["rev-parse", &job.base_ref])?, base);
+        assert_eq!(
+            git_text(&job.path, &["show", "HEAD:seed"])?,
+            "shared object"
+        );
+        let before = job.snapshot()?;
+        fs::write(job.path.join("result"), "job object")?;
+        worktree_git(&job.path, ["add", "result"])?;
+        worktree_git(&job.path, ["commit", "-m", "private commit"])?;
+        let head = git_text(&job.path, &["rev-parse", "HEAD"])?;
+        assert!(worktree_git(&project, ["cat-file", "-e", &head]).is_err());
+        assert!(worktree_git(&other.path, ["cat-file", "-e", &head]).is_err());
+        assert_eq!(job.report(&before)?.changes.as_deref(), Some("result"));
+        assert!(job.finish(&room, "private")?.is_none());
+        assert!(!job.path.exists());
+        assert!(!job.common_git_dir.exists());
+        assert!(worktree_git(&project, ["show-ref", "--verify", &job.base_ref]).is_err());
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(git_text(&project, &["show", "HEAD:result"])?, "job object");
+        assert_eq!(git_text(&other.path, &["rev-parse", "HEAD"])?, base);
+        other.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_job_object_blocks_merge_and_keeps_checkout() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "missing-object")?;
+        fs::write(job.path.join("result"), "job object")?;
+        worktree_git(&job.path, ["add", "result"])?;
+        worktree_git(&job.path, ["commit", "-m", "private commit"])?;
+        let blob = git_text(&job.path, &["rev-parse", "HEAD:result"])?;
+        let (prefix, suffix) = blob.split_at(2);
+        fs::remove_file(job.common_git_dir.join("objects").join(prefix).join(suffix))?;
+        let error = job.finish(&room, "missing-object").unwrap_err().to_string();
+        assert!(error.contains("incomplete Git objects"), "{error}");
+        assert_eq!(git_text(&project, &["rev-parse", "HEAD"])?, job.base);
+        assert_eq!(fs::read_to_string(job.path.join("result"))?, "job object");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_modified_job_alternates_and_object_symlinks() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "alternates")?;
+        let objects = job.common_git_dir.join("objects");
+        let alternates = objects.join("info/alternates");
+        fs::write(&alternates, b"/elsewhere\n")?;
+        assert!(
+            job.verify_objects()
+                .unwrap_err()
+                .to_string()
+                .contains("alternates")
+        );
+        fs::write(&alternates, &job.alternates)?;
+        std::os::unix::fs::symlink(&job.shared_objects, objects.join("00"))?;
+        assert!(
+            job.verify_objects()
+                .unwrap_err()
+                .to_string()
+                .contains("invalid job object")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_preserves_nested_git_files_and_directories_even_when_status_is_clean() -> Result<()>
+    {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(project)?;
+        let job = Worktree::create(&room, "nested-git")?;
+        let nested = job.path.join("subdir/.git");
+        fs::create_dir(nested.parent().unwrap())?;
+        fs::write(&nested, "user data")?;
+        assert!(status(&job.path, true)?.is_empty());
+        let warning = job.finish(&room, "nested-git")?.unwrap();
+        assert!(warning.contains("nested Git metadata"), "{warning}");
+        assert_eq!(fs::read_to_string(&nested)?, "user data");
+        fs::remove_file(&nested)?;
+        fs::create_dir(&nested)?;
+        fs::write(nested.join("keep"), "user data")?;
+        assert!(status(&job.path, true)?.is_empty());
+        let warning = job.finish(&room, "nested-git")?.unwrap();
+        assert!(warning.contains("nested Git metadata"), "{warning}");
+        assert_eq!(fs::read_to_string(nested.join("keep"))?, "user data");
+        Ok(())
+    }
+
+    #[test]
+    fn checks_the_actual_nested_room_path_for_tracked_files() -> Result<()> {
+        let (dir, project) = worktree_project()?;
+        let nested = Room::init_with_workspace(project.join("ops/desk[1]"), Some(&project))?;
+        worktree_git(
+            &project,
+            ["--literal-pathspecs", "add", "ops/desk[1]/board.md"],
+        )?;
+        worktree_git(&project, ["commit", "-m", "tracked room"])?;
+        let Err(error) = Worktree::create(&nested, "tracked-room") else {
+            panic!("created a worktree with a tracked room directory");
+        };
+        assert!(error.to_string().contains("ops/desk[1]"), "{error}");
+
+        fs::create_dir(project.join(".roomia"))?;
+        fs::write(project.join(".roomia/other"), "unrelated tracked file")?;
+        worktree_git(&project, ["add", "-f", ".roomia/other"])?;
+        worktree_git(&project, ["commit", "-m", "unrelated tracked directory"])?;
+        for path in [project.join("ops/desk2"), dir.path().join("external-room")] {
+            let room = Room::init_with_workspace(path, Some(&project))?;
+            let job = Worktree::create(&room, "untracked-room")?;
+            assert!(job.path.join(".roomia/other").is_file());
+            job.remove()?;
+        }
         Ok(())
     }
 

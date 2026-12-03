@@ -96,7 +96,11 @@ impl Protection {
                 })
                 .collect::<Vec<_>>(),
         );
-        self.fixed.push(worktree.path.join(".roomia"));
+        if let Ok(relative) = self.room.strip_prefix(&self.workspace)
+            && !relative.as_os_str().is_empty()
+        {
+            self.fixed.push(worktree.path.join(relative));
+        }
         self.workspace.clone_from(&worktree.path);
         self.isolated = Some(worktree.mounts());
     }
