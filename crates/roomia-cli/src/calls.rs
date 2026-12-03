@@ -1,6 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use chrono::Utc;
 use roomia_core::{
     adapter::{Config, Effort},
     adapters::opencode::FreeLimit,
@@ -227,15 +228,21 @@ pub fn call(
     } else {
         vec![Instance::resolve(room, &settings, name)?]
     };
-    if !auto
-        && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy))
-    {
+    let checked = !auto
+        && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy));
+    // Only Claude and Codex report a 5 h window to measure the estimate against.
+    let quota_warnings = if checked || matches!(agents[0].adapter, Agent::Claude | Agent::Codex) {
         let quota = agents[0].quota(room.path(), &settings, &Budgets::load()?);
-        quota.check_limits()?;
-        if options.mcp {
-            check_quota(&quota)?;
+        if checked {
+            quota.check_limits()?;
+            if options.mcp {
+                check_quota(&quota)?;
+            }
         }
-    }
+        quota.call_warnings(options.estimate, Utc::now())
+    } else {
+        Vec::new()
+    };
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
@@ -275,6 +282,7 @@ pub fn call(
         .then_some(FAILOVER_WARNING.to_owned())
         .into_iter()
         .chain(attempts.iter().filter_map(Attempt::estimate_warning))
+        .chain(quota_warnings)
         .collect::<Vec<_>>()
         .join(" ");
     if options.mcp {

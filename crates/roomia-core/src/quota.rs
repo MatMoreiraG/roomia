@@ -26,6 +26,11 @@ pub(crate) use agy::record_agy;
 pub use agy::{read_agy, refresh_agy};
 
 const CLAUDE_CACHE: &str = "claude-rate.json";
+/// A rough share of the 5 h window one minute of agent work uses, to tell whether an estimate
+/// fits; real use varies widely with the model and effort.
+pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
+/// A 5 h reading older than this may hide work done since.
+const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 
 #[derive(Clone, Debug)]
 pub struct Quota {
@@ -60,6 +65,58 @@ impl Quota {
             }
         }
         Ok(())
+    }
+
+    /// Warnings before a call of `estimate` minutes: the work likely does not fit in what is
+    /// left of the 5 h share before the window resets, or the 5 h reading is too old to trust.
+    /// The fit uses a rough rate of [`FIVE_HOUR_PERCENT_PER_MINUTE`] of the window per minute.
+    pub fn call_warnings(&self, estimate: Option<f64>, now: DateTime<Utc>) -> Vec<String> {
+        let Some(window) = self.windows.iter().find(|window| window.name == "5 h") else {
+            return Vec::new();
+        };
+        let mut warnings = Vec::new();
+        let reset = window.resets_at.filter(|&reset| reset > now);
+        if let Some(read_at) = window.read_at
+            && now - read_at > STALE_READING
+            && window.resets_at.is_none_or(|reset| reset > now)
+            && window.used != Reading::Unknown
+        {
+            warnings.push(format!(
+                "{}: the 5 h quota reading is {} old; check roomia quota before a long job.",
+                self.agent,
+                window.age(now).trim_end_matches(" ago")
+            ));
+        }
+        let share = self
+            .limits
+            .for_window(window)
+            .map_or(100.0, |limit| f64::from(limit.percent));
+        if let Some(minutes) = estimate
+            && let Some(used) = window.used.minimum_used()
+        {
+            // Work after the reset counts against a fresh window.
+            let until_reset = reset.map_or(minutes, |reset| {
+                minutes.min((reset - now).num_seconds() as f64 / 60.0)
+            });
+            let needed = until_reset * FIVE_HOUR_PERCENT_PER_MINUTE;
+            let left = (share - f64::from(used)).max(0.0);
+            if needed > left {
+                let of = if share < 100.0 {
+                    format!(" of your {share:.0}% share")
+                } else {
+                    String::new()
+                };
+                let resets = reset.map_or_else(String::new, |reset| {
+                    format!(" (resets {})", reset.with_timezone(&Local).format("%H:%M"))
+                });
+                warnings.push(format!(
+                    "{}: an estimate of {minutes}m likely needs about {needed:.0}% of the 5 h window, \
+                     but only {left:.0}%{of} is left{resets}.",
+                    self.agent
+                ));
+            }
+        }
+        warnings
     }
 
     pub fn display(&self, window: &Window, now: DateTime<Utc>) -> String {
@@ -647,6 +704,66 @@ mod tests {
         let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
         fs::write(path, text)?;
         Ok(())
+    }
+
+    fn five_hour(used: Reading, read_ago: i64, reset_in: i64, share: Option<u8>) -> Quota {
+        let now = time("2026-12-02T12:00:00Z");
+        let window = Window {
+            name: "5 h".into(),
+            used,
+            resets_at: Some(now + chrono::TimeDelta::minutes(reset_in)),
+            read_at: Some(now - chrono::TimeDelta::minutes(read_ago)),
+            credits: None,
+        };
+        let mut quota = quota("claude3", vec![window], None, None);
+        if let Some(percent) = share {
+            quota.limits = Limits(vec![(
+                limits::Period::FiveHour,
+                Limit::routing(
+                    Path::new("/r"),
+                    "claude3",
+                    limits::Period::FiveHour,
+                    percent,
+                ),
+            )]);
+        }
+        quota
+    }
+
+    #[test]
+    fn warns_when_the_estimate_does_not_fit_the_five_hour_share_or_the_reading_is_old() {
+        let now = time("2026-12-02T12:00:00Z");
+        // 72% used of an 80% share leaves 8%; 45 minutes needs about 45%.
+        let full = five_hour(Reading::Exact(72.0), 5, 200, Some(80));
+        let warnings = full.call_warnings(Some(45.0), now);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("about 45%") && warnings[0].contains("8% of your 80% share"));
+        assert!(full.call_warnings(Some(5.0), now).is_empty());
+        assert!(full.call_warnings(None, now).is_empty());
+        // Only the minutes before the reset count.
+        let resets_soon = five_hour(Reading::Exact(72.0), 5, 4, Some(80));
+        assert!(resets_soon.call_warnings(Some(45.0), now).is_empty());
+        // Without a share the whole window counts.
+        let plain = five_hour(Reading::Exact(40.0), 5, 200, None);
+        assert!(plain.call_warnings(Some(45.0), now).is_empty());
+        let warnings = plain.call_warnings(Some(90.0), now);
+        assert!(warnings[0].contains("only 60% is left"), "{warnings:?}");
+        // A reading from 2h 30m ago is flagged, even without an estimate.
+        let old = five_hour(Reading::Exact(10.0), 150, 100, None);
+        let warnings = old.call_warnings(None, now);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("2h 30m old"), "{warnings:?}");
+        // Not when the window has reset since, or nothing was ever read.
+        assert!(
+            five_hour(Reading::Exact(10.0), 400, -10, None)
+                .call_warnings(None, now)
+                .is_empty()
+        );
+        assert!(
+            five_hour(Reading::Unknown, 150, 100, None)
+                .call_warnings(Some(500.0), now)
+                .is_empty()
+        );
     }
 
     #[test]
