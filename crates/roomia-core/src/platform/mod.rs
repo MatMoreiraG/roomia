@@ -28,6 +28,21 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".password-store",
 ];
 
+/// Hand the terminal to an interactive CLI: replace this process with `cmd`, so the CLI gets the
+/// terminal's signals directly. Returns only on failure.
+pub fn exec(mut cmd: Command) -> std::io::Error {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.exec()
+    }
+    #[cfg(not(unix))]
+    match cmd.status() {
+        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+        Err(error) => error,
+    }
+}
+
 pub trait Platform {
     fn foreground_pid(&self, pty_leader_pid: u32) -> Option<u32>;
     fn freeze(&self, pid: u32) -> Result<()>;
@@ -100,16 +115,15 @@ pub(crate) fn sandbox(
     }
 }
 
+/// The primary account's state for a call without its own config dir; the leader session's
+/// `CLAUDE_CONFIG_DIR` or `CODEX_HOME` never decides it.
 pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
-    use std::{env, io};
+    use std::io;
+    let primary =
+        |default: &str| crate::quota::primary_dir(agent).unwrap_or_else(|| home.join(default));
     let paths = match agent {
-        "codex" => {
-            vec![env::var_os("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from)]
-        }
-        "claude" => vec![
-            env::var_os("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), PathBuf::from),
-            home.join(".claude.json"),
-        ],
+        "codex" => vec![primary(".codex")],
+        "claude" => vec![primary(".claude"), home.join(".claude.json")],
         "agy" => vec![home.join(".gemini/antigravity-cli")],
         _ => Vec::new(),
     };

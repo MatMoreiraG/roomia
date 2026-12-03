@@ -1,7 +1,5 @@
 use std::{
-    env,
-    ffi::OsString,
-    fmt,
+    env, fmt,
     fs::{self, File},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
@@ -335,20 +333,63 @@ fn last_rates(event: &Value) -> Option<&Value> {
     }
 }
 
+/// The config directory of an account: the selected one, or the primary login's (the CLI's own
+/// default under `HOME`) when none is selected. Never the environment's `CLAUDE_CONFIG_DIR` or
+/// `CODEX_HOME`: those belong to whichever session started roomia, which may be another account.
 pub fn account_dir(adapter: &str, selected: Option<&Path>) -> Option<PathBuf> {
-    let mut dir = selected.map(Path::to_owned);
-    if dir.is_none() {
-        let (variable, default) = match adapter {
-            "codex" => ("CODEX_HOME", ".codex"),
-            "claude" => ("CLAUDE_CONFIG_DIR", ".claude"),
-            _ => return None,
-        };
-        dir = env::var_os(variable)
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(default)));
+    selected
+        .map(Path::to_owned)
+        .or_else(|| primary_dir(adapter))
+        .map(|path| path.canonicalize().unwrap_or(path))
+}
+
+/// The primary account's config directory: `~/.claude` or `~/.codex`, unless the user moved their
+/// main login and says so with `ROOMIA_PRIMARY_CLAUDE_DIR` or `ROOMIA_PRIMARY_CODEX_DIR`.
+pub fn primary_dir(adapter: &str) -> Option<PathBuf> {
+    let path = primary_override(adapter).or_else(|| default_dir(adapter))?;
+    Some(path.canonicalize().unwrap_or(path))
+}
+
+/// The CLI's own default config directory, used when its variable is unset.
+pub fn default_dir(adapter: &str) -> Option<PathBuf> {
+    let default = match adapter {
+        "codex" => ".codex",
+        "claude" => ".claude",
+        _ => return None,
+    };
+    Some(PathBuf::from(env::var_os("HOME")?).join(default))
+}
+
+/// The main login's directory when the user moved it (`ROOMIA_PRIMARY_CLAUDE_DIR`,
+/// `ROOMIA_PRIMARY_CODEX_DIR`); `None` means the CLI's default.
+pub fn primary_override(adapter: &str) -> Option<PathBuf> {
+    let variable = match adapter {
+        "codex" => "ROOMIA_PRIMARY_CODEX_DIR",
+        "claude" => "ROOMIA_PRIMARY_CLAUDE_DIR",
+        _ => return None,
+    };
+    env::var_os(variable)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The variable a CLI reads its config directory from.
+pub fn dir_variable(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        "codex" => Some("CODEX_HOME"),
+        "claude" => Some("CLAUDE_CONFIG_DIR"),
+        _ => None,
     }
-    dir.map(|path| path.canonicalize().unwrap_or(path))
+}
+
+/// The config directory of the session that started this process (the leader's, for MCP and the
+/// status line): its `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, else the primary's.
+pub fn session_dir(adapter: &str) -> Option<PathBuf> {
+    env::var_os(dir_variable(adapter)?)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .or_else(|| primary_dir(adapter))
 }
 
 pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
@@ -356,16 +397,10 @@ pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -
     read_codex_sessions(&sessions, now)
 }
 
+/// The primary Codex account's sessions.
 pub(crate) fn codex_sessions(home: &Path) -> PathBuf {
-    codex_sessions_for(
-        home,
-        env::var_os("CODEX_HOME").filter(|path| !path.is_empty()),
-    )
-}
-
-fn codex_sessions_for(home: &Path, codex_home: Option<OsString>) -> PathBuf {
-    codex_home
-        .map_or_else(|| home.join(".codex"), PathBuf::from)
+    primary_override("codex")
+        .unwrap_or_else(|| home.join(".codex"))
         .join("sessions")
 }
 
@@ -457,17 +492,13 @@ pub(crate) fn cache_dir(home: &Path) -> PathBuf {
 
 pub(crate) fn claude_cache_dir(home: &Path, config_dir: Option<&Path>) -> PathBuf {
     let cache = cache_dir(home);
-    let selected = config_dir.map(Path::to_owned).or_else(|| {
-        env::var_os("CLAUDE_CONFIG_DIR")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    });
-    let Some(selected) = selected else {
+    let Some(selected) = config_dir.map(Path::to_owned) else {
         return cache;
     };
     let selected = selected.canonicalize().unwrap_or(selected);
     let default = home.join(".claude");
-    if selected == default.canonicalize().unwrap_or(default) {
+    let primary = primary_override("claude").unwrap_or(default);
+    if selected == primary.canonicalize().unwrap_or(primary) {
         return cache;
     }
     cache
@@ -569,8 +600,15 @@ fn save_claude_windows(path: &Path, windows: &[Option<ClaudeWindow>; 2]) -> Resu
     crate::room::atomic_write(path, &bytes)
 }
 
-pub fn cache_claude_status(home: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
-    cache_claude_status_in(&claude_cache_dir(home, None), limits, now)
+/// Save a status line reading for the account whose config directory is `dir` (the primary's
+/// when `None`).
+pub fn cache_claude_status(
+    home: &Path,
+    dir: Option<&Path>,
+    limits: &Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    cache_claude_status_in(&claude_cache_dir(home, dir), limits, now)
 }
 
 fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
@@ -783,7 +821,7 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T07:00:00Z");
-        let quota = read_codex_sessions(&codex_sessions_for(home.path(), None), now);
+        let quota = read_codex_sessions(&codex_sessions(home.path()), now);
         assert_eq!(quota.plan.as_deref(), Some("fixture"));
         assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
@@ -805,7 +843,7 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T17:40:00Z");
-        let quota = read_codex_sessions(&codex_sessions_for(home.path(), None), now);
+        let quota = read_codex_sessions(&codex_sessions(home.path()), now);
         assert_eq!(quota.error, None);
         assert_eq!(quota.windows[0].used, Reading::Limited);
         assert_eq!(

@@ -2000,7 +2000,7 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
 }
 
 #[test]
-fn quota_uses_codex_home_override() -> Result<()> {
+fn quota_reads_the_primary_codex_home_not_the_sessions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().join("home");
     let codex = dir.path().join("custom-codex");
@@ -2013,19 +2013,22 @@ fn quota_uses_codex_home_override() -> Result<()> {
         })
         .to_string(),
     )?;
-    let output = roomia_command()
-        .env_clear()
-        .env("HOME", home)
-        .env("CODEX_HOME", codex)
-        .arg("quota")
-        .output()?;
-    assert!(output.status.success());
-    let output = String::from_utf8(output.stdout)?;
-    assert!(
-        output
+    let codex_line = |variable: &str| -> Result<bool> {
+        let output = roomia_command()
+            .env_clear()
+            .env("HOME", &home)
+            .env(variable, &codex)
+            .arg("quota")
+            .output()?;
+        assert!(output.status.success());
+        Ok(String::from_utf8(output.stdout)?
             .lines()
-            .any(|line| line.starts_with("codex") && line.contains("48%"))
-    );
+            .any(|line| line.starts_with("codex") && line.contains("48%")))
+    };
+    // A session's CODEX_HOME may be another account's: the built-in codex stays the primary.
+    assert!(!codex_line("CODEX_HOME")?);
+    // A main login moved elsewhere is declared explicitly.
+    assert!(codex_line("ROOMIA_PRIMARY_CODEX_DIR")?);
     Ok(())
 }
 
