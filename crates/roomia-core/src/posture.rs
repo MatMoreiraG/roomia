@@ -315,7 +315,8 @@ fn load(quota: &Quota, window: &Window, now: DateTime<Utc>) -> Option<Load> {
             Reading::Limited => 100.0,
             Reading::Unknown => return None,
         };
-        (100.0 * used / share).clamp(0.0, 100.0)
+        // Not capped at 100, so 100.6 shows as 101 here as in the quota display.
+        (100.0 * used / share).max(0.0)
     };
     let until_reset = window
         .resets_at
@@ -326,7 +327,7 @@ fn load(quota: &Quota, window: &Window, now: DateTime<Utc>) -> Option<Load> {
     });
     Some(Load {
         used,
-        left: 100.0 - used,
+        left: (100.0 - used).max(0.0),
         until_reset,
         elapsed,
     })
@@ -776,6 +777,16 @@ mod tests {
         )];
         // 70 of an 80% share is 87.5% of it.
         assert_eq!(mode(vec![account], &Rules::default()), Mode::Conserve);
+    }
+
+    #[test]
+    fn a_window_past_its_share_shows_the_same_rounded_percent_as_the_quota() {
+        let mut account = leader(100.6, 10.0, TimeDelta::days(3));
+        account.quota.windows[0].resets_at = Some(now() + TimeDelta::hours(2));
+        let setup = setup(vec![account]);
+        let rules = Rules::default();
+        let posture = assess(&setup, &rules, now());
+        assert!(posture.reason.contains("5h 101%"), "{}", posture.reason);
     }
 
     #[test]
