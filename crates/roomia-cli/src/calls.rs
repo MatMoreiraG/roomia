@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     adapter::{Config, Effort},
-    adapters::opencode::FreeLimit,
+    adapters::opencode::{FreeLimit, limit_first},
     call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs},
     quota::{Budgets, LimitReached},
@@ -758,7 +758,7 @@ fn execute(
             Err(error) => (Err(error), true),
         };
         let result = result.map_err(|error| match &model_warning {
-            Some(warning) => error.context(warning.clone()),
+            Some(warning) => limit_first(error.context(warning.clone())),
             None => error,
         });
         let turn = match result {

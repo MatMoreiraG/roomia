@@ -53,7 +53,7 @@ pub(super) fn call(
     prepare: impl FnOnce(ProcessLimits) -> Result<()>,
     check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
-    adapter::call(
+    let result = adapter::call(
         agent,
         room,
         config,
@@ -64,6 +64,7 @@ pub(super) fn call(
             {
                 return Err(FreeLimit {
                     until: Some(until),
+                    notes: Vec::new(),
                     before_work: true,
                 }
                 .into());
@@ -128,6 +129,7 @@ pub(super) fn call(
                 }
                 return Err(FreeLimit {
                     until,
+                    notes: Vec::new(),
                     before_work: !tool_used && steps.metrics.steps.is_none(),
                 }
                 .into());
@@ -142,7 +144,8 @@ pub(super) fn call(
             }
             parsed
         },
-    )
+    );
+    result.map_err(limit_first)
 }
 
 fn role_config(content: &str, role: &crate::roles::Resolved) -> String {
@@ -324,7 +327,26 @@ pub(crate) fn fresh_quota() -> Quota {
 #[derive(Debug)]
 pub struct FreeLimit {
     until: Option<DateTime<Utc>>,
+    /// Warnings and notes the call added around the limit; shown after it, never before.
+    notes: Vec<String>,
     pub(crate) before_work: bool,
+}
+
+/// Messages added around a limit error (a token warning, a workspace note) would print before
+/// it. Move them behind the limit so the first words say what is limited and until when.
+pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
+    let Some(limit) = error.downcast_ref::<FreeLimit>() else {
+        return error;
+    };
+    let mut notes = limit.notes.clone();
+    let wrapped: Vec<String> = error.chain().map(ToString::to_string).collect();
+    notes.splice(0..0, wrapped[..wrapped.len() - 1].iter().cloned());
+    FreeLimit {
+        until: limit.until,
+        notes,
+        before_work: limit.before_work,
+    }
+    .into()
 }
 
 impl std::fmt::Display for FreeLimit {
@@ -336,6 +358,9 @@ impl std::fmt::Display for FreeLimit {
                 " (limited until {})",
                 until.with_timezone(&chrono::Local).format("%H:%M")
             )?;
+        }
+        for note in &self.notes {
+            write!(f, "\n{note}")?;
         }
         Ok(())
     }
@@ -581,6 +606,26 @@ mod tests {
             }
         );
         Ok(())
+    }
+
+    #[test]
+    fn limit_error_states_the_limit_before_warnings() {
+        let until = Utc::now() + chrono::Duration::hours(2);
+        let error = anyhow::Error::from(FreeLimit {
+            until: Some(until),
+            notes: Vec::new(),
+            before_work: false,
+        })
+        .context("junior role token warning threshold exceeded: 511534 > 300000")
+        .context("opencode: no model list available");
+        let error = limit_first(error);
+        assert!(error.is::<FreeLimit>());
+        let text = format!("{error:#}");
+        let first = text.lines().next().unwrap();
+        assert!(first.starts_with("OpenCode free usage limit reached (limited until "));
+        assert!(text.contains("\nopencode: no model list available\njunior role token warning"));
+        let plain = anyhow::Error::msg("other failure").context("note");
+        assert_eq!(format!("{:#}", limit_first(plain)), "note: other failure");
     }
 
     #[test]

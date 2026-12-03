@@ -1545,7 +1545,11 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         ] {
             assert!(instructions.contains(fragment));
         }
-        assert!(instructions.split_whitespace().count() < 250, "{} words: {instructions}", instructions.split_whitespace().count());
+        assert!(
+            instructions.split_whitespace().count() < 250,
+            "{} words: {instructions}",
+            instructions.split_whitespace().count()
+        );
     }
     let tools = replies[4]["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| {
@@ -4130,6 +4134,67 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
     let reply = data(&reply[0]);
     assert_eq!(reply["agent"], "codex");
     assert_eq!(reply["limit_hit"], true);
+    Ok(())
+}
+
+#[test]
+fn opencode_limit_error_leads_the_failure_and_a_known_limit_refuses_the_next_call() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    trust_fixture(&room, home)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    let opencode = home.join("opencode");
+    fs::write(
+        &opencode,
+        r#"#!/bin/sh
+if test "$1" = stats; then
+    printf '%s\n' '{"tokens":{"input":900,"output":75,"reasoning":25}}'
+    exit
+fi
+printf 'run\n' >> "$HOME/opencode-runs"
+printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}' '{"type":"step_finish","sessionID":"open","part":{"tokens":{"input":400000,"output":10,"reasoning":0,"cache":{"read":0,"write":0}}}}' '{"type":"error","sessionID":"open","error":{"type":"provider.free-limit","status":429,"retryAfterMs":13250000}}'
+"#,
+    )?;
+    fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
+
+    let output = cli(&room, home)
+        .args(["call", "opencode", "format this"])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    let failure = stderr.trim_start_matches("Error: ").trim_start();
+    assert!(
+        failure.starts_with("OpenCode free usage limit reached (limited until "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("token warning threshold exceeded"),
+        "{stderr}"
+    );
+
+    // The limit is now known: the next call is refused before anything is dispatched.
+    let reply = transcript(
+        &room,
+        home,
+        &[tool(
+            1,
+            "call_agent",
+            json!({"agent":"opencode", "task":"review this"}),
+        )],
+        false,
+    )?;
+    assert_eq!(reply[0]["result"]["isError"], true);
+    assert!(content(&reply[0]).contains("quota is limited until"));
+    assert_eq!(
+        fs::read_to_string(home.join("opencode-runs"))?
+            .lines()
+            .count(),
+        1
+    );
     Ok(())
 }
 
