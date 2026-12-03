@@ -17,8 +17,7 @@ use serde_json::{Value, json};
 use crate::{Agent, choices::Choices, instances::Instance, mcp::check_quota, route_task_for_call};
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
-const AGY_QUOTA_SUGGESTION: &str =
-    "Use `gemini_handoff` for text-only work; Gemini chat has a separate quota.";
+use roomia_core::quota::GEMINI_HANDOFF_HINT as AGY_QUOTA_SUGGESTION;
 
 fn agy_quota_refusal(result: Result<()>, agent: Agent) -> Result<()> {
     result.map_err(|error| {
