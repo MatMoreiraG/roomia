@@ -2878,6 +2878,32 @@ fn failing_reader_does_not_get_a_writers_changes_or_audit_findings() -> Result<(
 }
 
 #[test]
+fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> Result<()> {
+    let dir = fixture_dir()?;
+    let root = dir.path();
+    let room = Room::init(root)?;
+    let control = root.join("llm-local");
+    fs::write(&control, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&control, fs::Permissions::from_mode(0o700))?;
+    for background in [false, true] {
+        let mut call = cli(&room, root);
+        call.args(["call", "local", "summarise"]);
+        if background {
+            call.arg("--background");
+        }
+        let output = call.output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no job was started"), "{stderr}");
+        assert!(stderr.contains("on battery / lid closed / hot"), "{stderr}");
+    }
+    let jobs = cli(&room, root).args(["jobs", "--json"]).output()?;
+    let jobs: Value = serde_json::from_slice(&jobs.stdout)?;
+    assert_eq!(jobs["jobs"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn local_intern_waits_for_the_lock_and_reports_its_deliverable() -> Result<()> {
     let dir = fixture_dir()?;
     let root = dir.path();
