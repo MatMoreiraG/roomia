@@ -111,9 +111,18 @@ pub fn leader_adapter(client: &str) -> Option<&'static str> {
 
 /// Whether an account spends no provider quota: a local model, a free plan or a free model.
 pub fn is_free(adapter: &str, plan: Option<&str>, model: Option<&str>) -> bool {
-    adapter == "local"
-        || matches!(plan, Some("free" | "local")) && adapter != "copilot"
-        || adapter == "opencode" && model.is_some_and(|model| model.ends_with("-free"))
+    match adapter {
+        "local" => true,
+        "copilot" => false,
+        // OpenCode reports the free allowance even when the selected model is paid.
+        "opencode" => model.is_some_and(|model| {
+            model
+                .split('#')
+                .next()
+                .is_some_and(|name| name.ends_with("-free"))
+        }),
+        _ => matches!(plan, Some("free" | "local")),
+    }
 }
 
 /// The thresholds behind every rule, in percent of the account's share of a window.
@@ -889,6 +898,13 @@ mod tests {
             Some("opencode/deepseek-v4.1-flash-free")
         ));
         assert!(!is_free("opencode", None, Some("anthropic/claude")));
+        assert!(!is_free("opencode", Some("free"), Some("anthropic/claude")));
+        assert!(!is_free("opencode", Some("free"), None));
+        assert!(is_free(
+            "opencode",
+            Some("free"),
+            Some("provider/model-free#low")
+        ));
         assert!(!is_free("copilot", Some("free"), None));
         assert!(!is_free("codex", Some("plus"), None));
     }

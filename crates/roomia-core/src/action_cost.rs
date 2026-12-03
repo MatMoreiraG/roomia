@@ -203,12 +203,12 @@ fn confidence(count: usize, typical: &Typical) -> &'static str {
     }
 }
 
-/// A few lines comparing "do it yourself" with "delegate to" each of `agents` for `task`, or one
-/// line saying there is no history yet.
-pub fn estimate(
+/// A few lines comparing "do it yourself" with each delegate, or one line when history is empty.
+/// A delegate's optional flag says whether an explicit model overrides the configured free status.
+pub fn estimate<'a>(
     setup: &Setup,
     costs: &[CostEntry],
-    agents: &[&str],
+    delegates: impl IntoIterator<Item = (&'a str, Option<bool>)>,
     task: &str,
     now: DateTime<Utc>,
 ) -> String {
@@ -235,7 +235,7 @@ pub fn estimate(
         share(leader, room.tokens, costs, rough, now)
     ));
     let brief = task.chars().count().div_ceil(4) as u64 + REPLY_TOKENS;
-    for agent in agents {
+    for (agent, free_model) in delegates {
         let own = typical(jobs(costs, Some(agent)).iter());
         let work = own.map_or(room.tokens, |own| own.tokens);
         let basis = match own {
@@ -248,6 +248,11 @@ pub fn estimate(
         };
         let paying = account(setup, agent);
         let same = paying.is_some_and(|paying| paying.leader);
+        let override_account = paying.zip(free_model).map(|(account, free)| Account {
+            free,
+            ..account.clone()
+        });
+        let paying = override_account.as_ref().or(paying);
         text.push_str(&format!(
             "\nDelegate to {agent}: ~{} tokens ({basis}), {}{} + ~{} of yours to brief and read ({}).",
             tokens(work as u64),
@@ -369,7 +374,7 @@ mod tests {
 
     #[test]
     fn without_history_it_says_so_in_one_line() {
-        let text = estimate(&setup(vec![]), &[], &["codex"], "task", now());
+        let text = estimate(&setup(vec![]), &[], [("codex", None)], "task", now());
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("no finished jobs"), "{text}");
     }
@@ -392,7 +397,7 @@ mod tests {
         let text = estimate(
             &setup,
             &costs,
-            &["codex", "opencode"],
+            [("codex", None), ("opencode", None)],
             &"x".repeat(4_000),
             now(),
         );
@@ -434,7 +439,7 @@ mod tests {
                 )
             })
             .collect();
-        let text = estimate(&setup(vec![]), &similar, &[], "t", now());
+        let text = estimate(&setup(vec![]), &similar, [], "t", now());
         assert!(
             text.starts_with("Cost estimate (medium confidence"),
             "{text}"
@@ -454,7 +459,7 @@ mod tests {
                 )
             })
             .collect();
-        let text = estimate(&setup(vec![]), &spread, &[], "t", now());
+        let text = estimate(&setup(vec![]), &spread, [], "t", now());
         assert!(text.starts_with("Cost estimate (low confidence"), "{text}");
     }
 
@@ -462,7 +467,7 @@ mod tests {
     fn delegating_to_an_agent_on_the_leaders_account_says_so() {
         let costs = vec![entry("claude", "a", 100_000, 60.0, 10)];
         let setup = setup(vec![account("claude", Some(30.0), true)]);
-        let text = estimate(&setup, &costs, &["claude"], "t", now());
+        let text = estimate(&setup, &costs, [("claude", None)], "t", now());
         assert!(text.contains("Delegate to claude: ~100k tokens (its median over 1 job), your account, ~30% of 5h, 70% left + ~2k"), "{text}");
     }
 }
