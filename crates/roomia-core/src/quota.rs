@@ -575,7 +575,56 @@ pub fn session_dir(adapter: &str) -> Option<PathBuf> {
 
 pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
     let sessions = dir.map_or_else(|| codex_sessions(home), |dir| dir.join("sessions"));
-    read_codex_sessions(&sessions, now)
+    read_codex_in(&sessions, &account_cache_dir(home, dir, "codex"), now)
+}
+
+pub(crate) fn read_codex_in(sessions: &Path, cache: &Path, now: DateTime<Utc>) -> Quota {
+    let from_sessions = read_codex_sessions(sessions, now);
+    let newest = from_sessions
+        .windows
+        .iter()
+        .filter_map(|window| window.read_at)
+        .max();
+    // A reading from the app-server wins when it is newer than the last session event.
+    match read_codex_cache(cache) {
+        Some((rates, read_at)) if newest.is_none_or(|seen| read_at >= seen) => {
+            let windows = codex_windows(&rates, Some(read_at), now);
+            if windows.is_empty() {
+                return from_sessions;
+            }
+            let plan = rates["plan_type"].as_str().map(str::to_owned);
+            quota("codex", windows, plan, None)
+        }
+        _ => from_sessions,
+    }
+}
+
+const CODEX_CACHE: &str = "codex-rate.json";
+
+fn read_codex_cache(cache: &Path) -> Option<(Value, DateTime<Utc>)> {
+    let event: Value = serde_json::from_slice(&fs::read(cache.join(CODEX_CACHE)).ok()?).ok()?;
+    let read_at = timestamp(&event["read_at"])?;
+    event["rate_limits"]
+        .is_object()
+        .then(|| (event["rate_limits"].clone(), read_at))
+}
+
+/// Save the app-server's reading of an account (`dir` is its `CODEX_HOME`; `None` is the primary).
+/// `rates` has the session-file shape: `primary` and `secondary` with `used_percent` and
+/// `resets_at`, plus `plan_type`.
+pub fn cache_codex_rates(
+    home: &Path,
+    dir: Option<&Path>,
+    rates: &Value,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    write_codex_cache(&account_cache_dir(home, dir, "codex"), rates, now)
+}
+
+pub(crate) fn write_codex_cache(cache: &Path, rates: &Value, now: DateTime<Utc>) -> Result<()> {
+    fs::create_dir_all(cache)?;
+    let bytes = serde_json::to_vec(&json!({"read_at": now, "rate_limits": rates}))?;
+    crate::room::atomic_write(&cache.join(CODEX_CACHE), &bytes)
 }
 
 /// The primary Codex account's sessions.
@@ -601,25 +650,7 @@ pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota 
             continue;
         };
 
-        let windows: Vec<_> = [("primary", "5 h"), ("secondary", "Weekly")]
-            .into_iter()
-            .filter(|(key, _)| rates[*key].is_object())
-            .map(|(key, name)| {
-                let resets_at = timestamp(&rates[key]["resets_at"]);
-                let used = if resets_at.is_some_and(|reset| reset <= now) {
-                    Reading::Exact(0.0)
-                } else {
-                    exact(rates[key]["used_percent"].as_f64())
-                };
-                Window {
-                    name: name.into(),
-                    used,
-                    resets_at,
-                    read_at,
-                    credits: None,
-                }
-            })
-            .collect();
+        let windows = codex_windows(&rates, read_at, now);
         let windows = if windows.is_empty() {
             exhausted_window(&rates, read_at, now).into_iter().collect()
         } else {
@@ -636,6 +667,28 @@ pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota 
         );
     }
     quota("codex", vec![], None, Some("No rate-limit event found"))
+}
+
+fn codex_windows(rates: &Value, read_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Vec<Window> {
+    [("primary", "5 h"), ("secondary", "Weekly")]
+        .into_iter()
+        .filter(|(key, _)| rates[*key].is_object())
+        .map(|(key, name)| {
+            let resets_at = timestamp(&rates[key]["resets_at"]);
+            let used = if resets_at.is_some_and(|reset| reset <= now) {
+                Reading::Exact(0.0)
+            } else {
+                exact(rates[key]["used_percent"].as_f64())
+            };
+            Window {
+                name: name.into(),
+                used,
+                resets_at,
+                read_at,
+                credits: None,
+            }
+        })
+        .collect()
 }
 
 /// A rate-limit event with no window objects means the 5 h limit ran out: the reset comes as
@@ -672,13 +725,17 @@ pub(crate) fn cache_dir(home: &Path) -> PathBuf {
 }
 
 pub(crate) fn claude_cache_dir(home: &Path, config_dir: Option<&Path>) -> PathBuf {
+    account_cache_dir(home, config_dir, "claude")
+}
+
+fn account_cache_dir(home: &Path, config_dir: Option<&Path>, adapter: &str) -> PathBuf {
     let cache = cache_dir(home);
     let Some(selected) = config_dir.map(Path::to_owned) else {
         return cache;
     };
     let selected = selected.canonicalize().unwrap_or(selected);
-    let default = home.join(".claude");
-    let primary = primary_override("claude").unwrap_or(default);
+    let default = home.join(format!(".{adapter}"));
+    let primary = primary_override(adapter).unwrap_or(default);
     if selected == primary.canonicalize().unwrap_or(primary) {
         return cache;
     }
@@ -1085,7 +1142,11 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T07:00:00Z");
-        let quota = read_codex_account(home.path(), Some(&home.path().join(".codex")), now);
+        let quota = read_codex_in(
+            &home.path().join(".codex/sessions"),
+            &home.path().join("cache"),
+            now,
+        );
         assert_eq!(quota.plan.as_deref(), Some("fixture"));
         assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
         assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
@@ -1107,7 +1168,11 @@ mod tests {
             ],
         )?;
         let now = time("2026-12-01T17:40:00Z");
-        let quota = read_codex_account(home.path(), Some(&home.path().join(".codex")), now);
+        let quota = read_codex_in(
+            &home.path().join(".codex/sessions"),
+            &home.path().join("cache"),
+            now,
+        );
         assert_eq!(quota.error, None);
         assert_eq!(quota.windows[0].used, Reading::Limited);
         assert_eq!(

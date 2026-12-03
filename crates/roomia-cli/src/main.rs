@@ -1166,7 +1166,7 @@ fn main() -> Result<()> {
             instances::refresh_quotas(path, &workspace, &settings, &selected)?;
             if refresh {
                 for line in
-                    instances::refresh_claude(path, &settings, &selected, agent.is_some())
+                    instances::refresh_accounts(path, &settings, &selected, agent.is_some())
                 {
                     println!("{line}");
                 }

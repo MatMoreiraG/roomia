@@ -385,8 +385,9 @@ fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
             .any(|window| window.read_at.is_none_or(|read| now - read > STALE_AFTER))
 }
 
-/// Claude instances with a stale reading, one per underlying account.
-fn stale_claude(
+/// Instances of one adapter with a stale reading, one per underlying account.
+fn stale_accounts(
+    adapter: Agent,
     instances: &[Instance],
     quota: impl Fn(&Instance) -> Quota,
     now: chrono::DateTime<Utc>,
@@ -394,7 +395,7 @@ fn stale_claude(
     let mut seen = Vec::new();
     instances
         .iter()
-        .filter(|instance| instance.adapter == Agent::Claude)
+        .filter(|instance| instance.adapter == adapter)
         .filter(|instance| {
             let key = instance.quota_key();
             let fresh = seen.contains(&key);
@@ -404,10 +405,10 @@ fn stale_claude(
         .collect()
 }
 
-/// Make a minimal paid call on each stale Claude account so the provider reports its quota.
-/// Returns one line per Claude account (and per other adapter when `named`); one failure never
+/// Refresh each stale Claude account (a minimal paid call) and Codex account (its app-server, no
+/// model call). Returns one line per Claude or Codex account (and per other adapter when `named`); one failure never
 /// stops the rest.
-pub fn refresh_claude(
+pub fn refresh_accounts(
     path: &Path,
     settings: &Settings,
     instances: &[Instance],
@@ -415,13 +416,17 @@ pub fn refresh_claude(
 ) -> Vec<String> {
     let budgets = Budgets::load(Some(path));
     let now = Utc::now();
-    let stale = stale_claude(instances, |i| i.quota(path, settings, &budgets), now);
+    let quota = |i: &Instance| i.quota(path, settings, &budgets);
+    let stale: Vec<_> = [Agent::Claude, Agent::Codex]
+        .into_iter()
+        .flat_map(|adapter| stale_accounts(adapter, instances, quota, now))
+        .collect();
     let mut lines = Vec::new();
     for instance in instances {
         let name = instance.account_name();
         if instance.adapter == Agent::Agy {
             continue;
-        } else if instance.adapter != Agent::Claude {
+        } else if !matches!(instance.adapter, Agent::Claude | Agent::Codex) {
             if named {
                 lines.push(format!("{name}: refresh is not supported for this agent"));
             }
@@ -432,9 +437,13 @@ pub fn refresh_claude(
         } else {
             let mut config = Config::default();
             instance.configure(&mut config);
-            let result = instance
-                .bind_login(&mut config)
-                .and_then(|()| roomia_core::adapters::claude::refresh_quota(&config));
+            let result = instance.bind_login(&mut config).and_then(|()| {
+                if instance.adapter == Agent::Codex {
+                    roomia_core::adapters::codex::refresh_quota(&config)
+                } else {
+                    roomia_core::adapters::claude::refresh_quota(&config)
+                }
+            });
             lines.push(match result {
                 Ok(()) => format!("{name}: refreshed"),
                 Err(error) => format!("{name}: not refreshed: {error:#}"),
@@ -505,7 +514,8 @@ mod tests {
             instance("claude3", Agent::Claude, "/tmp/roomia-c"),
             instance("codex", Agent::Codex, "/tmp/roomia-d"),
         ];
-        let picked = stale_claude(
+        let picked = stale_accounts(
+            Agent::Claude,
             &all,
             |instance| match instance.name.as_str() {
                 "claude" => quota("claude", Some(TimeDelta::minutes(59))),

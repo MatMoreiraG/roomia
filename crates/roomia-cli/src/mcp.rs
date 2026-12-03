@@ -575,7 +575,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "quota",
             "Read quota usage and reset times.",
-            json!({"agent": agent, "refresh": {"type": "boolean", "description": "Make a minimal paid call (one word, no context) per Claude account whose reading is over an hour old, so the provider reports fresh usage. Spends tokens; use only when a stale reading matters. Not supported for other agents except agy, which refreshes on its own."}}),
+            json!({"agent": agent, "refresh": {"type": "boolean", "description": "Refresh readings over an hour old. A Claude account gets a minimal paid call (one word, no context), which spends tokens; a Codex account is asked through its CLI app-server, which spends none. Use only when a stale reading matters. Not supported for other agents except agy, which refreshes on its own."}}),
             &[],
         ),
         tool(
@@ -1058,7 +1058,7 @@ fn call_tool(
                 .transpose()?
                 .unwrap_or(false);
             let refreshed = refresh.then(|| {
-                instances::refresh_claude(room.path(), &settings, &agents, name.is_some())
+                instances::refresh_accounts(room.path(), &settings, &agents, name.is_some())
             });
             let mut reply = json!({"quotas": quotas_json(room, &settings, &agents)?});
             if let Some(lines) = refreshed {
