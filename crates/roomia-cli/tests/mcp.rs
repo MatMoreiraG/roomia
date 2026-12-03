@@ -3133,3 +3133,66 @@ fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()
     assert!(result.get("note").is_none());
     Ok(())
 }
+
+#[test]
+fn a_call_that_does_not_fit_the_share_warns_before_the_work_starts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let room = Room::init(home.join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nlimits = { five_hour = 80 }\n",
+    )?;
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    let now = Utc::now();
+    fs::write(
+        sessions.join("rollout-share.jsonl"),
+        json!({"timestamp": now, "rate_limits": {"primary": {
+            "used_percent": 75, "resets_at": now + Duration::hours(3)
+        }}})
+        .to_string(),
+    )?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"share"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":1}}'
+"#,
+    )?;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+    let output = cli(&room, home)
+        .args(["call", "codex", "small fix", "--estimate", "30"])
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("only 5% of your 80% share is left").count(),
+        1,
+        "{stderr}"
+    );
+
+    // Over MCP a blocking call with a quota warning starts in the background, so the leader
+    // reads the warning before the work is done.
+    let responses = transcript(
+        &room,
+        home,
+        &[tool(
+            1,
+            "call_agent",
+            json!({"agent": "codex", "task": "small fix", "estimate": 30, "background": false}),
+        )],
+        false,
+    )?;
+    let started = data(&responses[0]);
+    assert!(
+        started["warning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("80% share")),
+        "{started}"
+    );
+    assert!(started["text"].is_null(), "{started}");
+    Ok(())
+}
