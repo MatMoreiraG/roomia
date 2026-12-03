@@ -13,6 +13,16 @@ use crate::{
 #[derive(Default)]
 pub struct Agy(pub Config);
 
+/// Agy models such as `gemini-4-hydrogen-high` carry their effort in the name; agy refuses
+/// `--effort` next to one, so the name wins and the flag is dropped.
+fn model_names_effort(model: Option<&str>) -> bool {
+    model.is_some_and(|model| {
+        ["-low", "-medium", "-high", "-xhigh", "-max"]
+            .iter()
+            .any(|suffix| model.ends_with(suffix))
+    })
+}
+
 impl Agy {
     fn headless_cmd(
         &self,
@@ -30,7 +40,9 @@ impl Agy {
         }
         cmd.args(&self.0.args);
         self.0.model_arg(&mut cmd, "--model");
-        self.0.effort_arg(&mut cmd);
+        if !model_names_effort(self.0.model.as_deref()) {
+            self.0.effort_arg(&mut cmd);
+        }
         if let Some(role) = role {
             let mut denied = Vec::new();
             if role.capabilities.shell != ["*"] {
@@ -260,6 +272,22 @@ mod tests {
             "prompt",
         ];
         assert_eq!(&args[args.len() - expected.len()..], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn drops_effort_when_the_model_name_carries_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let config = Config {
+            model: Some("gemini-4-hydrogen-high".into()),
+            effort: Some(crate::adapter::Effort::High),
+            ..Config::default()
+        };
+        let cmd = Agy(config).headless_cmd(&room, None, "prompt", None);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("gemini-4-hydrogen-high")));
+        assert!(!args.contains(&std::ffi::OsStr::new("--effort")));
         Ok(())
     }
 
