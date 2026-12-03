@@ -1537,6 +1537,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "Use job_wait to receive background results together.",
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
+            "if asked whether it is current, report and offer",
             "gemini_handoff",
             "verbatim",
             "When a job finishes, tell the user what happened",
