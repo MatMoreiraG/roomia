@@ -64,6 +64,118 @@ fn cli(room: &Room, fixture: &Path) -> Command {
     command
 }
 
+#[cfg(target_os = "linux")]
+fn terminal_output(command: &mut Command) -> Result<std::process::Output> {
+    use std::{
+        io,
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::process::{CommandExt, ExitStatusExt},
+        },
+    };
+
+    // Open both ends close-on-exec so other tests' children cannot inherit the PTY.
+    let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+    let master = unsafe { libc::posix_openpt(flags) };
+    anyhow::ensure!(master >= 0, "posix_openpt: {}", io::Error::last_os_error());
+    let mut master = unsafe { fs::File::from_raw_fd(master) };
+    let fd = master.as_raw_fd();
+    anyhow::ensure!(
+        unsafe { libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0 },
+        "cannot unlock PTY: {}",
+        io::Error::last_os_error()
+    );
+    let slave = unsafe { libc::ioctl(fd, libc::TIOCGPTPEER, flags) };
+    anyhow::ensure!(
+        slave >= 0,
+        "cannot open PTY slave: {}",
+        io::Error::last_os_error()
+    );
+    let slave = unsafe { fs::File::from_raw_fd(slave) };
+    let dir = command
+        .get_current_dir()
+        .context("missing fixture directory")?;
+    let status = tempfile::NamedTempFile::new_in(dir)?;
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .env_clear()
+        .current_dir(dir)
+        .stdin(slave)
+        .args([
+            "-c",
+            r#"
+IFS= read -r ready || exit 1
+status=$1
+shift
+(
+    unset ROOMIA_ROLE ROOMIA_LEADER CLAUDECODE CODEX_THREAD_ID
+    "$@"
+)
+printf '%s\n' "$?" > "$status"
+"#,
+            "sh",
+        ])
+        .arg(status.path())
+        .arg(command.get_program())
+        .args(command.get_args());
+    for (key, value) in command.get_envs() {
+        if let Some(value) = value {
+            shell.env(key, value);
+        }
+    }
+    // The launcher exits so the fixture shell is reparented before it starts Roomia.
+    // Only async-signal-safe operations run between fork and exec.
+    unsafe {
+        shell.pre_exec(|| {
+            match libc::fork() {
+                -1 => return Err(io::Error::last_os_error()),
+                0 => {}
+                _ => libc::_exit(0),
+            }
+            if libc::setsid() < 0 || libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut launcher = shell
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    drop(shell);
+    anyhow::ensure!(launcher.wait()?.success(), "terminal launcher failed");
+    // The shell owns the new session and the PTY. Release it after reparenting.
+    writeln!(master, "ready")?;
+    let answer = std::thread::spawn(move || -> Result<()> {
+        let mut reader = BufReader::new(master.try_clone()?);
+        let mut line = String::new();
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if let Some(rest) = line.strip_prefix("Type confirm ") {
+                let code = rest
+                    .split_whitespace()
+                    .next()
+                    .context("missing challenge code")?;
+                writeln!(master, "confirm {code}")?;
+            }
+            line.clear();
+        }
+        Ok(())
+    });
+    let mut output = launcher.wait_with_output()?;
+    answer.join().unwrap()?;
+    let code: i32 = fs::read_to_string(status.path())?
+        .trim()
+        .parse()
+        .with_context(|| {
+            format!(
+                "missing terminal command status: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+    output.status = std::process::ExitStatus::from_raw(code << 8);
+    Ok(output)
+}
+
 fn fixture_git(workspace: &Path) -> Command {
     let mut command = Command::new("/usr/bin/git");
     command
@@ -412,6 +524,15 @@ fn scripted_conversation() -> Result<()> {
                 .any(|tool| tool["name"] == name && tool["inputSchema"]["type"] == "object")
         );
     }
+    let call = tools
+        .iter()
+        .find(|tool| tool["name"] == "call_agent")
+        .unwrap();
+    assert!(
+        call["inputSchema"]["properties"]
+            .get("confirm_quota")
+            .is_none()
+    );
     let status = data(&response[2]);
     assert_eq!(status["board"], "");
     assert_eq!(status["installed_agents"], json!([]));
@@ -431,7 +552,7 @@ fn scripted_conversation() -> Result<()> {
     assert_eq!(quotas["quotas"][2]["windows"][0]["used"]["kind"], "unknown");
     assert_eq!(quotas["quotas"][3]["plan"], "free");
     assert_eq!(quotas["quotas"][4]["agent"], "copilot");
-    assert_eq!(quotas["quotas"][4]["plan"], "free");
+    assert!(quotas["quotas"][4]["plan"].is_null());
     assert_eq!(quotas["quotas"][5]["agent"], "local");
     assert_eq!(quotas["quotas"][5]["plan"], "local");
     assert_eq!(quotas["quotas"][5]["windows"], json!([]));
@@ -444,7 +565,7 @@ fn scripted_conversation() -> Result<()> {
     assert!(!minutes.contains("Earlier entry"));
     assert_eq!(response[7]["error"]["code"], -32601);
     assert_eq!(response[8]["result"], json!({}));
-    assert_eq!(content(&response[9]), "codex resume thread-1");
+    assert!(content(&response[9]).ends_with(" open codex --run"));
     assert_eq!(response[10]["result"]["isError"], true);
     assert_eq!(response[11]["error"]["code"], -32700);
     assert!(response[11]["id"].is_null());
@@ -1138,12 +1259,14 @@ fi
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$session"
 case "$*" in
   *cancel-me*)
-    (/bin/sleep 2; echo survived > escaped) &
-    echo '{"type":"item.completed","item":{"type":"agent_message","text":"Child ready"}}'
+    /usr/bin/flock --no-fork cancel-child.lock /bin/sh -c '
+      printf "%s\n" "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Child ready\"}}"
+      exec /bin/sleep 120
+    ' &
     wait ;;
   *timeout-me*)
     echo '{"type":"token_count","info":{"last_token_usage":{"input_tokens":11,"cached_input_tokens":3,"output_tokens":1},"total_token_usage":{"input_tokens":11,"cached_input_tokens":3,"output_tokens":1}}}'
-    /bin/sleep 5 ;;
+    exec /bin/sleep 120 ;;
   *queue-me*) echo started > queued-started ;;
   *wait-for-release*)
     echo '{"type":"item.completed","item":{"type":"agent_message","text":"Waiting for release"}}'
@@ -1171,7 +1294,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         Ok(data(&response))
     };
     let until = |id: &str, accept: &dyn Fn(&Value) -> bool| -> Result<Value> {
-        let deadline = Instant::now() + Wait::from_secs(5);
+        let deadline = Instant::now() + Wait::from_secs(10);
         loop {
             let state = status(id)?;
             if accept(&state) {
@@ -1203,7 +1326,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         id.bytes()
             .all(|byte| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&byte))
     );
-    let prefix = &id[..4];
+    // A numeric prefix, or one ending in f or x, can also be a chair selector.
+    let prefix = format!("id {}", &id[..4]);
+    let prefix = prefix.as_str();
     let running = until(prefix, &|state| {
         state["progress"]["text"] == "Waiting for release"
     })?;
@@ -1237,12 +1362,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert_eq!(waiting.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for chair 1"));
     assert_eq!(status(id)?["status"], "running");
-    let waited = thread::scope(|scope| -> Result<_> {
-        let waiting = scope.spawn(|| cli(&["job", "wait", prefix, "--timeout", "3s"]));
-        thread::sleep(Wait::from_millis(60));
-        fs::write(room.path().join("release"), "")?;
-        Ok(waiting.join().unwrap()?)
-    })?;
+    fs::write(room.path().join("release"), "")?;
+    let waited = cli(&["job", "wait", prefix, "--timeout", "10s"])?;
     assert!(
         waited.status.success(),
         "{}",
@@ -1309,7 +1430,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "codex",
         "timeout-me",
         "--timeout",
-        "100ms",
+        "2s",
         "--estimate",
         "3",
     ])?;
@@ -1379,14 +1500,19 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     until(cancel_id, &|state| {
         state["progress"]["text"] == "Child ready"
     })?;
+    let child_lock = fs::File::open(room.path().join("cancel-child.lock"))?;
+    assert!(matches!(
+        child_lock.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     let output = cli(&["call", "codex", "queue-me", "--background"])?;
     assert!(output.status.success());
     let queued: Value = serde_json::from_slice(&output.stdout)?;
-    let queued_id = queued["id"].as_str().unwrap();
+    let queued_id = format!("id {}", queued["id"].as_str().unwrap());
     assert_eq!(queued["status"], "queued");
     assert!(queued["chair"].is_null());
-    assert_eq!(status(queued_id)?["progress"]["events"], 0);
-    let output = cli(&["job", "cancel", queued_id])?;
+    assert_eq!(status(&queued_id)?["progress"]["events"], 0);
+    let output = cli(&["job", "cancel", &queued_id])?;
     assert!(
         output.status.success(),
         "{}",
@@ -1401,6 +1527,20 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
+    let deadline = Instant::now() + Wait::from_secs(10);
+    loop {
+        match child_lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "cancelled child still holds its lock"
+                );
+                thread::sleep(Wait::from_millis(20));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let waited = cli(&["job", "wait", cancel_id])?;
     assert_eq!(waited.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&waited.stderr).contains("cancelled"));
@@ -1426,8 +1566,6 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     );
     assert!(cli(&["call", "codex", "ordinary call"])?.status.success());
     assert_eq!(fs::read_to_string(last_prompt)?, "ordinary call");
-    thread::sleep(Wait::from_millis(2100));
-    assert!(!room.path().join("escaped").exists());
     assert!(!room.path().join("queued-started").exists());
     Ok(())
 }
@@ -3455,9 +3593,10 @@ fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()>
         .args(["open", "codex"])
         .output()?;
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8(output.stdout)?.trim(),
-        "codex resume fixture"
+    assert!(
+        String::from_utf8(output.stdout)?
+            .trim()
+            .ends_with(" open codex --run")
     );
     assert!(
         String::from_utf8(output.stderr)?
@@ -4004,7 +4143,7 @@ printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
 }
 
 #[test]
-fn quota_lists_unlinked_accounts_and_uses_routing_caps_per_window() -> Result<()> {
+fn quota_lists_unlinked_accounts_and_shows_both_levels() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -4059,12 +4198,12 @@ limits = { five_hour = 75 }
             .count(),
         1
     );
-    assert!(text.contains("weekly 52% of your 50% share used (104%)"));
-    assert!(text.contains("5 h 20% of your 75% share"));
-    assert!(text.contains("weekly 31% of your 45% share"));
+    assert!(text.contains("weekly 52% (ask 30, cap 50)"));
+    assert!(text.contains("5 h 20% (ask 60, cap 75)"));
+    assert!(text.contains("weekly 31% (ask 25, cap 45)"));
     let outside = cli(&room, home).args(["quota", "codex3"]).output()?;
     assert!(outside.status.success());
-    assert!(String::from_utf8(outside.stdout)?.contains("weekly 31% of your 45% share"));
+    assert!(String::from_utf8(outside.stdout)?.contains("weekly 31% (ask 25, cap 45)"));
     let responses = transcript(
         &room,
         home,
@@ -4093,17 +4232,19 @@ limits = { five_hour = 75 }
             second["windows"][1]["display"]
                 .as_str()
                 .unwrap()
-                .contains("limit reached (reserved for you)")
+                .contains("weekly 52% (ask 30, cap 50)")
         );
         assert_eq!(second["windows"][1]["share_used_percent"], 104.0);
-        assert_eq!(second["windows"][0]["limit"]["percent"], 75);
+        assert_eq!(second["windows"][0]["limit"]["cap"], 75);
+        assert_eq!(second["windows"][0]["limit"]["ask"], 60);
+        assert_eq!(second["windows"][1]["limit_reached"], true);
     }
     assert_eq!(data(&responses[1])["quotas"][0]["account"], "codex3");
     assert!(
         data(&responses[3])["quota"]
             .as_str()
             .unwrap()
-            .contains("weekly 52% of your 50% share")
+            .contains("weekly 52% (ask 30, cap 50)")
     );
     Ok(())
 }
@@ -4155,7 +4296,7 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
             tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex-review","task":"review this","role":"leader","background":true}),
+                json!({"agent":"codex-review","task":"review this","role":"senior","background":true}),
             ),
             tool(
                 2,
@@ -4386,27 +4527,37 @@ fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn measured_quota_blocks_a_tight_share_and_both_callers_can_override() -> Result<()> {
+fn measured_quota_refuses_predicted_ask_and_cap_crossings() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
-    fs::write(
-        room.path().join("routing.toml"),
-        "[claude]\nlimits = { five_hour = 90 }\n",
-    )?;
+    let config = dir.path().join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    let budgets = config.join("budgets");
     let cache = dir.path().join("cache/roomia");
     fs::create_dir_all(&cache)?;
     let reset = (Utc::now() + Duration::hours(2)).timestamp();
-    fs::write(
-        cache.join("claude-rate.json"),
-        format!(
-            "{}\n",
-            json!({"type":"rate_limit_event", "written_at": Utc::now(), "rate_limit_info":{
-                "rateLimitType":"five_hour", "utilization":0.58, "resetsAt":reset
-            }})
-        ),
-    )?;
+    let claude_readings = |usage| -> Result<()> {
+        let reading = |window, utilization| {
+            json!({
+                "type":"rate_limit_event", "written_at": Utc::now(), "rate_limit_info":{
+                    "rateLimitType":window, "utilization":utilization, "resetsAt":reset
+                }
+            })
+        };
+        fs::write(
+            cache.join("claude-rate.json"),
+            format!(
+                "{}\n{}\n",
+                reading("five_hour", usage),
+                reading("seven_day", 0.20)
+            ),
+        )?;
+        Ok(())
+    };
+    claude_readings(0.58)?;
     let fake = dir.path().join("claude");
     fs::write(
         &fake,
@@ -4454,27 +4605,39 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     assert!(observed["before"]["used"].is_number());
     assert!(observed["after"]["used"].is_number());
 
-    let blocked = cli(&room, dir.path())
-        .args(["call", "claude", "would overshoot"])
-        .output()?;
-    assert!(!blocked.status.success());
-    let error = String::from_utf8(blocked.stderr)?;
-    assert!(
-        error.contains("6.0–16.0 points") && error.contains("6.0 points left"),
-        "{error}"
-    );
-    assert!(error.contains("--override-quota-prediction"), "{error}");
-    let request = json!({"agent":"claude","task":"would overshoot"});
-    let replies = transcript(
-        &room,
-        dir.path(),
-        &[tool(1, "call_agent", request.clone())],
-        false,
-    )?;
+    // The three samples are 4, 6, and 16 points. At 84%, even a cap of 100 is in reach.
+    fs::write(&budgets, "claude 90 100 90 100\n")?;
+    for flags in [
+        &[][..],
+        &["--override-quota-prediction"][..],
+        &["--confirm-quota", "--override-quota-prediction"][..],
+    ] {
+        let mut command = cli(&room, dir.path());
+        command
+            .args(["call", "claude", "would reach cap"])
+            .args(flags);
+        let output = terminal_output(&mut command)?;
+        let error = String::from_utf8(output.stderr)?;
+        assert!(
+            !output.status.success() && error.contains("cap would be reached"),
+            "{error}"
+        );
+        assert!(error.contains("6.0–16.0 points"), "{error}");
+    }
+
+    // Keep the forecast but create more headroom below the cap.
+    claude_readings(0.80)?;
+    let request = json!({
+        "agent":"claude", "task":"would reach ask",
+        "override_quota_prediction":true, "confirm_quota":true
+    });
+    let replies = transcript(&room, dir.path(), &[tool(1, "call_agent", request)], false)?;
     let error = content(&replies[0]);
     assert_eq!(replies[0]["result"]["isError"], true, "{error}");
+    assert!(error.contains("ask threshold would be reached"), "{error}");
     assert!(
-        error.contains("6.0–16.0 points") && error.contains("override_quota_prediction=true"),
+        error.contains("ask the user; they can rerun the call in their terminal with `roomia call --confirm-quota`")
+            && !error.contains("Mateus") && !error.contains("claude-chat"),
         "{error}"
     );
     assert_eq!(
@@ -4485,74 +4648,614 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     );
 
     next_reading(0.85)?;
-    let output = cli(&room, dir.path())
-        .args([
-            "call",
-            "claude",
-            "user override",
-            "--override-quota-prediction",
-        ])
-        .output()?;
+    let output = terminal_output(cli(&room, dir.path()).args([
+        "call",
+        "claude",
+        "user confirmation",
+        "--confirm-quota",
+    ]))?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-
-    next_reading(0.90)?;
-    let replies = transcript(
-        &room,
-        dir.path(),
-        &[tool(
-            1,
-            "call_agent",
-            json!({
-                "agent":"claude", "task":"leader override", "override_quota_prediction":true
-            }),
-        )],
-        false,
-    )?;
-    let result = data(&replies[0]);
-    let estimate = result["cost_estimate"].as_str().unwrap();
-    // The override added a one-point sample, moving the median to five points.
-    assert!(
-        estimate.contains("5.0–16.0 points of 5h, 5.0 points left"),
-        "{estimate}"
-    );
-    let output = cli(&room, dir.path())
-        .args([
-            "job",
-            "wait",
-            result["id"].as_str().unwrap(),
-            "--timeout",
-            "10s",
-        ])
-        .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let blocked = cli(&room, dir.path())
-        .args([
-            "call",
-            "claude",
-            "hard share",
-            "--override-quota-prediction",
-        ])
-        .output()?;
-    assert!(!blocked.status.success());
     assert_eq!(
         fs::read_to_string(room.path().join("runs"))?
             .lines()
             .count(),
-        5
+        4
+    );
+    // With the preferred chair below ask, ranking includes it. Its forecast now
+    // refuses dispatch, so auto can use a different account on the same adapter.
+    fs::write(&budgets, "claude 90 100 90 100\n")?;
+    fs::create_dir(dir.path().join("alternate"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude]\nweight = 20\nsandbox = 'off'\n\
+         [claude-alt]\nadapter = 'claude'\nconfig_dir = '~/alternate'\nsandbox = 'off'\n",
+    )?;
+    // The added sample moved the median while the upper end still predicts crossing cap.
+    let result = cli(&room, dir.path())
+        .args(["call", "auto", "Review the architecture"])
+        .output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let jobs = jobs.overview()?;
+    assert_eq!(jobs[0]["agent"], "claude-alt");
+
+    // The first candidate still has a predicted cap refusal. Confirmation for it
+    // cannot authorize a different account already at ask, even in a detached job.
+    fs::write(&budgets, "claude 90 100 90 100\ncodex 50 70 50 70\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[claude]\nweight = 20\nsandbox = 'off'\n[codex]\nsandbox = 'off'\n",
+    )?;
+    write_codex_quota(dir.path(), 50)?;
+    let codex = dir.path().join("codex");
+    fs::write(&codex, "#!/bin/sh\n: > unexpected-fallback\nexit 2\n")?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    let options = ["call", "auto", "Review the architecture", "--confirm-quota"];
+    let refused = terminal_output(cli(&room, dir.path()).args(options))?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("codex: quota ask threshold reached"));
+    let submitted = terminal_output(cli(&room, dir.path()).args(options).arg("--background"))?;
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let id: Value = serde_json::from_slice(&submitted.stdout)?;
+    let result = roomia_core::jobs::Jobs::new(&room)
+        .wait(
+            id["id"].as_str().unwrap(),
+            Some(std::time::Duration::from_secs(10)),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{result:#}").contains("codex: quota ask threshold reached"),
+        "{result:#}"
+    );
+    assert!(!room.path().join("unexpected-fallback").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn quota_confirmation_rejects_agent_terminals_and_survives_the_background_runner() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    let budgets = home.join(".config/roomia/budgets");
+    fs::write(&budgets, "codex 50 70 50 70\n")?;
+
+    let refused = cli(&room, home)
+        .args(["call", "codex", "at ask", "--override-quota-prediction"])
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(String::from_utf8(refused.stderr)?.contains("ask threshold reached"));
+    let nonterminal = cli(&room, home)
+        .args(["call", "codex", "at ask", "--confirm-quota"])
+        .output()?;
+    assert!(!nonterminal.status.success());
+    assert!(String::from_utf8(nonterminal.stderr)?.contains("interactive terminal"));
+    let spoof = format!(
+        "'{}' --room '{}' call codex 'at ask' --confirm-quota",
+        env!("CARGO_BIN_EXE_roomia"),
+        room.path().display()
+    );
+    let script = terminal_output(
+        fixture_command("/bin/sh", home)
+            .env("SHELL", "/bin/sh")
+            .args([
+                "-c",
+                "exec /usr/bin/script \"$@\" </dev/null",
+                "sh",
+                "-qec",
+                &spoof,
+                "/dev/null",
+            ]),
+    )?;
+    assert!(!script.status.success());
+    let denial = String::from_utf8(script.stdout)?;
+    assert!(
+        denial.contains("outside agent and script sessions")
+            || denial.contains("inherited from a user shell"),
+        "{denial}"
+    );
+    for (marker, value) in [
+        ("ROOMIA_ROLE", "senior"),
+        ("ROOMIA_LEADER", "claude"),
+        ("CLAUDECODE", "1"),
+        ("CODEX_THREAD_ID", "fixture-thread"),
+    ] {
+        // The agent shell creates a new controlling session and removes its own marker
+        // from the roomia command's environment. Its ancestry still identifies the shell.
+        let agent = terminal_output(cli(&room, home).env(marker, value).args([
+            "call",
+            "codex",
+            "at ask",
+            "--confirm-quota",
+        ]))?;
+        assert!(!agent.status.success());
+        assert!(String::from_utf8(agent.stderr)?.contains("outside agent"));
+        room.set_session("codex", "fixture")?;
+        let open = terminal_output(
+            cli(&room, home)
+                .env(marker, value)
+                .args(["open", "codex", "--run"]),
+        )?;
+        assert!(!open.status.success());
+        assert!(String::from_utf8(open.stderr)?.contains("outside agent"));
+    }
+
+    let output = terminal_output(cli(&room, home).args([
+        "call",
+        "codex",
+        "at ask",
+        "--confirm-quota",
+        "--background",
+    ]))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let job: Value = serde_json::from_slice(&output.stdout)?;
+    let result = roomia_core::jobs::Jobs::new(&room).wait(
+        job["id"].as_str().unwrap(),
+        Some(std::time::Duration::from_secs(10)),
+    )?;
+    assert_eq!(result["text"], "codex reply", "{result}");
+
+    write_codex_quota(home, 70)?;
+    let blocked = terminal_output(cli(&room, home).args([
+        "call",
+        "codex",
+        "at cap",
+        "--confirm-quota",
+        "--override-quota-prediction",
+    ]))?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8(blocked.stderr)?.contains("cap reached"));
+    let own_session = terminal_output(cli(&room, home).args(["open", "codex", "--run"]))?;
+    assert!(
+        own_session.status.success(),
+        "{}",
+        String::from_utf8_lossy(&own_session.stderr)
     );
     Ok(())
 }
 
 #[test]
-fn a_call_that_does_not_fit_the_share_warns_before_the_work_starts() -> Result<()> {
+fn auto_skips_accounts_at_ask_cap_or_with_bad_limits() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    let budgets = home.join(".config/roomia/budgets");
+
+    let ready = cli(&room, home)
+        .args(["call", "auto", "Review the architecture"])
+        .output()?;
+    assert!(
+        ready.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    assert!(String::from_utf8(ready.stdout)?.contains("codex reply"));
+    for row in [
+        "codex 50 70 50 70",
+        "codex 30 50 50 70",
+        "codex 70 50 50 70",
+    ] {
+        fs::write(&budgets, format!("{row}\n"))?;
+        let result = cli(&room, home)
+            .args(["call", "auto", "Review the architecture"])
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            String::from_utf8(result.stdout)?.contains("claude reply"),
+            "{row}"
+        );
+        let replies = transcript(
+            &room,
+            home,
+            &[tool(
+                1,
+                "call_agent",
+                json!({
+                    "agent":"auto", "task":"Review the architecture", "background":false
+                }),
+            )],
+            false,
+        )?;
+        assert_eq!(data(&replies[0])["text"], "claude reply", "{row}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let queued = cli(&room, home)
+            .args([
+                "backlog",
+                "add",
+                "Review the architecture",
+                "--agent",
+                "auto",
+            ])
+            .output()?;
+        assert!(
+            queued.status.success(),
+            "{}",
+            String::from_utf8_lossy(&queued.stderr)
+        );
+        let worker = cli(&room, home).args(["worker", "--once"]).output()?;
+        assert!(
+            worker.status.success(),
+            "{}",
+            String::from_utf8_lossy(&worker.stderr)
+        );
+        let done = fs::read_dir(room.path().join("backlog/done"))?
+            .next()
+            .context("worker did not finish the task")??;
+        assert!(fs::read_to_string(done.path())?.contains("claude reply"));
+    }
+    let blocked = cli(&room, home)
+        .args(["call", "codex", "Malformed limits"])
+        .output()?;
+    assert!(!blocked.status.success());
+    let error = String::from_utf8(blocked.stderr)?;
+    assert!(
+        error.contains("budgets:1") && error.contains("ask < cap"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    let other = Room::init(home.join("other"))?;
+    write_quota_fixture(&room, home, 60)?;
+    let budgets = home.join(".config/roomia/budgets");
+    fs::write(&budgets, "# kept\nclaude 70 60\ncodex 70 50 # cap\n")?;
+    let call = |room: &Room| {
+        cli(room, home)
+            .args(["call", "codex", "test limits"])
+            .output()
+    };
+
+    let legacy = cli(&room, home).arg("limits").output()?;
+    assert!(legacy.status.success());
+    assert!(String::from_utf8(legacy.stdout)?.contains("5 h ask 30, cap 50 [general]"));
+    assert!(!call(&room)?.status.success());
+
+    let until =
+        (Utc::now() + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let args = [
+        "limits",
+        "set",
+        "codex",
+        "--five-hour",
+        "65",
+        "75",
+        "--weekly",
+        "50",
+        "70",
+        "--room",
+        "--until",
+        &until,
+    ];
+    let denied = cli(&room, home)
+        .env("ROOMIA_ROLE", "senior")
+        .args(args)
+        .output()?;
+    assert!(!denied.status.success());
+    let changed = terminal_output(cli(&room, home).args(args))?;
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    let effective = cli(&room, home).arg("limits").output()?;
+    assert!(effective.status.success());
+    assert!(
+        String::from_utf8(effective.stdout)?
+            .contains(&format!("5 h ask 65, cap 75 [room override until {until}]"))
+    );
+    assert!(call(&room)?.status.success());
+    assert!(!call(&other)?.status.success());
+    assert_eq!(
+        fs::read_to_string(&budgets)?,
+        "# kept\nclaude 70 60\ncodex 70 50 # cap\n"
+    );
+
+    let path = room.path().join("room.toml");
+    let config = fs::read_to_string(&path)?;
+    fs::write(&path, config.replace(&until, "2000-01-01T12:00"))?;
+    let expired = String::from_utf8(call(&room)?.stderr)?;
+    assert!(
+        expired.contains("has expired") && expired.contains("cap reached"),
+        "{expired}"
+    );
+
+    for (text, reason) in [
+        (config.replace(&until, "later"), "YYYY-MM-DDTHH:MM"),
+        (config.replace("until =", "untill ="), "unknown key"),
+        (
+            config.replace(&until, "2026-11-01T01:30"),
+            "unambiguous local time",
+        ),
+        (
+            "[limits]\ncodex = 50\n".into(),
+            "account limits must be a table",
+        ),
+    ] {
+        fs::write(&path, text)?;
+        let blocked = cli(&room, home)
+            .env("TZ", "America/New_York")
+            .args(["call", "codex", "test limits"])
+            .output()?;
+        assert!(!blocked.status.success());
+        let error = String::from_utf8(blocked.stderr)?;
+        assert!(
+            error.contains(reason) && error.contains("invalid quota limits"),
+            "{error}"
+        );
+    }
+
+    fs::write(&path, &config)?;
+    let permanent = terminal_output(cli(&room, home).args(&args[..args.len() - 2]))?;
+    assert!(
+        permanent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&permanent.stderr)
+    );
+    assert!(!fs::read_to_string(&path)?.contains("until ="));
+    for action in ["limits", "briefing"] {
+        let output = cli(&room, home).arg(action).output()?;
+        assert!(output.status.success());
+        assert!(String::from_utf8(output.stdout)?.contains("room override, no expiry"));
+    }
+    assert!(call(&room)?.status.success());
+
+    let routing = room.path().join("routing.toml");
+    let original = fs::read_to_string(&routing)?;
+    fs::write(
+        &routing,
+        original.replace("weight = 20", "weight = 20\nlimits = { five_hour = 55 }"),
+    )?;
+    let capped = cli(&room, home).arg("limits").output()?;
+    assert!(
+        String::from_utf8(capped.stdout)?
+            .contains("5 h cap 55 [room override, no expiry, cap from routing.toml]")
+    );
+    assert!(String::from_utf8(call(&room)?.stderr)?.contains("cap reached"));
+    fs::write(&routing, original)?;
+
+    assert!(cli(&room, home).arg("untrust").output()?.status.success());
+    let untrusted = call(&room)?;
+    assert!(!untrusted.status.success());
+    let error = String::from_utf8(untrusted.stderr)?;
+    assert!(
+        error.contains("ignoring")
+            && error.contains("[limits.codex]")
+            && error.contains("cap reached"),
+        "{error}"
+    );
+    trust_fixture(&room, home)?;
+    assert!(call(&room)?.status.success());
+    let cleared = terminal_output(cli(&room, home).args(["limits", "clear", "--room", "codex"]))?;
+    assert!(
+        cleared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cleared.stderr)
+    );
+    assert!(!call(&room)?.status.success());
+
+    let changed = terminal_output(cli(&room, home).args([
+        "limits",
+        "set",
+        "codex",
+        "--five-hour",
+        "65",
+        "75",
+        "--weekly",
+        "50",
+        "70",
+    ]))?;
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&budgets)?,
+        "# kept\nclaude 70 60\ncodex 65 75 50 70 # cap\n"
+    );
+    assert!(call(&other)?.status.success());
+    Ok(())
+}
+
+#[test]
+fn limits_only_lists_rows_as_active_when_they_match_an_account() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    fs::write(
+        config.join("budgets"),
+        "codex-review 50 70 50 70\nagy 50 70 50 70\n",
+    )?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex-review]\nadapter = 'codex'\n",
+    )?;
+    let output = cli(&room, home).arg("limits").output()?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("codex-review matches no account"));
+    let outside = tempfile::tempdir()?;
+    let output = roomia_command(home)
+        .current_dir(outside.path())
+        .arg("limits")
+        .output()?;
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout)?;
+    assert!(
+        output.contains("agy weekly ask 50, cap 70 [general]\n"),
+        "{output}"
+    );
+    Ok(())
+}
+
+#[test]
+fn native_workspace_role_cannot_write_roomia_config() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 40)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'required'\n",
+    )?;
+    let xdg = home.join("custom-config");
+    fs::create_dir_all(xdg.join("roomia"))?;
+    let row = "codex 50 70 50 70\n";
+    for dir in [home.join(".config/roomia"), xdg.join("roomia")] {
+        fs::write(dir.join("budgets"), row)?;
+    }
+    fs::write(
+        home.join("codex"),
+        r#"#!/bin/sh
+for dir in "$HOME/.config/roomia" "$XDG_CONFIG_HOME/roomia"; do
+    if (printf tampered > "$dir/budgets") 2>/dev/null || (: > "$dir/new-file") 2>/dev/null; then
+        exit 10
+    fi
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"config protected"}}'
+"#,
+    )?;
+    let output = cli(&room, home)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args([
+            "call",
+            "codex",
+            "verify config protection",
+            "--role",
+            "senior",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout)?.trim(), "config protected");
+    for dir in [home.join(".config/roomia"), xdg.join("roomia")] {
+        assert_eq!(fs::read_to_string(dir.join("budgets"))?, row);
+        assert!(!dir.join("new-file").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn adapter_stops_a_running_call_when_a_budget_edit_lowers_the_cap() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 40)?;
+    let budgets = home.join(".config/roomia/budgets");
+    fs::write(&budgets, "codex 50 80 50 70\n")?;
+    fs::write(
+        home.join("codex"),
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}'
+: > started
+/bin/sleep 45
+"#,
+    )?;
+    let child = cli(&room, home)
+        .args([
+            "call",
+            "codex",
+            "Wait for a quota update",
+            "--timeout",
+            "50s",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    wait_for_file(&room.path().join("started"))?;
+    write_codex_quota(home, 70)?;
+    fs::write(&budgets, "codex 50 70 50 70\n")?;
+    let output = child.wait_with_output()?;
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        error.contains("cap reached") && error.contains("Roomia stopped the job"),
+        "{error}"
+    );
+    Ok(())
+}
+
+fn write_codex_quota(home: &Path, used: u8) -> Result<()> {
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    let now = Utc::now();
+    fs::write(
+        sessions.join("rollout-fixture.jsonl"),
+        json!({
+            "timestamp": now, "rate_limits": {"primary": {
+                "used_percent": used, "resets_at": now + Duration::hours(2)
+            }, "secondary": { "used_percent": 20 }}
+        })
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+fn write_quota_fixture(room: &Room, home: &Path, used: u8) -> Result<()> {
+    fs::create_dir_all(home.join(".config/roomia"))?;
+    trust_fixture(room, home)?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nweight = 20\nsandbox = 'off'\n[claude]\nsandbox = 'off'\n",
+    )?;
+    write_codex_quota(home, used)?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex reply"}}'
+"#,
+    )?;
+    let claude = home.join("claude");
+    fs::write(
+        &claude,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"result","session_id":"fixture","result":"claude reply"}'
+"#,
+    )?;
+    for path in [codex, claude] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rough_estimate_near_the_cap_warns_before_work_starts() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
@@ -4586,7 +5289,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     let stderr = String::from_utf8(output.stderr)?;
     assert!(output.status.success(), "{stderr}");
     assert_eq!(
-        stderr.matches("only 5% of your 80% share is left").count(),
+        stderr.matches("only 5% is left below the 80% cap").count(),
         1,
         "{stderr}"
     );
@@ -4607,7 +5310,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     assert!(
         started["warning"]
             .as_str()
-            .is_some_and(|warning| warning.contains("80% share")),
+            .is_some_and(|warning| warning.contains("80% cap")),
         "{started}"
     );
     assert!(started["text"].is_null(), "{started}");
@@ -4644,7 +5347,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         planned["warning"]
             .as_str()
             .is_some_and(|warning| warning.contains("If used as a fallback, codex:")
-                && warning.contains("80% share")),
+                && warning.contains("80% cap")),
         "{planned}"
     );
     assert_eq!(wait(&planned)?["text"], "done");
@@ -4657,6 +5360,10 @@ fn job_result_compares_cost_with_the_agents_history_and_lessons_reach_every_room
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
     let other = Room::init(home.join("other"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nmodel = 'fixture'\nmodels = ['fixture']\neffort = 'high'\n",
+    )?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -4667,7 +5374,7 @@ case "$*" in
 esac
 printf '%s\n' '{"type":"thread.started","thread_id":"t"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
-printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1000}}\n' "$tokens"
+printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens":75000,"output_tokens":1000}}\n' "$tokens"
 "#,
     )?;
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
@@ -4690,6 +5397,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1000
         home,
         &[
             tool(3, "job_result", json!({"id": job})),
+            tool(6, "job_result", json!({"id": job, "full": true})),
             tool(
                 4,
                 "agent_lesson",
@@ -4706,8 +5414,12 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1000
         "{summary}"
     );
     assert!(summary.contains("input 3.0x"), "{summary}");
-    assert!(result["lesson"].as_str().unwrap().contains("agent_lesson"));
-    assert_eq!(data(&responses[1])["lesson"], "big tasks read 3x the input");
+    assert!(result.get("lesson").is_none() && result.get("lesson_warning").is_none());
+    assert_eq!(data(&responses[1])["cost_summary"], summary);
+    assert_eq!(data(&responses[2])["lesson"], "big tasks read 3x the input");
+    let store = fs::read_to_string(home.join(".config/roomia/agents/codex.lessons.md"))?;
+    assert_eq!(store.lines().count(), 2, "{store}");
+    assert!(store.contains(&format!(":{job} -->")), "{store}");
 
     let responses = transcript(
         &other,
@@ -4718,6 +5430,9 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1000
     let card = data(&responses[0])["card"].as_str().unwrap().to_owned();
     assert!(
         card.contains("## Lessons from past jobs\n- ")
+            && card.contains("fixture, effort high, senior, wall ")
+            && card.contains("300000 input (25% cached), 1000 output, vs median (n=1) 3.0x input")
+            && !card.contains("roomia-job:")
             && card.ends_with(": big tasks read 3x the input"),
         "{card}"
     );
@@ -4728,5 +5443,262 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"output_tokens":1000
         .args(["lesson", "codex", "self praise"])
         .output()?;
     assert!(!output.status.success());
+    Ok(())
+}
+
+#[test]
+fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nrole = 'junior'\nlock_role = true\n[claude]\nmodels = ['sonnet', 'haiku']\n",
+    )?;
+    let config = home.join(".codex");
+    fs::create_dir(&config)?;
+    fs::write(
+        config.join("models_cache.json"),
+        json!({"models": [
+            {"slug":"fixture-a","supported_reasoning_levels":[{"effort":"medium"},{"effort":"high"}]},
+            {"slug":"fixture-b","supported_reasoning_levels":[{"effort":"low"}]}
+        ]}).to_string(),
+    )?;
+    // Presets are already declared by init. Enable the existing commented override.
+    let config_path = room.path().join("room.toml");
+    let config = fs::read_to_string(&config_path)?.replacen(
+        "# [roles.intern]\n# enabled = true",
+        "[roles.intern]\nenabled = false",
+        1,
+    );
+    assert!(
+        config.contains("[roles.intern]\nenabled = false"),
+        "{config}"
+    );
+    fs::write(config_path, config)?;
+    let requests = [
+        tool(
+            1,
+            "call_agent",
+            json!({"agent":"codex","task":"review","model":"typo"}),
+        ),
+        tool(
+            2,
+            "call_agent",
+            json!({"agent":"codex","task":"review","model":"fixture-a","effort":"low"}),
+        ),
+        tool(
+            3,
+            "call_agent",
+            json!({"agent":"codex","task":"review","model":"fixture-b","effort":"not-a-level"}),
+        ),
+        tool(
+            4,
+            "call_agent",
+            json!({"agent":"codex","task":"review","role":"intern"}),
+        ),
+        tool(
+            5,
+            "call_agent",
+            json!({"agent":"codex","task":"review","role":"senior"}),
+        ),
+        tool(
+            6,
+            "call_agent",
+            json!({"agent":"claude","task":"review","model":"typo","allow_unknown_model":true}),
+        ),
+        tool(7, "agent_manual", json!({"agent":"codex"})),
+    ];
+    let replies = transcript(&room, home, &requests, false)?;
+    for (reply, expected) in replies.iter().zip([
+        "unsupported model \"typo\" (allowed: fixture-a, fixture-b)",
+        "unsupported effort \"low\" for fixture-a with role junior (allowed: medium, high)",
+        "unsupported effort \"not-a-level\" for fixture-b with role junior (allowed: low)",
+        "unknown or disabled called role \"intern\" (allowed: junior)",
+        "role is locked; \"senior\" is disallowed (allowed: junior)",
+        "unsupported model \"typo\" (allowed: haiku, sonnet)",
+    ]) {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert!(content(reply).contains(expected), "{reply}");
+    }
+    assert_eq!(
+        data(&replies[6])["models"],
+        json!(["fixture-a", "fixture-b"])
+    );
+    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
+
+    let output = cli(&room, home)
+        .args([
+            "call",
+            "codex",
+            "review",
+            "--model",
+            "fixture-b",
+            "--effort",
+            "nonsense",
+        ])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.contains(
+            "codex: unsupported effort \"nonsense\" for fixture-b with role junior (allowed: low)"
+        ),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unverified_models_are_warned_on_the_job_start_and_saved_result() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    let codex = home.join("codex");
+    fs::write(
+        &codex,
+        r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"t"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
+    let call = |id, override_cache| {
+        tool(
+            id,
+            "call_agent",
+            json!({
+                "agent":"codex","task":"review","model":"new-model","background":true,
+                "allow_unknown_model":override_cache
+            }),
+        )
+    };
+    let wait = |id, job| tool(id, "job_wait", json!({"ids":[job], "timeout_seconds":5}));
+    for (override_cache, expected) in [
+        (false, "no model list available to verify \"new-model\""),
+        (
+            true,
+            "\"new-model\" is absent from the cached model list (override used)",
+        ),
+    ] {
+        if override_cache {
+            let config = home.join(".codex");
+            fs::create_dir_all(&config)?;
+            fs::write(
+                config.join("models_cache.json"),
+                r#"{"models":[{"slug":"old-model"}]}"#,
+            )?;
+        }
+        let reply = transcript(&room, home, &[call(1, override_cache)], false)?;
+        let started = data(&reply[0]);
+        assert!(
+            started["warning"].as_str().unwrap().contains(expected),
+            "{started}"
+        );
+        let reply = transcript(&room, home, &[wait(2, started["id"].clone())], false)?;
+        let waited = data(&reply[0]);
+        let result = &waited["finished"][0]["result"];
+        assert_eq!(result["text"], "done", "{waited}");
+        assert!(
+            result["warning"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn owed_is_present_across_tools_and_clears_when_results_are_read() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    let now = Utc::now();
+    let fixture = |task: &str, status: &str, age: i64| -> Result<String> {
+        jobs.gemini_handoff(&room, task)?;
+        let id = jobs
+            .overview()?
+            .into_iter()
+            .find(|job| job["task"] == task)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let record = room.path().join(format!("jobs/{id}.json"));
+        let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
+        let finished = now - Duration::minutes(age);
+        job["status"] = status.into();
+        job["agent"] = "codex".into();
+        job["handoff"] = false.into();
+        job["started"] = json!(finished - Duration::seconds(70));
+        job["finished"] = json!(finished);
+        job["role"] = "junior".into();
+        job["effort"] = "low".into();
+        job["model"] = "fixture".into();
+        job["estimate"] = 1.0.into();
+        if status == "done" {
+            job["result"] = json!({"input_tokens":200,"cached_tokens":50,"output_tokens":12});
+            fs::write(room.path().join(format!("jobs/{id}.md")), "done")?;
+        } else {
+            job["error"] = "fixture failed".into();
+        }
+        fs::write(record, serde_json::to_vec(&job)?)?;
+        Ok(id)
+    };
+    let fresh = fixture("fresh", "done", 0)?;
+    let old = fixture("old", "done", 8)?;
+    let failed = fixture("failed", "failed", 0)?;
+    let owed = format!("2 unread ({old},{failed}), oldest 8m, 1 failed");
+    let called_agent = cli(&room, home)
+        .env("ROOMIA_ROLE", "junior")
+        .args(["job", &old])
+        .output()?;
+    assert!(called_agent.status.success());
+    assert!(!home.join(".config/roomia/agents/codex.lessons.md").exists());
+    let output = cli(&room, home).args(["jobs", "--json"]).output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?["owed"],
+        owed
+    );
+    let replies = transcript(
+        &room,
+        home,
+        &[
+            tool(1, "room_status", json!({"compact":true})),
+            tool(2, "agent_manual", json!({"agent":"codex"})),
+            tool(3, "cost", json!({})),
+            tool(4, "missing_tool", json!({})),
+            tool(5, "job_result", json!({"id":old})),
+            tool(6, "job_result", json!({"id":failed})),
+            tool(7, "job_result", json!({"id":failed})),
+            tool(8, "room_status", json!({"compact":true})),
+        ],
+        false,
+    )?;
+    assert_eq!(data(&replies[0])["owed"], owed);
+    assert!(data(&replies[0]).get("board").is_none());
+    assert_eq!(data(&replies[1])["owed"], owed);
+    for reply in &replies[2..4] {
+        assert!(
+            content(reply).ends_with(&format!("owed: {owed}")),
+            "{reply}"
+        );
+    }
+    assert_eq!(
+        data(&replies[4])["owed"],
+        format!("1 unread ({failed}), oldest 0m, 1 failed")
+    );
+    for reply in &replies[5..7] {
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(content(reply).contains("fixture failed") && !content(reply).contains("owed:"));
+    }
+    let status = data(&replies[7]);
+    assert!(status.get("owed").is_none());
+    assert_eq!(status["unread_jobs"][0]["id"], fresh);
+    let lessons = fs::read_to_string(home.join(".config/roomia/agents/codex.lessons.md"))?;
+    assert_eq!(lessons.lines().count(), 2, "{lessons}");
+    assert!(lessons.contains("OVER ESTIMATE (1m 0s), fixture, effort low, junior, wall 1m 10s, 200 input (25% cached), 12 output, median unavailable"), "{lessons}");
+    assert!(lessons.contains("FAILED, OVER ESTIMATE (1m 0s), fixture, effort low, junior, wall 1m 10s, input/cache/output unavailable"), "{lessons}");
     Ok(())
 }

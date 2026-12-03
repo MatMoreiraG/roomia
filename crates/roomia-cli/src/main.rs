@@ -10,21 +10,23 @@ use std::{
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use roomia_core::{
-    adapter::{Adapter, Config, Effort},
+    adapter::{Adapter, Config},
     adapters::{Agy, Claude, Codex, Copilot, Local, OpenCode},
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
+    quota::{Budgets, Threshold},
     roles,
     room::Room,
-    route::{Decision, Settings, Tier, register_instance, route, unlink_instance},
+    route::{Decision, Settings, Tier, register_instance, route_for_call, unlink_instance},
     trust, worker,
 };
 
 mod account;
 mod briefing;
 mod calls;
+mod choices;
 mod cost;
 mod handoff;
 mod instances;
@@ -94,6 +96,11 @@ enum Action {
     ApproveRole {
         id: String,
     },
+    /// Show or set the ask and cap thresholds for delegated calls.
+    Limits {
+        #[command(subcommand)]
+        action: Option<LimitsAction>,
+    },
     Call {
         #[arg(value_parser = parse_agent_name)]
         agent: String,
@@ -101,15 +108,21 @@ enum Action {
         task: String,
         #[arg(long)]
         model: Option<String>,
+        /// Use a model missing from the provider cache. Room-configured model lists still apply.
+        #[arg(long)]
+        allow_unknown_model: bool,
         #[arg(long)]
         role: Option<String>,
         #[arg(long)]
-        effort: Option<Effort>,
+        effort: Option<String>,
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
-        /// Proceed despite a predicted 5 h share overrun.
+        /// Override the 5 h sizing prediction. Ask and cap still apply.
         #[arg(long)]
         override_quota_prediction: bool,
+        /// Confirm an ask threshold from a human terminal. The cap still applies.
+        #[arg(long)]
+        confirm_quota: bool,
         /// Use a separate Git worktree for a writing call. Pass false to use the room checkout.
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         worktree: Option<bool>,
@@ -203,6 +216,28 @@ enum Action {
         agent: String,
         #[arg(long, hide = true)]
         run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LimitsAction {
+    Set {
+        #[arg(value_parser = parse_agent_name)]
+        account: String,
+        #[arg(long, action = clap::ArgAction::Set, num_args = 2, required = true, value_names = ["ASK", "CAP"])]
+        five_hour: Vec<u8>,
+        #[arg(long, action = clap::ArgAction::Set, num_args = 2, required = true, value_names = ["ASK", "CAP"])]
+        weekly: Vec<u8>,
+        #[arg(long)]
+        room: bool,
+        #[arg(long, requires = "room", value_name = "DATETIME")]
+        until: Option<String>,
+    },
+    Clear {
+        #[arg(value_parser = parse_agent_name)]
+        account: String,
+        #[arg(long, required = true)]
+        room: bool,
     },
 }
 
@@ -368,6 +403,17 @@ fn route_task(
     kind: Option<&str>,
     settings: &Settings,
 ) -> Result<Decision> {
+    route_task_for_call(room, task, tier, kind, settings, false)
+}
+
+fn route_task_for_call(
+    room: &Room,
+    task: &str,
+    tier: Option<Tier>,
+    kind: Option<&str>,
+    settings: &Settings,
+    confirmed: bool,
+) -> Result<Decision> {
     let mut installed: Vec<_> = instances::all(room, settings)?
         .into_iter()
         .filter(|instance| instance.installed(room))
@@ -384,9 +430,16 @@ fn route_task(
             })
         })
         .collect();
-    route(task, tier, kind, &quotas, settings, Utc::now(), || {
-        Local::default().available(room)
-    })
+    route_for_call(
+        task,
+        tier,
+        kind,
+        &quotas,
+        settings,
+        Utc::now(),
+        || Local::default().available(room),
+        confirmed,
+    )
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -434,6 +487,31 @@ fn human_command() -> Result<()> {
     Ok(())
 }
 
+fn user_terminal() -> Result<fs::File> {
+    human_command()?;
+    roomia_core::platform::user_terminal()
+}
+
+fn confirm_quota_in_terminal() -> Result<()> {
+    use std::io::{BufRead, Read, Write};
+
+    let mut terminal = user_terminal()?;
+    let mut random = [0_u8; 4];
+    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+    let phrase = format!("confirm {:08x}", u32::from_ne_bytes(random));
+    writeln!(
+        terminal,
+        "Type {phrase} to approve crossing the quota ask threshold for this call."
+    )?;
+    let mut answer = String::new();
+    io::BufReader::new(terminal.take(64)).read_line(&mut answer)?;
+    anyhow::ensure!(
+        answer.trim_end() == phrase,
+        "quota confirmation did not match"
+    );
+    Ok(())
+}
+
 fn can_delegate() -> Result<()> {
     anyhow::ensure!(
         env::var_os("ROOMIA_ROLE").is_none() || env::var("ROOMIA_DELEGATE").as_deref() == Ok("1"),
@@ -468,8 +546,34 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
     }))
 }
 
+fn parse_cli() -> Cli {
+    let args: Vec<_> = env::args_os().collect();
+    let mut command = args.iter().skip(1);
+    let first = loop {
+        match command.next().and_then(|arg| arg.to_str()) {
+            Some("--room") => {
+                command.next();
+            }
+            Some(arg) if arg.starts_with("--room=") => {}
+            first => break first,
+        }
+    };
+    // The local --room on limits set and clear selects override mode.
+    let mut parser = Cli::command();
+    if first == Some("limits")
+        && matches!(
+            command.next().and_then(|arg| arg.to_str()),
+            Some("set" | "clear")
+        )
+    {
+        parser = parser.mut_arg("room", |arg| arg.global(false));
+    }
+    let mut matches = parser.get_matches_from(args);
+    Cli::from_arg_matches_mut(&mut matches).unwrap_or_else(|error| error.exit())
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = parse_cli();
     let cwd = env::current_dir()?;
     let init = matches!(cli.command, Action::Init { .. });
     let located = if init && cli.room.is_some() {
@@ -604,7 +708,7 @@ fn main() -> Result<()> {
             }
         }
         Action::Lead { account, args } => {
-            human_command()?;
+            user_terminal()?;
             let room = Room::open(room_path)?;
             lead::run(room.path(), &account, &args)?;
         }
@@ -661,14 +765,49 @@ fn main() -> Result<()> {
             human_command()?;
             println!("{}", roles::approve(explicit_room, &id)?);
         }
+        Action::Limits {
+            action:
+                Some(LimitsAction::Set {
+                    account,
+                    five_hour,
+                    weekly,
+                    room,
+                    until,
+                }),
+        } => {
+            user_terminal()?;
+            let five_hour = Threshold::new(five_hour[0], five_hour[1]).context("5 h")?;
+            let weekly = Threshold::new(weekly[0], weekly[1]).context("weekly")?;
+            let scope = room.then(|| Room::open(room_path)).transpose()?;
+            Budgets::set(
+                &account,
+                five_hour,
+                weekly,
+                scope.as_ref().map(|room| (room.path(), until.as_deref())),
+            )?;
+        }
+        Action::Limits {
+            action: Some(LimitsAction::Clear { account, room: _ }),
+        } => {
+            user_terminal()?;
+            Budgets::clear_room(Room::open(room_path)?.path(), &account)?;
+        }
+        Action::Limits { action: None } => {
+            let scope = (cli.room.is_some() || room_path.join("sessions.json").is_file())
+                .then(|| Room::open(room_path))
+                .transpose()?;
+            print_limits(scope.as_ref())?;
+        }
         Action::Call {
             agent,
             task,
             model,
+            allow_unknown_model,
             role,
             effort,
             estimate,
             override_quota_prediction,
+            confirm_quota,
             worktree,
             timeout,
             background,
@@ -676,6 +815,9 @@ fn main() -> Result<()> {
             session_hours,
             reason,
         } => {
+            if confirm_quota {
+                confirm_quota_in_terminal()?;
+            }
             can_delegate()?;
             let room = Room::open(room_path)?;
             let permissions = agent_roles(&room)?;
@@ -708,10 +850,12 @@ fn main() -> Result<()> {
                 &task,
                 calls::Options {
                     model,
+                    allow_unknown_model,
                     role,
                     effort,
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
                     override_quota_prediction,
+                    confirm_quota,
                     worktree,
                     timeout,
                     background: background.then_some(true),
@@ -758,7 +902,11 @@ fn main() -> Result<()> {
             let room = Room::open(room_path)?;
             let jobs = Jobs::new(&room);
             if json {
-                println!("{}", jobs.status(None)?);
+                let mut status = jobs.status(None)?;
+                if let Some(owed) = jobs.owed() {
+                    status["owed"] = owed.into();
+                }
+                println!("{status}");
             } else {
                 for job in jobs.overview()? {
                     println!(
@@ -767,6 +915,9 @@ fn main() -> Result<()> {
                         job["agent"].as_str().unwrap_or_default(),
                         job["task"].as_str().unwrap_or_default()
                     );
+                }
+                if let Some(owed) = jobs.owed() {
+                    println!("owed: {owed}");
                 }
             }
         }
@@ -863,18 +1014,34 @@ fn main() -> Result<()> {
                 worker_stop_requested,
                 |agent, prompt| {
                     let settings = Settings::load(room.path())?;
-                    let name = if agent == "auto" {
-                        route_task(&room, prompt, None, None, &settings)?.agent
+                    let names = if agent == "auto" {
+                        route_task(&room, prompt, None, None, &settings)?
+                            .ranked
+                            .into_iter()
+                            .map(|candidate| candidate.agent)
+                            .collect()
                     } else {
-                        agent.to_owned()
+                        vec![agent.to_owned()]
                     };
-                    let instance = instances::Instance::resolve(&room, &settings, &name)?;
                     let policy = RoomPolicy::load(room.path())?;
-                    let (mut config, _) =
-                        calls::config(&name, &Default::default(), &settings, &policy);
-                    instance.configure(&mut config);
-                    instance.bind_login(&mut config)?;
-                    Ok(instance.adapter.adapter(config))
+                    let mut names = names.into_iter().peekable();
+                    while let Some(name) = names.next() {
+                        let instance = instances::Instance::resolve(&room, &settings, &name)?;
+                        let (mut config, _) =
+                            calls::config(&name, &Default::default(), &settings, &policy);
+                        instance.configure(&mut config);
+                        instance.bind_login(&mut config)?;
+                        let adapter = instance.adapter.adapter(config);
+                        let result = adapter.call(&room, prompt);
+                        if names.peek().is_none()
+                            || !result
+                                .as_ref()
+                                .is_err_and(|error| error.is::<roomia_core::quota::LimitReached>())
+                        {
+                            return Ok((adapter.name().to_owned(), result));
+                        }
+                    }
+                    anyhow::bail!("no agent to call")
                 },
             )?;
         }
@@ -976,11 +1143,12 @@ fn main() -> Result<()> {
         Action::Open { agent, run } => {
             let room = Room::open(room_path)?;
             if run {
-                human_command()?;
+                user_terminal()?;
                 let (instance, mut config) = interactive_instance(&agent, &room)?;
                 instance.bind_login(&mut config)?;
                 let mut command = interactive_command(&instance, &config, &room)?;
                 config.env_args(&mut command, instance.adapter.name());
+                command.env(instances::LEADER_VAR, instance.account_name());
                 return Err(roomia_core::platform::exec(command).into());
             }
             let command = open_command(&agent, &room)?;
@@ -992,6 +1160,79 @@ fn main() -> Result<()> {
             mcp::serve(&room, io::stdin().lock(), io::stdout())?;
         }
     }
+    Ok(())
+}
+
+fn print_limits(room: Option<&Room>) -> Result<()> {
+    let path = room.map(Room::path);
+    let budgets = Budgets::load(path);
+    let mut accounts = std::collections::BTreeMap::new();
+    if let Some(path) = path {
+        let settings = Settings::load(path)?;
+        for instance in instances::quota_instances(path, &settings, None)? {
+            accounts
+                .entry(instance.account_name().to_owned())
+                .or_insert_with(|| {
+                    Some(settings.account_limits(
+                        path,
+                        instance.adapter.name(),
+                        instance.account_name(),
+                        instance.dir.as_deref(),
+                        &budgets,
+                    ))
+                });
+        }
+    }
+    let registered = if room.is_none() {
+        account::all()
+    } else {
+        Vec::new()
+    };
+    let defaults = Settings::default();
+    for name in budgets.accounts() {
+        accounts.entry(name.to_owned()).or_insert_with(|| {
+            if room.is_some() {
+                return None;
+            }
+            let adapter = registered
+                .iter()
+                .find(|account| account.name == name)
+                .map(|account| account.service.as_str())
+                .or_else(|| defaults.adapter(name))?;
+            Some(budgets.effective(name, adapter))
+        });
+    }
+    if accounts.is_empty() {
+        if let Some(error) = budgets.error("") {
+            anyhow::bail!("{error}");
+        }
+        println!("No quota limits configured.");
+    }
+    let mut invalid = false;
+    for (account, limits) in accounts {
+        if let Some(warning) = budgets.warning(&account) {
+            eprintln!("Warning: {warning}");
+        }
+        if let Some(error) = budgets.error(&account) {
+            eprintln!("{account}: {error}");
+            invalid = true;
+        }
+        let Some(limits) = limits else {
+            println!("{account} matches no account");
+            continue;
+        };
+        if limits.error().is_some() {
+            continue;
+        }
+        let levels: Vec<_> = limits.descriptions().collect();
+        let display = if levels.is_empty() {
+            "no limits".into()
+        } else {
+            levels.join(" · ")
+        };
+        println!("{account} {display}");
+    }
+    anyhow::ensure!(!invalid, "invalid quota limits");
     Ok(())
 }
 
@@ -1030,37 +1271,13 @@ fn interactive_command(
 
 fn open_command(agent: &str, room: &Room) -> Result<String> {
     let (instance, config) = interactive_instance(agent, room)?;
-    let cmd = interactive_command(&instance, &config, room)?;
-    if instance.dir.is_some() {
-        return Ok(format!(
-            "{} --room {} open {} --run",
-            shell_quote(&env::current_exe()?.to_string_lossy()),
-            shell_quote(&room.path().to_string_lossy()),
-            shell_quote(agent)
-        ));
-    }
-    let mut parts = Vec::new();
-    for (key, value) in cmd.get_envs() {
-        if value.is_none() {
-            if parts.is_empty() {
-                parts.push("env".into());
-            }
-            parts.extend(["-u".into(), shell_quote(&key.to_string_lossy())]);
-        }
-    }
-    parts.extend(
-        std::iter::once(cmd.get_program())
-            .chain(cmd.get_args())
-            .map(|arg| shell_quote(&arg.to_string_lossy())),
-    );
-    let command = parts.join(" ");
-    if let Some(dir) = cmd.get_current_dir().filter(|dir| *dir != room.path()) {
-        return Ok(format!(
-            "cd {} && {command}",
-            shell_quote(&dir.to_string_lossy())
-        ));
-    }
-    Ok(command)
+    interactive_command(&instance, &config, room)?;
+    Ok(format!(
+        "{} --room {} open {} --run",
+        shell_quote(&env::current_exe()?.to_string_lossy()),
+        shell_quote(&room.path().to_string_lossy()),
+        shell_quote(&instance.name),
+    ))
 }
 
 #[cfg(test)]

@@ -14,16 +14,18 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{Agent, instances::Instance, mcp::check_quota, route_task};
+use crate::{Agent, choices::Choices, instances::Instance, mcp::check_quota, route_task_for_call};
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
 
 #[derive(Default)]
 pub struct Options {
     pub model: Option<String>,
-    pub effort: Option<Effort>,
+    pub allow_unknown_model: bool,
+    pub effort: Option<String>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
+    pub confirm_quota: bool,
     pub worktree: Option<bool>,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
@@ -40,6 +42,7 @@ struct Attempt {
     config: Config,
     account_dir: Option<PathBuf>,
     limit_only: bool,
+    model_warning: Option<String>,
 }
 
 impl Attempt {
@@ -63,6 +66,7 @@ impl Attempt {
             "config_dir": self.config.config_dir,
             "account_dir": self.account_dir,
             "limit_only": self.limit_only,
+            "model_warning": self.model_warning,
         })
     }
 
@@ -77,6 +81,7 @@ impl Attempt {
         Ok(Self {
             agent: Agent::parse(value["agent"].as_str().context("missing job agent")?)?,
             limit_only: value["limit_only"] == true,
+            model_warning: value["model_warning"].as_str().map(str::to_owned),
             account_dir: serde_json::from_value(value["account_dir"].clone())?,
             config: Config {
                 account: value["account"].as_str().map(str::to_owned),
@@ -158,9 +163,10 @@ pub fn config(
     let config = Config {
         model,
         args: settings.args(agent).to_vec(),
-        effort: options.effort.or_else(|| settings.effort(agent)),
+        effort: settings.effort(agent),
         estimate: options.estimate,
         override_quota_prediction: options.override_quota_prediction,
+        confirm_quota: options.confirm_quota,
         worktree: options.worktree,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
@@ -214,7 +220,7 @@ pub fn call(
         *id = job.id;
         vec![instance]
     } else if auto {
-        let decision = route_task(
+        let decision = route_task_for_call(
             room,
             task,
             options
@@ -222,19 +228,12 @@ pub fn call(
                 .or_else(|| options.kind.is_none().then_some(tier)),
             options.kind.as_deref(),
             &settings,
+            options.confirm_quota,
         )?;
-        let primary = settings.adapter(&decision.agent);
-        let ranked = decision
+        decision
             .ranked
             .into_iter()
-            .enumerate()
-            .filter(|(index, candidate)| {
-                *index == 0
-                    || policy.account_failover
-                    || settings.adapter(&candidate.agent) != primary
-            });
-        ranked
-            .map(|(_, candidate)| Instance::resolve(room, &settings, &candidate.agent))
+            .map(|candidate| Instance::resolve(room, &settings, &candidate.agent))
             .collect::<Result<Vec<_>>>()?
     } else {
         vec![Instance::resolve(room, &settings, name)?]
@@ -242,15 +241,9 @@ pub fn call(
     let checked = !auto
         && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy));
     let measured = |instance: &Instance| matches!(instance.adapter, Agent::Claude | Agent::Codex);
-    let budgets = Budgets::load()?;
+    let budgets = Budgets::load(Some(room.path()));
     let primary_quota = (checked || measured(&agents[0]))
         .then(|| agents[0].quota(room.path(), &settings, &budgets));
-    if checked && let Some(quota) = &primary_quota {
-        quota.check_limits()?;
-        if options.mcp {
-            check_quota(quota)?;
-        }
-    }
     let quota_history = agents
         .iter()
         .any(measured)
@@ -260,25 +253,50 @@ pub fn call(
     let mut background = false;
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
+    let mut ordinary = 0;
     for (index, instance) in agents.iter().enumerate() {
-        // A fallback must already qualify for the requested role. Ask only for the primary.
-        let request = |message: &str| if index == 0 { ask(message) } else { Ok(None) };
-        let name = settings.authorize_role(
-            room,
-            &roles,
-            &instance.name,
-            instance.adapter.name(),
-            options.role.as_deref(),
-            request,
-        );
         let (mut config, mode) = config(&instance.name, &options, &settings, &policy);
+        config.confirm_quota &= index == 0;
         instance.configure(&mut config);
-        let grant = name.and_then(|name| config.apply_role(&name, roles.capabilities(&name)?));
-        match grant {
-            Ok(()) => {}
+        let mut prepare = || -> Result<_> {
+            let choices = Choices::load(instance, &settings);
+            let model_warning = choices.model_warning(
+                &instance.name,
+                config.model.as_deref(),
+                options.allow_unknown_model,
+            )?;
+            // A fallback must already qualify for the requested role. Ask only for the primary.
+            let request = |message: &str| if index == 0 { ask(message) } else { Ok(None) };
+            let role = settings.authorize_role(
+                room,
+                &roles,
+                &instance.name,
+                instance.adapter.name(),
+                options.role.as_deref(),
+                request,
+            )?;
+            let cap = roles.capabilities(&role)?;
+            if let Some(requested) = options
+                .effort
+                .as_deref()
+                .or_else(|| config.effort.map(Effort::name))
+            {
+                config.effort = Some(choices.effort(
+                    &instance.name,
+                    config.model.as_deref(),
+                    &role,
+                    cap.max_effort,
+                    requested,
+                )?);
+            }
+            config.apply_role(&role, cap)?;
+            Ok(model_warning)
+        };
+        let model_warning = match prepare() {
+            Ok(warning) => warning,
             Err(error) if index == 0 => return Err(error),
             Err(_) => continue,
-        }
+        };
         let fallback_quota = (index != 0 && measured(instance))
             .then(|| instance.quota(room.path(), &settings, &budgets));
         let quota = if index == 0 {
@@ -288,24 +306,40 @@ pub fn call(
         };
         if let Some(quota) = quota {
             let now = Utc::now();
-            let prediction = quota_history
+            let forecast = quota_history
                 .as_ref()
-                .and_then(|history| history.for_call(instance.adapter.name(), &config));
-            // An `auto` call falls back to the next agent when this one is full, so only an
-            // explicit agent is refused here; the adapter checks again at run time.
-            if index == 0 && checked && !options.override_quota_prediction {
-                quota.check_prediction(prediction, now).map_err(|error| {
-                    let flag = if options.mcp {
-                        "override_quota_prediction=true"
-                    } else {
-                        "--override-quota-prediction"
-                    };
-                    anyhow::anyhow!("{error} To proceed, pass {flag}.")
-                })?;
+                .map_or_else(Default::default, |history| {
+                    history.forecast(instance.adapter.name(), &config)
+                });
+            // Auto can fall back if an attempt is refused. The adapter rechecks at dispatch.
+            if index == 0 && checked {
+                let preflight = || -> Result<()> {
+                    quota.check_thresholds(config.confirm_quota, forecast, now)?;
+                    if options.mcp {
+                        check_quota(quota)?;
+                    }
+                    if !options.override_quota_prediction {
+                        quota
+                            .check_prediction(forecast.five_hour, now)
+                            .map_err(|error| {
+                                let flag = if options.mcp {
+                                    "override_quota_prediction=true"
+                                } else {
+                                    "--override-quota-prediction"
+                                };
+                                anyhow::anyhow!("{error} To proceed, pass {flag}.")
+                            })?;
+                    }
+                    Ok(())
+                };
+                match quota.limits.warning() {
+                    Some(warning) => preflight().with_context(|| format!("Warning: {warning}"))?,
+                    None => preflight()?,
+                }
             }
             quota_warnings.extend(
                 quota
-                    .call_warnings(options.estimate, prediction, now)
+                    .call_warnings(options.estimate, forecast.five_hour, now)
                     .into_iter()
                     .map(|warning| {
                         if index == 0 {
@@ -316,7 +350,16 @@ pub fn call(
                     }),
             );
         }
-        if index < count {
+        if let Some(warning) = budgets.warning(instance.account_name())
+            && !quota_warnings.iter().any(|existing| existing == warning)
+        {
+            quota_warnings.push(warning.to_owned());
+        }
+        let limit_only = ordinary >= count;
+        if !limit_only
+            && (index == 0 || policy.account_failover || instance.adapter != agents[0].adapter)
+        {
+            ordinary += 1;
             background |= policy.background(mode, config.hard_timeout);
             total = total.saturating_add(config.hard_timeout);
         }
@@ -324,7 +367,8 @@ pub fn call(
             agent: instance.adapter,
             account_dir: config.account_dir(instance.adapter.name()),
             config,
-            limit_only: index >= count,
+            limit_only,
+            model_warning,
         });
     }
     let first = attempts.first().context("no agent to call")?;
@@ -344,6 +388,22 @@ pub fn call(
         .then_some(FAILOVER_WARNING.to_owned())
         .into_iter()
         .chain(attempts.iter().filter_map(Attempt::estimate_warning))
+        .chain(
+            background
+                .then(|| {
+                    attempts.iter().enumerate().filter_map(|(index, attempt)| {
+                        attempt.model_warning.as_ref().map(|warning| {
+                            if index == 0 {
+                                warning.clone()
+                            } else {
+                                format!("If used as a fallback, {warning}")
+                            }
+                        })
+                    })
+                })
+                .into_iter()
+                .flatten(),
+        )
         .chain(quota_warnings)
         .collect::<Vec<_>>()
         .join(" ");
@@ -367,21 +427,30 @@ pub fn call(
         return result;
     }
     let mut result = result.with_context(|| warning.clone())?;
+    append_warning(&mut result, warning);
+    Ok(result)
+}
+
+fn append_warning(result: &mut Value, warning: String) {
     result["warning"] = match result["warning"].as_str() {
         Some(existing) => format!("{existing}\n{warning}"),
         None => warning,
     }
     .into();
-    Ok(result)
 }
 
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
-    Jobs::new(room).run(id, |task, plan| {
+    Jobs::new(room).run(id, |task, plan, confirmed| {
         let attempts = plan["attempts"]
             .as_array()
             .context("missing job attempts")?
             .iter()
-            .map(Attempt::from_json)
+            .enumerate()
+            .map(|(index, attempt)| {
+                let mut attempt = Attempt::from_json(attempt)?;
+                attempt.config.confirm_quota = index == 0 && confirmed && plan["mcp"] != true;
+                Ok(attempt)
+            })
             .collect::<Result<Vec<_>>>()?;
         execute(
             room,
@@ -407,26 +476,30 @@ fn execute(
     let first_line = task.lines().next().unwrap_or_default();
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
-    let primary = attempts.first().map(|attempt| attempt.agent);
-    let mut failures = Vec::new();
-    let mut limit_hit = false;
-    let mut attempts = attempts
-        .into_iter()
+    let mut primary = None;
+    let first = attempts.first().map(|attempt| attempt.agent);
+    let mut remaining = attempts
+        .iter()
+        .take_while(|attempt| !attempt.limit_only)
         .enumerate()
         .filter(|(index, attempt)| {
-            *index == 0 || policy.account_failover || Some(attempt.agent) != primary
+            *index == 0 || policy.account_failover || Some(attempt.agent) != first
         })
-        .peekable();
-    while let Some((
-        _,
-        Attempt {
-            agent,
-            mut config,
-            account_dir,
-            ..
-        },
-    )) = attempts.next()
+        .count();
+    let mut failures = Vec::new();
+    let mut limit_hit = false;
+    let mut attempts = attempts.into_iter().peekable();
+    while let Some(Attempt {
+        agent,
+        mut config,
+        account_dir,
+        model_warning,
+        ..
+    }) = attempts.next()
     {
+        if !policy.account_failover && Some(agent) == primary {
+            continue;
+        }
         let instance = Instance::resolve(room, &settings, config.agent(agent.name()))?;
         let mut current = Config::default();
         instance.configure(&mut current);
@@ -448,8 +521,10 @@ fn execute(
         }
         let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
         let available = if mcp && auto && agent != Agent::Opencode {
-            let quota = instance.quota(room.path(), &settings, &Budgets::load()?);
-            quota.check_limits().and_then(|()| check_quota(&quota))
+            let quota = instance.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
+            quota
+                .check_thresholds(config.confirm_quota, Default::default(), Utc::now())
+                .and_then(|()| check_quota(&quota))
         } else {
             Ok(())
         };
@@ -466,6 +541,10 @@ fn execute(
             }
             Err(error) => (Err(error), true),
         };
+        let result = result.map_err(|error| match &model_warning {
+            Some(warning) => error.context(warning.clone()),
+            None => error,
+        });
         let turn = match result {
             Ok(turn) => turn,
             Err(error) => {
@@ -488,10 +567,19 @@ fn execute(
                 if !retry_safe {
                     return Err(error);
                 }
-                if !attempts
-                    .peek()
-                    .is_some_and(|(_, next)| limited || reserved || !next.limit_only)
-                {
+                if !reserved {
+                    remaining = remaining.saturating_sub(1);
+                    primary.get_or_insert(agent);
+                    if !policy.account_failover {
+                        while attempts
+                            .peek()
+                            .is_some_and(|next| Some(next.agent) == primary)
+                        {
+                            attempts.next();
+                        }
+                    }
+                }
+                if attempts.peek().is_none() || !(limited || reserved || remaining > 0) {
                     if !auto {
                         return Err(error);
                     }
@@ -507,6 +595,9 @@ fn execute(
             room.append_minutes(&format!("{name} did: {first_line}"), &summary)?;
         }
         let mut result = turn.result(agent.name(), &config);
+        if let Some(warning) = model_warning {
+            append_warning(&mut result, warning);
+        }
         result["id"] = id.into();
         result["chair"] = chair.into();
         result["label"] = jobs::Status::Done.label(chair).into();
@@ -529,6 +620,7 @@ mod tests {
     #[test]
     fn call_effort_overrides_agent_default_and_survives_the_job_plan() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
         fs::write(
             dir.path().join("routing.toml"),
             "[codex]\nargs = ['--search']\neffort = 'medium'\nnotes = 'none'\nreply_lines = 0",
@@ -540,16 +632,15 @@ mod tests {
         assert_eq!(defaults.effort, None);
         let (agent, _) = config("codex", &options, &settings, &policy);
         assert_eq!(agent.effort, Some(Effort::Medium));
-        let options = Options {
-            effort: Some(Effort::Max),
-            ..options
-        };
-        let (config, _) = config("codex", &options, &settings, &policy);
+        let choices = Choices::load(&Instance::resolve(&room, &settings, "codex")?, &settings);
+        let mut config = agent;
+        config.effort = Some(choices.effort("codex", None, "senior", Effort::Max, "max")?);
         let attempt = Attempt {
             account_dir: None,
             agent: Agent::Codex,
             config,
             limit_only: false,
+            model_warning: None,
         };
         let decoded = Attempt::from_json(&attempt.to_json())?;
         assert_eq!(decoded.config.args, ["--search"]);
@@ -612,6 +703,7 @@ mod tests {
             agent: Agent::Codex,
             config,
             limit_only: false,
+            model_warning: None,
         };
         let restored = Attempt::from_json(&attempt.to_json())?;
         assert_eq!(

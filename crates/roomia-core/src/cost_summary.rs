@@ -25,9 +25,15 @@ impl JobCost {
     }
 }
 
-/// The summary for job `id`: the agent that ran it and one line comparing its cost with the
-/// median of that agent's earlier jobs. `None` when the job logged no cost.
-pub fn summary(costs: &[CostEntry], id: &str) -> Option<(String, String)> {
+pub(crate) struct Comparison {
+    pub agent: String,
+    cost: JobCost,
+    history: usize,
+    median: (f64, f64, f64),
+}
+
+/// Compare the last logged agent's costs for this job to that agent's earlier jobs.
+pub(crate) fn compare(costs: &[CostEntry], id: &str) -> Option<Comparison> {
     let agent = costs
         .iter()
         .rev()
@@ -50,57 +56,99 @@ pub fn summary(costs: &[CostEntry], id: &str) -> Option<(String, String)> {
         .collect();
     earlier.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
     earlier.truncate(HISTORY);
-    let mut line = format!(
-        "Cost: {} input ({} cached), {} output, {}.",
-        tokens(this.input),
-        tokens(this.cached),
-        tokens(this.output),
-        duration(this.seconds)
-    );
-    if earlier.is_empty() {
-        line.push_str(&format!(" First recorded job for {agent} in this room."));
-        return Some((agent, line));
-    }
     let median = |value: fn(&JobCost) -> f64| {
         let mut values: Vec<f64> = earlier.iter().map(|(_, cost)| value(cost)).collect();
         values.sort_by(f64::total_cmp);
         let middle = values.len() / 2;
-        if values.len().is_multiple_of(2) {
+        if values.is_empty() {
+            0.0
+        } else if values.len().is_multiple_of(2) {
             f64::midpoint(values[middle - 1], values[middle])
         } else {
             values[middle]
         }
     };
-    let input = median(|cost| cost.input as f64);
-    let output = median(|cost| cost.output as f64);
-    let seconds = median(|cost| cost.seconds);
-    let ratio = |value: f64, usual: f64| {
-        if usual > 0.0 {
-            format!("{:.1}x", value / usual)
-        } else {
-            "n/a".into()
-        }
-    };
-    line.push_str(&format!(
-        " {agent}'s median over {} earlier job{}: {} input, {} output, {} (this job: input {}, output {}, time {}).",
-        earlier.len(),
-        if earlier.len() == 1 { "" } else { "s" },
-        tokens(input as u64),
-        tokens(output as u64),
-        duration(seconds),
-        ratio(this.input as f64, input),
-        ratio(this.output as f64, output),
-        ratio(this.seconds, seconds),
-    ));
-    Some((agent, line))
+    Some(Comparison {
+        agent,
+        cost: this,
+        history: earlier.len(),
+        median: (
+            median(|cost| cost.input as f64),
+            median(|cost| cost.output as f64),
+            median(|cost| cost.seconds),
+        ),
+    })
 }
 
-/// What the leader is asked to do with the summary.
-pub fn lesson_request(agent: &str) -> String {
-    format!(
-        "Note in one line what this job teaches about {agent} (input, cache reads, output and time \
-         against the task) with agent_lesson; it shows on {agent}'s manual card in every room."
-    )
+/// The agent that ran the job and its cost against that agent's earlier jobs.
+pub fn summary(costs: &[CostEntry], id: &str) -> Option<(String, String)> {
+    let comparison = compare(costs, id)?;
+    let line = comparison.summary();
+    Some((comparison.agent, line))
+}
+
+fn ratio(value: f64, usual: f64) -> String {
+    if usual > 0.0 {
+        format!("{:.1}x", value / usual)
+    } else {
+        "n/a".into()
+    }
+}
+
+impl Comparison {
+    pub(crate) fn summary(&self) -> String {
+        let Self {
+            agent,
+            cost,
+            history,
+            median: (input, output, seconds),
+        } = self;
+        let mut line = format!(
+            "Cost: {} input ({} cached), {} output, {}.",
+            tokens(cost.input),
+            tokens(cost.cached),
+            tokens(cost.output),
+            duration(cost.seconds)
+        );
+        if *history == 0 {
+            line.push_str(&format!(" First recorded job for {agent} in this room."));
+        } else {
+            line.push_str(&format!(
+                " {agent}'s median over {history} earlier job{}: {} input, {} output, {} (this job: input {}, output {}, time {}).",
+                if *history == 1 { "" } else { "s" },
+                tokens(*input as u64), tokens(*output as u64), duration(*seconds),
+                ratio(cost.input as f64, *input), ratio(cost.output as f64, *output),
+                ratio(cost.seconds, *seconds),
+            ));
+        }
+        line
+    }
+
+    pub(crate) fn lesson(&self) -> String {
+        let mut line = lesson_usage(self.cost.input, self.cost.cached, self.cost.output);
+        if self.history == 0 {
+            line.push_str(", no earlier median");
+        } else {
+            let (input, output, seconds) = self.median;
+            line.push_str(&format!(
+                ", vs median (n={}) {} input / {} output / {} adapter time",
+                self.history,
+                ratio(self.cost.input as f64, input),
+                ratio(self.cost.output as f64, output),
+                ratio(self.cost.seconds, seconds),
+            ));
+        }
+        line
+    }
+}
+
+pub(crate) fn lesson_usage(input: u64, cached: u64, output: u64) -> String {
+    let share = if input == 0 {
+        "n/a".into()
+    } else {
+        format!("{:.0}%", cached as f64 / input as f64 * 100.0)
+    };
+    format!("{input} input ({share} cached), {output} output")
 }
 
 pub(crate) fn tokens(count: u64) -> String {
@@ -111,7 +159,7 @@ pub(crate) fn tokens(count: u64) -> String {
     }
 }
 
-fn duration(seconds: f64) -> String {
+pub(crate) fn duration(seconds: f64) -> String {
     let seconds = seconds.round() as u64;
     if seconds < 60 {
         format!("{seconds}s")
@@ -158,8 +206,14 @@ mod tests {
             entry("claude3", "e", 12_000_000, 100_000, 1_000.0, 5),
             entry("codex", "f", 12_000_000, 100_000, 1_000.0, 5),
         ];
-        let (agent, line) = summary(&costs, "d").unwrap();
-        assert_eq!(agent, "claude3");
+        let comparison = compare(&costs, "d").unwrap();
+        let line = comparison.summary();
+        assert_eq!(comparison.agent, "claude3");
+        assert!(
+            comparison
+                .lesson()
+                .contains("600000 input (50% cached), 6000 output")
+        );
         assert!(
             line.starts_with("Cost: 600k input (300k cached), 6k output, 6m 10s."),
             "{line}"
@@ -173,8 +227,8 @@ mod tests {
             line.contains("input 3.0x, output 2.0x, time 4.1x"),
             "{line}"
         );
-        let (_, first) = summary(&costs, "c").unwrap();
+        let first = compare(&costs, "c").unwrap().summary();
         assert!(first.contains("First recorded job for codex"), "{first}");
-        assert!(summary(&costs, "missing").is_none());
+        assert!(compare(&costs, "missing").is_none());
     }
 }

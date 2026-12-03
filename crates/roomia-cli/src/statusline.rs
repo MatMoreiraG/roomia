@@ -87,9 +87,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
 }
 
 fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc>) -> String {
-    let Ok(budgets) = Budgets::load() else {
-        return String::new();
-    };
+    let budgets = Budgets::load(Some(room));
     let (name, dir) = session_account("claude");
     let account = name
         .or_else(|| {
@@ -104,9 +102,12 @@ fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc
         })
         .unwrap_or_else(|| "claude".into());
     let limits = settings.account_limits(room, "claude", &account, dir.as_deref(), &budgets);
-    if limits.is_empty() {
-        return String::new();
-    }
+    let diagnostics = limits
+        .error()
+        .into_iter()
+        .chain(limits.warning())
+        .map(|message| format!("Warning: {message}"))
+        .collect::<Vec<_>>();
     let quota = read_claude_account(home, room, dir.as_deref(), now).with_limits(limits);
     let readings = quota
         .windows
@@ -117,7 +118,11 @@ fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc
                 .for_window(window)
                 .map(|limit| limit.display(window))
         })
+        .chain(diagnostics)
         .collect::<Vec<_>>();
+    if readings.is_empty() {
+        return String::new();
+    }
     let names = roomia_core::names::Names::load();
     format!("{} {}", names.show(&account), readings.join(" · "))
 }

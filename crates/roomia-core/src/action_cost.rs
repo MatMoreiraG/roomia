@@ -13,7 +13,7 @@ use crate::{
     burn::{self, Sample},
     cost_summary::tokens,
     posture::{Account, Setup},
-    quota::{Quota, Reading},
+    quota::{Quota, Reading, limits::Period},
     room::CostEntry,
 };
 
@@ -38,6 +38,10 @@ pub(crate) struct QuotaAttempt {
     pub(crate) finished: Option<DateTime<Utc>>,
     before: Option<Sample>,
     after: Option<Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weekly_before: Option<Sample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weekly_after: Option<Sample>,
 }
 
 impl QuotaAttempt {
@@ -55,19 +59,25 @@ impl QuotaAttempt {
             effort: config.effort,
             started,
             finished: None,
-            before: exact_sample(quota),
+            before: exact_sample(quota, Period::FiveHour),
             after: None,
+            weekly_before: exact_sample(quota, Period::Weekly),
+            weekly_after: None,
         }
     }
 
     pub(crate) fn finish(&mut self, quota: &Quota, finished: DateTime<Utc>) {
         self.finished = Some(finished);
-        self.after = exact_sample(quota);
+        self.after = exact_sample(quota, Period::FiveHour);
+        self.weekly_after = exact_sample(quota, Period::Weekly);
     }
 
-    fn points(&self) -> Option<f64> {
-        let (before, after, finished) =
-            (self.before.as_ref()?, self.after.as_ref()?, self.finished?);
+    fn points(&self, period: Period) -> Option<f64> {
+        let (before, after) = match period {
+            Period::FiveHour => (&self.before, &self.after),
+            Period::Weekly => (&self.weekly_before, &self.weekly_after),
+        };
+        let (before, after, finished) = (before.as_ref()?, after.as_ref()?, self.finished?);
         let (reset, next_reset) = (before.resets_at?, after.resets_at?);
         let points = f64::from(after.used) - f64::from(before.used);
         (before.at <= self.started
@@ -84,8 +94,11 @@ impl QuotaAttempt {
     }
 }
 
-fn exact_sample(quota: &Quota) -> Option<Sample> {
-    let window = quota.five_hour()?;
+fn exact_sample(quota: &Quota, period: Period) -> Option<Sample> {
+    let window = quota
+        .windows
+        .iter()
+        .find(|window| window.name == period.label())?;
     if !matches!(window.used, Reading::Exact(_)) {
         return None;
     }
@@ -103,7 +116,19 @@ impl QuotaHistory {
     }
 
     pub fn for_call(&self, adapter: &str, config: &Config) -> Option<Prediction> {
+        self.for_period(adapter, config, Period::FiveHour)
+    }
+
+    pub fn forecast(&self, adapter: &str, config: &Config) -> QuotaForecast {
+        QuotaForecast {
+            five_hour: self.for_call(adapter, config),
+            weekly: self.for_period(adapter, config, Period::Weekly),
+        }
+    }
+
+    fn for_period(&self, adapter: &str, config: &Config, period: Period) -> Option<Prediction> {
         self.predict(
+            period,
             config.account_name(adapter),
             config.account_dir(adapter).as_deref(),
             Some(config.agent(adapter)),
@@ -114,6 +139,7 @@ impl QuotaHistory {
 
     fn predict(
         &self,
+        period: Period,
         account: &str,
         dir: Option<&Path>,
         agent: Option<&str>,
@@ -129,7 +155,7 @@ impl QuotaHistory {
             {
                 continue;
             }
-            let Some(points) = attempt.points() else {
+            let Some(points) = attempt.points(period) else {
                 continue;
             };
             let finished = attempt.finished?;
@@ -171,7 +197,23 @@ impl QuotaHistory {
     }
 }
 
-/// Forecast in 5 h percentage points, from the median through the 90th percentile.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QuotaForecast {
+    pub five_hour: Option<Prediction>,
+    pub weekly: Option<Prediction>,
+}
+
+impl QuotaForecast {
+    pub(crate) fn for_window(self, window: &str) -> Option<Prediction> {
+        match window {
+            "5 h" => self.five_hour,
+            "Weekly" => self.weekly,
+            _ => None,
+        }
+    }
+}
+
+/// Forecast in percentage points, from the median through the 90th percentile.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prediction {
     pub(crate) low: f64,
@@ -246,6 +288,7 @@ fn share(
         return "free".into();
     }
     let Some(prediction) = setup.quota_history.predict(
+        Period::FiveHour,
         &account.quota.agent,
         account.config_dir.as_deref(),
         agent,
@@ -361,7 +404,7 @@ fn leader_line(
                 rates.insert(window.name.clone(), rate);
                 part.push_str(&format!(" {}", per_hour(rate)));
                 let limit = leader.quota.limits.for_window(window);
-                let cap = limit.map_or(100.0, |limit| f64::from(limit.percent));
+                let cap = limit.map_or(100.0, |limit| f64::from(limit.cap));
                 let reach = (rate > 0.0).then(|| (cap - f64::from(used)).max(0.0) / rate);
                 if let Some(reach) = reach.filter(|reach| resets.is_none_or(|reset| *reach < reset))
                 {
@@ -585,6 +628,8 @@ mod tests {
                 used: 40.0 + points,
                 resets_at: reset,
             }),
+            weekly_before: None,
+            weekly_after: None,
         }
     }
 
@@ -603,7 +648,16 @@ mod tests {
             wrong_dir,
             opus,
         ]);
-        let predict = |model| history.predict("claude3", None, Some("chair"), model, None);
+        let predict = |model| {
+            history.predict(
+                Period::FiveHour,
+                "claude3",
+                None,
+                Some("chair"),
+                model,
+                None,
+            )
+        };
         assert_eq!(
             predict(Some("sonnet")),
             Some(Prediction {
@@ -620,8 +674,35 @@ mod tests {
         );
         assert!(
             history
-                .predict("claude2", None, Some("chair"), None, None)
+                .predict(Period::FiveHour, "claude2", None, Some("chair"), None, None)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn forecasts_weekly_points_separately_from_the_five_hour_window() {
+        let mut attempts = Vec::new();
+        for (minutes, points) in [(10, 1.0), (12, 3.0), (14, 6.0)] {
+            let mut job = attempt("chair", "claude3", minutes, 15.0);
+            let weekly_sample = |sample: &Option<Sample>, used| {
+                sample.as_ref().map(|sample| Sample {
+                    window: "Weekly".into(),
+                    used,
+                    ..sample.clone()
+                })
+            };
+            job.weekly_before = weekly_sample(&job.before, 40.0);
+            job.weekly_after = weekly_sample(&job.after, 40.0 + points);
+            attempts.push(job);
+        }
+        let history = QuotaHistory::new(attempts);
+        let weekly = history.predict(Period::Weekly, "claude3", None, Some("chair"), None, None);
+        assert_eq!(
+            weekly,
+            Some(Prediction {
+                low: 3.0,
+                high: 6.0
+            })
         );
     }
 
@@ -647,7 +728,7 @@ mod tests {
             attempt("chair", "claude3", 22, 6.0),
         ]);
         assert_eq!(
-            history.predict("claude3", None, Some("chair"), None, None),
+            history.predict(Period::FiveHour, "claude3", None, Some("chair"), None, None),
             Some(Prediction {
                 low: 5.0,
                 high: 6.0

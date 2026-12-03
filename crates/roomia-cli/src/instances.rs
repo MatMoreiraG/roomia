@@ -365,8 +365,8 @@ pub fn refresh_quotas(
         .find(|instance| instance.adapter == Agent::Agy)
         && executable(workspace, "agy".as_ref())
         && agy
-            .quota(room, settings, &Budgets::load()?)
-            .check_limits()
+            .quota(room, settings, &Budgets::load(Some(room)))
+            .check_reported_caps(Default::default(), Utc::now())
             .is_ok()
     {
         quota::refresh_agy(&Config::default().home, room);
@@ -379,7 +379,7 @@ pub fn quotas(
     settings: &Settings,
     instances: &[Instance],
 ) -> Result<Vec<AccountQuota>> {
-    let budgets = Budgets::load()?;
+    let budgets = Budgets::load(Some(path));
     let mut groups = Vec::<AccountQuota>::new();
     let mut indexes = BTreeMap::new();
     for instance in instances {

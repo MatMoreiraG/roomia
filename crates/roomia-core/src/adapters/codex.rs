@@ -7,6 +7,7 @@ use std::{
 
 use anyhow::Result;
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{
@@ -20,6 +21,34 @@ use crate::{
 
 #[derive(Default)]
 pub struct Codex(pub Config);
+
+#[derive(Deserialize)]
+pub struct Model {
+    pub slug: String,
+    #[serde(default)]
+    pub supported_reasoning_levels: Vec<ReasoningLevel>,
+}
+
+#[derive(Deserialize)]
+pub struct ReasoningLevel {
+    pub effort: String,
+}
+
+/// Codex refreshes this account-local list. An absent or unreadable cache gives no restriction.
+pub fn model_catalog(dir: &Path) -> Option<Vec<Model>> {
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<Model>,
+    }
+    let file = File::open(dir.join("models_cache.json")).ok()?;
+    let mut models = serde_json::from_reader::<_, Catalog>(BufReader::new(file))
+        .ok()?
+        .models;
+    models.retain(|model| !model.slug.is_empty());
+    models.sort_by(|a, b| a.slug.cmp(&b.slug));
+    models.dedup_by(|a, b| a.slug == b.slug);
+    (!models.is_empty()).then_some(models)
+}
 
 impl Codex {
     fn sessions(&self) -> PathBuf {

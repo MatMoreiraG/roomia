@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::Utc;
 
 use crate::{
-    adapter::{Adapter, spawn},
+    adapter::{Turn, spawn},
     adapters::local::LocalPowerUnavailable,
     room::{Room, atomic_write},
     state::UnlockOnDrop,
@@ -224,7 +224,7 @@ pub fn run(
     once: bool,
     max_duration: Option<Duration>,
     stop: impl Fn() -> bool,
-    resolve: impl Fn(&str, &str) -> Result<Box<dyn Adapter>>,
+    call: impl Fn(&str, &str) -> Result<(String, Result<Turn>)>,
 ) -> Result<()> {
     let backlog = room.path().join("backlog");
     for dir in ["done", "failed", "log"] {
@@ -265,7 +265,7 @@ pub fn run(
         }
         match next {
             Some((path, content)) if !stopping() => {
-                if run_task(room, &backlog, &approval_file, &path, &content, &resolve)? {
+                if run_task(room, &backlog, &approval_file, &path, &content, &call)? {
                     if once {
                         break;
                     }
@@ -295,7 +295,7 @@ fn run_task(
     approval_file: &Path,
     path: &Path,
     contents: &[u8],
-    resolve: &impl Fn(&str, &str) -> Result<Box<dyn Adapter>>,
+    call: &impl Fn(&str, &str) -> Result<(String, Result<Turn>)>,
 ) -> Result<bool> {
     let started = Instant::now();
     let name = path.file_name().context("missing backlog filename")?;
@@ -312,9 +312,9 @@ fn run_task(
             let mut merge_blocked = false;
             let reply = (|| {
                 ensure!(!task.prompt.is_empty(), "task must have a prompt");
-                let adapter = resolve(task.agent, task.prompt)?;
-                agent = adapter.name().to_owned();
-                let turn = adapter.call(room, task.prompt)?;
+                let (resolved, result) = call(task.agent, task.prompt)?;
+                agent = resolved;
+                let turn = result?;
                 merge_blocked = turn.worktree_merge_blocked;
                 if merge_blocked {
                     bail!("{}\n\n{}", turn.text, turn.warning.unwrap_or_default());
@@ -441,7 +441,7 @@ fn verify(room: &Room, script: &str) -> (bool, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{adapter::Turn, quota::Quota};
+    use crate::{adapter::Adapter, quota::Quota};
 
     struct Fake;
 
@@ -477,9 +477,9 @@ mod tests {
             true,
             None,
             || false,
-            |agent, _| {
+            |agent, prompt| {
                 assert_eq!(agent, "fake");
-                Ok(Box::new(Fake))
+                Ok((agent.into(), Fake.call(room, prompt)))
             },
         )
     }

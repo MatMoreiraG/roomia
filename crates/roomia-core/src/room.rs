@@ -78,7 +78,10 @@ impl Room {
         lock.lock()?;
         let routing = crate::route::DEFAULT_CONFIG.replacen(
             "[opencode]\n",
-            "[opencode]\nmodel = \"opencode/deepseek-v4.1-flash-free\"\n",
+            &format!(
+                "[opencode]\nmodel = \"{}\"\n",
+                crate::adapters::opencode::DEFAULT_FREE_MODEL
+            ),
             1,
         );
         for (name, contents) in [

@@ -11,11 +11,27 @@ use crate::{
     state::{edit_json, read_json},
 };
 
+#[allow(
+    dead_code,
+    reason = "The preflight API is wired by the quota caller separately"
+)]
+mod cost;
+
+#[allow(
+    unused_imports,
+    reason = "The quota caller will expose the preflight API"
+)]
+pub use cost::{CostRange, Fit, Thinking, estimate_call_cost, fits};
+
 const CACHE: &str = "agy-quota.json";
-const READ_INTERVAL: TimeDelta = TimeDelta::hours(6);
+pub(super) const READ_INTERVAL: TimeDelta = TimeDelta::hours(6);
 const RETRY_INTERVAL: TimeDelta = TimeDelta::minutes(10);
 const CALLS_PER_READ: u64 = 8;
+// The low-effort probe itself spends about one weekly point.
+const MIN_PROBE_HEADROOM: f64 = 5.0;
 const PROMPT: &str = "Use your swarm tool with action \"models\". Reply with ONLY the raw JSON it returned, nothing else, minified on one line, keeping only the quotas object.";
+pub const LIMITED_MESSAGE: &str =
+    "Try gemini_handoff. Gemini chat has a separate limit from the agy CLI.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Observation {
@@ -33,6 +49,7 @@ struct Cache {
     calls: u64,
     input: u64,
     output: u64,
+    extra_input: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -42,6 +59,12 @@ struct Refusal {
 }
 
 impl Cache {
+    fn extra_input(&self) -> u64 {
+        // Older caches only have totals. Approximate by removing one base prompt per call.
+        self.extra_input
+            .unwrap_or_else(|| cost::extra_input(self.input, self.calls))
+    }
+
     fn status(&self, legacy: Option<Refusal>, now: DateTime<Utc>) -> Quota {
         let reading = self.reading.as_ref();
         let refusal = self
@@ -61,10 +84,12 @@ impl Cache {
             )
         } else if let Some(reading) = reading.filter(|reading| reading.resets_at > now) {
             let used = 100.0 - reading.remaining;
-            let usage = if self.calls == 0 {
+            let usage = if reading.remaining == 0.0 {
+                Reading::Limited
+            } else if self.calls == 0 {
                 Reading::Exact(used as f32)
             } else {
-                let cost = self.input as f64 / 1000.0 * 0.10 + self.output as f64 / 1000.0 * 0.22;
+                let cost = cost::points(self.calls, self.extra_input(), self.output);
                 Reading::Estimate((used + cost).min(100.0) as f32)
             };
             (usage, Some(reading.resets_at), Some(reading.read_at))
@@ -85,7 +110,11 @@ impl Cache {
                 credits: None,
             }],
             None,
-            (used == Reading::Unknown).then_some("No current agy quota reading"),
+            match used {
+                Reading::Limited => Some(LIMITED_MESSAGE),
+                Reading::Unknown => Some("No current agy quota reading"),
+                _ => None,
+            },
         )
     }
 }
@@ -157,6 +186,11 @@ fn update(
             state.refusal = Some(legacy);
         }
         if let Some(usage) = usage {
+            state.extra_input = Some(
+                state
+                    .extra_input()
+                    .saturating_add(cost::extra_input(usage.input_tokens, 1)),
+            );
             state.calls = state.calls.saturating_add(1);
             state.input = state.input.saturating_add(usage.input_tokens);
             state.output = state.output.saturating_add(usage.output_tokens);
@@ -182,11 +216,14 @@ fn update(
                 resets_at: reset,
             });
         }
-        let due = state
-            .reading
-            .as_ref()
-            .is_none_or(|reading| now - reading.read_at >= READ_INTERVAL)
-            || state.calls >= CALLS_PER_READ;
+        if state.reading.as_ref().is_some_and(|reading| {
+            reading.resets_at > now && reading.remaining < MIN_PROBE_HEADROOM
+        }) {
+            return Ok(None);
+        }
+        let due = state.reading.as_ref().is_none_or(|reading| {
+            reading.resets_at <= now || now - reading.read_at >= READ_INTERVAL
+        }) || state.calls >= CALLS_PER_READ;
         let recent_attempt = state
             .last_attempt
             .is_some_and(|attempt| now - attempt < RETRY_INTERVAL);
@@ -200,9 +237,14 @@ fn update(
             return Ok(None);
         }
         state.last_attempt = Some(now);
-        Ok(Some((state.calls, state.input, state.output)))
+        Ok(Some((
+            state.calls,
+            state.input,
+            state.output,
+            state.extra_input(),
+        )))
     })?;
-    if let Some((calls, input, output)) = claim {
+    if let Some((calls, input, output, extra_input)) = claim {
         let (remaining, resets_at) = read()?;
         edit_json(&path, |state: &mut Cache| {
             if state.last_attempt == Some(now) {
@@ -214,6 +256,9 @@ fn update(
                 state.calls = state.calls.saturating_sub(calls);
                 state.input = state.input.saturating_sub(input);
                 state.output = state.output.saturating_sub(output);
+                if let Some(total) = &mut state.extra_input {
+                    *total = total.saturating_sub(extra_input);
+                }
             }
             Ok(())
         })?;
@@ -341,8 +386,89 @@ mod tests {
             || anyhow::bail!("fake probe refusal"),
         );
         assert!(forced.is_err());
-        assert_eq!(window(refused).used, Reading::Limited);
+        let limited = read_agy_cached(&cache, room, refused);
+        assert_eq!(limited.windows[0].used, Reading::Limited);
+        assert_eq!(limited.error.as_deref(), Some(LIMITED_MESSAGE));
         assert_eq!(window(reset).used, Reading::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn skips_every_probe_trigger_below_five_until_the_reading_expires() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-03T10:00:00Z".parse()?;
+        let reset = parse(SAMPLE).unwrap().1;
+        update(&cache, room, start, None, None, || Ok((4.99, reset)))?;
+
+        let now = start + READ_INTERVAL;
+        let no_probe = || panic!("a live reading under five points must prevent the probe");
+        update(&cache, room, now, None, None, no_probe)?;
+        for _ in 0..8 {
+            update(&cache, room, now, Some(Usage::default()), None, no_probe)?;
+        }
+        update(&cache, room, now, None, Some(Some(reset)), no_probe)?;
+        let limited = read_agy_cached(&cache, room, now);
+        assert_eq!(limited.windows[0].used, Reading::Limited);
+        assert_eq!(limited.error.as_deref(), Some(LIMITED_MESSAGE));
+
+        let next_reset = reset + TimeDelta::days(7);
+        update(&cache, room, reset, None, None, || Ok((5.0, next_reset)))?;
+        let later = reset + READ_INTERVAL;
+        update(&cache, room, later, None, None, || Ok((4.0, next_reset)))?;
+        assert_eq!(
+            read_agy_cached(&cache, room, later).windows[0].used,
+            Reading::Exact(96.0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_usage_recorded_during_a_probe_of_an_older_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let path = cache.join(CACHE);
+        let start: DateTime<Utc> = "2026-12-02T00:00:00Z".parse()?;
+        let (remaining, reset) = parse(SAMPLE).unwrap();
+        // Legacy aggregate, with recorded tokens from agy job 2b0nj.
+        fs::create_dir(&cache)?;
+        fs::write(
+            &path,
+            serde_json::json!({
+                "reading": { "remaining": remaining, "resets_at": reset, "read_at": start },
+                "calls": 1, "input": 11_089, "output": 196,
+            })
+            .to_string(),
+        )?;
+        assert_eq!(
+            read_agy_cached(&cache, room, start).windows[0].used,
+            Reading::Estimate(7.15202)
+        );
+
+        let stale = start + READ_INTERVAL;
+        update(&cache, room, stale, None, None, || {
+            // This record arrives after the probe claim. The retry interval keeps it from
+            // launching a second probe. Token totals are from agy job 8fzq0.
+            update(
+                &cache,
+                room,
+                stale + TimeDelta::seconds(1),
+                Some(Usage {
+                    input_tokens: 22_736,
+                    cached_tokens: 43_375,
+                    output_tokens: 947,
+                }),
+                None,
+                || panic!("a probe is already in flight"),
+            )?;
+            Ok((90.0, reset))
+        })?;
+        assert_eq!(
+            read_agy_cached(&cache, room, stale).windows[0].used,
+            Reading::Estimate(12.48194)
+        );
         Ok(())
     }
 
