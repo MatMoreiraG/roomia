@@ -110,7 +110,8 @@ answer the trust prompt. MCP uses form elicitation when the client declares supp
 and the first untrusted call reply show the trust command and ignored keys.
 
 Role policy clamps the call's hard timeout to `max_time`, rejects effort over `max_effort`, and checks
-`max_tokens` against provider-reported input plus output. Streams that report individual requests can be
+`max_tokens` against provider-reported input plus output. Going past `max_tokens` is only reported when
+the job also fails, as a large job that works is normal; `hard_max_tokens` stops the job either way. Streams that report individual requests can be
 stopped when the reported budget is exceeded. Providers with end-of-call usage can report overages after
 the call has incurred them. `session_continue` controls whether a call can resume a provider session.
 `shell = ["*"]` grants unrestricted shell use. The intern policy names four exact Git inspection
