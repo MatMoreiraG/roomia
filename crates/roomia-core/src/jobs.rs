@@ -1618,6 +1618,19 @@ impl Jobs {
         jobs
     }
 
+    /// Labels of the jobs that hold a chair on `agent` now, other than the calling job.
+    pub fn seated_for(&self, agent: &str) -> Result<Vec<String>> {
+        let _lock = self.lock()?;
+        let current = current_id();
+        Ok(self
+            .refreshed()?
+            .iter()
+            .filter(|job| job.agent == agent && job.status.seated())
+            .filter(|job| current.as_deref() != Some(job.id.as_str()))
+            .map(|job| format!("{} ({})", job.id, job.label()))
+            .collect())
+    }
+
     pub fn overview(&self) -> Result<Vec<Value>> {
         let _lock = self.lock()?;
         Ok(self.listed()?.iter().map(Self::overview_entry).collect())

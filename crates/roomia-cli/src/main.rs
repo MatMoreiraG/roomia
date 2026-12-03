@@ -160,6 +160,11 @@ enum Action {
         #[command(subcommand)]
         command: BacklogAction,
     },
+    /// Inspect the local model server.
+    Local {
+        #[command(subcommand)]
+        command: LocalAction,
+    },
     /// List occupied chairs, finished markers, and queued jobs.
     Jobs {
         #[arg(long)]
@@ -227,6 +232,20 @@ enum BacklogAction {
         #[arg(long)]
         repeat: bool,
     },
+    /// Queue the standard documentation task for the local agent for each module (a .rs path
+    /// from the workspace root). The draft goes to deliverables/docs/ and is checked by
+    /// scripts/check-doc.sh.
+    AddDoc {
+        #[arg(required = true)]
+        modules: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LocalAction {
+    /// Exit 0 and say why when the local server is in use (a slot is processing or a roomia
+    /// local job holds a chair); exit 1 when it is idle.
+    Busy,
 }
 
 #[derive(Subcommand)]
@@ -896,18 +915,42 @@ fn main() -> Result<()> {
             println!("{}", path.display());
         }
         Action::Backlog {
+            command: BacklogAction::AddDoc { modules },
+        } => {
+            // The prompt and verify command are fixed; only a checked module path varies.
+            let room = Room::open(room_path)?;
+            for module in &modules {
+                println!("{}", worker::add_doc(&room, module)?.display());
+            }
+        }
+        Action::Backlog {
             command: BacklogAction::List,
         } => {
-            for (path, approved) in worker::list(&Room::open(room_path)?)? {
-                let status = if approved {
-                    "approved"
+            let room = Room::open(room_path)?;
+            for (path, approved) in worker::list(&room)? {
+                let mut status = if approved {
+                    "approved".to_owned()
                 } else {
-                    "pending approval"
+                    "pending approval".to_owned()
                 };
+                if let Some(waiting) = worker::waiting(&room, &path)? {
+                    status.push_str(&format!(" — {waiting}"));
+                }
                 println!(
                     "{} — {status}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 );
+            }
+        }
+        Action::Local {
+            command: LocalAction::Busy,
+        } => {
+            let busy = roomia_core::adapters::local::busy(&Room::open(room_path)?)?;
+            if busy.is_busy() {
+                println!("busy: {busy}");
+            } else {
+                println!("idle: {busy}");
+                std::process::exit(1);
             }
         }
         Action::Backlog {
