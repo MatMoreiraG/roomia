@@ -291,7 +291,9 @@ pub fn call(
             let prediction = quota_history
                 .as_ref()
                 .and_then(|history| history.for_call(instance.adapter.name(), &config));
-            if index == 0 && !options.override_quota_prediction {
+            // An `auto` call falls back to the next agent when this one is full, so only an
+            // explicit agent is refused here; the adapter checks again at run time.
+            if index == 0 && checked && !options.override_quota_prediction {
                 quota.check_prediction(prediction, now).map_err(|error| {
                     let flag = if options.mcp {
                         "override_quota_prediction=true"

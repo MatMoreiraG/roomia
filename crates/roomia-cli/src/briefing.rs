@@ -77,7 +77,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
                 name: names.show(&quota.agent).to_owned(),
                 quota,
                 agents: vec![instance.name.clone()],
-                config_dir: key.1.clone(),
+                config_dir: quota::account_dir(instance.adapter.name(), key.1.as_deref()),
                 free,
                 leader,
                 primary,
@@ -124,7 +124,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             Account {
                 name: names.show(&quota.agent).to_owned(),
                 agents: vec![quota.agent.clone()],
-                config_dir: dir,
+                config_dir: quota::account_dir(adapter, dir.as_deref()),
                 quota,
                 free: false,
                 leader: true,
