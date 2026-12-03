@@ -382,7 +382,11 @@ fn full(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String> 
         };
         (reached || load.used >= threshold).then(|| {
             let what = if reached || window.used == Reading::Limited {
-                format!("{} limit", short(window))
+                if account.free && window.used == Reading::Limited {
+                    "free allowance limit".to_owned()
+                } else {
+                    format!("{} limit", short(window))
+                }
             } else {
                 format!("{} {:.0}%", short(window), load.used)
             };
@@ -654,7 +658,7 @@ pub fn briefing(setup: &Setup, posture: &Posture, rules: &Rules, now: DateTime<U
         let _ = write!(text, "\nAvoid: {}", posture.avoid.join(" · "));
     }
     text.push_str(
-        "\nA token costs the same on every provider: pick by fit, spare quota and reset time; free agents first for simple, well-specified work.",
+        "\nA quota share limits unattended calls (backlog, scheduled or automatic jobs), not watched interactive work; free agents first for simple, well-specified work.",
     );
     text
 }
@@ -847,6 +851,28 @@ mod tests {
         fs::write(home.join("room.toml"), "[posture]\ntight_used = 75\n").unwrap();
         let rules = Rules::load(Some(home), home);
         assert_eq!((rules.tight_used, rules.avoid_used), (75.0, 85.0));
+    }
+
+    #[test]
+    fn briefing_distinguishes_unattended_shares_and_free_allowance_limits() {
+        let mut opencode = account("opencode", vec![], false);
+        opencode.free = true;
+        opencode.quota.windows = vec![Window {
+            name: "Free".into(),
+            used: Reading::Limited,
+            resets_at: Some(now() + TimeDelta::hours(2)),
+            read_at: Some(now()),
+            credits: None,
+        }];
+        let setup = setup(vec![leader(20.0, 40.0, TimeDelta::days(3)), opencode]);
+        let posture = assess(&setup, &Rules::default(), now());
+        let text = briefing(&setup, &posture, &Rules::default(), now());
+        assert!(
+            text.contains("quota share limits unattended calls"),
+            "{text}"
+        );
+        assert!(text.contains("free allowance limit"), "{text}");
+        assert!(text.contains("Avoid:"), "{text}");
     }
 
     #[test]
