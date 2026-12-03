@@ -29,7 +29,7 @@ use crate::{
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
     route::Settings,
-    workspace::{self, Access, Workspace},
+    workspace::{self, Access, Workspace, Worktree},
 };
 
 pub trait Adapter {
@@ -94,6 +94,7 @@ pub struct Turn {
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
     pub(crate) warning: Option<String>,
+    pub(crate) worktree_merge_blocked: bool,
     pub(crate) cost_note: Option<String>,
 }
 
@@ -122,6 +123,9 @@ impl Turn {
         }
         if let Some(warning) = &self.warning {
             result["warnings"] = json!([warning]);
+        }
+        if self.worktree_merge_blocked {
+            result["worktree_merge_blocked"] = true.into();
         }
         result
     }
@@ -185,6 +189,7 @@ pub struct Config {
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
+    pub worktree: Option<bool>,
     pub timeout: Duration,
     pub hard_timeout: Duration,
     pub local_ctl: PathBuf,
@@ -211,6 +216,7 @@ impl Default for Config {
             effort: None,
             estimate: None,
             override_quota_prediction: false,
+            worktree: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
@@ -443,7 +449,24 @@ pub(crate) fn call(
     room: &Room,
     config: &Config,
     prompt: &str,
-    run: impl FnOnce(&Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    run: impl FnOnce(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+) -> Result<Turn> {
+    let mut worktree = None;
+    let result = run_call(adapter, room, config, prompt, run, &mut worktree);
+    if let Some(worktree) = worktree {
+        result.with_context(|| worktree.recovery())
+    } else {
+        result
+    }
+}
+
+fn run_call(
+    adapter: &str,
+    room: &Room,
+    config: &Config,
+    prompt: &str,
+    run: impl FnOnce(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    worktree: &mut Option<Worktree>,
 ) -> Result<Turn> {
     let jobs = Jobs::new(room);
     let routing = room.ensure_routing_config()?;
@@ -464,7 +487,7 @@ pub(crate) fn call(
             && settings.adapter(agent).is_none_or(|value| value == adapter),
         "invalid instance {agent} for adapter {adapter}"
     );
-    let role = settings.resolve_adapter_role(
+    let mut role = settings.resolve_adapter_role(
         room,
         &role_policy,
         agent,
@@ -499,7 +522,8 @@ pub(crate) fn call(
     // workspace/deliverables, which other writers can also edit.
     let writes_workspace = capabilities.scope() != roles::EditScope::ReadOnly
         || capabilities.can.contains(&roles::Action::Commit);
-    let workspace = writes_workspace
+    let isolate = writes_workspace && config.worktree.unwrap_or(policy.worktrees);
+    let workspace = (writes_workspace && !isolate)
         .then(|| {
             let access = settings.role_access(agent, &policy, &role_policy, &role);
             Workspace::lock_for_job(room, access, &jobs, &job)
@@ -595,7 +619,28 @@ pub(crate) fn call(
     let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
     let mut session = SessionRun::default();
-    let mut prompt = workspace_prompt(room, prompt, config.prompt, policy.notes_path.as_deref())?;
+    if isolate {
+        jobs::update_cli(|cli| *cli = Default::default());
+        *worktree = Some(Worktree::create(room, &job)?);
+    }
+    let worktree = worktree.as_ref();
+    let isolated_room = if let Some(worktree) = worktree {
+        jobs.record_workspace_warning(&job, Some(worktree.recovery()))?;
+        role.protection.use_worktree(worktree);
+        Some(room.in_worktree(&worktree.path))
+    } else {
+        None
+    };
+    let run_room = isolated_room.as_ref().unwrap_or(room);
+    let mut prompt = workspace_prompt(
+        run_room,
+        prompt,
+        config.prompt,
+        policy.notes_path.as_deref(),
+    )?;
+    if isolate {
+        prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call.");
+    }
     if options.max_context > 0
         && previous()
             .find_map(|entry| entry.metrics.context_end)
@@ -642,10 +687,10 @@ pub(crate) fn call(
     } else {
         prompt
     };
-    let before = workspace
-        .as_ref()
-        .map(|_| Audit::capture(&role.protection))
+    let before = writes_workspace
+        .then(|| Audit::capture(&role.protection))
         .transpose()?;
+    let worktree_before = worktree.map(Worktree::snapshot).transpose()?;
     let quota_attempt = quota
         .as_ref()
         .filter(|_| measured)
@@ -662,7 +707,7 @@ pub(crate) fn call(
     let started_at = SystemTime::now();
     session.save_to = Some((Jobs::new(room), job.clone()));
     let mut result = {
-        let _watch = writes_workspace.then(|| activity::watch_room(room));
+        let _watch = writes_workspace.then(|| activity::watch_room(run_room));
         // Claude and Codex readings move while the job runs (stream events, rollouts); agy's
         // only move on a probe, so watching it would not see the share being crossed.
         let _share = (!limits.is_empty() && matches!(adapter, "claude" | "codex")).then(|| {
@@ -673,7 +718,7 @@ pub(crate) fn call(
                 Instant::now() + crate::share_watch::INTERVAL,
             )
         });
-        run(&config, &role, &mut session, &prompt)
+        run(run_room, &config, &role, &mut session, &prompt)
     };
     let seconds = started.elapsed().as_secs_f64();
     if let Some(mut attempt) = quota_attempt {
@@ -687,10 +732,13 @@ pub(crate) fn call(
     {
         jobs.record_limit_hit(&job)?;
     }
-    let report = workspace_call.map_or_else(
-        || Ok(workspace::Report::read_only()),
-        workspace::Call::finish,
-    );
+    let report = if let Some((worktree, before)) = worktree.zip(worktree_before.as_ref()) {
+        worktree.report(before)
+    } else if let Some(call) = workspace_call {
+        call.finish()
+    } else {
+        Ok(workspace::Report::read_only())
+    };
     if let Ok(turn) = &mut result {
         jobs.save_reply(&job, &turn.text)?;
         if let Ok(report) = &report {
@@ -716,7 +764,7 @@ pub(crate) fn call(
     }
     let left_behind = || {
         writes_workspace
-            .then(|| activity::failure_note(room, report.changes.as_deref(), started_at))
+            .then(|| activity::failure_note(run_room, report.changes.as_deref(), started_at))
             .flatten()
     };
     // Any failure can leave work on disk: a timeout, a stop at the quota share, or the CLI
@@ -795,7 +843,7 @@ pub(crate) fn call(
             &job,
             session_id,
             report.changes,
-            report.warning,
+            report.warning.or_else(|| worktree.map(Worktree::recovery)),
             violation.clone(),
         )?;
     }
@@ -828,7 +876,7 @@ pub(crate) fn call(
                 output_tokens: measurement.usage.output_tokens,
                 seconds,
                 session: id.into(),
-                job: Some(job),
+                job: Some(job.clone()),
                 metrics: measurement.metrics,
                 session_totals: measurement.totals,
             })?;
@@ -842,6 +890,19 @@ pub(crate) fn call(
         return Err(error);
     }
     jobs::take_log_error()?;
+    if let Some(worktree) = worktree {
+        if let Ok(turn) = &mut result {
+            turn.warning = match worktree.finish(room, &job) {
+                Ok(warning) => warning,
+                Err(error) => {
+                    turn.worktree_merge_blocked = true;
+                    Some(error.to_string())
+                }
+            };
+            jobs.record_workspace_warning(&job, turn.warning.clone())?;
+        }
+        return result;
+    }
     if let Err(error) = &result {
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
             || error.is::<crate::adapters::agy::QuotaRefused>();
@@ -879,6 +940,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         metrics: CallMetrics::default(),
         session_totals: None,
         warning: None,
+        worktree_merge_blocked: false,
         cost_note: None,
     })
 }
@@ -965,7 +1027,7 @@ fn workspace_prompt<'a>(
                 "\n\nSee {notes}{} for the board and {} for minutes. Put deliverables in {}.",
                 room.path().join("board.md").display(),
                 room.path().join("minutes.md").display(),
-                room.path().join("deliverables").display(),
+                room.deliverables().display(),
             ));
         }
         Notes::Brief => {

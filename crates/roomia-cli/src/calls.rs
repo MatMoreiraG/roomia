@@ -24,6 +24,7 @@ pub struct Options {
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
+    pub worktree: Option<bool>,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -51,6 +52,7 @@ impl Attempt {
             "effort": self.config.effort,
             "estimate": self.config.estimate,
             "override_quota_prediction": self.config.override_quota_prediction,
+            "worktree": self.config.worktree,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
             "hard_timeout": self.config.hard_timeout,
@@ -94,6 +96,7 @@ impl Attempt {
                 effort: serde_json::from_value(value["effort"].clone())?,
                 estimate: value["estimate"].as_f64(),
                 override_quota_prediction: value["override_quota_prediction"] == true,
+                worktree: value["worktree"].as_bool(),
                 timeout: Duration::new(seconds, nanos as u32),
                 hard_timeout: value
                     .get("hard_timeout")
@@ -158,6 +161,7 @@ pub fn config(
         effort: options.effort.or_else(|| settings.effort(agent)),
         estimate: options.estimate,
         override_quota_prediction: options.override_quota_prediction,
+        worktree: options.worktree,
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,

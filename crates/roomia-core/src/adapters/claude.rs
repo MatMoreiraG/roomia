@@ -63,7 +63,7 @@ impl Adapter for Claude {
             room,
             &self.0,
             prompt,
-            |config, role, session, prompt| {
+            |room, config, role, session, prompt| {
                 let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
                 let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
