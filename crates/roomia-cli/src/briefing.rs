@@ -121,6 +121,14 @@ pub fn estimate(room: &Room, client: Option<&str>, agents: &[&str], task: &str) 
     ))
 }
 
+/// The leader's posture now and the rules behind it, without the briefing text.
+pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let rules = Rules::load(home.as_deref(), room.path());
+    let setup = setup(room, client, &rules)?;
+    Ok((posture::assess(&setup, &rules, Utc::now()), rules))
+}
+
 /// The posture and the briefing text for the leader of `room`.
 pub fn brief(room: &Room, client: Option<&str>) -> Result<(Posture, String)> {
     let home = env::var_os("HOME").map(PathBuf::from);
