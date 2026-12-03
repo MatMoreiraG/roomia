@@ -24,8 +24,8 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    agent_roles, calls, can_delegate, handoff, human_command, instances, manual, open_command,
-    route_task, shell_quote,
+    agent_roles, briefing, calls, can_delegate, handoff, human_command, instances, manual,
+    open_command, route_task, shell_quote,
 };
 
 mod elicitation;
@@ -41,9 +41,15 @@ struct Connection {
     elicitation: Elicitation,
     asked_trust: Mutex<bool>,
     sent_trust_notice: AtomicBool,
+    /// The MCP client name from initialize, which tells the leader's adapter.
+    client: Mutex<Option<String>>,
 }
 
 impl Connection {
+    fn client(&self) -> Option<String> {
+        self.client.lock().unwrap().clone()
+    }
+
     fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {
         if env::var_os("ROOMIA_ROLE").is_some() {
             return None;
@@ -145,10 +151,12 @@ fn dispatch(
                 .filter(|version| VERSIONS.contains(version))
                 .unwrap_or(VERSIONS[0]);
             connection.elicitation.initialize(version, params);
+            let client = params["clientInfo"]["name"].as_str().map(str::to_owned);
+            *connection.client.lock().unwrap() = client.clone();
             json!({
                 "protocolVersion": version,
                 "capabilities": {"tools": {}, "prompts": {}},
-                "instructions": instructions(room),
+                "instructions": instructions(room, client.as_deref()),
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
         }
@@ -156,7 +164,7 @@ fn dispatch(
         "ping" => json!({}),
         "tools/list" => json!({"tools": tools(room)}),
         "prompts/list" => json!({"prompts": prompts()}),
-        "prompts/get" => match prompt(room, params) {
+        "prompts/get" => match prompt(room, params, connection.client().as_deref()) {
             Ok(result) => result,
             Err(message) => return Some(rpc_error(id, -32602, &message)),
         },
@@ -175,15 +183,22 @@ fn dispatch(
 
 const ON_FINISH: &str = "\nWhen a job finishes, done or failed, read it with job_result and tell the user what happened without waiting to be asked.";
 
-/// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default).
-fn instructions(room: &Room) -> String {
+/// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
+/// then the live briefing: the leader's posture from the room's setup and its own quota.
+fn instructions(room: &Room, client: Option<&str>) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
-    if config.on_finish_report {
+    let mut text = if config.on_finish_report {
         format!("{INSTRUCTIONS}{ON_FINISH}")
     } else {
         INSTRUCTIONS.to_owned()
+    };
+    // A setup that cannot be read must not keep the leader from connecting.
+    if let Ok((_, briefing)) = briefing::brief(room, client) {
+        text.push_str("\n\n");
+        text.push_str(&briefing);
     }
+    text
 }
 
 fn prompts() -> Vec<Value> {
@@ -203,9 +218,9 @@ fn prompts() -> Vec<Value> {
     ]
 }
 
-fn prompt(room: &Room, params: &Value) -> Result<Value, String> {
+fn prompt(room: &Room, params: &Value, client: Option<&str>) -> Result<Value, String> {
     let text = match params["name"].as_str() {
-        Some("lead") => instructions(room),
+        Some("lead") => instructions(room, client),
         Some("handoff") => {
             let task_arg = match params.get("arguments") {
                 None => None,
@@ -424,7 +439,10 @@ fn call_tool(
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
                 "jobs": Jobs::new(room).overview()?,
-                "quotas": quotas_json(room, &settings, &quota_agents)?
+                "quotas": quotas_json(room, &settings, &quota_agents)?,
+                "briefing": briefing::brief(room, connection.client().as_deref())
+                    .map(|(_, text)| text)
+                    .unwrap_or_default()
             }) else {
                 unreachable!()
             };

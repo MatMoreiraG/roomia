@@ -442,7 +442,7 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
     if parts.is_empty() {
         "no reading".into()
     } else {
-        parts.join(" ")
+        parts.join(", ")
     }
 }
 
