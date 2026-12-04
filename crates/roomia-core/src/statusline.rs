@@ -93,6 +93,19 @@ impl Config {
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
             let _ = config.apply(&text, false);
         }
+        // An agent's `model` in routing.toml is its default; `[statusline.default_models]` wins.
+        if let Ok(text) = fs::read_to_string(room.join("routing.toml"))
+            && let Ok(table) = text.parse::<toml::Table>()
+        {
+            for (agent, value) in &table {
+                if let Some(model) = value.get("model").and_then(toml::Value::as_str) {
+                    config
+                        .default_models
+                        .entry(agent.clone())
+                        .or_insert_with(|| model.to_owned());
+                }
+            }
+        }
         config
     }
 
@@ -559,6 +572,45 @@ mod tests {
             false,
         )?;
         assert!(config.show_role && config.show_chair && config.show_time && config.show_account);
+        Ok(())
+    }
+
+    #[test]
+    fn routing_models_are_the_defaults_unless_the_statusline_table_overrides() -> anyhow::Result<()>
+    {
+        let room = tempfile::tempdir()?;
+        fs::write(
+            room.path().join("routing.toml"),
+            "[opencode]\nmodel = 'opencode/deepseek-v4.1-flash-free'\n[claude3]\nmodel = 'claude-sonnet-5-5'\n[codex]\ntiers = ['senior']\n",
+        )?;
+        fs::write(
+            room.path().join("room.toml"),
+            "[statusline.default_models]\nclaude3 = 'claude-opus-5-5'\n",
+        )?;
+        let config = Config::load(None, room.path());
+        // routing.toml gives the default, so the same model is hidden.
+        assert_eq!(
+            config.shown_model("opencode", Some("opencode/deepseek-v4.1-flash-free")),
+            None
+        );
+        // Another model is shown.
+        assert_eq!(
+            config.shown_model("opencode", Some("other")).as_deref(),
+            Some("other")
+        );
+        // The statusline table wins over routing.toml.
+        assert_eq!(config.shown_model("claude3", Some("claude-opus-5-5")), None);
+        assert_eq!(
+            config
+                .shown_model("claude3", Some("claude-sonnet-5-5"))
+                .as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        // No model in routing.toml means no default: any explicit model shows.
+        assert_eq!(
+            config.shown_model("codex", Some("gpt-6.2-sol")).as_deref(),
+            Some("gpt-6.2-sol")
+        );
         Ok(())
     }
 
