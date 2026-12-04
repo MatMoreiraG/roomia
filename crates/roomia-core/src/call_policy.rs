@@ -328,6 +328,20 @@ fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+pub struct LeaderPolicy {
+    pub require_model_reason: bool,
+    pub max_unread: usize,
+}
+
+impl Default for LeaderPolicy {
+    fn default() -> Self {
+        Self {
+            require_model_reason: true,
+            max_unread: 0,
+        }
+    }
+}
+
 pub struct RoomPolicy {
     pub chairs: usize,
     pub account_failover: bool,
@@ -345,6 +359,7 @@ pub struct RoomPolicy {
     pub worktrees: bool,
     pub merge: MergePolicy,
     pub tests: TestPolicy,
+    pub leader: LeaderPolicy,
 }
 
 impl Default for RoomPolicy {
@@ -366,6 +381,7 @@ impl Default for RoomPolicy {
             worktrees: false,
             merge: MergePolicy::default(),
             tests: TestPolicy::default(),
+            leader: LeaderPolicy::default(),
         }
     }
 }
@@ -428,6 +444,14 @@ impl RoomPolicy {
         let mut tests = field(&mut root, "tests")?.unwrap_or_default();
         policy.tests = TestPolicy::take(&mut tests).context("[tests]")?;
         known_fields(&tests, "tests")?;
+        let mut leader = field(&mut root, "leader")?.unwrap_or_default();
+        policy.leader.require_model_reason = field(&mut leader, "require_model_reason")
+            .context("[leader]")?
+            .unwrap_or(policy.leader.require_model_reason);
+        policy.leader.max_unread = field(&mut leader, "max_unread")
+            .context("[leader]")?
+            .unwrap_or(policy.leader.max_unread);
+        known_fields(&leader, "leader")?;
         Ok(policy)
     }
 

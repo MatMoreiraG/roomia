@@ -496,7 +496,7 @@ fn tools(room: &Room) -> Vec<Value> {
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
     let effort = json!({"type": "string", "description": "Reasoning effort. See agent_manual for the agent’s supported values."});
     let session = json!({"type": "number", "exclusiveMinimum": 0, "description": "Hours you expect your session to go on."});
-    let reason = json!({"type": "string", "description": "One line: why delegate, or do it yourself, here. Kept with the job."});
+    let reason = json!({"type": "string", "description": "One or two lines explaining why you are delegating or why you need this model. Kept with the job."});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
             "name": name,
@@ -579,8 +579,8 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_dismiss",
-            "Leader only. Remove a finished job from the status line. Only takes effect with dismiss = \"leader\" \
-             under [statusline]; in the default auto mode it has no effect yet and the result says so.",
+            "Leader only. Clear a finished job from unread results. In auto mode, the job line follows its usual timer. \
+             Set dismiss = \"leader\" under [statusline] to remove the job line immediately.",
             json!({"id": job}),
             &["id"],
         ),
@@ -654,7 +654,7 @@ fn call_tool(
             .transpose()
             .map(|value| value.unwrap_or(false))
     };
-    // The leader's side of a delegate-or-do choice: its session-length guess and one-line reason.
+    // The leader's session-length guess and reason for the call.
     let ask = || -> Result<(action_cost::Ask, Option<String>)> {
         let session_hours = args
             .get("session_hours")
@@ -669,8 +669,9 @@ fn call_tool(
             .get("reason")
             .map(|_| {
                 string("reason").map(|reason| {
-                    let line = reason.lines().next().unwrap_or_default().trim();
-                    line.chars().take(300).collect::<String>()
+                    let reason = reason.trim();
+                    let lines = reason.lines().take(2).collect::<Vec<_>>().join("\n");
+                    lines.chars().take(300).collect::<String>()
                 })
             })
             .transpose()?
@@ -837,6 +838,13 @@ fn call_tool(
                     .map(|(setup, costs)| (setup, costs, Utc::now()))
             };
             let task = string("task")?;
+            let decision = (reason.is_some() || ask.session_hours.is_some()).then(|| {
+                briefing::decision(
+                    estimate_inputs.as_ref().map(|(setup, _, _)| setup),
+                    ask,
+                    reason.as_deref(),
+                )
+            });
             let result = calls::call(
                 room,
                 name.unwrap_or("auto"),
@@ -855,6 +863,7 @@ fn call_tool(
                     timeout,
                     background,
                     mcp: true,
+                    decision,
                     continuation,
                 },
                 |question| Ok(connection.ask(question, write)),
@@ -880,19 +889,6 @@ fn call_tool(
                     };
                     result["cost_estimate"] =
                         action_cost::estimate(setup, costs, [delegate], task, ask, *now).into();
-                }
-                // Keep the leader's reason and guess with the job, to compare with what happened.
-                if (reason.is_some() || ask.session_hours.is_some())
-                    && let Some(id) = result["id"].as_str()
-                {
-                    let decision = briefing::decision(
-                        estimate_inputs.as_ref().map(|(setup, _, _)| setup),
-                        ask,
-                        reason.as_deref(),
-                    );
-                    if let Err(error) = Jobs::new(room).record_decision(id, decision) {
-                        result["decision_error"] = error.to_string().into();
-                    }
                 }
                 if let Some(agent) = result["agent"].as_str() {
                     result["agent"] = names.show(agent).into();
@@ -1032,8 +1028,8 @@ fn call_tool(
             let effective = StatuslineConfig::load(home.as_deref(), room.path()).leader_dismiss;
             result["effective"] = effective.into();
             if !effective {
-                result["note"] = "Recorded, but the status line is in auto mode and ignores it. \
-                    Set dismiss = \"leader\" under [statusline] in room.toml to use it."
+                result["note"] = "Dismissed from unread results. Set dismiss = \"leader\" under \
+                    [statusline] in room.toml to remove the job line immediately."
                     .into();
             }
             Ok(result)

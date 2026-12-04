@@ -7,6 +7,7 @@ use crate::{
     call_policy::{DEFAULT_TIMEOUT, field},
     estimates::{Estimates, Limit, limit},
     jobs::{JobSummary, Status},
+    route::Settings,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -94,14 +95,12 @@ impl Config {
             let _ = config.apply(&text, false);
         }
         // An agent's `model` in routing.toml is its default; `[statusline.default_models]` wins.
-        if let Ok(text) = fs::read_to_string(room.join("routing.toml"))
-            && let Ok(table) = text.parse::<toml::Table>()
-        {
-            for (agent, value) in &table {
-                if let Some(model) = value.get("model").and_then(toml::Value::as_str) {
+        if let Ok(settings) = Settings::load(room) {
+            for agent in settings.agents() {
+                if let Some(model) = settings.configured_model(agent) {
                     config
                         .default_models
-                        .entry(agent.clone())
+                        .entry(agent.to_owned())
                         .or_insert_with(|| model.to_owned());
                 }
             }
@@ -581,7 +580,7 @@ mod tests {
         let room = tempfile::tempdir()?;
         fs::write(
             room.path().join("routing.toml"),
-            "[opencode]\nmodel = 'opencode/deepseek-v4.1-flash-free'\n[claude3]\nmodel = 'claude-sonnet-5-5'\n[codex]\ntiers = ['senior']\n",
+            "[opencode]\nmodel = 'opencode/deepseek-v4.1-flash-free'\n[claude3]\nadapter = 'claude'\nmodel = 'claude-sonnet-5-5'\n[codex]\ntiers = ['senior']\n",
         )?;
         fs::write(
             room.path().join("room.toml"),
