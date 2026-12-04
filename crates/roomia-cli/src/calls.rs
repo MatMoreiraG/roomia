@@ -22,14 +22,14 @@ const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
 
 /// A small role stops at a hard token cap, which one review of a large diff can pass; say so
 /// before the job starts instead of after it fails.
-fn token_cap_note(room: &Room, attempt: &Attempt) -> Option<String> {
+fn token_cap_note(room: &Room, attempt: &Attempt, task: &str) -> Option<String> {
     let role = attempt.config.role.as_deref()?;
     let policy = roomia_core::roles::Policy::load(room).ok()?;
     let capabilities = policy.capabilities(role).ok()?;
     let cap = capabilities
         .hard_max_tokens
         .unwrap_or(capabilities.max_tokens);
-    small_cap_note(role, cap)
+    small_cap_note(role, cap, task.chars().count() > 1_500)
 }
 
 /// The job just started shares its agent with a running one while other installed agents hold no
@@ -99,11 +99,17 @@ fn outside_deliverables(
     })
 }
 
-fn small_cap_note(role: &str, cap: u64) -> Option<String> {
+fn small_cap_note(role: &str, cap: u64, long_task: bool) -> Option<String> {
     (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
-        format!(
-            "Role {role} fails at {cap} weighted tokens; a large diff or many files can pass that, so split the review or use a role with a higher cap."
-        )
+        if long_task {
+            format!(
+                "Long task (>1500 characters): role {role} stops at {cap} weighted tokens; a large review may not fit, use junior or senior or split it."
+            )
+        } else {
+            format!(
+                "Role {role} stops at {cap} weighted tokens; a large review may not fit, use junior or senior or split it."
+            )
+        }
     })
 }
 
@@ -597,7 +603,7 @@ pub fn call(
         .chain(
             attempts
                 .first()
-                .and_then(|attempt| token_cap_note(room, attempt)),
+                .and_then(|attempt| token_cap_note(room, attempt, task)),
         )
         .chain(attempts.first().and_then(|attempt| {
             review_role_note(
@@ -891,9 +897,16 @@ mod tests {
 
     #[test]
     fn only_small_role_caps_are_announced_before_the_call() {
-        let note = small_cap_note("intern", 120_000).unwrap();
+        let note = small_cap_note("intern", 120_000, false).unwrap();
         assert!(note.contains("intern") && note.contains("120000"));
-        assert_eq!(small_cap_note("junior", 3_000_000), None);
+        assert_eq!(
+            small_cap_note("intern", 120_000, true)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        assert_eq!(small_cap_note("senior", 3_000_000, false), None);
     }
 
     #[test]
