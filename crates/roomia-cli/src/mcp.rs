@@ -36,7 +36,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Use agent_lesson for judgments beyond recorded facts.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff only when the user says the leader is changing; if asked whether it is current, report and offer. It covers open work, standing rules, last messages, quota and files touched.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Use agent_lesson for judgments beyond recorded facts.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -275,7 +275,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
 }
 
 const ON_FINISH: &str =
-    "\nWhen a job finishes, tell the user what happened without waiting to be asked.";
+    "\nWhen a job finishes, tell the user what happened without waiting to be asked. Ask agents: run needed checks on their changes; skip the leader's completed checks.";
 
 /// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
 /// then the live briefing: the leader's posture from the room's setup and its own quota.

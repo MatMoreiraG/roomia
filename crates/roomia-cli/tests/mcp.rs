@@ -1543,6 +1543,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "gemini_handoff",
             "verbatim",
             "When a job finishes, tell the user what happened",
+            "Ask agents: run needed checks on their changes; skip the leader's completed checks.",
         ] {
             assert!(instructions.contains(fragment));
         }
