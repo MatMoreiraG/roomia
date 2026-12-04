@@ -1195,8 +1195,9 @@ fn main() -> Result<()> {
                         if quota.limits.for_window(window).is_none() {
                             display = format!("{} {display}", window.name);
                         }
-                        if quota.agent != "agy" && window.read_at.is_some() {
-                            display.push_str(&format!(" ({})", window.age(now)));
+                        if let Some(age) = window.short_age(now) {
+                            let stale = if window.display_stale(now) { ", stale" } else { "" };
+                            display.push_str(&format!(" ({age}{stale})"));
                         }
                         if let Some(note) = window.note(&quota.agent, now) {
                             display.push_str(&format!(" ({note})"));
