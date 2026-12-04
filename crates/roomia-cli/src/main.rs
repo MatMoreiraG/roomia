@@ -197,6 +197,22 @@ enum Action {
     JobRun {
         id: String,
     },
+    /// Propose test commands for the workspace.
+    Tests {
+        #[command(subcommand)]
+        action: TestsAction,
+    },
+    /// List leftover job worktrees and their state.
+    Worktrees {
+        /// Remove clean, merged worktrees from accepted jobs or jobs with no record.
+        #[arg(long)]
+        clean: bool,
+    },
+    /// Manage merges of job worktrees.
+    Merge {
+        #[command(subcommand)]
+        action: MergeAction,
+    },
     Quota {
         agent: Option<String>,
         /// Make a minimal paid call on each Claude account whose reading is over an hour old.
@@ -227,6 +243,22 @@ enum Action {
         #[arg(long, hide = true)]
         run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum TestsAction {
+    /// Print the detected [tests] block.
+    Detect {
+        /// Add detected commands to room.toml, keeping existing commands.
+        #[arg(long)]
+        write: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MergeAction {
+    /// Re-queue a parked or blocked merge.
+    Retry { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1000,6 +1032,16 @@ fn main() -> Result<()> {
             }
         }
         Action::JobRun { id } => calls::run_job(&Room::open(room_path)?, &id)?,
+        Action::Tests {
+            action: TestsAction::Detect { write },
+        } => print!(
+            "{}",
+            roomia_core::test_runner::detect_config(&Room::open(room_path)?, write)?
+        ),
+        Action::Worktrees { clean } => calls::worktrees(&Room::open(room_path)?, clean)?,
+        Action::Merge {
+            action: MergeAction::Retry { id },
+        } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
         Action::Route {
             task,
             tier,
@@ -1357,6 +1399,62 @@ fn open_command(agent: &str, room: &Room) -> Result<String> {
         shell_quote(&room.path().to_string_lossy()),
         shell_quote(&instance.name),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn tests_detect_previews_then_writes_without_replacing_existing_settings() -> Result<()> {
+    use roomia_core::test_runner::detect_config;
+
+    let dir = tempfile::tempdir()?;
+    let project = dir.path().join("project");
+    let sub = project.join("web.app");
+    fs::create_dir_all(&sub)?;
+    fs::write(project.join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
+    fs::write(
+        sub.join("package.json"),
+        r#"{"scripts":{"test":"echo ok"}}"#,
+    )?;
+    let room = Room::init_with_workspace(dir.path().join("room"), Some(&project))?;
+    let path = room.path().join("room.toml");
+    let original = fs::read_to_string(&path)?
+        + "\n# Test settings\n[tests]\ncommand = ''\nenv = { CI = '1' }\n";
+    fs::write(&path, &original)?;
+
+    for args in [
+        &["roomia", "tests", "detect"][..],
+        &["roomia", "tests", "detect", "--write"],
+    ] {
+        let Action::Tests {
+            action: TestsAction::Detect { write },
+        } = Cli::try_parse_from(args)?.command
+        else {
+            unreachable!()
+        };
+        assert_eq!(write, args.contains(&"--write"));
+        let proposal = detect_config(&room, write)?;
+        assert!(proposal.starts_with("[tests]\n"));
+        let proposal_file = dir.path().join("room.toml");
+        fs::write(proposal_file, &proposal)?;
+        let tests = RoomPolicy::load(dir.path())?.tests;
+        assert_eq!(tests.command, "cargo test --workspace");
+        assert_eq!(tests.folders[Path::new("web.app")], "npm test");
+        if !write {
+            assert_eq!(fs::read_to_string(&path)?, original);
+        }
+    }
+    let written = fs::read_to_string(&path)?;
+    assert!(written.contains("# Test settings"));
+    let tests = RoomPolicy::load(room.path())?.tests;
+    assert_eq!(tests.command, "cargo test --workspace");
+    assert_eq!(tests.folders[Path::new("web.app")], "npm test");
+    assert_eq!(tests.env["CI"], "1");
+
+    let custom = written.replace("cargo test --workspace", "cargo test --locked");
+    fs::write(&path, &custom)?;
+    detect_config(&room, true)?;
+    assert_eq!(fs::read_to_string(path)?, custom);
+    Ok(())
 }
 
 #[cfg(test)]

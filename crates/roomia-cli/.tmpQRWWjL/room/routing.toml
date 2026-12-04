@@ -1,0 +1,98 @@
+# Higher weights are preferred. Quota headroom breaks weight ties.
+# Supported tiers are "junior" and "senior". Omitted settings use defaults.
+# Agents inherit calls settings from room.toml unless overridden here.
+# An omitted model or effort uses the provider default unless noted.
+# Set models = ["model-a", "model-b"] in an agent table to restrict its model choices.
+# An omitted icon uses the provider's built-in status line icon.
+# An omitted chairs setting adds no cap for the agent.
+# Add an instance with a new table and adapter = "codex" (or another adapter).
+# config_dir = "~/path/to/login" gives an instance a separate account.
+# limits caps account usage at the start of a call. Omitted windows have no cap.
+
+[opencode]
+# role = "junior"
+# default_role = "junior"  # when role = "auto"
+# max_role = "junior"
+# lock_role = false
+# roles = ["intern", "junior"]  # optional explicit lock
+# args = []
+# workspace = "exclusive"
+# tiers = ["junior"]
+# routes = ["review"]  # kinds of work auto routing sends here when asked (kind = "review")
+# enabled = true
+# weight = 3
+# sandbox = "required"
+
+[copilot]
+# role = "junior"
+# default_role = "junior"
+# max_role = "junior"
+# lock_role = false
+# roles = ["intern", "junior"]
+# args = []
+# workspace = "exclusive"
+# tiers = ["junior"]
+# enabled = true
+# weight = 2
+# sandbox = "required"
+# Quota is read from `gh api copilot_internal/user` (needs gh logged in) and counted in AI credits.
+# plan = "auto"        # auto, free, pro, pro+, max, business, enterprise or custom (for the local estimate)
+# monthly_cap = 200    # AI credits per month; overrides the plan table in the local estimate
+# pace_credits = 9.6   # credits per day: while remaining / days left is above this, auto routing prefers copilot for large tasks
+# overage = false      # true if you set a budget on GitHub: usage past 100% keeps counting instead of counting as spent
+
+[local]
+# chairs = 1
+# roles = ["intern"]  # optional explicit lock
+# role = "intern"
+# default_role = "intern"
+# max_role = "intern"
+# lock_role = false
+# args = []
+# workspace = "exclusive"
+# backend = "llamacpp"
+# sandbox = "required"  # otherwise inherits the OpenCode setting
+# tiers = ["junior"]
+# weight = 2
+
+[codex]
+# limits = { five_hour = 100, weekly = 100 }
+# roles = ["intern", "junior", "senior"]  # optional explicit lock
+# role = "senior"
+# default_role = "senior"
+# max_role = "senior"
+# lock_role = false
+# args = []
+# workspace = "shared"
+# sandbox = "required"
+# tiers = ["junior", "senior"]
+# enabled = true
+# weight = 2
+
+[agy]
+# limits = { weekly = 100 }
+# roles = ["intern", "junior", "senior"]  # optional explicit lock
+# role = "senior"
+# default_role = "senior"
+# max_role = "senior"
+# lock_role = false
+# args = []
+# workspace = "shared"
+# sandbox = "required"
+# tiers = ["junior", "senior"]
+# enabled = true
+# weight = 1
+
+[claude]
+# limits = { five_hour = 100, weekly = 100 }
+# roles = ["intern", "junior", "senior"]  # optional explicit lock
+# role = "senior"
+# default_role = "senior"
+# max_role = "senior"
+# lock_role = false
+# args = []
+# workspace = "shared"
+# sandbox = "required"
+# tiers = ["senior"]
+# enabled = true
+# weight = 1

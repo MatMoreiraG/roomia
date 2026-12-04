@@ -698,6 +698,13 @@ impl Worktree {
         }
         // Shared-checkout writers and backlog verification use the same lock.
         let _lock = Workspace::lock(room, Access::Exclusive)?;
+        let cancelled = || {
+            jobs::cancelled_record(room.path(), &self.id)
+                || (jobs::cancellable() && jobs::check_cancelled().is_err())
+        };
+        if cancelled() {
+            return Err(LandError::Cancelled);
+        }
         let project = &self.project;
         let current = self.target_head()?;
         let unchanged = Landed {
@@ -737,7 +744,7 @@ impl Worktree {
             return Ok(unchanged);
         }
         self.ensure_landable(&current, merged)?;
-        if jobs::cancellable() && jobs::check_cancelled().is_err() {
+        if cancelled() {
             return Err(LandError::Cancelled);
         }
         worktree_git(
@@ -1016,21 +1023,19 @@ impl Worktree {
     /// Classifies a worktree left in the state directory.
     fn leftover_state(&self) -> Result<LeftoverState> {
         let head = self.branch_head()?;
-        let on_target = head == self.base || {
-            let tip = git_text(
-                &self.project,
-                &["rev-parse", "--verify", "--quiet", &self.target],
-            )
-            .ok();
-            let imported = git_command(&self.project)
-                .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
-                .output()?
-                .status
-                .success();
-            match tip {
-                Some(tip) if imported => is_ancestor(&self.project, &head, &tip)?,
-                _ => false,
-            }
+        let tip = git_text(
+            &self.project,
+            &["rev-parse", "--verify", "--quiet", &self.target],
+        )
+        .ok();
+        let imported = git_command(&self.project)
+            .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+            .output()?
+            .status
+            .success();
+        let on_target = match tip {
+            Some(tip) if imported => is_ancestor(&self.project, &head, &tip)?,
+            _ => false,
         };
         if !on_target {
             return Ok(LeftoverState::Unmerged);
@@ -1047,7 +1052,7 @@ impl Worktree {
 
 /// A job worktree, or only its starting-commit pin, still present for a room.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Leftover {
+pub struct Leftover {
     pub id: String,
     /// The job's state directory (`<job_dir>`), which may no longer exist for a pin.
     pub path: PathBuf,
@@ -1056,8 +1061,27 @@ pub(crate) struct Leftover {
     pub state: LeftoverState,
 }
 
+impl Leftover {
+    /// Removes a clean, merged worktree if its job was accepted or has no job record.
+    pub fn clean(&self, room: &Room) -> Result<bool> {
+        if self.state != LeftoverState::Merged {
+            return Ok(false);
+        }
+        let worktree = Worktree::load(room, &self.id)?;
+        if !jobs::Jobs::new(room).can_clean_worktree(&self.id)?
+            || worktree.leftover_state()? != LeftoverState::Merged
+        {
+            return Ok(false);
+        }
+        if let Some(warning) = worktree.cleanup() {
+            anyhow::bail!("{warning}");
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LeftoverState {
+pub enum LeftoverState {
     /// The job branch is on the room branch and the checkout holds no other files, so
     /// `cleanup` can remove it.
     Merged,
@@ -1074,8 +1098,7 @@ pub(crate) enum LeftoverState {
 
 /// Job worktrees and pins this room left behind (after a crash, a blocked merge, or a
 /// failed cleanup). The integration checkout is not listed.
-#[allow(dead_code)] // For `roomia worktrees` (issue 72), not wired yet.
-pub(crate) fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
+pub fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
     let directory = state::directory("worktrees")?;
     state::external(&directory, room)?;
     let prefix = format!("{}-", state::path_digest(room.path()));
@@ -2836,6 +2859,70 @@ mod tests {
             .map(|left| left.id)
             .collect();
         assert_eq!(ids, ["broken", "ghost", "unmerged", "unsaved"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cleans_only_merged_accepted_or_orphaned_worktrees() -> Result<()> {
+        use crate::adapter::Config;
+        use serde_json::json;
+
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let jobs = jobs::Jobs::new(&room);
+        let recorded = |accepted| {
+            jobs.run_sync(
+                "codex",
+                &Config::default(),
+                "edit",
+                |id| {
+                    let worktree = Worktree::create(&room, id)?;
+                    if accepted {
+                        commit_file(&worktree.path, "accepted", "accepted work")?;
+                        worktree.integrate(&room, id)?;
+                    }
+                    jobs.enter_merge(id)?;
+                    let state = if accepted { "accepted" } else { "blocked" };
+                    jobs.record_merge(id, json!({"state": state}))?;
+                    jobs.finish_merge(id, accepted, None)?;
+                    Ok(worktree)
+                },
+                |_| json!({"text": "reply"}),
+            )
+        };
+        let accepted = recorded(true)?;
+        let blocked = recorded(false)?;
+        let orphan = Worktree::create(&room, "orphan")?;
+        commit_file(&orphan.path, "orphan-result", "orphan work")?;
+        orphan.integrate(&room, "orphan")?;
+        let unmerged = Worktree::create(&room, "unmerged")?;
+        commit_file(&unmerged.path, "unmerged-result", "unmerged work")?;
+        let unsaved = Worktree::create(&room, "unsaved")?;
+        fs::write(unsaved.path.join("draft"), "unsaved work")?;
+
+        let leftovers = list_leftovers(&room)?;
+        assert_eq!(leftovers.len(), 5);
+        for leftover in leftovers {
+            assert_eq!(
+                leftover.clean(&room)?,
+                leftover.id == accepted.id || leftover.id == orphan.id
+            );
+        }
+        assert_worktree_removed(&accepted);
+        assert_worktree_removed(&orphan);
+        assert!(blocked.path.is_dir());
+        assert_eq!(
+            fs::read_to_string(unmerged.path.join("unmerged-result"))?,
+            "unmerged work"
+        );
+        assert_eq!(
+            fs::read_to_string(unsaved.path.join("draft"))?,
+            "unsaved work"
+        );
+        assert_eq!(
+            fs::read_to_string(project.join("orphan-result"))?,
+            "orphan work"
+        );
         Ok(())
     }
 

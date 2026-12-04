@@ -17,6 +17,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     jobs::{JobPolls, Jobs},
+    merge_queue,
     names::Names,
     posture::{self, Mode},
     quota::{Quota, Reading},
@@ -362,7 +363,6 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
             None => error,
         }
     })?;
-    let merge_blocked = value["worktree_merge_blocked"] == true;
     if let Some(object) = value.as_object_mut() {
         if let Some(warning) = object.get("warning").and_then(Value::as_str)
             && object
@@ -377,9 +377,9 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
             object.remove("warnings");
         }
         if !full {
+            // The merge queue already caps its excerpt.
             for (key, limit) in [("text", 4000), ("warning", 1200), ("error", 2000)] {
-                if !(merge_blocked && key == "warning")
-                    && let Some(text) = object.get(key).and_then(Value::as_str)
+                if let Some(text) = object.get(key).and_then(Value::as_str)
                     && let Some(preview) = clipped(text, limit)
                 {
                     object.insert(key.into(), preview.into());
@@ -494,7 +494,7 @@ fn tools(room: &Room) -> Vec<Value> {
     vec![
         tool(
             "room_status",
-            "Read room state. Use compact for active jobs, unread finishes, quotas, and paths to the board and minutes.",
+            "Read room state. Use compact for active jobs, unread finishes, the merge queue, quotas, and paths to the board and minutes.",
             json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}, "compact": {"type": "boolean", "default": false}}),
             &[],
         ),
@@ -697,6 +697,8 @@ fn call_tool(
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
                 "jobs": jobs,
+                "merge_queue": merge_queue::status(room)
+                    .unwrap_or_else(|error| json!({"error": format!("{error:#}")})),
                 "quotas": quotas_json(room, &settings, &quota_agents)?,
                 "local": local.map(|status| json!({
                     "ready": status.ready, "reason": status.reason,
@@ -1199,6 +1201,54 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_reply_keeps_the_merge_excerpt_and_clips_other_previews() -> Result<()> {
+        let excerpt = "é".repeat(merge_queue::EXCERPT_CHARS);
+        let original = json!({
+            "text": "a".repeat(4001),
+            "warning": "b".repeat(1201),
+            "error": "c".repeat(2001),
+            "worktree_merge_blocked": true,
+            "merge": {"state": "tests_failed", "excerpt": excerpt},
+        });
+        let compact = job_reply(Ok(original.clone()), false)?;
+        assert_eq!(compact["merge"]["excerpt"], excerpt);
+        for field in ["text", "warning", "error"] {
+            assert!(
+                compact[field]
+                    .as_str()
+                    .unwrap()
+                    .contains("1 characters omitted")
+            );
+        }
+        assert!(compact["full_result"].is_string());
+        assert_eq!(job_reply(Ok(original.clone()), true)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn room_status_includes_the_merge_queue_in_both_modes() {
+        crate::with_test_home(
+            "mcp::tests::room_status_includes_the_merge_queue_in_both_modes",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                let connection = Connection {
+                    called_agent: true,
+                    ..Connection::default()
+                };
+                for compact in [false, true] {
+                    let params = json!({"name": "room_status", "arguments": {"compact": compact}});
+                    let status = call_tool(&room, &params, &connection, &|_| {}, "1").unwrap();
+                    assert_eq!(
+                        status["merge_queue"],
+                        json!({"length": 0, "testing": null, "parked": []})
+                    );
+                    assert!(!home.join("state/roomia/workspaces").exists());
+                }
+            },
+        );
+    }
+
     #[test]
     fn calling_the_leaders_own_account_needs_a_reason() {
         let own = vec!["claude2".to_owned()];

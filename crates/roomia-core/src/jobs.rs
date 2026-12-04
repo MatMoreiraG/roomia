@@ -24,7 +24,7 @@ use crate::{
     adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     estimates::{Estimates, limit},
-    merge_queue::{MergeOutcome, MergeState},
+    merge_queue::{MergeOutcome, MergeState, PendingMerge},
     registry,
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
@@ -36,6 +36,7 @@ const RECENT_HANDOFFS: usize = 20;
 const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(50);
 const OWED_IDS: usize = 3;
+const CANCELLED_ERROR: &str = "cancelled";
 
 fn short_id(mut number: u32) -> String {
     let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -188,9 +189,18 @@ struct Job {
     merge_started: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge_retried: bool,
 }
 
 impl Job {
+    fn merge_landed(&self) -> bool {
+        self.merge.as_ref().is_some_and(|merge| {
+            serde_json::from_value::<MergeState>(merge["state"].clone())
+                .is_ok_and(MergeState::landed)
+        })
+    }
+
     fn running(id: String, agent: &str, config: &Config, task: &str, pid: u32) -> Self {
         Self {
             id,
@@ -234,6 +244,7 @@ impl Job {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            merge_retried: false,
         }
     }
 
@@ -1048,6 +1059,7 @@ impl Jobs {
             merge: None,
             merge_started: None,
             merge_seconds: None,
+            merge_retried: false,
         })?;
         Ok(instruction)
     }
@@ -1262,6 +1274,10 @@ impl Jobs {
     fn finish(&self, id: &str, run: Result<Value, &anyhow::Error>) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        // A retry can start while the original runner is saving its final result.
+        if job.merge_retried {
+            return Ok(());
+        }
         if job.stopping {
             job.stopping = false;
             return self.save(&job);
@@ -1883,6 +1899,33 @@ impl Jobs {
         Ok(self.listed()?.iter().map(Self::overview_entry).collect())
     }
 
+    pub(crate) fn parked_merges(&self) -> Result<Vec<Value>> {
+        let mut jobs = self.records()?;
+        jobs.sort_unstable_by(|a, b| b.finished.cmp(&a.finished).then_with(|| a.id.cmp(&b.id)));
+        Ok(jobs
+            .into_iter()
+            .filter_map(|job| {
+                let merge = job.merge?;
+                (job.status == Status::Blocked && merge["state"] == "parked")
+                    .then(|| json!({"id": job.id, "reason": merge["reason"]}))
+            })
+            .collect())
+    }
+
+    pub(crate) fn can_clean_worktree(&self, id: &str) -> Result<bool> {
+        match self.read(id) {
+            Ok(job) => Ok(job.status == Status::Done && job.merge_landed()),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn overview_entry(job: &Job) -> Value {
         json!({
             "id": job.id, "chair": job.chair, "label": job.label(),
@@ -2193,10 +2236,7 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
-        if job.merge.as_ref().is_some_and(|merge| {
-            serde_json::from_value::<MergeState>(merge["state"].clone())
-                .is_ok_and(MergeState::landed)
-        }) {
+        if job.merge_landed() {
             bail!("{} already merged", job.label());
         }
         ensure!(job.status.pending(), "{} is no longer running", job.label());
@@ -2207,7 +2247,7 @@ impl Jobs {
         }
         let was_running = job.status == Status::Running;
         job.status = Status::Failed;
-        job.error = Some("cancelled".into());
+        job.error = Some(CANCELLED_ERROR.into());
         job.mark_finished();
         job.plan = None;
         if was_running {
@@ -2245,6 +2285,32 @@ impl Jobs {
         self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)
     }
 
+    /// Reopens a blocked merge after reattaching to its worktree. Only one retry can claim it.
+    pub fn begin_merge_retry(&self, room: &Room, id: &str) -> Result<(String, PendingMerge)> {
+        let _lock = self.lock()?;
+        let id = self.resolve_id(id)?;
+        let mut job = self.read(&id)?;
+        ensure!(
+            job.status == Status::Blocked && !job.merge_landed(),
+            "job {id} has no parked or blocked merge"
+        );
+        let pending = PendingMerge::load(room, &id)?;
+        let now = Utc::now();
+        if let Some(finished) = job.finished.take() {
+            job.started += (now - finished).max(chrono::Duration::zero());
+        }
+        job.merge_started = Some(now);
+        job.merge_retried = true;
+        job.status = Status::Merging;
+        job.pid = process::id();
+        job.birth = process_birth(job.pid);
+        job.error = None;
+        job.seen_at = None;
+        job.dismissed = None;
+        self.save(&job)?;
+        Ok((id, pending))
+    }
+
     /// Keeps the agent result available if a different runner recovers the merge.
     pub(crate) fn save_merge_result(&self, id: &str, mut result: Value) -> Result<()> {
         let _lock = self.lock()?;
@@ -2266,20 +2332,40 @@ impl Jobs {
         if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
             let landed = outcome.state.landed();
             let warning = crate::adapter::merge_warning(&outcome);
-            job.workspace_warning.clone_from(&warning);
+            let previous_warning = std::mem::replace(&mut job.workspace_warning, warning.clone());
             if let Some(result) = &mut job.result {
-                result["merge"] = merge.clone();
-                if !landed {
-                    result["worktree_merge_blocked"] = true.into();
+                let result = result.as_object_mut().context("missing job result")?;
+                let old_warning = result.get("warning").and_then(Value::as_str);
+                let remaining = match (old_warning, previous_warning.as_deref()) {
+                    (Some(old), Some(previous)) if old == previous => None,
+                    (Some(old), Some(previous)) => Some(
+                        old.strip_prefix(previous)
+                            .and_then(|suffix| suffix.strip_prefix('\n'))
+                            .unwrap_or(old),
+                    ),
+                    (old, _) => old,
+                };
+                let warning = match (warning, remaining) {
+                    (Some(warning), Some(remaining)) => Some(format!("{warning}\n{remaining}")),
+                    (Some(warning), None) => Some(warning),
+                    (None, remaining) => remaining.map(str::to_owned),
+                };
+                result.insert("merge".into(), merge.clone());
+                if landed {
+                    result.remove("worktree_merge_blocked");
+                } else {
+                    result.insert("worktree_merge_blocked".into(), true.into());
                 }
                 if let Some(warning) = warning {
-                    result["warning"] = warning.into();
+                    result.insert("warning".into(), warning.into());
+                } else {
+                    result.remove("warning");
                 }
             }
             // A stop can arrive after the fast-forward but before the outcome is written.
             let cancelled_after_landing = landed
                 && job.status == Status::Failed
-                && job.error.as_deref() == Some("cancelled")
+                && job.error.as_deref() == Some(CANCELLED_ERROR)
                 && job.merge_started.is_some();
             if (outcome.recovered && job.status == Status::Merging) || cancelled_after_landing {
                 self.complete_merge(&mut job, landed, outcome.reason);
@@ -2370,7 +2456,7 @@ fn finish_merge_timing(job: &mut Job) {
         // Time in the merge queue is neither runtime nor an estimate sample.
         let waited = (finished - merging).max(chrono::Duration::zero());
         job.started += waited;
-        job.merge_seconds = Some(waited.num_milliseconds() as f64 / 1000.0);
+        *job.merge_seconds.get_or_insert(0.0) += waited.num_milliseconds() as f64 / 1000.0;
     }
 }
 
@@ -2718,6 +2804,14 @@ pub fn check_cancelled() -> Result<()> {
         "job cancelled"
     );
     Ok(())
+}
+
+pub(crate) fn cancelled_record(room: &Path, id: &str) -> bool {
+    let Ok(bytes) = fs::read(room.join("jobs").join(format!("{id}.json"))) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .is_ok_and(|job| job["status"] == "failed" && job["error"] == CANCELLED_ERROR)
 }
 
 #[cfg(target_os = "linux")]

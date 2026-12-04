@@ -26,7 +26,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
@@ -189,6 +189,23 @@ impl MergeOutcome {
             |error| serde_json::json!({"state": "blocked", "reason": format!("{error:#}")}),
         )
     }
+}
+
+/// Reports the workspace queue and the parked merges recorded in this room.
+pub fn status(room: &Room) -> Result<Value> {
+    let directory = state::base_path()?.join("workspaces");
+    let queue = Queue::at(room, &directory)?;
+    let mut length = 0;
+    let mut testing = None;
+    for path in queue.entries()? {
+        if let Some(entry) = read_entry(&path)? {
+            length += 1;
+            if entry.state == EntryState::Testing && valid_id(&entry.id) && holder_alive(&entry) {
+                testing = Some(json!({"id": entry.id, "room": entry.room}));
+            }
+        }
+    }
+    Ok(json!({"length": length, "testing": testing, "parked": Jobs::new(room).parked_merges()?}))
 }
 
 /// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on
@@ -544,7 +561,8 @@ impl Step<'_> {
             tail_lines: LOG_TAIL_LINES,
             sandboxed: false,
         };
-        let outcome = test_runner::run(checkout.path(), &cmds, &opts);
+        let outcome =
+            test_runner::run_cancellable(checkout.path(), &cmds, &opts, || self.cancel.requested());
         for command in &outcome.commands {
             self.log.line(format!(
                 "$ {} (in {}): {}{}{}",
@@ -854,16 +872,8 @@ struct Cancel<'a> {
 impl Cancel<'_> {
     fn requested(&self) -> bool {
         (self.own && jobs::cancellable() && jobs::check_cancelled().is_err())
-            || record_cancelled(self.room, self.id)
+            || jobs::cancelled_record(self.room, self.id)
     }
-}
-
-fn record_cancelled(room: &Path, id: &str) -> bool {
-    let Ok(bytes) = fs::read(room.join("jobs").join(format!("{id}.json"))) else {
-        return false;
-    };
-    serde_json::from_slice::<Value>(&bytes)
-        .is_ok_and(|job| job["status"] == "failed" && job["error"] == "cancelled")
 }
 
 /// `jobs/<id>.merge.log` in the job's room: every step, and the output of each test command.
@@ -964,14 +974,19 @@ impl Queue {
     /// The queue of the room's workspace, next to the workspace lock (same state directory
     /// and digest as `Workspace::lock`).
     fn open(room: &Room) -> Result<Self> {
+        let directory = state::directory("workspaces")?;
+        state::external(&directory, room)?;
+        let queue = Self::at(room, &directory)?;
+        fs::create_dir_all(&queue.dir)?;
+        Ok(queue)
+    }
+
+    fn at(room: &Room, directory: &Path) -> Result<Self> {
         let project = room
             .workspace()
             .canonicalize()
             .context("could not resolve workspace")?;
-        let directory = state::directory("workspaces")?;
-        state::external(&directory, room)?;
         let dir = directory.join(format!("{}.queue", state::path_digest(&project)));
-        fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }
 
@@ -1018,7 +1033,12 @@ impl Queue {
     /// Entry files in FIFO order.
     fn entries(&self) -> Result<Vec<PathBuf>> {
         let mut entries = Vec::new();
-        for item in fs::read_dir(&self.dir)? {
+        let directory = match fs::read_dir(&self.dir) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(entries),
+            Err(error) => return Err(error.into()),
+        };
+        for item in directory {
             let item = item?;
             let name = item.file_name();
             if name.to_str().is_some_and(|name| {
@@ -1149,6 +1169,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::adapter::Config;
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -1517,6 +1538,136 @@ mod tests {
         assert!(!fx.landed(&b_head)?);
         assert!(Worktree::load(&fx.room, "b").is_ok());
         assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_merging_job_stops_the_test_and_keeps_its_worktree() -> Result<()> {
+        let fx = Fixture::new()?;
+        let started = fx.dir.join("test-started");
+        fx.config(&format!(
+            "[merge]\ntest_timeout = '5s'\n[tests]\ncommand = 'touch {}; sleep 30'\n",
+            started.display()
+        ))?;
+        let queue = fx.queue()?;
+        let jobs = Jobs::new(&fx.room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "job-file", "job changes\n")?;
+                jobs.enter_merge(id)?;
+                thread::scope(|scope| -> Result<()> {
+                    let cancel = scope.spawn(|| -> Result<()> {
+                        wait_until("the test to start", || started.is_file())?;
+                        assert_eq!(entry_of(&queue, id).unwrap().state, EntryState::Testing);
+                        assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "merging");
+                        let cancelled = jobs.cancel(&format!("id {id}"))?;
+                        assert_eq!(cancelled["status"], "failed");
+                        assert_eq!(cancelled["error"], "cancelled");
+                        Ok(())
+                    });
+                    let outcome = fx.process(id, pending);
+                    cancel.join().expect("canceller thread")?;
+                    assert_eq!(outcome.state, MergeState::Cancelled);
+                    assert_eq!(outcome.tests[0].state, "failed");
+                    assert!(!outcome.tests[0].retried);
+                    assert!(outcome.excerpt.contains("merge cancelled"));
+                    jobs.finish_merge(id, outcome.state.landed(), outcome.reason)
+                })?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+
+        let job = jobs.status(Some(&format!("id {id}")))?;
+        assert_eq!(job["status"], "failed");
+        assert_eq!(job["error"], "cancelled");
+        assert_eq!(job["merge"]["state"], "cancelled");
+        assert!(job["merge"]["recovery"].is_string());
+        assert_eq!(fx.head()?, fx.base);
+        assert!(queue.entries()?.is_empty());
+        assert_eq!(
+            fs::read_to_string(Worktree::load(&fx.room, &id)?.path.join("job-file"))?,
+            "job changes\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retry_requeues_a_blocked_or_parked_job_and_updates_its_saved_reply() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nretry_failed_test = false\n[tests]\ncommand = 'false'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let (id, pending) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "seed", "job edit\n")?;
+                jobs.save_reply(id, "agent reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex", "warning": "model warning"}))?;
+                jobs.enter_merge(id)?;
+                let outcome = fx.process(id, pending);
+                assert_eq!(outcome.state, MergeState::TestsFailed);
+                jobs.finish_merge(id, false, outcome.reason)?;
+                assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
+                fx.config("")?;
+                fs::write(fx.project.join("seed"), "unsaved leader edit\n")?;
+                // Start the retry before the original call saves its final result.
+                jobs.begin_merge_retry(&fx.room, id)
+            },
+            |_| json!({"text": "stale runner reply"}),
+        )?;
+        let selector = format!("id {id}");
+        assert_eq!(jobs.status(Some(&selector))?["status"], "merging");
+        assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        let parked = fx.process(&id, pending);
+        assert_eq!(parked.state, MergeState::Parked);
+        jobs.finish_merge(&id, parked.state.landed(), parked.reason.clone())?;
+        assert_eq!(
+            fs::read_to_string(fx.project.join("seed"))?,
+            "unsaved leader edit\n"
+        );
+
+        let queue = fx.queue()?;
+        let mut entry = fx.dead_entry("other", EntryState::Testing, &fx.base, 0);
+        let other_room = Room::init_with_workspace(fx.dir.join("other-room"), Some(&fx.project))?;
+        entry.room = other_room.path().to_owned();
+        entry.pid = process::id();
+        entry.birth = jobs::process_birth(entry.pid);
+        let testing = queue.append(&other_room, &entry)?;
+        entry.id = "waiting".into();
+        entry.state = EntryState::Queued;
+        let waiting = queue.append(&other_room, &entry)?;
+        assert_eq!(
+            status(&fx.room)?,
+            json!({
+                "length": 2, "testing": {"id": "other", "room": other_room.path()},
+                "parked": [{"id": id, "reason": parked.reason}],
+            })
+        );
+        queue.remove(&testing)?;
+        queue.remove(&waiting)?;
+
+        fs::write(fx.project.join("seed"), "seed\n")?;
+        let (retry_id, pending) = jobs.begin_merge_retry(&fx.room, &id)?;
+        let accepted = fx.process(&retry_id, pending);
+        assert_eq!(accepted.state, MergeState::AcceptedUnverified);
+        jobs.finish_merge(&retry_id, accepted.state.landed(), accepted.reason)?;
+        assert_eq!(jobs.status(Some(&selector))?["status"], "done");
+        assert_eq!(
+            status(&fx.room)?,
+            json!({"length": 0, "testing": null, "parked": []})
+        );
+        let result = jobs.result(&selector)?;
+        assert_eq!(result["merge"]["state"], "accepted_unverified");
+        assert_eq!(result["text"], "agent reply");
+        assert_eq!(result["warning"], "model warning");
+        assert!(result.get("worktree_merge_blocked").is_none());
+        assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job edit\n");
+        assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         Ok(())
     }
 
