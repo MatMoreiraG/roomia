@@ -849,6 +849,7 @@ fn execute(
                     failures.push(name.to_owned());
                     return Err(error.context(failures.join("\n")));
                 }
+                Jobs::new(room).note_attempt_stop(id, &error);
                 failures.push(failure);
                 continue;
             }

@@ -59,6 +59,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # progress_chars = 400
 # [accounts]
 # failover = false
+# [lessons]
+# max_lines = 100  # entries per agent before review, excluding the header
 # [statusline]
 # keep_prompts = 5
 # keep_minutes = 15

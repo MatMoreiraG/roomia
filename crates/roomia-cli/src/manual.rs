@@ -9,7 +9,6 @@ use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
     adapter::Effort,
-    lessons::{self, LESSON_CHARS},
     quota::{Budgets, Quota},
     roles,
     room::Room,
@@ -24,8 +23,6 @@ use crate::{
 
 /// Lines kept from the bundled card.
 const CARD_LINES: usize = 22;
-/// Newest lessons shown on the card.
-const CARD_LESSONS: usize = 8;
 /// The bundled card plus the notes; user and room notes share what the card leaves.
 const MAX_LINES: usize = 40;
 /// Pseudo agent name whose manual is the leader's own card; it is never callable.
@@ -78,11 +75,6 @@ fn notes_file(dir: &Path, name: &str) -> Option<File> {
     agents_file(dir, &format!("{name}.md"))
 }
 
-/// The lessons the leader noted about an agent after its jobs, `<dir>/agents/<name>.lessons.md`.
-fn lessons_file(dir: &Path, name: &str) -> Option<File> {
-    agents_file(dir, &format!("{name}.lessons.md"))
-}
-
 fn agents_file(dir: &Path, file: &str) -> Option<File> {
     let dir = dir.canonicalize().ok()?;
     let path = dir.join("agents").join(file).canonicalize().ok()?;
@@ -111,47 +103,17 @@ fn push_notes(lines: &mut Vec<String>, title: &str, file: Option<File>, budget: 
     }
 }
 
-/// The newest lessons in `file`, oldest first.
-fn newest_lessons(file: Option<File>) -> Vec<String> {
-    let Some(file) = file else {
-        return Vec::new();
-    };
-    let lessons: Vec<String> = BufReader::new(file.take(lessons::FILE_BYTES))
-        .lines()
-        .map_while(Result::ok)
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    lessons[lessons.len().saturating_sub(CARD_LESSONS)..]
-        .iter()
-        .map(|line| lessons::display(line))
-        .collect()
-}
-
-/// The card for one agent: the bundled text, then the user's notes from
-/// `~/.config/roomia/agents/<name>.md` and the newest lessons from `<name>.lessons.md` there
-/// (both seen in every room), then this room's notes. The user's notes leave room for the
-/// lessons.
+/// The bundled card, followed by user and room notes.
 fn compose(card: &str, user: Option<&Path>, room: &Path, name: &str) -> String {
     let mut lines: Vec<_> = card.lines().take(CARD_LINES).map(str::to_owned).collect();
     lines.push(OWN_ACCOUNTS.into());
     lines.push(TEST_COUNTS.into());
-    let lessons = newest_lessons(user.and_then(|dir| lessons_file(dir, name)));
-    let reserved = if lessons.is_empty() {
-        0
-    } else {
-        lessons.len() + 1
-    };
     push_notes(
         &mut lines,
         "## Your notes",
         user.and_then(|dir| notes_file(dir, name)),
-        MAX_LINES - reserved,
+        MAX_LINES,
     );
-    if !lessons.is_empty() && lines.len() + 1 < MAX_LINES {
-        lines.push("## Lessons from past jobs".into());
-        let left = MAX_LINES - lines.len();
-        lines.extend(lessons.into_iter().take(left));
-    }
     push_notes(
         &mut lines,
         "## Room notes",
@@ -161,26 +123,10 @@ fn compose(card: &str, user: Option<&Path>, room: &Path, name: &str) -> String {
     lines.join("\n")
 }
 
-/// Records what a job taught about an agent in the user's config, so the agent's card shows it
-/// in every room. Only the leader or the user may write it.
-pub fn add_lesson(room: &Room, name: &str, lesson: &str) -> Result<Value> {
-    anyhow::ensure!(
-        std::env::var_os("ROOMIA_ROLE").is_none(),
-        "only the room leader or user can note lessons"
-    );
-    let settings = Settings::load(room.path())?;
-    anyhow::ensure!(valid_agent_name(name), "unknown agent {name}");
-    let agent = Instance::resolve(room, &settings, name)?;
-    let lesson: String = lesson
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(LESSON_CHARS)
-        .collect();
-    anyhow::ensure!(!lesson.is_empty(), "the lesson is empty");
-    lessons::add_judgment(&agent.name, &lesson)?;
-    Ok(json!({"ok": true, "agent": name, "lesson": lesson}))
+pub(crate) fn current_card(room: &Room, agent: &Instance) -> String {
+    let bundled = card(agent.adapter.name()).unwrap_or_default();
+    let user = roomia_core::quota::config_root();
+    compose(bundled, user.as_deref(), room.path(), &agent.name)
 }
 
 pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
@@ -220,10 +166,8 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
     let Some(agent) = agent else {
         return Ok(json!({"agent": name, "card": summary("")}));
     };
-    let card = card(agent.adapter.name()).unwrap_or_default();
     let quota = agent.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
-    let user = roomia_core::quota::config_root();
-    let card = compose(card, user.as_deref(), room.path(), &agent.name);
+    let card = current_card(room, &agent);
     let choices = Choices::load(&agent, &settings);
     let rules = settings
         .agent_roles(
@@ -253,7 +197,6 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roomia_core::lessons::{KEPT_LESSONS, write_judgment as write_lesson};
     use std::fs;
 
     fn write_notes(dir: &Path, name: &str, text: &str) {
@@ -286,51 +229,6 @@ mod tests {
         let card = compose("summary: test", Some(&user), &room, "codex");
         assert_eq!(card.lines().count(), MAX_LINES);
         assert!(!card.contains("## Room notes"), "{card}");
-    }
-
-    #[test]
-    fn lessons_show_the_newest_and_keep_room_after_long_notes() {
-        let root = tempfile::tempdir().unwrap();
-        let (user, room) = (root.path().join("user"), root.path().join("room"));
-        fs::create_dir_all(&room).unwrap();
-        for index in 0..12 {
-            write_lesson(&user.join("agents"), "claude3", &format!("lesson {index}")).unwrap();
-        }
-        let card = compose("summary: test", Some(&user), &room, "claude3");
-        assert!(card.contains("## Lessons from past jobs"), "{card}");
-        assert!(
-            card.contains(": lesson 11") && card.contains(": lesson 4"),
-            "{card}"
-        );
-        assert!(!card.contains(": lesson 3\n"), "{card}");
-        // Long user notes still leave the newest lessons on the card.
-        write_notes(&user, "claude3", &"line\n".repeat(100));
-        let card = compose("summary: test", Some(&user), &room, "claude3");
-        assert_eq!(card.lines().count(), MAX_LINES);
-        assert!(card.ends_with(": lesson 11"), "{card}");
-        // The file keeps only the newest lessons.
-        for index in 0..KEPT_LESSONS {
-            write_lesson(&user.join("agents"), "claude3", &format!("more {index}")).unwrap();
-        }
-        let text = fs::read_to_string(user.join("agents/claude3.lessons.md")).unwrap();
-        assert_eq!(text.lines().count(), KEPT_LESSONS);
-        assert!(!text.contains("lesson 11"));
-    }
-
-    #[test]
-    fn newest_lessons_survive_a_full_file_of_multibyte_text() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        let prefix = "𐐀".repeat(LESSON_CHARS - 3);
-        for index in 0..KEPT_LESSONS {
-            write_lesson(dir, "codex", &format!("{prefix} {index:02}")).unwrap();
-        }
-        let path = dir.join("codex.lessons.md");
-        assert!(path.metadata().unwrap().len() > 64 * 1024);
-        let lessons = newest_lessons(Some(File::open(path).unwrap()));
-        assert_eq!(lessons.len(), CARD_LESSONS);
-        assert!(lessons[0].ends_with(" 92"));
-        assert!(lessons[7].ends_with(" 99"));
     }
 
     #[test]

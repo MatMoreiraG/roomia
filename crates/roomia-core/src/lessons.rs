@@ -1,137 +1,430 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
     io::{ErrorKind, Read},
-    path::Path,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
 };
-
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
 
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
 
-use crate::{quota::config_root, room::atomic_write, route::valid_agent_name, state};
+use crate::{
+    adapter::{Effort, Usage},
+    cost_summary::MedianComparison,
+    room::{atomic_write, warn_corrupt},
+    route::valid_agent_name,
+    state::UnlockOnDrop,
+};
 
-pub const KEPT_LESSONS: usize = 100;
-pub const LESSON_CHARS: usize = 300;
-const KEPT_FACTS: usize = 40;
-const FACT_CHARS: usize = 400;
-const TAG: &str = "<!-- roomia-job:";
-pub const FILE_BYTES: u64 =
-    (KEPT_LESSONS * (LESSON_CHARS * 4 + 16) + KEPT_FACTS * (FACT_CHARS * 4 + 180)) as u64;
+const DEFAULT_MAX_LINES: usize = 100;
+const LESSON_CHARS: usize = 300;
+const LOG_SUFFIX: &str = ".lessons.log";
+const HEADER: &str = "# Roomia lessons v1";
+const NOTIFIED_HEADER: &str = "# Roomia lessons v1 (leader notified)";
 
-pub fn add_judgment(agent: &str, lesson: &str) -> Result<()> {
-    let dir = config_root().context("no config directory (set HOME)")?;
-    write_judgment(&dir.join("agents"), agent, lesson)
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct JobContext {
+    pub job: String,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub role: Option<String>,
+    pub seconds: Option<f64>,
+    #[serde(flatten)]
+    pub usage: Option<Usage>,
+    pub median: Option<MedianComparison>,
 }
 
-pub(crate) fn add_fact(
-    room: &Path,
-    agent: &str,
-    id: &str,
-    date: NaiveDate,
-    lesson: &str,
-) -> Result<()> {
-    let dir = config_root().context("no config directory (set HOME)")?;
-    // Job IDs are local to their room.
-    let key = format!(
-        "{}:{id}",
-        state::digest(room.as_os_str().as_encoded_bytes())
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Entry {
+    pub date: NaiveDate,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobContext>,
+    pub text: String,
+    pub automatic: bool,
+}
+
+#[derive(Serialize)]
+pub struct Group {
+    pub text: String,
+    pub occurrences: usize,
+    pub by_agent: BTreeMap<String, usize>,
+    pub lines: usize,
+    pub estimated_tokens: usize,
+    pub card_keyword_match: bool,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Serialize)]
+pub struct Review {
+    pub groups: Vec<Group>,
+    pub lines: usize,
+    pub max_lines: usize,
+    pub archived: bool,
+}
+
+pub fn lesson_text(text: &str) -> Result<String> {
+    let text: String = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(LESSON_CHARS)
+        .collect();
+    ensure!(!text.is_empty(), "the lesson is empty");
+    Ok(text)
+}
+
+fn max_lines(room: &Path) -> Result<usize> {
+    let text = match fs::read_to_string(room.join("room.toml")) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(DEFAULT_MAX_LINES),
+        Err(error) => return Err(error.into()),
+    };
+    let document: toml_edit::DocumentMut = text.parse().context("could not parse room.toml")?;
+    let Some(lessons) = document.get("lessons") else {
+        return Ok(DEFAULT_MAX_LINES);
+    };
+    let table = lessons
+        .as_table_like()
+        .context("[lessons] must be a table")?;
+    let Some(limit) = table.get("max_lines") else {
+        return Ok(DEFAULT_MAX_LINES);
+    };
+    limit
+        .as_integer()
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .context("lessons.max_lines must be a positive integer")
+}
+
+fn read_regular(path: &Path) -> Result<Option<String>> {
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} must be a regular file",
+        path.display()
     );
-    write(&dir.join("agents"), agent, date, Some(&key), lesson)
+    let mut text = String::new();
+    (&file).read_to_string(&mut text)?;
+    Ok(Some(text))
 }
 
-fn fact(line: &str) -> Option<(&str, &str)> {
-    let body = line.strip_prefix("- ")?.strip_prefix(TAG)?;
-    body.split_once(" --> ")
+struct AgentsDir {
+    path: PathBuf,
+    _lock: UnlockOnDrop,
 }
 
-/// Display the lesson without its on-disk deduplication key.
-pub fn display(line: &str) -> String {
-    fact(line).map_or_else(|| line.to_owned(), |(_, text)| format!("- {text}"))
+impl AgentsDir {
+    fn open(root: &Path, create: bool) -> Result<Option<Self>> {
+        let path = root.join("agents");
+        if create {
+            fs::create_dir_all(root)?;
+            match fs::create_dir(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(metadata.is_dir(), "{} must be a directory", path.display());
+        let lock = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_DIRECTORY)
+            .open(&path)?;
+        lock.lock()?;
+        Ok(Some(Self {
+            path,
+            _lock: UnlockOnDrop(lock),
+        }))
+    }
+
+    fn create(root: &Path) -> Result<Self> {
+        Self::open(root, true)?.context("agents directory disappeared")
+    }
+
+    fn log_names(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            if let Some(name) = entry
+                .file_name()
+                .to_str()
+                .and_then(|file| file.strip_suffix(LOG_SUFFIX))
+                && valid_agent_name(name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    fn log(&self, agent: &str) -> PathBuf {
+        self.path.join(format!("{agent}{LOG_SUFFIX}"))
+    }
+
+    fn archive(&self, agent: &str) -> PathBuf {
+        self.path.join(format!("{agent}{LOG_SUFFIX}.old"))
+    }
 }
 
-pub fn write_judgment(dir: &Path, agent: &str, lesson: &str) -> Result<()> {
-    write(dir, agent, chrono::Local::now().date_naive(), None, lesson)
+#[derive(Default)]
+struct Log {
+    entries: Vec<Entry>,
+    text: String,
+    notified: bool,
 }
 
-fn write(dir: &Path, agent: &str, date: NaiveDate, key: Option<&str>, lesson: &str) -> Result<()> {
-    ensure!(valid_agent_name(agent), "invalid lesson agent {agent:?}");
-    fs::create_dir_all(dir)?;
-    // Two leaders must see each other's update before replacing the file.
-    let lock = File::open(dir)?;
-    lock.lock()?;
-    let _lock = state::UnlockOnDrop(lock);
-    let path = dir.join(format!("{agent}.lessons.md"));
-    let mut current = String::new();
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    #[cfg(not(target_os = "linux"))]
-    if let Ok(metadata) = fs::symlink_metadata(&path) {
+impl Log {
+    fn read(path: &Path) -> Result<Self> {
+        let Some(text) = read_regular(path).with_context(|| format!("read {}", path.display()))?
+        else {
+            return Ok(Self::default());
+        };
+        let mut lines = text.lines();
+        let header = lines.next();
         ensure!(
-            metadata.is_file(),
-            "{} is not a regular file",
+            matches!(header, Some(HEADER | NOTIFIED_HEADER)),
+            "{} has an invalid lesson header",
             path.display()
         );
+        let entries = lines
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("read {}", path.display()))?;
+        let notified = header == Some(NOTIFIED_HEADER);
+        Ok(Self {
+            entries,
+            text,
+            notified,
+        })
     }
-    match options.open(&path) {
-        Ok(file) => {
-            let metadata = file.metadata()?;
-            ensure!(
-                metadata.is_file(),
-                "{} is not a regular file",
-                path.display()
-            );
-            ensure!(
-                metadata.len() <= FILE_BYTES,
-                "{} exceeds the lesson file limit",
-                path.display()
-            );
-            file.take(FILE_BYTES + 1).read_to_string(&mut current)?;
-            ensure!(
-                current.len() as u64 <= FILE_BYTES,
-                "{} exceeds the lesson file limit",
-                path.display()
-            );
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    }
-    if let Some(key) = key
-        && current.lines().filter_map(fact).any(|(id, _)| id == key)
-    {
+}
+
+pub fn append(room: &Path, agent: &str, entry: Entry) -> Result<()> {
+    append_entries(room, agent, vec![entry])
+}
+
+pub(crate) fn append_entries(room: &Path, agent: &str, entries: Vec<Entry>) -> Result<()> {
+    if entries.is_empty() {
         return Ok(());
     }
-    let limit = if key.is_some() {
-        FACT_CHARS
+    ensure!(valid_agent_name(agent), "invalid lesson agent {agent:?}");
+    let dir = AgentsDir::create(room)?;
+    let path = dir.log(agent);
+    let mut log = Log::read(&path)?;
+    let archived = if entries.iter().any(|entry| entry.automatic) {
+        let path = dir.archive(agent);
+        Log::read(&path).unwrap_or_else(|error| {
+            warn_corrupt(&path, None, &format!("{error:#}"));
+            Log::default()
+        })
     } else {
-        LESSON_CHARS
+        Log::default()
     };
-    let lesson: String = lesson.chars().take(limit).collect();
-    let line = match key {
-        Some(key) => format!("- {TAG}{key} --> {date}: {lesson}"),
-        None => format!("- {date}: {lesson}"),
+    let mut facts: BTreeSet<_> = log
+        .entries
+        .iter()
+        .chain(&archived.entries)
+        .filter_map(fact_key)
+        .collect();
+    if log.text.is_empty() {
+        log.text = format!("{HEADER}\n");
+    } else if !log.text.ends_with('\n') {
+        log.text.push('\n');
+    }
+    let before = log.text.len();
+    for entry in &entries {
+        if let Some(key) = fact_key(entry)
+            && !facts.insert(key)
+        {
+            continue;
+        }
+        log.text.push_str(&serde_json::to_string(entry)?);
+        log.text.push('\n');
+    }
+    if log.text.len() != before {
+        atomic_write(&path, log.text.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn fact_key(entry: &Entry) -> Option<(&str, &str)> {
+    let job = entry.job.as_ref()?;
+    entry.automatic.then_some((&job.job, &entry.text))
+}
+
+fn normalized(text: &str) -> String {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn group_key(text: &str) -> String {
+    let words = normalized(text);
+    if words.is_empty() {
+        text.to_lowercase()
+    } else {
+        words
+    }
+}
+
+fn keywords(normalized: &str) -> BTreeSet<&str> {
+    normalized
+        .split_whitespace()
+        .filter(|word| {
+            word.chars().count() >= 3
+                && !matches!(
+                    *word,
+                    "and"
+                        | "but"
+                        | "for"
+                        | "the"
+                        | "this"
+                        | "that"
+                        | "with"
+                        | "was"
+                        | "were"
+                        | "from"
+                )
+        })
+        .collect()
+}
+
+pub fn review(room: &Path, agent: &str, card: &str) -> Result<Review> {
+    ensure!(valid_agent_name(agent), "invalid lesson agent {agent:?}");
+    let max_lines = max_lines(room)?;
+    let mut review = Review {
+        groups: Vec::new(),
+        lines: 0,
+        max_lines,
+        archived: false,
     };
-    let mut facts = 0;
-    let mut judgments = 0;
-    let mut kept = Vec::new();
-    for line in std::iter::once(line.as_str()).chain(current.lines().rev()) {
-        let (count, limit) = if fact(line).is_some() {
-            (&mut facts, KEPT_FACTS)
-        } else {
-            (&mut judgments, KEPT_LESSONS)
-        };
-        if *count < limit && !line.trim().is_empty() {
-            kept.push(line);
-            *count += 1;
+    let Some(dir) = AgentsDir::open(room, false)? else {
+        return Ok(review);
+    };
+    let path = dir.log(agent);
+    let log = Log::read(&path)?;
+    review.lines = log.entries.len();
+    let card_lines: Vec<_> = card.lines().map(normalized).collect();
+    let card_words: Vec<_> = card_lines.iter().map(|line| keywords(line)).collect();
+    let mut groups = BTreeMap::new();
+    for entry in log.entries {
+        let key = group_key(&entry.text);
+        let group = groups.entry(key.clone()).or_insert_with(|| {
+            let words = keywords(&key);
+            Group {
+                text: entry.text.clone(),
+                occurrences: 0,
+                by_agent: BTreeMap::new(),
+                lines: 1,
+                estimated_tokens: (entry.text.len() + "- \n".len()).div_ceil(4),
+                card_keyword_match: !words.is_empty()
+                    && card_words.iter().any(|line| words.is_subset(line)),
+                entries: Vec::new(),
+            }
+        });
+        group.entries.push(entry);
+    }
+    for group in groups.values_mut() {
+        group.occurrences = group.entries.len();
+        group.by_agent.insert(agent.to_owned(), group.occurrences);
+    }
+    if !groups.is_empty() {
+        for name in dir.log_names()?.into_iter().filter(|name| name != agent) {
+            let path = dir.log(&name);
+            match Log::read(&path) {
+                Ok(other) => {
+                    for entry in other.entries {
+                        if let Some(group) = groups.get_mut(&group_key(&entry.text)) {
+                            *group.by_agent.entry(name.clone()).or_default() += 1;
+                        }
+                    }
+                }
+                Err(error) => warn_corrupt(&path, None, &format!("{error:#}")),
+            }
         }
     }
-    kept.reverse();
-    let mut text = kept.join("\n");
-    text.push('\n');
-    atomic_write(&path, text.as_bytes())
+    review.groups = groups.into_values().collect();
+    review
+        .groups
+        .sort_by_key(|group| std::cmp::Reverse(group.occurrences));
+    if review.lines > max_lines {
+        atomic_write(&dir.archive(agent), log.text.as_bytes())?;
+        atomic_write(&path, format!("{HEADER}\n").as_bytes())?;
+        review.archived = true;
+    }
+    Ok(review)
+}
+
+pub fn promote(root: &Path, agent: &str, text: &str) -> Result<PathBuf> {
+    ensure!(valid_agent_name(agent), "invalid lesson agent {agent:?}");
+    let text = lesson_text(text)?;
+    let bullet = format!("- {text}");
+    let dir = AgentsDir::create(root)?;
+    let path = dir.path.join(format!("{agent}.md"));
+    let mut notes = read_regular(&path)?.unwrap_or_default();
+    if !notes.lines().any(|line| line == bullet) {
+        if !notes.is_empty() && !notes.ends_with('\n') {
+            notes.push('\n');
+        }
+        notes.push_str(&bullet);
+        notes.push('\n');
+        atomic_write(&path, notes.as_bytes())?;
+    }
+    Ok(path)
+}
+
+/// Claims one notice per log between rotations, shared by CLI and MCP processes.
+pub fn take_notices(room: &Path) -> Result<Vec<String>> {
+    let Some(dir) = AgentsDir::open(room, false)? else {
+        return Ok(Vec::new());
+    };
+    let max_lines = max_lines(room)?;
+    let mut notices = Vec::new();
+    for name in dir.log_names()? {
+        let path = dir.log(&name);
+        let notice = (|| {
+            let log = Log::read(&path)?;
+            let count = log.entries.len();
+            if log.notified || count < max_lines {
+                return Ok(None);
+            }
+            let suffix = log
+                .text
+                .strip_prefix(HEADER)
+                .context("missing lesson header")?;
+            atomic_write(&path, format!("{NOTIFIED_HEADER}{suffix}").as_bytes())?;
+            Ok::<_, anyhow::Error>(Some(format!(
+                "{name}'s lesson log is full ({count}/{max_lines} lines). Run roomia lessons review {name}."
+            )))
+        })();
+        match notice {
+            Ok(Some(notice)) => notices.push(notice),
+            Ok(None) => {}
+            Err(error) => warn_corrupt(&path, None, &format!("{error:#}")),
+        }
+    }
+    Ok(notices)
 }
 
 #[cfg(test)]
@@ -139,23 +432,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn factual_lines_dedupe_and_rotate_without_evicting_judgment() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let date = chrono::Local::now().date_naive();
-        write_judgment(dir.path(), "codex", "use it for reviews")?;
-        for i in 0..=KEPT_FACTS {
-            let key = i.to_string();
-            write(dir.path(), "codex", date, Some(&key), "measured")?;
-            write(dir.path(), "codex", date, Some(&key), "duplicate")?;
-        }
-        let text = fs::read_to_string(dir.path().join("codex.lessons.md"))?;
-        assert_eq!(text.lines().count(), KEPT_FACTS + 1);
-        assert!(!text.contains("duplicate") && !text.contains("roomia-job:0 "));
-        assert!(text.contains("use it for reviews"));
-        assert_eq!(
-            display(text.lines().last().unwrap()),
-            format!("- {date}: measured")
-        );
+    fn concurrent_appends_keep_every_line_and_claim_one_notice() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let path = room.path();
+        fs::write(path.join("room.toml"), "[lessons]\nmax_lines = 1\n")?;
+        std::thread::scope(|threads| -> Result<()> {
+            let writers: Vec<_> = (0..8)
+                .map(|index| {
+                    threads.spawn(move || -> Result<Vec<String>> {
+                        append(
+                            path,
+                            "codex",
+                            Entry {
+                                date: chrono::Local::now().date_naive(),
+                                job: None,
+                                text: format!("Observation {index}"),
+                                automatic: false,
+                            },
+                        )?;
+                        take_notices(path)
+                    })
+                })
+                .collect();
+            let mut notices = Vec::new();
+            for writer in writers {
+                notices.extend(writer.join().unwrap()?);
+            }
+            assert_eq!(notices.len(), 1);
+            Ok(())
+        })?;
+        let reviewed = review(path, "codex", "")?;
+        assert_eq!(reviewed.lines, 8);
+        assert_eq!(reviewed.groups.len(), 8);
+        assert!(reviewed.archived);
         Ok(())
     }
 }

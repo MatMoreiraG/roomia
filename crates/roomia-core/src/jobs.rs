@@ -20,10 +20,12 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    adapter::{Config, Effort},
+    adapter::{Config, Effort, Usage},
     adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
+    cost_summary::{self, Comparison},
     estimates::{Estimates, limit},
+    lessons::{self, Entry, JobContext},
     merge_queue::{MergeOutcome, MergeState, PendingMerge},
     registry,
     room::{Room, atomic_write, warn_corrupt},
@@ -135,8 +137,6 @@ struct Job {
     hard_timeout_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seen_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    lesson_recorded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     background: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,7 +217,6 @@ impl Job {
             timeout_seconds: Some(config.timeout.as_secs_f64()),
             hard_timeout_seconds: Some(config.hard_timeout.as_secs_f64()),
             seen_at: None,
-            lesson_recorded: false,
             background: Some(false),
             dismissed: None,
             task: task.into(),
@@ -755,6 +754,115 @@ impl Jobs {
             .map(|ids| ids.iter().filter_map(|id| self.scanned(id)).collect())
     }
 
+    pub fn lesson_job(&self, agent: &str, id: Option<&str>) -> Result<Option<JobContext>> {
+        let job = if let Some(id) = id {
+            let job = self.read(&self.resolve_id(id)?)?;
+            ensure!(
+                job.agent == agent,
+                "job {} belongs to {}, expected {agent}",
+                job.id,
+                job.agent
+            );
+            Some(job)
+        } else {
+            self.records()?
+                .into_iter()
+                .filter(|job| job.agent == agent && !job.status.pending() && job.finished.is_some())
+                .max_by(|a, b| (a.finished, &a.id).cmp(&(b.finished, &b.id)))
+        };
+        Ok(job.map(|job| self.lesson_context(&job, job.finished)))
+    }
+
+    fn comparison(&self, job: &Job) -> Option<Comparison> {
+        let room = Room::open(self.0.parent()?).ok()?;
+        cost_summary::compare(&room.cost_history().ok()?, &job.id)
+            .filter(|comparison| comparison.agent == job.agent)
+    }
+
+    fn lesson_context(&self, job: &Job, finished: Option<DateTime<Utc>>) -> JobContext {
+        let comparison = self.comparison(job);
+        let usage = comparison
+            .as_ref()
+            .map(Comparison::usage)
+            .or_else(|| serde_json::from_value::<Usage>(job.result.as_ref()?.clone()).ok());
+        JobContext {
+            job: job.id.clone(),
+            model: job.model.clone(),
+            effort: job.effort,
+            role: job.role.clone(),
+            seconds: finished
+                .map(|time| (time - job.started).num_milliseconds().max(0) as f64 / 1000.0),
+            usage,
+            median: comparison.as_ref().and_then(Comparison::median_ratios),
+        }
+    }
+
+    /// Record stops on attempts that will be replaced by a fallback in the same job.
+    pub fn note_attempt_stop(&self, id: &str, error: &anyhow::Error) {
+        if let Some(stop) = stop_lesson(error)
+            && let Ok(job) = self.read(id)
+        {
+            let now = Utc::now();
+            let context = self.lesson_context(&job, Some(now));
+            self.append_facts(&job, now, context, vec![stop]);
+        }
+    }
+
+    fn note_completion_facts(&self, job: &Job, stop: Option<&'static str>) {
+        let Some(finished) = job.finished else { return };
+        let context = self.lesson_context(job, Some(finished));
+        let mut facts: Vec<_> = stop.into_iter().collect();
+        if let Some(median) = &context.median {
+            facts.extend(median.outliers());
+        }
+        if let Some(merge) = &job.merge
+            && let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone())
+        {
+            let passed = !outcome.tests.is_empty()
+                && outcome
+                    .tests
+                    .iter()
+                    .all(|test| matches!(test.state.as_str(), "passed" | "passed_on_retry"));
+            if outcome.passed_on_retry || (job.merge_retried && passed) {
+                facts.push("Merge queue tests passed on retry.");
+            }
+            if outcome.state == MergeState::Conflict || !outcome.conflicts.is_empty() {
+                facts.push("Merge queue found a conflict.");
+            }
+            if outcome.tests.iter().any(|test| test.state == "timed_out") {
+                facts.push("Merge queue test stopped at the timeout.");
+            }
+            if passed
+                && let Ok(path) = self.path(&job.id, "md")
+                && let Ok(reply) = fs::read_to_string(path)
+                && cargo_test_counts(&reply).failed > 0
+            {
+                facts.push("Agent reported failing tests, but the merge queue tests passed.");
+            }
+        }
+        self.append_facts(job, finished, context, facts);
+    }
+
+    fn append_facts(&self, job: &Job, time: DateTime<Utc>, context: JobContext, facts: Vec<&str>) {
+        let Some(room) = self.0.parent() else { return };
+        let date = time.with_timezone(&chrono::Local).date_naive();
+        let entries = facts
+            .into_iter()
+            .map(|text| Entry {
+                date,
+                job: Some(context.clone()),
+                text: text.into(),
+                automatic: true,
+            })
+            .collect();
+        if let Err(error) = lessons::append_entries(room, &job.agent, entries) {
+            eprintln!(
+                "warning: could not save lessons for job {}: {error:#}",
+                job.id
+            );
+        }
+    }
+
     fn assignments(jobs: &[Job]) -> ChairAssignments<'_> {
         let mut assignments = ChairAssignments::default();
         for job in jobs {
@@ -1032,7 +1140,6 @@ impl Jobs {
             timeout_seconds: None,
             hard_timeout_seconds: None,
             seen_at: None,
-            lesson_recorded: false,
             background: Some(true),
             dismissed: None,
             task: task.into(),
@@ -1303,6 +1410,7 @@ impl Jobs {
             job.mark_finished();
         }
         job.plan = None;
+        let stop = run.as_ref().err().and_then(|error| stop_lesson(error));
         let late_output = run
             .as_ref()
             .err()
@@ -1373,6 +1481,7 @@ impl Jobs {
         }
         self.note_overrun(&mut job);
         self.save(&job)?;
+        self.note_completion_facts(&job, stop);
         recorded
     }
 
@@ -2182,35 +2291,12 @@ impl Jobs {
         }
         // The cost log is optional, including for failures that never started an adapter.
         if !job.handoff
-            && let Some(room) = self.0.parent()
+            && let Some(comparison) = self.comparison(&job)
         {
-            let comparison = Room::open(room)
-                .and_then(|room| room.cost_history())
-                .ok()
-                .and_then(|costs| crate::cost_summary::compare(&costs, &job.id))
-                .filter(|comparison| comparison.agent == job.agent);
-            if let Some(comparison) = &comparison {
-                let line = comparison.summary();
-                match &mut result {
-                    Ok(result) => result["cost_summary"] = line.into(),
-                    Err(error) => *error = anyhow::anyhow!("{error}\n{line}"),
-                }
-            }
-            if leader && !job.lesson_recorded {
-                let (date, lesson) = factual_lesson(&job, comparison.as_ref());
-                match crate::lessons::add_fact(room, &job.agent, &job.id, date, &lesson) {
-                    Ok(()) => {
-                        job.lesson_recorded = true;
-                        dirty = true;
-                    }
-                    Err(error) => {
-                        let warning = format!("Could not save the automatic lesson: {error:#}");
-                        match &mut result {
-                            Ok(result) => result["lesson_warning"] = warning.into(),
-                            Err(error) => *error = anyhow::anyhow!("{error}\n{warning}"),
-                        }
-                    }
-                }
+            let line = comparison.summary();
+            match &mut result {
+                Ok(result) => result["cost_summary"] = line.into(),
+                Err(error) => *error = anyhow::anyhow!("{error}\n{line}"),
             }
         }
         if dirty {
@@ -2329,6 +2415,7 @@ impl Jobs {
     pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        let mut finished_here = false;
         if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
             let landed = outcome.state.landed();
             let warning = crate::adapter::merge_warning(&outcome);
@@ -2369,10 +2456,15 @@ impl Jobs {
                 && job.merge_started.is_some();
             if (outcome.recovered && job.status == Status::Merging) || cancelled_after_landing {
                 self.complete_merge(&mut job, landed, outcome.reason);
+                finished_here = true;
             }
         }
         job.merge = Some(merge);
-        self.save(&job)
+        self.save(&job)?;
+        if finished_here {
+            self.note_completion_facts(&job, None);
+        }
+        Ok(())
     }
 
     /// Finishes a merging job. Calls after a recorded cancellation or completion are harmless.
@@ -2382,6 +2474,7 @@ impl Jobs {
         if job.status == Status::Merging {
             self.complete_merge(&mut job, ok, error);
             self.save(&job)?;
+            self.note_completion_facts(&job, None);
         }
         Ok(())
     }
@@ -2460,72 +2553,48 @@ fn finish_merge_timing(job: &mut Job) {
     }
 }
 
-fn factual_lesson(
-    job: &Job,
-    comparison: Option<&crate::cost_summary::Comparison>,
-) -> (chrono::NaiveDate, String) {
-    use crate::cost_summary::{duration, lesson_usage};
-
-    let mut flags = String::new();
-    match job.status {
-        Status::Done => {}
-        Status::Timeout => flags.push_str("FAILED (timeout), "),
-        Status::LimitHit => flags.push_str("FAILED (limit), "),
-        _ => flags.push_str("FAILED, "),
-    }
-    let wall = job
-        .finished
-        .map(|finished| (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0);
-    if let Some((actual, estimate)) = wall.zip(job.estimate)
-        && actual > estimate * 60.0
+fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
+    if error.is::<crate::adapter::CallTimeout>() {
+        Some("Agent stopped at the timeout.")
+    } else if error.is::<crate::quota::LimitReached>()
+        || error.is::<crate::share_watch::ShareReached>()
+        || error.is::<opencode::FreeLimit>()
+        || error.is::<agy::QuotaRefused>()
     {
-        flags.push_str(&format!("OVER ESTIMATE ({}), ", duration(estimate * 60.0)));
+        Some("Agent stopped for quota.")
+    } else {
+        None
     }
-    let model: String = job
-        .model
-        .as_deref()
-        .unwrap_or("default")
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(72)
-        .collect();
-    let usage = comparison.map_or_else(
-        || {
-            let counts = job.result.as_ref().and_then(|result| {
-                Some(lesson_usage(
-                    result["input_tokens"].as_u64()?,
-                    result["cached_tokens"].as_u64()?,
-                    result["output_tokens"].as_u64()?,
-                ))
-            });
-            format!(
-                "{}, median unavailable",
-                counts
-                    .as_deref()
-                    .unwrap_or("input/cache/output unavailable")
-            )
-        },
-        crate::cost_summary::Comparison::lesson,
-    );
-    let date = job
-        .finished
-        .unwrap_or(job.started)
-        .with_timezone(&chrono::Local)
-        .date_naive();
-    let effort = job.effort.map_or("default", Effort::name);
-    let role = job.role.as_deref().unwrap_or("unknown");
-    let wall = wall.map_or_else(|| "unknown".into(), duration);
-    (
-        date,
-        format!("{flags}{model}, effort {effort}, {role}, wall {wall}, {usage}"),
-    )
 }
 
 /// Totals of the `cargo test` summary lines quoted in a reply
 /// (`test result: ok. 5 passed; 0 failed; 2 ignored; ...`), so "tests pass" never hides tests
 /// that failed or were ignored or skipped (for example inside a sandbox).
 pub(crate) fn test_counts(text: &str) -> Option<String> {
-    let (mut runs, mut passed, mut failed, mut ignored) = (0, 0u64, 0u64, 0u64);
+    let CargoTestCounts {
+        runs,
+        passed,
+        failed,
+        ignored,
+    } = cargo_test_counts(text);
+    (runs > 0).then(|| {
+        format!(
+            "{passed} passed, {failed} failed, {ignored} ignored or skipped \
+             (from {runs} cargo test summary lines in the reply)"
+        )
+    })
+}
+
+#[derive(Default)]
+struct CargoTestCounts {
+    runs: usize,
+    passed: u64,
+    failed: u64,
+    ignored: u64,
+}
+
+fn cargo_test_counts(text: &str) -> CargoTestCounts {
+    let mut totals = CargoTestCounts::default();
     for line in text.lines() {
         let Some((_, summary)) = line.split_once("test result: ") else {
             continue;
@@ -2538,18 +2607,15 @@ pub(crate) fn test_counts(text: &str) -> Option<String> {
             }
         }
         if let (Some(p), Some(f)) = (counts.get("passed"), counts.get("failed")) {
-            runs += 1;
-            passed += p;
-            failed += f;
-            ignored += counts.get("ignored").copied().unwrap_or_default();
+            totals.runs += 1;
+            totals.passed = totals.passed.saturating_add(*p);
+            totals.failed = totals.failed.saturating_add(*f);
+            totals.ignored = totals
+                .ignored
+                .saturating_add(counts.get("ignored").copied().unwrap_or_default());
         }
     }
-    (runs > 0).then(|| {
-        format!(
-            "{passed} passed, {failed} failed, {ignored} ignored or skipped \
-             (from {runs} cargo test summary lines in the reply)"
-        )
-    })
+    totals
 }
 
 /// One line saying whether an overrun counted as an estimating mistake or as an error.
@@ -3361,6 +3427,74 @@ mod tests {
         let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
         job.chair = Some(chair);
         jobs.save(&job)
+    }
+
+    #[test]
+    fn automatic_lessons_record_stops_and_merge_test_outcomes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for id in ["timeout", "quota", "retried", "conflict", "unverified"] {
+            seated(&jobs, id, 1)?;
+        }
+        let timeout = crate::adapter::CallTimeout::Hard(Duration::from_secs(10)).into();
+        jobs.finish("timeout", Err(&timeout))?;
+        let quota = crate::share_watch::ShareReached("fixture cap".into()).into();
+        jobs.finish("quota", Err(&quota))?;
+
+        let red = "test result: FAILED. 1 passed; 1 failed; 0 ignored";
+        for (id, outcome, landed) in [
+            (
+                "retried",
+                json!({
+                    "state": "accepted", "passed_on_retry": true,
+                    "tests": [{"folder": ".", "command": "cargo test", "state": "passed_on_retry",
+                               "exit": 0, "retried": true}],
+                }),
+                true,
+            ),
+            (
+                "conflict",
+                json!({"state": "conflict", "conflicts": ["src/lib.rs"]}),
+                false,
+            ),
+            ("unverified", json!({"state": "accepted_unverified"}), true),
+        ] {
+            jobs.save_reply(id, red)?;
+            jobs.enter_merge(id)?;
+            jobs.record_merge(id, outcome)?;
+            jobs.finish_merge(id, landed, None)?;
+            jobs.finish_merge(id, landed, None)?;
+        }
+        let review = lessons::review(room.path(), "codex", "")?;
+        let facts: BTreeMap<_, _> = review
+            .groups
+            .iter()
+            .map(|group| {
+                assert_eq!(group.occurrences, 1);
+                let entry = &group.entries[0];
+                assert!(entry.automatic);
+                (
+                    entry.text.as_str(),
+                    entry.job.as_ref().unwrap().job.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            facts,
+            BTreeMap::from([
+                ("Agent stopped at the timeout.", "timeout"),
+                ("Agent stopped for quota.", "quota"),
+                ("Merge queue tests passed on retry.", "retried"),
+                (
+                    "Agent reported failing tests, but the merge queue tests passed.",
+                    "retried"
+                ),
+                ("Merge queue found a conflict.", "conflict"),
+            ])
+        );
+        Ok(())
     }
 
     #[test]

@@ -1,0 +1,37 @@
+{
+  "id": "hm4bh",
+  "chair": 2,
+  "agent": "codex-senior",
+  "account": "codex",
+  "config_dir": "/home/mat/lab/sala/crates/roomia-cli/.tmpeyeIKI/.codex",
+  "role": "senior",
+  "model": null,
+  "effort": null,
+  "timeout_seconds": 600.0,
+  "hard_timeout_seconds": 3600.0,
+  "background": true,
+  "task": "summarize source files",
+  "started": "2026-12-04T06:30:28.578299294Z",
+  "finished": "2026-12-04T06:30:28.597366834Z",
+  "status": "failed",
+  "pid": 1685,
+  "session": "cap-warning",
+  "session_at": "2026-12-04T06:30:28.595924372Z",
+  "changes": "jobs/hm4bh.json",
+  "error": "No such file or directory (os error 2)",
+  "birth": 6005257,
+  "handoff": false,
+  "quota_attempts": [
+    {
+      "agent": "codex-senior",
+      "account": "codex",
+      "config_dir": "/home/mat/lab/sala/crates/roomia-cli/.tmpeyeIKI/.codex",
+      "model": null,
+      "effort": null,
+      "started": "2026-12-04T06:30:28.579512597Z",
+      "finished": "2026-12-04T06:30:28.591727331Z",
+      "before": null,
+      "after": null
+    }
+  ]
+}

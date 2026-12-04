@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::room::CostEntry;
+use serde::{Deserialize, Serialize};
+
+use crate::{adapter::Usage, room::CostEntry};
 
 /// Earlier jobs of the agent the comparison looks at, newest first.
 const HISTORY: usize = 30;
@@ -30,6 +32,30 @@ pub(crate) struct Comparison {
     cost: JobCost,
     history: usize,
     median: (f64, f64, f64),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MedianComparison {
+    pub earlier_jobs: usize,
+    pub input_ratio: Option<f64>,
+    pub output_ratio: Option<f64>,
+    pub time_ratio: Option<f64>,
+}
+
+impl MedianComparison {
+    pub(crate) fn outliers(&self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.input_ratio, "Input tokens far from the room median."),
+            (self.output_ratio, "Output tokens far from the room median."),
+            (self.time_ratio, "Adapter time far from the room median."),
+        ]
+        .into_iter()
+        .filter_map(|(ratio, text)| {
+            ratio
+                .is_some_and(|ratio| ratio <= 0.5 || ratio >= 2.0)
+                .then_some(text)
+        })
+    }
 }
 
 /// Compare the last logged agent's costs for this job to that agent's earlier jobs.
@@ -124,31 +150,24 @@ impl Comparison {
         line
     }
 
-    pub(crate) fn lesson(&self) -> String {
-        let mut line = lesson_usage(self.cost.input, self.cost.cached, self.cost.output);
-        if self.history == 0 {
-            line.push_str(", no earlier median");
-        } else {
-            let (input, output, seconds) = self.median;
-            line.push_str(&format!(
-                ", vs median (n={}) {} input / {} output / {} adapter time",
-                self.history,
-                ratio(self.cost.input as f64, input),
-                ratio(self.cost.output as f64, output),
-                ratio(self.cost.seconds, seconds),
-            ));
+    pub(crate) fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.cost.input,
+            cached_tokens: self.cost.cached,
+            output_tokens: self.cost.output,
         }
-        line
     }
-}
 
-pub(crate) fn lesson_usage(input: u64, cached: u64, output: u64) -> String {
-    let share = if input == 0 {
-        "n/a".into()
-    } else {
-        format!("{:.0}%", cached as f64 / input as f64 * 100.0)
-    };
-    format!("{input} input ({share} cached), {output} output")
+    pub(crate) fn median_ratios(&self) -> Option<MedianComparison> {
+        let (input, output, seconds) = self.median;
+        let compare = |value: f64, median| (median > 0.0).then(|| value / median);
+        (self.history > 0).then(|| MedianComparison {
+            earlier_jobs: self.history,
+            input_ratio: compare(self.cost.input as f64, input),
+            output_ratio: compare(self.cost.output as f64, output),
+            time_ratio: compare(self.cost.seconds, seconds),
+        })
+    }
 }
 
 pub(crate) fn tokens(count: u64) -> String {
@@ -209,11 +228,13 @@ mod tests {
         let comparison = compare(&costs, "d").unwrap();
         let line = comparison.summary();
         assert_eq!(comparison.agent, "claude3");
-        assert!(
-            comparison
-                .lesson()
-                .contains("600000 input (50% cached), 6000 output")
-        );
+        assert_eq!(comparison.usage().input_tokens, 600_000);
+        assert_eq!(comparison.usage().cached_tokens, 300_000);
+        assert_eq!(comparison.usage().output_tokens, 6_000);
+        let median = comparison.median_ratios().unwrap();
+        assert_eq!(median.input_ratio, Some(3.0));
+        assert_eq!(median.output_ratio, Some(2.0));
+        assert_eq!(median.outliers().count(), 3);
         assert!(
             line.starts_with("Cost: 600k input (300k cached), 6k output, 6m 10s."),
             "{line}"

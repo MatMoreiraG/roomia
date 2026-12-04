@@ -30,14 +30,14 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    agent_roles, briefing, calls, can_delegate, handoff, human_command, instances, manual,
-    open_command, route_task, shell_quote,
+    agent_roles, briefing, calls, can_delegate, handoff, human_command, instances, lesson_log,
+    manual, open_command, route_task, shell_quote,
 };
 
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Use agent_lesson for judgments beyond recorded facts.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -267,7 +267,12 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             } else {
                 connection.reminder(room)
             };
-            let (text, is_error) = reply_text(reply, reminder, Jobs::new(room).owed());
+            let (text, is_error) = reply_text(
+                reply,
+                reminder,
+                Jobs::new(room).owed(),
+                lesson_log::notices(room.path()),
+            );
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
         }
         _ => return write(Some(rpc_error(id, -32601, "Method not found"))),
@@ -312,6 +317,7 @@ fn reply_text(
     reply: Result<Value>,
     reminder: Option<String>,
     owed: Option<String>,
+    lesson_notices: Vec<String>,
 ) -> (String, bool) {
     let (mut text, is_error) = match reply {
         Ok(Value::Object(mut object)) => {
@@ -320,6 +326,9 @@ fn reply_text(
             }
             if let Some(line) = owed {
                 object.insert("owed".into(), line.into());
+            }
+            if !lesson_notices.is_empty() {
+                object.insert("lesson_notices".into(), json!(lesson_notices));
             }
             return (Value::Object(object).to_string(), false);
         }
@@ -332,6 +341,10 @@ fn reply_text(
     }
     if let Some(line) = owed {
         text.push_str(&format!("\nowed: {line}"));
+    }
+    for notice in lesson_notices {
+        text.push('\n');
+        text.push_str(&notice);
     }
     (text, is_error)
 }
@@ -512,9 +525,15 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "agent_lesson",
-            "Add your judgment about an agent in one line, such as its fit for a task. It shows alongside automatically measured lessons on the manual card.",
-            json!({"agent": agent, "lesson": string}),
+            "Add one sentence about an agent's fit or quality to this room's lesson log. Job measurements are filled in from the latest completed job or a selected job.",
+            json!({"agent": agent, "lesson": string, "job": {"type": "string", "description": "Job ID or prefix."}}),
             &["agent", "lesson"],
+        ),
+        tool(
+            "agent_lesson_review",
+            "List an agent's lessons by recurrence alongside its current card. Archive and reset the log if it is over the room's line limit.",
+            json!({"agent": agent}),
+            &["agent"],
         ),
         tool(
             "backlog_approve",
@@ -1043,7 +1062,16 @@ fn call_tool(
             }
             Ok(value)
         }
-        "agent_lesson" => manual::add_lesson(room, string("agent")?, string("lesson")?),
+        "agent_lesson" => lesson_log::add(
+            room,
+            string("agent")?,
+            string("lesson")?,
+            args.get("job").map(|_| string("job")).transpose()?,
+        ),
+        "agent_lesson_review" => Ok(serde_json::to_value(lesson_log::review(
+            room,
+            string("agent")?,
+        )?)?),
         "agent_manual" => manual::read(
             room,
             args.get("agent").map(|_| string("agent")).transpose()?,
@@ -1341,18 +1369,23 @@ mod tests {
     #[test]
     fn the_posture_reminder_is_a_field_on_objects_and_a_last_line_elsewhere() {
         let line = || Some("Posture now conserve, was balanced (5h 85% used): x.".to_owned());
-        let (text, error) = reply_text(Ok(json!({"id": "a"})), line(), None);
+        let (text, error) = reply_text(Ok(json!({"id": "a"})), line(), None, Vec::new());
         assert!(!error);
         assert_eq!(
             serde_json::from_str::<Value>(&text).unwrap()["posture"],
             line().unwrap()
         );
-        let (text, _) = reply_text(Ok("table".into()), line(), None);
+        let (text, _) = reply_text(Ok("table".into()), line(), None, Vec::new());
         assert_eq!(text, format!("table\n\n{}", line().unwrap()));
-        let (text, error) = reply_text(Err(anyhow::anyhow!("quota reached")), line(), None);
+        let (text, error) = reply_text(
+            Err(anyhow::anyhow!("quota reached")),
+            line(),
+            None,
+            Vec::new(),
+        );
         assert!(error && text.starts_with("quota reached\n\nPosture now conserve"));
         assert_eq!(
-            reply_text(Ok("table".into()), None, None),
+            reply_text(Ok("table".into()), None, None, Vec::new()),
             ("table".into(), false)
         );
     }

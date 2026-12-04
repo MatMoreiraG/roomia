@@ -1,0 +1,3 @@
+#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"cap-warning"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
