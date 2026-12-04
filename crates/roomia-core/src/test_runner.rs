@@ -1,21 +1,27 @@
 //! Test selection and execution for the merge queue.
 //!
-//! The functions here take plain paths and commands. They do not know about `Room`, the room
-//! configuration, or the merge queue types, so the queue can call them directly and unit tests
-//! can build small fixture trees.
+//! Selection and execution take paths and commands. [`detect_config`] turns detected commands
+//! into room configuration.
 //!
 //! Sandbox wiring is intentionally left to the caller for now: [`RunOpts::sandboxed`] records
 //! whether the caller wrapped the command in `platform::sandbox` before calling [`run`].
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
+    fs::{self, File},
+    io,
     path::{Component, Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
-use crate::adapter::{CallTimeout, spawn};
+use anyhow::{Context, Result, ensure};
+use toml_edit::{DocumentMut, Item, Table, TableLike, value};
+
+use crate::{
+    adapter::{CallTimeout, spawn_checked},
+    room::{Room, atomic_write},
+};
 
 /// One command to run in a folder relative to the checkout (or an absolute folder).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,6 +214,62 @@ pub fn detect(workspace: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
+/// Renders the detected commands and optionally adds them to `room.toml`.
+pub fn detect_config(room: &Room, write: bool) -> Result<String> {
+    let detected = detect(&room.workspace());
+    let mut proposal = DocumentMut::new();
+    proposal["tests"] = Item::Table(Table::new());
+    add_detected(&mut proposal, &detected)?;
+    if write && !detected.is_empty() {
+        let lock = File::open(room.path())?;
+        lock.lock()?;
+        let path = room.path().join("room.toml");
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let mut config = original
+            .parse::<DocumentMut>()
+            .context("invalid room.toml")?;
+        add_detected(&mut config, &detected)?;
+        let updated = config.to_string();
+        if updated != original {
+            atomic_write(&path, updated.as_bytes())?;
+        }
+    }
+    Ok(proposal.to_string())
+}
+
+fn add_detected(config: &mut DocumentMut, detected: &[(PathBuf, String)]) -> Result<()> {
+    let tests = config
+        .entry("tests")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("tests must be a table")?;
+    for (folder, command) in detected {
+        if folder.as_os_str().is_empty() {
+            add_suggestion(tests, "command", command);
+        } else {
+            let key = folder.to_str().context("test folder must be UTF-8")?;
+            let folders = tests
+                .entry("folders")
+                .or_insert(Item::Table(Table::new()))
+                .as_table_like_mut()
+                .context("tests.folders must be a table")?;
+            add_suggestion(folders, key, command);
+        }
+    }
+    Ok(())
+}
+
+fn add_suggestion(table: &mut dyn TableLike, key: &str, command: &str) {
+    let entry = table.entry(key).or_insert_with(|| value(command));
+    if entry.as_str().is_some_and(|cmd| cmd.trim().is_empty()) {
+        *entry = value(command);
+    }
+}
+
 fn walk(workspace: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, String)>) {
     if let Some(command) = marker_command(dir) {
         let folder = dir.strip_prefix(workspace).unwrap_or(dir).to_path_buf();
@@ -306,13 +368,23 @@ fn makefile_has_test(text: &str) -> bool {
 /// gives [`TestState::PassedOnRetry`]. A timeout is never retried. No commands gives
 /// [`TestState::Unverified`].
 pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
+    run_cancellable(checkout, cmds, opts, || false)
+}
+
+pub(crate) fn run_cancellable(
+    checkout: &Path,
+    cmds: &[TestCmd],
+    opts: &RunOpts,
+    cancelled: impl Fn() -> bool,
+) -> TestOutcome {
     if cmds.is_empty() {
         return TestOutcome::unverified("no test command configured or detected");
     }
 
     let commands: Vec<TestCommandOutcome> = cmds
         .iter()
-        .map(|cmd| run_one(checkout, cmd, opts))
+        .take_while(|_| !cancelled())
+        .map(|cmd| run_one(checkout, cmd, opts, &cancelled))
         .collect();
 
     let state = if commands.iter().any(|cmd| cmd.state == TestState::TimedOut) {
@@ -354,7 +426,12 @@ pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
     }
 }
 
-fn run_one(checkout: &Path, cmd: &TestCmd, opts: &RunOpts) -> TestCommandOutcome {
+fn run_one(
+    checkout: &Path,
+    cmd: &TestCmd,
+    opts: &RunOpts,
+    cancelled: &impl Fn() -> bool,
+) -> TestCommandOutcome {
     let folder = if cmd.folder.is_absolute() {
         cmd.folder.clone()
     } else {
@@ -362,11 +439,11 @@ fn run_one(checkout: &Path, cmd: &TestCmd, opts: &RunOpts) -> TestCommandOutcome
     };
     let cargo = is_cargo_test(&cmd.command);
 
-    let mut execution = execute(&folder, &cmd.command, opts);
+    let mut execution = execute(&folder, &cmd.command, opts, cancelled);
     let mut retried = false;
-    if !execution.success && !execution.timed_out && opts.retry_failed {
+    if !execution.success && !execution.timed_out && opts.retry_failed && !cancelled() {
         retried = true;
-        execution = execute(&folder, &cmd.command, opts);
+        execution = execute(&folder, &cmd.command, opts, cancelled);
     }
 
     let state = if execution.timed_out {
@@ -411,7 +488,7 @@ struct Execution {
     failures: Option<String>,
 }
 
-fn execute(dir: &Path, script: &str, opts: &RunOpts) -> Execution {
+fn execute(dir: &Path, script: &str, opts: &RunOpts, cancelled: &impl Fn() -> bool) -> Execution {
     let mut command = Command::new("/bin/sh");
     // Merge streams before executing so the output tail keeps its original order.
     command
@@ -423,19 +500,27 @@ fn execute(dir: &Path, script: &str, opts: &RunOpts) -> Execution {
     let limit = opts.tail_lines;
     let mut lines: VecDeque<String> = VecDeque::new();
     let mut failures: Option<String> = None;
-    let result = spawn(command, opts.timeout, |line| {
-        let text = String::from_utf8_lossy(line).into_owned();
-        if limit > 0 {
-            if lines.len() == limit {
-                lines.pop_front();
+    let result = spawn_checked(
+        command,
+        opts.timeout,
+        |line| {
+            let text = String::from_utf8_lossy(line).into_owned();
+            if limit > 0 {
+                if lines.len() == limit {
+                    lines.pop_front();
+                }
+                lines.push_back(text.clone());
             }
-            lines.push_back(text.clone());
-        }
-        if failures.is_some() || text.trim_start().starts_with("failures:") {
-            failures.get_or_insert_with(String::new).push_str(&text);
-        }
-        Ok(())
-    });
+            if failures.is_some() || text.trim_start().starts_with("failures:") {
+                failures.get_or_insert_with(String::new).push_str(&text);
+            }
+            Ok(())
+        },
+        || {
+            ensure!(!cancelled(), "merge cancelled");
+            Ok(())
+        },
+    );
 
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => (

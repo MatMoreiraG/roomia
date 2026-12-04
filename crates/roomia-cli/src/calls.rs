@@ -7,10 +7,12 @@ use roomia_core::{
     adapters::opencode::{FreeLimit, limit_first},
     call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs},
+    merge_queue,
     quota::{Budgets, LimitReached},
     roles,
     room::Room,
     route::{Settings, Tier, infer_tier},
+    workspace::{self, LeftoverState},
 };
 use serde_json::{Value, json};
 
@@ -659,6 +661,45 @@ fn append_warning(result: &mut Value, warning: String) {
         None => warning,
     }
     .into();
+}
+
+pub fn worktrees(room: &Room, clean: bool) -> Result<()> {
+    let leftovers = workspace::list_leftovers(room)?;
+    if leftovers.is_empty() {
+        println!("No leftover worktrees.");
+    }
+    for leftover in leftovers {
+        let state = match &leftover.state {
+            LeftoverState::Merged => "merged",
+            LeftoverState::Unsaved => "unsaved",
+            LeftoverState::Unmerged => "unmerged",
+            LeftoverState::Unreadable(_) => "unreadable",
+            LeftoverState::PinOnly => "pin only",
+        };
+        let orphan = if leftover.job_record {
+            ""
+        } else {
+            ", orphaned"
+        };
+        let path = leftover.path.display();
+        let id = &leftover.id;
+        println!("{state}{orphan}  {id}  {path}");
+        if let LeftoverState::Unreadable(reason) = &leftover.state {
+            println!("  {reason}");
+        }
+        if clean && leftover.clean(room)? {
+            println!("  removed {path}");
+        }
+    }
+    Ok(())
+}
+
+pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending) = jobs.begin_merge_retry(room, id)?;
+    let outcome = merge_queue::process(room, &jobs, &id, pending);
+    jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    Ok(json!({"id": id, "merge": outcome}))
 }
 
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
