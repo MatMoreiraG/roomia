@@ -2,10 +2,12 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     env,
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::Read,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{self, Child, Command, ExitStatus, Stdio},
     str::FromStr,
     sync::mpsc,
     thread,
@@ -24,6 +26,7 @@ use crate::{
         RoomPolicy, SessionOptions,
     },
     jobs::{self, Jobs},
+    merge_queue::{self, MergeOutcome, PendingMerge},
     platform::{self, HomeMounts, SandboxHome, SandboxPolicy},
     quota::{self, Budgets, Quota},
     roles::{self, Audit, Resolved},
@@ -31,6 +34,9 @@ use crate::{
     route::Settings,
     workspace::{self, Access, Workspace, Worktree},
 };
+
+// Keep the legacy worktree wrapper available in normal builds until it is retired.
+const _: fn(&Worktree, &Room, &str) -> Result<Option<String>> = Worktree::finish;
 
 pub trait Adapter {
     fn name(&self) -> &str;
@@ -93,12 +99,41 @@ pub struct Turn {
     pub seconds: f64,
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
-    pub(crate) warning: Option<String>,
+    pub(crate) warning: Option<TurnReport>,
     pub(crate) worktree_merge_blocked: bool,
     pub(crate) cost_note: Option<String>,
 }
 
+/// The warning stays displayable for the worker while the turn carries a structured outcome.
+#[derive(Debug, Default)]
+pub(crate) struct TurnReport {
+    warning: Option<String>,
+    merge: Option<Value>,
+}
+
+impl std::fmt::Display for TurnReport {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.warning.as_deref().unwrap_or_default())
+    }
+}
+
+pub(crate) fn merge_warning(outcome: &MergeOutcome) -> Option<String> {
+    if outcome.state.landed() {
+        return outcome.warning.clone();
+    }
+    let reason = outcome.reason.as_deref().unwrap_or("merge blocked");
+    let warning = format!("Automatic merge blocked: {reason}");
+    Some(match &outcome.recovery {
+        Some(recovery) => format!("{warning}\n{recovery}"),
+        None => warning,
+    })
+}
+
 impl Turn {
+    pub fn merge(&self) -> Option<&Value> {
+        self.warning.as_ref()?.merge.as_ref()
+    }
+
     pub fn result(&self, agent: &str, config: &Config) -> Value {
         let mut result = json!({
             "agent": config.agent(agent),
@@ -119,8 +154,15 @@ impl Turn {
             result.extend(metrics);
         }
         // One field only: a `warnings` copy of the same text doubled large results.
-        if let Some(warning) = &self.warning {
+        if let Some(warning) = self
+            .warning
+            .as_ref()
+            .and_then(|report| report.warning.as_ref())
+        {
             result["warning"] = warning.as_str().into();
+        }
+        if let Some(merge) = self.merge() {
+            result["merge"] = merge.clone();
         }
         if self.worktree_merge_blocked {
             result["worktree_merge_blocked"] = true.into();
@@ -474,6 +516,136 @@ fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> 
     Ok(())
 }
 
+/// Checks the input checkout before creating a private clone. Setup errors after these
+/// checks still fail the call, since they are not a reason to switch to the shared checkout.
+fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
+    let project = room.workspace().canonicalize()?;
+    let git = |args: &[&str]| -> Result<_> {
+        #[cfg(test)]
+        let mut command = crate::test_git(&project);
+        #[cfg(not(test))]
+        let mut command = Command::new("git");
+        command
+            .current_dir(&project)
+            .stdin(Stdio::null())
+            .env("LC_ALL", "C")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args(["-c", "core.fsmonitor=false"]);
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_NAMESPACE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            command.env_remove(key);
+        }
+        command.args(args).output().context("could not run git")
+    };
+    let checked = |output: process::Output, operation: &str| -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            output.status.success(),
+            "git {operation} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(output.stdout)
+    };
+    let root = git(&["rev-parse", "--show-toplevel"])?;
+    let error = String::from_utf8_lossy(&root.stderr);
+    if !root.status.success()
+        && (error.contains("not a git repository") || error.contains("must be run in a work tree"))
+    {
+        return Ok(Some("workspace is not a Git checkout root"));
+    }
+    let root = checked(root, "rev-parse --show-toplevel")?;
+    if Path::new(std::str::from_utf8(&root)?.trim_end_matches('\n')).canonicalize()? != project {
+        return Ok(Some("workspace is not a Git checkout root"));
+    }
+    let branch = git(&["symbolic-ref", "--quiet", "HEAD"])?;
+    if branch.status.code() == Some(1) {
+        return Ok(Some(
+            "HEAD is detached; worktree mode needs a checked-out branch",
+        ));
+    }
+    checked(branch, "symbolic-ref HEAD")?;
+    let head = git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])?;
+    if head.status.code() == Some(1) {
+        return Ok(Some("the checked-out branch has no commit"));
+    }
+    let head = checked(head, "rev-parse HEAD")?;
+    let head = std::str::from_utf8(&head)?.trim_end_matches('\n');
+
+    let entries = checked(
+        git(&["ls-tree", "-r", "-z", "--full-tree", head])?,
+        "ls-tree",
+    )?;
+    let room_relative = room
+        .path()
+        .strip_prefix(&project)
+        .ok()
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(relative) = room_relative {
+        let relative = relative
+            .to_str()
+            .context("room path must be UTF-8 for worktree mode")?;
+        let staged = checked(
+            git(&["--literal-pathspecs", "ls-files", "-z", "--", relative])?,
+            "ls-files",
+        )?;
+        if !staged.is_empty() {
+            return Ok(Some("the room directory is tracked in Git"));
+        }
+    }
+    for entry in entries.split(|byte| *byte == 0) {
+        let Some(tab) = entry.iter().position(|byte| *byte == b'\t') else {
+            continue;
+        };
+        let path = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+        if room_relative.is_some_and(|relative| path.starts_with(relative)) {
+            return Ok(Some("the room directory is tracked in Git"));
+        }
+        if entry.starts_with(b"160000 ")
+            || path.file_name().is_some_and(|name| name == ".gitmodules")
+        {
+            return Ok(Some("the Git checkout uses submodules"));
+        }
+    }
+    if project.join(".gitmodules").try_exists()? {
+        return Ok(Some("the Git checkout uses submodules"));
+    }
+
+    let lfs = git(&[
+        "grep",
+        "--quiet",
+        "--no-textconv",
+        "-E",
+        "-e",
+        r"^[[:space:]]*[^#[:space:]][^[:space:]]*[[:space:]]+([^[:space:]]+[[:space:]]+)*filter=lfs([[:space:]]|$)",
+        head,
+        "--",
+        ":(glob)**/.gitattributes",
+    ])?;
+    if lfs.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked(lfs, "grep for Git LFS attributes")?;
+    Ok(Some("the Git checkout uses Git LFS"))
+}
+
+#[derive(Debug)]
+pub(crate) struct WorktreeSealFailed;
+
+impl std::fmt::Display for WorktreeSealFailed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("could not seal the job worktree")
+    }
+}
+
 pub(crate) fn call(
     adapter: &str,
     room: &Room,
@@ -483,11 +655,27 @@ pub(crate) fn call(
 ) -> Result<Turn> {
     let mut worktree = None;
     let result = run_call(adapter, room, config, prompt, run, &mut worktree);
-    if let Some(worktree) = worktree {
-        result.with_context(|| worktree.recovery())
-    } else {
-        result
+    let (mut turn, head) = match &worktree {
+        Some(worktree) => result.with_context(|| worktree.recovery())?,
+        None => result?,
+    };
+    if let Some((worktree, head)) = worktree.zip(head) {
+        let jobs = Jobs::new(room);
+        let id = worktree.id().to_owned();
+        if jobs::cancellable() {
+            jobs::check_cancelled().with_context(|| worktree.recovery())?;
+        }
+        jobs.enter_merge(&id).with_context(|| worktree.recovery())?;
+        let outcome = merge_queue::process(room, &jobs, &id, PendingMerge::new(worktree, head));
+        let landed = outcome.state.landed();
+        turn.worktree_merge_blocked = !landed;
+        turn.warning = Some(TurnReport {
+            warning: merge_warning(&outcome),
+            merge: Some(outcome.to_value()),
+        });
+        jobs.finish_merge(&id, landed, outcome.reason)?;
     }
+    Ok(turn)
 }
 
 fn run_call(
@@ -497,7 +685,7 @@ fn run_call(
     prompt: &str,
     run: impl FnOnce(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
     worktree: &mut Option<Worktree>,
-) -> Result<Turn> {
+) -> Result<(Turn, Option<String>)> {
     let jobs = Jobs::new(room);
     let routing = room.ensure_routing_config()?;
     let paths = [room.path().join("room.toml"), routing];
@@ -531,13 +719,15 @@ fn run_call(
     }
     config.apply_role(&role.name, &role.capabilities)?;
     let Some(job) = jobs::current_id() else {
-        return jobs.run_sync(
-            adapter,
-            &config,
-            prompt,
-            |_| call(adapter, room, &config, prompt, run),
-            |turn| turn.result(adapter, &config),
-        );
+        return jobs
+            .run_sync(
+                adapter,
+                &config,
+                prompt,
+                |_| call(adapter, room, &config, prompt, run),
+                |turn| turn.result(adapter, &config),
+            )
+            .map(|turn| (turn, None));
     };
     jobs.attempt(&job, adapter, &config)?;
     let open_lock = |name: String| {
@@ -572,10 +762,36 @@ fn run_call(
     let capabilities = &role.capabilities;
     // Adapters enforce the resolved scope. Even deliverables-only roles can write to
     // workspace/deliverables, which other writers can also edit.
-    let writes_workspace = capabilities.scope() != roles::EditScope::ReadOnly
-        || capabilities.can.contains(&roles::Action::Commit);
-    let isolate = writes_workspace && config.worktree.unwrap_or(policy.worktrees);
-    let workspace = (writes_workspace && !isolate)
+    let scope = capabilities.scope();
+    let can_commit = capabilities.can.contains(&roles::Action::Commit);
+    let writes_workspace = scope != roles::EditScope::ReadOnly || can_commit;
+    let mut fallback_warning = None;
+    if scope != roles::EditScope::Deliverables
+        && writes_workspace
+        && config.worktree.unwrap_or(policy.worktrees)
+    {
+        jobs::update_cli(|cli| *cli = Default::default());
+        let unavailable = match worktree_unavailable(room)? {
+            Some(reason) => Some(reason),
+            None => match Worktree::create(room, &job) {
+                Ok(created) => {
+                    *worktree = Some(created);
+                    None
+                }
+                // The leader can change the checkout between checking it and creating the worktree.
+                Err(error) => match worktree_unavailable(room)? {
+                    Some(reason) => Some(reason),
+                    None => return Err(error),
+                },
+            },
+        };
+        fallback_warning = unavailable
+            .map(|reason| format!("worktree unavailable: {reason}; used the shared checkout"));
+    }
+    if let Some(worktree) = &worktree {
+        jobs.record_workspace_warning(&job, Some(worktree.recovery()))?;
+    }
+    let workspace = (writes_workspace && worktree.is_none())
         .then(|| {
             let access = settings.role_access(agent, &policy, &role_policy, &role);
             Workspace::lock_for_job(room, access, &jobs, &job)
@@ -685,13 +901,8 @@ fn run_call(
     let mut note = (adapter == "opencode" && config.effort.is_some() && config.model.is_none())
         .then(|| "Effort ignored: OpenCode needs a model to select a variant.".to_owned());
     let mut session = SessionRun::default();
-    if isolate {
-        jobs::update_cli(|cli| *cli = Default::default());
-        *worktree = Some(Worktree::create(room, &job)?);
-    }
     let worktree = worktree.as_ref();
     let isolated_room = if let Some(worktree) = worktree {
-        jobs.record_workspace_warning(&job, Some(worktree.recovery()))?;
         role.protection.use_worktree(worktree);
         Some(room.in_worktree(&worktree.path))
     } else {
@@ -704,7 +915,7 @@ fn run_call(
         config.prompt,
         policy.notes_path.as_deref(),
     )?;
-    if isolate {
+    if worktree.is_some() {
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call.");
     }
     if options.max_context > 0
@@ -818,11 +1029,23 @@ fn run_call(
         call.finish()
     } else {
         Ok(workspace::Report::read_only())
-    };
+    }
+    .map(|mut report| {
+        if let Some(fallback) = fallback_warning {
+            report.warning = Some(match report.warning {
+                Some(warning) => format!("{fallback}\n{warning}"),
+                None => fallback,
+            });
+        }
+        report
+    });
     if let Ok(turn) = &mut result {
         jobs.save_reply(&job, &turn.text)?;
         if let Ok(report) = &report {
-            turn.warning.clone_from(&report.warning);
+            turn.warning = report.warning.clone().map(|warning| TurnReport {
+                warning: Some(warning),
+                merge: None,
+            });
         }
         if let Some(cost_note) = &turn.cost_note {
             note = Some(match note.take() {
@@ -974,17 +1197,10 @@ fn run_call(
     }
     jobs::take_log_error()?;
     if let Some(worktree) = worktree {
-        if let Ok(turn) = &mut result {
-            turn.warning = match worktree.finish(room, &job) {
-                Ok(warning) => warning,
-                Err(error) => {
-                    turn.worktree_merge_blocked = true;
-                    Some(error.to_string())
-                }
-            };
-            jobs.record_workspace_warning(&job, turn.warning.clone())?;
-        }
-        return result;
+        let turn = result?;
+        let head = worktree.seal(&job).context(WorktreeSealFailed)?;
+        jobs.save_merge_result(&job, turn.result(adapter, &config))?;
+        return Ok((turn, Some(head)));
     }
     if let Err(error) = &result {
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
@@ -1002,7 +1218,7 @@ fn run_call(
                 && !error.is::<crate::share_watch::ShareReached>();
         });
     }
-    result
+    result.map(|turn| (turn, None))
 }
 
 pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
@@ -1517,9 +1733,13 @@ mod tests {
     #[test]
     fn a_result_carries_its_warning_in_one_field_only() -> Result<()> {
         let mut turn = turn(Some("s"), Some("reply"), Usage::default())?;
-        turn.warning = Some("Workspace changes between snapshots shared with chair 2".into());
+        let warning = "Workspace changes between snapshots shared with chair 2";
+        turn.warning = Some(TurnReport {
+            warning: Some(warning.into()),
+            merge: None,
+        });
         let result = turn.result("codex", &Config::default());
-        assert_eq!(result["warning"], turn.warning.unwrap().as_str());
+        assert_eq!(result["warning"], warning);
         assert!(result.get("warnings").is_none(), "{result}");
         Ok(())
     }
