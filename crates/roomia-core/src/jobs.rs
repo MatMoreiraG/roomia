@@ -414,9 +414,7 @@ impl JobSummary {
             (Status::Merging, Some(merging)) => merging,
             _ => self.finished.unwrap_or(now),
         };
-        (end - self.started)
-            .num_seconds()
-            .max(0)
+        (end - self.started).num_seconds().max(0)
     }
 
     /// Status line order: running, then queued (oldest first), then the most recently finished.
@@ -1329,7 +1327,10 @@ impl Jobs {
             job.status = Status::Failed;
             job.error = Some(format!("could not save job result: {error:#}"));
         } else if was_merging {
-            let merge_blocked = job.merge.as_ref().is_some_and(|merge| merge["state"] == "blocked");
+            let merge_blocked = job
+                .merge
+                .as_ref()
+                .is_some_and(|merge| merge["state"] == "blocked");
             if merge_blocked || (job.status == Status::Failed && job.violation.is_none()) {
                 job.status = Status::Blocked;
                 if job.error.is_none() {
@@ -3233,7 +3234,10 @@ mod tests {
         assert_eq!(bad.error.as_deref(), Some("tests failed"));
         assert!(!bad.status.pending());
 
-        jobs.record_merge("refused", json!({"state": "blocked", "reason": "conflict in a.rs"}))?;
+        jobs.record_merge(
+            "refused",
+            json!({"state": "blocked", "reason": "conflict in a.rs"}),
+        )?;
         jobs.finish("refused", Ok(json!({"text": "done"})))?;
         let refused = jobs.read("refused")?;
         assert_eq!(refused.status, Status::Blocked);

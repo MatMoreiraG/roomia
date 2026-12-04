@@ -1165,8 +1165,7 @@ fn main() -> Result<()> {
                 .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
             instances::refresh_quotas(path, &workspace, &settings, &selected)?;
             if refresh {
-                for line in
-                    instances::refresh_accounts(path, &settings, &selected, agent.is_some())
+                for line in instances::refresh_accounts(path, &settings, &selected, agent.is_some())
                 {
                     println!("{line}");
                 }
@@ -1196,7 +1195,11 @@ fn main() -> Result<()> {
                             display = format!("{} {display}", window.name);
                         }
                         if let Some(age) = window.short_age(now) {
-                            let stale = if window.display_stale(now) { ", stale" } else { "" };
+                            let stale = if window.display_stale(now) {
+                                ", stale"
+                            } else {
+                                ""
+                            };
                             display.push_str(&format!(" ({age}{stale})"));
                         }
                         if let Some(note) = window.note(&quota.agent, now) {

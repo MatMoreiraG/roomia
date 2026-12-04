@@ -210,7 +210,9 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         return Ok(json!({"agents": entries}));
     };
     if name == LEADER {
-        return Ok(json!({"agent": LEADER, "card": include_str!("../../roomia-core/agents/leader.md")}));
+        return Ok(
+            json!({"agent": LEADER, "card": include_str!("../../roomia-core/agents/leader.md")}),
+        );
     }
     let agent = valid_agent_name(name)
         .then(|| Instance::resolve(room, &settings, name).ok())
