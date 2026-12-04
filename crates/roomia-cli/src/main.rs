@@ -195,9 +195,15 @@ enum Action {
         id: String,
         #[arg(value_name = "CHAIR|ID", required_if_eq_any([("id", "cancel"), ("id", "wait")]))]
         target: Option<String>,
+        /// More jobs to wait for (wait only).
+        #[arg(value_name = "ID")]
+        more: Vec<String>,
         /// Limit how long to wait for a job.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
+        /// With several jobs: return when the first finishes, or when all have.
+        #[arg(long, value_enum, value_name = "first|all")]
+        until: Option<WaitUntil>,
     },
     #[command(hide = true)]
     JobRun {
@@ -280,6 +286,12 @@ enum TestsAction {
         #[arg(long)]
         write: bool,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum WaitUntil {
+    First,
+    All,
 }
 
 #[derive(Subcommand)]
@@ -1057,7 +1069,9 @@ fn run(
         Action::Job {
             id,
             target,
+            more,
             timeout,
+            until,
         } => {
             let room = Room::open(room_path)?;
             let jobs = Jobs::new(&room);
@@ -1065,18 +1079,28 @@ fn run(
                 timeout.is_none() || id == "wait",
                 "--timeout requires job wait"
             );
+            anyhow::ensure!(
+                (until.is_none() && more.is_empty()) || id == "wait",
+                "several job ids and --until require job wait"
+            );
             match id.as_str() {
                 "cancel" => println!(
                     "{}",
                     jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
                 ),
-                "wait" => println!(
-                    "{}",
-                    jobs.wait(
-                        target.as_deref().context("missing job id to wait for")?,
-                        timeout
-                    )?
-                ),
+                "wait" => {
+                    let first = target.as_deref().context("missing job id to wait for")?;
+                    if more.is_empty() {
+                        // One id keeps the plain result output.
+                        println!("{}", jobs.wait(first, timeout)?);
+                    } else {
+                        let ids: Vec<&str> = std::iter::once(first)
+                            .chain(more.iter().map(String::as_str))
+                            .collect();
+                        let all = until == Some(WaitUntil::All);
+                        println!("{}", jobs.wait_many(&ids, all, timeout)?);
+                    }
+                }
                 _ => {
                     anyhow::ensure!(target.is_none(), "unexpected second job id");
                     let mut status = jobs.status(Some(&id))?;
