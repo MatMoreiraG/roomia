@@ -28,6 +28,8 @@ const CARD_LINES: usize = 22;
 const CARD_LESSONS: usize = 8;
 /// The bundled card plus the notes; user and room notes share what the card leaves.
 const MAX_LINES: usize = 40;
+/// Pseudo agent name whose manual is the leader's own card; it is never callable.
+const LEADER: &str = "leader";
 const OWN_ACCOUNTS: &str =
     "Use accounts you own. Each instance with a separate login is for one of your own accounts.";
 const TEST_COUNTS: &str = "\"Tests pass\" is not a result: a sandbox can skip tests. Ask for passed, \
@@ -207,6 +209,9 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
             .collect::<Vec<_>>();
         return Ok(json!({"agents": entries}));
     };
+    if name == LEADER {
+        return Ok(json!({"agent": LEADER, "card": include_str!("../../roomia-core/agents/leader.md")}));
+    }
     let agent = valid_agent_name(name)
         .then(|| Instance::resolve(room, &settings, name).ok())
         .flatten();
