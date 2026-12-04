@@ -8,6 +8,7 @@ pub mod cost_summary;
 pub mod estimates;
 pub mod jobs;
 pub mod lessons;
+pub mod merge_queue;
 pub mod names;
 pub mod platform;
 pub mod posture;

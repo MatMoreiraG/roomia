@@ -1,0 +1,1641 @@
+//! The per-workspace merge queue (issue 72, job J4).
+//!
+//! A writing job that ran in its own worktree ends with a sealed job head. [`process`] appends it
+//! to a FIFO under `$STATE/roomia/workspaces/<workspace digest>.queue/`, waits until it is the head
+//! entry, tests the candidate merge commit in the integration checkout, and fast-forwards the room
+//! branch only when the tests passed and the branch has not moved since the candidate was built.
+//!
+//! Queue layout:
+//! - `seq`: the last sequence number handed out, changed only under `queue.lock`.
+//! - `queue.lock`: held briefly to append or remove an entry.
+//! - `turn.lock`: held by the one process that works on the head entry (its own, or a dead
+//!   holder's during recovery). Waiting processes poll it, so the wait can be cancelled.
+//! - `<seq>-<room digest>-<id>.json`: one [`Entry`] per job, ordered by the zero-padded sequence.
+//!   Its state is rewritten atomically before each step, so a later process can tell how far a
+//!   dead holder got.
+
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::{self, Command, Stdio},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
+    jobs::{self, Jobs},
+    room::{Room, atomic_write},
+    state::{self, UnlockOnDrop},
+    test_runner::{self, RunOpts, TestOutcome, TestState},
+    trust,
+    workspace::{self, Candidate, LandError, Worktree},
+};
+
+/// The excerpt sent to the leader never exceeds this many characters, whatever
+/// `[merge] excerpt_lines` says.
+pub const EXCERPT_CHARS: usize = 2000;
+/// Lines of output kept per test command for the merge log.
+const LOG_TAIL_LINES: usize = 5000;
+/// How often a waiting process looks at the queue again.
+const POLL: Duration = Duration::from_millis(50);
+/// A dead holder's entry is run again this many times before it is blocked.
+const MAX_RECOVERIES: u32 = 1;
+
+/// A sealed job worktree waiting to be merged: the worktree and the head `seal` returned.
+pub struct PendingMerge {
+    pub(crate) worktree: Worktree,
+    pub(crate) head: String,
+}
+
+impl PendingMerge {
+    #[allow(dead_code)] // The call path (J6) builds it after `Worktree::seal`; not wired yet.
+    pub(crate) fn new(worktree: Worktree, head: String) -> Self {
+        Self { worktree, head }
+    }
+
+    /// Reattaches to the worktree of job `id` and seals it again (crash recovery, and later
+    /// `roomia merge retry`). Sealing a sealed worktree only repeats the tamper checks.
+    pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
+        let worktree = Worktree::load(room, id)?;
+        let head = worktree.seal(id)?;
+        Ok(Self { worktree, head })
+    }
+}
+
+/// How a queued merge ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeState {
+    /// Tests passed (or nothing had to move) and the room branch holds the job's work.
+    Accepted,
+    /// Landed without running tests: no test command, or the workspace is not trusted.
+    AcceptedUnverified,
+    /// The job head does not merge cleanly with the room branch; the leader decides.
+    Conflict,
+    /// A test command failed or timed out; nothing landed.
+    TestsFailed,
+    /// Landing is not possible right now (dirty paths in the room checkout, branch switched,
+    /// a Git operation in progress, the branch kept moving). Nothing landed.
+    Parked,
+    /// The job was cancelled before landing; nothing landed.
+    Cancelled,
+    /// `on_conflict = "same_agent"` or `"resolver"`: not implemented until J10.
+    NotImplemented,
+    /// Anything else that stopped the merge (Git failure, rewritten room branch, lost worktree).
+    #[default]
+    Blocked,
+}
+
+impl MergeState {
+    /// The room branch holds the job's work.
+    pub fn landed(self) -> bool {
+        matches!(self, Self::Accepted | Self::AcceptedUnverified)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::AcceptedUnverified => "accepted_unverified",
+            Self::Conflict => "conflict",
+            Self::TestsFailed => "tests_failed",
+            Self::Parked => "parked",
+            Self::Cancelled => "cancelled",
+            Self::NotImplemented => "not_implemented",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+/// One test command as it ran on the candidate.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestSummary {
+    pub folder: PathBuf,
+    pub command: String,
+    /// passed, passed_on_retry, failed or timed_out.
+    pub state: String,
+    pub exit: Option<i32>,
+    pub retried: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<String>,
+}
+
+/// What the queue did with one job. `jobs.rs` stores it as an opaque JSON value
+/// (`Jobs::record_merge`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeOutcome {
+    pub state: MergeState,
+    /// One line for the leader: why the merge ended this way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The sealed job head.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// The candidate commit the tests ran on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tested: Option<String>,
+    /// The room branch before and after landing (equal when nothing had to move).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// Conflicting paths only; no conflict markers are written anywhere.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<String>,
+    pub tests: Vec<TestSummary>,
+    /// Cargo totals over every command, when cargo ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub counts: Option<String>,
+    /// A failing command passed on its retry (possible flaky or order-dependent test).
+    pub passed_on_retry: bool,
+    /// Always false until J4b wraps the commands in the platform sandbox.
+    pub sandboxed: bool,
+    /// How often the candidate was rebuilt and retested because the room branch moved.
+    pub retests: usize,
+    /// The failing output, at most `excerpt_lines` lines and [`EXCERPT_CHARS`] characters.
+    pub excerpt: String,
+    pub excerpt_truncated: bool,
+    /// The full merge log, `jobs/<id>.merge.log`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<PathBuf>,
+    /// Manual steps when the worktree was kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
+    /// Landed, but cleanup left something behind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    /// Another queue process finished this merge after the job's own process died.
+    pub recovered: bool,
+}
+
+impl MergeOutcome {
+    fn new(state: MergeState, reason: impl Into<String>) -> Self {
+        Self {
+            state,
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(
+            |error| serde_json::json!({"state": "blocked", "reason": format!("{error:#}")}),
+        )
+    }
+}
+
+/// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on
+/// the job (`Jobs::record_merge`). Never fails: every problem is an outcome, and an outcome
+/// that did not land keeps the worktree and carries its recovery text.
+///
+/// `room` must be the job's own room (not the isolated room of the worktree).
+pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> MergeOutcome {
+    let log = MergeLog::new(room, id);
+    let cancel = Cancel {
+        room: room.path(),
+        id,
+        own: true,
+    };
+    let outcome = queue_and_run(room, id, &pending, &log, &cancel);
+    finish(jobs, &log, &pending, &cancel, outcome, false)
+}
+
+fn queue_and_run(
+    room: &Room,
+    id: &str,
+    pending: &PendingMerge,
+    log: &MergeLog,
+    cancel: &Cancel<'_>,
+) -> Result<MergeOutcome> {
+    ensure!(valid_id(id), "invalid job id {id:?}");
+    let queue = Queue::open(room)?;
+    let pid = process::id();
+    let entry = Entry {
+        room: room.path().to_owned(),
+        id: id.into(),
+        pid,
+        birth: jobs::process_birth(pid),
+        state: EntryState::Queued,
+        candidate: None,
+        tested_parent: None,
+        head: pending.head.clone(),
+        recovered: 0,
+    };
+    let path = queue.append(room, &entry)?;
+    let guard = EntryGuard {
+        queue: &queue,
+        path: path.clone(),
+    };
+    log.line(format!("queued as {}", file_name(&path)));
+    let Some(turn) = wait_turn(&queue, &path, cancel)? else {
+        return Ok(MergeOutcome::new(
+            MergeState::Cancelled,
+            "cancelled while waiting in the merge queue; nothing landed",
+        ));
+    };
+    log.line("first in the queue");
+    let outcome = run_entry(Step {
+        room,
+        pending,
+        log,
+        cancel,
+        path: &path,
+        entry,
+    });
+    // Leave the queue before handing the turn on.
+    drop(guard);
+    drop(turn);
+    outcome
+}
+
+/// Turns an error into an outcome, adds the common fields, logs and records it.
+fn finish(
+    jobs: &Jobs,
+    log: &MergeLog,
+    pending: &PendingMerge,
+    cancel: &Cancel<'_>,
+    outcome: Result<MergeOutcome>,
+    recovered: bool,
+) -> MergeOutcome {
+    let mut outcome = outcome.unwrap_or_else(|error| {
+        if cancel.requested() {
+            MergeOutcome::new(
+                MergeState::Cancelled,
+                format!("cancelled during the merge ({error:#}); nothing landed"),
+            )
+        } else {
+            MergeOutcome::new(MergeState::Blocked, format!("{error:#}"))
+        }
+    });
+    outcome.head = Some(pending.head.clone());
+    outcome.log = Some(log.path.clone());
+    outcome.recovered |= recovered;
+    if !outcome.state.landed() && outcome.recovery.is_none() {
+        outcome.recovery = Some(pending.worktree.recovery());
+    }
+    log.line(format!(
+        "outcome: {}{}",
+        outcome.state.as_str(),
+        outcome
+            .reason
+            .as_deref()
+            .map(|reason| format!(": {reason}"))
+            .unwrap_or_default()
+    ));
+    if let Some(warning) = &outcome.warning {
+        log.line(format!("warning: {warning}"));
+    }
+    if let Err(error) = jobs.record_merge(cancel.id, outcome.to_value()) {
+        log.line(format!(
+            "could not record the outcome on the job: {error:#}"
+        ));
+    }
+    outcome
+}
+
+/// Waits until `mine` is the head entry and returns the turn, or `None` once cancelled. While
+/// holding the turn it recovers dead holders in front of it.
+fn wait_turn(queue: &Queue, mine: &Path, cancel: &Cancel<'_>) -> Result<Option<UnlockOnDrop>> {
+    loop {
+        if cancel.requested() {
+            return Ok(None);
+        }
+        if let Some(turn) = queue.try_turn()? {
+            loop {
+                let entries = queue.entries()?;
+                ensure!(
+                    entries.iter().any(|path| path == mine),
+                    "the job's merge queue entry {} disappeared",
+                    mine.display()
+                );
+                let head = &entries[0];
+                if head == mine {
+                    return Ok(Some(turn));
+                }
+                match read_entry(head) {
+                    // Removed between the listing and the read.
+                    Ok(None) => continue,
+                    Err(_) => {
+                        // An unreadable entry would block the queue forever.
+                        queue.remove(head)?;
+                        continue;
+                    }
+                    Ok(Some(entry)) if holder_alive(&entry) => break,
+                    Ok(Some(entry)) => recover(queue, head, entry)?,
+                }
+                if cancel.requested() {
+                    return Ok(None);
+                }
+            }
+            drop(turn);
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn holder_alive(entry: &Entry) -> bool {
+    jobs::runner_alive(&entry.room.join("jobs"), &entry.id, entry.pid, entry.birth)
+}
+
+/// Finishes the head entry of a process that died (section (e) of the design). Called with the
+/// turn held. The entry is gone afterwards; the outcome is recorded on that job.
+fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
+    let guard = EntryGuard {
+        queue,
+        path: path.to_owned(),
+    };
+    // Without its room there is nobody to report to.
+    let Ok(room) = Room::open(&entry.room) else {
+        return Ok(());
+    };
+    if !valid_id(&entry.id) {
+        return Ok(());
+    }
+    let id = entry.id.clone();
+    let log = MergeLog::new(&room, &id);
+    let jobs = Jobs::new(&room);
+    log.line(format!(
+        "the queue process {} died with this entry in state {}; recovering",
+        entry.pid,
+        entry.state.as_str()
+    ));
+    let record = |outcome: MergeOutcome| {
+        log.line(format!(
+            "recovered outcome: {}{}",
+            outcome.state.as_str(),
+            outcome
+                .reason
+                .as_deref()
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default()
+        ));
+        if let Err(error) = jobs.record_merge(&id, outcome.to_value()) {
+            log.line(format!(
+                "could not record the outcome on the job: {error:#}"
+            ));
+        }
+    };
+
+    // The fast-forward is the only change to the room branch, so the job's head on the branch
+    // means the dead process landed it and only the record (and the cleanup) is missing.
+    if entry.state == EntryState::Landing && on_branch(&room, &entry.head).unwrap_or(false) {
+        let mut outcome = MergeOutcome::new(
+            MergeState::Accepted,
+            "landed before the queue process died; recorded by recovery",
+        );
+        outcome.recovered = true;
+        outcome.head = Some(entry.head.clone());
+        outcome.from = entry.tested_parent.clone();
+        outcome.to = entry
+            .candidate
+            .as_ref()
+            .and_then(Candidate::commit)
+            .map(str::to_owned);
+        outcome.log = Some(log.path.clone());
+        match Worktree::load(&room, &id) {
+            Ok(worktree) => outcome.warning = worktree.cleanup(),
+            Err(error) => {
+                outcome.warning = Some(format!("could not remove the job worktree: {error:#}"))
+            }
+        }
+        record(outcome);
+        return Ok(());
+    }
+
+    let pending = match PendingMerge::load(&room, &id) {
+        Ok(pending) if entry.recovered < MAX_RECOVERIES => pending,
+        Ok(pending) => {
+            let mut outcome = MergeOutcome::new(
+                MergeState::Blocked,
+                "the merge queue process died again while handling this job; not retried",
+            );
+            outcome.recovered = true;
+            outcome.head = Some(pending.head.clone());
+            outcome.recovery = Some(pending.worktree.recovery());
+            outcome.log = Some(log.path.clone());
+            record(outcome);
+            return Ok(());
+        }
+        Err(error) => {
+            let mut outcome = MergeOutcome::new(
+                MergeState::Blocked,
+                format!(
+                    "the merge queue process died and the job worktree cannot be reattached: \
+                     {error:#}"
+                ),
+            );
+            outcome.recovered = true;
+            outcome.head = Some(entry.head.clone());
+            outcome.log = Some(log.path.clone());
+            record(outcome);
+            return Ok(());
+        }
+    };
+
+    // Run it again once, now owned by this process.
+    let pid = process::id();
+    entry.pid = pid;
+    entry.birth = jobs::process_birth(pid);
+    entry.recovered += 1;
+    entry.state = EntryState::Queued;
+    entry.candidate = None;
+    entry.tested_parent = None;
+    entry.head = pending.head.clone();
+    write_entry(path, &entry)?;
+    // A cancellation signal for this process belongs to its own job, not to the adopted one.
+    let cancel = Cancel {
+        room: room.path(),
+        id: &id,
+        own: false,
+    };
+    let outcome = run_entry(Step {
+        room: &room,
+        pending: &pending,
+        log: &log,
+        cancel: &cancel,
+        path,
+        entry,
+    });
+    finish(&jobs, &log, &pending, &cancel, outcome, true);
+    drop(guard);
+    Ok(())
+}
+
+/// One entry being worked on by the turn holder.
+struct Step<'a> {
+    room: &'a Room,
+    pending: &'a PendingMerge,
+    log: &'a MergeLog,
+    cancel: &'a Cancel<'a>,
+    path: &'a Path,
+    entry: Entry,
+}
+
+enum Tested {
+    /// The room branch already holds the job's work; there is nothing new to test.
+    Nothing,
+    /// Tests were not run; the reason says why.
+    Unverified(String),
+    Ran(TestOutcome),
+}
+
+impl Step<'_> {
+    /// Writes the entry's state before the step it names.
+    fn mark(
+        &mut self,
+        state: EntryState,
+        candidate: Option<&Candidate>,
+        parent: Option<&str>,
+    ) -> Result<()> {
+        self.entry.state = state;
+        self.entry.candidate = candidate.cloned();
+        self.entry.tested_parent = parent.map(str::to_owned);
+        write_entry(self.path, &self.entry)
+    }
+
+    fn test(&self, policy: &RoomPolicy, sha: &str) -> Result<Tested> {
+        let worktree = &self.pending.worktree;
+        let changed = worktree.changed_paths(&self.pending.head)?;
+        // Only configured commands run. `test_runner::detect` proposes a `[tests]` block for
+        // `roomia tests detect --write` (J7); it never picks commands here.
+        let cmds = test_runner::plan(
+            &policy.tests.command,
+            &policy.tests.always,
+            &policy.tests.folders,
+            &[],
+            &changed,
+        );
+        if cmds.is_empty() {
+            return Ok(Tested::Unverified(
+                "no test command is configured in [tests]; landed without tests".into(),
+            ));
+        }
+        if !trust::is_trusted(self.room)? {
+            return Ok(Tested::Unverified(format!(
+                "the workspace is not trusted, so the test commands did not run; landed without \
+                 tests. {}",
+                trust::notice(self.room)
+            )));
+        }
+        let checkout = workspace::integration_checkout(self.room)?;
+        checkout.checkout(sha)?;
+        self.log.line(format!(
+            "testing {sha} in {} ({} command{})",
+            checkout.path().display(),
+            cmds.len(),
+            if cmds.len() == 1 { "" } else { "s" }
+        ));
+        // TODO(J4b): run each command inside `platform::sandbox` (design (g) item 1): writes
+        // limited to the integration checkout and its build directories, network off by
+        // default, and `[merge] sandbox_tests` turning an unavailable sandbox into an
+        // unverified result. Until then the commands run with the user's full rights, and the
+        // outcome says `sandboxed: false`.
+        let opts = RunOpts {
+            timeout: policy.merge.test_timeout,
+            retry_failed: policy.merge.retry_failed_test,
+            env: policy.tests.env.clone(),
+            tail_lines: LOG_TAIL_LINES,
+            sandboxed: false,
+        };
+        let outcome = test_runner::run(checkout.path(), &cmds, &opts);
+        for command in &outcome.commands {
+            self.log.line(format!(
+                "$ {} (in {}): {}{}{}",
+                command.command,
+                display_folder(&command.folder),
+                state_name(command.state),
+                command
+                    .status
+                    .map(|code| format!(", exit {code}"))
+                    .unwrap_or_default(),
+                if command.retried { ", retried" } else { "" }
+            ));
+            self.log.raw(&command.excerpt);
+        }
+        Ok(Tested::Ran(outcome))
+    }
+
+    /// The outcome fields that come from the test step.
+    fn tested(
+        &self,
+        state: MergeState,
+        reason: String,
+        tested: &Tested,
+        policy: &RoomPolicy,
+    ) -> MergeOutcome {
+        let mut outcome = MergeOutcome::new(state, reason);
+        if let Tested::Ran(run) = tested {
+            outcome.tests = run
+                .commands
+                .iter()
+                .map(|command| TestSummary {
+                    folder: command.folder.clone(),
+                    command: command.command.clone(),
+                    state: state_name(command.state).into(),
+                    exit: command.status,
+                    retried: command.retried,
+                    counts: command.counts.map(|counts| counts.to_string()),
+                })
+                .collect();
+            outcome.counts = run.counts.map(|counts| counts.to_string());
+            outcome.passed_on_retry = run
+                .commands
+                .iter()
+                .any(|command| command.state == TestState::PassedOnRetry);
+            if !run.is_passed() {
+                let failing = run
+                    .commands
+                    .iter()
+                    .filter(|command| {
+                        !matches!(command.state, TestState::Passed | TestState::PassedOnRetry)
+                    })
+                    .map(|command| command.excerpt.trim_end())
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let (excerpt, truncated) = excerpt(&failing, policy.merge.excerpt_lines);
+                outcome.excerpt = excerpt;
+                outcome.excerpt_truncated = truncated;
+            }
+        }
+        outcome.sandboxed = false;
+        outcome
+    }
+}
+
+fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
+    let policy = RoomPolicy::load(step.room.path())?;
+    let worktree = &step.pending.worktree;
+    let mut retests = 0;
+    loop {
+        if step.cancel.requested() {
+            return Ok(MergeOutcome::new(
+                MergeState::Cancelled,
+                "cancelled before the merge was tested; nothing landed",
+            ));
+        }
+        let parent = project_head(step.room)?;
+        let candidate = worktree.candidate(&parent)?;
+        step.log
+            .line(format!("candidate on {parent}: {}", describe(&candidate)));
+        if let Candidate::Conflict(paths) = &candidate {
+            let mut outcome = match policy.merge.on_conflict {
+                OnConflict::AskLeader => MergeOutcome::new(
+                    MergeState::Conflict,
+                    format!(
+                        "the job does not merge cleanly with the room branch (CONFLICT in {}); \
+                         nothing landed and no conflict markers were written",
+                        paths.join(", ")
+                    ),
+                ),
+                OnConflict::SameAgent | OnConflict::Resolver => MergeOutcome::new(
+                    MergeState::NotImplemented,
+                    format!(
+                        "on_conflict = \"{}\" is not implemented yet (issue 72, J10); the \
+                         conflict in {} is left for the leader",
+                        match policy.merge.on_conflict {
+                            OnConflict::SameAgent => "same_agent",
+                            _ => "resolver",
+                        },
+                        paths.join(", ")
+                    ),
+                ),
+            };
+            outcome.conflicts = paths.clone();
+            outcome.retests = retests;
+            return Ok(outcome);
+        }
+
+        step.mark(EntryState::Testing, Some(&candidate), Some(&parent))?;
+        let tested = match candidate.commit() {
+            None => Tested::Nothing,
+            Some(sha) => step.test(&policy, sha)?,
+        };
+        let commit = candidate.commit().map(str::to_owned);
+        if step.cancel.requested() {
+            let mut outcome = step.tested(
+                MergeState::Cancelled,
+                "cancelled during the tests; nothing landed".into(),
+                &tested,
+                &policy,
+            );
+            outcome.tested = commit;
+            outcome.retests = retests;
+            return Ok(outcome);
+        }
+        if let Tested::Ran(run) = &tested
+            && !run.is_passed()
+        {
+            let reason = if run.state == TestState::TimedOut {
+                format!(
+                    "a test command timed out after {} s on the candidate; nothing landed",
+                    policy.merge.test_timeout.as_secs()
+                )
+            } else {
+                "a test command failed on the candidate; nothing landed".into()
+            };
+            let mut outcome = step.tested(MergeState::TestsFailed, reason, &tested, &policy);
+            outcome.tested = commit;
+            outcome.retests = retests;
+            return Ok(outcome);
+        }
+        if policy.merge.land_when_dirty == LandWhenDirty::Never {
+            let dirty = worktree.main_dirty_paths()?;
+            if !dirty.is_empty() {
+                let mut outcome = step.tested(
+                    MergeState::Parked,
+                    format!(
+                        "land_when_dirty = \"never\" and the room checkout has uncommitted \
+                         changes: {}",
+                        dirty.join(", ")
+                    ),
+                    &tested,
+                    &policy,
+                );
+                outcome.tested = commit;
+                outcome.retests = retests;
+                return Ok(outcome);
+            }
+        }
+
+        step.mark(EntryState::Landing, Some(&candidate), Some(&parent))?;
+        let parked = |reason: String| {
+            let mut outcome = step.tested(MergeState::Parked, reason, &tested, &policy);
+            outcome.tested = commit.clone();
+            outcome.retests = retests;
+            outcome
+        };
+        match worktree.land(step.room, &candidate) {
+            Ok(landed) => {
+                let (state, reason) = match &tested {
+                    Tested::Nothing => (
+                        MergeState::Accepted,
+                        "the room branch already holds the job's work".to_owned(),
+                    ),
+                    Tested::Unverified(reason) => (MergeState::AcceptedUnverified, reason.clone()),
+                    Tested::Ran(run) => (
+                        MergeState::Accepted,
+                        if run.state == TestState::PassedOnRetry {
+                            "tests passed on retry; landed".to_owned()
+                        } else {
+                            "tests passed; landed".to_owned()
+                        },
+                    ),
+                };
+                step.log
+                    .line(format!("landed {} -> {}", landed.from, landed.to));
+                let mut outcome = step.tested(state, reason, &tested, &policy);
+                outcome.tested = commit;
+                outcome.retests = retests;
+                outcome.from = Some(landed.from);
+                outcome.to = Some(landed.to);
+                outcome.warning = worktree.cleanup();
+                return Ok(outcome);
+            }
+            Err(LandError::HeadMoved(now)) if retests < policy.merge.max_retests => {
+                retests += 1;
+                step.log.line(format!(
+                    "the room branch moved to {now} during the tests; rebuilding and retesting \
+                     ({retests} of {})",
+                    policy.merge.max_retests
+                ));
+                // The next pass writes `testing` before it tests; a crash in between finds the
+                // job head off the branch and runs the entry again.
+            }
+            Err(LandError::HeadMoved(now)) => {
+                return Ok(parked(format!(
+                    "the room branch moved (now {now}) during the tests {} time{}, more than \
+                     max_retests = {}; nothing landed. Commit less often during merges or raise \
+                     [merge] max_retests",
+                    retests + 1,
+                    if retests == 0 { "" } else { "s" },
+                    policy.merge.max_retests
+                )));
+            }
+            Err(
+                error @ (LandError::MainDirty(_)
+                | LandError::Untracked(_)
+                | LandError::BranchSwitched
+                | LandError::Busy(_)),
+            ) => return Ok(parked(format!("{error}; nothing landed"))),
+            Err(LandError::Conflict(paths)) => {
+                let mut outcome = parked(format!("CONFLICT in {}", paths.join(", ")));
+                outcome.state = MergeState::Conflict;
+                outcome.conflicts = paths;
+                return Ok(outcome);
+            }
+            Err(LandError::Cancelled) => {
+                let mut outcome = parked("cancelled before landing; nothing landed".into());
+                outcome.state = MergeState::Cancelled;
+                return Ok(outcome);
+            }
+            Err(LandError::Failed(error)) => return Err(error),
+        }
+    }
+}
+
+/// Up to `max_lines` trailing lines of `text`, then at most [`EXCERPT_CHARS`] trailing
+/// characters. The flag says whether anything was cut.
+pub fn excerpt(text: &str, max_lines: usize) -> (String, bool) {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let mut out = lines[start..].join("\n");
+    let mut truncated = start > 0;
+    let chars = out.chars().count();
+    if chars > EXCERPT_CHARS {
+        let cut = out
+            .char_indices()
+            .nth(chars - EXCERPT_CHARS)
+            .map_or(out.len(), |(index, _)| index);
+        out.drain(..cut);
+        truncated = true;
+    }
+    (out, truncated)
+}
+
+fn state_name(state: TestState) -> &'static str {
+    match state {
+        TestState::Passed => "passed",
+        TestState::PassedOnRetry => "passed_on_retry",
+        TestState::Failed => "failed",
+        TestState::TimedOut => "timed_out",
+        TestState::Unverified => "unverified",
+    }
+}
+
+fn describe(candidate: &Candidate) -> String {
+    match candidate {
+        Candidate::UpToDate => "up to date".into(),
+        Candidate::FastForward(sha) => format!("fast-forward to {sha}"),
+        Candidate::Merge(sha) => format!("merge commit {sha}"),
+        Candidate::Conflict(paths) => format!("conflict in {}", paths.join(", ")),
+    }
+}
+
+fn display_folder(folder: &Path) -> String {
+    if folder.as_os_str().is_empty() {
+        ".".into()
+    } else {
+        folder.display().to_string()
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Job ids as `Jobs` accepts them, so an id never escapes the queue or jobs directory.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Cancellation of the job whose entry is being handled: the job record says cancelled
+/// (`Jobs::cancel` on a merging job), or, for the process's own job, the runner got the stop
+/// signal.
+struct Cancel<'a> {
+    room: &'a Path,
+    id: &'a str,
+    own: bool,
+}
+
+impl Cancel<'_> {
+    fn requested(&self) -> bool {
+        (self.own && jobs::cancellable() && jobs::check_cancelled().is_err())
+            || record_cancelled(self.room, self.id)
+    }
+}
+
+fn record_cancelled(room: &Path, id: &str) -> bool {
+    let Ok(bytes) = fs::read(room.join("jobs").join(format!("{id}.json"))) else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .is_ok_and(|job| job["status"] == "failed" && job["error"] == "cancelled")
+}
+
+/// `jobs/<id>.merge.log` in the job's room: every step, and the output of each test command.
+struct MergeLog {
+    path: PathBuf,
+}
+
+impl MergeLog {
+    fn new(room: &Room, id: &str) -> Self {
+        let name = if valid_id(id) { id } else { "invalid-id" };
+        Self {
+            path: room.path().join("jobs").join(format!("{name}.merge.log")),
+        }
+    }
+
+    fn line(&self, text: impl AsRef<str>) {
+        let stamp = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+        self.raw(&format!("{stamp} {}\n", text.as_ref()));
+    }
+
+    fn raw(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let _ = (|| -> io::Result<()> {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            file.write_all(text.as_bytes())?;
+            if !text.ends_with('\n') {
+                file.write_all(b"\n")?;
+            }
+            Ok(())
+        })();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryState {
+    Queued,
+    Testing,
+    Landing,
+}
+
+impl EntryState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Testing => "testing",
+            Self::Landing => "landing",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Entry {
+    room: PathBuf,
+    id: String,
+    pid: u32,
+    birth: Option<u64>,
+    state: EntryState,
+    #[serde(default)]
+    candidate: Option<Candidate>,
+    /// The room branch head the candidate was built on.
+    #[serde(default)]
+    tested_parent: Option<String>,
+    /// The sealed job head; recovery checks whether it reached the room branch.
+    head: String,
+    /// How often another process took this entry over after its holder died.
+    #[serde(default)]
+    recovered: u32,
+}
+
+fn read_entry(path: &Path) -> Result<Option<Entry>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+            format!("invalid merge queue entry {}", path.display())
+        })?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_entry(path: &Path, entry: &Entry) -> Result<()> {
+    atomic_write(path, &serde_json::to_vec_pretty(entry)?)
+}
+
+struct Queue {
+    dir: PathBuf,
+}
+
+impl Queue {
+    /// The queue of the room's workspace, next to the workspace lock (same state directory
+    /// and digest as `Workspace::lock`).
+    fn open(room: &Room) -> Result<Self> {
+        let project = room
+            .workspace()
+            .canonicalize()
+            .context("could not resolve workspace")?;
+        let directory = state::directory("workspaces")?;
+        state::external(&directory, room)?;
+        let dir = directory.join(format!("{}.queue", state::path_digest(&project)));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir })
+    }
+
+    fn lock(&self) -> Result<UnlockOnDrop> {
+        let file = open_lock(&self.dir.join("queue.lock"))?;
+        file.lock()?;
+        Ok(UnlockOnDrop(file))
+    }
+
+    /// The turn to work on the head entry, if no other process holds it.
+    fn try_turn(&self) -> Result<Option<UnlockOnDrop>> {
+        let file = open_lock(&self.dir.join("turn.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(UnlockOnDrop(file))),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn append(&self, room: &Room, entry: &Entry) -> Result<PathBuf> {
+        let _lock = self.lock()?;
+        let counter = self.dir.join("seq");
+        let last: u64 = match fs::read_to_string(&counter) {
+            Ok(text) => text
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid merge queue counter {}", counter.display()))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        let seq = last
+            .checked_add(1)
+            .context("merge queue counter overflow")?;
+        atomic_write(&counter, seq.to_string().as_bytes())?;
+        let path = self.dir.join(format!(
+            "{seq:020}-{}-{}.json",
+            state::path_digest(room.path()),
+            entry.id
+        ));
+        write_entry(&path, entry)?;
+        Ok(path)
+    }
+
+    /// Entry files in FIFO order.
+    fn entries(&self) -> Result<Vec<PathBuf>> {
+        let mut entries = Vec::new();
+        for item in fs::read_dir(&self.dir)? {
+            let item = item?;
+            let name = item.file_name();
+            if name.to_str().is_some_and(|name| {
+                name.ends_with(".json") && name.starts_with(|c: char| c.is_ascii_digit())
+            }) {
+                entries.push(item.path());
+            }
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    fn remove(&self, path: &Path) -> Result<()> {
+        let _lock = self.lock()?;
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Removes the entry however processing ends (a crash leaves it for recovery).
+struct EntryGuard<'a> {
+    queue: &'a Queue,
+    path: PathBuf,
+}
+
+impl Drop for EntryGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.queue.remove(&self.path);
+    }
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn project_head(room: &Room) -> Result<String> {
+    let project = room.workspace().canonicalize()?;
+    git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])
+}
+
+/// The job head is on the room branch (an ancestor of the room checkout's HEAD).
+fn on_branch(room: &Room, head: &str) -> Result<bool> {
+    let project = room.workspace().canonicalize()?;
+    // A head that was never imported into the project cannot be on its branch.
+    if !git(&project)
+        .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+        .output()
+        .context("could not run git")?
+        .status
+        .success()
+    {
+        return Ok(false);
+    }
+    let output = git(&project)
+        .args(["merge-base", "--is-ancestor", head, "HEAD"])
+        .output()
+        .context("could not run git")?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+    }
+}
+
+fn git_text(path: &Path, args: &[&str]) -> Result<String> {
+    let output = git(path).args(args).output().context("could not run git")?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.first().unwrap_or(&""),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+}
+
+/// Read-only Git in the room checkout, with hooks, fsmonitor and inherited Git variables off.
+fn git(path: &Path) -> Command {
+    #[cfg(test)]
+    let mut cmd = crate::test_git(path);
+    #[cfg(not(test))]
+    let mut cmd = Command::new("git");
+    cmd.current_dir(path)
+        .stdin(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use nix::{
+        sys::{
+            signal::{Signal, kill, killpg},
+            wait::{WaitStatus, waitpid},
+        },
+        unistd::{ForkResult, Pid, fork},
+    };
+
+    use super::*;
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        dir: PathBuf,
+        project: PathBuf,
+        room: Room,
+        base: String,
+    }
+
+    impl Fixture {
+        fn new() -> Result<Self> {
+            let temp = tempfile::tempdir()?;
+            let dir = temp.path().canonicalize()?;
+            let project = dir.join("project");
+            fs::create_dir(&project)?;
+            git(&project, &["init", "-q", "-b", "main"])?;
+            let base = commit(&project, "seed", "seed\n")?;
+            // The room lives untracked in the project, as in the workspace tests.
+            let room = Room::init(&project)?;
+            trust::set(&project, true)?;
+            let fixture = Self {
+                _temp: temp,
+                dir,
+                project,
+                room,
+                base,
+            };
+            fixture.config("")?;
+            Ok(fixture)
+        }
+
+        fn config(&self, text: &str) -> Result<()> {
+            fs::write(self.room.path().join("room.toml"), text)?;
+            Ok(())
+        }
+
+        fn pending(&self, id: &str, file: &str, content: &str) -> Result<PendingMerge> {
+            let worktree = Worktree::create(&self.room, id)?;
+            commit(&worktree.path, file, content)?;
+            let head = worktree.seal(id)?;
+            Ok(PendingMerge::new(worktree, head))
+        }
+
+        fn process(&self, id: &str, pending: PendingMerge) -> MergeOutcome {
+            process(&self.room, &Jobs::new(&self.room), id, pending)
+        }
+
+        fn head(&self) -> Result<String> {
+            git(&self.project, &["rev-parse", "HEAD"])
+        }
+
+        fn landed(&self, head: &str) -> Result<bool> {
+            on_branch(&self.room, head)
+        }
+
+        fn log(&self, id: &str) -> Result<String> {
+            Ok(fs::read_to_string(
+                self.room
+                    .path()
+                    .join("jobs")
+                    .join(format!("{id}.merge.log")),
+            )?)
+        }
+
+        fn queue(&self) -> Result<Queue> {
+            Queue::open(&self.room)
+        }
+
+        fn dead_entry(&self, id: &str, state: EntryState, head: &str, recovered: u32) -> Entry {
+            Entry {
+                room: self.room.path().to_owned(),
+                id: id.into(),
+                // No such process: the holder is dead.
+                pid: u32::MAX - 1,
+                birth: Some(1),
+                state,
+                candidate: None,
+                tested_parent: None,
+                head: head.into(),
+                recovered,
+            }
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Result<String> {
+        let output = crate::test_git(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@localhost",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+    }
+
+    fn commit(dir: &Path, name: &str, content: &str) -> Result<String> {
+        fs::write(dir.join(name), content)?;
+        git(dir, &["add", "--", name])?;
+        git(dir, &["commit", "-qm", name])?;
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn entry_of(queue: &Queue, id: &str) -> Option<Entry> {
+        let suffix = format!("-{id}.json");
+        queue
+            .entries()
+            .ok()?
+            .into_iter()
+            .find(|path| file_name(path).ends_with(&suffix))
+            .and_then(|path| read_entry(&path).ok().flatten())
+    }
+
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !ready() {
+            ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// Runs `process` for the job in a forked child, which shares this thread's state root
+    /// (the test state directory is per thread). Exit code 0 means accepted.
+    fn fork_merge(fixture: &Fixture, id: &str, pending: PendingMerge) -> Result<Pid> {
+        // SAFETY: the child never returns into the test harness; it leaves with `_exit`.
+        match unsafe { fork() }? {
+            ForkResult::Child => {
+                let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match fixture
+                    .process(id, pending)
+                    .state
+                {
+                    MergeState::Accepted => 0,
+                    state => 10 + state as i32,
+                }))
+                .unwrap_or(99);
+                unsafe { nix::libc::_exit(code) }
+            }
+            ForkResult::Parent { child } => Ok(child),
+        }
+    }
+
+    fn exit_code(child: Pid) -> Result<i32> {
+        match waitpid(child, None)? {
+            WaitStatus::Exited(_, code) => Ok(code),
+            other => bail!("merge child ended with {other:?}"),
+        }
+    }
+
+    #[test]
+    fn two_entries_land_in_fifo_order_and_the_second_is_tested_on_the_first() -> Result<()> {
+        let fx = Fixture::new()?;
+        let record = fx.dir.join("record");
+        fx.config(&format!(
+            "[tests]\ncommand = 'sleep 0.3; ls -1 | paste -sd, - >> {}'\n",
+            record.display()
+        ))?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let (a_head, b_head) = (a.head.clone(), b.head.clone());
+        let queue = fx.queue()?;
+
+        let child = fork_merge(&fx, "a", a)?;
+        wait_until("the first entry", || entry_of(&queue, "a").is_some())?;
+        let second = fx.process("b", b);
+
+        assert_eq!(exit_code(child)?, 0);
+        assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+        // The first candidate held only a; the second was built on the landed first.
+        assert_eq!(fs::read_to_string(&record)?, "a,seed\na,b,seed\n");
+        assert_eq!(git(&fx.project, &["rev-parse", "HEAD^1"])?, a_head);
+        assert_eq!(git(&fx.project, &["rev-parse", "HEAD^2"])?, b_head);
+        assert_eq!(second.tests.len(), 1);
+        assert_eq!(second.tests[0].state, "passed");
+        assert!(!second.sandboxed);
+        assert_eq!(second.from.as_deref(), Some(a_head.as_str()));
+        assert!(queue.entries()?.is_empty());
+        assert!(Worktree::load(&fx.room, "a").is_err());
+        assert!(Worktree::load(&fx.room, "b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_conflict_with_the_first_blocks_the_second_and_keeps_the_first() -> Result<()> {
+        let fx = Fixture::new()?;
+        let a = fx.pending("a", "seed", "from a\n")?;
+        let b = fx.pending("b", "seed", "from b\n")?;
+        let c = fx.pending("c", "seed", "from c\n")?;
+        let a_head = a.head.clone();
+
+        let first = fx.process("a", a);
+        assert_eq!(first.state, MergeState::AcceptedUnverified, "{first:?}");
+        let second = fx.process("b", b);
+        assert_eq!(second.state, MergeState::Conflict, "{second:?}");
+        assert_eq!(second.conflicts, ["seed"]);
+        assert!(second.recovery.is_some());
+        assert!(second.excerpt.is_empty());
+        assert_eq!(fx.head()?, a_head);
+        assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "from a\n");
+        assert!(!fx.project.join(".git/MERGE_HEAD").exists());
+        assert!(Worktree::load(&fx.room, "b").is_ok());
+
+        fx.config("[merge]\non_conflict = \"same_agent\"\n")?;
+        let third = fx.process("c", c);
+        assert_eq!(third.state, MergeState::NotImplemented, "{third:?}");
+        assert!(
+            third
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("not implemented yet")
+        );
+        assert_eq!(third.conflicts, ["seed"]);
+        assert_eq!(fx.head()?, a_head);
+        assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_holder_killed_while_testing_is_requeued_once_and_nothing_landed() -> Result<()> {
+        let fx = Fixture::new()?;
+        let (mark, pid) = (fx.dir.join("mark"), fx.dir.join("pid"));
+        fx.config(&format!(
+            "[tests]\ncommand = 'if [ ! -e {0} ]; then touch {0}; echo $$ > {1}; sleep 30; fi'\n",
+            mark.display(),
+            pid.display()
+        ))?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let (a_head, b_head) = (a.head.clone(), b.head.clone());
+        let queue = fx.queue()?;
+
+        let child = fork_merge(&fx, "a", a)?;
+        let mut shell = None;
+        wait_until("the first test command", || {
+            shell = fs::read_to_string(&pid)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            shell.is_some()
+        })?;
+        let entry = entry_of(&queue, "a").expect("the first entry");
+        assert_eq!(entry.state, EntryState::Testing);
+        assert!(matches!(entry.candidate, Some(Candidate::FastForward(_))));
+        kill(child, Signal::SIGKILL)?;
+        assert!(matches!(waitpid(child, None)?, WaitStatus::Signaled(..)));
+        let _ = killpg(Pid::from_raw(shell.unwrap()), Signal::SIGKILL);
+        assert_eq!(
+            fx.head()?,
+            fx.base,
+            "nothing may land before the tests pass"
+        );
+
+        let second = fx.process("b", b);
+        assert_eq!(second.state, MergeState::Accepted, "{second:?}");
+        assert!(fx.landed(&a_head)? && fx.landed(&b_head)?);
+        let log = fx.log("a")?;
+        assert!(
+            log.contains("died with this entry in state testing"),
+            "{log}"
+        );
+        assert!(log.contains("outcome: accepted"), "{log}");
+        assert!(Worktree::load(&fx.room, "a").is_err());
+        assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_dead_holder_already_recovered_once_is_blocked_not_rerun() -> Result<()> {
+        let fx = Fixture::new()?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let queue = fx.queue()?;
+        queue.append(
+            &fx.room,
+            &fx.dead_entry("a", EntryState::Testing, &a.head, MAX_RECOVERIES),
+        )?;
+
+        let second = fx.process("b", b);
+        assert_eq!(second.state, MergeState::AcceptedUnverified, "{second:?}");
+        assert!(!fx.landed(&a.head)?);
+        let log = fx.log("a")?;
+        assert!(log.contains("recovered outcome: blocked"), "{log}");
+        assert!(log.contains("died again"), "{log}");
+        assert!(Worktree::load(&fx.room, "a").is_ok());
+        assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_holder_killed_after_landing_is_recorded_accepted() -> Result<()> {
+        let fx = Fixture::new()?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let b_head = b.head.clone();
+        // The dead process got as far as the fast-forward.
+        let candidate = a.worktree.candidate(&fx.base)?;
+        a.worktree.land(&fx.room, &candidate)?;
+        let mut entry = fx.dead_entry("a", EntryState::Landing, &a.head, 0);
+        entry.candidate = Some(candidate);
+        entry.tested_parent = Some(fx.base.clone());
+        let queue = fx.queue()?;
+        queue.append(&fx.room, &entry)?;
+
+        let second = fx.process("b", b);
+        assert_eq!(second.state, MergeState::AcceptedUnverified, "{second:?}");
+        assert!(fx.landed(&a.head)? && fx.landed(&b_head)?);
+        let log = fx.log("a")?;
+        assert!(log.contains("recovered outcome: accepted"), "{log}");
+        assert!(
+            log.contains("landed before the queue process died"),
+            "{log}"
+        );
+        assert!(Worktree::load(&fx.room, "a").is_err(), "recovery cleans up");
+        assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_while_waiting_removes_the_entry() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[tests]\ncommand = 'sleep 1'\n")?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let b = fx.pending("b", "b", "b\n")?;
+        let (a_head, b_head) = (a.head.clone(), b.head.clone());
+        let queue = fx.queue()?;
+
+        let child = fork_merge(&fx, "a", a)?;
+        wait_until("the first entry testing", || {
+            entry_of(&queue, "a").is_some_and(|entry| entry.state == EntryState::Testing)
+        })?;
+        // Another thread has another state root, so give it the paths it needs.
+        let (dir, jobs_dir) = (queue.dir.clone(), fx.room.path().join("jobs"));
+        let canceller = thread::spawn(move || -> Result<()> {
+            let queued = || {
+                fs::read_dir(&dir).is_ok_and(|items| {
+                    items
+                        .flatten()
+                        .any(|item| item.file_name().to_string_lossy().ends_with("-b.json"))
+                })
+            };
+            wait_until("the second entry", queued)?;
+            // What `Jobs::cancel` leaves on a merging job.
+            fs::create_dir_all(&jobs_dir)?;
+            fs::write(
+                jobs_dir.join("b.json"),
+                r#"{"id": "b", "status": "failed", "error": "cancelled"}"#,
+            )?;
+            Ok(())
+        });
+        let second = fx.process("b", b);
+        canceller.join().expect("canceller thread")?;
+
+        assert_eq!(second.state, MergeState::Cancelled, "{second:?}");
+        assert!(second.recovery.is_some());
+        assert!(entry_of(&queue, "b").is_none());
+        assert_eq!(exit_code(child)?, 0);
+        assert!(fx.landed(&a_head)?);
+        assert!(!fx.landed(&b_head)?);
+        assert!(Worktree::load(&fx.room, "b").is_ok());
+        assert!(queue.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_leader_commit_during_the_test_retests_and_too_many_park() -> Result<()> {
+        let fx = Fixture::new()?;
+        let count = fx.dir.join("count");
+        let config = |limit: u32| {
+            format!(
+                "[merge]\nmax_retests = 1\n[tests]\n\
+                 command = 'n=$(cat {count} 2>/dev/null || echo 0); n=$((n+1)); \
+                 echo $n > {count}; if [ $n -le $LIMIT ]; then git -C {project} \
+                 -c user.name=Leader -c user.email=leader@localhost -c commit.gpgSign=false \
+                 commit -q --allow-empty -m leader$n; fi'\n\
+                 env = {{ LIMIT = \"{limit}\", GIT_CONFIG_GLOBAL = \"/dev/null\", \
+                 GIT_CONFIG_NOSYSTEM = \"1\" }}\n",
+                count = count.display(),
+                project = fx.project.display(),
+            )
+        };
+        let a = fx.pending("a", "a", "a\n")?;
+        let c = fx.pending("c", "c", "c\n")?;
+        let (a_head, c_head) = (a.head.clone(), c.head.clone());
+
+        // One leader commit during the first run: rebuilt on it, retested, landed.
+        fx.config(&config(1))?;
+        let first = fx.process("a", a);
+        assert_eq!(first.state, MergeState::Accepted, "{first:?}");
+        assert_eq!(first.retests, 1);
+        assert_eq!(fs::read_to_string(&count)?.trim(), "2");
+        assert!(fx.landed(&a_head)?);
+        assert_eq!(
+            git(&fx.project, &["log", "-1", "--format=%s", "HEAD^1"])?,
+            "leader1"
+        );
+
+        // The leader commits during every run: past max_retests the entry is parked.
+        fs::remove_file(&count)?;
+        fx.config(&config(10))?;
+        let second = fx.process("c", c);
+        assert_eq!(second.state, MergeState::Parked, "{second:?}");
+        assert_eq!(second.retests, 1);
+        assert!(second.reason.as_deref().unwrap().contains("max_retests"));
+        assert_eq!(fs::read_to_string(&count)?.trim(), "2");
+        assert!(!fx.landed(&c_head)?);
+        assert!(Worktree::load(&fx.room, "c").is_ok());
+        assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn no_test_command_lands_unverified() -> Result<()> {
+        let fx = Fixture::new()?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let head = a.head.clone();
+        let outcome = fx.process("a", a);
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("no test command")
+        );
+        assert!(outcome.tests.is_empty());
+        assert!(!outcome.sandboxed);
+        assert_eq!(fx.head()?, head);
+        assert!(outcome.log.as_ref().unwrap().is_file());
+        let value = outcome.to_value();
+        assert_eq!(value["state"], "accepted_unverified");
+        assert_eq!(value["sandboxed"], false);
+        assert!(Worktree::load(&fx.room, "a").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failing_tests_keep_the_worktree_and_cap_the_excerpt() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config(
+            "[merge]\nexcerpt_lines = 5\nretry_failed_test = false\n[tests]\n\
+             command = 'i=0; while [ $i -lt 50 ]; do echo line$i; i=$((i+1)); done; exit 1'\n",
+        )?;
+        let a = fx.pending("a", "a", "a\n")?;
+        let outcome = fx.process("a", a);
+        assert_eq!(outcome.state, MergeState::TestsFailed, "{outcome:?}");
+        assert_eq!(
+            outcome.excerpt.lines().collect::<Vec<_>>(),
+            ["line45", "line46", "line47", "line48", "line49"]
+        );
+        assert!(outcome.excerpt_truncated);
+        assert_eq!(outcome.tests[0].state, "failed");
+        assert_eq!(outcome.tests[0].exit, Some(1));
+        assert_eq!(fx.head()?, fx.base);
+        assert!(outcome.recovery.is_some());
+        assert!(Worktree::load(&fx.room, "a").is_ok());
+        let log = fx.log("a")?;
+        assert!(log.contains("line0\n") && log.contains("line49\n"), "{log}");
+        Ok(())
+    }
+
+    #[test]
+    fn excerpt_keeps_the_last_lines_and_at_most_2000_characters() {
+        let text = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (short, truncated) = excerpt(&text, 40);
+        assert!(truncated);
+        assert_eq!(short.lines().count(), 40);
+        assert_eq!(short.lines().last(), Some("line 99"));
+        assert_eq!(short.lines().next(), Some("line 60"));
+
+        let wide = format!("{}\nend", "é".repeat(3000));
+        let (capped, truncated) = excerpt(&wide, 40);
+        assert!(truncated);
+        assert_eq!(capped.chars().count(), EXCERPT_CHARS);
+        assert!(capped.ends_with("\nend"));
+
+        assert_eq!(excerpt("a\nb\n", 40), ("a\nb".to_owned(), false));
+        assert_eq!(excerpt("a\nb", 0), (String::new(), true));
+    }
+}
