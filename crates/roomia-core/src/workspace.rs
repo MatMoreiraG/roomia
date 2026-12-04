@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
+    fmt,
     fs::{self, File, OpenOptions, TryLockError},
     io::{self, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     thread,
@@ -20,8 +22,15 @@ use crate::{
     workspace_diff::{self, Paths, WorkspaceDiff},
 };
 
+/// File in the job's state directory (`<job_dir>`) that lets a later process reattach to
+/// the worktree with [`Worktree::load`].
+const RECORD: &str = "worktree.json";
+const RECORD_VERSION: u32 = 1;
+
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Worktree {
     pub path: PathBuf,
+    id: String,
     git_dir: PathBuf,
     common_git_dir: PathBuf,
     shared_git_dir: PathBuf,
@@ -34,32 +43,171 @@ pub(crate) struct Worktree {
     base_ref: String,
 }
 
-impl Worktree {
-    pub(crate) fn create(room: &Room, id: &str) -> Result<Self> {
+#[derive(Deserialize, Serialize)]
+struct Record<T> {
+    version: u32,
+    #[serde(flatten)]
+    worktree: T,
+}
+
+/// What landing the job would do to the room branch, computed without a lock and without
+/// touching either checkout.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Candidate {
+    /// The room branch already contains the job's work (or the job changed nothing).
+    UpToDate,
+    /// The job head descends from the room branch; landing moves the branch to it.
+    FastForward(String),
+    /// A merge commit of the room branch (first parent) and the job head.
+    Merge(String),
+    /// Paths Git could not merge.
+    Conflict(Vec<String>),
+}
+
+impl Candidate {
+    /// The commit the room branch would point at after landing, if it moves.
+    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+    pub(crate) fn commit(&self) -> Option<&str> {
+        match self {
+            Self::FastForward(sha) | Self::Merge(sha) => Some(sha),
+            Self::UpToDate | Self::Conflict(_) => None,
+        }
+    }
+}
+
+/// The room branch moved from `from` to `to` (equal when nothing had to move).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct Landed {
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug)]
+#[allow(dead_code)] // The merge queue (issue 72) reads the fields; not wired yet.
+pub(crate) enum LandError {
+    /// The room branch is not where the candidate was built; it holds this commit now.
+    HeadMoved(String),
+    /// Uncommitted or staged tracked paths in the room checkout that the landing would change.
+    MainDirty(Vec<String>),
+    /// Untracked or ignored files in the room checkout that the landing would overwrite.
+    Untracked(Vec<String>),
+    /// The room checkout is on another branch or detached.
+    BranchSwitched,
+    /// A Git operation or lock in the room checkout prevents landing now.
+    Busy(String),
+    /// The candidate has conflicts and cannot be landed.
+    Conflict(Vec<String>),
+    /// The job was cancelled before the fast-forward.
+    Cancelled,
+    Failed(anyhow::Error),
+}
+
+impl fmt::Display for LandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeadMoved(_) => write!(f, "the room branch advanced while preparing the merge"),
+            Self::MainDirty(paths) => write!(
+                f,
+                "the room checkout has uncommitted changes to paths the merge would change: {}",
+                paths.join(", ")
+            ),
+            Self::Untracked(paths) => write!(
+                f,
+                "untracked files in the room checkout would be overwritten by the merge: {}",
+                paths.join(", ")
+            ),
+            Self::BranchSwitched => write!(f, "the room checkout switched branches"),
+            Self::Busy(reason) => f.write_str(reason),
+            Self::Conflict(paths) => write!(
+                f,
+                "could not merge the job branch cleanly: CONFLICT in {}",
+                paths.join(", ")
+            ),
+            Self::Cancelled => write!(f, "job cancelled"),
+            Self::Failed(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for LandError {}
+
+impl From<anyhow::Error> for LandError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Paths derived from the room and the job id. `create` and `load` share them, so a saved
+/// record cannot point a later process somewhere else.
+struct Layout {
+    project: PathBuf,
+    path: PathBuf,
+    common_git_dir: PathBuf,
+    branch: String,
+    base_ref: String,
+}
+
+impl Layout {
+    fn new(room: &Room, id: &str) -> Result<Self> {
         let project = room.workspace().canonicalize()?;
-        ensure!(
-            Path::new(&git_text(&project, &["rev-parse", "--show-toplevel"])?).canonicalize()?
-                == project,
-            "worktree mode requires the workspace to be the Git checkout root"
-        );
-        let target = git_text(&project, &["symbolic-ref", "HEAD"])
-            .context("worktree mode needs a checked-out branch")?;
-        let base = git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-        ensure_untracked_room(room, &project, &base)?;
-        let shared_git_dir = PathBuf::from(git_text(
-            &project,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?)
-        .canonicalize()?;
-        let shared_objects = shared_git_dir.join("objects").canonicalize()?;
         let directory = state::directory("worktrees")?;
         state::external(&directory, room)?;
         let key = format!("{}-{id}", state::path_digest(room.path()));
         let job_dir = directory.join(&key);
-        let path = job_dir.join("checkout");
-        let common_git_dir = job_dir.join("git");
-        let branch = format!("roomia/{key}/work");
-        let base_ref = format!("refs/roomia/worktrees/{key}");
+        Ok(Self {
+            project,
+            path: job_dir.join("checkout"),
+            common_git_dir: job_dir.join("git"),
+            branch: format!("roomia/{key}/work"),
+            base_ref: format!("refs/roomia/worktrees/{key}"),
+        })
+    }
+
+    fn job_dir(&self) -> &Path {
+        self.path.parent().expect("job checkout has a parent")
+    }
+}
+
+fn shared_git(project: &Path) -> Result<(PathBuf, PathBuf)> {
+    let shared_git_dir = PathBuf::from(git_text(
+        project,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?)
+    .canonicalize()?;
+    let shared_objects = shared_git_dir.join("objects").canonicalize()?;
+    Ok((shared_git_dir, shared_objects))
+}
+
+fn ensure_checkout_root(project: &Path) -> Result<()> {
+    ensure!(
+        Path::new(&git_text(project, &["rev-parse", "--show-toplevel"])?).canonicalize()?
+            == project,
+        "worktree mode requires the workspace to be the Git checkout root"
+    );
+    Ok(())
+}
+
+impl Worktree {
+    pub(crate) fn create(room: &Room, id: &str) -> Result<Self> {
+        let project = room.workspace().canonicalize()?;
+        ensure_checkout_root(&project)?;
+        let target = git_text(&project, &["symbolic-ref", "HEAD"])
+            .context("worktree mode needs a checked-out branch")?;
+        let base = git_text(&project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        ensure_untracked_room(room, &project, &base)?;
+        let (shared_git_dir, shared_objects) = shared_git(&project)?;
+        let Layout {
+            path,
+            common_git_dir,
+            branch,
+            base_ref,
+            ..
+        } = Layout::new(room, id)?;
+        let job_dir = path
+            .parent()
+            .context("missing job state directory")?
+            .to_owned();
         ensure!(
             project.to_str().is_some() && path.to_str().is_some(),
             "worktree paths must be UTF-8"
@@ -121,7 +269,22 @@ impl Worktree {
                 ],
             )?;
             let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
-            Ok((git_dir, alternates))
+            let worktree = Self {
+                path: path.clone(),
+                id: id.into(),
+                git_dir,
+                common_git_dir: common_git_dir.clone(),
+                shared_git_dir,
+                shared_objects,
+                alternates,
+                project: project.clone(),
+                target,
+                branch: branch.clone(),
+                base: base.clone(),
+                base_ref: base_ref.clone(),
+            };
+            worktree.save(&worktree.record_path())?;
+            Ok(worktree)
         })();
         if setup.is_err() {
             let _ = fs::remove_dir_all(&job_dir);
@@ -129,21 +292,109 @@ impl Worktree {
                 let _ = worktree_git(&project, ["update-ref", "-d", &base_ref, &base]);
             }
         }
-        let (git_dir, alternates) =
-            setup.with_context(|| format!("creating worktree {} on {branch}", path.display()))?;
-        Ok(Self {
-            path,
-            git_dir,
-            common_git_dir,
-            shared_git_dir,
-            shared_objects,
-            alternates,
-            project,
-            target,
-            branch,
-            base,
-            base_ref,
-        })
+        setup.with_context(|| format!("creating worktree {} on {branch}", path.display()))
+    }
+
+    /// Where `create` saves the record that [`Worktree::load`] reads.
+    pub(crate) fn record_path(&self) -> PathBuf {
+        self.path.with_file_name(RECORD)
+    }
+
+    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The room commit the job started from.
+    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+    pub(crate) fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Writes the fields needed to reattach to this worktree. `create` already saves to
+    /// [`Worktree::record_path`], which is outside every sandbox mount.
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
+        let record = Record {
+            version: RECORD_VERSION,
+            worktree: self,
+        };
+        atomic_write(path, &serde_json::to_vec_pretty(&record)?)
+            .with_context(|| format!("could not save worktree record {}", path.display()))
+    }
+
+    /// Reattaches to the worktree that `create(room, id)` made, for example after a crash.
+    /// Every path must still be the one derived from the room and the job id, the object
+    /// alternates must still point at the project's objects only, and the project must still
+    /// pin the starting commit.
+    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+    pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
+        let layout = Layout::new(room, id)?;
+        let record_path = layout.job_dir().join(RECORD);
+        ensure!(
+            fs::symlink_metadata(&record_path)
+                .with_context(|| format!("no worktree record for job {id}"))?
+                .is_file(),
+            "worktree record {} must be a regular file",
+            record_path.display()
+        );
+        let record: Record<Self> = serde_json::from_slice(&fs::read(&record_path)?)
+            .with_context(|| format!("invalid worktree record {}", record_path.display()))?;
+        ensure!(
+            record.version == RECORD_VERSION,
+            "unsupported worktree record version {}",
+            record.version
+        );
+        let worktree = record.worktree;
+        ensure!(
+            worktree.id == id
+                && worktree.path == layout.path
+                && worktree.common_git_dir == layout.common_git_dir
+                && worktree.branch == layout.branch
+                && worktree.base_ref == layout.base_ref
+                && worktree.project == layout.project,
+            "the worktree record does not belong to job {id} in this room"
+        );
+        ensure!(
+            worktree.git_dir.parent() == Some(&layout.common_git_dir.join("worktrees")),
+            "the worktree record points at an unexpected Git admin directory"
+        );
+        ensure!(
+            worktree.target.starts_with("refs/heads/"),
+            "the worktree record names an invalid target branch"
+        );
+        ensure_checkout_root(&layout.project)?;
+        let (shared_git_dir, shared_objects) = shared_git(&layout.project)?;
+        ensure!(
+            worktree.shared_git_dir == shared_git_dir && worktree.shared_objects == shared_objects,
+            "the project's Git directory moved since the job started"
+        );
+        let alternates = fs::read(layout.common_git_dir.join("objects/info/alternates"))
+            .context("the job worktree lost its object alternates")?;
+        ensure!(
+            alternates == worktree.alternates
+                && alternates
+                    .split(|byte| *byte == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .all(|line| {
+                        Path::new(OsStr::from_bytes(line))
+                            .canonicalize()
+                            .is_ok_and(|path| path == shared_objects)
+                    }),
+            "the job changed its Git object alternates"
+        );
+        ensure!(
+            is_commit_id(&worktree.base)
+                && git_text(
+                    &layout.project,
+                    &["rev-parse", "--verify", "--quiet", &worktree.base_ref]
+                )
+                .ok()
+                .as_deref()
+                    == Some(worktree.base.as_str()),
+            "the project no longer pins the job's starting commit at {}",
+            worktree.base_ref
+        );
+        Ok(worktree)
     }
 
     pub(crate) fn snapshot(&self) -> Result<WorkspaceDiff> {
@@ -206,12 +457,41 @@ impl Worktree {
         )
     }
 
+    /// Seals, prepares and lands the job in one step, then removes the worktree. Returns a
+    /// cleanup warning; a blocked merge is an error that ends with the recovery text.
     pub(crate) fn finish(&self, room: &Room, id: &str) -> Result<Option<String>> {
         self.integrate(room, id).map_err(|error| {
             anyhow::anyhow!("Automatic merge blocked: {error:#}\n{}", self.recovery())
         })?;
+        Ok(self.cleanup())
+    }
+
+    fn integrate(&self, room: &Room, id: &str) -> Result<()> {
+        self.seal(id)?;
+        // The direct path keeps today's rule (`land_when_dirty = "never"`): any uncommitted
+        // tracked change in the room checkout blocks. `land` alone blocks only on the paths
+        // the landing changes.
+        ensure!(
+            self.main_dirty_paths()?.is_empty(),
+            "the room checkout has uncommitted changes"
+        );
+        // Without a queue in front, rebuild when the room branch advances before landing.
+        let mut attempts = 0;
+        loop {
+            let current = git_text(&self.project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+            match self.land(room, &self.candidate(&current)?) {
+                Ok(_) => return Ok(()),
+                Err(LandError::HeadMoved(_)) if attempts < 2 => attempts += 1,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Removes the worktree, its private Git directory and the starting-commit pin after the
+    /// job was accepted. Returns a warning, with the manual steps, when something stays behind.
+    pub(crate) fn cleanup(&self) -> Option<String> {
         if let Err(error) = self.remove() {
-            return Ok(Some(format!(
+            return Some(format!(
                 "Merged into {}, but kept worktree {} and branch {}: {error:#}\n\
                  After saving remaining files, run `git -C {} worktree remove -- {}`. \
                  Then remove the private Git directory and run `git -C {} update-ref -d {} {}`.",
@@ -223,14 +503,14 @@ impl Worktree {
                 shell_quote(&self.project.to_string_lossy()),
                 shell_quote(&self.base_ref),
                 self.base,
-            )));
+            ));
         }
-        Ok(self.remove_state().err().map(|error| {
+        self.remove_state().err().map(|error| {
             format!(
                 "Merged and removed the checkout. Cleanup of Git state at {} failed: {error:#}",
                 self.common_git_dir.display()
             )
-        }))
+        })
     }
 
     /// The job can write its own admin directory. Roomia runs Git there outside the
@@ -262,7 +542,21 @@ impl Worktree {
         Ok(())
     }
 
-    fn integrate(&self, room: &Room, id: &str) -> Result<()> {
+    /// Checks that the job did not tamper with the Git state Roomia is about to use outside
+    /// the sandbox, then commits whatever the job left uncommitted. Returns the job head.
+    pub(crate) fn seal(&self, id: &str) -> Result<String> {
+        self.verified_head()?;
+        if !status(&self.path, false)?.is_empty() {
+            // Save the index separately so a partially staged file keeps both versions.
+            self.commit_index(&format!("Roomia chair job {id} (staged changes)"))?;
+            worktree_git(&self.path, ["add", "-A", "--", "."])?;
+            self.commit_index(&format!("Roomia chair job {id}"))?;
+        }
+        self.sealed_head()
+    }
+
+    /// Every tamper check on the job worktree. Returns its HEAD.
+    fn verified_head(&self) -> Result<String> {
         self.verify_admin()?;
         self.verify_objects()?;
         let branch = format!("refs/heads/{}", self.branch);
@@ -277,59 +571,174 @@ impl Worktree {
             is_ancestor(&self.path, &self.base, &head)?,
             "the job branch no longer descends from its starting commit"
         );
-        if !status(&self.path, false)?.is_empty() {
-            // Save the index separately so a partially staged file keeps both versions.
-            self.commit_index(&format!("Roomia chair job {id} (staged changes)"))?;
-            worktree_git(&self.path, ["add", "-A", "--", "."])?;
-            self.commit_index(&format!("Roomia chair job {id}"))?;
-        }
+        Ok(head)
+    }
+
+    /// The head of a sealed worktree, after the tamper checks again.
+    fn sealed_head(&self) -> Result<String> {
+        let head = self.verified_head()?;
         ensure!(
             status(&self.path, false)?.is_empty(),
             "the job worktree still has uncommitted changes"
         );
-        let head = git_text(&self.path, &["rev-parse", "HEAD"])?;
+        Ok(head)
+    }
 
-        // Shared-checkout writers and backlog verification use the same lock.
-        let _lock = Workspace::lock(room, Access::Exclusive)?;
+    /// Prepares landing the sealed job on `project_head` without taking the workspace lock
+    /// and without touching either checkout. Imports the job head into the project and, when
+    /// both sides changed, writes an unreferenced merge commit with `project_head` as first
+    /// parent.
+    pub(crate) fn candidate(&self, project_head: &str) -> Result<Candidate> {
+        let head = self.sealed_head()?;
         let project = &self.project;
-        let current = self.clean_target()?;
+        let current = git_text(
+            project,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{project_head}^{{commit}}"),
+            ],
+        )?;
         ensure!(
             is_ancestor(project, &self.base, &current)?,
             "the room branch moved away from the job's starting commit"
         );
         if head == self.base || head == current {
-            return Ok(());
+            return Ok(Candidate::UpToDate);
         }
         self.import_head(&head)?;
         if is_ancestor(project, &head, &current)? {
-            return Ok(());
+            return Ok(Candidate::UpToDate);
         }
-        let merged = if is_ancestor(project, &current, &head)? {
-            head
-        } else {
-            // Compute the merge without modifying either checkout or introducing conflict files.
-            let tree = git_text(project, &["merge-tree", "--write-tree", &current, &head])
-                .context("could not merge the job branch cleanly")?;
-            git_text(
-                project,
-                &[
-                    "commit-tree",
-                    &tree,
-                    "-p",
-                    &current,
-                    "-p",
-                    &head,
-                    "-m",
-                    &format!("Merge roomia chair job {id}"),
-                ],
-            )?
+        if is_ancestor(project, &current, &head)? {
+            return Ok(Candidate::FastForward(head));
+        }
+        // Compute the merge without modifying either checkout or introducing conflict files.
+        let output = git_command(project)
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                "-z",
+                &current,
+                &head,
+            ])
+            .output()
+            .context("could not run git")?;
+        let mut fields = output.stdout.split(|byte| *byte == 0);
+        let tree = String::from_utf8_lossy(fields.next().unwrap_or_default())
+            .trim()
+            .to_owned();
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => {
+                let mut paths = Vec::new();
+                for path in fields.filter(|path| !path.is_empty()) {
+                    let path = String::from_utf8_lossy(path).into_owned();
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+                return Ok(Candidate::Conflict(paths));
+            }
+            _ => anyhow::bail!(
+                "git merge-tree failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+        ensure!(is_commit_id(&tree), "git merge-tree returned no tree");
+        let merged = git_text(
+            project,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &current,
+                "-p",
+                &head,
+                "-m",
+                &format!("Merge roomia chair job {}", self.id),
+            ],
+        )?;
+        Ok(Candidate::Merge(merged))
+    }
+
+    /// Paths the job changed since it started (`base..head`). `head` must be in the project,
+    /// which `candidate` ensures for any head it did not report as up to date.
+    #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+    pub(crate) fn changed_paths(&self, head: &str) -> Result<Vec<PathBuf>> {
+        let output = worktree_git(
+            &self.project,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--name-only",
+                &self.base,
+                head,
+            ],
+        )?;
+        Ok(output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+            .collect())
+    }
+
+    /// Fast-forwards the room branch to the candidate under the exclusive workspace lock.
+    /// Refuses when the branch is no longer where the candidate was built, so an untested tree
+    /// never lands. Uncommitted edits in the room checkout block only when they touch a path
+    /// the landing changes; Git keeps the others as they are.
+    pub(crate) fn land(&self, room: &Room, candidate: &Candidate) -> Result<Landed, LandError> {
+        if let Candidate::Conflict(paths) = candidate {
+            return Err(LandError::Conflict(paths.clone()));
+        }
+        // Shared-checkout writers and backlog verification use the same lock.
+        let _lock = Workspace::lock(room, Access::Exclusive)?;
+        let project = &self.project;
+        let current = self.target_head()?;
+        let unchanged = Landed {
+            from: current.clone(),
+            to: current.clone(),
         };
-        ensure!(
-            self.clean_target()? == current,
-            "the room branch advanced while preparing the merge"
-        );
-        if jobs::cancellable() {
-            jobs::check_cancelled()?;
+        let merged: &str = match candidate {
+            Candidate::Conflict(_) => unreachable!("conflicts returned above"),
+            Candidate::UpToDate => {
+                // Nothing moves, but the job's work must still be on the branch.
+                let head = self.branch_head()?;
+                if head == self.base || is_ancestor(project, &head, &current)? {
+                    return Ok(unchanged);
+                }
+                return Err(LandError::HeadMoved(current));
+            }
+            // The landed tree is the candidate's tree, so a branch that only moved along the
+            // candidate's history still lands exactly what was tested. A branch reset below
+            // the job's starting commit would bring dropped room commits back, so that counts
+            // as moved.
+            Candidate::FastForward(sha) => {
+                if !is_ancestor(project, &self.base, &current)?
+                    || !is_ancestor(project, &current, sha)?
+                {
+                    return Err(LandError::HeadMoved(current));
+                }
+                sha
+            }
+            Candidate::Merge(sha) => {
+                if git_text(project, &["rev-parse", "--verify", &format!("{sha}^1")])? != current {
+                    return Err(LandError::HeadMoved(current));
+                }
+                sha
+            }
+        };
+        if merged == current {
+            return Ok(unchanged);
+        }
+        self.ensure_landable(&current, merged)?;
+        if jobs::cancellable() && jobs::check_cancelled().is_err() {
+            return Err(LandError::Cancelled);
         }
         worktree_git(
             project,
@@ -340,14 +749,155 @@ impl Worktree {
                 "--no-overwrite-ignore",
                 "--no-squash",
                 "--",
-                &merged,
+                merged,
             ],
         )?;
-        ensure!(
-            git_text(project, &["symbolic-ref", "HEAD"])? == self.target
-                && git_text(project, &["rev-parse", "HEAD"])? == merged,
-            "the room branch did not reach the prepared merge"
-        );
+        if git_text(project, &["symbolic-ref", "HEAD"])? != self.target
+            || git_text(project, &["rev-parse", "HEAD"])? != merged
+        {
+            return Err(anyhow::anyhow!("the room branch did not reach the prepared merge").into());
+        }
+        Ok(Landed {
+            from: current,
+            to: merged.into(),
+        })
+    }
+
+    /// Tracked paths with uncommitted or staged changes in the room checkout, for
+    /// `land_when_dirty = "never"`.
+    pub(crate) fn main_dirty_paths(&self) -> Result<Vec<String>> {
+        Ok(dirty_tracked(&self.project)?
+            .iter()
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// The job branch tip as recorded in the private Git directory. Reads only a ref, so it
+    /// runs no Git configuration the job could have written.
+    fn branch_head(&self) -> Result<String> {
+        git_text(
+            &self.common_git_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{}^{{commit}}", self.branch),
+            ],
+        )
+        .context("the job branch is missing")
+    }
+
+    /// The room branch head, after checking the room checkout is on the target branch and no
+    /// Git operation is running there.
+    fn target_head(&self) -> Result<String, LandError> {
+        let project = &self.project;
+        let output = git_command(project)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()
+            .context("could not run git")?;
+        match output.status.code() {
+            Some(0) if output.stdout.trim_ascii_end() == self.target.as_bytes() => {}
+            Some(0 | 1) => return Err(LandError::BranchSwitched),
+            _ => {
+                return Err(anyhow::anyhow!(
+                    "git symbolic-ref failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )
+                .into());
+            }
+        }
+        let git_dir = PathBuf::from(git_text(project, &["rev-parse", "--absolute-git-dir"])?);
+        ensure_idle(&git_dir).map_err(|error| LandError::Busy(format!("{error:#}")))?;
+        let index_lock = git_dir.join("index.lock");
+        if index_lock
+            .try_exists()
+            .context("could not check the Git index lock")?
+        {
+            return Err(LandError::Busy(format!(
+                "{} exists; remove it after checking that no Git command is running",
+                index_lock.display()
+            )));
+        }
+        ensure_visible_index(project).map_err(|error| LandError::Busy(format!("{error:#}")))?;
+        Ok(git_text(
+            project,
+            &["rev-parse", "--verify", "HEAD^{commit}"],
+        )?)
+    }
+
+    /// Refuses when a dirty or staged tracked path in the room checkout is among the paths
+    /// `current..merged` changes, or an untracked or ignored file stands where the landing
+    /// adds a path. Untracked files are otherwise the room's own business (notes,
+    /// deliverables). Git still refuses on its own whatever this misses.
+    fn ensure_landable(&self, current: &str, merged: &str) -> Result<(), LandError> {
+        let project = &self.project;
+        let diff = worktree_git(
+            project,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--name-status",
+                current,
+                merged,
+            ],
+        )?
+        .stdout;
+        let mut landed = BTreeSet::new();
+        let mut added = Vec::new();
+        let mut fields = diff
+            .split(|byte| *byte == 0)
+            .filter(|field| !field.is_empty());
+        while let (Some(state), Some(path)) = (fields.next(), fields.next()) {
+            landed.insert(path.to_vec());
+            if state == b"A" {
+                added.push(path.to_vec());
+            }
+        }
+        let dirty = overlapping(&dirty_tracked(project)?, &landed);
+        if !dirty.is_empty() {
+            return Err(LandError::MainDirty(dirty));
+        }
+        let mut blocked = BTreeSet::new();
+        for path in &added {
+            for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+                let parent = &path[..end];
+                if !landed.contains(parent)
+                    && entry(project, parent)?.is_some_and(|kind| !kind.is_dir())
+                {
+                    blocked.insert(parent.to_vec());
+                }
+            }
+            let in_the_way = match entry(project, path)? {
+                None => false,
+                Some(kind) if kind.is_dir() => !worktree_git(
+                    project,
+                    [
+                        OsStr::new("--literal-pathspecs"),
+                        OsStr::new("ls-files"),
+                        OsStr::new("-z"),
+                        OsStr::new("--others"),
+                        OsStr::new("--"),
+                        OsStr::from_bytes(path),
+                    ],
+                )?
+                .stdout
+                .is_empty(),
+                Some(_) => true,
+            };
+            if in_the_way {
+                blocked.insert(path.clone());
+            }
+        }
+        if !blocked.is_empty() {
+            return Err(LandError::Untracked(
+                blocked
+                    .iter()
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect(),
+            ));
+        }
         Ok(())
     }
 
@@ -426,37 +976,6 @@ impl Worktree {
         Ok(())
     }
 
-    fn clean_target(&self) -> Result<String> {
-        let project = &self.project;
-        ensure!(
-            git_text(project, &["symbolic-ref", "HEAD"])? == self.target,
-            "the room checkout switched branches"
-        );
-        ensure_idle(Path::new(&git_text(
-            project,
-            &["rev-parse", "--absolute-git-dir"],
-        )?))?;
-        ensure_visible_index(project)?;
-        // Untracked files are the room's own business (notes, deliverables); Git still
-        // refuses a fast-forward that would overwrite one.
-        ensure!(
-            worktree_git(
-                project,
-                [
-                    "status",
-                    "--porcelain=v1",
-                    "-z",
-                    "--untracked-files=no",
-                    "--ignore-submodules=none"
-                ],
-            )?
-            .stdout
-            .is_empty(),
-            "the room checkout has uncommitted changes"
-        );
-        git_text(project, &["rev-parse", "HEAD"])
-    }
-
     fn remove(&self) -> Result<()> {
         ensure_no_nested_git(&self.path)?;
         // Git can remove ignored files as part of an ordinary worktree removal.
@@ -482,6 +1001,10 @@ impl Worktree {
             ["update-ref", "-d", &self.base_ref, &self.base],
         )?;
         fs::remove_dir_all(&self.common_git_dir)?;
+        match fs::remove_file(self.record_path()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
         fs::remove_dir(
             self.common_git_dir
                 .parent()
@@ -489,6 +1012,291 @@ impl Worktree {
         )?;
         Ok(())
     }
+
+    /// Classifies a worktree left in the state directory.
+    fn leftover_state(&self) -> Result<LeftoverState> {
+        let head = self.branch_head()?;
+        let on_target = head == self.base || {
+            let tip = git_text(
+                &self.project,
+                &["rev-parse", "--verify", "--quiet", &self.target],
+            )
+            .ok();
+            let imported = git_command(&self.project)
+                .args(["cat-file", "-e", &format!("{head}^{{commit}}")])
+                .output()?
+                .status
+                .success();
+            match tip {
+                Some(tip) if imported => is_ancestor(&self.project, &head, &tip)?,
+                _ => false,
+            }
+        };
+        if !on_target {
+            return Ok(LeftoverState::Unmerged);
+        }
+        // Roomia runs Git in the checkout here, so repeat the tamper checks first.
+        self.verified_head()?;
+        Ok(if status(&self.path, true)?.is_empty() {
+            LeftoverState::Merged
+        } else {
+            LeftoverState::Unsaved
+        })
+    }
+}
+
+/// A job worktree, or only its starting-commit pin, still present for a room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Leftover {
+    pub id: String,
+    /// The job's state directory (`<job_dir>`), which may no longer exist for a pin.
+    pub path: PathBuf,
+    /// The room still has a record for this job.
+    pub job_record: bool,
+    pub state: LeftoverState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LeftoverState {
+    /// The job branch is on the room branch and the checkout holds no other files, so
+    /// `cleanup` can remove it.
+    Merged,
+    /// The job branch is on the room branch, but the checkout still has files that were
+    /// never committed (or are ignored); `cleanup` refuses until they are saved or removed.
+    Unsaved,
+    /// The job branch has commits the room branch lacks.
+    Unmerged,
+    /// The worktree could not be reattached; the reason says why.
+    Unreadable(String),
+    /// Only `refs/roomia/worktrees/<key>` is left in the project.
+    PinOnly,
+}
+
+/// Job worktrees and pins this room left behind (after a crash, a blocked merge, or a
+/// failed cleanup). The integration checkout is not listed.
+#[allow(dead_code)] // For `roomia worktrees` (issue 72), not wired yet.
+pub(crate) fn list_leftovers(room: &Room) -> Result<Vec<Leftover>> {
+    let directory = state::directory("worktrees")?;
+    state::external(&directory, room)?;
+    let prefix = format!("{}-", state::path_digest(room.path()));
+    let job_record = |id: &str| {
+        room.path()
+            .join("jobs")
+            .join(format!("{id}.json"))
+            .is_file()
+    };
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(&directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let state = match Worktree::load(room, id) {
+            Ok(worktree) => worktree
+                .leftover_state()
+                .unwrap_or_else(|error| LeftoverState::Unreadable(format!("{error:#}"))),
+            Err(error) => LeftoverState::Unreadable(format!("{error:#}")),
+        };
+        found.insert(
+            id.to_owned(),
+            Leftover {
+                id: id.into(),
+                path: entry.path(),
+                job_record: job_record(id),
+                state,
+            },
+        );
+    }
+    let project = room.workspace().canonicalize()?;
+    let namespace = "refs/roomia/worktrees/";
+    if let Ok(output) = worktree_git(&project, ["for-each-ref", "--format=%(refname)", namespace]) {
+        for name in String::from_utf8_lossy(&output.stdout).lines() {
+            let Some(id) = name
+                .strip_prefix(namespace)
+                .and_then(|key| key.strip_prefix(&prefix))
+            else {
+                continue;
+            };
+            if !found.contains_key(id) {
+                found.insert(
+                    id.to_owned(),
+                    Leftover {
+                        id: id.into(),
+                        path: directory.join(format!("{prefix}{id}")),
+                        job_record: job_record(id),
+                        state: LeftoverState::PinOnly,
+                    },
+                );
+            }
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// A detached checkout per workspace, reused across merges, where candidates are tested
+/// outside the user's folder. Its Git directory sits next to the checkout rather than in it,
+/// so code run in the checkout cannot plant Git configuration that Roomia would later run.
+/// Holds a lock for its lifetime, so one process uses it at a time.
+pub(crate) struct IntegrationCheckout {
+    path: PathBuf,
+    git_dir: PathBuf,
+    alternates: Vec<u8>,
+    _lock: UnlockOnDrop,
+}
+
+/// Opens (creating on first use) the integration checkout of the room's workspace. It
+/// lives at `<state>/worktrees/<workspace digest>.integration`; the dot keeps it apart from
+/// job keys, whose ids cannot contain one.
+#[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+pub(crate) fn integration_checkout(room: &Room) -> Result<IntegrationCheckout> {
+    let project = room.workspace().canonicalize()?;
+    ensure_checkout_root(&project)?;
+    let (_, shared_objects) = shared_git(&project)?;
+    let directory = state::directory("worktrees")?;
+    state::external(&directory, room)?;
+    let root = directory.join(format!("{}.integration", state::path_digest(&project)));
+    fs::create_dir_all(&root)?;
+    let lock = open_lock(&root.join("lock"))?;
+    acquire(&lock, Access::Exclusive)?;
+    let lock = UnlockOnDrop(lock);
+    let git_dir = root.join("git");
+    let path = root.join("checkout");
+    ensure!(
+        shared_objects.to_str().is_some() && path.to_str().is_some(),
+        "integration checkout paths must be UTF-8"
+    );
+    if !fs::symlink_metadata(git_dir.join("HEAD")).is_ok_and(|meta| meta.is_file()) {
+        // First use, or an earlier creation was interrupted.
+        match fs::remove_dir_all(&git_dir) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        worktree_git(
+            &root,
+            [
+                OsStr::new("init"),
+                OsStr::new("--quiet"),
+                OsStr::new("--bare"),
+                OsStr::new("--"),
+                git_dir.as_os_str(),
+            ],
+        )?;
+        worktree_git(&git_dir, ["config", "--local", "core.bare", "false"])?;
+    }
+    // Read every commit from the project's objects; the private repository keeps no refs.
+    let alternates = format!("{}\n", shared_objects.display()).into_bytes();
+    atomic_write(&git_dir.join("objects/info/alternates"), &alternates)?;
+    fs::create_dir_all(&path)?;
+    Ok(IntegrationCheckout {
+        path,
+        git_dir,
+        alternates,
+        _lock: lock,
+    })
+}
+
+#[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
+impl IntegrationCheckout {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Moves the checkout to `sha` (detached): tracked files are reset, untracked files that
+    /// are not ignored are removed, and ignored files such as build directories stay.
+    pub(crate) fn checkout(&self, sha: &str) -> Result<()> {
+        ensure!(is_commit_id(sha), "invalid commit id {sha}");
+        ensure!(
+            fs::read(self.git_dir.join("objects/info/alternates"))? == self.alternates,
+            "the integration checkout's object alternates changed"
+        );
+        self.git(&["checkout", "--quiet", "--detach", "--force", sha])?;
+        // Twice -f also removes nested Git repositories; ignored files stay without -x.
+        self.git(&["clean", "-f", "-f", "-d", "--quiet"])?;
+        ensure!(
+            self.git(&["rev-parse", "HEAD"])?.stdout.trim_ascii() == sha.as_bytes(),
+            "the integration checkout did not reach {sha}"
+        );
+        Ok(())
+    }
+
+    fn git(&self, args: &[&str]) -> Result<process::Output> {
+        let mut cmd = git_command(&self.path);
+        cmd.arg(format!("--git-dir={}", self.git_dir.display()))
+            .arg(format!("--work-tree={}", self.path.display()))
+            .args(args);
+        let output = cmd.output().context("could not run git")?;
+        ensure!(
+            output.status.success(),
+            "git {} failed in the integration checkout: {}",
+            args.first().unwrap_or(&""),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Ok(output)
+    }
+}
+
+/// Tracked paths with uncommitted or staged changes, from Git's own status.
+fn dirty_tracked(project: &Path) -> Result<BTreeSet<Vec<u8>>> {
+    let output = worktree_git(
+        project,
+        [
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+            "--no-renames",
+        ],
+    )?;
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.get(3..))
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Paths in `paths` equal to, inside, or containing a path in `landed`.
+fn overlapping(paths: &BTreeSet<Vec<u8>>, landed: &BTreeSet<Vec<u8>>) -> Vec<String> {
+    paths
+        .iter()
+        .filter(|path| {
+            let mut inside = path.to_vec();
+            inside.push(b'/');
+            landed.contains(*path)
+                || path
+                    .iter()
+                    .enumerate()
+                    .any(|(end, byte)| *byte == b'/' && landed.contains(&path[..end]))
+                || landed
+                    .range(inside.clone()..)
+                    .next()
+                    .is_some_and(|next| next.starts_with(&inside))
+        })
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
+fn entry(root: &Path, path: &[u8]) -> Result<Option<fs::FileType>> {
+    match fs::symlink_metadata(root.join(OsStr::from_bytes(path))) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        // A path below a regular file cannot exist; its parent is reported instead.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Debug)]
@@ -1550,6 +2358,484 @@ mod tests {
             assert!(job.path.join(".roomia/other").is_file());
             job.remove()?;
         }
+        Ok(())
+    }
+
+    fn room_head(project: &Path) -> Result<String> {
+        git_text(project, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn seal_refuses_each_tamper_case() -> Result<()> {
+        type Tamper = fn(&Worktree) -> Result<()>;
+        let cases: [(&str, Tamper, &str); 9] = [
+            (
+                "config",
+                |job| Ok(fs::write(job.git_dir.join("config.worktree"), "[core]\n")?),
+                "per-worktree Git configuration",
+            ),
+            (
+                "commondir",
+                |job| {
+                    let other = job.shared_git_dir.to_str().unwrap();
+                    Ok(fs::write(job.git_dir.join("commondir"), other)?)
+                },
+                "changed the common Git directory",
+            ),
+            (
+                "gitfile",
+                |job| Ok(fs::write(job.path.join(".git"), "gitdir: /elsewhere\n")?),
+                "changed the .git file",
+            ),
+            (
+                "alternates",
+                |job| {
+                    let alternates = job.common_git_dir.join("objects/info/alternates");
+                    Ok(fs::write(alternates, "/elsewhere\n")?)
+                },
+                "alternates",
+            ),
+            (
+                "symlink",
+                |job| {
+                    let link = job.common_git_dir.join("objects/00");
+                    Ok(std::os::unix::fs::symlink(&job.shared_objects, link)?)
+                },
+                "invalid job object",
+            ),
+            (
+                "branch",
+                |job| {
+                    worktree_git(&job.path, ["switch", "-q", "-c", "elsewhere"])?;
+                    Ok(())
+                },
+                "the job changed branches",
+            ),
+            (
+                "operation",
+                |job| Ok(fs::write(job.git_dir.join("MERGE_HEAD"), &job.base)?),
+                "a Git operation is in progress",
+            ),
+            (
+                "hidden",
+                |job| {
+                    worktree_git(&job.path, ["update-index", "--skip-worktree", "seed"])?;
+                    Ok(())
+                },
+                "skip-worktree",
+            ),
+            (
+                "history",
+                |job| {
+                    let tree = git_text(&job.path, &["write-tree"])?;
+                    let root = git_text(&job.path, &["commit-tree", &tree, "-m", "new root"])?;
+                    worktree_git(&job.path, ["reset", "-q", "--soft", &root])?;
+                    Ok(())
+                },
+                "no longer descends from its starting commit",
+            ),
+        ];
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        for (id, tamper, expected) in cases {
+            let job = Worktree::create(&room, id)?;
+            fs::write(job.path.join("result"), "uncommitted job work")?;
+            tamper(&job)?;
+            let error = format!("{:#}", job.seal(id).unwrap_err());
+            assert!(error.contains(expected), "{id}: {error}");
+            assert_eq!(
+                fs::read_to_string(job.path.join("result"))?,
+                "uncommitted job work"
+            );
+            assert_eq!(room_head(&project)?, job.base);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_lists_conflicting_paths_without_touching_either_checkout() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "conflict-paths")?;
+        fs::write(job.path.join("seed"), "job edit\n")?;
+        fs::write(job.path.join("other"), "job other\n")?;
+        fs::write(job.path.join("clean"), "job only\n")?;
+        let head = job.seal("conflict-paths")?;
+        assert_eq!(job.seal("conflict-paths")?, head);
+        commit_file(&project, "seed", "room edit\n")?;
+        let current = commit_file(&project, "other", "room other\n")?;
+
+        let candidate = job.candidate(&current)?;
+        assert_eq!(
+            candidate,
+            Candidate::Conflict(vec!["other".into(), "seed".into()])
+        );
+        assert!(!job.shared_git_dir.join("MERGE_HEAD").exists());
+        assert!(!job.git_dir.join("MERGE_HEAD").exists());
+        assert_eq!(room_head(&project)?, current);
+        assert_eq!(fs::read_to_string(project.join("seed"))?, "room edit\n");
+        assert!(dirty_tracked(&project)?.is_empty());
+        assert!(!project.join("clean").exists());
+        assert!(matches!(
+            job.land(&room, &candidate),
+            Err(LandError::Conflict(paths)) if paths.len() == 2
+        ));
+        assert_eq!(room_head(&project)?, current);
+        assert_worktree_retained(&job, &head)?;
+        Ok(())
+    }
+
+    #[test]
+    fn land_refuses_when_the_room_branch_moved_after_the_candidate() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "moved")?;
+        fs::write(job.path.join("result"), "job work")?;
+        let head = job.seal("moved")?;
+        let current = room_head(&project)?;
+        let candidate = job.candidate(&current)?;
+        assert_eq!(candidate, Candidate::FastForward(head.clone()));
+        assert_eq!(job.changed_paths(&head)?, [PathBuf::from("result")]);
+
+        let moved = commit_file(&project, "room-result", "room work")?;
+        match job.land(&room, &candidate) {
+            Err(LandError::HeadMoved(at)) => assert_eq!(at, moved),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(room_head(&project)?, moved);
+
+        let merge = job.candidate(&moved)?;
+        assert!(matches!(merge, Candidate::Merge(_)), "{merge:?}");
+        let again = commit_file(&project, "room-more", "more room work")?;
+        match job.land(&room, &merge) {
+            Err(LandError::HeadMoved(at)) => assert_eq!(at, again),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(room_head(&project)?, again);
+        assert!(!project.join("result").exists());
+
+        let merge = job.candidate(&again)?;
+        let landed = job.land(&room, &merge)?;
+        assert_eq!(landed.from, again);
+        assert_eq!(Some(landed.to.as_str()), merge.commit());
+        assert_eq!(room_head(&project)?, landed.to);
+        assert_eq!(
+            git_text(&project, &["show", "-s", "--format=%P", "HEAD"])?,
+            format!("{again} {head}")
+        );
+        assert_eq!(fs::read_to_string(project.join("result"))?, "job work");
+        // Landing again changes nothing.
+        assert_eq!(job.land(&room, &Candidate::UpToDate)?.to, landed.to);
+        assert!(job.cleanup().is_none());
+        assert_worktree_removed(&job);
+        Ok(())
+    }
+
+    #[test]
+    fn fast_forward_refuses_a_room_branch_reset_below_the_job_start() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let older = room_head(&project)?;
+        let base = commit_file(&project, "room-result", "room work")?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "reset")?;
+        fs::write(job.path.join("result"), "job work")?;
+        let head = job.seal("reset")?;
+        let candidate = job.candidate(&base)?;
+        assert_eq!(candidate, Candidate::FastForward(head));
+        worktree_git(&project, ["reset", "-q", "--hard", &older])?;
+        match job.land(&room, &candidate) {
+            Err(LandError::HeadMoved(at)) => assert_eq!(at, older),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(room_head(&project)?, older);
+        assert!(!project.join("room-result").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn landing_keeps_unrelated_dirty_and_staged_edits() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        commit_file(&project, "notes", "committed notes\n")?;
+        commit_file(&project, "staged", "old\n")?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "disjoint")?;
+        fs::write(job.path.join("seed"), "job seed")?;
+        fs::write(job.path.join("result"), "job work")?;
+        let head = job.seal("disjoint")?;
+        let current = commit_file(&project, "room-result", "room work")?;
+
+        let dirty: &[u8] = b"local edit\r\nwithout a final newline \xff";
+        fs::write(project.join("notes"), dirty)?;
+        fs::write(project.join("staged"), "staged edit\n")?;
+        worktree_git(&project, ["add", "--", "staged"])?;
+        fs::write(project.join("scratch"), "untracked room file")?;
+        // The direct path keeps the strict rule.
+        let error = job.finish(&room, "disjoint").unwrap_err().to_string();
+        assert!(
+            error.contains("the room checkout has uncommitted changes"),
+            "{error}"
+        );
+        assert_eq!(room_head(&project)?, current);
+
+        let candidate = job.candidate(&current)?;
+        assert!(matches!(candidate, Candidate::Merge(_)), "{candidate:?}");
+        let landed = job.land(&room, &candidate)?;
+        assert_eq!(room_head(&project)?, landed.to);
+        assert_eq!(
+            git_text(&project, &["show", "-s", "--format=%P", "HEAD"])?,
+            format!("{current} {head}")
+        );
+        assert_eq!(fs::read(project.join("notes"))?, dirty);
+        assert_eq!(
+            git_text(&project, &["diff", "--cached", "--name-only"])?,
+            "staged"
+        );
+        assert_eq!(fs::read_to_string(project.join("staged"))?, "staged edit\n");
+        assert_eq!(git_text(&project, &["show", "HEAD:staged"])?, "old");
+        assert_eq!(fs::read_to_string(project.join("seed"))?, "job seed");
+        assert_eq!(fs::read_to_string(project.join("result"))?, "job work");
+        assert_eq!(
+            fs::read_to_string(project.join("scratch"))?,
+            "untracked room file"
+        );
+        assert!(job.cleanup().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_or_staged_landed_paths_block_with_main_dirty() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "dirty")?;
+        fs::write(job.path.join("seed"), "job seed")?;
+        fs::write(job.path.join("result"), "job work")?;
+        let head = job.seal("dirty")?;
+        let current = room_head(&project)?;
+        let candidate = job.candidate(&current)?;
+
+        fs::write(project.join("seed"), "room edit")?;
+        match job.land(&room, &candidate) {
+            Err(LandError::MainDirty(paths)) => assert_eq!(paths, ["seed"]),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_to_string(project.join("seed"))?, "room edit");
+        assert_eq!(room_head(&project)?, current);
+        assert_eq!(job.main_dirty_paths()?, ["seed"]);
+
+        worktree_git(&project, ["add", "--", "seed"])?;
+        let error = job.land(&room, &candidate).unwrap_err();
+        assert!(matches!(&error, LandError::MainDirty(paths) if paths == &["seed"]));
+        assert!(error.to_string().contains("seed"), "{error}");
+        assert_eq!(room_head(&project)?, current);
+
+        worktree_git(&project, ["reset", "-q", "--hard"])?;
+        job.land(&room, &candidate)?;
+        assert_eq!(room_head(&project)?, head);
+        assert!(job.cleanup().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn untracked_files_where_the_landing_adds_paths_are_refused() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "untracked")?;
+        fs::write(job.path.join("new"), "job file")?;
+        fs::create_dir(job.path.join("dir"))?;
+        fs::write(job.path.join("dir/inner"), "job inner")?;
+        fs::write(job.path.join("build.log"), "job log")?;
+        let head = job.seal("untracked")?;
+        let candidate = job.candidate(&room_head(&project)?)?;
+        let blocked = |expected: &[&str]| -> Result<()> {
+            match job.land(&room, &candidate) {
+                Err(LandError::Untracked(paths)) => assert_eq!(paths, expected),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(room_head(&project)?, job.base);
+            Ok(())
+        };
+
+        fs::write(project.join("new"), "room scratch")?;
+        blocked(&["new"])?;
+        assert_eq!(fs::read_to_string(project.join("new"))?, "room scratch");
+        fs::remove_file(project.join("new"))?;
+
+        fs::write(project.join("dir"), "room file where a directory lands")?;
+        blocked(&["dir"])?;
+        fs::remove_file(project.join("dir"))?;
+
+        fs::create_dir(project.join("dir"))?;
+        fs::write(project.join("dir/inner"), "room inner")?;
+        fs::write(project.join("dir/unrelated"), "room file next to it")?;
+        blocked(&["dir/inner"])?;
+        fs::remove_file(project.join("dir/inner"))?;
+
+        fs::write(project.join(".git/info/exclude"), "*.log\n")?;
+        fs::write(project.join("build.log"), "ignored room log")?;
+        blocked(&["build.log"])?;
+        fs::remove_file(project.join("build.log"))?;
+
+        job.land(&room, &candidate)?;
+        assert_eq!(room_head(&project)?, head);
+        assert_eq!(
+            fs::read_to_string(project.join("dir/unrelated"))?,
+            "room file next to it"
+        );
+        assert!(job.cleanup().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_worktree_loads_and_refuses_changed_alternates() -> Result<()> {
+        let (dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "saved")?;
+        let record = job.record_path();
+        assert!(record.is_file());
+        let head = commit_file(&job.path, "result", "job work")?;
+        let loaded = Worktree::load(&room, "saved")?;
+        assert_eq!(serde_json::to_value(&loaded)?, serde_json::to_value(&job)?);
+        let copy = dir.path().join("copy.json");
+        job.save(&copy)?;
+        assert_eq!(fs::read(&copy)?, fs::read(&record)?);
+        let refused = |expected: &str| {
+            let Err(error) = Worktree::load(&room, "saved") else {
+                panic!("loaded a changed worktree, expected {expected}");
+            };
+            let error = format!("{error:#}");
+            assert!(error.contains(expected), "{error}");
+        };
+
+        let alternates = job.common_git_dir.join("objects/info/alternates");
+        fs::write(&alternates, b"/elsewhere\n")?;
+        refused("alternates");
+        // A record rewritten to match the changed file is refused too.
+        let elsewhere = dir.path().join("elsewhere/objects");
+        fs::create_dir_all(&elsewhere)?;
+        let changed = format!("{}\n", elsewhere.display()).into_bytes();
+        fs::write(&alternates, &changed)?;
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record)?)?;
+        value["alternates"] = serde_json::to_value(&changed)?;
+        fs::write(&record, serde_json::to_vec(&value)?)?;
+        refused("alternates");
+        fs::write(&alternates, &job.alternates)?;
+        fs::copy(&copy, &record)?;
+
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record)?)?;
+        value["target"] = "refs/heads/other".into();
+        value["id"] = "other".into();
+        fs::write(&record, serde_json::to_vec(&value)?)?;
+        refused("does not belong to job saved");
+        fs::copy(&copy, &record)?;
+
+        worktree_git(&project, ["update-ref", "-d", &job.base_ref])?;
+        refused("no longer pins");
+        worktree_git(&project, ["update-ref", &job.base_ref, &job.base])?;
+
+        let loaded = Worktree::load(&room, "saved")?;
+        assert!(loaded.finish(&room, "saved")?.is_none());
+        assert_eq!(room_head(&project)?, head);
+        assert_worktree_removed(&job);
+        assert!(!record.exists());
+        refused("no worktree record");
+        Ok(())
+    }
+
+    #[test]
+    fn integration_checkout_keeps_ignored_build_output_and_drops_other_files() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        commit_file(&project, ".gitignore", "target/\n")?;
+        let first = commit_file(&project, "src", "one")?;
+        let room = Room::init(&project)?;
+        let checkout = integration_checkout(&room)?;
+        let path = checkout.path().to_owned();
+        assert!(!path.starts_with(&project));
+        checkout.checkout(&first)?;
+        assert_eq!(fs::read_to_string(path.join("src"))?, "one");
+        assert!(!path.join(".git").exists());
+
+        fs::create_dir(path.join("target"))?;
+        fs::write(path.join("target/cache"), "build output")?;
+        fs::write(path.join("stray"), "test output")?;
+        fs::write(path.join("src"), "edited by a test")?;
+        worktree_git(&path, ["init", "-q", "nested"])?;
+        let second = commit_file(&project, "added", "two")?;
+        drop(checkout);
+
+        let checkout = integration_checkout(&room)?;
+        assert_eq!(checkout.path(), path);
+        checkout.checkout(&second)?;
+        assert_eq!(
+            fs::read_to_string(path.join("target/cache"))?,
+            "build output"
+        );
+        assert!(!path.join("stray").exists());
+        assert!(!path.join("nested").exists());
+        assert_eq!(fs::read_to_string(path.join("src"))?, "one");
+        assert_eq!(fs::read_to_string(path.join("added"))?, "two");
+        assert!(checkout.git(&["symbolic-ref", "-q", "HEAD"]).is_err());
+        assert!(checkout.checkout("not-a-commit").is_err());
+
+        // Back to an older commit: files it lacks go away, build output stays.
+        checkout.checkout(&first)?;
+        assert!(!path.join("added").exists());
+        assert!(path.join("target/cache").is_file());
+        assert_eq!(room_head(&project)?, second);
+        Ok(())
+    }
+
+    #[test]
+    fn lists_leftover_worktrees_by_class() -> Result<()> {
+        let (dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+
+        let merged = Worktree::create(&room, "merged")?;
+        commit_file(&merged.path, "merged-result", "merged work")?;
+        let checkout = merged.path.to_str().unwrap();
+        worktree_git(&merged.common_git_dir, ["worktree", "lock", checkout])?;
+        assert!(merged.finish(&room, "merged")?.is_some());
+        worktree_git(&merged.common_git_dir, ["worktree", "unlock", checkout])?;
+        fs::create_dir_all(room.path().join("jobs"))?;
+        fs::write(room.path().join("jobs/merged.json"), "{}")?;
+
+        let unmerged = Worktree::create(&room, "unmerged")?;
+        commit_file(&unmerged.path, "unmerged-result", "unmerged work")?;
+        let unsaved = Worktree::create(&room, "unsaved")?;
+        fs::write(unsaved.path.join("draft"), "never committed")?;
+        let broken = Worktree::create(&room, "broken")?;
+        fs::remove_file(broken.record_path())?;
+        let pin = format!(
+            "refs/roomia/worktrees/{}-ghost",
+            state::path_digest(room.path())
+        );
+        worktree_git(&project, ["update-ref", &pin, &merged.base])?;
+        let other = Room::init_with_workspace(dir.path().join("other-room"), Some(&project))?;
+        Worktree::create(&other, "foreign")?;
+        drop(integration_checkout(&room)?);
+
+        let leftovers = list_leftovers(&room)?;
+        let ids: Vec<_> = leftovers.iter().map(|left| left.id.as_str()).collect();
+        assert_eq!(ids, ["broken", "ghost", "merged", "unmerged", "unsaved"]);
+        assert!(
+            matches!(&leftovers[0].state, LeftoverState::Unreadable(reason) if reason.contains("no worktree record")),
+            "{:?}",
+            leftovers[0]
+        );
+        assert_eq!(leftovers[1].state, LeftoverState::PinOnly);
+        assert_eq!(leftovers[2].state, LeftoverState::Merged);
+        assert!(leftovers[2].job_record);
+        assert!(!leftovers[3].job_record);
+        assert_eq!(leftovers[2].path, merged.record_path().parent().unwrap());
+        assert_eq!(leftovers[3].state, LeftoverState::Unmerged);
+        assert_eq!(leftovers[4].state, LeftoverState::Unsaved);
+
+        assert!(Worktree::load(&room, "merged")?.cleanup().is_none());
+        assert_worktree_removed(&merged);
+        let ids: Vec<_> = list_leftovers(&room)?
+            .into_iter()
+            .map(|left| left.id)
+            .collect();
+        assert_eq!(ids, ["broken", "ghost", "unmerged", "unsaved"]);
         Ok(())
     }
 
