@@ -245,12 +245,8 @@ impl Budgets {
                 Ok((levels, until))
             };
             match parse() {
-                Ok((_, Some((text, deadline)))) if deadline <= now => {
-                    self.warnings.insert(
-                        name.to_owned(),
-                        format!("ignoring {location}: until {text} has expired"),
-                    );
-                }
+                // An expired temporary limit is dropped silently; the user-wide limit applies.
+                Ok((_, Some((_, deadline)))) if deadline <= now => {}
                 Ok((levels, until)) => {
                     self.overrides
                         .insert(name.to_owned(), (Ok(levels), until.map(|(text, _)| text)));
