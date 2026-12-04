@@ -24,6 +24,7 @@ use crate::{
     adapters::{agy, claude, codex, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     estimates::{Estimates, limit},
+    merge_queue::{MergeOutcome, MergeState},
     registry,
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
@@ -178,7 +179,7 @@ struct Job {
     /// The call resumes a stored session (`continue`), so it waits for its agent's other jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     continues: bool,
-    /// The merge queue's outcome (see `Jobs::record_merge`). Opaque here.
+    /// The merge queue's serialized outcome (see `Jobs::record_merge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge: Option<Value>,
     /// When the job entered `Merging`; `finish` moves `started` by the wait so that it counts
@@ -1267,16 +1268,23 @@ impl Jobs {
         }
         let was_merging = job.status == Status::Merging;
         if !(job.status.seated() || job.status == Status::Queued || was_merging) {
+            // The adapter finishes the merge with the agent's reply already saved. Keep
+            // the final call metadata supplied by the outer runner, including its job ID.
+            if job.merge.is_some()
+                && matches!(job.status, Status::Done | Status::Blocked)
+                && let Ok(result) = run
+            {
+                let status = job.status;
+                self.complete(&mut job, result)?;
+                job.status = status;
+                self.save(&job)?;
+            }
             return Ok(());
         }
-        job.mark_finished();
-        if was_merging
-            && let (Some(merging), Some(finished)) = (job.merge_started.take(), job.finished)
-        {
-            // Time in the merge queue is neither runtime nor an estimate sample.
-            let waited = (finished - merging).max(chrono::Duration::zero());
-            job.started += waited;
-            job.merge_seconds = Some(waited.num_milliseconds() as f64 / 1000.0);
+        if was_merging {
+            finish_merge_timing(&mut job);
+        } else {
+            job.mark_finished();
         }
         job.plan = None;
         let late_output = run
@@ -1285,6 +1293,7 @@ impl Jobs {
             .filter(|_| job.violation.is_none())
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
+                    && !error.is::<crate::adapter::WorktreeSealFailed>()
                     && !error.is::<crate::adapters::opencode::FreeLimit>()
                     && !error.is::<crate::quota::LimitReached>()
             })
@@ -2071,7 +2080,7 @@ impl Jobs {
                 "text": read_handoff_reply(&self.handoff_result(&id))?,
                 "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
             })),
-            Status::Done => {
+            Status::Done | Status::Blocked if job.result.is_some() => {
                 let mut result = job.result.clone().context("missing job result")?;
                 let path = self.path(&id, "md")?;
                 let text = fs::read_to_string(&path)
@@ -2080,8 +2089,13 @@ impl Jobs {
                     result["tests"] = tests.into();
                 }
                 result["text"] = text.into();
+                if job.status == Status::Blocked {
+                    result["status"] = json!(job.status);
+                    result["error"] = json!(job.error);
+                }
                 Ok(result)
             }
+            Status::Done => bail!("missing job result"),
             Status::Queued => bail!("job is queued"),
             Status::Running => bail!("{} is still running", job.label()),
             Status::Waiting => bail!("{}", job.label()),
@@ -2179,6 +2193,12 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
+        if job.merge.as_ref().is_some_and(|merge| {
+            serde_json::from_value::<MergeState>(merge["state"].clone())
+                .is_ok_and(MergeState::landed)
+        }) {
+            bail!("{} already merged", job.label());
+        }
         ensure!(job.status.pending(), "{} is no longer running", job.label());
         if job.status.seated() {
             ensure!(job.plan.is_some(), "only background jobs can be cancelled");
@@ -2225,12 +2245,67 @@ impl Jobs {
         self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)
     }
 
-    /// Stores the merge queue's outcome on the job. The value is opaque to this file.
+    /// Keeps the agent result available if a different runner recovers the merge.
+    pub(crate) fn save_merge_result(&self, id: &str, mut result: Value) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        ensure!(job.status.seated() && !job.stopping, "job cancelled");
+        // The reply was already saved by the adapter.
+        let object = result.as_object_mut().context("missing job result")?;
+        object.remove("text");
+        object.insert("id".into(), id.into());
+        job.result = Some(result);
+        self.save(&job)
+    }
+
+    /// Stores the merge queue's outcome on the job and finishes recovered entries, which
+    /// have no original runner left to call `finish_merge`.
     pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
+            let landed = outcome.state.landed();
+            let warning = crate::adapter::merge_warning(&outcome);
+            job.workspace_warning.clone_from(&warning);
+            if let Some(result) = &mut job.result {
+                result["merge"] = merge.clone();
+                if !landed {
+                    result["worktree_merge_blocked"] = true.into();
+                }
+                if let Some(warning) = warning {
+                    result["warning"] = warning.into();
+                }
+            }
+            // A stop can arrive after the fast-forward but before the outcome is written.
+            let cancelled_after_landing = landed
+                && job.status == Status::Failed
+                && job.error.as_deref() == Some("cancelled")
+                && job.merge_started.is_some();
+            if (outcome.recovered && job.status == Status::Merging) || cancelled_after_landing {
+                self.complete_merge(&mut job, landed, outcome.reason);
+            }
+        }
         job.merge = Some(merge);
         self.save(&job)
+    }
+
+    /// Finishes a merging job. Calls after a recorded cancellation or completion are harmless.
+    pub fn finish_merge(&self, id: &str, ok: bool, error: Option<String>) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.status == Status::Merging {
+            self.complete_merge(&mut job, ok, error);
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    fn complete_merge(&self, job: &mut Job, ok: bool, error: Option<String>) {
+        finish_merge_timing(job);
+        job.plan = None;
+        job.status = if ok { Status::Done } else { Status::Blocked };
+        job.error = (!ok).then(|| error.unwrap_or_else(|| "merge blocked".into()));
+        self.note_overrun(job);
     }
 
     /// Hide a finished job from the status line when `dismiss = "leader"`.
@@ -2286,6 +2361,16 @@ impl Jobs {
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         }))
+    }
+}
+
+fn finish_merge_timing(job: &mut Job) {
+    job.mark_finished();
+    if let (Some(merging), Some(finished)) = (job.merge_started.take(), job.finished) {
+        // Time in the merge queue is neither runtime nor an estimate sample.
+        let waited = (finished - merging).max(chrono::Duration::zero());
+        job.started += waited;
+        job.merge_seconds = Some(waited.num_milliseconds() as f64 / 1000.0);
     }
 }
 
@@ -3246,6 +3331,39 @@ mod tests {
         let view = jobs.view(&refused, 100)?;
         assert_eq!(view["blocked_reason"], "conflict in a.rs");
         assert_eq!(view["merge"]["state"], "blocked");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_finishes_a_dead_runners_job_with_its_saved_reply() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for (id, state, status) in [
+            ("landed", "accepted", "done"),
+            ("conflict", "conflict", "blocked"),
+        ] {
+            seated(&jobs, id, 1)?;
+            jobs.save_reply(id, "agent reply")?;
+            jobs.save_merge_result(id, json!({"text": "agent reply", "agent": "codex"}))?;
+            jobs.enter_merge(id)?;
+            let mut job = jobs.read(id)?;
+            job.pid = u32::MAX;
+            jobs.save(&job)?;
+            let merge = json!({"state": state, "reason": "merge outcome", "recovered": true});
+            jobs.record_merge(id, merge.clone())?;
+            let view = jobs.status(Some(id))?;
+            assert_eq!(view["status"], status);
+            assert!(view["merge_seconds"].is_number());
+            let result = jobs.result(id)?;
+            assert_eq!(result["text"], "agent reply");
+            assert_eq!(result["merge"], merge);
+            if status == "blocked" {
+                assert_eq!(view["blocked_reason"], "merge outcome");
+                assert_eq!(result["worktree_merge_blocked"], true);
+            }
+        }
         Ok(())
     }
 
