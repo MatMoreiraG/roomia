@@ -453,8 +453,11 @@ fn sandbox_root(native: bool, native_workspace: bool) -> Command {
     if !native {
         wrapper.args(["--tmpfs", "/tmp"]);
     } else if !native_workspace {
+        // Codex's own bubblewrap treats /tmp as a writable root and creates /tmp/.git as a
+        // protected mount point there. Under the read-only root that fails with
+        // "Can't create file /tmp/.git: Read-only file system", so give it a private /tmp.
         wrapper
-            .args(["--tmpfs", "/var/tmp"])
+            .args(["--tmpfs", "/tmp", "--tmpfs", "/var/tmp"])
             .env("TMPDIR", "/var/tmp");
     }
     wrapper
@@ -574,10 +577,106 @@ mod tests {
     use crate::adapter::spawn;
 
     #[test]
+    fn isolated_native_sandbox_lets_codex_create_its_tmp_git_mount_point() -> Result<()> {
+        use crate::{roles, room::Room, route::Settings, workspace::Worktree};
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let project = fixture.path().join("project");
+        let room = Room::init(&project)?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output = crate::test_git(room.path()).args(args).output()?;
+            assert!(output.status.success(), "{:?}", output.stderr);
+        }
+        let worktree = Worktree::create(&room, "tmp-git")?;
+        let settings = Settings::load(room.path())?;
+        let policy = roles::Policy::load(&room)?;
+        let mut role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("senior"),
+            |_| Ok(None),
+        )?;
+        role.protection.use_worktree(&worktree);
+        let wrapper = sandbox_command(
+            room.path(),
+            &worktree.path,
+            SandboxPolicy {
+                routing: &room.path().join("routing.toml"),
+                role: Some(&role),
+                hooks: None,
+                native: true,
+            },
+            HomeMounts {
+                home: fixture.path(),
+                mode: SandboxHome::Real,
+                hide: &[],
+            },
+            &[],
+        )?;
+        // The job's checkout is the writable workspace and /tmp is not the shared host one.
+        let args: Vec<_> = wrapper.get_args().collect();
+        let checkout = worktree.path.as_os_str();
+        assert!(
+            args.windows(3)
+                .any(|args| args == [std::ffi::OsStr::new("--bind"), checkout, checkout])
+        );
+        assert!(args.windows(2).any(|args| args == ["--tmpfs", "/tmp"]));
+
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
+            // Codex's workspace-write mode runs its own bubblewrap with /tmp as a writable root
+            // and mounts /dev/null on /tmp/.git. That needs a /tmp it may create files in.
+            let mut inner = Command::new(BWRAP);
+            inner.args([
+                "--unshare-user",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--bind",
+                "/tmp",
+                "/tmp",
+                "--ro-bind",
+                "/dev/null",
+                "/tmp/.git",
+                "--",
+                "/bin/true",
+            ]);
+            spawn(wrap(wrapper, inner), Duration::from_secs(5), |_| Ok(()))?
+                .ensure_success("nested bubblewrap with /tmp/.git")?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checkout_root_room_keeps_the_private_git_mounts() -> Result<()> {
         use crate::{roles, room::Room, route::Settings, workspace::Worktree};
 
-        let fixture = tempfile::tempdir()?;
+        let fixture = crate::sandbox_fixture_dir()?;
         let project = fixture.path().join("project");
         let room = Room::init(&project)?;
         for args in [
