@@ -414,6 +414,7 @@ impl JobSummary {
     pub fn unread_finish(&self) -> bool {
         self.background != Some(false)
             && self.seen_at.is_none()
+            && self.dismissed.is_none()
             && self.finished.is_some()
             && !self.status.pending()
     }
@@ -589,6 +590,12 @@ pub fn brief_output_path(task: &str) -> Option<&str> {
 }
 
 pub struct Jobs(PathBuf);
+
+#[derive(Default)]
+pub struct Submission {
+    pub max_unread: Option<usize>,
+    pub decision: Option<Value>,
+}
 
 impl Jobs {
     /// Unread background results, including jobs whose chair was reused.
@@ -1231,12 +1238,25 @@ impl Jobs {
         task: &str,
         plan: Value,
     ) -> Result<Value> {
+        self.start_with(room, agent, config, task, plan, Submission::default())
+    }
+
+    pub fn start_with(
+        &self,
+        room: &Room,
+        agent: &str,
+        config: &Config,
+        task: &str,
+        plan: Value,
+        submission: Submission,
+    ) -> Result<Value> {
         let capacity = RoomPolicy::load(room.path())?.chairs;
         let settings = Settings::load(room.path())?;
         let current = env::current_exe().ok();
         let runner = runner_path(current.as_deref(), env::var_os("PATH"))
             .context("cannot find an executable roomia job runner")?;
         let _lock = self.lock()?;
+        self.check_unread(submission.max_unread)?;
         let (id, log) = self.reserve_id(job_seed())?;
         // The runner verifies its live Roomia parent before reading this digest.
         // Keep the submitter alive until the runner has authenticated it.
@@ -1271,6 +1291,7 @@ impl Jobs {
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
         job.plan = Some(plan);
+        job.decision = submission.decision;
         let ready = confirmation
             .as_mut()
             .map_or(Ok(()), wait_quota_confirmation);
@@ -1348,6 +1369,25 @@ impl Jobs {
         execute: impl FnOnce(&str) -> Result<T>,
         job_result: impl FnOnce(&T) -> Value,
     ) -> Result<T> {
+        self.run_sync_with(
+            agent,
+            config,
+            task,
+            execute,
+            job_result,
+            Submission::default(),
+        )
+    }
+
+    pub fn run_sync_with<T>(
+        &self,
+        agent: &str,
+        config: &Config,
+        task: &str,
+        execute: impl FnOnce(&str) -> Result<T>,
+        job_result: impl FnOnce(&T) -> Value,
+        submission: Submission,
+    ) -> Result<T> {
         let room = self.0.parent().context("missing room")?;
         let capacity = RoomPolicy::load(room)?.chairs;
         let settings = Settings::load(room)?;
@@ -1355,6 +1395,7 @@ impl Jobs {
         let _runner;
         let (id, log) = {
             let _lock = self.lock()?;
+            self.check_unread(submission.max_unread)?;
             let (id, log) = self.reserve_id(job_seed())?;
             #[cfg(target_os = "linux")]
             {
@@ -1363,7 +1404,9 @@ impl Jobs {
                     .and_then(|()| self.hold_runner_lock(&id))
                     .map_err(|error| self.discard_start(&id, error))?;
             }
-            self.save(&Job::queued(id.clone(), agent, config, task, process::id()))
+            let mut job = Job::queued(id.clone(), agent, config, task, process::id());
+            job.decision = submission.decision;
+            self.save(&job)
                 .and_then(|()| self.schedule(capacity, &settings))
                 .map_err(|error| self.discard_start(&id, error))?;
             (id, log)
@@ -2039,13 +2082,21 @@ impl Jobs {
         json!({
             "id": job.id, "chair": job.chair, "label": job.label(),
             "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on,
-            "task": job.task.lines().next().unwrap_or_default().chars().take(100).collect::<String>(),
+            "task": Self::task_summary(job),
         })
     }
 
-    pub fn overview_with_unread(&self) -> Result<(Vec<Value>, Vec<Value>)> {
-        let _lock = self.lock()?;
-        let jobs = self.refreshed()?;
+    fn task_summary(job: &Job) -> String {
+        job.task
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(100)
+            .collect()
+    }
+
+    fn unread_jobs(jobs: &[Job]) -> Vec<&Job> {
         let since = Utc::now() - chrono::TimeDelta::days(1);
         let mut unread: Vec<_> = jobs
             .iter()
@@ -2054,10 +2105,42 @@ impl Jobs {
                     && !job.status.pending()
                     && job.finished.is_some_and(|time| time >= since)
                     && job.seen_at.is_none()
+                    && job.dismissed.is_none()
             })
             .collect();
         unread.sort_unstable_by_key(|job| (std::cmp::Reverse(job.finished), &job.id));
-        let unread = unread
+        unread
+    }
+
+    /// Called with the jobs lock held, before reserving a job ID.
+    fn check_unread(&self, max_unread: Option<usize>) -> Result<()> {
+        let Some(max_unread) = max_unread else {
+            return Ok(());
+        };
+        let jobs = self.refreshed()?;
+        let unread = Self::unread_jobs(&jobs);
+        if unread.len() > max_unread {
+            let first = unread[0];
+            let ids = unread
+                .iter()
+                .map(|job| job.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!(
+                "Finished jobs are unread ({ids}). Read {} first with `job_result` (id: \"id {}\"): {} ({})",
+                first.id,
+                first.id,
+                Self::task_summary(first),
+                first.label(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn overview_with_unread(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+        let _lock = self.lock()?;
+        let jobs = self.refreshed()?;
+        let unread = Self::unread_jobs(&jobs)
             .into_iter()
             .take(10)
             .map(Self::overview_entry)
@@ -2537,7 +2620,7 @@ impl Jobs {
         self.note_overrun(job);
     }
 
-    /// Hide a finished job from the status line when `dismiss = "leader"`.
+    /// Clear a finished job from unread results and hide its job line in leader dismiss mode.
     pub fn dismiss(&self, id: &str) -> Result<Value> {
         let lock = self.lock()?;
         let id = self.resolve(id)?;

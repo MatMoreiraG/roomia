@@ -57,6 +57,9 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [mcp]
 # max_block = "5m"  # no separate budget when omitted
 # progress_chars = 400
+# [leader]
+# require_model_reason = true  # require a reason to use a model other than the routing default
+# max_unread = 0  # finished unread jobs allowed before another call
 # [accounts]
 # failover = false
 # [lessons]

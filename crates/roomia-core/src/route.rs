@@ -336,11 +336,14 @@ impl Settings {
     }
 
     pub fn model(&self, agent: &str) -> Option<&str> {
-        let entry = self.0.get(agent)?;
-        entry
-            .model
-            .as_deref()
-            .or_else(|| (entry.adapter == "local").then_some(crate::adapters::local::DEFAULT_MODEL))
+        self.configured_model(agent).or_else(|| {
+            (self.adapter(agent) == Some("local")).then_some(crate::adapters::local::DEFAULT_MODEL)
+        })
+    }
+
+    /// The model set in routing.toml, before any adapter default.
+    pub fn configured_model(&self, agent: &str) -> Option<&str> {
+        self.0.get(agent)?.model.as_deref()
     }
 
     pub fn models(&self, agent: &str) -> Option<&[String]> {

@@ -165,6 +165,190 @@ fn data(reply: &Value) -> Value {
     serde_json::from_str(content(reply)).unwrap()
 }
 
+#[test]
+fn leader_model_override_needs_a_reason_when_routing_has_a_default() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let routing = room.path().join("routing.toml");
+    let models = "[codex]\nmodels = ['default-model', 'other-model']\n";
+    fs::write(&routing, format!("{models}model = 'default-model'\n"))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[statusline.default_models]\ncodex = 'other-model'\n",
+    )?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let mcp = |name, args| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let mut args = json!({"agent":"codex", "task":"Review the patch", "model":"other-model"});
+    for agent in ["codex", "auto"] {
+        args["agent"] = agent.into();
+        let refusal = mcp("call_agent", args.clone())?;
+        assert_eq!(refusal["result"]["isError"], true);
+        let text = content(&refusal);
+        assert!(
+            text.contains("codex defaults to default-model in routing.toml"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "add a `reason` with one or two lines explaining why this model is needed"
+            ),
+            "{text}"
+        );
+    }
+    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
+
+    args["agent"] = "codex".into();
+    let reason = "The patch crosses two crates.\nUse the model with more context.";
+    args["reason"] = reason.into();
+    let started = data(&mcp("call_agent", args.clone())?);
+    let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
+    assert_eq!(status["decision"]["reason"], reason);
+
+    args.as_object_mut().unwrap().remove("reason");
+    args["model"] = "default-model".into();
+    data(&mcp("call_agent", args.clone())?);
+    args["model"] = "other-model".into();
+    fs::write(
+        room.path().join("room.toml"),
+        "[leader]\nrequire_model_reason = false\n",
+    )?;
+    data(&mcp("call_agent", args.clone())?);
+
+    fs::write(room.path().join("room.toml"), "")?;
+    fs::write(&routing, models)?;
+    let reply = data(&mcp("call_agent", args)?);
+    let warning = reply["model_hint"].as_str().unwrap();
+    assert!(
+        warning.contains("Set `model` under `[codex]` in routing.toml"),
+        "{warning}"
+    );
+    Ok(())
+}
+
+#[test]
+fn leader_call_limit_counts_unread_successes_and_failures() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let config = room.path().join("room.toml");
+    fs::write(&config, "[calls]\nnotes = 'none'\nreply_lines = 0\n")?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+for task do :; done
+case "$task" in
+  slow-ok|slow-fail)
+    until [ -f "release" ]; do /bin/sleep 0.02; done
+    ;;
+esac
+if [ "$task" = slow-fail ]; then
+  echo 'fixture failed' >&2
+  exit 1
+fi
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let mcp = |name, args| -> Result<Value> {
+        Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let call = |task, background| {
+        mcp(
+            "call_agent",
+            json!({"agent":"codex", "task":task, "background":background, "timeout":"8s"}),
+        )
+    };
+    let selector = |id: &Value| json!({"id": format!("id {}", id.as_str().unwrap())});
+    let ok = data(&call("slow-ok", true)?)["id"].clone();
+    let fail = data(&call("slow-fail", true)?)["id"].clone();
+    let unread = || -> Result<Vec<Value>> {
+        let status = data(&mcp("room_status", json!({"compact":true}))?);
+        Ok(status["unread_jobs"].as_array().unwrap().clone())
+    };
+    assert!(unread()?.is_empty());
+    fs::write(room.path().join("release"), "")?;
+    let started = std::time::Instant::now();
+    let unread = loop {
+        let jobs = unread()?;
+        if jobs.len() == 2 {
+            break jobs;
+        }
+        anyhow::ensure!(
+            started.elapsed().as_secs() < 8,
+            "jobs did not finish: {jobs:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(
+        unread
+            .iter()
+            .any(|job| job["id"] == ok && job["status"] == "done")
+    );
+    assert!(
+        unread
+            .iter()
+            .any(|job| job["id"] == fail && job["status"] == "failed"),
+        "{unread:?}"
+    );
+    let refusal = call("blocked", false)?;
+    assert_eq!(refusal["result"]["isError"], true);
+    let message = content(&refusal);
+    assert!(
+        message.contains(ok.as_str().unwrap()) && message.contains(fail.as_str().unwrap()),
+        "{message}"
+    );
+    assert!(message.contains("first with `job_result`"), "{message}");
+    assert!(
+        message.contains(unread[0]["task"].as_str().unwrap()),
+        "{message}"
+    );
+
+    fs::write(&config, "[leader]\nmax_unread = 2\n")?;
+    data(&call("at the limit", false)?);
+    fs::write(&config, "[leader]\nmax_unread = 1\n")?;
+    assert_eq!(call("above the limit", true)?["result"]["isError"], true);
+    data(&mcp("job_result", selector(&ok))?);
+    data(&call("one unread", false)?);
+    fs::write(&config, "")?;
+    assert_eq!(
+        call("failed job is still unread", false)?["result"]["isError"],
+        true
+    );
+    data(&mcp("job_dismiss", selector(&fail))?);
+    data(&call("nothing unread", false)?);
+
+    let waiting = data(&call("read by MCP wait", true)?)["id"].clone();
+    let waiting = selector(&waiting);
+    let args = json!({"ids": [waiting["id"]], "timeout_seconds": 5});
+    let reply = data(&mcp("job_wait", args)?);
+    assert_eq!(reply["finished"][0]["result"]["text"], "Finished.");
+    let waiting = data(&call("read by CLI wait", true)?)["id"].clone();
+    let selector = selector(&waiting);
+    let output = cli(&room, dir.path())
+        .args(["job", "wait", selector["id"].as_str().unwrap()])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    data(&call("both waits cleared their results", false)?);
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
@@ -178,7 +362,7 @@ fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
     let room = Room::init(fixture.join("room"))?;
     fs::write(
         room.path().join("room.toml"),
-        "[calls]\nnotes = 'none'\nreply_lines = 0\n",
+        "[calls]\nnotes = 'none'\nreply_lines = 0\n[leader]\nmax_unread = 6\n",
     )?;
     fs::write(
         room.path().join("routing.toml"),
@@ -976,7 +1160,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
                 4,
                 "call_agent",
                 json!({"agent":"opencode","task":"Format files","model":"example/paid",
-                       "session_hours": 3, "reason": "Junior formatting; my 5h is busy\nignored"}),
+                       "session_hours": 3, "reason": "Junior formatting; my 5h is busy\nUse the paid model for this comparison."}),
             ),
         ],
         false,
@@ -1004,7 +1188,10 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
         false,
     )?;
     let decision = &data(&status[0])["decision"];
-    assert_eq!(decision["reason"], "Junior formatting; my 5h is busy");
+    assert_eq!(
+        decision["reason"],
+        "Junior formatting; my 5h is busy\nUse the paid model for this comparison."
+    );
     assert_eq!(decision["session_hours"], 3.0);
     assert!(decision["at"].is_string() && decision["windows"].is_array());
     Ok(())
@@ -1063,7 +1250,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit"}),
+                json!({"agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit",
+                       "reason":"Exercise the same explicit model on both attempts."}),
             ),
         ],
         false,
@@ -1159,6 +1347,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
 fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 1\n")?;
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
@@ -3537,7 +3726,10 @@ fn workspace_locks_span_rooms_and_track_shared_changes() -> Result<()> {
     symlink(&work, &alias)?;
     fs::write(
         b.path().join("room.toml"),
-        format!("workspace = {:?}\n", alias.to_str().unwrap()),
+        format!(
+            "workspace = {:?}\n[leader]\nmax_unread = 1\n",
+            alias.to_str().unwrap()
+        ),
     )?;
     let b = Room::open(b.path())?;
     trust_fixture(&b, dir.path())?;
@@ -5060,7 +5252,7 @@ fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()
         .unwrap()["description"]
         .as_str()
         .unwrap();
-    assert!(description.contains("auto") && description.contains("no effect"));
+    assert!(description.contains("unread results") && description.contains("usual timer"));
     let result = data(&replies[1]);
     assert_eq!(result["ok"], true);
     assert_eq!(result["effective"], false);
@@ -5811,6 +6003,7 @@ fn a_rough_estimate_near_the_cap_warns_before_work_starts() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 1\n")?;
     fs::write(
         room.path().join("routing.toml"),
         "[codex]\nlimits = { five_hour = 80 }\n",

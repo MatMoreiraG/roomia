@@ -6,7 +6,7 @@ use roomia_core::{
     adapter::{Config, Effort},
     adapters::opencode::{FreeLimit, limit_first},
     call_policy::{Continue, Mode, RoomPolicy},
-    jobs::{self, Jobs},
+    jobs::{self, Jobs, Submission},
     merge_queue,
     quota::{Budgets, LimitReached},
     roles,
@@ -199,6 +199,7 @@ pub struct Options {
     /// Kind of work for auto routing; matches `routes` in routing.toml (not the permission `role`).
     pub kind: Option<String>,
     pub mcp: bool,
+    pub decision: Option<Value>,
     pub continuation: Option<Continue>,
     pub role: Option<String>,
 }
@@ -421,10 +422,29 @@ pub fn call(
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
     let mut ordinary = 0;
+    let check_model = options.mcp && policy.leader.require_model_reason;
+    let reason = options
+        .decision
+        .as_ref()
+        .and_then(|note| note["reason"].as_str());
     for (index, instance) in agents.iter().enumerate() {
         let (mut config, mode) = config(&instance.name, &options, &settings, &policy);
         config.confirm_quota &= index == 0;
         instance.configure(&mut config);
+        if check_model
+            && reason.is_none()
+            && let Some(model) = options.model.as_deref()
+            && let Some(default) = settings.configured_model(&instance.name)
+            && model != default
+        {
+            if index != 0 {
+                continue;
+            }
+            anyhow::bail!(
+                "{} defaults to {default} in routing.toml. To call {model}, add a `reason` with one or two lines explaining why this model is needed.",
+                instance.name,
+            );
+        }
         let mut prepare = || -> Result<_> {
             let choices = Choices::load(instance, &settings);
             let model_warning = choices.model_warning(
@@ -624,23 +644,44 @@ pub fn call(
         )
         .collect::<Vec<_>>()
         .join(" ");
+    let submission = Submission {
+        max_unread: options.mcp.then_some(policy.leader.max_unread),
+        decision: options.decision,
+    };
     let result = if background {
         let plan = json!({
             "attempts": attempts.iter().map(Attempt::to_json).collect::<Vec<_>>(),
             "mcp": options.mcp,
             "auto": auto,
         });
-        jobs.start(room, first.agent.name(), &first.config, task, plan)
+        jobs.start_with(
+            room,
+            first.agent.name(),
+            &first.config,
+            task,
+            plan,
+            submission,
+        )
     } else {
-        jobs.run_sync(
+        jobs.run_sync_with(
             first.agent.name(),
             &first.config.clone(),
             task,
             |id| execute(room, task, attempts, options.mcp, auto, false, id),
             Value::clone,
+            submission,
         )
     };
     let mut result = result;
+    if check_model
+        && let Ok(value) = result.as_mut()
+        && let Some(agent) = value["agent"].as_str()
+        && settings.configured_model(agent).is_none()
+    {
+        value["model_hint"] =
+            format!("Set `model` under `[{agent}]` in routing.toml to define its default model.")
+                .into();
+    }
     if background
         && let Ok(value) = result.as_mut()
         && let Some(note) = busy_agent_note(room, &jobs, first_name, value)
