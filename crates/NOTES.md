@@ -168,15 +168,28 @@ Read the bundled cards in `crates/roomia-core/agents/` via `roomia agents --manu
 `agent_manual {agent?}`. Instances inherit the adapter's card. The card then adds the user's notes from
 `~/.config/roomia/agents/<name>.md` (shared by every room) and the room's notes from `agents/<name>.md`,
 in that order, 40 lines in total. `agent_manual {agent: "leader"}` returns the leader card
-(`agents/leader.md`, working rules for a leader without private memory); `leader` is not a callable agent. The card reserves space for the newest eight lessons from
-`~/.config/roomia/agents/<name>.lessons.md`. The first leader or user read of a finished job through
-`job_result`, `job_wait` or the CLI result commands records its completion date, model, effort,
-role, wall time, input, cache share, output and comparison with the agent’s earlier costs. The
-line flags a failed job or one that exceeds the explicit estimate. The comparison uses up to 30
-earlier jobs in the same room from `costs.log`, including adapter time. The result also shows
-`cost_summary` when the log has measurements. The store keeps 40 automatic facts and 100 judgment
-lines per agent. Use MCP `agent_lesson` or `roomia lesson AGENT TEXT` to append a judgment of up to
-300 characters.
+(`agents/leader.md`, working rules for a leader without private memory); `leader` is not a callable
+agent.
+
+Use `roomia lessons add AGENT "text"` or MCP `agent_lesson` to log a one-line judgment of up to 300
+characters in `<room>/agents/<name>.lessons.log`. The entry includes its date and the latest completed
+job's ID, model, effort, role, wall time, token counts and median comparison when available. Select
+an older job with `--job ID` (MCP `job`). The comparison uses up to 30 earlier jobs of the same agent
+in this room's `costs.log`. At completion Roomia logs input, output or adapter time at least twice
+or at most half the positive median, quota and timeout stops, merge conflicts, tests that pass on
+retry, and reports of failed Cargo tests when the merge queue's tests pass.
+
+Set `[lessons] max_lines` in `room.toml` to change the default of 100 entries per agent. At the limit
+the next CLI command or MCP tool reply tells the leader once per log. `roomia lessons review AGENT`
+and MCP `agent_lesson_review` group entries by case, punctuation and whitespace, show matches in
+other agents' active logs, and list the current card and the cost of adding each point. The token
+estimate is one token per four bytes including the bullet and newline. The keyword check looks for
+the candidate's keywords together on one card line. A review above the limit replaces
+`<name>.lessons.log.old` with the active log and resets it to its header.
+
+`roomia lessons promote AGENT "text"` appends one bullet to the room notes. Add `--user` to append
+to the user notes shared across rooms. The manual card shows notes within its existing line budget.
+Older user-wide `<name>.lessons.md` files remain on disk for reference.
 
 ## Roles and folder trust
 

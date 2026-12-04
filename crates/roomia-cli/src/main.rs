@@ -31,6 +31,7 @@ mod cost;
 mod handoff;
 mod instances;
 mod lead;
+mod lesson_log;
 mod manual;
 mod mcp;
 mod providers;
@@ -65,7 +66,12 @@ enum Action {
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         manual: Option<String>,
     },
-    /// Note what a job taught about an agent; it shows on the agent's manual card in every room.
+    /// Add, review or promote lessons about an agent in this room.
+    Lessons {
+        #[command(subcommand)]
+        action: LessonAction,
+    },
+    /// Add a lesson to this room's log.
     Lesson {
         agent: String,
         lesson: String,
@@ -242,6 +248,27 @@ enum Action {
         agent: String,
         #[arg(long, hide = true)]
         run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LessonAction {
+    /// Add a lesson, using the latest completed job unless given an ID.
+    Add {
+        agent: String,
+        text: String,
+        #[arg(long)]
+        job: Option<String>,
+    },
+    /// Read the log next to the current card and archive it if over the limit.
+    Review { agent: String },
+    /// Write a lesson into the agent's room notes.
+    Promote {
+        agent: String,
+        text: String,
+        /// Write to the user's notes shared by all rooms.
+        #[arg(long)]
+        user: bool,
     },
 }
 
@@ -666,17 +693,35 @@ fn main() -> Result<()> {
     };
     let room_path = located.as_path();
     let explicit_room = cli.room.is_some().then_some(room_path);
-    match cli.command {
+    let notify = !matches!(
+        cli.command,
+        Action::Mcp | Action::JobRun { .. } | Action::Statusline { .. }
+    );
+    let result = run(cli.command, cwd, room_path, explicit_room);
+    if notify {
+        for notice in lesson_log::notices(room_path) {
+            eprintln!("{notice}");
+        }
+    }
+    result
+}
+
+fn run(
+    command: Action,
+    cwd: PathBuf,
+    room_path: &Path,
+    explicit_room: Option<&Path>,
+) -> Result<()> {
+    match command {
         Action::Handoff {
             command: HandoffAction::Gemini { task },
         } => {
             can_delegate()?;
             println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
         }
-        Action::Statusline { no_color } => providers::claude_code::statusline::run(
-            cli.room.as_deref().map(|_| room_path),
-            no_color,
-        ),
+        Action::Statusline { no_color } => {
+            providers::claude_code::statusline::run(explicit_room, no_color)
+        }
         Action::Init { workspace } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
@@ -806,14 +851,26 @@ fn main() -> Result<()> {
                 (!name.is_empty()).then_some(name.as_str())
             )?)?
         ),
-        Action::Lesson { agent, lesson } => println!(
-            "{}",
-            serde_json::to_string_pretty(&manual::add_lesson(
-                &Room::open(room_path)?,
-                &agent,
-                &lesson
-            )?)?
-        ),
+        Action::Lessons { action } => {
+            let room = Room::open(room_path)?;
+            match action {
+                LessonAction::Add { agent, text, job } => {
+                    let result = lesson_log::add(&room, &agent, &text, job.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                }
+                LessonAction::Review { agent } => {
+                    print!("{}", lesson_log::review(&room, &agent)?.display());
+                }
+                LessonAction::Promote { agent, text, user } => {
+                    let result = lesson_log::promote(&room, &agent, &text, user)?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                }
+            }
+        }
+        Action::Lesson { agent, lesson } => {
+            let result = lesson_log::add(&Room::open(room_path)?, &agent, &lesson, None)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Action::Agents { manual: None } => println!(
             "{}",
             serde_json::to_string_pretty(&agent_roles(&Room::open(room_path)?)?)?
@@ -869,7 +926,7 @@ fn main() -> Result<()> {
             Budgets::clear_room(Room::open(room_path)?.path(), &account)?;
         }
         Action::Limits { action: None } => {
-            let scope = (cli.room.is_some() || room_path.join("sessions.json").is_file())
+            let scope = (explicit_room.is_some() || room_path.join("sessions.json").is_file())
                 .then(|| Room::open(room_path))
                 .transpose()?;
             print_limits(scope.as_ref())?;
