@@ -1,0 +1,832 @@
+//! Test selection and execution for the merge queue.
+//!
+//! The functions here take plain paths and commands. They do not know about `Room`, the room
+//! configuration, or the merge queue types, so the queue can call them directly and unit tests
+//! can build small fixture trees.
+//!
+//! Sandbox wiring is intentionally left to the caller for now: [`RunOpts::sandboxed`] records
+//! whether the caller wrapped the command in `platform::sandbox` before calling [`run`].
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs,
+    path::{Component, Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
+
+use crate::adapter::{CallTimeout, spawn};
+
+/// One command to run in a folder relative to the checkout (or an absolute folder).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCmd {
+    pub folder: PathBuf,
+    pub command: String,
+}
+
+/// Per-command execution settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOpts {
+    pub timeout: Duration,
+    /// Retry a command once after a nonzero exit. Timeouts are never retried.
+    pub retry_failed: bool,
+    pub env: BTreeMap<String, String>,
+    /// Keep at most this many trailing output lines.
+    pub tail_lines: usize,
+    /// The caller wraps the command in the platform sandbox. This job does not wire it.
+    pub sandboxed: bool,
+}
+
+impl Default for RunOpts {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(600),
+            retry_failed: true,
+            env: BTreeMap::new(),
+            tail_lines: 40,
+            sandboxed: false,
+        }
+    }
+}
+
+/// The overall result of a test run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestState {
+    Passed,
+    PassedOnRetry,
+    Failed,
+    TimedOut,
+    Unverified,
+}
+
+/// Cargo's test totals. Only cargo commands fill this in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TestCounts {
+    pub passed: u64,
+    pub failed: u64,
+    pub ignored: u64,
+}
+
+impl std::fmt::Display for TestCounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} passed, {} failed, {} ignored",
+            self.passed, self.failed, self.ignored
+        )
+    }
+}
+
+/// One command's result, including a retry when one ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCommandOutcome {
+    pub folder: PathBuf,
+    pub command: String,
+    pub state: TestState,
+    /// Exit code, or `None` on a timeout or a spawn failure.
+    pub status: Option<i32>,
+    pub timed_out: bool,
+    pub retried: bool,
+    pub excerpt: String,
+    pub counts: Option<TestCounts>,
+}
+
+/// The combined result for every command in a [`plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestOutcome {
+    pub state: TestState,
+    pub counts: Option<TestCounts>,
+    /// Failing tail, or cargo's `failures:` block for a failing cargo run.
+    pub excerpt: String,
+    /// Set only for [`TestState::Unverified`].
+    pub reason: Option<String>,
+    pub commands: Vec<TestCommandOutcome>,
+}
+
+impl TestOutcome {
+    pub fn unverified(reason: impl Into<String>) -> Self {
+        Self {
+            state: TestState::Unverified,
+            counts: None,
+            excerpt: String::new(),
+            reason: Some(reason.into()),
+            commands: Vec::new(),
+        }
+    }
+
+    pub fn is_passed(&self) -> bool {
+        matches!(self.state, TestState::Passed | TestState::PassedOnRetry)
+    }
+}
+
+/// Choose the commands to run for the paths a job changed.
+///
+/// `folders` are explicit `[tests.folders]` entries and win over `detected` for the same folder.
+/// Only folders that contain a changed path are selected; the longest matching prefix wins for
+/// each changed path. `always` folders are added even when untouched. When no folder matches, the
+/// root `command` is used. When no command exists anywhere, the result is empty.
+pub fn plan(
+    command: &str,
+    always: &[PathBuf],
+    folders: &BTreeMap<PathBuf, String>,
+    detected: &[(PathBuf, String)],
+    changed: &[PathBuf],
+) -> Vec<TestCmd> {
+    let mut candidates: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for (folder, command) in detected {
+        if !command.trim().is_empty() {
+            candidates.insert(normalize(folder), command.clone());
+        }
+    }
+    for (folder, command) in folders {
+        if !command.trim().is_empty() {
+            candidates.insert(normalize(folder), command.clone());
+        }
+    }
+    let root_command = if command.trim().is_empty() {
+        candidates.get(Path::new("")).cloned()
+    } else {
+        Some(command.to_string())
+    };
+
+    let mut out: Vec<TestCmd> = Vec::new();
+    for changed in changed {
+        let changed = normalize(changed);
+        let mut best: Option<(&PathBuf, &String)> = None;
+        for (folder, command) in &candidates {
+            if folder.as_os_str().is_empty() || !changed.starts_with(folder) {
+                continue;
+            }
+            let longer = best
+                .is_none_or(|(best, _)| folder.components().count() > best.components().count());
+            if longer {
+                best = Some((folder, command));
+            }
+        }
+        if let Some((folder, command)) = best {
+            push_unique(&mut out, folder.clone(), command.clone());
+        }
+    }
+
+    for folder in always {
+        let folder = normalize(folder);
+        let command = if folder.as_os_str().is_empty() {
+            root_command.clone()
+        } else {
+            candidates.get(&folder).cloned()
+        };
+        if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
+            push_unique(&mut out, folder, command);
+        }
+    }
+
+    if out.is_empty()
+        && let Some(command) = root_command.filter(|command| !command.trim().is_empty())
+    {
+        out.push(TestCmd {
+            folder: PathBuf::new(),
+            command,
+        });
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<TestCmd>, folder: PathBuf, command: String) {
+    if !out.iter().any(|cmd| cmd.folder == folder) {
+        out.push(TestCmd { folder, command });
+    }
+}
+
+/// Detect test commands from marker files at the workspace root and up to two levels below it.
+///
+/// A folder with several markers yields one command, in this order: `Cargo.toml`, `package.json`,
+/// `pyproject.toml`, `go.mod`, `Makefile`. Hidden folders, `target`, and `node_modules` are skipped.
+pub fn detect(workspace: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    walk(workspace, workspace, 0, &mut out);
+    out.sort();
+    out
+}
+
+fn walk(workspace: &Path, dir: &Path, depth: usize, out: &mut Vec<(PathBuf, String)>) {
+    if let Some(command) = marker_command(dir) {
+        let folder = dir.strip_prefix(workspace).unwrap_or(dir).to_path_buf();
+        out.push((folder, command));
+    }
+    if depth >= 2 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect();
+    children.sort();
+    for child in children {
+        walk(workspace, &child, depth + 1, out);
+    }
+}
+
+fn marker_command(dir: &Path) -> Option<String> {
+    if let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) {
+        return Some(if cargo_workspace(&text) {
+            "cargo test --workspace".into()
+        } else {
+            "cargo test".into()
+        });
+    }
+    if let Ok(text) = fs::read_to_string(dir.join("package.json"))
+        && package_has_test(&text)
+    {
+        return Some("npm test".into());
+    }
+    if dir.join("pyproject.toml").is_file() {
+        return Some("python -m pytest".into());
+    }
+    if dir.join("go.mod").is_file() {
+        return Some("go test ./...".into());
+    }
+    if let Ok(text) = fs::read_to_string(dir.join("Makefile"))
+        && makefile_has_test(&text)
+    {
+        return Some("make test".into());
+    }
+    None
+}
+
+fn cargo_workspace(text: &str) -> bool {
+    toml::from_str::<toml::Value>(text)
+        .ok()
+        .and_then(|value| value.get("workspace").cloned())
+        .is_some()
+}
+
+fn package_has_test(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("scripts")?
+                .get("test")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .is_some_and(|script| !script.trim().is_empty())
+}
+
+fn makefile_has_test(text: &str) -> bool {
+    text.lines().any(|line| {
+        if line.starts_with('\t') {
+            return false;
+        }
+        let line = line.trim_start_matches(' ');
+        let Some(rest) = line.strip_prefix("test") else {
+            return false;
+        };
+        rest.trim_start().starts_with(':')
+    })
+}
+
+/// Run the planned commands in order and combine their results.
+///
+/// A failing command is retried once when [`RunOpts::retry_failed`] is set; a pass on the retry
+/// gives [`TestState::PassedOnRetry`]. A timeout is never retried. No commands gives
+/// [`TestState::Unverified`].
+pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
+    if cmds.is_empty() {
+        return TestOutcome::unverified("no test command configured or detected");
+    }
+
+    let commands: Vec<TestCommandOutcome> = cmds
+        .iter()
+        .map(|cmd| run_one(checkout, cmd, opts))
+        .collect();
+
+    let state = if commands.iter().any(|cmd| cmd.state == TestState::TimedOut) {
+        TestState::TimedOut
+    } else if commands.iter().any(|cmd| cmd.state == TestState::Failed) {
+        TestState::Failed
+    } else if commands
+        .iter()
+        .any(|cmd| cmd.state == TestState::PassedOnRetry)
+    {
+        TestState::PassedOnRetry
+    } else {
+        TestState::Passed
+    };
+
+    let mut counts: Option<TestCounts> = None;
+    for command in &commands {
+        if let Some(command_counts) = command.counts {
+            let total = counts.get_or_insert_with(TestCounts::default);
+            total.passed += command_counts.passed;
+            total.failed += command_counts.failed;
+            total.ignored += command_counts.ignored;
+        }
+    }
+
+    let excerpt = commands
+        .iter()
+        .map(|command| command.excerpt.trim_end())
+        .filter(|excerpt| !excerpt.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    TestOutcome {
+        state,
+        counts,
+        excerpt,
+        reason: None,
+        commands,
+    }
+}
+
+fn run_one(checkout: &Path, cmd: &TestCmd, opts: &RunOpts) -> TestCommandOutcome {
+    let folder = if cmd.folder.is_absolute() {
+        cmd.folder.clone()
+    } else {
+        checkout.join(&cmd.folder)
+    };
+    let cargo = is_cargo_test(&cmd.command);
+
+    let mut execution = execute(&folder, &cmd.command, opts);
+    let mut retried = false;
+    if !execution.success && !execution.timed_out && opts.retry_failed {
+        retried = true;
+        execution = execute(&folder, &cmd.command, opts);
+    }
+
+    let state = if execution.timed_out {
+        TestState::TimedOut
+    } else if execution.success {
+        if retried {
+            TestState::PassedOnRetry
+        } else {
+            TestState::Passed
+        }
+    } else {
+        TestState::Failed
+    };
+
+    let counts = cargo.then(|| test_counts(&execution.tail)).flatten();
+    let excerpt = if cargo && !execution.success {
+        execution
+            .failures
+            .clone()
+            .unwrap_or_else(|| execution.tail.clone())
+    } else {
+        execution.tail.clone()
+    };
+
+    TestCommandOutcome {
+        folder: cmd.folder.clone(),
+        command: cmd.command.clone(),
+        state,
+        status: execution.status,
+        timed_out: execution.timed_out,
+        retried,
+        excerpt,
+        counts,
+    }
+}
+
+struct Execution {
+    success: bool,
+    status: Option<i32>,
+    timed_out: bool,
+    tail: String,
+    failures: Option<String>,
+}
+
+fn execute(dir: &Path, script: &str, opts: &RunOpts) -> Execution {
+    let mut command = Command::new("/bin/sh");
+    // Merge streams before executing so the output tail keeps its original order.
+    command
+        .arg("-c")
+        .arg(format!("exec 2>&1\n{script}"))
+        .current_dir(dir)
+        .envs(&opts.env);
+
+    let limit = opts.tail_lines;
+    let mut lines: VecDeque<String> = VecDeque::new();
+    let mut failures: Option<String> = None;
+    let result = spawn(command, opts.timeout, |line| {
+        let text = String::from_utf8_lossy(line).into_owned();
+        if limit > 0 {
+            if lines.len() == limit {
+                lines.pop_front();
+            }
+            lines.push_back(text.clone());
+        }
+        if failures.is_some() || text.trim_start().starts_with("failures:") {
+            failures.get_or_insert_with(String::new).push_str(&text);
+        }
+        Ok(())
+    });
+
+    let (success, status, timed_out, mut tail) = match result {
+        Ok(output) => (
+            output.status.success(),
+            output.status.code(),
+            false,
+            lines.into_iter().collect(),
+        ),
+        Err(error) => {
+            let timed_out = error.downcast_ref::<CallTimeout>().is_some();
+            let mut tail: String = lines.into_iter().collect();
+            if !timed_out {
+                if !tail.is_empty() && !tail.ends_with('\n') {
+                    tail.push('\n');
+                }
+                tail.push_str(&format!("{error:#}\n"));
+            }
+            (false, None, timed_out, tail)
+        }
+    };
+    if timed_out && tail.trim().is_empty() {
+        tail = format!("timed out after {:.3} s\n", opts.timeout.as_secs_f64());
+    }
+
+    Execution {
+        success,
+        status,
+        timed_out,
+        tail,
+        failures,
+    }
+}
+
+fn is_cargo_test(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    matches!(words.next(), Some("cargo")) && words.any(|word| word == "test")
+}
+
+/// Copy of `jobs::test_counts` (private there, jobs.rs ~2266). It should be deduplicated when
+/// `jobs.rs` makes its parser `pub(crate)`.
+fn test_counts(text: &str) -> Option<TestCounts> {
+    let (mut runs, mut passed, mut failed, mut ignored) = (0, 0u64, 0u64, 0u64);
+    for line in text.lines() {
+        let Some((_, summary)) = line.split_once("test result: ") else {
+            continue;
+        };
+        let mut counts = BTreeMap::new();
+        for part in summary.split(';') {
+            let mut words = part.split_whitespace().rev();
+            if let (Some(label), Some(Ok(count))) = (words.next(), words.next().map(str::parse)) {
+                counts.insert(label, count);
+            }
+        }
+        if let (Some(p), Some(f)) = (counts.get("passed"), counts.get("failed")) {
+            runs += 1;
+            passed += p;
+            failed += f;
+            ignored += counts.get("ignored").copied().unwrap_or_default();
+        }
+    }
+    (runs > 0).then_some(TestCounts {
+        passed,
+        failed,
+        ignored,
+    })
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        if component != Component::CurDir {
+            out.push(component.as_os_str());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn folders(entries: &[(&str, &str)]) -> BTreeMap<PathBuf, String> {
+        entries
+            .iter()
+            .map(|(folder, command)| (PathBuf::from(folder), command.to_string()))
+            .collect()
+    }
+
+    fn opts(timeout: Duration, retry_failed: bool, tail_lines: usize) -> RunOpts {
+        RunOpts {
+            timeout,
+            retry_failed,
+            env: BTreeMap::new(),
+            tail_lines,
+            sandboxed: false,
+        }
+    }
+
+    fn cmd(folder: impl Into<PathBuf>, command: &str) -> TestCmd {
+        TestCmd {
+            folder: folder.into(),
+            command: command.into(),
+        }
+    }
+
+    fn detected<'a>(entries: &'a [(PathBuf, String)], folder: &str) -> Option<&'a str> {
+        let folder = PathBuf::from(folder);
+        entries
+            .iter()
+            .find(|(candidate, _)| *candidate == folder)
+            .map(|(_, command)| command.as_str())
+    }
+
+    #[test]
+    fn plan_picks_touched_folders_with_the_longest_prefix() {
+        let folders = folders(&[
+            ("crates/a", "cargo test -p a"),
+            ("crates/a/sub", "cargo test -p sub"),
+            ("docs", "make docs"),
+        ]);
+        let changed = [
+            PathBuf::from("crates/a/src/lib.rs"),
+            PathBuf::from("crates/a/sub/x.rs"),
+            PathBuf::from("docs/readme.md"),
+            PathBuf::from("other/x.rs"),
+        ];
+        let planned = plan("cargo test --workspace", &[], &folders, &[], &changed);
+        assert_eq!(
+            planned,
+            vec![
+                cmd("crates/a", "cargo test -p a"),
+                cmd("crates/a/sub", "cargo test -p sub"),
+                cmd("docs", "make docs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_uses_the_root_command_when_nothing_matches() {
+        let folders = folders(&[("crates/a", "cargo test -p a")]);
+        let planned = plan(
+            "cargo test --workspace",
+            &[],
+            &folders,
+            &[],
+            &[PathBuf::from("README.md")],
+        );
+        assert_eq!(planned, vec![cmd("", "cargo test --workspace")]);
+    }
+
+    #[test]
+    fn plan_adds_always_folders() {
+        let folders = folders(&[("crates/a", "cargo test -p a"), ("docs", "make docs")]);
+        let planned = plan(
+            "root",
+            &[PathBuf::from("crates/a")],
+            &folders,
+            &[],
+            &[PathBuf::from("docs/readme.md")],
+        );
+        assert_eq!(
+            planned,
+            vec![cmd("docs", "make docs"), cmd("crates/a", "cargo test -p a"),]
+        );
+    }
+
+    #[test]
+    fn plan_is_empty_when_no_command_exists() {
+        let planned = plan("", &[], &BTreeMap::new(), &[], &[PathBuf::from("x.rs")]);
+        assert!(planned.is_empty());
+    }
+
+    #[test]
+    fn plan_prefers_configured_folders_over_detected_ones() {
+        let folders = folders(&[("crates/a", "cargo test -p a --lib")]);
+        let detected = vec![(PathBuf::from("crates/a"), "cargo test".to_string())];
+        let planned = plan(
+            "",
+            &[],
+            &folders,
+            &detected,
+            &[PathBuf::from("crates/a/src/lib.rs")],
+        );
+        assert_eq!(planned, vec![cmd("crates/a", "cargo test -p a --lib")]);
+    }
+
+    #[test]
+    fn detect_finds_all_markers_up_to_two_levels() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
+        fs::create_dir_all(root.join("plain"))?;
+        fs::write(
+            root.join("plain/Cargo.toml"),
+            "[package]\nname = \"plain\"\n",
+        )?;
+        fs::create_dir_all(root.join("node"))?;
+        fs::write(
+            root.join("node/package.json"),
+            r#"{"scripts": {"test": "vitest"}}"#,
+        )?;
+        fs::create_dir_all(root.join("node/no-test"))?;
+        fs::write(
+            root.join("node/no-test/package.json"),
+            r#"{"scripts": {"build": "tsc"}}"#,
+        )?;
+        fs::create_dir_all(root.join("python"))?;
+        fs::write(root.join("python/pyproject.toml"), "[project]\n")?;
+        fs::create_dir_all(root.join("golang"))?;
+        fs::write(root.join("golang/go.mod"), "module example.com/x\n")?;
+        fs::create_dir_all(root.join("make"))?;
+        fs::write(root.join("make/Makefile"), "test:\n\techo test\n")?;
+        fs::create_dir_all(root.join("make/no-test"))?;
+        fs::write(root.join("make/no-test/Makefile"), "build:\n\techo build\n")?;
+        fs::create_dir_all(root.join("deep/nested"))?;
+        fs::write(root.join("deep/nested/pyproject.toml"), "[project]\n")?;
+        fs::create_dir_all(root.join("too/deep/nested"))?;
+        fs::write(
+            root.join("too/deep/nested/go.mod"),
+            "module example.com/y\n",
+        )?;
+
+        let found = detect(root);
+        assert_eq!(detected(&found, ""), Some("cargo test --workspace"));
+        assert_eq!(detected(&found, "plain"), Some("cargo test"));
+        assert_eq!(detected(&found, "node"), Some("npm test"));
+        assert_eq!(detected(&found, "node/no-test"), None);
+        assert_eq!(detected(&found, "python"), Some("python -m pytest"));
+        assert_eq!(detected(&found, "golang"), Some("go test ./..."));
+        assert_eq!(detected(&found, "make"), Some("make test"));
+        assert_eq!(detected(&found, "make/no-test"), None);
+        assert_eq!(detected(&found, "deep/nested"), Some("python -m pytest"));
+        assert_eq!(detected(&found, "too/deep/nested"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn run_passes() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "true")],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(outcome.commands.len(), 1);
+        assert_eq!(outcome.commands[0].status, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn fail_then_pass_is_passed_on_retry() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd(
+                "",
+                "if [ -f marker ]; then exit 0; else touch marker; exit 1; fi",
+            )],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::PassedOnRetry);
+        assert!(outcome.commands[0].retried);
+        assert_eq!(outcome.commands[0].status, Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn fail_twice_is_failed() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "echo boom; exit 1")],
+            &opts(Duration::from_secs(5), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        assert!(outcome.commands[0].retried);
+        assert!(outcome.excerpt.contains("boom"));
+        assert_eq!(outcome.counts, None);
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_is_not_retried() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "echo before; sleep 5")],
+            &opts(Duration::from_millis(150), true, 40),
+        );
+        assert_eq!(outcome.state, TestState::TimedOut);
+        assert!(outcome.commands[0].timed_out);
+        assert!(!outcome.commands[0].retried);
+        assert!(outcome.excerpt.contains("before"));
+        Ok(())
+    }
+
+    #[test]
+    fn tail_keeps_order_with_merged_streams() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "echo one; echo two >&2; echo three; exit 1")],
+            &opts(Duration::from_secs(5), false, 10),
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        let one = outcome.excerpt.find("one").unwrap();
+        let two = outcome.excerpt.find("two").unwrap();
+        let three = outcome.excerpt.find("three").unwrap();
+        assert!(one < two && two < three, "tail was: {}", outcome.excerpt);
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_counts_and_failures_excerpt() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let bin = tempfile::tempdir()?;
+        let cargo = bin.path().join("cargo");
+        fs::write(
+            &cargo,
+            "#!/bin/sh\n\
+             echo 'running 1 test'\n\
+             echo 'test result: ok. 1 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out'\n\
+             echo 'failures:'\n\
+             echo ''\n\
+             echo '---- my_test stdout ----'\n\
+             echo 'boom'\n\
+             exit 1\n",
+        )?;
+        let mut permissions = fs::metadata(&cargo)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&cargo, permissions)?;
+
+        let mut env = BTreeMap::new();
+        let path = std::env::var("PATH").unwrap_or_default();
+        env.insert(
+            "PATH".to_string(),
+            format!("{}:{path}", bin.path().display()),
+        );
+        let options = RunOpts {
+            timeout: Duration::from_secs(5),
+            retry_failed: false,
+            env,
+            tail_lines: 40,
+            sandboxed: false,
+        };
+        let outcome = run(dir.path(), &[cmd("", "cargo test")], &options);
+        assert_eq!(outcome.state, TestState::Failed);
+        assert_eq!(
+            outcome.counts,
+            Some(TestCounts {
+                passed: 1,
+                failed: 1,
+                ignored: 2,
+            })
+        );
+        assert!(outcome.excerpt.contains("failures:"));
+        assert!(outcome.excerpt.contains("my_test"));
+        assert!(outcome.excerpt.contains("boom"));
+        Ok(())
+    }
+
+    #[test]
+    fn non_cargo_output_has_no_counts() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd(
+                "",
+                "echo 'test result: ok. 1 passed; 0 failed; 0 ignored'; true",
+            )],
+            &opts(Duration::from_secs(5), false, 40),
+        );
+        assert_eq!(outcome.state, TestState::Passed);
+        assert_eq!(outcome.counts, None);
+        Ok(())
+    }
+
+    #[test]
+    fn no_commands_is_unverified() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(dir.path(), &[], &RunOpts::default());
+        assert_eq!(outcome.state, TestState::Unverified);
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no test command"))
+        );
+        Ok(())
+    }
+}
