@@ -32,10 +32,10 @@ jobs:
         if: matrix.name == 'debian-stable'
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git bubblewrap curl ca-certificates build-essential
+          apt-get install -y --no-install-recommends git bubblewrap curl ca-certificates build-essential procps
       - name: Install system packages (Fedora)
         if: matrix.name == 'fedora-latest'
-        run: dnf install -y git bubblewrap curl gcc make tar gzip
+        run: dnf install -y git bubblewrap curl gcc make tar gzip procps-ng /usr/bin/script
       - name: Install system packages (Arch)
         if: matrix.name == 'arch'
         run: pacman -Syu --noconfirm git bubblewrap curl gcc make
