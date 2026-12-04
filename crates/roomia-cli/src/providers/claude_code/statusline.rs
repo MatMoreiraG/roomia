@@ -312,7 +312,7 @@ fn render(
         entries.extend(room.jobs.iter().map(|job| {
             let color = match job.status {
                 Status::Queued | Status::Waiting => 243,
-                Status::Running | Status::Handoff => {
+                Status::Running | Status::Handoff | Status::Merging => {
                     if overdue(job, limit_for(job, &medians, &estimates), now) {
                         214
                     } else {
@@ -320,7 +320,7 @@ fn render(
                     }
                 }
                 Status::Done => 107,
-                Status::Failed | Status::Timeout => 203,
+                Status::Failed | Status::Timeout | Status::Blocked => 203,
                 Status::LimitHit => 214,
             };
             // A failure keeps its run time and adds how long ago it failed: `41s (5s)`.
@@ -329,7 +329,7 @@ fn render(
                 .filter(|_| {
                     matches!(
                         job.status,
-                        Status::Failed | Status::Timeout | Status::LimitHit
+                        Status::Failed | Status::Timeout | Status::LimitHit | Status::Blocked
                     )
                 })
                 .map(|finished| (now - finished).num_seconds().max(0));
