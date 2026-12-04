@@ -1502,6 +1502,26 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
 }
 
 #[test]
+fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(1, "agent_manual", json!({"agent": "leader"}))],
+        false,
+    )?;
+    let reply = data(&replies[0]);
+    assert_eq!(reply["agent"], "leader");
+    let card = reply["card"].as_str().unwrap();
+    assert!(
+        card.contains("# leader") && card.contains("do not block"),
+        "{card}"
+    );
+    Ok(())
+}
+
+#[test]
 fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;

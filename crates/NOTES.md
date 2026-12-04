@@ -167,7 +167,8 @@ retries skip other instances of the same adapter unless `[accounts] failover = t
 Read the bundled cards in `crates/roomia-core/agents/` via `roomia agents --manual [agent]` or MCP
 `agent_manual {agent?}`. Instances inherit the adapter's card. The card then adds the user's notes from
 `~/.config/roomia/agents/<name>.md` (shared by every room) and the room's notes from `agents/<name>.md`,
-in that order, 40 lines in total. The card reserves space for the newest eight lessons from
+in that order, 40 lines in total. `agent_manual {agent: "leader"}` returns the leader card
+(`agents/leader.md`, working rules for a leader without private memory); `leader` is not a callable agent. The card reserves space for the newest eight lessons from
 `~/.config/roomia/agents/<name>.lessons.md`. The first leader or user read of a finished job through
 `job_result`, `job_wait` or the CLI result commands records its completion date, model, effort,
 role, wall time, input, cache share, output and comparison with the agent’s earlier costs. The
