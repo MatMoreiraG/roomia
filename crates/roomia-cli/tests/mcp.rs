@@ -1435,7 +1435,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         child_lock.try_lock(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    let output = cli(&["call", "codex", "queue-me", "--background"])?;
+    // Fresh calls of one agent run side by side; a continuing one waits for the running call.
+    let output = cli(&["call", "codex", "queue-me", "--background", "--continue"])?;
     assert!(output.status.success());
     let queued: Value = serde_json::from_slice(&output.stdout)?;
     let queued_id = format!("id {}", queued["id"].as_str().unwrap());

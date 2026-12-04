@@ -447,6 +447,33 @@ impl SessionRun {
     }
 }
 
+fn read_interrupted(marker: &Path) -> Result<BTreeSet<String>> {
+    Ok(match fs::read(marker) {
+        Ok(bytes) if bytes.is_empty() => BTreeSet::new(),
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
+        Err(error) => return Err(error.into()),
+    })
+}
+
+/// Adds or removes one session in the agent's interrupted marker. Fresh calls of one agent
+/// finish concurrently, so the update re-reads the marker under the room lock (the one
+/// `Room::set_session` uses) instead of writing back what the call read when it started.
+fn mark_interrupted(room: &Room, marker: &Path, id: &str, interrupted: bool) -> Result<()> {
+    let lock = fs::File::open(room.path())?;
+    lock.lock()?;
+    let mut sessions = read_interrupted(marker)?;
+    let changed = if interrupted {
+        sessions.insert(id.to_owned())
+    } else {
+        sessions.remove(id)
+    };
+    if changed {
+        atomic_write(marker, &serde_json::to_vec(&sessions)?)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn call(
     adapter: &str,
     room: &Room,
@@ -513,13 +540,35 @@ fn run_call(
         );
     };
     jobs.attempt(&job, adapter, &config)?;
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(room.path().join(format!(".{agent}.lock")))?;
-    workspace::acquire(&lock, Access::Exclusive)?;
-    let _lock = crate::state::UnlockOnDrop(lock);
+    let open_lock = |name: String| {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(room.path().join(name))
+    };
+    // Fresh calls of one agent run side by side and only share the agent lock. A call that
+    // continues a stored session holds the session lock for its whole run, so two calls never
+    // resume one session, and takes the agent lock alone until it has picked that session, so
+    // it never picks one a running call is still writing.
+    let continues = config.sessions.continuation != Continue::Latest(false);
+    let _session_lock = continues
+        .then(|| -> Result<_> {
+            let lock = open_lock(format!(".{agent}.session.lock"))?;
+            workspace::acquire(&lock, Access::Exclusive)?;
+            Ok(crate::state::UnlockOnDrop(lock))
+        })
+        .transpose()?;
+    let lock = open_lock(format!(".{agent}.lock"))?;
+    workspace::acquire(
+        &lock,
+        if continues {
+            Access::Exclusive
+        } else {
+            Access::Shared
+        },
+    )?;
+    let agent_lock = crate::state::UnlockOnDrop(lock);
     let capabilities = &role.capabilities;
     // Adapters enforce the resolved scope. Even deliverables-only roles can write to
     // workspace/deliverables, which other writers can also edit.
@@ -621,6 +670,10 @@ fn run_call(
             Some(past.session)
         }
     };
+    if continues {
+        // The session is picked and its lock held: fresh calls of this agent may start again.
+        drop(agent_lock);
+    }
     let account_dir = config.account_dir(adapter);
     let previous = || {
         costs.iter().rev().filter(|entry| {
@@ -685,12 +738,7 @@ fn run_call(
         session.resume.clone_from(&resume);
     }
     let marker = room.path().join(format!(".{agent}.interrupted"));
-    let mut interrupted: BTreeSet<String> = match fs::read(&marker) {
-        Ok(bytes) if bytes.is_empty() => BTreeSet::new(),
-        Ok(bytes) => serde_json::from_slice(&bytes)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeSet::new(),
-        Err(error) => return Err(error.into()),
-    };
+    let interrupted = read_interrupted(&marker)?;
     let had_interruption = session
         .resume
         .as_ref()
@@ -885,16 +933,14 @@ fn run_call(
         )?;
     }
     if let Some(id) = session_id {
-        let changed = if cancelled.is_err()
+        if cancelled.is_err()
             || result.as_ref().is_err_and(|err| {
                 err.is::<CallTimeout>() || err.is::<crate::share_watch::ShareReached>()
-            }) {
-            interrupted.insert(id.to_owned())
-        } else {
-            result.is_ok() && had_interruption && interrupted.remove(id)
-        };
-        if changed {
-            atomic_write(&marker, &serde_json::to_vec(&interrupted)?)?;
+            })
+        {
+            mark_interrupted(room, &marker, id, true)?;
+        } else if result.is_ok() && had_interruption {
+            mark_interrupted(room, &marker, id, false)?;
         }
         if result.is_ok() || session.observed.is_some() {
             room.set_session(agent, id)?;
@@ -1444,6 +1490,28 @@ mod tests {
                 .to_string()
                 .contains("could not start /nonexistent/roomia-test-cli")
         );
+    }
+
+    #[test]
+    fn concurrent_calls_keep_each_others_interrupted_sessions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let marker = room.path().join(".codex.interrupted");
+        mark_interrupted(&room, &marker, "old", true)?;
+        thread::scope(|scope| {
+            for call in 0..8 {
+                let (room, marker) = (&room, &marker);
+                scope.spawn(move || {
+                    mark_interrupted(room, marker, &format!("s{call}"), true).unwrap();
+                    if call == 0 {
+                        mark_interrupted(room, marker, "old", false).unwrap();
+                    }
+                });
+            }
+        });
+        let expected: BTreeSet<_> = (0..8).map(|call| format!("s{call}")).collect();
+        assert_eq!(read_interrupted(&marker)?, expected);
+        Ok(())
     }
 
     #[test]
