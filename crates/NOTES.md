@@ -27,7 +27,7 @@ cargo run -- call codex "Review the board" --model MODEL --timeout 600
 cargo run -- open codex
 ```
 
-`--room DIR` defaults to `./room`, or the nearest `.roomia` above the current folder. `roomia init` without `--room` creates `./.roomia` with the current folder as its workspace (an existing `./room` is re-initialized instead). Use `init --workspace W` to store a separate project directory in `room.toml`. Headless commands run in the workspace with stdin closed and hold the named agent's session lock. The workspace defaults to the room. A separate lock protects atomic session-map replacement. Cost and minutes appends are serialized. Costs include the requested model when supplied. The leader owns the minutes.
+`--room DIR` defaults to `./room`, or the nearest `.roomia` above the current folder. `roomia init` without `--room` creates `./.roomia` with the current folder as its workspace (an existing `./room` is re-initialized instead). Use `init --workspace W` to store a separate project directory in `room.toml`. Headless commands run in the workspace with stdin closed; one that continues a session holds the named agent's session lock. The workspace defaults to the room. A separate lock protects atomic session-map replacement. Cost and minutes appends are serialized. Costs include the requested model when supplied. The leader owns the minutes.
 
 Quota percentages show usage except for agy’s provider display, which shows weekly quota remaining. Codex reads the last rate-limit record in the newest matching rollout under `CODEX_HOME` (default `~/.codex`). Expired Claude and Codex windows show zero. Account quota caches live in `$XDG_CACHE_HOME/roomia` (default `~/.cache/roomia`). Roomia also reads older room-local Claude events and agy refusals.
 
@@ -229,8 +229,8 @@ Headless calls with edit or commit permissions use one lock per canonical worksp
 The resolved edit scope and commit permission determine whether a call needs the lock.
 Deliverables-only roles, including the default local intern, use the configured lock because
 workspace writers can edit the same `deliverables/` directory. Read-only calls without commit
-permission skip the workspace lock, change attribution, and file audit. They still use their
-agent's session lock. A failing reader does not list a concurrent writer's files.
+permission skip the workspace lock, change attribution, and file audit. When they continue a
+session they still take their agent's session lock. A failing reader does not list a concurrent writer's files.
 A job waiting for a workspace lock keeps its chair. `job_status`, `room_status`, and `roomia jobs`
 show `waiting` with the agent and chair holding the lock, including every holder when the lock
 is shared. Waiting time is excluded from runtime, estimate overruns, and call timeouts.
@@ -342,10 +342,15 @@ The Nerd Font icons are OpenAI U+EC81 for Codex, Claude U+EC82, Google U+F02AD f
 
 Set `chairs = 4` under `[room]` in `room.toml` to configure the room's capacity. Individual agent tables in
 `routing.toml` accept a positive `chairs` cap, such as `[local]` with `chairs = 1`. The room defaults to
-four chairs and agents have no additional cap by default. The existing session lock still allows one
-active call per agent instance. Calls take the lowest free chair in arrival order among eligible
-jobs. A busy agent leaves its next job standing so other agents can take free chairs. The workspace
-lock still applies after admission. If a retry changes to a busy agent, the job rejoins the queue.
+four chairs and agents have no additional cap by default, so an agent can run as many fresh calls at
+once as there are free chairs. Only a call that continues a stored session (`continue`) waits: it
+starts once no other job of that agent is running in the room, holds the agent's session lock for its
+whole run so no other call resumes a session at the same time, and lets fresh calls of the agent start
+again as soon as it has picked its session. With `session = "continue"` as the default, calls of that
+agent therefore run one at a time as before. Calls take the lowest free chair in arrival order among
+eligible jobs. An agent at its cap, or with a continuing call waiting, leaves its next job standing so
+other agents can take free chairs; its later jobs never pass that one. The workspace lock still
+applies after admission. If a retry changes to a busy agent, the job rejoins the queue.
 
 To cap an agent over all rooms, add a `[chairs]` table to `~/.config/roomia/config.toml`, such as `codex = 3` and `local = 1`. The number is the most jobs of that agent running at once, summed over every room. Each room finds occupied seats in the room registry (`$XDG_STATE_HOME/roomia/rooms/`) and checks the live process and current job record for each seat. Both initial seating and a fallback that claims a capped agent hold the user-wide lock `rooms/.chairs.lock` through publication. A job waits queued while the cap is full. A cancelled background call keeps its room and global seat until the runner has reaped the adapter and recorded completion or the runner is detected dead. Zero and non-integer caps are ignored.
 
@@ -407,7 +412,7 @@ Set `notes` and `reply_lines` under `[calls]` in `room.toml` or per agent in `ro
 
 ## Call sessions and cost
 
-Calls start a fresh session by default, and each job records its session. Use `--continue` or MCP `continue: true` for the agent’s latest session. Pass a job ID or unique prefix to resume that job’s session with the same agent. Use `false` to force a fresh session. A resumed session gets a notice if its previous request was cancelled or timed out. `roomia open` uses the latest session in `sessions.json`.
+Calls start a fresh session by default, and each job records its session. Use `--continue` or MCP `continue: true` for the agent’s latest session: the session of the call that finished last, or, for a call that logged no cost, the one whose session id was recorded last. Concurrent calls each keep their own session in their job record, and `sessions.json` and the interrupted-call marker are updated under a lock so no call drops another's entry. Pass a job ID or unique prefix to resume that job’s session with the same agent. Use `false` to force a fresh session. A resumed session gets a notice if its previous request was cancelled or timed out. `roomia open` uses the latest session in `sessions.json`.
 
 Set `session` to `"fresh"` or `"continue"`, `max_context` to a token count (default 120,000, zero disables the cap), and `on_max_context` to `"fresh_summary"` or `"compact"`. Put these under `[calls]` in `room.toml` or override them per agent in `routing.toml`. Above the cap, the default starts fresh with excerpts from the prior task and reply and a Git diff stat. Compact mode keeps the session on Codex and on Claude versions with `--autocompact` at 100,000 tokens or more. Other cases use a fresh summary and record the reason in `costs.log`.
 

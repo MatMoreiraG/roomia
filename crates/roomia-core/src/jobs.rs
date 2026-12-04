@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     adapter::{Config, Effort},
     adapters::{agy, claude, codex, opencode},
-    call_policy::{DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
+    call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     estimates::{Estimates, limit},
     registry,
     room::{Room, atomic_write, warn_corrupt},
@@ -167,6 +167,9 @@ struct Job {
     decision: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     quota_attempts: Vec<crate::action_cost::QuotaAttempt>,
+    /// The call resumes a stored session (`continue`), so it waits for its agent's other jobs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continues: bool,
 }
 
 impl Job {
@@ -209,6 +212,7 @@ impl Job {
             overrun: None,
             decision: None,
             quota_attempts: Vec::new(),
+            continues: config.sessions.continuation != Continue::Latest(false),
         }
     }
 
@@ -809,6 +813,7 @@ impl Jobs {
         &self,
         agent: &str,
         active: usize,
+        continues: bool,
         settings: &Settings,
         caps: &BTreeMap<String, usize>,
     ) -> Result<bool> {
@@ -822,18 +827,25 @@ impl Jobs {
         {
             return Ok(false);
         }
-        if active > 0 {
-            // A running job reserves the session lock before entering the adapter.
+        if continues && active > 0 {
+            // Any running job of the agent may hold the session this call would resume.
             return Ok(false);
         }
         ensure!(valid_agent_name(agent), "invalid job agent {agent}");
+        // Fresh calls share the agent lock; a continuing call holds it alone while it picks
+        // its session (see `adapter::run_call`).
         let path = self.0.with_file_name(format!(".{agent}.lock"));
         let lock = match File::open(path) {
             Ok(lock) => lock,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(error) => return Err(error.into()),
         };
-        match lock.try_lock() {
+        let locked = if continues {
+            lock.try_lock()
+        } else {
+            lock.try_lock_shared()
+        };
+        match locked {
             Ok(()) => {
                 lock.unlock()?;
                 Ok(true)
@@ -882,12 +894,19 @@ impl Jobs {
         // Older runners with no assigned chair still count against the room limit.
         let running = active_agents.values().sum::<usize>();
         let mut remaining = capacity.saturating_sub(running);
+        // An agent's later jobs never pass its standing one, so a waiting `continue` call
+        // is not starved by fresh calls arriving after it.
+        let mut held = HashSet::new();
         for job in queue {
             let Some(seat) = chair.filter(|_| remaining > 0) else {
                 break;
             };
+            if held.contains(&job.agent) {
+                continue;
+            }
             let active = active_agents.entry(job.agent.clone()).or_default();
-            if !self.agent_available_with(&job.agent, *active, settings, caps)? {
+            if !self.agent_available_with(&job.agent, *active, job.continues, settings, caps)? {
+                held.insert(job.agent.clone());
                 continue;
             }
             job.chair = Some(seat);
@@ -997,6 +1016,7 @@ impl Jobs {
             overrun: None,
             decision: None,
             quota_attempts: Vec::new(),
+            continues: false,
         })?;
         Ok(instruction)
     }
@@ -1600,7 +1620,9 @@ impl Jobs {
                 active += usize::from(other.occupies_chair());
                 waiting |= other.status == Status::Queued;
             }
-            if waiting || !self.agent_available_with(agent, active, &settings, caps)? {
+            if waiting
+                || !self.agent_available_with(agent, active, job.continues, &settings, caps)?
+            {
                 if let Some(chair) = job.chair.take() {
                     job.vacated_chairs.insert(chair, job.started);
                 }
@@ -3063,6 +3085,129 @@ mod tests {
         agent_lock.unlock()?;
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("first")?.chair, Some(2));
+        Ok(())
+    }
+
+    fn queue(jobs: &Jobs, id: &str, agent: &str, config: &Config) -> Result<()> {
+        jobs.save(&Job::queued(id.into(), agent, config, "", process::id()))
+    }
+
+    #[test]
+    fn fresh_jobs_of_one_agent_sit_together_up_to_its_cap() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let _lock = jobs.lock()?;
+        let config = Config::default();
+        for id in ["a1", "a2", "a3"] {
+            queue(&jobs, id, "codex", &config)?;
+        }
+        // A fresh call holds the agent lock shared for its run; it does not stop the others.
+        let running = File::create(room.path().join(".codex.lock"))?;
+        running.lock_shared()?;
+        jobs.schedule(4, &Settings::default())?;
+        for (id, chair) in [("a1", 1), ("a2", 2), ("a3", 3)] {
+            assert_eq!(jobs.read(id)?.chair, Some(chair));
+        }
+
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        fs::write(room.path().join("routing.toml"), "[codex]\nchairs = 2\n")?;
+        let settings = Settings::load(room.path())?;
+        assert_eq!(settings.chairs("codex"), Some(2));
+        let jobs = Jobs::new(&room);
+        let _lock = jobs.lock()?;
+        for id in ["b1", "b2", "b3"] {
+            queue(&jobs, id, "codex", &config)?;
+        }
+        queue(&jobs, "b4", "claude", &config)?;
+        jobs.schedule(4, &settings)?;
+        assert_eq!(jobs.read("b1")?.chair, Some(1));
+        assert_eq!(jobs.read("b2")?.chair, Some(2));
+        assert_eq!(jobs.read("b3")?.status, Status::Queued);
+        assert_eq!(jobs.read("b4")?.chair, Some(3));
+        Ok(())
+    }
+
+    #[test]
+    fn a_continuing_job_waits_for_the_agents_running_jobs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let _lock = jobs.lock()?;
+        let fresh = Config::default();
+        let mut resume = Config::default();
+        resume.sessions.continuation = Continue::Latest(true);
+        let settings = Settings::default();
+
+        // A fresh call still in its adapter (its job record already gone) holds the agent
+        // lock shared: a continuing job must not resume a session that call may be writing.
+        let running = File::create(room.path().join(".codex.lock"))?;
+        running.lock_shared()?;
+        queue(&jobs, "c1", "codex", &resume)?;
+        queue(&jobs, "c2", "codex", &fresh)?;
+        queue(&jobs, "c3", "claude", &fresh)?;
+        jobs.schedule(4, &settings)?;
+        assert!(jobs.read("c1")?.continues);
+        assert_eq!(jobs.read("c1")?.status, Status::Queued);
+        // The agent's later fresh job does not pass the standing one; other agents do.
+        assert_eq!(jobs.read("c2")?.status, Status::Queued);
+        assert_eq!(jobs.read("c3")?.chair, Some(1));
+        running.unlock()?;
+        jobs.schedule(4, &settings)?;
+        assert_eq!(jobs.read("c1")?.chair, Some(2));
+        // Fresh calls may run beside the continuing one once it has picked its session.
+        assert_eq!(jobs.read("c2")?.chair, Some(3));
+
+        // A seated job of the agent keeps a continuing job standing too.
+        queue(&jobs, "c4", "codex", &resume)?;
+        jobs.schedule(4, &settings)?;
+        assert_eq!(jobs.read("c4")?.status, Status::Queued);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_jobs_of_one_agent_keep_their_sessions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        let config = Config::default();
+        drop(jobs.lock()?);
+        for id in ["d1", "d2"] {
+            jobs.save(&Job::running(
+                id.into(),
+                "codex",
+                &config,
+                "",
+                process::id(),
+            ))?;
+        }
+        thread::scope(|scope| {
+            for (id, session) in [("d1", "s1"), ("d2", "s2")] {
+                let (jobs, room) = (&jobs, &room);
+                scope.spawn(move || {
+                    for _ in 0..20 {
+                        jobs.record_session(id, session).unwrap();
+                        room.set_session("codex", session).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(jobs.read("d1")?.session.as_deref(), Some("s1"));
+        assert_eq!(jobs.read("d2")?.session.as_deref(), Some("s2"));
+        let latest = room.read_session("codex")?;
+        assert!(matches!(latest.as_deref(), Some("s1" | "s2")));
+        // `continue: true` resumes the session recorded last.
+        jobs.record_session("d1", "s3")?;
+        let (_, newest) = jobs
+            .latest_session(
+                "codex",
+                Some("codex"),
+                config.account_dir("codex").as_deref(),
+                &[],
+            )?
+            .unwrap();
+        assert_eq!(newest, "s3");
         Ok(())
     }
 
