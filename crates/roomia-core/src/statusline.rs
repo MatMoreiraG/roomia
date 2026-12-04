@@ -133,7 +133,10 @@ fn prompt_cutoff(job: &JobSummary) -> Option<DateTime<Utc>> {
     let finished = job.finished?;
     if job.status == Status::Done {
         Some(finished)
-    } else if matches!(job.status, Status::Failed | Status::Timeout) {
+    } else if matches!(
+        job.status,
+        Status::Failed | Status::Timeout | Status::Blocked
+    ) {
         job.seen_at.map(|seen| seen.max(finished))
     } else {
         None
@@ -276,11 +279,16 @@ pub fn overdue(job: &JobSummary, limit: Option<Limit>, now: DateTime<Utc>) -> bo
     if job.status == Status::Waiting {
         return false;
     }
-    let elapsed = (now - job.started).num_milliseconds() as f64 / 1000.0;
+    // Time in the merge queue does not count: the clock stops when the agent finished.
+    let end = match (job.status, job.merge_started) {
+        (Status::Merging, Some(merging)) => merging,
+        _ => now,
+    };
+    let elapsed = (end - job.started).num_milliseconds() as f64 / 1000.0;
     if let Some(limit) = limit {
         elapsed > limit.margin_s
     } else {
-        job.status == Status::Running
+        matches!(job.status, Status::Running | Status::Merging)
             && elapsed >= 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64())
     }
 }
@@ -314,6 +322,7 @@ mod tests {
             pid: None,
             birth: None,
             handoff: false,
+            merge_started: None,
         }
     }
 
