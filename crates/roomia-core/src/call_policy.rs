@@ -1,6 +1,7 @@
 use std::{
+    collections::BTreeMap,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     str::FromStr,
     time::Duration,
 };
@@ -197,6 +198,136 @@ pub(crate) fn known_fields(table: &toml::Table, section: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    #[default]
+    AskLeader,
+    SameAgent,
+    Resolver,
+}
+
+impl FromStr for OnConflict {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "ask_leader" => Ok(Self::AskLeader),
+            "same_agent" => Ok(Self::SameAgent),
+            "resolver" => Ok(Self::Resolver),
+            _ => bail!("on_conflict must be ask_leader, same_agent, or resolver"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandWhenDirty {
+    #[default]
+    IfDisjoint,
+    Never,
+}
+
+impl FromStr for LandWhenDirty {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "if_disjoint" => Ok(Self::IfDisjoint),
+            "never" => Ok(Self::Never),
+            _ => bail!("land_when_dirty must be if_disjoint or never"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePolicy {
+    pub on_conflict: OnConflict,
+    pub resolver_agent: String,
+    pub test_timeout: Duration,
+    pub retry_failed_test: bool,
+    pub max_retests: usize,
+    pub excerpt_lines: usize,
+    pub land_when_dirty: LandWhenDirty,
+    pub sandbox_tests: bool,
+}
+
+impl Default for MergePolicy {
+    fn default() -> Self {
+        Self {
+            on_conflict: OnConflict::AskLeader,
+            resolver_agent: String::new(),
+            test_timeout: Duration::from_secs(600),
+            retry_failed_test: true,
+            max_retests: 2,
+            excerpt_lines: 40,
+            land_when_dirty: LandWhenDirty::IfDisjoint,
+            sandbox_tests: true,
+        }
+    }
+}
+
+impl MergePolicy {
+    fn take(table: &mut toml::Table) -> Result<Self> {
+        let mut policy = Self::default();
+        policy.on_conflict = parsed(table, "on_conflict")?.unwrap_or(policy.on_conflict);
+        policy.resolver_agent = field(table, "resolver_agent")?.unwrap_or(policy.resolver_agent);
+        policy.test_timeout = duration(table, "test_timeout")?.unwrap_or(policy.test_timeout);
+        policy.retry_failed_test =
+            field(table, "retry_failed_test")?.unwrap_or(policy.retry_failed_test);
+        policy.max_retests = field(table, "max_retests")?.unwrap_or(policy.max_retests);
+        policy.excerpt_lines = field(table, "excerpt_lines")?.unwrap_or(policy.excerpt_lines);
+        policy.land_when_dirty =
+            parsed(table, "land_when_dirty")?.unwrap_or(policy.land_when_dirty);
+        policy.sandbox_tests = field(table, "sandbox_tests")?.unwrap_or(policy.sandbox_tests);
+        ensure!(
+            policy.on_conflict != OnConflict::Resolver || !policy.resolver_agent.trim().is_empty(),
+            "[merge].resolver_agent must be non-empty when on_conflict = \"resolver\""
+        );
+        Ok(policy)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestPolicy {
+    pub command: String,
+    pub always: Vec<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    pub folders: BTreeMap<PathBuf, String>,
+}
+
+impl TestPolicy {
+    fn take(table: &mut toml::Table) -> Result<Self> {
+        let mut policy = Self::default();
+        policy.command = field(table, "command")?.unwrap_or(policy.command);
+        let always: Vec<String> = field(table, "always")?.unwrap_or_default();
+        policy.always = always
+            .iter()
+            .map(|folder| relative_folder(folder, "tests.always"))
+            .collect::<Result<_>>()?;
+        policy.env = field(table, "env")?.unwrap_or_default();
+        let folders: BTreeMap<String, String> = field(table, "folders")?.unwrap_or_default();
+        policy.folders = folders
+            .into_iter()
+            .map(|(folder, command)| Ok((relative_folder(&folder, "tests.folders")?, command)))
+            .collect::<Result<_>>()?;
+        Ok(policy)
+    }
+}
+
+fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
+    let path = Path::new(value);
+    ensure!(!value.trim().is_empty(), "{key} must not be empty");
+    ensure!(!path.is_absolute(), "{key} must be relative: {value}");
+    ensure!(
+        !path
+            .components()
+            .any(|component| component == Component::ParentDir),
+        "{key} must not contain ..: {value}"
+    );
+    Ok(path.to_path_buf())
+}
+
 pub struct RoomPolicy {
     pub chairs: usize,
     pub account_failover: bool,
@@ -212,6 +343,8 @@ pub struct RoomPolicy {
     pub default_junior: Access,
     pub default_senior: Access,
     pub worktrees: bool,
+    pub merge: MergePolicy,
+    pub tests: TestPolicy,
 }
 
 impl Default for RoomPolicy {
@@ -231,6 +364,8 @@ impl Default for RoomPolicy {
             default_junior: Access::Exclusive,
             default_senior: Access::Shared,
             worktrees: false,
+            merge: MergePolicy::default(),
+            tests: TestPolicy::default(),
         }
     }
 }
@@ -287,6 +422,12 @@ impl RoomPolicy {
             policy.worktrees = field(&mut workspace, "worktrees")?.unwrap_or_default();
             known_fields(&workspace, "workspace")?;
         }
+        let mut merge = field(&mut root, "merge")?.unwrap_or_default();
+        policy.merge = MergePolicy::take(&mut merge).context("[merge]")?;
+        known_fields(&merge, "merge")?;
+        let mut tests = field(&mut root, "tests")?.unwrap_or_default();
+        policy.tests = TestPolicy::take(&mut tests).context("[tests]")?;
+        known_fields(&tests, "tests")?;
         Ok(policy)
     }
 
@@ -414,6 +555,189 @@ hide = [
         assert!(!policy.background(policy.mode, parse_duration("5m")?));
         assert!(policy.background(policy.mode, parse_duration("301s")?));
         assert_eq!(policy.max_block, Some(parse_duration("9m")?));
+        Ok(())
+    }
+
+    fn error(text: &str) -> String {
+        format!("{:#}", RoomPolicy::parse(text).err().unwrap())
+    }
+
+    fn uncommented_template() -> String {
+        crate::roles::ROOM_DEFAULTS
+            .lines()
+            .map(|line| {
+                let Some(rest) = line.strip_prefix("# ") else {
+                    return line.to_string();
+                };
+                let trimmed = rest.trim();
+                let is_table = trimmed.starts_with('[');
+                let is_key = trimmed.split_once('=').is_some_and(|(key, _)| {
+                    let key = key.trim();
+                    if key.is_empty() {
+                        return false;
+                    }
+                    if let Some(inner) = key.strip_prefix('"').and_then(|key| key.strip_suffix('"'))
+                    {
+                        return !inner.is_empty();
+                    }
+                    key.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+                    })
+                });
+                if is_table || is_key {
+                    rest.to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn config_sections_default_when_missing() -> Result<()> {
+        let policy = RoomPolicy::parse("")?;
+        assert_eq!(policy.merge, MergePolicy::default());
+        assert_eq!(policy.tests, TestPolicy::default());
+        assert_eq!(policy.merge.on_conflict, OnConflict::AskLeader);
+        assert_eq!(policy.merge.resolver_agent, "");
+        assert_eq!(policy.merge.test_timeout, Duration::from_secs(600));
+        assert!(policy.merge.retry_failed_test);
+        assert_eq!(policy.merge.max_retests, 2);
+        assert_eq!(policy.merge.excerpt_lines, 40);
+        assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::IfDisjoint);
+        assert!(policy.merge.sandbox_tests);
+        assert_eq!(policy.tests.command, "");
+        assert!(policy.tests.always.is_empty());
+        assert!(policy.tests.env.is_empty());
+        assert!(policy.tests.folders.is_empty());
+        assert!(!policy.worktrees);
+        Ok(())
+    }
+
+    #[test]
+    fn config_sections_reject_unknown_keys() {
+        assert!(error("[merge]\nunknown = 1").contains("unknown setting merge.unknown"));
+        assert!(error("[tests]\nunknown = 1").contains("unknown setting tests.unknown"));
+    }
+
+    #[test]
+    fn test_folders_must_be_relative_without_parent() -> Result<()> {
+        assert!(error("[tests.folders]\n\"/absolute\" = \"x\"").contains("tests.folders"));
+        assert!(error("[tests.folders]\n\"../outside\" = \"x\"").contains("tests.folders"));
+        assert!(error("[tests]\nalways = [\"../outside\"]").contains("tests.always"));
+
+        let policy = RoomPolicy::parse("[tests.folders]\n\"crates/roomia-core\" = \"cargo test\"")?;
+        assert_eq!(
+            policy.tests.folders.get(Path::new("crates/roomia-core")),
+            Some(&"cargo test".to_string())
+        );
+        let policy = RoomPolicy::parse("[tests]\nalways = [\".\"]")?;
+        assert_eq!(policy.tests.always, [PathBuf::from(".")]);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_merge_duration_names_the_key() {
+        let message = error("[merge]\ntest_timeout = \"soon\"");
+        assert!(message.contains("test_timeout"), "{message}");
+        assert!(message.contains("invalid duration"), "{message}");
+        let message = error("[merge]\ntest_timeout = \"0s\"");
+        assert!(message.contains("test_timeout"), "{message}");
+    }
+
+    #[test]
+    fn parses_merge_enums_and_dirty_rule() -> Result<()> {
+        for (value, expected) in [
+            ("ask_leader", OnConflict::AskLeader),
+            ("same_agent", OnConflict::SameAgent),
+            ("resolver", OnConflict::Resolver),
+        ] {
+            let extra = if expected == OnConflict::Resolver {
+                "\nresolver_agent = \"fixer\""
+            } else {
+                ""
+            };
+            let policy = RoomPolicy::parse(&format!("[merge]\non_conflict = \"{value}\"{extra}"))?;
+            assert_eq!(policy.merge.on_conflict, expected);
+        }
+        let message = error("[merge]\non_conflict = \"later\"");
+        assert!(message.contains("on_conflict"), "{message}");
+        let message = error("[merge]\nland_when_dirty = \"sometimes\"");
+        assert!(message.contains("land_when_dirty"), "{message}");
+        assert_eq!(
+            RoomPolicy::parse("[merge]\nland_when_dirty = \"never\"")?
+                .merge
+                .land_when_dirty,
+            LandWhenDirty::Never
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolver_on_conflict_requires_resolver_agent() -> Result<()> {
+        let message = error("[merge]\non_conflict = \"resolver\"");
+        assert!(message.contains("resolver_agent"), "{message}");
+        let message = error("[merge]\non_conflict = \"resolver\"\nresolver_agent = \"  \"");
+        assert!(message.contains("resolver_agent"), "{message}");
+        let policy =
+            RoomPolicy::parse("[merge]\non_conflict = \"resolver\"\nresolver_agent = \"fixer\"")?;
+        assert_eq!(policy.merge.resolver_agent, "fixer");
+        Ok(())
+    }
+
+    #[test]
+    fn parses_full_merge_and_test_sections() -> Result<()> {
+        let policy = RoomPolicy::parse(
+            r#"
+[merge]
+on_conflict = "same_agent"
+resolver_agent = "fixer"
+test_timeout = "3m"
+retry_failed_test = false
+max_retests = 5
+excerpt_lines = 12
+land_when_dirty = "never"
+sandbox_tests = false
+[tests]
+command = "cargo test --workspace"
+always = ["."]
+env = { CARGO_TARGET_DIR = "/var/tmp/target" }
+[tests.folders]
+"crates/roomia-core" = "cargo test -p roomia-core"
+"#,
+        )?;
+        assert_eq!(policy.merge.on_conflict, OnConflict::SameAgent);
+        assert_eq!(policy.merge.resolver_agent, "fixer");
+        assert_eq!(policy.merge.test_timeout, Duration::from_secs(180));
+        assert!(!policy.merge.retry_failed_test);
+        assert_eq!(policy.merge.max_retests, 5);
+        assert_eq!(policy.merge.excerpt_lines, 12);
+        assert_eq!(policy.merge.land_when_dirty, LandWhenDirty::Never);
+        assert!(!policy.merge.sandbox_tests);
+        assert_eq!(policy.tests.command, "cargo test --workspace");
+        assert_eq!(policy.tests.always, [PathBuf::from(".")]);
+        assert_eq!(
+            policy.tests.env.get("CARGO_TARGET_DIR"),
+            Some(&"/var/tmp/target".to_string())
+        );
+        assert_eq!(
+            policy.tests.folders.get(Path::new("crates/roomia-core")),
+            Some(&"cargo test -p roomia-core".to_string())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn template_parses_when_uncommented() -> Result<()> {
+        let policy = RoomPolicy::parse(&uncommented_template())?;
+        assert_eq!(policy.merge, MergePolicy::default());
+        assert_eq!(policy.tests.command, "");
+        assert_eq!(
+            policy.tests.folders.get(Path::new("crates/roomia-core")),
+            Some(&"cargo test -p roomia-core".to_string())
+        );
+        assert!(!policy.worktrees);
         Ok(())
     }
 }
