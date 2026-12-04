@@ -2113,7 +2113,13 @@ impl Jobs {
 
     pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
         let started = Instant::now();
-        let mut jobs = self.wait_jobs([prefix], timeout, Duration::from_millis(50), || false)?;
+        let mut jobs = self.wait_jobs(
+            [prefix],
+            timeout,
+            Duration::from_millis(50),
+            || false,
+            false,
+        )?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
             !job.status.pending(),
@@ -2122,6 +2128,42 @@ impl Jobs {
             started.elapsed().as_secs_f64()
         );
         self.result(&format!("id {}", job.id))
+    }
+
+    /// Wait for several jobs: until the first one finishes, or with `all` until every one has.
+    /// Returns the results of the finished jobs and the IDs still pending. A timeout is an error.
+    pub fn wait_many(
+        &self,
+        selectors: &[&str],
+        all: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let jobs = self.wait_jobs(
+            selectors.iter().copied(),
+            timeout,
+            Duration::from_millis(50),
+            || false,
+            all,
+        )?;
+        let (pending, done): (Vec<_>, Vec<_>) =
+            jobs.into_iter().partition(|job| job.status.pending());
+        ensure!(
+            pending.is_empty() || (!all && !done.is_empty()),
+            "timed out waiting for {} after {:.3}s (still pending)",
+            pending
+                .iter()
+                .map(Job::label)
+                .collect::<Vec<_>>()
+                .join(", "),
+            started.elapsed().as_secs_f64()
+        );
+        let finished = done
+            .iter()
+            .map(|job| Ok(json!({"id": job.id, "result": self.result(&format!("id {}", job.id))?})))
+            .collect::<Result<Vec<_>>>()?;
+        let pending: Vec<_> = pending.iter().map(|job| job.id.as_str()).collect();
+        Ok(json!({"finished": finished, "pending": pending}))
     }
 
     /// Follow the selected jobs through chair changes until any finish or the wait ends.
@@ -2138,6 +2180,7 @@ impl Jobs {
                 Some(timeout),
                 Duration::from_millis(250),
                 cancelled,
+                false,
             )?
             .into_iter()
             .map(|job| (job.id, job.status, job.seen_at.is_some()))
@@ -2150,6 +2193,7 @@ impl Jobs {
         timeout: Option<Duration>,
         interval: Duration,
         cancelled: impl Fn() -> bool,
+        all: bool,
     ) -> Result<Vec<Job>> {
         let ids = {
             let _lock = self.lock()?;
@@ -2177,7 +2221,13 @@ impl Jobs {
             let sleep = timeout.map_or(interval, |timeout| {
                 interval.min(timeout.saturating_sub(started.elapsed()))
             });
-            if sleep.is_zero() || jobs.iter().any(|job| !job.status.pending()) {
+            let finished = |job: &Job| !job.status.pending();
+            let ready = if all {
+                jobs.iter().all(finished)
+            } else {
+                jobs.iter().any(finished)
+            };
+            if sleep.is_zero() || ready {
                 return Ok(jobs);
             }
             thread::sleep(sleep);

@@ -1340,7 +1340,47 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     assert!(String::from_utf8_lossy(&waiting.stderr).contains("timed out waiting for chair 1"));
     assert!(String::from_utf8_lossy(&waiting.stderr).contains("job is still pending"));
     assert_eq!(status(id)?["status"], "running");
+    for until in ["first", "all"] {
+        let several = cli(&[
+            "job",
+            "wait",
+            prefix,
+            id,
+            "--until",
+            until,
+            "--timeout",
+            "20ms",
+        ])?;
+        assert_eq!(several.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&several.stderr).contains("timed out waiting for"));
+    }
+    let misplaced = cli(&["job", prefix, "--until", "all"])?;
+    assert_eq!(misplaced.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&misplaced.stderr).contains("require job wait"));
     fs::write(room.path().join("release"), "")?;
+    let several = cli(&[
+        "job",
+        "wait",
+        prefix,
+        id,
+        "--until",
+        "all",
+        "--timeout",
+        "10s",
+    ])?;
+    assert!(
+        several.status.success(),
+        "{}",
+        String::from_utf8_lossy(&several.stderr)
+    );
+    let several: Value = serde_json::from_slice(&several.stdout)?;
+    assert_eq!(several["pending"], json!([]));
+    assert_eq!(several["finished"].as_array().unwrap().len(), 1);
+    assert_eq!(several["finished"][0]["id"], id);
+    assert_eq!(several["finished"][0]["result"]["text"], "Job reply");
+    let first = cli(&["job", "wait", prefix, id, "--until", "first"])?;
+    assert!(first.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&first.stdout)?, several);
     let waited = cli(&["job", "wait", prefix, "--timeout", "10s"])?;
     assert!(
         waited.status.success(),
