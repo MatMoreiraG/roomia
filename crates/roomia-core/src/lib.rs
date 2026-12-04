@@ -19,6 +19,7 @@ pub mod route;
 pub mod share_watch;
 mod state;
 pub mod statusline;
+pub mod test_runner;
 pub mod trust;
 pub mod worker;
 pub mod workspace;
