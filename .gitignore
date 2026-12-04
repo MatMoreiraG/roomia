@@ -44,3 +44,6 @@ codex-out*.txt
 # python caches
 __pycache__/
 *.pyc
+
+# test fixtures left behind by interrupted runs
+/crates/roomia-cli/.tmp*/
