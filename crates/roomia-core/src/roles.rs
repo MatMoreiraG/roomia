@@ -28,6 +28,21 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # default_junior = "exclusive"
 # default_senior = "shared"
 # worktrees = false  # give each writing job its own Git checkout and merge on success
+# [merge]
+# on_conflict = "ask_leader"  # ask_leader | same_agent | resolver
+# resolver_agent = ""  # required when on_conflict = "resolver"
+# test_timeout = "10m"  # per command
+# retry_failed_test = true  # one retry on nonzero exit, never on timeout
+# max_retests = 2  # retest when the main branch moved, then park
+# excerpt_lines = 40  # failing excerpt sent to the leader
+# land_when_dirty = "if_disjoint"  # if_disjoint | never
+# sandbox_tests = true  # unavailable sandbox means unverified
+# [tests]
+# command = ""  # root command; empty and no folders means accepted, unverified
+# always = []  # folders always tested, e.g. ["."]
+# env = {}  # extra environment for tests
+# [tests.folders]  # folder (relative to the workspace) -> command
+# "crates/roomia-core" = "cargo test -p roomia-core"
 # [calls]
 # mode = "sync"
 # timeout = "10m"
