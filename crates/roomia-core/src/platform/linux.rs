@@ -176,10 +176,57 @@ pub(super) fn prepare_sandbox(
     let mounts = sandbox_command(room, workspace, policy, home, &writable_dirs()?)?;
     let mut probe = Command::new(BWRAP);
     probe.args(mounts.get_args()).args(["--", "/bin/true"]);
-    crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))?
-        .ensure_success("bubblewrap")?;
-
+    probe_sandbox(probe)?;
     Ok(move |cmd| wrap(mounts, cmd))
+}
+
+pub(super) fn prepare_test_sandbox(
+    checkout: &Path,
+    home: HomeMounts<'_>,
+) -> Result<impl Fn(Command) -> Command + use<>> {
+    let mounts = test_sandbox_command(checkout, home)?;
+    let sandbox = move |cmd| wrap_test(&mounts, cmd);
+    let mut probe = Command::new("/bin/true");
+    probe.current_dir(checkout);
+    probe_sandbox(sandbox(probe))?;
+    Ok(sandbox)
+}
+
+fn probe_sandbox(probe: Command) -> Result<()> {
+    crate::adapter::spawn(probe, Duration::from_secs(5), |_| Ok(()))?.ensure_success("bubblewrap")
+}
+
+fn test_sandbox_command(checkout: &Path, home: HomeMounts<'_>) -> Result<Command> {
+    valid_mount(checkout)?;
+    let mut wrapper = sandbox_root(false, false);
+    wrapper.arg("--unshare-net");
+    if home.mode == SandboxHome::Private {
+        let home = home.home.canonicalize()?;
+        valid_mount(&home)?;
+        ensure!(
+            !home.starts_with(checkout),
+            "private home cannot be inside the integration checkout"
+        );
+        wrapper.args(["--tmpfs"]).arg(&home).env("HOME", home);
+    }
+    wrapper.arg("--bind").arg(checkout).arg(checkout);
+    if home.mode == SandboxHome::HideSecrets {
+        mount_hidden(&mut wrapper, &hidden_paths(home, &[checkout], &[])?);
+    }
+    Ok(wrapper)
+}
+
+fn wrap_test(mounts: &Command, cmd: Command) -> Command {
+    let mut wrapper = Command::new(BWRAP);
+    wrapper.args(mounts.get_args()).envs(
+        mounts
+            .get_envs()
+            .filter_map(|(key, value)| value.map(|value| (key, value))),
+    );
+    if let Some(dir) = cmd.get_current_dir() {
+        wrapper.arg("--chdir").arg(dir).env("PWD", dir);
+    }
+    wrap(wrapper, cmd)
 }
 
 fn sandbox_command(
@@ -189,12 +236,6 @@ fn sandbox_command(
     home: HomeMounts<'_>,
     writable_dirs: &[PathBuf],
 ) -> Result<Command> {
-    let mut wrapper = Command::new(BWRAP);
-    wrapper.arg("--unshare-user");
-    if !policy.native {
-        wrapper.arg("--disable-userns");
-    }
-    wrapper.args(["--unshare-pid", "--die-with-parent"]);
     let isolated = policy
         .role
         .and_then(|role| role.protection.isolated.as_ref());
@@ -203,20 +244,7 @@ fn sandbox_command(
         && policy
             .role
             .is_some_and(|role| role.capabilities.scope() == EditScope::Workspace);
-    if native_workspace {
-        // Keep the provider's own workspace sandbox and login/session paths available.
-        wrapper.args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]);
-    } else {
-        wrapper.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
-    }
-    wrapper.args(["--proc", "/proc"]);
-    if !policy.native {
-        wrapper.args(["--tmpfs", "/tmp"]);
-    } else if !native_workspace {
-        wrapper
-            .args(["--tmpfs", "/var/tmp"])
-            .env("TMPDIR", "/var/tmp");
-    }
+    let mut wrapper = sandbox_root(policy.native, native_workspace);
     let dirs = [room, workspace]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
@@ -331,13 +359,7 @@ fn sandbox_command(
     if home.mode == SandboxHome::HideSecrets {
         // Apply masks after the workspace binds so they also cover a workspace inside HOME.
         hidden = hidden_paths(home, &[room, workspace], writable_dirs)?;
-        for (path, directory) in &hidden {
-            if *directory {
-                wrapper.arg("--tmpfs").arg(path);
-            } else {
-                wrapper.args(["--ro-bind", "/dev/null"]).arg(path);
-            }
-        }
+        mount_hidden(&mut wrapper, &hidden);
     }
     for dir in writable_dirs {
         valid_mount(dir)?;
@@ -414,6 +436,30 @@ fn sandbox_command(
     Ok(wrapper)
 }
 
+fn sandbox_root(native: bool, native_workspace: bool) -> Command {
+    let mut wrapper = Command::new(BWRAP);
+    wrapper.arg("--unshare-user");
+    if !native {
+        wrapper.arg("--disable-userns");
+    }
+    wrapper.args(["--unshare-pid", "--die-with-parent"]);
+    if native_workspace {
+        // Keep the provider's own workspace sandbox and login/session paths available.
+        wrapper.args(["--bind", "/", "/", "--dev-bind", "/dev", "/dev"]);
+    } else {
+        wrapper.args(["--ro-bind", "/", "/", "--dev", "/dev"]);
+    }
+    wrapper.args(["--proc", "/proc"]);
+    if !native {
+        wrapper.args(["--tmpfs", "/tmp"]);
+    } else if !native_workspace {
+        wrapper
+            .args(["--tmpfs", "/var/tmp"])
+            .env("TMPDIR", "/var/tmp");
+    }
+    wrapper
+}
+
 fn valid_mount(path: &Path) -> Result<()> {
     anyhow::ensure!(
         path.is_absolute()
@@ -470,6 +516,16 @@ fn hidden_paths(
         }
     }
     Ok(hidden)
+}
+
+fn mount_hidden(wrapper: &mut Command, hidden: &std::collections::BTreeMap<PathBuf, bool>) {
+    for (path, directory) in hidden {
+        if *directory {
+            wrapper.arg("--tmpfs").arg(path);
+        } else {
+            wrapper.args(["--ro-bind", "/dev/null"]).arg(path);
+        }
+    }
 }
 
 fn wrap(mut wrapper: Command, cmd: Command) -> Command {
@@ -629,6 +685,60 @@ mod tests {
             spawn(wrap(wrapper, shell), Duration::from_secs(5), |_| Ok(()))?
                 .ensure_success("checkout-root room Git mounts")?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_sandbox_wraps_each_command_with_only_the_candidate_writable() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().canonicalize()?;
+        let secret = home.join(".ssh");
+        fs::create_dir(&secret)?;
+        let checkout = home.join("checkout");
+        let folder = checkout.join("checks");
+        let mounts = test_sandbox_command(
+            &checkout,
+            HomeMounts {
+                home: &home,
+                mode: SandboxHome::HideSecrets,
+                hide: &[],
+            },
+        )?;
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args(["-c", "make test"])
+            .current_dir(&folder)
+            .env("CI", "1");
+
+        let command = wrap_test(&mounts, shell);
+        let args: Vec<_> = command.get_args().collect();
+        let os = std::ffi::OsStr::new;
+        assert_eq!(command.get_program(), BWRAP);
+        assert_eq!(
+            args.windows(3)
+                .filter(|entry| entry[0] == "--bind")
+                .collect::<Vec<_>>(),
+            [&[os("--bind"), checkout.as_os_str(), checkout.as_os_str()]]
+        );
+        assert!(args.windows(3).any(|args| args == ["--ro-bind", "/", "/"]));
+        assert!(args.contains(&os("--unshare-net")));
+        assert!(
+            args.windows(2)
+                .any(|args| args == [os("--tmpfs"), secret.as_os_str()])
+        );
+        assert!(args.ends_with(&[
+            os("--chdir"),
+            folder.as_os_str(),
+            os("--"),
+            os("/bin/sh"),
+            os("-c"),
+            os("make test")
+        ]));
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "CI" && value == Some(os("1")))
+        );
         Ok(())
     }
 

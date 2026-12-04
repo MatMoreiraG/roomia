@@ -1,0 +1,37 @@
+{
+  "id": "b5p5p",
+  "chair": 2,
+  "agent": "codex-senior",
+  "account": "codex",
+  "config_dir": "/home/mat/lab/sala/crates/roomia-cli/.tmpjB0rup/.codex",
+  "role": "senior",
+  "model": null,
+  "effort": null,
+  "timeout_seconds": 600.0,
+  "hard_timeout_seconds": 3600.0,
+  "background": true,
+  "task": "summarize source files",
+  "started": "2026-12-04T06:52:15.798151478Z",
+  "finished": "2026-12-04T06:52:15.815815748Z",
+  "status": "failed",
+  "pid": 1776067,
+  "session": "cap-warning",
+  "session_at": "2026-12-04T06:52:15.814443509Z",
+  "changes": "jobs/b5p5p.json",
+  "error": "No such file or directory (os error 2)",
+  "birth": 6135979,
+  "handoff": false,
+  "quota_attempts": [
+    {
+      "agent": "codex-senior",
+      "account": "codex",
+      "config_dir": "/home/mat/lab/sala/crates/roomia-cli/.tmpjB0rup/.codex",
+      "model": null,
+      "effort": null,
+      "started": "2026-12-04T06:52:15.800185039Z",
+      "finished": "2026-12-04T06:52:15.810241946Z",
+      "before": null,
+      "after": null
+    }
+  ]
+}

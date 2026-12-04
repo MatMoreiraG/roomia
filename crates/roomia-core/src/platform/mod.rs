@@ -123,6 +123,39 @@ pub(crate) fn sandbox(
     }
 }
 
+/// Prepare the platform sandbox for all test commands in an integration checkout.
+pub(crate) fn test_sandbox(
+    room: &crate::room::Room,
+    checkout: &Path,
+) -> Result<impl Fn(Command) -> Command> {
+    #[cfg(target_os = "linux")]
+    {
+        use anyhow::Context;
+
+        let home = std::env::var_os("HOME").context("no home directory for the test sandbox")?;
+        let (mode, mut hide) = crate::call_policy::sandbox_home(room.path())?;
+        let settings = crate::route::Settings::load(room.path())?;
+        hide.extend(
+            settings
+                .agents()
+                .filter_map(|name| settings.config_dir(name).map(Path::to_owned)),
+        );
+        linux::prepare_test_sandbox(
+            checkout,
+            HomeMounts {
+                home: Path::new(&home),
+                mode,
+                hide: &hide,
+            },
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (room, checkout);
+        Err::<fn(Command) -> Command, _>(anyhow::anyhow!("the test sandbox requires Linux"))
+    }
+}
+
 /// The primary account's state for a call without its own config dir; the leader session's
 /// `CLAUDE_CONFIG_DIR` or `CODEX_HOME` never decides it.
 pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
