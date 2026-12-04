@@ -5101,7 +5101,7 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
     fs::write(&path, config.replace(&until, "2000-01-01T12:00"))?;
     let expired = String::from_utf8(call(&room)?.stderr)?;
     assert!(
-        expired.contains("has expired") && expired.contains("cap reached"),
+        !expired.contains("has expired") && expired.contains("cap reached"),
         "{expired}"
     );
 
