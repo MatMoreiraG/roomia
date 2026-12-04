@@ -340,6 +340,8 @@ pub struct JobSummary {
     pub(crate) vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
     pub agent: String,
     pub role: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub status: Status,
     #[serde(default)]
     pub waiting_on: Option<String>,

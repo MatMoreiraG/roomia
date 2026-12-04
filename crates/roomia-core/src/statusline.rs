@@ -1,5 +1,6 @@
 use std::{collections::HashMap, fs, path::Path};
 
+use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 
 use crate::{
@@ -8,7 +9,29 @@ use crate::{
     jobs::{JobSummary, Status},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModelMode {
+    /// Print the model only when it is not the agent's default.
+    #[default]
+    Auto,
+    /// Print the model whenever the job has one.
+    Always,
+    /// Never print the model.
+    Never,
+}
+
+impl ModelMode {
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            _ => bail!("model must be auto, always, or never"),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub keep_prompts: usize,
     pub keep_minutes: f64,
@@ -24,6 +47,18 @@ pub struct Config {
     pub leave_after_read_minutes: f64,
     /// `[statusline] quota = false` hides the leader's quota readings and warnings.
     pub show_quota: bool,
+    /// `[statusline] role = false` hides the role in parentheses.
+    pub show_role: bool,
+    /// `[statusline] chair = false` hides the chair marker.
+    pub show_chair: bool,
+    /// `[statusline] time = false` hides the elapsed time.
+    pub show_time: bool,
+    /// `[statusline] account = false` hides the account number in the agent icon.
+    pub show_account: bool,
+    /// `[statusline] model`: when to print the job's model.
+    pub model_mode: ModelMode,
+    /// `[statusline.default_models]`: each agent's default model.
+    pub default_models: HashMap<String, String>,
 }
 
 impl Default for Config {
@@ -37,6 +72,12 @@ impl Default for Config {
             on_finish_report: true,
             leave_after_read_minutes: 2.0,
             show_quota: true,
+            show_role: true,
+            show_chair: true,
+            show_time: true,
+            show_account: true,
+            model_mode: ModelMode::Auto,
+            default_models: HashMap::new(),
         }
     }
 }
@@ -47,12 +88,27 @@ impl Config {
         if let Some(home) = home
             && let Ok(text) = fs::read_to_string(home.join(".config/roomia/config.toml"))
         {
-            config.apply(&text, true);
+            let _ = config.apply(&text, true);
         }
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
-            config.apply(&text, false);
+            let _ = config.apply(&text, false);
         }
         config
+    }
+
+    /// The model to print for `agent`, shortened to its last path segment. `None` when the mode
+    /// or the job's model hides it.
+    pub fn shown_model(&self, agent: &str, model: Option<&str>) -> Option<String> {
+        let model = model.filter(|model| !model.is_empty())?;
+        let short = short_model(model);
+        match self.model_mode {
+            ModelMode::Always => Some(short.to_owned()),
+            ModelMode::Never => None,
+            ModelMode::Auto => match self.default_models.get(agent) {
+                Some(default) if short.eq_ignore_ascii_case(short_model(default)) => None,
+                _ => Some(short.to_owned()),
+            },
+        }
     }
 
     /// Minutes a finished job can still be on the status line: the timer, or in leader mode the
@@ -65,9 +121,9 @@ impl Config {
         }
     }
 
-    fn apply(&mut self, text: &str, user_defaults: bool) {
+    fn apply(&mut self, text: &str, user_defaults: bool) -> Result<()> {
         let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
-            return;
+            return Ok(());
         };
         let section = root.remove("statusline");
         if let Some(toml::Value::Table(mut table)) = root.remove("on_finish") {
@@ -82,14 +138,15 @@ impl Config {
             }
         }
         if user_defaults {
-            self.apply_fields(root);
+            self.apply_fields(root)?;
         }
         if let Some(toml::Value::Table(table)) = section {
-            self.apply_fields(table);
+            self.apply_fields(table)?;
         }
+        Ok(())
     }
 
-    fn apply_fields(&mut self, mut table: toml::Table) {
+    fn apply_fields(&mut self, mut table: toml::Table) -> Result<()> {
         if let Ok(Some(value)) = field(&mut table, "keep_prompts") {
             self.keep_prompts = value;
         }
@@ -117,6 +174,24 @@ impl Config {
         if let Ok(Some(value)) = field::<bool>(&mut table, "quota") {
             self.show_quota = value;
         }
+        if let Ok(Some(value)) = field::<bool>(&mut table, "role") {
+            self.show_role = value;
+        }
+        if let Ok(Some(value)) = field::<bool>(&mut table, "chair") {
+            self.show_chair = value;
+        }
+        if let Ok(Some(value)) = field::<bool>(&mut table, "time") {
+            self.show_time = value;
+        }
+        if let Ok(Some(value)) = field::<bool>(&mut table, "account") {
+            self.show_account = value;
+        }
+        if let Ok(Some(value)) = field::<String>(&mut table, "model") {
+            self.model_mode = ModelMode::parse(&value)?;
+        }
+        if let Ok(Some(values)) = field::<HashMap<String, String>>(&mut table, "default_models") {
+            self.default_models.extend(values);
+        }
         match field::<String>(&mut table, "icons")
             .ok()
             .flatten()
@@ -126,7 +201,15 @@ impl Config {
             Some("text") => self.text_icons = true,
             _ => {}
         }
+        Ok(())
     }
+}
+
+fn short_model(model: &str) -> &str {
+    model
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(model)
 }
 
 fn prompt_cutoff(job: &JobSummary) -> Option<DateTime<Utc>> {
@@ -206,14 +289,14 @@ fn visible_auto(
     else {
         return;
     };
-    jobs.retain(|job| visible(job, &prompts, now, config));
+    jobs.retain(|job| visible(job, &prompts, now, &config));
 }
 
 fn visible(
     job: &JobSummary,
     prompts: &[DateTime<Utc>],
     now: DateTime<Utc>,
-    config: Config,
+    config: &Config,
 ) -> bool {
     let Some(finished) = job.finished.filter(|_| !job.status.pending()) else {
         return true;
@@ -306,6 +389,7 @@ mod tests {
     fn job(status: Status, started: i64, finished: Option<i64>) -> JobSummary {
         JobSummary {
             role: None,
+            model: None,
             id: "test".into(),
             chair: None,
             vacated_chairs: Default::default(),
@@ -330,22 +414,22 @@ mod tests {
     fn hides_finished_jobs_after_prompts_or_the_first_prompt_timer() {
         let config = Config::default();
         let done = job(Status::Done, 3700, Some(3600));
-        assert!(visible(&done, &[], at(0), config)); // Overnight without a prompt.
-        assert!(visible(&done, &[at(899)], at(0), config));
-        assert!(!visible(&done, &[at(1), at(900)], at(0), config));
+        assert!(visible(&done, &[], at(0), &config)); // Overnight without a prompt.
+        assert!(visible(&done, &[at(899)], at(0), &config));
+        assert!(!visible(&done, &[at(1), at(900)], at(0), &config));
         assert!(visible(
             &done,
             &[at(10), at(20), at(30), at(40)],
             at(0),
-            config
+            &config
         ));
         assert!(!visible(
             &done,
             &[at(10), at(20), at(30), at(40), at(50)],
             at(0),
-            config
+            &config
         ));
-        assert!(visible(&done, &[at(3700)], at(0), config));
+        assert!(visible(&done, &[at(3700)], at(0), &config));
     }
 
     #[test]
@@ -438,9 +522,13 @@ mod tests {
     #[test]
     fn reads_on_finish_settings() {
         let mut config = Config::default();
-        config.apply("[on_finish]\nreport = false\nleave_after = 5", true);
+        config
+            .apply("[on_finish]\nreport = false\nleave_after = 5", true)
+            .unwrap();
         assert!(!config.on_finish_report && config.leave_after_read_minutes == 5.0);
-        config.apply("[on_finish]\nreport = true\nleave_after = -1", false);
+        config
+            .apply("[on_finish]\nreport = true\nleave_after = -1", false)
+            .unwrap();
         assert!(config.on_finish_report && config.leave_after_read_minutes == 5.0);
     }
 
@@ -448,18 +536,108 @@ mod tests {
     fn quota_is_shown_unless_the_setting_hides_it() {
         let mut config = Config::default();
         assert!(config.show_quota);
-        config.apply("[statusline]\nquota = false", false);
+        config.apply("[statusline]\nquota = false", false).unwrap();
         assert!(!config.show_quota);
-        config.apply("[statusline]\nquota = true", false);
+        config.apply("[statusline]\nquota = true", false).unwrap();
         assert!(config.show_quota);
+    }
+
+    #[test]
+    fn reads_the_job_line_toggles() -> anyhow::Result<()> {
+        let mut config = Config::default();
+        assert!(config.show_role && config.show_chair && config.show_time && config.show_account);
+        config.apply(
+            "[statusline]\nrole = false\nchair = false\ntime = false\naccount = false",
+            false,
+        )?;
+        assert!(!config.show_role);
+        assert!(!config.show_chair);
+        assert!(!config.show_time);
+        assert!(!config.show_account);
+        config.apply(
+            "[statusline]\nrole = true\nchair = true\ntime = true\naccount = true",
+            false,
+        )?;
+        assert!(config.show_role && config.show_chair && config.show_time && config.show_account);
+        Ok(())
+    }
+
+    #[test]
+    fn reads_the_model_setting_and_default_models() -> anyhow::Result<()> {
+        let mut config = Config::default();
+        assert_eq!(config.model_mode, ModelMode::Auto);
+        config.apply(
+            "[statusline]\nmodel = 'always'\n[statusline.default_models]\nclaude3 = 'claude-sonnet-5-5'",
+            false,
+        )?;
+        assert_eq!(config.model_mode, ModelMode::Always);
+        assert_eq!(
+            config.default_models.get("claude3").map(String::as_str),
+            Some("claude-sonnet-5-5")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn auto_shows_only_a_model_that_is_not_the_agents_default() {
+        let mut config = Config::default();
+        config
+            .default_models
+            .insert("claude3".into(), "claude-sonnet-5-5".into());
+        assert_eq!(config.shown_model("claude3", None), None);
+        assert_eq!(
+            config.shown_model("claude3", Some("anthropic/CLAUDE-SONNET-5-5")),
+            None
+        );
+        assert_eq!(
+            config
+                .shown_model("claude3", Some("opencode/deepseek-v4.1-flash-free"))
+                .as_deref(),
+            Some("deepseek-v4.1-flash-free")
+        );
+        // With no table entry, any explicit model is not the default.
+        assert_eq!(
+            config.shown_model("codex", Some("openai/gpt-6")).as_deref(),
+            Some("gpt-6")
+        );
+    }
+
+    #[test]
+    fn always_shows_a_present_model_and_never_shows_one() -> anyhow::Result<()> {
+        let mut config = Config::default();
+        config.apply("[statusline]\nmodel = 'always'", false)?;
+        assert_eq!(
+            config
+                .shown_model("claude3", Some("vendor/model"))
+                .as_deref(),
+            Some("model")
+        );
+        assert_eq!(config.shown_model("claude3", None), None);
+        config.apply("[statusline]\nmodel = 'never'", false)?;
+        assert_eq!(config.shown_model("claude3", Some("vendor/model")), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_model_setting_is_an_error() {
+        let mut config = Config::default();
+        let error = config
+            .apply("[statusline]\nmodel = 'sometimes'", false)
+            .unwrap_err();
+        assert!(error.to_string().contains("model"));
+        assert_eq!(config.model_mode, ModelMode::Auto);
     }
 
     #[test]
     fn reads_dismiss_settings() {
         let mut config = Config::default();
-        config.apply("[statusline]\ndismiss = 'leader'\nleader_grace = 30", false);
+        config
+            .apply("[statusline]\ndismiss = 'leader'\nleader_grace = 30", false)
+            .unwrap();
         assert!(config.leader_dismiss && config.leader_grace_minutes == 30.0);
-        config.apply("[statusline]\ndismiss = 'auto'", false);
+        config
+            .apply("[statusline]\ndismiss = 'auto'", false)
+            .unwrap();
         assert!(!config.leader_dismiss);
     }
 
@@ -469,15 +647,15 @@ mod tests {
         let prompts = [at(10), at(20), at(30), at(40), at(50)];
         for status in [Status::Failed, Status::Timeout] {
             let mut job = job(status, 5000, Some(4500));
-            assert!(visible(&job, &prompts, at(0), config));
+            assert!(visible(&job, &prompts, at(0), &config));
             job.seen_at = Some(at(9));
-            assert!(visible(&job, &prompts, at(0), config));
-            assert!(!visible(&job, &[at(2), at(10)], at(0), config));
+            assert!(visible(&job, &prompts, at(0), &config));
+            assert!(!visible(&job, &[at(2), at(10)], at(0), &config));
         }
         let mut done = job(Status::Done, 100, Some(80));
         done.seen_at = Some(at(25));
-        assert!(visible(&done, &[at(30)], at(0), config));
-        assert!(!visible(&done, &[at(20), at(30)], at(0), config));
+        assert!(visible(&done, &[at(30)], at(0), &config));
+        assert!(!visible(&done, &[at(20), at(30)], at(0), &config));
     }
 
     #[test]

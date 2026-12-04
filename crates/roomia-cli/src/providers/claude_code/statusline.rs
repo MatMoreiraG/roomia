@@ -63,19 +63,26 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
         jobs: own,
         settings: None,
         since: None,
-        config,
+        config: config.clone(),
     }];
     rooms.extend(
         other_rooms(&canonical, now, |path| {
-            retention(&room_config(config, home.as_deref(), path))
+            retention(&room_config(config.clone(), home.as_deref(), path))
         })
         .into_iter()
-        .map(|path| Room::other(path, now, config, home.as_deref())),
+        .map(|path| Room::other(path, now, config.clone(), home.as_deref())),
     );
     let read_prompts = |cutoff, now, limit| {
         transcript.and_then(|path| super::transcript::recent_prompts(path, cutoff, now, limit).ok())
     };
-    let jobs = render(rooms, &settings, Some(&read_prompts), now, config, no_color);
+    let jobs = render(
+        rooms,
+        &settings,
+        Some(&read_prompts),
+        now,
+        config.clone(),
+        no_color,
+    );
     let quota = home
         .as_deref()
         .filter(|_| config.show_quota)
@@ -152,7 +159,7 @@ fn discover(explicit: Option<&Path>, input: &Value) -> Option<PathBuf> {
         .then_some(room)
 }
 
-fn agent_icon(agent: &str, config: Config, settings: &Settings) -> String {
+fn agent_icon(agent: &str, config: &Config, settings: &Settings) -> String {
     let legacy = settings
         .adapter(agent)
         .is_none()
@@ -175,7 +182,7 @@ fn agent_icon(agent: &str, config: Config, settings: &Settings) -> String {
     let icon = settings
         .icon(agent)
         .unwrap_or(if config.text_icons { text } else { nerd });
-    if agent == adapter {
+    if agent == adapter || !config.show_account {
         return icon.into();
     }
     let suffix = |name: &str| {
@@ -341,10 +348,6 @@ fn render(
                 (_, Some(since)) => format!("{} ({})", seconds(job.elapsed(now)), seconds(since)),
                 _ => seconds(job.elapsed(now)),
             };
-            let role = job
-                .role
-                .as_deref()
-                .map_or_else(String::new, |role| format!(" ({role})"));
             // Chairs read as `#1`, and as `project#1` for another room.
             let marker = job.marker();
             let marker = if marker.starts_with(|c: char| c.is_ascii_digit()) {
@@ -355,12 +358,22 @@ fn render(
                 marker
             };
             let marker = format!("{}{marker}", room.tag.as_deref().unwrap_or_default());
-            let text = format!(
-                "{} {} {}{role}",
-                paint(&agent_icon(&job.agent, config, settings), color),
-                paint(&marker, 243),
-                duration
-            );
+            let mut parts = vec![paint(&agent_icon(&job.agent, &config, settings), color)];
+            if config.show_chair {
+                parts.push(paint(&marker, 243));
+            }
+            if config.show_time {
+                parts.push(duration);
+            }
+            if let Some(model) = config.shown_model(&job.agent, job.model.as_deref()) {
+                parts.push(paint(&model, 243));
+            }
+            let mut text = parts.join(" ");
+            if config.show_role
+                && let Some(role) = job.role.as_deref()
+            {
+                text.push_str(&format!(" ({role})"));
+            }
             ((job.display_key(), index), text)
         }));
     }
@@ -446,7 +459,7 @@ mod tests {
                 &settings,
                 None,
                 now,
-                config,
+                config.clone(),
                 no_color,
             )
         };
@@ -468,6 +481,84 @@ mod tests {
         // A failure shows its run time and the time since it failed.
         assert!(line(true).contains("ll #4X 15s (5s)"));
         assert!(!line(true).contains("out"));
+        Ok(())
+    }
+
+    #[test]
+    fn every_job_line_toggle_hides_its_piece_and_auto_shows_the_model() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let room = dir.path().join("room/.roomia");
+        let jobs = room.join("jobs");
+        fs::create_dir_all(&jobs)?;
+        fs::write(room.join("routing.toml"), "[claude3]\nadapter = 'claude'")?;
+        fs::write(
+            jobs.join("job1.json"),
+            serde_json::to_vec(&json!({
+                "id": "job1", "chair": 3, "agent": "claude3", "role": "intern",
+                "status": "running", "model": "opencode/deepseek-v4.1-flash-free",
+                "started": now - TimeDelta::seconds(10),
+            }))?,
+        )?;
+        let settings = Settings::load(&room)?;
+        let default = Config {
+            text_icons: true,
+            ..Config::default()
+        };
+        let line = |config: Config| {
+            render(
+                vec![own_room(&room)],
+                &settings,
+                None,
+                now,
+                config.clone(),
+                true,
+            )
+        };
+        assert_eq!(
+            line(default.clone()),
+            "cl3 #3 10s deepseek-v4.1-flash-free (intern)"
+        );
+        assert_eq!(
+            line(Config {
+                show_role: false,
+                ..default.clone()
+            }),
+            "cl3 #3 10s deepseek-v4.1-flash-free"
+        );
+        assert_eq!(
+            line(Config {
+                show_chair: false,
+                ..default.clone()
+            }),
+            "cl3 10s deepseek-v4.1-flash-free (intern)"
+        );
+        assert_eq!(
+            line(Config {
+                show_time: false,
+                ..default.clone()
+            }),
+            "cl3 #3 deepseek-v4.1-flash-free (intern)"
+        );
+        assert_eq!(
+            line(Config {
+                show_account: false,
+                ..default.clone()
+            }),
+            "cl #3 10s deepseek-v4.1-flash-free (intern)"
+        );
+        // Auto hides a model equal to the agent's default, and always shows any present model.
+        let mut matched = default.clone();
+        matched
+            .default_models
+            .insert("claude3".into(), "deepseek-v4.1-flash-free".into());
+        assert_eq!(line(matched), "cl3 #3 10s (intern)");
+        let mut always = default.clone();
+        always.model_mode = roomia_core::statusline::ModelMode::Always;
+        always
+            .default_models
+            .insert("claude3".into(), "deepseek-v4.1-flash-free".into());
+        assert_eq!(line(always), "cl3 #3 10s deepseek-v4.1-flash-free (intern)");
         Ok(())
     }
 
@@ -527,15 +618,18 @@ mod tests {
         };
         let rooms = vec![
             own_room(&sala),
-            Room::other(chat.clone(), now, config, None),
+            Room::other(chat.clone(), now, config.clone(), None),
         ];
-        let line = render(rooms, &Settings::default(), None, now, config, true);
+        let line = render(rooms, &Settings::default(), None, now, config.clone(), true);
         assert_eq!(
             line,
             "cx2 claude-chat#5 5s · cl claude-chat#2 30s · cl claude-chat#1 1m30s · \
              cx claude-chat#3X 4m40s (2m00s) · +1"
         );
-        let rooms = vec![own_room(&sala), Room::other(chat, now, config, None)];
+        let rooms = vec![
+            own_room(&sala),
+            Room::other(chat, now, config.clone(), None),
+        ];
         let ansi = render(rooms, &Settings::default(), None, now, config, false);
         assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mclaude-chat#1\x1b[0m"));
         assert!(!ansi.contains("stale") && !ansi.contains("#4"));
@@ -592,13 +686,13 @@ mod tests {
             ..Config::default()
         };
         // Thirty minutes is past keep_minutes (15) but inside leader_grace (120).
-        let other = Room::other(chat.clone(), now, config, None);
+        let other = Room::other(chat.clone(), now, config.clone(), None);
         assert_eq!(other.since, Some(now - TimeDelta::minutes(120)));
-        let line = line_of(vec![own_room(&sala), other], now, config);
+        let line = line_of(vec![own_room(&sala), other], now, config.clone());
         assert_eq!(line, "cx chat#1F 3m20s");
         // In auto mode the same job is left out after keep_minutes.
         fs::write(chat.join("room.toml"), "")?;
-        let other = Room::other(chat, now, config, None);
+        let other = Room::other(chat, now, config.clone(), None);
         assert_eq!(other.since, Some(now - TimeDelta::minutes(15)));
         assert_eq!(line_of(vec![own_room(&sala), other], now, config), "");
         Ok(())
@@ -620,11 +714,11 @@ mod tests {
         };
         finished_room(&chat, now, "")?;
         write_jobs(&chat, now, &[("run01", 3, "codex", "running", 20, None)])?;
-        let other = Room::other(chat.clone(), now, session, None);
+        let other = Room::other(chat.clone(), now, session.clone(), None);
         assert!(!other.config.leader_dismiss);
         // Auto mode ignores the dismissal; both jobs inside no window are gone, the running one stays.
         assert_eq!(
-            line_of(vec![own_room(&sala), other], now, session),
+            line_of(vec![own_room(&sala), other], now, session.clone()),
             "cx chat#3 20s"
         );
         // The session's room is in auto mode; the other room hides what the leader dismissed.
@@ -637,7 +731,7 @@ mod tests {
             chat.join("room.toml"),
             "[statusline]\ndismiss = 'leader'\nleader_grace = 90",
         )?;
-        let other = Room::other(chat, now, session, None);
+        let other = Room::other(chat, now, session.clone(), None);
         assert!(other.config.leader_dismiss && other.config.leader_grace_minutes == 90.0);
         let line = line_of(vec![own_room(&sala), other], now, session);
         assert_eq!(line, "cx chat#3 20s · cx chat#1F 3m20s");
@@ -650,22 +744,22 @@ mod tests {
         let nerd = Config::default();
         let text = Config {
             text_icons: true,
-            ..nerd
+            ..nerd.clone()
         };
         let settings = Settings::default();
-        assert_eq!(agent_icon("local", text, &settings), "ll");
-        assert_eq!(agent_icon("local", nerd, &settings), "\u{f2db}");
+        assert_eq!(agent_icon("local", &text, &settings), "ll");
+        assert_eq!(agent_icon("local", &nerd, &settings), "\u{f2db}");
         fs::write(
             dir.path().join("routing.toml"),
             "[local]\nbackend = 'lmstudio'\n[agy]\nicon = 'G'\n[codex2]\nadapter = 'codex'",
         )?;
         let settings = Settings::load(dir.path())?;
-        assert_eq!(agent_icon("local", text, &settings), "lm");
-        assert_eq!(agent_icon("local", nerd, &settings), "\u{f108}");
-        assert_eq!(agent_icon("agy", nerd, &settings), "G");
-        assert_eq!(agent_icon("agy", text, &settings), "G");
-        assert_eq!(agent_icon("codex2", text, &settings), "cx2");
-        assert_eq!(agent_icon("codex2", nerd, &settings), "\u{ec81}2");
+        assert_eq!(agent_icon("local", &text, &settings), "lm");
+        assert_eq!(agent_icon("local", &nerd, &settings), "\u{f108}");
+        assert_eq!(agent_icon("agy", &nerd, &settings), "G");
+        assert_eq!(agent_icon("agy", &text, &settings), "G");
+        assert_eq!(agent_icon("codex2", &text, &settings), "cx2");
+        assert_eq!(agent_icon("codex2", &nerd, &settings), "\u{ec81}2");
         Ok(())
     }
 }
