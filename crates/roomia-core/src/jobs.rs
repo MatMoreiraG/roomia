@@ -53,15 +53,19 @@ pub enum Status {
     Running,
     Waiting,
     Handoff,
+    /// The agent finished and the work waits in the merge queue. Holds no chair.
+    Merging,
     Done,
     Failed,
     Timeout,
     LimitHit,
+    /// The merge could not land (conflict, failed tests, moved branch). Terminal.
+    Blocked,
 }
 
 impl Status {
     pub fn pending(self) -> bool {
-        matches!(self, Self::Queued | Self::Handoff) || self.seated()
+        matches!(self, Self::Queued | Self::Handoff | Self::Merging) || self.seated()
     }
 
     pub(crate) fn seated(self) -> bool {
@@ -74,6 +78,9 @@ impl Status {
             (Self::Running, Some(chair)) => format!("chair {chair}"),
             (Self::Waiting, Some(chair)) => format!("chair {chair} (waiting)"),
             (Self::Waiting, None) => "waiting".into(),
+            (Self::Merging, _) => "merging".into(),
+            (Self::Blocked, Some(chair)) => format!("chair {chair} (blocked)"),
+            (Self::Blocked, None) => "blocked".into(),
             (Self::Done, Some(chair)) => format!("chair {chair} (done)"),
             (_, Some(chair)) => format!("chair {chair} (failed)"),
             (Self::Running, None) => "running".into(),
@@ -85,7 +92,7 @@ impl Status {
 
     fn display_order(self) -> u8 {
         match self {
-            Self::Running | Self::Waiting | Self::Handoff => 0,
+            Self::Running | Self::Waiting | Self::Handoff | Self::Merging => 0,
             Self::Queued => 1,
             _ => 2,
         }
@@ -94,6 +101,7 @@ impl Status {
     fn marker(self, chair: usize) -> String {
         match self {
             Self::Running | Self::Waiting => chair.to_string(),
+            Self::Merging => format!("{chair}M"),
             Self::Done => format!("{chair}F"),
             _ => format!("{chair}X"),
         }
@@ -170,6 +178,15 @@ struct Job {
     /// The call resumes a stored session (`continue`), so it waits for its agent's other jobs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     continues: bool,
+    /// The merge queue's outcome (see `Jobs::record_merge`). Opaque here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge: Option<Value>,
+    /// When the job entered `Merging`; `finish` moves `started` by the wait so that it counts
+    /// neither as runtime nor in estimates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge_started: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge_seconds: Option<f64>,
 }
 
 impl Job {
@@ -213,6 +230,9 @@ impl Job {
             decision: None,
             quota_attempts: Vec::new(),
             continues: config.sessions.continuation != Continue::Latest(false),
+            merge: None,
+            merge_started: None,
+            merge_seconds: None,
         }
     }
 
@@ -334,6 +354,8 @@ pub struct JobSummary {
     pub(crate) birth: Option<u64>,
     #[serde(default)]
     pub(crate) handoff: bool,
+    #[serde(default)]
+    pub(crate) merge_started: Option<DateTime<Utc>>,
 }
 
 fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
@@ -349,7 +371,7 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
         }
         let failure = matches!(
             job.status,
-            Status::Failed | Status::Timeout | Status::LimitHit
+            Status::Failed | Status::Timeout | Status::LimitHit | Status::Blocked
         );
         count += 1;
         failed += usize::from(failure);
@@ -387,7 +409,12 @@ impl JobSummary {
         if self.status == Status::Waiting {
             return 0;
         }
-        (self.finished.unwrap_or(now) - self.started)
+        // Waiting in the merge queue is not runtime: the clock stops when the agent finished.
+        let end = match (self.status, self.merge_started) {
+            (Status::Merging, Some(merging)) => merging,
+            _ => self.finished.unwrap_or(now),
+        };
+        (end - self.started)
             .num_seconds()
             .max(0)
     }
@@ -1017,6 +1044,9 @@ impl Jobs {
             decision: None,
             quota_attempts: Vec::new(),
             continues: false,
+            merge: None,
+            merge_started: None,
+            merge_seconds: None,
         })?;
         Ok(instruction)
     }
@@ -1235,10 +1265,19 @@ impl Jobs {
             job.stopping = false;
             return self.save(&job);
         }
-        if !(job.status.seated() || job.status == Status::Queued) {
+        let was_merging = job.status == Status::Merging;
+        if !(job.status.seated() || job.status == Status::Queued || was_merging) {
             return Ok(());
         }
         job.mark_finished();
+        if was_merging
+            && let (Some(merging), Some(finished)) = (job.merge_started.take(), job.finished)
+        {
+            // Time in the merge queue is neither runtime nor an estimate sample.
+            let waited = (finished - merging).max(chrono::Duration::zero());
+            job.started += waited;
+            job.merge_seconds = Some(waited.num_milliseconds() as f64 / 1000.0);
+        }
         job.plan = None;
         let late_output = run
             .as_ref()
@@ -1289,6 +1328,20 @@ impl Jobs {
         if let Err(error) = &recorded {
             job.status = Status::Failed;
             job.error = Some(format!("could not save job result: {error:#}"));
+        } else if was_merging {
+            let merge_blocked = job.merge.as_ref().is_some_and(|merge| merge["state"] == "blocked");
+            if merge_blocked || (job.status == Status::Failed && job.violation.is_none()) {
+                job.status = Status::Blocked;
+                if job.error.is_none() {
+                    job.error = Some(
+                        job.merge
+                            .as_ref()
+                            .and_then(|merge| merge["reason"].as_str())
+                            .unwrap_or("merge blocked")
+                            .to_owned(),
+                    );
+                }
+            }
         }
         self.note_overrun(&mut job);
         self.save(&job)?;
@@ -2030,6 +2083,7 @@ impl Jobs {
             Status::Running => bail!("{} is still running", job.label()),
             Status::Waiting => bail!("{}", job.label()),
             Status::Handoff => bail!("handoff is still running"),
+            Status::Merging => bail!("{} is waiting in the merge queue", job.label()),
             _ if report_failure => {
                 let partial = self.path(&id, "md")?;
                 let log = self.path(&id, "log")?;
@@ -2147,6 +2201,35 @@ impl Jobs {
         }))
     }
 
+    /// The agent is done and its work waits in the merge queue: free the chair (the job is no
+    /// longer seated) and seat the next queued job. The status is saved before scheduling.
+    pub fn enter_merge(&self, id: &str) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        ensure!(
+            job.status.seated() && !job.stopping,
+            "{} is not running, so it cannot enter the merge queue",
+            job.label()
+        );
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
+        job.waiting_on = None;
+        job.status = Status::Merging;
+        job.merge_started = Some(Utc::now());
+        self.save(&job)?;
+        let room = self.0.parent().context("missing room")?;
+        self.schedule(RoomPolicy::load(room)?.chairs, &Settings::load(room)?)
+    }
+
+    /// Stores the merge queue's outcome on the job. The value is opaque to this file.
+    pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.merge = Some(merge);
+        self.save(&job)
+    }
+
     /// Hide a finished job from the status line when `dismiss = "leader"`.
     pub fn dismiss(&self, id: &str) -> Result<Value> {
         let lock = self.lock()?;
@@ -2165,6 +2248,8 @@ impl Jobs {
         let started = (job.status != Status::Waiting).then_some(job.started);
         let elapsed = if job.status == Status::Waiting {
             0.0
+        } else if let (Status::Merging, Some(merging)) = (job.status, job.merge_started) {
+            (merging - job.started).num_milliseconds().max(0) as f64 / 1000.0
         } else {
             (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0
         };
@@ -2195,6 +2280,8 @@ impl Jobs {
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
             "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
             "overrun": job.overrun, "decision": job.decision,
+            "merge": job.merge, "merge_seconds": job.merge_seconds,
+            "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         }))
     }
 }
@@ -2263,7 +2350,7 @@ fn factual_lesson(
 /// Totals of the `cargo test` summary lines quoted in a reply
 /// (`test result: ok. 5 passed; 0 failed; 2 ignored; ...`), so "tests pass" never hides tests
 /// that failed or were ignored or skipped (for example inside a sandbox).
-fn test_counts(text: &str) -> Option<String> {
+pub(crate) fn test_counts(text: &str) -> Option<String> {
     let (mut runs, mut passed, mut failed, mut ignored) = (0, 0u64, 0u64, 0u64);
     for line in text.lines() {
         let Some((_, summary)) = line.split_once("test result: ") else {
@@ -3085,6 +3172,139 @@ mod tests {
         agent_lock.unlock()?;
         jobs.schedule(4, &settings)?;
         assert_eq!(jobs.read("first")?.chair, Some(2));
+        Ok(())
+    }
+
+    fn seated(jobs: &Jobs, id: &str, chair: usize) -> Result<()> {
+        let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
+        job.chair = Some(chair);
+        jobs.save(&job)
+    }
+
+    #[test]
+    fn a_merging_job_frees_its_chair_for_the_next_queued_job() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for chair in 1..=4 {
+            seated(&jobs, &format!("run{chair}"), chair)?;
+        }
+        queue(&jobs, "next", "opencode", &Config::default())?;
+        jobs.schedule(4, &Settings::default())?;
+        assert_eq!(jobs.read("next")?.status, Status::Queued);
+
+        jobs.enter_merge("run2")?;
+        let merging = jobs.read("run2")?;
+        assert_eq!(merging.status, Status::Merging);
+        assert!(!merging.occupies_chair());
+        assert!(merging.status.pending() && !merging.status.seated());
+        assert_eq!(merging.chair, None);
+        let next = jobs.read("next")?;
+        assert_eq!(next.status, Status::Running);
+        assert_eq!(next.chair, Some(2));
+        // A job that is not seated cannot enter the queue.
+        assert!(jobs.enter_merge("next").is_ok());
+        assert!(jobs.enter_merge("run2").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn finish_from_merging_gives_done_or_blocked_and_keeps_the_merge_record() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        for id in ["good", "bad", "refused"] {
+            seated(&jobs, id, 1)?;
+            jobs.enter_merge(id)?;
+            assert_eq!(jobs.read(id)?.status, Status::Merging);
+        }
+        jobs.record_merge("good", json!({"state": "accepted"}))?;
+        jobs.finish("good", Ok(json!({"text": "done"})))?;
+        let good = jobs.read("good")?;
+        assert_eq!(good.status, Status::Done);
+        assert_eq!(good.merge, Some(json!({"state": "accepted"})));
+
+        let error = anyhow::anyhow!("tests failed");
+        jobs.finish("bad", Err(&error))?;
+        let bad = jobs.read("bad")?;
+        assert_eq!(bad.status, Status::Blocked);
+        assert_eq!(bad.error.as_deref(), Some("tests failed"));
+        assert!(!bad.status.pending());
+
+        jobs.record_merge("refused", json!({"state": "blocked", "reason": "conflict in a.rs"}))?;
+        jobs.finish("refused", Ok(json!({"text": "done"})))?;
+        let refused = jobs.read("refused")?;
+        assert_eq!(refused.status, Status::Blocked);
+        let view = jobs.view(&refused, 100)?;
+        assert_eq!(view["blocked_reason"], "conflict in a.rs");
+        assert_eq!(view["merge"]["state"], "blocked");
+        Ok(())
+    }
+
+    #[test]
+    fn merge_wait_is_not_runtime_overrun_or_estimate() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let config = Config {
+            estimate: Some(1.0),
+            ..Config::default()
+        };
+        let mut job = Job::running("slow".into(), "codex", &config, "", process::id());
+        job.chair = Some(1);
+        job.started = Utc::now() - chrono::TimeDelta::seconds(1000);
+        jobs.save(&job)?;
+        // The agent ran for 10 s, then the job sat in the merge queue for 990 s.
+        job.status = Status::Merging;
+        job.chair = None;
+        job.merge_started = Some(job.started + chrono::TimeDelta::seconds(10));
+        jobs.save(&job)?;
+        let summary = statusline_jobs(room.path());
+        assert_eq!(summary[0].elapsed(Utc::now()), 10);
+        assert!(!crate::statusline::overdue(&summary[0], None, Utc::now()));
+        jobs.finish("slow", Ok(json!({"text": "done"})))?;
+        let done = jobs.read("slow")?;
+        assert_eq!(done.status, Status::Done);
+        assert!(done.overrun.is_none(), "{:?}", done.overrun);
+        let runtime = (done.finished.unwrap() - done.started).num_seconds();
+        assert_eq!(runtime, 10);
+        assert!((done.merge_seconds.unwrap() - 990.0).abs() < 2.0);
+        // The estimate sample is 10 s against a 1 s estimate, not 1000 s.
+        let table = Estimates::load(room.path());
+        let ratio = table.series("codex", None).unwrap().explicit[0];
+        assert!(ratio < 20.0, "ratio {ratio}");
+        Ok(())
+    }
+
+    #[test]
+    fn new_statuses_have_labels_markers_and_order() {
+        assert_eq!(Status::Merging.label(None), "merging");
+        assert_eq!(Status::Blocked.label(None), "blocked");
+        assert_eq!(Status::Blocked.label(Some(2)), "chair 2 (blocked)");
+        assert_eq!(Status::Merging.marker(2), "2M");
+        assert_eq!(Status::Blocked.marker(2), "2X");
+        assert_eq!(Status::Merging.display_order(), 0);
+        assert_eq!(Status::Blocked.display_order(), 2);
+        assert!(!Status::Blocked.pending());
+    }
+
+    #[test]
+    fn old_job_json_without_merge_fields_still_loads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let job = Job::running("old".into(), "codex", &Config::default(), "", process::id());
+        let mut value = serde_json::to_value(&job)?;
+        assert!(value.get("merge").is_none());
+        value.as_object_mut().unwrap().remove("merge_started");
+        fs::write(jobs.path("old", "json")?, serde_json::to_vec(&value)?)?;
+        let loaded = jobs.read("old")?;
+        assert!(loaded.merge.is_none());
+        assert_eq!(statusline_jobs(room.path()).len(), 1);
         Ok(())
     }
 
