@@ -29,6 +29,9 @@ const CLAUDE_CACHE: &str = "claude-rate.json";
 pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
 /// A Claude or Codex reading older than this may hide work done since.
 const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+/// A reading older than this is flagged stale in displays only; routing and warnings keep
+/// using `STALE_READING`.
+pub const DISPLAY_STALE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 /// The sizing check considers the last ten points of configured 5 h headroom.
 const SMALL_HEADROOM: f64 = 10.0;
 
@@ -350,6 +353,22 @@ impl Window {
             && self.name == "Weekly"
             && self.used.minimum_used().is_some_and(|used| used >= 95.0))
         .then_some(GEMINI_HANDOFF_HINT)
+    }
+
+    /// Compact age such as `2m ago` or `3h ago`; `None` when the reading has no time.
+    pub fn short_age(&self, now: DateTime<Utc>) -> Option<String> {
+        let seconds = (now - self.read_at?).num_seconds().max(0);
+        Some(match seconds {
+            0..=59 => format!("{seconds}s ago"),
+            60..=3599 => format!("{}m ago", seconds / 60),
+            3600..=86399 => format!("{}h ago", seconds / 3600),
+            _ => format!("{}d ago", seconds / 86400),
+        })
+    }
+
+    /// Whether displays flag the reading as stale (older than `DISPLAY_STALE`).
+    pub fn display_stale(&self, now: DateTime<Utc>) -> bool {
+        self.read_at.is_some_and(|read_at| now - read_at > DISPLAY_STALE)
     }
 
     pub fn age(&self, now: DateTime<Utc>) -> String {

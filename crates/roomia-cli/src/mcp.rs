@@ -1172,14 +1172,15 @@ fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
             {
                 display.push_str(&format!(" · resets {} local", posture::reset_time(reset, now)));
             }
-            if age.is_some_and(|seconds| seconds > 3600) {
+            let stale = window.display_stale(now);
+            if stale {
                 display.push_str(" · stale reading");
             }
             let mut value = json!({
                 "name": window.name, "used": used, "resets_at": window.resets_at,
                 "resets_at_local": window.resets_at.map(|time| time.with_timezone(&Local)),
                 "resets_in": window.resets_at.map(|time| (time - now).num_seconds().max(0)),
-                "read_at": window.read_at, "display": display, "age_seconds": age,
+                "read_at": window.read_at, "display": display, "age_seconds": age, "stale": stale,
                 "note": window.note(&quota.agent, now)
             });
             if let Some(credits) = window.credits {
@@ -1357,6 +1358,31 @@ mod tests {
         let display = window["display"].as_str().unwrap();
         assert!(display.contains(&format!("resets {} local", posture::reset_time(reset, now))));
         assert!(display.contains("stale reading"));
+        assert_eq!(window["stale"], true);
+    }
+
+    #[test]
+    fn ninety_second_reading_is_displayed_stale_but_not_warned_for_refresh() {
+        let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
+        let quota = Quota {
+            agent: "codex".into(),
+            windows: vec![Window {
+                name: "5 h".into(),
+                used: Reading::Exact(40.0),
+                resets_at: Some(now + chrono::TimeDelta::hours(3)),
+                read_at: Some(now - chrono::TimeDelta::seconds(90)),
+                credits: None,
+            }],
+            limits: Default::default(),
+            plan: None,
+            error: None,
+        };
+        assert!(quota.call_warnings(None, None, now).is_empty());
+        let value = quota_json(quota, now);
+        let window = &value["windows"][0];
+        assert_eq!(window["age_seconds"], 90);
+        assert_eq!(window["stale"], true);
+        assert!(window["display"].as_str().unwrap().contains("stale reading"));
     }
 
     #[test]
