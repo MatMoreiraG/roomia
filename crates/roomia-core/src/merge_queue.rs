@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::{
     call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
     jobs::{self, Jobs},
+    platform,
     room::{Room, atomic_write},
     state::{self, UnlockOnDrop},
     test_runner::{self, RunOpts, TestOutcome, TestState},
@@ -75,7 +76,7 @@ impl PendingMerge {
 pub enum MergeState {
     /// Tests passed (or nothing had to move) and the room branch holds the job's work.
     Accepted,
-    /// Landed without running tests: no test command, or the workspace is not trusted.
+    /// Landed without running tests, with the reason recorded in the outcome.
     AcceptedUnverified,
     /// The job head does not merge cleanly with the room branch; the leader decides.
     Conflict,
@@ -155,7 +156,7 @@ pub struct MergeOutcome {
     pub counts: Option<String>,
     /// A failing command passed on its retry (possible flaky or order-dependent test).
     pub passed_on_retry: bool,
-    /// Always false until J4b wraps the commands in the platform sandbox.
+    /// The test commands ran under the platform sandbox.
     pub sandboxed: bool,
     /// How often the candidate was rebuilt and retested because the room branch moved.
     pub retests: usize,
@@ -500,7 +501,10 @@ enum Tested {
     Nothing,
     /// Tests were not run; the reason says why.
     Unverified(String),
-    Ran(TestOutcome),
+    Ran {
+        run: TestOutcome,
+        sandboxed: bool,
+    },
 }
 
 impl Step<'_> {
@@ -543,27 +547,41 @@ impl Step<'_> {
         }
         let checkout = workspace::integration_checkout(self.room)?;
         checkout.checkout(sha)?;
+        let sandbox = if policy.merge.sandbox_tests {
+            match platform::test_sandbox(self.room, checkout.path()) {
+                Ok(sandbox) => Some(sandbox),
+                Err(error) => {
+                    let reason = format!("Test sandbox unavailable ({error:#}). Tests skipped.");
+                    self.log.line(&reason);
+                    return Ok(Tested::Unverified(reason));
+                }
+            }
+        } else {
+            None
+        };
         self.log.line(format!(
-            "testing {sha} in {} ({} command{})",
+            "testing {sha} in {} ({} command{}, sandbox {})",
             checkout.path().display(),
             cmds.len(),
-            if cmds.len() == 1 { "" } else { "s" }
+            if cmds.len() == 1 { "" } else { "s" },
+            if sandbox.is_some() { "on" } else { "off" },
         ));
-        // TODO(J4b): run each command inside `platform::sandbox` (design (g) item 1): writes
-        // limited to the integration checkout and its build directories, network off by
-        // default, and `[merge] sandbox_tests` turning an unavailable sandbox into an
-        // unverified result. Until then the commands run with the user's full rights, and the
-        // outcome says `sandboxed: false`.
         let opts = RunOpts {
             timeout: policy.merge.test_timeout,
             retry_failed: policy.merge.retry_failed_test,
             env: policy.tests.env.clone(),
             tail_lines: LOG_TAIL_LINES,
-            sandboxed: false,
         };
-        let outcome =
-            test_runner::run_cancellable(checkout.path(), &cmds, &opts, || self.cancel.requested());
-        for command in &outcome.commands {
+        let run = test_runner::run_cancellable(
+            checkout.path(),
+            &cmds,
+            &opts,
+            sandbox
+                .as_ref()
+                .map(|wrap| wrap as &dyn Fn(Command) -> Command),
+            || self.cancel.requested(),
+        );
+        for command in &run.commands {
             self.log.line(format!(
                 "$ {} (in {}): {}{}{}",
                 command.command,
@@ -577,7 +595,10 @@ impl Step<'_> {
             ));
             self.log.raw(&command.excerpt);
         }
-        Ok(Tested::Ran(outcome))
+        Ok(Tested::Ran {
+            sandboxed: sandbox.is_some() && !run.commands.is_empty(),
+            run,
+        })
     }
 
     /// The outcome fields that come from the test step.
@@ -589,7 +610,8 @@ impl Step<'_> {
         policy: &RoomPolicy,
     ) -> MergeOutcome {
         let mut outcome = MergeOutcome::new(state, reason);
-        if let Tested::Ran(run) = tested {
+        if let Tested::Ran { run, sandboxed } = tested {
+            outcome.sandboxed = *sandboxed;
             outcome.tests = run
                 .commands
                 .iter()
@@ -623,7 +645,6 @@ impl Step<'_> {
                 outcome.excerpt_truncated = truncated;
             }
         }
-        outcome.sandboxed = false;
         outcome
     }
 }
@@ -688,7 +709,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             outcome.retests = retests;
             return Ok(outcome);
         }
-        if let Tested::Ran(run) = &tested
+        if let Tested::Ran { run, .. } = &tested
             && !run.is_passed()
         {
             let reason = if run.state == TestState::TimedOut {
@@ -738,7 +759,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         "the room branch already holds the job's work".to_owned(),
                     ),
                     Tested::Unverified(reason) => (MergeState::AcceptedUnverified, reason.clone()),
-                    Tested::Ran(run) => (
+                    Tested::Ran { run, .. } => (
                         MergeState::Accepted,
                         if run.state == TestState::PassedOnRetry {
                             "tests passed on retry; landed".to_owned()
@@ -1332,7 +1353,8 @@ mod tests {
         let fx = Fixture::new()?;
         let record = fx.dir.join("record");
         fx.config(&format!(
-            "[tests]\ncommand = 'sleep 0.3; ls -1 | paste -sd, - >> {}'\n",
+            "[merge]\nsandbox_tests = false\n[tests]\n\
+             command = 'sleep 0.3; ls -1 | paste -sd, - >> {}'\n",
             record.display()
         ))?;
         let a = fx.pending("a", "a", "a\n")?;
@@ -1401,7 +1423,8 @@ mod tests {
         let fx = Fixture::new()?;
         let (mark, pid) = (fx.dir.join("mark"), fx.dir.join("pid"));
         fx.config(&format!(
-            "[tests]\ncommand = 'if [ ! -e {0} ]; then touch {0}; echo $$ > {1}; sleep 30; fi'\n",
+            "[merge]\nsandbox_tests = false\n[tests]\n\
+             command = 'if [ ! -e {0} ]; then touch {0}; echo $$ > {1}; sleep 30; fi'\n",
             mark.display(),
             pid.display()
         ))?;
@@ -1498,7 +1521,7 @@ mod tests {
     #[test]
     fn cancel_while_waiting_removes_the_entry() -> Result<()> {
         let fx = Fixture::new()?;
-        fx.config("[tests]\ncommand = 'sleep 1'\n")?;
+        fx.config("[merge]\nsandbox_tests = false\n[tests]\ncommand = 'sleep 1'\n")?;
         let a = fx.pending("a", "a", "a\n")?;
         let b = fx.pending("b", "b", "b\n")?;
         let (a_head, b_head) = (a.head.clone(), b.head.clone());
@@ -1546,7 +1569,8 @@ mod tests {
         let fx = Fixture::new()?;
         let started = fx.dir.join("test-started");
         fx.config(&format!(
-            "[merge]\ntest_timeout = '5s'\n[tests]\ncommand = 'touch {}; sleep 30'\n",
+            "[merge]\nsandbox_tests = false\ntest_timeout = '5s'\n[tests]\n\
+             command = 'touch {}; sleep 30'\n",
             started.display()
         ))?;
         let queue = fx.queue()?;
@@ -1598,7 +1622,9 @@ mod tests {
     #[test]
     fn retry_requeues_a_blocked_or_parked_job_and_updates_its_saved_reply() -> Result<()> {
         let fx = Fixture::new()?;
-        fx.config("[merge]\nretry_failed_test = false\n[tests]\ncommand = 'false'\n")?;
+        fx.config(
+            "[merge]\nsandbox_tests = false\nretry_failed_test = false\n[tests]\ncommand = 'false'\n",
+        )?;
         let jobs = Jobs::new(&fx.room);
         let (id, pending) = jobs.run_sync(
             "codex",
@@ -1677,7 +1703,7 @@ mod tests {
         let count = fx.dir.join("count");
         let config = |limit: u32| {
             format!(
-                "[merge]\nmax_retests = 1\n[tests]\n\
+                "[merge]\nsandbox_tests = false\nmax_retests = 1\n[tests]\n\
                  command = 'n=$(cat {count} 2>/dev/null || echo 0); n=$((n+1)); \
                  echo $n > {count}; if [ $n -le $LIMIT ]; then git -C {project} \
                  -c user.name=Leader -c user.email=leader@localhost -c commit.gpgSign=false \
@@ -1744,10 +1770,94 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_test_sandbox_lands_unverified_and_skips_the_command() -> Result<()> {
+        let fx = Fixture::new()?;
+        let checkout = workspace::integration_checkout(&fx.room)?;
+        let marker = checkout.path().join("ran");
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = true\n[sandbox]\nhide = [{}]\n\
+             [tests]\ncommand = 'touch ran'\n",
+            serde_json::to_string(checkout.path())?,
+        ))?;
+        drop(checkout);
+        let pending = fx.pending("a", "a", "a\n")?;
+        let head = pending.head.clone();
+
+        let outcome = fx.process("a", pending);
+
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert_eq!(outcome.to_value()["sandboxed"], false);
+        assert!(outcome.tests.is_empty());
+        assert!(!marker.exists());
+        assert_eq!(fx.head()?, head);
+        let reason = outcome.reason.as_deref().unwrap();
+        assert!(reason.contains("Test sandbox unavailable"), "{reason}");
+        assert!(reason.contains("Tests skipped"), "{reason}");
+        assert!(fx.log("a")?.contains(reason));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_merge_tests_use_the_candidate_and_isolate_writes_and_network() -> Result<()> {
+        let fx = Fixture::new()?;
+        let checkout = workspace::integration_checkout(&fx.room)?;
+        let build_file = checkout.path().join("checks/build-output");
+        let host_dir = crate::sandbox_fixture_dir()?;
+        let outside = host_dir.path().join("outside");
+        fs::write(&outside, "host file")?;
+        fx.config(&format!(
+            r#"
+[tests]
+always = [".", "checks"]
+command = 'test -f seed && test -d checks'
+env = {{ OUTSIDE = {}, HOST_NET = {} }}
+
+[tests.folders]
+checks = '''
+set -eu
+test -f candidate
+test -r "$OUTSIDE"
+net=$(readlink /proc/self/ns/net)
+test "$net" != "$HOST_NET"
+if (echo changed > "$OUTSIDE") 2>/dev/null; then exit 1; fi
+echo built > build-output
+'''
+"#,
+            serde_json::to_string(&outside)?,
+            serde_json::to_string(&fs::read_link("/proc/self/ns/net")?)?,
+        ))?;
+        drop(checkout);
+        let worktree = Worktree::create(&fx.room, "a")?;
+        fs::create_dir(worktree.path.join("checks"))?;
+        commit(&worktree.path, "checks/candidate", "job change\n")?;
+        let head = worktree.seal("a")?;
+
+        let outcome = fx.process("a", PendingMerge::new(worktree, head));
+
+        if outcome.state == MergeState::AcceptedUnverified {
+            let reason = outcome.reason.as_deref().unwrap();
+            assert!(reason.contains("Test sandbox unavailable"), "{reason}");
+            assert!(!outcome.sandboxed);
+            assert!(outcome.tests.is_empty());
+            assert!(!build_file.exists());
+            eprintln!("skipping bubblewrap execution: {reason}");
+        } else {
+            assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+            assert_eq!(outcome.to_value()["sandboxed"], true);
+            assert_eq!(outcome.tests.len(), 2);
+            assert!(outcome.tests.iter().all(|test| test.state == "passed"));
+            assert_eq!(fs::read_to_string(build_file)?, "built\n");
+        }
+        assert_eq!(fs::read_to_string(outside)?, "host file");
+        Ok(())
+    }
+
+    #[test]
     fn failing_tests_keep_the_worktree_and_cap_the_excerpt() -> Result<()> {
         let fx = Fixture::new()?;
         fx.config(
-            "[merge]\nexcerpt_lines = 5\nretry_failed_test = false\n[tests]\n\
+            "[merge]\nsandbox_tests = false\nexcerpt_lines = 5\nretry_failed_test = false\n[tests]\n\
              command = 'i=0; while [ $i -lt 50 ]; do echo line$i; i=$((i+1)); done; exit 1'\n",
         )?;
         let a = fx.pending("a", "a", "a\n")?;

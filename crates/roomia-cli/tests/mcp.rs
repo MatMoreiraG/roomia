@@ -2446,7 +2446,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         let mut config = fs::OpenOptions::new().append(true).open(path)?;
         writeln!(
             config,
-            "\n[tests]\ncommand = {}",
+            "\n[merge]\nsandbox_tests = false\n[tests]\ncommand = {}",
             serde_json::to_string(command)?
         )?;
         Ok(())

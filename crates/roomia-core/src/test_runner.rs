@@ -2,9 +2,6 @@
 //!
 //! Selection and execution take paths and commands. [`detect_config`] turns detected commands
 //! into room configuration.
-//!
-//! Sandbox wiring is intentionally left to the caller for now: [`RunOpts::sandboxed`] records
-//! whether the caller wrapped the command in `platform::sandbox` before calling [`run`].
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -39,8 +36,6 @@ pub struct RunOpts {
     pub env: BTreeMap<String, String>,
     /// Keep at most this many trailing output lines.
     pub tail_lines: usize,
-    /// The caller wraps the command in the platform sandbox. This job does not wire it.
-    pub sandboxed: bool,
 }
 
 impl Default for RunOpts {
@@ -50,7 +45,6 @@ impl Default for RunOpts {
             retry_failed: true,
             env: BTreeMap::new(),
             tail_lines: 40,
-            sandboxed: false,
         }
     }
 }
@@ -368,13 +362,14 @@ fn makefile_has_test(text: &str) -> bool {
 /// gives [`TestState::PassedOnRetry`]. A timeout is never retried. No commands gives
 /// [`TestState::Unverified`].
 pub fn run(checkout: &Path, cmds: &[TestCmd], opts: &RunOpts) -> TestOutcome {
-    run_cancellable(checkout, cmds, opts, || false)
+    run_cancellable(checkout, cmds, opts, None, || false)
 }
 
 pub(crate) fn run_cancellable(
     checkout: &Path,
     cmds: &[TestCmd],
     opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: impl Fn() -> bool,
 ) -> TestOutcome {
     if cmds.is_empty() {
@@ -384,7 +379,7 @@ pub(crate) fn run_cancellable(
     let commands: Vec<TestCommandOutcome> = cmds
         .iter()
         .take_while(|_| !cancelled())
-        .map(|cmd| run_one(checkout, cmd, opts, &cancelled))
+        .map(|cmd| run_one(checkout, cmd, opts, sandbox, &cancelled))
         .collect();
 
     let state = if commands.iter().any(|cmd| cmd.state == TestState::TimedOut) {
@@ -430,6 +425,7 @@ fn run_one(
     checkout: &Path,
     cmd: &TestCmd,
     opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
     cancelled: &impl Fn() -> bool,
 ) -> TestCommandOutcome {
     let folder = if cmd.folder.is_absolute() {
@@ -439,11 +435,11 @@ fn run_one(
     };
     let cargo = is_cargo_test(&cmd.command);
 
-    let mut execution = execute(&folder, &cmd.command, opts, cancelled);
+    let mut execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
     let mut retried = false;
     if !execution.success && !execution.timed_out && opts.retry_failed && !cancelled() {
         retried = true;
-        execution = execute(&folder, &cmd.command, opts, cancelled);
+        execution = execute(&folder, &cmd.command, opts, sandbox, cancelled);
     }
 
     let state = if execution.timed_out {
@@ -488,7 +484,13 @@ struct Execution {
     failures: Option<String>,
 }
 
-fn execute(dir: &Path, script: &str, opts: &RunOpts, cancelled: &impl Fn() -> bool) -> Execution {
+fn execute(
+    dir: &Path,
+    script: &str,
+    opts: &RunOpts,
+    sandbox: Option<&dyn Fn(Command) -> Command>,
+    cancelled: &impl Fn() -> bool,
+) -> Execution {
     let mut command = Command::new("/bin/sh");
     // Merge streams before executing so the output tail keeps its original order.
     command
@@ -496,6 +498,9 @@ fn execute(dir: &Path, script: &str, opts: &RunOpts, cancelled: &impl Fn() -> bo
         .arg(format!("exec 2>&1\n{script}"))
         .current_dir(dir)
         .envs(&opts.env);
+    if let Some(sandbox) = sandbox {
+        command = sandbox(command);
+    }
 
     let limit = opts.tail_lines;
     let mut lines: VecDeque<String> = VecDeque::new();
@@ -523,12 +528,24 @@ fn execute(dir: &Path, script: &str, opts: &RunOpts, cancelled: &impl Fn() -> bo
     );
 
     let (success, status, timed_out, mut tail) = match result {
-        Ok(output) => (
-            output.status.success(),
-            output.status.code(),
-            false,
-            lines.into_iter().collect(),
-        ),
+        Ok(output) => {
+            // The launcher can write to stderr before the shell merges the two streams.
+            for line in String::from_utf8_lossy(&output.stderr).split_inclusive('\n') {
+                if limit == 0 {
+                    break;
+                }
+                if lines.len() == limit {
+                    lines.pop_front();
+                }
+                lines.push_back(line.to_owned());
+            }
+            (
+                output.status.success(),
+                output.status.code(),
+                false,
+                lines.into_iter().collect(),
+            )
+        }
         Err(error) => {
             let timed_out = error.downcast_ref::<CallTimeout>().is_some();
             let mut tail: String = lines.into_iter().collect();
@@ -616,7 +633,6 @@ mod tests {
             retry_failed,
             env: BTreeMap::new(),
             tail_lines,
-            sandboxed: false,
         }
     }
 
@@ -867,7 +883,6 @@ mod tests {
             retry_failed: false,
             env,
             tail_lines: 40,
-            sandboxed: false,
         };
         let outcome = run(dir.path(), &[cmd("", "cargo test")], &options);
         assert_eq!(outcome.state, TestState::Failed);
