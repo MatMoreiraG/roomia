@@ -1155,6 +1155,54 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     Ok(())
 }
 
+#[test]
+fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex-intern]\nadapter = 'codex'\nrole = 'intern'\n[codex-senior]\nadapter = 'codex'\nrole = 'senior'\n",
+    )?;
+    let codex = dir.path().join("codex");
+    fs::write(
+        &codex,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"cap-warning\"}'\nprintf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"done\"}}'\n",
+    )?;
+    fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+
+    let long_task = "review ".repeat(220);
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            tool(
+                1,
+                "call_agent",
+                json!({"agent":"codex-intern","task":long_task,"background":true}),
+            ),
+            tool(
+                2,
+                "call_agent",
+                json!({"agent":"codex-senior","task":"summarize source files","background":true}),
+            ),
+        ],
+        false,
+    )?;
+    let intern = data(&replies[0]);
+    let warning = intern["warning"]
+        .as_str()
+        .context("missing intern cap warning")?;
+    assert!(warning.contains("120000"), "{warning}");
+    assert!(warning.contains(">1500 characters"), "{warning}");
+    assert!(
+        data(&replies[1])["warning"].is_null(),
+        "{}",
+        data(&replies[1])
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn detached_calls_stream_finish_timeout_and_cancel() -> Result<()> {
