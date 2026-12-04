@@ -526,7 +526,9 @@ mod tests {
         fn finish(self) -> Result<Option<String>> {
             let report = self.call.finish()?;
             let after = Audit::capture(&self.role.protection)?;
-            Ok(self.before.violation(&after, &self.role, &report, self.read_only))
+            Ok(self
+                .before
+                .violation(&after, &self.role, &report, self.read_only))
         }
     }
 

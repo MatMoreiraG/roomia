@@ -274,8 +274,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     write(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
 }
 
-const ON_FINISH: &str =
-    "\nWhen a job finishes, tell the user what happened without waiting to be asked. Ask agents: run needed checks on their changes; skip the leader's completed checks.";
+const ON_FINISH: &str = "\nWhen a job finishes, tell the user what happened without waiting to be asked. Ask agents: run needed checks on their changes; skip the leader's completed checks.";
 
 /// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
 /// then the live briefing: the leader's posture from the room's setup and its own quota.
@@ -1382,7 +1381,12 @@ mod tests {
         let window = &value["windows"][0];
         assert_eq!(window["age_seconds"], 90);
         assert_eq!(window["stale"], true);
-        assert!(window["display"].as_str().unwrap().contains("stale reading"));
+        assert!(
+            window["display"]
+                .as_str()
+                .unwrap()
+                .contains("stale reading")
+        );
     }
 
     #[test]

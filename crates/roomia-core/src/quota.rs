@@ -368,7 +368,8 @@ impl Window {
 
     /// Whether displays flag the reading as stale (older than `DISPLAY_STALE`).
     pub fn display_stale(&self, now: DateTime<Utc>) -> bool {
-        self.read_at.is_some_and(|read_at| now - read_at > DISPLAY_STALE)
+        self.read_at
+            .is_some_and(|read_at| now - read_at > DISPLAY_STALE)
     }
 
     pub fn age(&self, now: DateTime<Utc>) -> String {
