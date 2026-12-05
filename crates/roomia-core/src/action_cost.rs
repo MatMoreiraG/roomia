@@ -274,6 +274,13 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
     values[low] + (values[high] - values[low]) * (position - low as f64)
 }
 
+/// The median input plus output tokens of the last jobs in the cost log, for one agent or the
+/// room, and how many jobs it rests on.
+pub fn median_job_tokens(costs: &[CostEntry], agent: Option<&str>) -> Option<(u64, usize)> {
+    let jobs = jobs(costs, agent);
+    median_tokens(&jobs).map(|median| (median, jobs.len().min(HISTORY)))
+}
+
 fn median_tokens(jobs: &[Job]) -> Option<u64> {
     let mut tokens: Vec<_> = jobs
         .iter()

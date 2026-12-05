@@ -606,6 +606,18 @@ fn tools(room: &Room) -> Vec<Value> {
             &["task"],
         ),
         tool(
+            "plan",
+            "Propose a split of a goal over files or folders into tasks that touch different paths, with an agent and estimate each (no model call, nothing dispatched; advisory, so ask again or call agents by hand). With id instead, show where that plan's tasks stand.",
+            json!({"goal": string, "paths": {"type": "array", "items": string, "minItems": 1, "maxItems": roomia_core::plan::MAX_PATHS}, "tier": tier, "kind": kind, "max_tasks": {"type": "integer", "minimum": 1, "maximum": roomia_core::plan::MAX_TASKS, "description": "Default: the room's chairs."}, "id": string}),
+            &[],
+        ),
+        tool(
+            "plan_dispatch",
+            "Start a plan's ready tasks as background jobs, each in its own checkout landing through the merge queue. Call again after earlier tasks land to start the ones ordered after them.",
+            json!({"id": string, "tasks": {"type": "array", "items": {"type": "integer", "minimum": 1}, "description": "Only these task numbers."}, "agents": {"type": "object", "additionalProperties": agent, "description": "Task number to agent, replacing the proposal."}}),
+            &["id"],
+        ),
+        tool(
             "quota",
             "Read quota usage and reset times.",
             json!({"agent": agent, "refresh": {"type": "boolean", "description": "Refresh readings over an hour old. A Claude account gets a minimal paid call (one word, no context), which spends tokens; a Codex account is asked through its CLI app-server, which spends none. Use only when a stale reading matters. Not supported for other agents except agy, which refreshes on its own."}}),
@@ -1062,6 +1074,98 @@ fn call_tool(
                 value["cost_estimate"] = estimate.into();
             }
             Ok(value)
+        }
+        "plan" => {
+            if args.get("id").is_some() {
+                ensure!(
+                    args.get("goal").is_none() && args.get("paths").is_none(),
+                    "pass either id (to read a plan) or goal and paths (to propose one)"
+                );
+                let plan = roomia_core::plan::Plan::load(room.path(), string("id")?)?;
+                return crate::plan::status(room, &plan);
+            }
+            let paths = args["paths"]
+                .as_array()
+                .context("paths must be an array of files or folders")?
+                .iter()
+                .map(|path| {
+                    path.as_str()
+                        .map(str::to_owned)
+                        .context("paths must be strings")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let max_tasks = args
+                .get("max_tasks")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|max| usize::try_from(max).ok())
+                        .context("max_tasks must be a positive integer")
+                })
+                .transpose()?;
+            let client = connection.client();
+            let plan = crate::plan::propose(
+                room,
+                crate::plan::Request {
+                    goal: string("goal")?,
+                    paths: &paths,
+                    tier: tier()?,
+                    kind: kind()?,
+                    max_tasks,
+                    client: client.as_deref(),
+                },
+            )?;
+            crate::plan::proposal_json(room, &plan)
+        }
+        "plan_dispatch" => {
+            can_delegate()?;
+            let tasks = args
+                .get("tasks")
+                .map(|value| {
+                    value
+                        .as_array()
+                        .context("tasks must be an array of task numbers")?
+                        .iter()
+                        .map(|n| {
+                            n.as_u64()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .context("tasks must be task numbers")
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?;
+            let agents = args
+                .get("agents")
+                .map(|value| {
+                    value
+                        .as_object()
+                        .context("agents must map task numbers to agents")?
+                        .iter()
+                        .map(|(n, agent)| {
+                            Ok((
+                                n.parse::<usize>()
+                                    .with_context(|| format!("invalid task number {n:?}"))?,
+                                agent
+                                    .as_str()
+                                    .context("agents must map task numbers to agent names")?
+                                    .to_owned(),
+                            ))
+                        })
+                        .collect::<Result<_>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            connection.ensure_trust(room, write)?;
+            crate::plan::dispatch(
+                room,
+                string("id")?,
+                crate::plan::Dispatch {
+                    tasks,
+                    agents,
+                    mcp: true,
+                },
+                |question| Ok(connection.ask(question, write)),
+            )
         }
         "agent_lesson" => lesson_log::add(
             room,

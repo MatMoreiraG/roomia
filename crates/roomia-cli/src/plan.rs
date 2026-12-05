@@ -1,0 +1,292 @@
+//! `roomia plan` and MCP `plan` / `plan_dispatch`: propose a split of a goal over files and
+//! folders (`roomia_core::plan`), then dispatch the approved tasks as background jobs in their
+//! own checkouts, which land through the merge queue. Nothing here gates `call`: a plan that
+//! fails or is ignored leaves ordinary dispatching as it was.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Result, ensure};
+use chrono::Utc;
+use roomia_core::{
+    call_policy::RoomPolicy,
+    jobs::{Jobs, statusline_jobs},
+    names::Names,
+    plan::{self, Inputs, MAX_TASKS, Plan, Ranked, State},
+    room::Room,
+    route::{Settings, Tier},
+};
+use serde_json::{Value, json};
+
+use crate::{briefing, calls};
+
+/// What the leader asks for.
+pub struct Request<'a> {
+    pub goal: &'a str,
+    pub paths: &'a [String],
+    pub tier: Option<Tier>,
+    pub kind: Option<String>,
+    /// Defaults to the room's chairs.
+    pub max_tasks: Option<usize>,
+    /// The leader's client (MCP `clientInfo.name`), to find its own account.
+    pub client: Option<&'a str>,
+}
+
+/// Build and save a plan. Routing runs once on the goal: quota, cost and fit are the same for
+/// every part, and the parts are then spread over the ranking.
+pub fn propose(room: &Room, request: Request) -> Result<Plan> {
+    let settings = Settings::load(room.path())?;
+    let (ranked, route_error) = match crate::route_task(
+        room,
+        request.goal,
+        request.tier,
+        request.kind.as_deref(),
+        &settings,
+    ) {
+        Ok(decision) => (
+            decision
+                .ranked
+                .into_iter()
+                .map(|candidate| Ranked {
+                    chairs: settings.chairs(&candidate.agent),
+                    agent: candidate.agent,
+                    model: candidate.model,
+                })
+                .collect(),
+            None,
+        ),
+        Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+    };
+    let (avoid, costs) = match briefing::estimate_inputs(room, request.client) {
+        Ok((setup, costs)) => (
+            setup
+                .leader()
+                .map(|leader| leader.agents.clone())
+                .unwrap_or_default(),
+            costs,
+        ),
+        Err(_) => (Vec::new(), room.cost_history().unwrap_or_default()),
+    };
+    let max_tasks = match request.max_tasks {
+        Some(max) => max,
+        None => RoomPolicy::load(room.path())
+            .map_or(4, |policy| policy.chairs)
+            .clamp(1, MAX_TASKS),
+    };
+    let history = statusline_jobs(room.path());
+    let plan = plan::propose(Inputs {
+        goal: request.goal,
+        paths: request.paths,
+        workspace: &room.workspace(),
+        max_tasks,
+        tier: request.tier.map(|tier| tier.name().to_owned()),
+        kind: request.kind,
+        ranked,
+        route_error,
+        avoid,
+        history: &history,
+        costs: &costs,
+        now: Utc::now(),
+    })?;
+    plan.save(room.path())?;
+    Ok(plan)
+}
+
+/// The plan as JSON for MCP: the text the leader reads, the file with the full prompts, and
+/// each task without its prompt.
+pub fn proposal_json(room: &Room, plan: &Plan) -> Result<Value> {
+    let names = Names::load();
+    let tasks: Vec<Value> = plan
+        .tasks
+        .iter()
+        .map(|task| {
+            json!({
+                "n": task.n, "paths": task.paths, "stage": task.stage, "after": task.after,
+                "agent": task.agent.as_deref().map(|agent| names.show(agent)),
+                "model": task.model, "reason": task.reason, "estimate": task.estimate,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "id": plan.id,
+        "text": plan.text(|agent| names.show(agent).to_owned()),
+        "file": Plan::path(room.path(), &plan.id)?,
+        "tasks": tasks,
+        "warnings": plan.warnings,
+    }))
+}
+
+fn job_state(jobs: &Jobs, id: &str) -> State {
+    match jobs.status(Some(&format!("id {id}"))) {
+        Ok(status) => State::of_job(
+            status["status"].as_str().unwrap_or("unknown"),
+            status["merge"]["state"].as_str(),
+            status["error"].as_str(),
+        ),
+        Err(error) => State::NotLanded(format!("job {id} unreadable: {error:#}")),
+    }
+}
+
+/// Where every task of the plan stands, with one summary line.
+pub fn status(room: &Room, plan: &Plan) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let names = Names::load();
+    let states = plan::states(plan, |id| job_state(&jobs, id));
+    let tasks: Vec<Value> = plan
+        .tasks
+        .iter()
+        .zip(&states)
+        .map(|(task, state)| {
+            let agent = task.dispatched_agent.as_ref().or(task.agent.as_ref());
+            let mut value = json!({
+                "n": task.n, "paths": task.paths, "stage": task.stage,
+                "agent": agent.map(|agent| names.show(agent)),
+                "state": state.label(),
+            });
+            if let Some(job) = &task.job {
+                value["job"] = job.clone().into();
+            }
+            if let Some(error) = task.error.as_ref().filter(|_| task.job.is_none()) {
+                value["dispatch_error"] = error.clone().into();
+            }
+            value
+        })
+        .collect();
+    Ok(json!({
+        "id": plan.id,
+        "summary": plan::summary(plan, &states),
+        "tasks": tasks,
+    }))
+}
+
+/// Which tasks to dispatch and on which agents.
+#[derive(Default)]
+pub struct Dispatch {
+    /// Task numbers; `None` means every task that is ready.
+    pub tasks: Option<Vec<usize>>,
+    /// Task number to agent, replacing the proposal.
+    pub agents: BTreeMap<usize, String>,
+    pub mcp: bool,
+}
+
+/// Start every selected task that is ready: not started yet and with each earlier overlapping
+/// task landed. Each starts as an ordinary background call in its own checkout; one refused
+/// call is reported and the others still start. Run again after earlier tasks land to start
+/// the ones waiting on them; tasks already started are left alone.
+pub fn dispatch(
+    room: &Room,
+    id: &str,
+    request: Dispatch,
+    ask: impl Fn(&str) -> Result<Option<bool>>,
+) -> Result<Value> {
+    let _lock = Plan::lock(room.path())?;
+    let mut plan = Plan::load(room.path(), id)?;
+    let count = plan.tasks.len();
+    let selected: Option<BTreeSet<usize>> = request.tasks.map(|tasks| tasks.into_iter().collect());
+    for n in selected.iter().flatten().chain(request.agents.keys()) {
+        ensure!(
+            (1..=count).contains(n),
+            "plan {id} has tasks 1 to {count}, not {n}"
+        );
+    }
+    let jobs = Jobs::new(room);
+    let states = plan::states(&plan, |job| job_state(&jobs, job));
+    let tier = plan.tier.as_deref().map(str::parse::<Tier>).transpose()?;
+    let mut started = Vec::new();
+    let mut refused = Vec::new();
+    for (task, state) in plan.tasks.iter_mut().zip(&states) {
+        if *state != State::Proposed || selected.as_ref().is_some_and(|set| !set.contains(&task.n))
+        {
+            continue;
+        }
+        let agent = request
+            .agents
+            .get(&task.n)
+            .or(task.agent.as_ref())
+            .map_or("auto", String::as_str)
+            .to_owned();
+        let result = calls::call(
+            room,
+            &agent,
+            &task.prompt,
+            calls::Options {
+                background: Some(true),
+                worktree: Some(true),
+                tier,
+                kind: plan.kind.clone(),
+                mcp: request.mcp,
+                ..Default::default()
+            },
+            &ask,
+        );
+        match result {
+            Ok(result) => {
+                let job = result["id"].as_str().map(str::to_owned);
+                let used = result["agent"].as_str().map(str::to_owned);
+                task.dispatched_agent = used.filter(|used| Some(used) != task.agent.as_ref());
+                task.error = None;
+                task.job = job.clone();
+                let mut line = json!({"n": task.n, "job": job, "agent": result["agent"], "chair": result["chair"]});
+                if let Some(warning) = result["warning"].as_str() {
+                    line["warning"] = warning.into();
+                }
+                started.push(line);
+            }
+            Err(error) => {
+                let error: String = format!("{error:#}").chars().take(600).collect();
+                task.error = Some(error.clone());
+                refused.push(json!({"n": task.n, "agent": agent, "error": error}));
+            }
+        }
+    }
+    plan.save(room.path())?;
+    let mut reply = status(room, &plan)?;
+    reply["started"] = started.into();
+    if !refused.is_empty() {
+        reply["refused"] = refused.into();
+        reply["hint"] = "Refused tasks stay ready: fix the cause and dispatch again, name another \
+            agent for them, or call an agent by hand with the task's prompt from the plan file."
+            .into();
+    }
+    Ok(reply)
+}
+
+/// `roomia plan dispatch` and `status` print the summary, then one line per task.
+pub fn print_status(reply: &Value) {
+    if let Some(summary) = reply["summary"].as_str() {
+        println!("{summary}");
+    }
+    for task in reply["tasks"].as_array().into_iter().flatten() {
+        let paths: Vec<&str> = task["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        println!(
+            "{}. {} -> {} {}{}",
+            task["n"],
+            paths.join(", "),
+            task["agent"].as_str().unwrap_or("auto"),
+            task["state"].as_str().unwrap_or_default(),
+            task["job"]
+                .as_str()
+                .map_or(String::new(), |job| format!(" (job {job})")),
+        );
+    }
+    for refused in reply["refused"].as_array().into_iter().flatten() {
+        eprintln!(
+            "Task {} not started on {}: {}",
+            refused["n"],
+            refused["agent"].as_str().unwrap_or("auto"),
+            refused["error"].as_str().unwrap_or_default()
+        );
+    }
+    for started in reply["started"].as_array().into_iter().flatten() {
+        if let Some(warning) = started["warning"].as_str() {
+            eprintln!("Task {}: {warning}", started["n"]);
+        }
+    }
+    if let Some(hint) = reply["hint"].as_str() {
+        eprintln!("{hint}");
+    }
+}
