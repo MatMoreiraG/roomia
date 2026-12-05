@@ -7044,3 +7044,170 @@ fn owed_batches_new_finishes_and_status_still_shows_the_unread_results() -> Resu
     assert!(!room.path().join("agents/codex.lessons.log").exists());
     Ok(())
 }
+
+/// Waits until the job is finished and out of the merge queue, without reading its result.
+fn wait_until_settled(room: &Room, id: &str) -> Result<Value> {
+    let jobs = roomia_core::jobs::Jobs::new(room);
+    let start = std::time::Instant::now();
+    loop {
+        let status = jobs.status(Some(&format!("id {id}")))?;
+        if !matches!(
+            status["status"].as_str(),
+            Some("queued" | "running" | "waiting" | "merging")
+        ) {
+            return Ok(status);
+        }
+        anyhow::ensure!(
+            start.elapsed().as_secs() < 30,
+            "timed out waiting for job {id}: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_plan_runs_disjoint_parts_together_and_orders_the_overlapping_one() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let project = fixture.room.workspace();
+    let routing = fixture.room.path().join("routing.toml");
+    let mut text = fs::read_to_string(&routing)?;
+    text.push_str("[codex]\nenabled = false\n");
+    fs::write(&routing, text)?;
+    // Each part writes its own path, holding until released so the parts can be seen together.
+    write_fixture_script(
+        &fixture.root.path().join("codex"),
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+    *"goal: a/x."*) printf 'x\n' > a/x ;;
+    *"goal: a."*) /bin/mkdir -p a; printf 'one\n' > a/one ;;
+    *"goal: b."*) printf 'b\n' > b ;;
+    *"goal: c."*) printf 'c\n' > c ;;
+    *) exit 3 ;;
+esac
+: > "$CODEX_HOME/holding"
+for attempt in $(/usr/bin/seq 1 400); do
+    [ -e "$CODEX_HOME/release" ] && break
+    /bin/sleep 0.05
+done
+printf '%s\n' '{"type":"thread.started","thread_id":"plan-thread"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
+"#,
+    )?;
+    let agents = ["chair-a", "chair-b", "chair-reader"];
+    let replies = transcript(
+        &fixture.room,
+        fixture.root.path(),
+        &[tool(
+            1,
+            "plan",
+            json!({"goal": "Write your file", "paths": ["a", "b", "./c", "a/x", "../outside"]}),
+        )],
+        false,
+    )?;
+    let proposal = data(&replies[0]);
+    let id = proposal["id"]
+        .as_str()
+        .context("missing plan id")?
+        .to_owned();
+    let text = proposal["text"].as_str().unwrap();
+    assert!(text.contains("4 tasks in 2 stages"), "{text}");
+    let tasks = proposal["tasks"].as_array().unwrap();
+    let picked: Vec<&str> = tasks
+        .iter()
+        .map(|task| task["agent"].as_str().unwrap())
+        .collect();
+    assert_eq!(picked, ["chair-a", "chair-b", "chair-reader", "chair-a"]);
+    assert_eq!(tasks[3]["after"], json!([1]));
+    assert_eq!(tasks[3]["stage"], 2);
+    assert!(
+        proposal["warnings"]
+            .to_string()
+            .contains("leaves the workspace")
+    );
+    // Proposing dispatched nothing.
+    let jobs_dir = fixture.room.path().join("jobs");
+    assert!(!jobs_dir.exists() || fs::read_dir(&jobs_dir)?.next().is_none());
+
+    let replies = transcript(
+        &fixture.room,
+        fixture.root.path(),
+        &[tool(2, "plan_dispatch", json!({"id": id}))],
+        false,
+    )?;
+    let dispatched = data(&replies[0]);
+    let started = dispatched["started"].as_array().unwrap();
+    assert_eq!(started.len(), 3, "{dispatched}");
+    assert!(
+        dispatched["summary"]
+            .as_str()
+            .unwrap()
+            .contains("1 waiting for earlier tasks")
+    );
+    assert_eq!(
+        dispatched["tasks"][3]["state"],
+        "waiting for task 1 to land"
+    );
+    // The three disjoint parts run at the same time, one per agent, each in its own checkout.
+    for agent in agents {
+        wait_for_file(&fixture.root.path().join(agent).join("holding"))?;
+    }
+    let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
+    for (line, agent) in started.iter().zip(agents) {
+        let status = jobs.status(Some(&format!("id {}", line["job"].as_str().unwrap())))?;
+        assert_eq!(status["status"], "running");
+        assert_eq!(status["agent"], agent);
+    }
+    for agent in agents {
+        fixture.release(agent)?;
+    }
+    for line in started {
+        let status = wait_until_settled(&fixture.room, line["job"].as_str().unwrap())?;
+        assert_eq!(status["status"], "done", "{status}");
+    }
+
+    // The unread-results rule refuses the next MCP dispatch; the task stays ready.
+    let replies = transcript(
+        &fixture.room,
+        fixture.root.path(),
+        &[tool(3, "plan_dispatch", json!({"id": id}))],
+        false,
+    )?;
+    let refused = data(&replies[0]);
+    assert_eq!(refused["started"], json!([]));
+    assert_eq!(refused["refused"][0]["n"], 4, "{refused}");
+    assert!(
+        refused["summary"]
+            .as_str()
+            .unwrap()
+            .contains("3 of 4 landed"),
+        "{refused}"
+    );
+
+    let output = fixture.command().args(["plan", "dispatch", &id]).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = roomia_core::plan::Plan::load(fixture.room.path(), &id)?;
+    let job = saved.tasks[3].job.clone().context("task 4 did not start")?;
+    assert_eq!(wait_until_settled(&fixture.room, &job)?["status"], "done");
+    let output = fixture.command().args(["plan", "status", &id]).output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.starts_with(&format!("Plan {id}: all 4 tasks landed.")),
+        "{stdout}"
+    );
+    for (path, content) in [
+        ("a/one", "one\n"),
+        ("a/x", "x\n"),
+        ("b", "b\n"),
+        ("c", "c\n"),
+    ] {
+        assert_eq!(fs::read_to_string(project.join(path))?, content);
+    }
+    assert_eq!(fixture.git(&project, &["status", "--porcelain"])?, "");
+    Ok(())
+}

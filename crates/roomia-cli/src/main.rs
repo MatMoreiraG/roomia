@@ -34,6 +34,7 @@ mod lead;
 mod lesson_log;
 mod manual;
 mod mcp;
+mod plan;
 mod providers;
 mod statusline;
 
@@ -175,6 +176,12 @@ enum Action {
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
     },
+    /// Propose a split of a goal into tasks that touch different files, then dispatch it. The
+    /// plan is advisory: ask again, or ignore it and call agents by hand.
+    Plan {
+        #[command(subcommand)]
+        action: PlanAction,
+    },
     #[cfg(target_os = "linux")]
     Worker {
         #[arg(long)]
@@ -299,6 +306,50 @@ enum TestsAction {
 enum WaitUntil {
     First,
     All,
+}
+
+#[derive(Subcommand)]
+enum PlanAction {
+    /// Split GOAL over PATHS (files or folders): tasks with disjoint paths run together,
+    /// overlapping ones in order. No model call and nothing is dispatched.
+    Propose {
+        #[arg(allow_hyphen_values = true)]
+        goal: String,
+        #[arg(required = true)]
+        paths: Vec<String>,
+        #[arg(long)]
+        tier: Option<Tier>,
+        /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
+        #[arg(long)]
+        kind: Option<String>,
+        /// Most tasks to split into (default: the room's chairs).
+        #[arg(long, value_name = "N")]
+        max_tasks: Option<usize>,
+    },
+    /// Start the plan's ready tasks in the background, each in its own checkout. Run again once
+    /// earlier tasks land to start the ones ordered after them.
+    Dispatch {
+        id: String,
+        /// Only these task numbers (repeatable).
+        #[arg(long = "task", value_name = "N")]
+        tasks: Vec<usize>,
+        /// Use another agent for a task, as N=AGENT (repeatable).
+        #[arg(long = "agent", value_name = "N=AGENT", value_parser = parse_task_agent)]
+        agents: Vec<(usize, String)>,
+    },
+    /// Show where each task of a plan stands, with one summary line.
+    Status { id: String },
+}
+
+fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
+    let (n, agent) = value
+        .split_once('=')
+        .ok_or_else(|| format!("expected N=AGENT, got {value}"))?;
+    let n = n
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid task number in {value}"))?;
+    Ok((n, parse_agent_name(agent.trim())?))
 }
 
 #[derive(Subcommand)]
@@ -1178,6 +1229,56 @@ fn run(
             };
             if let Ok(estimate) = briefing::estimate(&room, leader, &picks, &task, ask) {
                 println!("{estimate}");
+            }
+        }
+        Action::Plan { action } => {
+            let room = Room::open(room_path)?;
+            match action {
+                PlanAction::Propose {
+                    goal,
+                    paths,
+                    tier,
+                    kind,
+                    max_tasks,
+                } => {
+                    let leader = env::var_os("CLAUDECODE").map(|_| "claude");
+                    let proposal = plan::propose(
+                        &room,
+                        plan::Request {
+                            goal: &goal,
+                            paths: &paths,
+                            tier,
+                            kind,
+                            max_tasks,
+                            client: leader,
+                        },
+                    )?;
+                    let names = roomia_core::names::Names::load();
+                    println!("{}", proposal.text(|agent| names.show(agent).to_owned()));
+                    println!(
+                        "Prompts: {}. Dispatch: roomia plan dispatch {}",
+                        roomia_core::plan::Plan::path(room.path(), &proposal.id)?.display(),
+                        proposal.id
+                    );
+                }
+                PlanAction::Dispatch { id, tasks, agents } => {
+                    can_delegate()?;
+                    let reply = plan::dispatch(
+                        &room,
+                        &id,
+                        plan::Dispatch {
+                            tasks: (!tasks.is_empty()).then_some(tasks),
+                            agents: agents.into_iter().collect(),
+                            mcp: false,
+                        },
+                        |_| Ok(None),
+                    )?;
+                    plan::print_status(&reply);
+                }
+                PlanAction::Status { id } => {
+                    let proposal = roomia_core::plan::Plan::load(room.path(), &id)?;
+                    plan::print_status(&plan::status(&room, &proposal)?);
+                }
             }
         }
         #[cfg(target_os = "linux")]

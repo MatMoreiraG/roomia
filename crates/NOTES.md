@@ -3,6 +3,8 @@
 - [Routing](#routing)
 - [Agent instances](#agent-instances)
 - [Roles and folder trust](#roles-and-folder-trust)
+- [Job checkouts](#job-checkouts)
+- [Goal plans](#goal-plans)
 - [Workspace locks](#workspace-locks)
 - [MCP](#mcp)
   - [Claude Code](#claude-code)
@@ -277,6 +279,40 @@ until its checkout is removed. A shared `CARGO_TARGET_DIR` saves little here, be
 workspace crates rebuild in every new checkout (issue 72 J9 report). Accepted checkouts are
 removed; `roomia worktrees --clean` removes merged leftovers.
 
+## Goal plans
+
+`roomia plan propose GOAL PATH...` and MCP `plan {goal, paths, tier?, kind?, max_tasks?}`
+(`roomia-core/src/plan.rs`, `roomia-cli/src/plan.rs`) split a goal over the files and folders the
+leader names, with no model call and nothing dispatched. Each path is a piece (relative to the
+workspace or absolute inside it; `..` may not leave it, a bad path becomes a warning, a missing
+one is allowed as a new file). While there are more pieces than `max_tasks` (default: the room's
+chairs, at most 32), the two whose folders share the deepest common folder are merged. Tasks
+overlap when a path of one equals or contains a path of the other (by component: `src/a.rs` does
+not overlap `src/a.rs.bak`); a task runs after every earlier task it overlaps and never with it.
+Routing runs once on the goal (tier, kind, quota, `routes`, as `route`); within a stage each task
+goes to the ranked agent with the fewest tasks of that stage, agents at their `chairs` cap last,
+so disjoint tasks spread over the accounts. The leader's own account is ranked last. Each task
+carries the size of its paths (files and bytes, build folders skipped, 20,000 entries per plan)
+and its agent's median minutes (last ten finished jobs) and tokens (`costs.log`), else the room's.
+The prompt is the goal, the task's paths, the paths other tasks of its stage hold, and the rule to
+report rather than edit outside its part. The plan is saved as `<room>/plans/ID.json` (with the
+prompts); MCP replies with the text, the file and the tasks without prompts.
+
+The plan is advisory: nothing else reads it, so the leader can propose again or call agents by
+hand with a prompt from the file. Only an empty goal or no usable path is an error; no eligible
+agent leaves the task on `auto`. `roomia plan dispatch ID [--task N] [--agent N=AGENT]` and MCP
+`plan_dispatch {id, tasks?, agents?}` start each ready task (not started, every earlier overlapping
+task landed) as an ordinary background call with `worktree = true`, so it runs in its own checkout
+and lands through the merge queue; quota, role, trust and `[leader] max_unread` apply per call. A
+refused call is listed under `refused` and stays ready; the others start. Call it again after
+earlier tasks land to start the ones ordered after them (a lock under `plans/` keeps a task from
+starting twice). `roomia plan status ID` and MCP `plan {id}` give one summary line, such as
+`Plan ID: all 3 tasks landed.`, and each task's state (proposed, waiting for task N, the job
+status, landed, did not land with the reason). A job that finished without a merge record ran in
+the shared checkout and counts as landed. Not done: a model call when grouping cannot decide, a
+pushed notice when every task has landed (the leader asks for the status), and starting ordered
+tasks without a second dispatch.
+
 ## Workspace locks
 
 With worktrees off or unavailable, headless calls with edit or commit permissions use one lock per canonical workspace under `$XDG_STATE_HOME/roomia/workspaces/` (default `~/.local/state/roomia/workspaces/`). Senior roles use `shared` by default and other roles use `exclusive`. Override this per agent with `workspace = "shared"` or `"exclusive"` in `routing.toml`, or change the room defaults under `[workspace]` with `default_junior` and `default_senior`. For a separate project, use `path = "/absolute/project"` inside the table. The original top-level `workspace = "/absolute/project"` still works for rooms without the table.
@@ -302,6 +338,7 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
   when present. Text replies and
   errors use an `owed:` footer. `roomia jobs` shows the same line, including a field with `--json`.
 - `route {task, tier?, kind?, session_hours?, reason?}` returns the pick, reason and ranking.
+- `plan {goal, paths, ...}` proposes a split of a goal into tasks, `plan {id}` reads its state and `plan_dispatch {id, tasks?, agents?}` starts the ready tasks ([Goal plans](#goal-plans)).
 - `call_agent {task, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?, session_hours?, reason?}` returns a chair, job ID, session ID and usage, or a background job's chair, ID and state. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `[leader]` in `room.toml` sets two rules for `call_agent`. With `require_model_reason = true` (the default), add a `reason` of one or two lines to choose a model other than the selected agent's `model` in `routing.toml`. If the agent has no configured model, the call gives a hint to set one. `max_unread = 0` (the default) blocks new calls while any finished job in compact `room_status` is unread. A higher value allows that many unread jobs, including failures. The limit counts all qualifying finishes, even past the 10 shown in compact status. Read the results with `job_result`, `job_wait` or the CLI result commands, or clear them with `job_dismiss`.
 - `cost {since?, by?}` shows recorded usage and roles by job or agent.
