@@ -391,11 +391,8 @@ impl TerminalView {
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        let mode = *self.session.lock().mode();
-        // Click reporting is not implemented yet; Shift still selects, as in xterm.
-        if mode.intersects(TermMode::MOUSE_MODE) && !event.modifiers.shift {
-            return;
-        }
+        // Clicks are not reported to the program yet, so a drag selects even when it asked for
+        // the mouse (as the agent CLIs do).
         let (point, side) = self.grid_point(event.position);
         let kind = match event.click_count {
             2 => SelectionType::Semantic,

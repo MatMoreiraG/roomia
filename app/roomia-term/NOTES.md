@@ -55,7 +55,7 @@ Done in this part:
   session leader for `roomia lead`'s user-terminal check, and Ctrl+C gives `code 130`.
 - Query answers (CSI 5n/6n, DA1/DA2, DECRQM, kitty `CSI ? u`, OSC 4/10/11/12, CSI 14/18 t) and
   OSC 52 copy.
-- Bracketed paste, selection (drag, word, line, Shift over mouse mode), clipboard and primary,
+- Bracketed paste, selection (drag, word, line, also over mouse mode), clipboard and primary,
   drag autoscroll, wheel scrollback, a scrollbar thumb while scrolled back.
 - Cursor shapes (block, hollow when unfocused, beam, underline, wide cells) and blink.
 - Focus in/out reports (mode 1004).
