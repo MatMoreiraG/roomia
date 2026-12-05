@@ -129,7 +129,7 @@ if [ "$1" = mcp ]; then
             printf '\nTo remove this server, run: claude mcp remove "roomia" -s local\n'
             exit 0
         fi
-        echo 'No MCP server found with name: roomia' >&2
+        echo 'No MCP server named "roomia". Configured servers: other' >&2
         exit 1 ;;
     remove)
         rm "$entry" || exit 1
