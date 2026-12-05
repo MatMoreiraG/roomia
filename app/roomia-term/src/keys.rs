@@ -145,6 +145,13 @@ pub fn encode(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         return Some(bytes);
     }
 
+    // A dead key (an accent waiting for its letter) types nothing yet: the platform gives it no
+    // text, and the composed character comes with the next press.
+    let plain = !m.control && !m.alt && !m.platform;
+    if plain && key.key_char.is_none() && base_char(key).is_some() {
+        return None;
+    }
+
     if kitty {
         if let Some(code) = fixed {
             let legacy = mods == 1 && code != 27 && !all_as_esc;
@@ -154,7 +161,6 @@ pub fn encode(key: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
                 csi_u(key, code, mode, false)
             });
         }
-        let plain = !m.control && !m.alt && !m.platform;
         if plain && !all_as_esc {
             return text(key).map(String::into_bytes);
         }
@@ -260,6 +266,15 @@ mod tests {
             kitty("ctrl-shift-a", Some("A"), alternates),
             "\x1b[97:65;6u"
         );
+    }
+
+    #[test]
+    fn dead_keys_send_only_the_composed_character() {
+        for flags in [TermMode::default(), TermMode::DISAMBIGUATE_ESC_CODES] {
+            assert!(encode(&key("[", None), flags).is_none());
+            assert!(encode(&key("shift-'", None), flags).is_none());
+            assert_eq!(kitty("aacute", Some("á"), flags), "á");
+        }
     }
 
     #[test]
