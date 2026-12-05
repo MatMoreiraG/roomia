@@ -3,7 +3,7 @@
 //! The crate has two halves:
 //!
 //! - **PTY half, no GUI types** ([`pty`], [`program`], [`emulator`], [`grid`], [`input`],
-//!   [`palette`]): spawns a program on a pseudo-terminal, parses its output into an Alacritty grid
+//!   [`palette`], [`reap`]): spawns a program on a pseudo-terminal, parses its output into an Alacritty grid
 //!   on a reader thread, answers terminal queries, writes input on a writer thread, and turns the
 //!   grid into per-row snapshots. A headless host can use it without compiling GPUI.
 //! - **GPUI half** ([`element`], [`keys`], behind the default `gui` feature): a view that renders
@@ -19,6 +19,7 @@ pub mod input;
 pub mod palette;
 pub mod program;
 pub mod pty;
+pub mod reap;
 
 #[cfg(feature = "gui")]
 pub mod element;

@@ -198,6 +198,87 @@ fn check_read_only(root: &Path) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_missing_account_folder_marks_only_that_account() -> Result<()> {
+    const FIXTURE: &str = "ROOMIA_MISSING_ACCOUNT_FIXTURE";
+    if let Some(root) = env::var_os(FIXTURE) {
+        return check_missing_account(Path::new(&root));
+    }
+
+    let root = tempfile::tempdir()?;
+    let output = Command::new(env::current_exe()?)
+        .args([
+            "--exact",
+            "a_missing_account_folder_marks_only_that_account",
+        ])
+        .env_clear()
+        .env(FIXTURE, root.path())
+        .env("HOME", root.path().join("home"))
+        .env("XDG_STATE_HOME", root.path().join("state"))
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("PATH", root.path().join("bin"))
+        .env("TMPDIR", root.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn check_missing_account(root: &Path) -> Result<()> {
+    let config = root.join("home/.config/roomia");
+    let present = config.join("accounts/present");
+    fs::create_dir_all(&present)?;
+    let gone = config.join("accounts/gone");
+    fs::write(
+        config.join("accounts.json"),
+        serde_json::to_vec(&json!({
+            "present": {"service": "claude", "dir": present},
+            "gone": {"service": "claude", "dir": gone},
+        }))?,
+    )?;
+    fs::write(config.join("names.json"), r#"{"gone":"old-work"}"#)?;
+    let room = Room::init(root.join("room"))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[room]\nchairs = 2\n[posture]\nleader = 'present'\n",
+    )?;
+    let mut options = Options {
+        mode: Mode::ReadOnly,
+        now: Utc::now(),
+        progress_bytes: 0,
+    };
+
+    let view = RoomView::build(&room, &options)?;
+    assert_eq!(view.account_issues.len(), 1, "{:?}", view.account_issues);
+    let issue = &view.account_issues[0];
+    assert_eq!(issue.account, "old-work");
+    assert!(issue.error.contains("config_dir"), "{}", issue.error);
+    assert!(view.quotas.iter().any(|group| group.account == "present"));
+    assert!(!view.quotas.iter().any(|group| group.account == "old-work"));
+    assert_eq!(view.leader.as_ref().unwrap().account, "present");
+    assert_eq!(view.chairs.total, 2);
+
+    // A leader on the missing account is reported as the leader's issue, the room still reads.
+    fs::write(
+        room.path().join("room.toml"),
+        "[room]\nchairs = 2\n[posture]\nleader = 'gone'\n",
+    )?;
+    let view = RoomView::build(&room, &options)?;
+    assert!(view.leader.is_none());
+    assert!(view.leader_issue.as_deref().unwrap().contains("config_dir"));
+    assert_eq!(view.account_issues.len(), 1);
+    assert!(!gone.exists());
+
+    // Refresh callers still fail, as before.
+    options.mode = Mode::Refresh;
+    assert!(RoomView::build(&room, &options).is_err());
+    Ok(())
+}
+
 fn tree(root: &Path) -> Result<BTreeMap<PathBuf, (FileType, u64, SystemTime)>> {
     fn walk(
         path: &Path,

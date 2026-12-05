@@ -1,7 +1,8 @@
 //! roomia-app: one window with the rooms sidebar and the selected room's view.
 //!
 //! Reads go through roomia-core in process, on background threads, in read-only mode. The app
-//! writes nothing to rooms or the registry and starts no processes.
+//! writes nothing to rooms or the registry. The only process it starts is a room's leader,
+//! `roomia --room ROOM lead ACCOUNT` in a terminal, when the user clicks Start.
 
 mod state;
 mod theme;
@@ -15,12 +16,13 @@ use gpui::{
 
 use theme::{Loaded, Theme, ThemeSource};
 
-const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--exit-after-ms MS]
+const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--roomia FILE] [--exit-after-ms MS]
        roomia-app --print-theme
        roomia-app --list-rooms [--all]
 
   --room DIR         select this room at start (its project folder or room folder)
   --theme FILE       theme file to use and watch (default: theme.toml in the roomia config folder)
+  --roomia FILE      the roomia binary that starts leaders (default: next to this program, then PATH)
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
   --print-theme      print the default (V5) theme file and exit
   --list-rooms       print the sidebar's rooms and how long reading them took, then exit
@@ -29,6 +31,7 @@ const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--exit-after
 struct Args {
     room: Option<PathBuf>,
     theme: Option<PathBuf>,
+    roomia: Option<PathBuf>,
     exit_after: Option<Duration>,
     print_theme: bool,
     list_rooms: bool,
@@ -40,6 +43,7 @@ fn parse_args() -> Result<Args, String> {
     let mut parsed = Args {
         room: None,
         theme: None,
+        roomia: None,
         exit_after: None,
         print_theme: false,
         list_rooms: false,
@@ -50,6 +54,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--room" => parsed.room = Some(value()?.into()),
             "--theme" => parsed.theme = Some(value()?.into()),
+            "--roomia" => parsed.roomia = Some(value()?.into()),
             "--exit-after-ms" => {
                 let ms = value()?
                     .parse()
@@ -134,6 +139,7 @@ fn main() -> ExitCode {
         room: args.room,
         exit_after: args.exit_after,
         theme_problem: problem,
+        roomia: args.roomia,
     };
 
     gpui_platform::application().run(move |cx| {
@@ -157,7 +163,16 @@ fn main() -> ExitCode {
                 app_id: Some("roomia".into()),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|cx| views::RoomiaApp::new(theme, source, options, cx)),
+            move |window, cx| {
+                let app = cx.new(|cx| views::RoomiaApp::new(theme, source, options, cx));
+                // Closing with running leaders asks first (see `views::terminal`).
+                let weak = app.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, |app, cx| app.should_close(cx))
+                        .unwrap_or(true)
+                });
+                app
+            },
         );
         if let Err(error) = window {
             eprintln!("could not open the window: {error:#}");

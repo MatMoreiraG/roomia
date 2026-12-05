@@ -23,6 +23,10 @@ pub struct Account {
     pub order: Option<u64>,
 }
 
+/// The CLIs `roomia lead` can start, by their built-in agent name. A built-in name leads as that
+/// CLI's primary; a registered account of one of these services leads in its own directory.
+pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
+
 pub const AUTH_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",

@@ -2,23 +2,26 @@
 
 mod center;
 mod sidebar;
+mod terminal;
 mod widgets;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Task,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
+    Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
+    Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
 };
 
 use crate::{
-    state::{Details, Shell, read},
+    state::{Details, Shell, leader, read},
     theme::{Loaded, Theme, ThemeSource},
 };
+use terminal::{Closing, LeaderPane};
 use widgets::{Fonts, Icon, hsla, icon};
 
 /// How often the rooms registry is read again. Each read parses every entry (thousands on a
@@ -74,6 +77,8 @@ pub struct Options {
     pub theme_problem: Option<String>,
     pub room: Option<PathBuf>,
     pub exit_after: Option<Duration>,
+    /// `--roomia FILE`: the roomia binary that starts leaders.
+    pub roomia: Option<PathBuf>,
 }
 
 pub struct RoomiaApp {
@@ -92,7 +97,17 @@ pub struct RoomiaApp {
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
     home: Option<PathBuf>,
+    /// Leader terminals by room folder. They stay alive while another room is shown.
+    leaders: HashMap<PathBuf, LeaderPane>,
+    /// The roomia binary that starts leaders, or why there is none.
+    roomia: Result<PathBuf, String>,
+    /// The last failed start, by room.
+    start_error: Option<(PathBuf, String)>,
+    closing: Closing,
+    /// Focus the selected room's terminal on the next frame (after a room change).
+    focus_pending: bool,
     _tasks: Vec<Task<()>>,
+    _quit: Subscription,
 }
 
 impl RoomiaApp {
@@ -115,10 +130,22 @@ impl RoomiaApp {
                 cx.background_executor()
                     .timer(delay.saturating_sub(start.elapsed()))
                     .await;
-                let _ = this.update(cx, |app, _| eprintln!("{}", app.summary()));
+                let _ = this.update(cx, |app, _| {
+                    eprintln!("{}", app.summary());
+                    app.end_leaders_now();
+                });
                 cx.update(|cx| cx.quit());
             }));
         }
+        let roomia = leader::find_roomia(options.roomia.as_deref());
+        if let Err(error) = &roomia {
+            eprintln!("{error}");
+        }
+        // A platform quit skips the close confirmation; still leave no leader behind.
+        let quit = cx.on_app_quit(|app, _| {
+            app.end_leaders_now();
+            async {}
+        });
         let theme_note = match (options.theme_problem, options.theme_path) {
             (Some(problem), _) => ThemeNote::Error(problem),
             (None, Some(path)) => ThemeNote::File(path),
@@ -138,7 +165,13 @@ impl RoomiaApp {
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            leaders: HashMap::new(),
+            roomia,
+            start_error: None,
+            closing: Closing::Open,
+            focus_pending: false,
             _tasks: tasks,
+            _quit: quit,
         }
     }
 
@@ -241,7 +274,11 @@ impl RoomiaApp {
         if theme.fonts != self.theme.fonts {
             self.fonts = Fonts::resolve(&theme, cx);
         }
+        let terminal_changed = theme.terminal != self.theme.terminal;
         self.theme = Arc::new(theme);
+        if terminal_changed {
+            self.retheme_terminals(cx);
+        }
     }
 
     fn select_wanted(&mut self, cx: &mut Context<Self>) {
@@ -267,6 +304,7 @@ impl RoomiaApp {
             return;
         }
         self.tab = Tab::Leader;
+        self.focus_pending = true;
         // A new read replaces the previous one, so a slow read of an older room is dropped.
         self.room_read =
             Some(cx.spawn(async move |this, cx| Self::read_room(this, path, cx).await));
@@ -296,12 +334,19 @@ impl RoomiaApp {
             (Some(path), details) => {
                 let state = match details {
                     Some(Details::Ready(room)) => format!(
-                        "ready: {}, leader {:?}, chairs {}/{}, {} unfinished jobs",
+                        "ready: {}, leader {:?}, chairs {}/{}, {} unfinished jobs, \
+                         {} accounts not read, start choices [{}]",
                         room.name,
                         room.leader,
                         room.chairs_busy,
                         room.chairs_total,
-                        room.jobs.len()
+                        room.jobs.len(),
+                        room.account_issues.len(),
+                        room.lead_choices
+                            .iter()
+                            .map(|choice| choice.account.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
                     Some(Details::Failed(error)) => format!("failed: {error}"),
                     _ => "loading".to_owned(),
@@ -316,7 +361,31 @@ impl RoomiaApp {
                 format!("THEME={} (file not applied: {error})", self.theme.name)
             }
         };
-        format!("{rooms}\n{selected}\n{theme}")
+        let mut leaders: Vec<String> = self
+            .leaders
+            .iter()
+            .map(|(room, pane)| {
+                let state = match &pane.exit {
+                    None => "running".to_owned(),
+                    Some(exit) => terminal::exit_text(exit),
+                };
+                format!("{} {} {state}", room.display(), pane.launch.account)
+            })
+            .collect();
+        leaders.sort();
+        let leaders = format!(
+            "LEADERS={} (roomia: {})",
+            if leaders.is_empty() {
+                "none".to_owned()
+            } else {
+                leaders.join("; ")
+            },
+            match &self.roomia {
+                Ok(path) => path.display().to_string(),
+                Err(error) => error.clone(),
+            }
+        );
+        format!("{rooms}\n{selected}\n{theme}\n{leaders}")
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -462,6 +531,10 @@ impl Render for RoomiaApp {
             window.set_background_appearance(appearance);
             self.applied_appearance = Some(appearance);
         }
+        if self.focus_pending {
+            self.focus_pending = false;
+            self.focus_selected_terminal(window, cx);
+        }
         let theme = self.theme.clone();
         let main = div()
             .flex_1()
@@ -475,6 +548,7 @@ impl Render for RoomiaApp {
                 _ => self.later_tab().into_any_element(),
             });
         div()
+            .relative()
             .size_full()
             .flex()
             .bg(hsla(theme.backdrop(theme.colors.base)))
@@ -483,5 +557,6 @@ impl Render for RoomiaApp {
             .text_color(hsla(theme.colors.text))
             .child(self.sidebar(cx))
             .child(main)
+            .children(self.closing_overlay(cx))
     }
 }

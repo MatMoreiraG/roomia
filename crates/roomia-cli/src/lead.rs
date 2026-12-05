@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::{account, providers};
 
 /// The CLIs `roomia lead` can start, by their built-in agent name.
-pub const LEADERS: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
+pub const LEADERS: [&str; 5] = roomia_core::accounts::LEAD_SERVICES;
 
 #[derive(Debug)]
 pub struct Lead {

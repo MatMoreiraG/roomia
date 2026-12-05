@@ -68,8 +68,19 @@ pub struct RoomView {
     pub quotas: Vec<AccountQuota>,
     pub leader: Option<LeaderView>,
     pub leader_issue: Option<String>,
+    /// Accounts and instances a read-only view left out because they could not be resolved
+    /// (for example, a config folder that is gone). Always empty in refresh mode, which fails
+    /// instead.
+    pub account_issues: Vec<AccountIssue>,
     pub local: Option<LocalView>,
     pub worker: Option<WorkerView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct AccountIssue {
+    /// The account or instance, as the user named it.
+    pub account: String,
+    pub error: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -179,8 +190,27 @@ impl RoomView {
         let path = room.path();
         let workspace = room.workspace();
         let settings = Settings::load(path)?;
-        let agents = instances::all(room, &settings)?;
-        let quota_agents = instances::quota_instances(path, &settings, None)?;
+        let names = Names::load();
+        // A reader shows the rest of the room when one account cannot be resolved; refresh
+        // callers keep failing so the problem is not silently routed around.
+        let mut skipped = Vec::new();
+        let (agents, quota_agents) = match mode {
+            Mode::ReadOnly => (
+                instances::all_or_skip(room, &settings, &mut skipped),
+                instances::quota_instances_or_skip(path, &settings, &mut skipped),
+            ),
+            Mode::Refresh => (
+                instances::all(room, &settings)?,
+                instances::quota_instances(path, &settings, None)?,
+            ),
+        };
+        let account_issues = skipped
+            .into_iter()
+            .map(|entry| AccountIssue {
+                account: names.show(&entry.name).to_owned(),
+                error: entry.error,
+            })
+            .collect();
         let installed_agents = agents
             .iter()
             .filter(|agent| agent.installed_in_mode(&workspace, mode))
@@ -204,7 +234,6 @@ impl RoomView {
         let profile = profile_view(room, mode);
         let merge_queue =
             merge_queue::snapshot_with_parked(room, parked).map_err(|error| format!("{error:#}"));
-        let names = Names::load();
         let quotas = instances::quotas_at(path, &settings, &quota_agents, mode, now)
             .into_iter()
             .map(|group| AccountQuota::with_names(group, &names))
@@ -246,6 +275,7 @@ impl RoomView {
             quotas,
             leader,
             leader_issue,
+            account_issues,
             local: local.map(|status| LocalView {
                 ready: status.ready,
                 reason: status.reason,

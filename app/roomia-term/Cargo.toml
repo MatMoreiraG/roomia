@@ -16,6 +16,7 @@ gui = ["dep:gpui", "dep:gpui_platform"]
 alacritty_terminal.workspace = true
 portable-pty.workspace = true
 futures.workspace = true
+libc.workspace = true
 gpui = { workspace = true, optional = true }
 gpui_platform = { workspace = true, optional = true }
 

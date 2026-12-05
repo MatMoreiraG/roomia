@@ -1,6 +1,7 @@
 //! App state with no GPUI types: the rooms list, the selection and the selected room's details.
 //! Reads go through `read`, which the views run on background threads.
 
+pub mod leader;
 pub mod read;
 pub mod room;
 pub mod rooms;
@@ -15,7 +16,7 @@ use self::{room::RoomDetails, rooms::RoomList};
 pub enum Details {
     /// The first read for the selected room has not finished.
     Loading,
-    Ready(RoomDetails),
+    Ready(Box<RoomDetails>),
     Failed(String),
 }
 
@@ -92,7 +93,7 @@ impl Shell {
             return false;
         }
         let details = match details {
-            Ok(details) => Details::Ready(details),
+            Ok(details) => Details::Ready(Box::new(details)),
             Err(error) => Details::Failed(error),
         };
         if self.details.as_ref() == Some(&details) {

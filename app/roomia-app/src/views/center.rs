@@ -1,6 +1,6 @@
 //! The Leader tab: the dotted canvas with the operations cards around the leader region. The
-//! region holds the selected room's pane. Its leader terminal is the next step; until then the
-//! pane shows the room's real state next to a placeholder that says so.
+//! region holds the selected room's pane: its leader terminal when the user started one here,
+//! else the room's real state next to the Start control (`terminal.rs`).
 
 use std::time::Duration;
 
@@ -119,11 +119,18 @@ impl RoomiaApp {
     }
 
     fn pane_tint(&self) -> Color {
+        if let Some(pane) = self
+            .shell
+            .selected()
+            .and_then(|room| self.leaders.get(room))
+        {
+            return self.theme.tint(&pane.program);
+        }
         match self.shell.details() {
-            Some(Details::Ready(RoomDetails {
-                leader: Leader::Configured { program, .. },
-                ..
-            })) => self.theme.tint(program),
+            Some(Details::Ready(details)) => match &details.leader {
+                Leader::Configured { program, .. } => self.theme.tint(program),
+                _ => self.theme.colors.neutral,
+            },
             _ => self.theme.colors.neutral,
         }
     }
@@ -135,7 +142,7 @@ impl RoomiaApp {
             .is_some_and(|ix| self.shell.list.rows[ix].running)
     }
 
-    fn pane(&self, _cx: &mut Context<Self>) -> AnyElement {
+    fn pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -161,7 +168,8 @@ impl RoomiaApp {
                 .into_any_element();
         };
         let tint = self.pane_tint();
-        let running = self.selected_running();
+        let lead = self.leader_state(selected);
+        let running = self.selected_running() || lead == Some(true);
         let row_name = self
             .shell
             .list
@@ -169,14 +177,19 @@ impl RoomiaApp {
             .map(|ix| self.shell.list.rows[ix].name.clone());
         let details = self.shell.details();
         let ready = match details {
-            Some(Details::Ready(details)) => Some(details),
+            Some(Details::Ready(details)) => Some(&**details),
             _ => None,
         };
         let name = ready
             .map(|details| details.name.clone())
             .or(row_name)
             .unwrap_or_else(|| selected.display().to_string());
+        let terminal = self.leaders.get(selected);
         let leader: SharedString = match ready.map(|details| &details.leader) {
+            _ if terminal.is_some() => terminal
+                .map(|pane| pane.launch.account.clone())
+                .unwrap_or_default()
+                .into(),
             Some(Leader::Configured { account, .. }) => account.clone().into(),
             Some(Leader::None) => "no leader set".into(),
             Some(Leader::Problem(_)) => "leader setting unreadable".into(),
@@ -212,8 +225,22 @@ impl RoomiaApp {
                     .text_color(hsla(c.muted))
                     .child(leader),
             )
-            .when(!running, |el| {
-                el.child(
+            .map(|el| match terminal {
+                Some(pane) => match &pane.exit {
+                    None => el.child(pill(
+                        &theme,
+                        "leader running here",
+                        c.good,
+                        c.good.alpha(theme.opacity.pill_soft),
+                    )),
+                    Some(exit) => el.child(pill(
+                        &theme,
+                        format!("leader {}", super::terminal::exit_text(exit)),
+                        c.bad,
+                        c.bad.alpha(theme.opacity.pill_soft),
+                    )),
+                },
+                None if !running => el.child(
                     div()
                         .px(px(s.icon_gap))
                         .rounded(px(theme.radii.button))
@@ -221,7 +248,8 @@ impl RoomiaApp {
                         .border_color(hsla(c.line))
                         .text_color(hsla(c.faint))
                         .child("no live jobs"),
-                )
+                ),
+                None => el,
             })
             .child(div().flex_1())
             .child(
@@ -238,17 +266,18 @@ impl RoomiaApp {
                     .child(folder),
             );
 
-        let body: AnyElement = match details {
-            None | Some(Details::Loading) => note(&theme, "Reading the room...")
+        let body: AnyElement = match (self.terminal_body(selected, cx), details) {
+            (Some(terminal), _) => terminal,
+            (None, None | Some(Details::Loading)) => note(&theme, "Reading the room...")
                 .px(px(s.pad))
                 .into_any_element(),
-            Some(Details::Failed(error)) => div()
+            (None, Some(Details::Failed(error))) => div()
                 .p(px(s.pad))
                 .text_size(px(s.text_label))
                 .text_color(hsla(c.bad))
                 .child(error.clone())
                 .into_any_element(),
-            Some(Details::Ready(details)) => self.room_body(details).into_any_element(),
+            (None, Some(Details::Ready(details))) => self.room_body(details, cx).into_any_element(),
         };
         let body = div().flex_1().min_h_0().flex().child(body).with_animation(
             ElementId::NamedInteger("pane".into(), self.shell.selection),
@@ -301,33 +330,13 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// Left: the leader terminal's place. Right: the room's facts and its unfinished jobs.
-    fn room_body(&self, details: &RoomDetails) -> Div {
-        let theme = &self.theme;
+    /// Left: the Start control in the leader terminal's place. Right: the room's facts and its
+    /// unfinished jobs.
+    fn room_body(&self, details: &RoomDetails, cx: &mut Context<Self>) -> Div {
+        let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
-        let placeholder = div()
-            .flex_1()
-            .min_w_0()
-            .m(px(s.pad))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(s.icon_gap))
-            .rounded(px(theme.radii.card))
-            .border_1()
-            .border_color(hsla(c.line))
-            .text_color(hsla(c.faint))
-            .text_size(px(s.text_label))
-            .child(
-                div()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.text))
-                    .child("Leader terminal"),
-            )
-            .child("Comes in the next step: the room's leader will run here.");
+        let start = self.start_control(details, cx);
 
         let leader = match &details.leader {
             Leader::Configured { account, program } => {
@@ -336,6 +345,17 @@ impl RoomiaApp {
             Leader::None => "none set in the room settings".to_owned(),
             Leader::Problem(problem) => format!("unreadable: {problem}"),
         };
+        let skipped = (!details.account_issues.is_empty()).then(|| {
+            (
+                "Not read",
+                details
+                    .account_issues
+                    .iter()
+                    .map(|(account, _)| account.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        });
         let facts = [
             ("Workspace", self.short(&details.workspace)),
             ("Room folder", self.short(&details.room)),
@@ -354,32 +374,39 @@ impl RoomiaApp {
             ),
         ];
         let label_width = s.sidebar_width * 0.36;
-        let facts = div()
-            .flex()
-            .flex_col()
-            .gap(px(s.tiny))
-            .children(facts.into_iter().map(|(label, value)| {
-                div()
-                    .flex()
-                    .gap(px(s.pad_small))
-                    .text_size(px(s.text_label))
-                    .child(
-                        div()
-                            .w(px(label_width))
-                            .flex_none()
-                            .text_color(hsla(c.faint))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(value),
-                    )
-            }));
+        let issues = details
+            .account_issues
+            .iter()
+            .map(|(account, error)| format!("{account}: {error}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let facts =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(s.tiny))
+                .children(facts.into_iter().chain(skipped).map(|(label, value)| {
+                    div()
+                        .flex()
+                        .gap(px(s.pad_small))
+                        .text_size(px(s.text_label))
+                        .child(
+                            div()
+                                .w(px(label_width))
+                                .flex_none()
+                                .text_color(hsla(c.faint))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(value),
+                        )
+                }));
 
         let jobs_title = if details.jobs.is_empty() {
             "No unfinished jobs.".to_owned()
@@ -410,7 +437,7 @@ impl RoomiaApp {
             .min_w_0()
             .min_h_0()
             .flex()
-            .child(placeholder)
+            .child(start)
             .child(
                 div()
                     .id("room-facts")
@@ -421,6 +448,13 @@ impl RoomiaApp {
                     .py(px(s.pad))
                     .pr(px(s.pad + s.tiny))
                     .child(facts)
+                    .when(!issues.is_empty(), |el| {
+                        el.child(
+                            note(&theme, issues)
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.bad)),
+                        )
+                    })
                     .child(jobs),
             )
     }
@@ -477,7 +511,7 @@ impl RoomiaApp {
     fn chairs_card(&self) -> Div {
         let theme = &self.theme;
         let ready = match self.shell.details() {
-            Some(Details::Ready(details)) => Some(details),
+            Some(Details::Ready(details)) => Some(&**details),
             _ => None,
         };
         let tint = self.pane_tint();

@@ -135,7 +135,8 @@ pub struct Session {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     shared: Arc<Shared>,
     wake: Wake,
-    answers: Answers,
+    /// What query replies report; shared with the reader thread so a theme change reaches them.
+    answers: Arc<Mutex<Answers>>,
     /// The grid's size.
     size: GridSize,
     /// When the PTY should be told about `size`, if it has not been yet.
@@ -152,9 +153,9 @@ impl Session {
     /// headless owner may drop it and poll instead.
     pub fn spawn(program: &Program, options: &SpawnOptions) -> io::Result<(Self, Updates)> {
         let size = options.size;
-        let answers = options.answers.clone();
+        let answers = Arc::new(Mutex::new(options.answers.clone()));
         let pair = native_pty_system()
-            .openpty(size.pty(&answers))
+            .openpty(size.pty(&options.answers))
             .map_err(other)?;
         let child = pair
             .slave
@@ -228,6 +229,27 @@ impl Session {
         Ok(GridSize::new(size.cols, size.rows))
     }
 
+    /// The process id of the program the session started (the session leader on its PTY).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
+    /// Change what query replies report, for example after a theme change. A new cell size
+    /// reaches the PTY's pixel size on the next housekeeping tick.
+    pub fn set_answers(&mut self, answers: Answers) {
+        let mut current = lock(&self.answers);
+        if *current == answers {
+            return;
+        }
+        let cell_changed =
+            (current.cell_width, current.cell_height) != (answers.cell_width, answers.cell_height);
+        *current = answers;
+        drop(current);
+        if cell_changed {
+            self.resize_due = Some(Instant::now());
+        }
+    }
+
     /// Reflow the grid to `size` now and schedule the PTY resize for `now + RESIZE_DEBOUNCE`.
     /// Another request inside the window pushes the deadline back.
     pub fn request_resize(&mut self, size: GridSize, now: Instant) {
@@ -244,7 +266,8 @@ impl Session {
             return false;
         }
         self.resize_due = None;
-        self.master.resize(self.size.pty(&self.answers)).is_ok()
+        let size = self.size.pty(&lock(&self.answers));
+        self.master.resize(size).is_ok()
     }
 
     /// Resize the grid and the PTY at once.
@@ -327,7 +350,7 @@ fn write_loop(mut writer: Box<dyn Write + Send>, queue: mpsc::Receiver<Vec<u8>>)
 struct ReaderState {
     term: Arc<Mutex<Term<Listener>>>,
     listener: Listener,
-    answers: Answers,
+    answers: Arc<Mutex<Answers>>,
     shared: Arc<Shared>,
     wake: Wake,
     replies: mpsc::Sender<Vec<u8>>,
@@ -340,13 +363,17 @@ impl ReaderState {
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => self.parsed(emulator::advance(
-                    &self.term,
-                    &mut parser,
-                    &self.listener,
-                    &self.answers,
-                    &buf[..n],
-                )),
+                Ok(n) => {
+                    // Copied out so the UI never waits on a parse to change the answers.
+                    let answers = lock(&self.answers).clone();
+                    self.parsed(emulator::advance(
+                        &self.term,
+                        &mut parser,
+                        &self.listener,
+                        &answers,
+                        &buf[..n],
+                    ))
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 // EIO is how Linux reports that the last slave side closed.
                 Err(err) if err.raw_os_error() == Some(5) => break,

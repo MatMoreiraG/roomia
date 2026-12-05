@@ -9,11 +9,13 @@ use std::{
 
 use chrono::Utc;
 use roomia_core::{
+    accounts,
+    names::Names,
     room::Room,
     view::{Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
 
-use super::room::RoomDetails;
+use super::{leader, room::RoomDetails};
 
 /// Bytes read from the end of each running job's log for its last progress line.
 const PROGRESS_BYTES: usize = 2048;
@@ -43,7 +45,16 @@ pub fn room(path: &Path) -> Result<RoomDetails, String> {
         progress_bytes: PROGRESS_BYTES,
     };
     let view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
-    Ok(RoomDetails::from_view(&view, now))
+    let mut details = RoomDetails::from_view(&view, now);
+    // Registered accounts come from the accounts file only; none of their folders is opened.
+    let names = Names::load();
+    let registered: Vec<(String, String)> = accounts::all()
+        .into_iter()
+        .map(|account| (names.show(&account.name).to_owned(), account.service))
+        .collect();
+    details.lead_choices =
+        leader::lead_choices(&details.leader, &view.installed_agents, &registered);
+    Ok(details)
 }
 
 #[cfg(test)]

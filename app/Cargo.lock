@@ -4216,6 +4216,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "roomia-core",
+ "roomia-term",
  "serde",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
@@ -4245,6 +4246,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "libc",
  "portable-pty",
 ]
 
