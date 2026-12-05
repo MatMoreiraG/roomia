@@ -33,7 +33,7 @@ impl RoomiaApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(s.small))
+                    .gap(px(s.quota_account_gap))
                     .when(quotas.is_empty(), |el| {
                         el.child(
                             div()
@@ -176,7 +176,7 @@ impl RoomiaApp {
             .flex()
             .flex_col()
             .flex_none()
-            .gap(px(s.tiny))
+            .gap(px(s.quota_name_gap))
             .child(
                 div()
                     .flex()
@@ -207,7 +207,7 @@ impl RoomiaApp {
                         )
                     }),
             )
-            .child(body)
+            .child(div().pl(px(s.quota_window_indent)).child(body))
     }
 
     fn quota_window(&self, index: usize, reading: &QuotaWindow) -> impl IntoElement {

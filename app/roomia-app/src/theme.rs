@@ -250,6 +250,12 @@ pub struct Sizes {
     pub quota_account_width: f32,
     pub quota_text: f32,
     pub quota_line_height: f32,
+    /// Space between two accounts in the quota card.
+    pub quota_account_gap: f32,
+    /// Space between an account name and its first window.
+    pub quota_name_gap: f32,
+    /// Left margin of the windows under an account name.
+    pub quota_window_indent: f32,
     pub quota_bar_min_width: f32,
     pub quota_bar_height: f32,
     pub quota_mark_height: f32,
@@ -538,7 +544,10 @@ impl Default for Sizes {
             memory_card_height: 134.0,
             quota_account_width: 64.0,
             quota_text: text_small,
-            quota_line_height: text_small,
+            quota_line_height: text_small + 4.0,
+            quota_account_gap: 14.0,
+            quota_name_gap: 4.0,
+            quota_window_indent: 8.0,
             quota_bar_min_width: 24.0,
             quota_bar_height: 2.0,
             quota_mark_height: 3.0,
