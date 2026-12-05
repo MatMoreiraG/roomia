@@ -1,6 +1,6 @@
 # Repeat from the repository root with:
 #   ~/.cargo/bin/cargo-deny --manifest-path spikes/gpui-term/Cargo.toml \
-#       --config deny.toml check licenses
+#       --config spikes/gpui-term/deny.toml check licenses
 [graph]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
 
