@@ -644,17 +644,7 @@ mod tests {
         );
         assert!(args.windows(2).any(|args| args == ["--tmpfs", "/tmp"]));
 
-        let mut probe = Command::new(BWRAP);
-        probe.args([
-            "--unshare-user",
-            "--unshare-pid",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "/bin/true",
-        ]);
-        if spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
+        if nested_bwrap_works() {
             // Codex's workspace-write mode runs its own bubblewrap with /tmp as a writable root
             // and mounts /dev/null on /tmp/.git. That needs a /tmp it may create files in.
             let mut inner = Command::new(BWRAP);
@@ -678,6 +668,39 @@ mod tests {
                 .ensure_success("nested bubblewrap with /tmp/.git")?;
         }
         Ok(())
+    }
+
+    /// Both tests above and below run bwrap inside bwrap, which some hosts (CI runners) refuse
+    /// even though a single level works.
+    fn nested_bwrap_works() -> bool {
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--",
+        ]);
+        probe.args([
+            BWRAP,
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        let works =
+            spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|o| o.status.success());
+        if !works {
+            eprintln!("skipping nested bubblewrap checks: this host refuses nesting");
+        }
+        works
     }
 
     /// The last exact mount of `path` in the wrapper: `--bind` or `--ro-bind`.
@@ -800,17 +823,7 @@ mod tests {
         assert_eq!(mount_of(&wrapper, &room_dir), Some("--ro-bind".as_ref()));
         assert_eq!(mount_of(&wrapper, &worktree.path), Some("--bind".as_ref()));
 
-        let mut probe = Command::new(BWRAP);
-        probe.args([
-            "--unshare-user",
-            "--unshare-pid",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "/bin/true",
-        ]);
-        if spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
+        if nested_bwrap_works() {
             let outer = || {
                 let mut outer = Command::new(BWRAP);
                 outer.args(wrapper.get_args()).envs(
