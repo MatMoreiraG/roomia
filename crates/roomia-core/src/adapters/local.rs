@@ -169,9 +169,13 @@ fn slots_processing(addr: SocketAddr) -> Result<bool> {
     stream.set_write_timeout(Some(timeout))?;
     // HTTP/1.0 keeps the body unchunked.
     stream.write_all(b"GET /slots HTTP/1.0\r\nConnection: close\r\n\r\n")?;
-    let mut response = Vec::new();
-    stream.take(1 << 20).read_to_end(&mut response)?;
-    let response = String::from_utf8_lossy(&response);
+    read_slots_response(stream)
+}
+
+fn read_slots_response(response: impl Read) -> Result<bool> {
+    let mut bytes = Vec::new();
+    response.take(1 << 20).read_to_end(&mut bytes)?;
+    let response = String::from_utf8_lossy(&bytes);
     let (head, body) = response
         .split_once("\r\n\r\n")
         .ok_or_else(|| anyhow::anyhow!("malformed /slots response"))?;
@@ -315,30 +319,19 @@ mod tests {
         Ok(())
     }
 
-    fn serve_once(body: &'static str) -> Result<SocketAddr> {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 1024];
-            let _ = stream.read(&mut request);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-        });
-        Ok(addr)
-    }
-
     #[test]
-    fn reads_is_processing_from_the_slots_endpoint() -> Result<()> {
-        let busy = serve_once(r#"[{"id":0,"is_processing":false},{"id":1,"is_processing":true}]"#)?;
-        assert!(slots_processing(busy)?);
-        let idle = serve_once(r#"[{"id":0,"is_processing":false}]"#)?;
-        assert!(!slots_processing(idle)?);
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-        assert!(slots_processing(closed).is_err());
+    fn reads_is_processing_from_a_slots_response() -> Result<()> {
+        let ok = |body| {
+            let response =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}");
+            read_slots_response(response.as_bytes())
+        };
+        assert!(ok(
+            r#"[{"id":0,"is_processing":false},{"id":1,"is_processing":true}]"#
+        )?);
+        assert!(!ok(r#"[{"id":0,"is_processing":false}]"#)?);
+        assert!(read_slots_response(&b"HTTP/1.1 503 Unavailable\r\n\r\n[]"[..]).is_err());
+        assert!(read_slots_response(&b""[..]).is_err());
         Ok(())
     }
 

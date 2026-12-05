@@ -89,6 +89,29 @@ fn roomia_command(fixture: &Path) -> Command {
     fixture_command(env!("CARGO_BIN_EXE_roomia"), fixture)
 }
 
+fn write_fixture_script(path: &Path, script: &str) -> Result<()> {
+    // The writer alone opens the executable for writing. Parallel test threads can fork
+    // without inheriting that descriptor and causing an exec to fail with ETXTBSY.
+    let mut writer = Command::new("/usr/bin/tee")
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let written = writer.stdin.take().unwrap().write_all(script.as_bytes());
+    let output = writer.wait_with_output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "could not write {} ({}): {}",
+        path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    written?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 fn mcp(room: &Room, fixture: &Path) -> std::io::Result<std::process::Child> {
     cli(room, fixture)
         .arg("mcp")
@@ -134,26 +157,32 @@ fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Res
     let mut child = mcp(room, path)?;
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut responses = Vec::new();
-    for line in lines {
-        writeln!(input, "{line}")?;
-        if line.get("id").is_some() {
+    let replies = (|| -> Result<_> {
+        let mut responses = Vec::new();
+        for line in lines {
+            writeln!(input, "{line}")?;
+            if line.get("id").is_some() {
+                responses.push(response(&mut output).with_context(|| format!("reply to {line}"))?);
+            }
+        }
+        if malformed {
+            writeln!(input, "{{broken")?;
             responses.push(response(&mut output)?);
         }
-    }
-    if malformed {
-        writeln!(input, "{{broken")?;
-        responses.push(response(&mut output)?);
-    }
+        Ok(responses)
+    })();
     drop(input);
+    drop(output);
     let output = child.wait_with_output()?;
-    assert!(output.status.success(), "{:?}", output.status);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let replies =
+        replies.with_context(|| format!("MCP server exited with {}: {stderr}", output.status))?;
     assert!(
-        output.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        output.status.success() && stderr.is_empty(),
+        "MCP server exited with {}: {stderr}",
+        output.status
     );
-    Ok(responses)
+    Ok(replies)
 }
 
 /// Replaces the room.toml of a room made by `Room::init_with_workspace` with one that keeps its
@@ -1239,9 +1268,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
 "#,
         ),
     ] {
-        let path = dir.path().join(name);
-        fs::write(&path, script)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        write_fixture_script(&dir.path().join(name), script)?;
     }
     let response = transcript(
         &room,
@@ -1317,7 +1344,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert!(preview.starts_with("codex: senior task"));
     assert!(preview.contains("codex (model example/codex,"));
     let turn = cli(&["call", "auto", "Design a cache"])?;
-    assert!(turn.status.success());
+    assert!(
+        turn.status.success(),
+        "{}",
+        String::from_utf8_lossy(&turn.stderr)
+    );
     assert_eq!(String::from_utf8(turn.stdout)?.trim(), "Done");
     assert!(
         cli(&["call", "codex", "Format files", "--model", "example/cli"])?
@@ -1339,13 +1370,14 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert_eq!(costs[3]["model"], "example/cli");
     assert_eq!(costs[4]["model"], Value::Null);
 
-    fs::write(
-        dir.path().join("codex"),
+    write_fixture_script(
+        &dir.path().join("codex"),
         "#!/bin/sh\necho second failure >&2\nexit 1\n",
     )?;
-    let agy = dir.path().join("agy");
-    fs::write(&agy, "#!/bin/sh\necho third attempt >&2\nexit 1\n")?;
-    fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
+    write_fixture_script(
+        &dir.path().join("agy"),
+        "#!/bin/sh\necho third attempt >&2\nexit 1\n",
+    )?;
     let response = transcript(
         &room,
         dir.path(),
@@ -2564,7 +2596,7 @@ impl WorktreeFixture {
         trust_fixture(&fixture.room, fixture.root.path())?;
         std::os::unix::fs::symlink("/usr/bin/git", fixture.root.path().join("git"))?;
         let script = fixture.root.path().join("codex");
-        fs::write(
+        write_fixture_script(
             &script,
             r#"#!/bin/sh
 set -eu
@@ -2617,7 +2649,6 @@ printf '{"type":"thread.started","thread_id":"session-%s"}\n' "$name"
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'
 "#,
         )?;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
         Ok(fixture)
     }
 
@@ -2722,6 +2753,21 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             release.display()
         ))?;
         Ok((testing, release))
+    }
+
+    fn wait_for_test_gate(&self, job: &Value, testing: &Path) -> Result<()> {
+        let id = job["id"].as_str().context("missing job id")?;
+        wait_for_job_state(&self.room, &format!("id {id}"), |_| testing.is_file()).with_context(
+            || {
+                let logs = self.room.path().join("jobs");
+                let job_log =
+                    fs::read_to_string(logs.join(format!("{id}.log"))).unwrap_or_default();
+                let merge_log =
+                    fs::read_to_string(logs.join(format!("{id}.merge.log"))).unwrap_or_default();
+                format!("waiting for {testing:?}\n{job_log}\n{merge_log}")
+            },
+        )?;
+        Ok(())
     }
 }
 
@@ -3237,7 +3283,7 @@ fn the_agent_lock_is_free_while_its_worktree_merge_is_testing() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
     let (testing, release) = fixture.gate_tests()?;
     let first = fixture.call(&["chair-a", "dirty", "--background"])?;
-    wait_for_file(&testing)?;
+    fixture.wait_for_test_gate(&first, &testing)?;
     let id = first["id"].as_str().unwrap();
     let merging = wait_for_job_status(&fixture.room, id, "merging")?;
     assert!(merging["chair"].is_null());
@@ -3267,10 +3313,11 @@ fn continuing_calls_still_serialize_their_agent_runs() -> Result<()> {
     wait_for_job_status(&fixture.room, second["id"].as_str().unwrap(), "queued")?;
     assert!(!fixture.root.path().join("chair-a/probe").exists());
     fixture.release("chair-a")?;
-    wait_for_file(&fixture.root.path().join("chair-a/probe"))?;
     for job in [&first, &second] {
-        assert_eq!(fixture.wait(job)?["merge"]["state"], "accepted_unverified");
+        let result = fixture.wait(job)?;
+        assert_eq!(result["merge"]["state"], "accepted_unverified", "{result}");
     }
+    assert!(fixture.root.path().join("chair-a/probe").is_file());
     Ok(())
 }
 
@@ -3316,7 +3363,7 @@ fn cancelling_during_queue_tests_keeps_the_worktree_and_cancelling_after_landing
     let fixture = WorktreeFixture::new(true, "off")?;
     let (testing, release) = fixture.gate_tests()?;
     let first = fixture.call(&["chair-a", "dirty", "--background"])?;
-    wait_for_file(&testing)?;
+    fixture.wait_for_test_gate(&first, &testing)?;
     let worktree = fixture.cwd("chair-a")?;
     let id = first["id"].as_str().unwrap();
     let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
@@ -4547,13 +4594,12 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     let alias = dir.path().join("room-alias");
     std::os::unix::fs::symlink(room.path(), &alias)?;
+    let trusted = cli(&room, dir.path()).arg("trust").arg(alias).output()?;
     assert!(
-        cli(&room, dir.path())
-            .arg("trust")
-            .arg(alias)
-            .output()?
-            .status
-            .success()
+        trusted.status.success(),
+        "{}: {}",
+        trusted.status,
+        String::from_utf8_lossy(&trusted.stderr)
     );
     let listed = cli(&room, dir.path()).args(["trust", "--list"]).output()?;
     assert_eq!(

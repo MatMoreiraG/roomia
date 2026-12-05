@@ -2323,7 +2323,11 @@ impl Jobs {
 
     /// Mark finished jobs read once a reply has delivered them to the leader.
     pub fn mark_seen(&self, ids: &[String]) -> Result<()> {
-        if std::env::var_os("ROOMIA_ROLE").is_some() {
+        self.mark_seen_for(ids, std::env::var_os("ROOMIA_ROLE").is_none())
+    }
+
+    fn mark_seen_for(&self, ids: &[String], leader: bool) -> Result<()> {
+        if !leader {
             return Ok(());
         }
         let _lock = self.lock()?;
@@ -3315,7 +3319,9 @@ mod tests {
         assert!(jobs.overview_with_unread()?.1.is_empty());
         jobs.unsee(&["old06".to_owned()])?;
         assert_eq!(jobs.overview_with_unread()?.1.len(), 1);
-        jobs.mark_seen(&["old06".to_owned()])?;
+        jobs.mark_seen_for(&["old06".to_owned()], false)?;
+        assert_eq!(jobs.overview_with_unread()?.1.len(), 1);
+        jobs.mark_seen_for(&["old06".to_owned()], true)?;
         assert!(jobs.overview_with_unread()?.1.is_empty());
         Ok(())
     }
@@ -4272,21 +4278,6 @@ mod tests {
         Ok(())
     }
 
-    /// Stands in for another test thread spawning a process while a lock is held: a forked child
-    /// shares every open file description until it execs or exits, here `delay` later.
-    /// (`Command::spawn` cannot stand in: it waits for the child's exec before returning.)
-    fn fork_holding_descriptors(delay: Duration) -> Result<nix::unistd::Pid> {
-        use nix::unistd::{ForkResult, fork};
-        // SAFETY: the child only sleeps and exits, both async-signal-safe.
-        match unsafe { fork() }? {
-            ForkResult::Child => {
-                thread::sleep(delay);
-                unsafe { nix::libc::_exit(0) }
-            }
-            ForkResult::Parent { child } => Ok(child),
-        }
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn a_liveness_probe_cannot_exclude_the_starting_runner() -> Result<()> {
@@ -4325,8 +4316,10 @@ mod tests {
         // The runner holds its lock; the observer cannot see its pid, as from inside a sandbox.
         let runner = jobs.hold_runner_lock("live1")?;
         assert!(jobs.hold_runner_lock("live1").is_err());
-        // Under a parallel test run another thread may fork right now; make that deterministic.
-        let child = fork_holding_descriptors(Duration::from_millis(300))?;
+        // A duplicate owns the same open file description, just like a descriptor inherited
+        // across fork. Keep only that descriptor open while checking liveness.
+        let inherited = runner.try_clone()?;
+        drop(runner);
         let mut job = jobs.read("live1")?;
         jobs.refresh(&mut job)?;
         assert_eq!(job.status, Status::Running);
@@ -4335,7 +4328,7 @@ mod tests {
         assert_eq!(statusline_jobs(room.path())[0].status, Status::Running);
         assert_eq!(jobs.read("live1")?.status, Status::Running);
         // The runner dies (the lock goes with it): now it is stale, once the start grace is over.
-        drop(runner);
+        drop(inherited);
         let run = jobs.path("live1", "run")?;
         wait_until_unlocked(&run)?;
         File::options()
@@ -4349,7 +4342,6 @@ mod tests {
             jobs.read("live1")?.error.as_deref(),
             Some("stale job: runner exited without recording a result")
         );
-        nix::sys::wait::waitpid(child, None)?;
         Ok(())
     }
 
