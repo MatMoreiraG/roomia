@@ -41,7 +41,7 @@ pub struct Config {
     pub leader_dismiss: bool,
     /// Minutes an undecided job stays before the automatic rules apply again.
     pub leader_grace_minutes: f64,
-    /// `[on_finish] report`: the leader reports on every finished job (on by default).
+    /// `[on_finish] report`: the leader reports unread finishes at the next interaction.
     pub on_finish_report: bool,
     /// `[on_finish] leave_after`: with `report` on, minutes a finished job stays on the status
     /// line after the leader read its result.
@@ -248,8 +248,8 @@ pub fn visible_jobs(
     now: DateTime<Utc>,
     config: Config,
 ) {
-    // When the leader reports on every finished job, a job it has read leaves a little later,
-    // whatever its status; an unread failure stays for the rules below.
+    // Start this timer when the result is read, whatever its status. Unread jobs follow
+    // the visibility rules below.
     if config.on_finish_report {
         let keep = config.leave_after_read_minutes * 60_000.0;
         jobs.retain(|job| {

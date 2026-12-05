@@ -2,6 +2,9 @@
 
 Prototype for board item 3. Not installed, no settings touched, not loaded or run by Claude Code yet (see "Status").
 
+The optional plugin gives Claude Code users a visual cue while the session is idle. The leader
+reports unread finishes on its next interaction or while an MCP `job_wait` request is active.
+
 ## What it shows
 
 A pane beside the chat (`/roomia-jobs`, also opened at session start) with one block per job from `roomia jobs --json`:

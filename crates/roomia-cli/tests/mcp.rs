@@ -1894,8 +1894,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "read the handoff, then the old leader's memory",
             "gemini_handoff",
             "verbatim",
-            "When a job finishes, tell the user what happened",
-            "Ask agents: run needed checks on their changes; skip the leader's completed checks.",
+            "report unread finishes together.",
+            "Ask agents to run outstanding checks.",
         ] {
             assert!(instructions.contains(fragment));
         }
@@ -2032,11 +2032,12 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
         &[tool(
             3,
             "job_wait",
-            json!({"ids":ready["pending"], "timeout_seconds":1}),
+            json!({"ids":[second, first], "timeout_seconds":1}),
         )],
         false,
     )?;
     assert_eq!(data(&pending[0])["finished"], json!([]));
+    assert_eq!(data(&pending[0])["already_delivered"], json!([second]));
     assert_eq!(data(&pending[0])["pending"], ready["pending"]);
     assert_eq!(data(&pending[0])["timed_out"], true);
     assert!(data(&pending[0])["waited_seconds"].as_f64().unwrap() >= 1.0);
@@ -2074,7 +2075,7 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
             tool(
                 5,
                 "job_wait",
-                json!({"ids":[first, third, third], "timeout_seconds":0}),
+                json!({"ids":[first, second, third, third], "timeout_seconds":0}),
             ),
             tool(6, "room_status", json!({"compact":true})),
         ],
@@ -2090,6 +2091,7 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
     assert!(unread.iter().any(|job| job["id"] == third));
     let batch = data(&replies[1]);
     assert_eq!(batch["pending"], json!([]));
+    assert_eq!(batch["already_delivered"], json!([second]));
     let finished = batch["finished"].as_array().unwrap();
     assert_eq!(finished.len(), 2);
     assert_eq!(finished[0]["status"], "failed");
@@ -2100,17 +2102,68 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
     let again = transcript(
         &room,
         dir.path(),
-        &[tool(
-            9,
-            "job_wait",
-            json!({"ids":[first, third], "timeout_seconds":0}),
-        )],
+        &[
+            tool(9, "job_wait", json!({"ids":[first, third]})),
+            tool(10, "job_result", json!({"id":third,"full":true})),
+        ],
         false,
     )?;
     let repeat = data(&again[0]);
     assert_eq!(repeat["finished"], json!([]));
+    assert_eq!(repeat["pending"], json!([]));
     assert_eq!(repeat["already_delivered"], json!([first, third]));
+    assert!(repeat.get("timed_out").is_none());
     assert!(repeat["note"].as_str().unwrap().contains("job_result"));
+    assert_eq!(data(&again[1])["text"], "Reviewed.");
+    Ok(())
+}
+
+#[test]
+fn reports_idle_finishes_on_the_next_interaction() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let jobs = roomia_core::jobs::Jobs::new(&room);
+    jobs.gemini_handoff(&room, "Review in Gemini")?;
+    let overview = jobs.overview()?;
+    let id = overview[0]["id"].as_str().unwrap();
+    let initialize = request(
+        1,
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","clientInfo":{"name":"codex"}}),
+    );
+    let mut child = mcp(&room, dir.path())?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, "{initialize}")?;
+    let initial = response(&mut output)?;
+    let instructions = initial["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("cannot wake an idle leader"));
+    assert!(instructions.contains("On your next interaction"));
+    assert!(instructions.contains("active job_wait"));
+
+    fs::write(
+        room.path()
+            .join(format!("deliverables/handoff/{id}.result.md")),
+        "Reviewed.",
+    )?;
+    writeln!(input, "{}", tool(2, "room_status", json!({"compact":true})))?;
+    let next = response(&mut output)?;
+    assert_eq!(next["id"], 2);
+    assert_eq!(data(&next)["unread_jobs"][0]["id"], id);
+    drop(input);
+    assert!(child.wait()?.success());
+
+    fs::write(
+        room.path().join("room.toml"),
+        "[on_finish]\nreport = false\n",
+    )?;
+    let replies = transcript(&room, dir.path(), &[initialize], false)?;
+    assert!(
+        !replies[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("On your next interaction")
+    );
     Ok(())
 }
 
@@ -6814,7 +6867,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 }
 
 #[test]
-fn owed_is_present_across_tools_and_clears_when_results_are_read() -> Result<()> {
+fn owed_batches_new_finishes_and_status_still_shows_the_unread_results() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -6879,37 +6932,31 @@ fn owed_is_present_across_tools_and_clears_when_results_are_read() -> Result<()>
         serde_json::from_slice::<Value>(&output.stdout)?["owed"],
         owed
     );
-    let replies = transcript(
-        &room,
-        home,
-        &[
-            tool(1, "room_status", json!({"compact":true})),
-            tool(2, "agent_manual", json!({"agent":"codex"})),
-            tool(3, "cost", json!({})),
-            tool(4, "missing_tool", json!({})),
-            tool(5, "job_result", json!({"id":old})),
-            tool(6, "job_result", json!({"id":failed})),
-            tool(7, "job_result", json!({"id":failed})),
-            tool(8, "room_status", json!({"compact":true})),
-        ],
-        false,
-    )?;
-    assert_eq!(data(&replies[0])["owed"], owed);
-    assert!(data(&replies[0]).get("board").is_none());
-    assert_eq!(data(&replies[1])["owed"], owed);
-    for reply in &replies[2..4] {
-        assert!(
-            content(reply).ends_with(&format!("owed: {owed}")),
-            "{reply}"
-        );
-    }
+    let mut child = mcp(&room, home)?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut call = |id, name, args| -> Result<Value> {
+        writeln!(input, "{}", tool(id, name, args))?;
+        response(&mut output)
+    };
     assert_eq!(
-        data(&replies[4])["owed"],
-        format!("2 unread ({fresh},{failed}), oldest 1m, 1 failed")
+        data(&call(1, "agent_manual", json!({"agent":"codex"}))?)["owed"],
+        owed
     );
-    for reply in &replies[5..7] {
+    let status = data(&call(2, "room_status", json!({"compact":true}))?);
+    assert_eq!(status["owed"], owed);
+    assert!(status.get("board").is_none());
+    assert!(!content(&call(3, "cost", json!({}))?).contains("owed:"));
+    assert!(!content(&call(4, "missing_tool", json!({}))?).contains("owed:"));
+    assert!(
+        data(&call(5, "job_result", json!({"id":old}))?)
+            .get("owed")
+            .is_none()
+    );
+    for id in [6, 7] {
+        let reply = call(id, "job_result", json!({"id":failed}))?;
         assert_eq!(reply["result"]["isError"], false);
-        let result = data(reply);
+        let result = data(&reply);
         assert_eq!(result["status"], "failed");
         assert_eq!(result["error"], "fixture failed");
         assert_eq!(result["changes"], "M src/lib.rs");
@@ -6917,12 +6964,25 @@ fn owed_is_present_across_tools_and_clears_when_results_are_read() -> Result<()>
             result["partial_reply"],
             json!(room.path().join(format!("jobs/{failed}.md")))
         );
-        assert_eq!(result["owed"], format!("1 unread ({fresh}), oldest 1m"));
+        assert!(result.get("owed").is_none());
     }
     assert!(bar()?.contains("1 unread"));
-    let status = data(&replies[7]);
+    let status = data(&call(8, "room_status", json!({"compact":true}))?);
     assert_eq!(status["owed"], format!("1 unread ({fresh}), oldest 1m"));
     assert_eq!(status["unread_jobs"][0]["id"], fresh);
+    let later = fixture("later", "done", 0)?;
+    let notice = data(&call(9, "agent_manual", json!({"agent":"codex"}))?);
+    assert_eq!(
+        notice["owed"],
+        format!("2 unread ({fresh},{later}), oldest 1m")
+    );
+    assert!(
+        data(&call(10, "agent_manual", json!({"agent":"codex"}))?)
+            .get("owed")
+            .is_none()
+    );
+    drop(input);
+    assert!(child.wait()?.success());
     assert!(!room.path().join("agents/codex.lessons.log").exists());
     Ok(())
 }
