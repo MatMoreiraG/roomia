@@ -166,7 +166,7 @@ fn entry(base: &Command, server: &McpServer) -> Result<Option<Entry>, String> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     if format!("{stdout}\n{stderr}")
         .to_lowercase()
-        .contains("no mcp server found")
+        .contains("no mcp server")
     {
         return Ok(None);
     }
