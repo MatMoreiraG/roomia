@@ -35,7 +35,7 @@ pub const DISPLAY_STALE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 /// The sizing check considers the last ten points of configured 5 h headroom.
 const SMALL_HEADROOM: f64 = 10.0;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Quota {
     pub agent: String,
     pub windows: Vec<Window>,
@@ -321,7 +321,7 @@ impl Quota {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     pub name: String,
     pub used: Reading,

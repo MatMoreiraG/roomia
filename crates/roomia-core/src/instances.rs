@@ -582,18 +582,40 @@ pub fn quotas(
     instances: &[Instance],
 ) -> Result<Vec<AccountQuota>> {
     let budgets = Budgets::load(Some(path));
+    Ok(group_quotas(instances, |instance| {
+        instance.quota(path, settings, &budgets)
+    }))
+}
+
+pub(crate) fn quotas_at(
+    path: &Path,
+    settings: &Settings,
+    instances: &[Instance],
+    mode: Mode,
+    now: DateTime<Utc>,
+) -> Vec<AccountQuota> {
+    let budgets = Budgets::load(Some(path));
+    group_quotas(instances, |instance| {
+        instance.quota_at(path, settings, &budgets, mode, now)
+    })
+}
+
+fn group_quotas(
+    instances: &[Instance],
+    read_quota: impl Fn(&Instance) -> Quota,
+) -> Vec<AccountQuota> {
     let mut groups = Vec::<AccountQuota>::new();
     let mut indexes = BTreeMap::new();
     for instance in instances {
         let key = instance.quota_key();
         let index = *indexes.entry(key).or_insert_with(|| {
             groups.push(AccountQuota {
-                quota: instance.quota(path, settings, &budgets),
+                quota: read_quota(instance),
                 agents: Vec::new(),
             });
             groups.len() - 1
         });
         groups[index].agents.push(instance.name.clone());
     }
-    Ok(groups)
+    groups
 }

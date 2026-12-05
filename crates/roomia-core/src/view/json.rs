@@ -1,0 +1,138 @@
+//! JSON formatting shared by room status consumers.
+
+use chrono::{DateTime, Local, Utc};
+use serde::{Serialize, Serializer};
+use serde_json::{Map, Value, json};
+
+use super::{AccountQuota, JobView, RoomView};
+use crate::{
+    posture,
+    quota::{Quota, Reading, Window},
+};
+
+pub fn status_fields(view: &RoomView, compact: bool, now: DateTime<Utc>) -> Map<String, Value> {
+    let jobs: Vec<_> = view
+        .jobs
+        .iter()
+        .filter(|job| !compact || job.status.pending())
+        .map(job_entry)
+        .collect();
+    let profile = view.profile.as_ref().map(|profile| match profile {
+        Ok(profile) => json!(profile),
+        Err(error) => json!({"error": error}),
+    });
+    let merge_queue = match &view.merge_queue {
+        Ok(queue) => json!(queue),
+        Err(error) => json!({"error": error}),
+    };
+    Map::from_iter([
+        ("workspace".into(), json!(view.workspace)),
+        ("installed_agents".into(), json!(view.installed_agents)),
+        ("sessions".into(), json!(view.sessions)),
+        ("chairs".into(), json!(view.chairs.total)),
+        ("profile".into(), json!(profile)),
+        ("jobs".into(), json!(jobs)),
+        ("merge_queue".into(), merge_queue),
+        ("quotas".into(), json!(quotas_json(&view.quotas, now))),
+        ("local".into(), json!(view.local)),
+        ("worker".into(), json!(view.worker)),
+    ])
+}
+
+pub fn job_entry(job: &JobView) -> Value {
+    json!({
+        "id": job.id, "chair": job.chair, "label": job.label,
+        "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on, "task": job.task,
+    })
+}
+
+pub fn quotas_json(quotas: &[AccountQuota], now: DateTime<Utc>) -> Vec<Value> {
+    quotas
+        .iter()
+        .map(|group| {
+            let mut value = quota_json(&group.quota, now);
+            value["account"] = json!(group.account);
+            value["agent"] = json!(group.account);
+            value["agents"] = json!(group.agents);
+            value
+        })
+        .collect()
+}
+
+pub fn quota_json(quota: &Quota, now: DateTime<Utc>) -> Value {
+    let windows = quota
+        .windows
+        .iter()
+        .map(|window| {
+            let mut display = quota.display(window, now);
+            let age = window.read_at.map(|time| (now - time).num_seconds().max(0));
+            if let Some(reset) = window.resets_at
+                && !matches!(window.used, Reading::Limited)
+                && window.credits.is_none()
+            {
+                display.push_str(&format!(
+                    " · resets {} local",
+                    posture::reset_time(reset, now)
+                ));
+            }
+            let stale = window.display_stale(now);
+            if stale {
+                display.push_str(" · stale reading");
+            }
+            let mut value = window_json(quota, window);
+            value["resets_at_local"] =
+                json!(window.resets_at.map(|time| time.with_timezone(&Local)));
+            value["resets_in"] = json!(
+                window
+                    .resets_at
+                    .map(|time| (time - now).num_seconds().max(0))
+            );
+            value["display"] = json!(display);
+            value["age_seconds"] = json!(age);
+            value["stale"] = json!(stale);
+            value["note"] = json!(window.note(&quota.agent, now));
+            value
+        })
+        .collect();
+    quota_fields(quota, windows)
+}
+
+fn window_json(quota: &Quota, window: &Window) -> Value {
+    let used = match window.used {
+        Reading::Exact(value) => json!({"kind": "exact", "used_percent": value}),
+        Reading::Range(low, high) => {
+            json!({"kind": "range", "used_percent_low": low, "used_percent_high": high, "estimate": true})
+        }
+        Reading::Estimate(value) => {
+            json!({"kind": "estimate", "used_percent": value, "estimate": true})
+        }
+        Reading::Limited => json!({"kind": "limited", "used_percent": 100.0}),
+        Reading::Unknown => json!({"kind": "unknown"}),
+    };
+    let mut value = json!({
+        "name": window.name, "used": used, "resets_at": window.resets_at, "read_at": window.read_at,
+    });
+    if let Some(credits) = window.credits {
+        value["credits"] = json!({"used": credits.used, "cap": credits.cap});
+    }
+    if let Some(limit) = quota.limits.for_window(window) {
+        value["limit"] = json!(limit);
+        value["share_used_percent"] = json!(limit.share_used(window.used));
+        value["limit_reached"] = limit.reached(window.used).into();
+        value["ask_reached"] = limit.ask_reached(window.used).into();
+    }
+    value
+}
+
+fn quota_fields(quota: &Quota, windows: Vec<Value>) -> Value {
+    json!({"account": quota.agent, "agent": quota.agent, "windows": windows, "plan": quota.plan, "error": quota.error})
+}
+
+pub(super) fn quota_ser<S: Serializer>(quota: &Quota, serializer: S) -> Result<S::Ok, S::Error> {
+    let windows = quota
+        .windows
+        .iter()
+        .map(|window| window_json(quota, window))
+        .collect();
+    quota_fields(quota, windows).serialize(serializer)
+}
