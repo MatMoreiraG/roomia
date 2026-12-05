@@ -129,6 +129,9 @@ enum Action {
         /// Confirm an ask threshold from a human terminal. The cap still applies.
         #[arg(long)]
         confirm_quota: bool,
+        /// Forbid writes to the workspace and room for this call.
+        #[arg(long)]
+        read_only: bool,
         /// Use a separate Git worktree for a writing call. Pass false to use the room checkout.
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         worktree: Option<bool>,
@@ -953,6 +956,7 @@ fn run(
             estimate,
             override_quota_prediction,
             confirm_quota,
+            read_only,
             worktree,
             timeout,
             background,
@@ -1001,6 +1005,7 @@ fn run(
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
                     override_quota_prediction,
                     confirm_quota,
+                    read_only,
                     worktree,
                     timeout,
                     background: background.then_some(true),

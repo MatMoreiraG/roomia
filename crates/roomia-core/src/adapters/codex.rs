@@ -67,8 +67,18 @@ impl Codex {
         prompt: &str,
         role: Option<&crate::roles::Resolved>,
     ) -> Command {
+        use crate::roles::{Action, EditScope};
+
         let mut cmd = command(self.name(), &room.workspace());
-        cmd.args(["exec", "--sandbox", "workspace-write"]);
+        let sandbox = if role.is_some_and(|role| {
+            role.capabilities.scope() == EditScope::ReadOnly
+                && !role.capabilities.can.contains(&Action::Commit)
+        }) {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
+        cmd.args(["exec", "--sandbox", sandbox]);
         cmd.arg("--cd").arg(room.workspace());
         // Codex's own bubblewrap creates protected mount points (`.git`, `.aws`...) in every
         // writable root. A room the role sandbox mounts read-only, as in an isolated checkout,

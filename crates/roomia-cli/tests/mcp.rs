@@ -1071,6 +1071,11 @@ fn route_and_call_agent_accept_a_kind_listed_in_routes() -> Result<()> {
         (
             "codex",
             r#"#!/bin/sh
+set -eu
+test "$ROOMIA_CAN" = ''
+test "$2" = --sandbox
+test "$3" = read-only
+if (: > unexpected-review-file) 2>/dev/null; then exit 7; fi
 printf '%s\n' '{"type":"thread.started","thread_id":"review-thread"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Reviewed"}}'
 "#,
@@ -2632,6 +2637,18 @@ case "$*" in
         printf '/.roomia/\n' > .gitignore
         /bin/mkdir -p ignored
         printf 'job copy\n' > ignored/data ;;
+    *verify-read-only*)
+        test "$ROOMIA_ROLE" = senior
+        test "$ROOMIA_CAN" = ''
+        test "$ROOMIA_DELEGATE" = 0
+        test "$ROOMIA_ROOM_WRITES" = 0
+        test "$2" = --sandbox
+        test "$3" = read-only
+        test "$(git --no-pager show HEAD:shared)" = original
+        printf 'scratch\n' > "$TMPDIR/review-scratch"
+        for path in shared report.md .git/review-ref .roomia/deliverables/review.md; do
+            if (printf 'forbidden\n' > "$path") 2>/dev/null; then exit 7; fi
+        done ;;
     *read-only*) test "$ROOMIA_CAN" = '' ;;
     *protected*) printf 'forbidden\n' > protected ;;
     *ignored*) /bin/mkdir -p ignored; printf 'keep me\n' > ignored/data; printf 'merged\n' > saved ;;
@@ -3114,6 +3131,67 @@ fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
         }
         assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
     }
+    Ok(())
+}
+
+#[test]
+fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let project = fixture.room.workspace();
+    let sync = fixture.call(&[
+        "chair-a",
+        "verify-read-only in CLI",
+        "--role",
+        "senior",
+        "--read-only",
+        "--worktree",
+    ])?;
+    assert_eq!(sync["text"], "done");
+    assert!(sync["merge"].is_null(), "{sync}");
+
+    let replies = transcript(
+        &fixture.room,
+        fixture.root.path(),
+        &[tool(
+            1,
+            "call_agent",
+            json!({
+                "agent": "chair-b",
+                "task": "verify-read-only in MCP",
+                "role": "senior",
+                "read_only": true,
+                "worktree": true,
+                "background": true
+            }),
+        )],
+        false,
+    )?;
+    let background = fixture.wait(&data(&replies[0]))?;
+    assert_eq!(background["text"], "done");
+    assert!(background["merge"].is_null(), "{background}");
+    assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
+    assert!(!fixture.room.path().join(".worktree-notice").exists());
+    for name in ["chair-a", "chair-b"] {
+        let cwd = fs::read_to_string(fixture.root.path().join(name).join("cwd"))?;
+        assert_eq!(Path::new(&cwd), project);
+    }
+    assert_eq!(fs::read_to_string(project.join("shared"))?, "original\n");
+    assert!(!project.join("report.md").exists());
+    assert!(!project.join(".git/review-ref").exists());
+    assert!(!fixture.room.path().join("deliverables/review.md").exists());
+
+    let ordinary = fixture.call(&[
+        "chair-a",
+        "ordinary",
+        "--role",
+        "senior",
+        "--worktree=false",
+    ])?;
+    assert_eq!(ordinary["text"], "done");
+    assert_eq!(
+        fs::read_to_string(project.join("ordinary"))?,
+        "shared checkout\n"
+    );
     Ok(())
 }
 
