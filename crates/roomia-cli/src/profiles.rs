@@ -10,8 +10,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use roomia_core::{
+    accounts::account_dir,
     profile::{
-        self, AccountDir, Check, Profile, Rendered,
+        self, Check, Profile, Rendered,
         custom::{self, shown},
         leader,
         setup::{self, Answer, Draft},
@@ -20,17 +21,7 @@ use roomia_core::{
     route::Settings,
 };
 
-use crate::{account, instances::Instance};
-
-/// The registered account `agent` names, by its id.
-fn account_dir(agent: &str) -> Result<Option<AccountDir>> {
-    Ok(account::find(agent)?
-        .filter(|account| account.name == agent)
-        .map(|account| AccountDir {
-            service: account.service,
-            dir: account.dir,
-        }))
-}
+use crate::instances::Instance;
 
 /// One line per agent of `profile` that cannot run here.
 fn missing_agents(

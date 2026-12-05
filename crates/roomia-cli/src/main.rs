@@ -1,9 +1,6 @@
 use std::{
-    env,
-    ffi::OsStr,
-    fs,
+    env, fs,
     io::{self, IsTerminal},
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -12,8 +9,8 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use roomia_core::{
-    adapter::{Adapter, Config},
-    adapters::{Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode},
+    adapter::Config,
+    adapters::Local,
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
     quota::{Budgets, Threshold},
@@ -22,6 +19,8 @@ use roomia_core::{
     route::{Decision, Settings, Tier, register_instance, route_for_call, unlink_instance},
     trust, worker,
 };
+
+pub use roomia_core::instances::{Agent, executable};
 
 mod account;
 mod briefing;
@@ -527,65 +526,6 @@ enum AccountAction {
     Rename { name: String, new: String },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum Agent {
-    Codex,
-    Claude,
-    Agy,
-    /// Free models through OpenCode (configure the model in OpenCode or pass --model).
-    Opencode,
-    /// GitHub Copilot CLI.
-    Copilot,
-    /// Cursor CLI (`agent`), headless calls only.
-    Cursor,
-    /// Devin CLI (`devin`), headless calls only.
-    Devin,
-    Local,
-}
-
-impl Agent {
-    const ALL: [Self; 8] = [
-        Self::Codex,
-        Self::Claude,
-        Self::Agy,
-        Self::Opencode,
-        Self::Copilot,
-        Self::Cursor,
-        Self::Devin,
-        Self::Local,
-    ];
-
-    fn parse(name: &str) -> Result<Self> {
-        Self::from_str(name, false).map_err(anyhow::Error::msg)
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-            Self::Agy => "agy",
-            Self::Opencode => "opencode",
-            Self::Copilot => "copilot",
-            Self::Cursor => "cursor",
-            Self::Devin => "devin",
-            Self::Local => "local",
-        }
-    }
-
-    fn adapter(self, config: Config) -> Box<dyn Adapter> {
-        match self {
-            Self::Codex => Box::new(Codex(config)),
-            Self::Claude => Box::new(Claude(config)),
-            Self::Agy => Box::new(Agy(config)),
-            Self::Opencode => Box::new(OpenCode(config)),
-            Self::Copilot => Box::new(Copilot(config)),
-            Self::Cursor => Box::new(Cursor(config)),
-            Self::Devin => Box::new(Devin(config)),
-            Self::Local => Box::new(Local(config)),
-        }
-    }
-}
-
 fn parse_agent_name(name: &str) -> Result<String, String> {
     if name == "auto" || roomia_core::route::valid_agent_name(name) {
         Ok(name.to_owned())
@@ -594,19 +534,6 @@ fn parse_agent_name(name: &str) -> Result<String, String> {
             "invalid agent name {name}; use lowercase letters, digits and -"
         ))
     }
-}
-
-fn executable(room: &Path, name: &OsStr) -> bool {
-    let is_executable = |path: &Path| {
-        fs::metadata(path)
-            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    };
-    if name.as_encoded_bytes().contains(&b'/') {
-        return is_executable(&room.join(name));
-    }
-    env::var_os("PATH").is_some_and(|path| {
-        env::split_paths(&path).any(|dir| is_executable(&room.join(dir).join(name)))
-    })
 }
 
 fn route_task(

@@ -3,6 +3,9 @@
 //! An account is a name, a service and a config directory. roomia only points the child process at that
 //! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it.
 use anyhow::{Context, Result, bail, ensure};
+pub use roomia_core::accounts::{
+    AUTH_VARS, Account, all, canonical, conventional_dir, find, owner, preference, raw, store,
+};
 use roomia_core::{
     names::Names,
     room::Room,
@@ -20,56 +23,33 @@ use std::{
 const NOTICE: &str = "Use an account you own. roomia does not share or pool logins between people; \
 each instance is one of your own subscriptions or API accounts.";
 
-pub struct Account {
-    pub name: String,
-    pub service: String,
-    pub dir: PathBuf,
-    /// "login" (the CLI's own login), "token" (subscription token) or "key" (API key).
-    pub auth: String,
-    pub scoped: bool,
-    /// Other config directories signed in to the same subscription, such as the one an
-    /// interactive session uses (`roomia account alias`).
-    pub aliases: Vec<PathBuf>,
-    /// The user's preference among accounts of the service, after the primary (lower first).
-    pub order: Option<u64>,
-}
-
 /// Permissions written into a new claude account so headless calls can edit and run dev tools without
 /// prompts. No sudo, no push, no network tools, no credential folders.
 const CLAUDE_SETTINGS: &str = include_str!("claude-account-settings.json");
 
 const SECRET: &str = ".roomia-secret";
-pub const AUTH_VARS: &[&str] = &[
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-    "OPENAI_API_KEY",
-    "CODEX_API_KEY",
-];
-
-impl Account {
-    /// Environment for the child process only. A token or key is read from the account's private
-    /// file at call time; it is never written to jobs, logs or accounts.json.
-    pub fn env(&self) -> Result<Vec<(String, String)>> {
-        let dir = match self.service.as_str() {
-            "codex" => "CODEX_HOME",
-            _ => "CLAUDE_CONFIG_DIR",
-        };
-        let mut env = vec![(dir.to_owned(), self.dir.display().to_string())];
-        let names: &[&str] = match (self.service.as_str(), self.auth.as_str()) {
-            ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
-            ("claude", "key") => &["ANTHROPIC_API_KEY"],
-            ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
-            _ => &[],
-        };
-        if !names.is_empty() {
-            let secret = read_saved_secret(&self.dir.join(SECRET))
-                .with_context(|| format!("account {} has no saved {}", self.name, self.auth))?;
-            for name in names {
-                env.push(((*name).to_owned(), secret.trim().to_owned()));
-            }
+/// Environment for the child process only. A token or key is read from the account's private
+/// file at call time; it is never written to jobs, logs or accounts.json.
+pub fn env(account: &Account) -> Result<Vec<(String, String)>> {
+    let dir = match account.service.as_str() {
+        "codex" => "CODEX_HOME",
+        _ => "CLAUDE_CONFIG_DIR",
+    };
+    let mut env = vec![(dir.to_owned(), account.dir.display().to_string())];
+    let names: &[&str] = match (account.service.as_str(), account.auth.as_str()) {
+        ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
+        ("claude", "key") => &["ANTHROPIC_API_KEY"],
+        ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        _ => &[],
+    };
+    if !names.is_empty() {
+        let secret = read_saved_secret(&account.dir.join(SECRET))
+            .with_context(|| format!("account {} has no saved {}", account.name, account.auth))?;
+        for name in names {
+            env.push(((*name).to_owned(), secret.trim().to_owned()));
         }
-        Ok(env)
     }
+    Ok(env)
 }
 
 fn read_secret(prompt: &str) -> Result<String> {
@@ -164,21 +144,6 @@ fn config_root() -> Result<PathBuf> {
     roomia_core::quota::config_root().context("HOME is not set")
 }
 
-fn store() -> Result<PathBuf> {
-    Ok(config_root()?.join("accounts.json"))
-}
-
-fn load() -> Result<Map<String, Value>> {
-    match fs::read_to_string(store()?) {
-        Ok(text) => match serde_json::from_str(&text).context("accounts.json is not valid JSON")? {
-            Value::Object(map) => Ok(map),
-            _ => bail!("accounts.json must be an object"),
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn save(map: &Map<String, Value>) -> Result<()> {
     let path = store()?;
     let parent = path.parent().context("no config directory")?;
@@ -192,123 +157,13 @@ fn save(map: &Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-pub fn all() -> Vec<Account> {
-    load()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(name, value)| decode(name, &value))
-        .collect()
-}
-
-fn decode(name: String, value: &Value) -> Option<Account> {
-    Some(Account {
-        name,
-        service: value["service"].as_str()?.to_owned(),
-        dir: PathBuf::from(value["dir"].as_str()?),
-        auth: value["auth"].as_str().unwrap_or("login").to_owned(),
-        scoped: value["scoped"].as_bool().unwrap_or(false),
-        aliases: value["aliases"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(PathBuf::from)
-            .collect(),
-        order: value["order"].as_u64(),
-    })
-}
-
-/// Like `resolve`, but a corrupt accounts file is an error instead of "no such account". `name` is
-/// the account's id or the name the user gave it (`roomia account rename`).
-pub fn find(name: &str) -> Result<Option<Account>> {
-    let names = Names::load();
-    let id = names.id(name);
-    load()?
-        .get(id)
-        .map(|value| decode(id.into(), value).with_context(|| format!("invalid account {name}")))
-        .transpose()
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_owned())
-}
-
-/// `~/.claude-NAME` or `~/.codex-NAME`: by convention, the interactive config directory of account
-/// NAME (the one a `claude2` launcher script uses), kept apart from the directory jobs use.
-pub fn conventional_dir(service: &str, name: &str) -> Option<PathBuf> {
-    env::var_os("HOME").map(|home| PathBuf::from(home).join(format!(".{service}-{name}")))
-}
-
-impl Account {
-    /// Every config directory that signs in to this account: its own, its aliases and the
-    /// conventional `~/.SERVICE-NAME`. Identity comes from where a session runs, never from
-    /// the credentials inside.
-    pub fn session_dirs(&self) -> Vec<PathBuf> {
-        let names = Names::load();
-        let shown = names.show(&self.name);
-        std::iter::once(self.dir.clone())
-            .chain(self.aliases.iter().cloned())
-            .chain(conventional_dir(&self.service, &self.name))
-            .chain(
-                (shown != self.name)
-                    .then(|| conventional_dir(&self.service, shown))
-                    .flatten(),
-            )
-            .map(|dir| canonical(&dir))
-            .collect()
-    }
-
-    /// The directory `roomia lead` runs an interactive session in: the first alias, else the
-    /// conventional one. Never the directory jobs use.
-    pub fn interactive_dir(&self) -> Option<PathBuf> {
-        self.aliases
-            .first()
-            .cloned()
-            .or_else(|| conventional_dir(&self.service, &self.name))
-    }
-}
-
-/// The registered account of `service` that a session running from `dir` signs in to: an exact
-/// match of the account's own directory first, then an alias or the conventional directory.
-pub fn owner(service: &str, dir: &Path) -> Option<Account> {
-    let dir = canonical(dir);
-    let accounts: Vec<_> = all()
-        .into_iter()
-        .filter(|account| account.service == service)
-        .collect();
-    let exact = accounts
-        .iter()
-        .position(|account| canonical(&account.dir) == dir);
-    let index = exact.or_else(|| {
-        accounts
-            .iter()
-            .position(|account| account.session_dirs().contains(&dir))
-    })?;
-    accounts.into_iter().nth(index)
-}
-
-/// Account names of `service` in the user's preference order: the primary (the built-in agent,
-/// named after the service) first, then registered accounts by `order`, then by name.
-pub fn preference(service: &str) -> Vec<String> {
-    let mut accounts: Vec<_> = all()
-        .into_iter()
-        .filter(|account| account.service == service)
-        .collect();
-    accounts.sort_by(|a, b| {
-        (a.order.unwrap_or(u64::MAX), &a.name).cmp(&(b.order.unwrap_or(u64::MAX), &b.name))
-    });
-    std::iter::once(service.to_owned())
-        .chain(accounts.into_iter().map(|account| account.name))
-        .collect()
-}
-
 /// Recognise `dir` as another config directory of account `name` (for example the one an
 /// interactive session uses), or forget it with `remove`.
 pub fn alias(name: &str, dir: &Path, remove: bool) -> Result<()> {
     let account = find(name)?.with_context(|| format!("no account named {name}"))?;
     let name = account.name.as_str();
     let dir = canonical(&std::path::absolute(dir)?);
-    let mut map = load()?;
+    let mut map = raw()?;
     let entry = map.get_mut(name).context("account vanished")?;
     let mut aliases: Vec<PathBuf> = account
         .aliases
@@ -360,7 +215,7 @@ pub fn alias(name: &str, dir: &Path, remove: bool) -> Result<()> {
 pub fn order(names: &[String]) -> Result<()> {
     let shown = Names::load();
     let names: Vec<String> = names.iter().map(|name| shown.id(name).to_owned()).collect();
-    let mut map = load()?;
+    let mut map = raw()?;
     for (index, name) in names.iter().enumerate() {
         ensure!(
             find(name)?.is_some(),
@@ -414,7 +269,7 @@ pub fn rename(name: &str, new: &str) -> Result<()> {
 /// Variables inherited from the parent that could override this account's sign-in.
 #[cfg(test)]
 pub fn env_remove(account: &Account) -> Vec<String> {
-    let set = account.env().unwrap_or_default();
+    let set = env(account).unwrap_or_default();
     AUTH_VARS
         .iter()
         .copied()
@@ -579,7 +434,7 @@ pub fn login_manual(account: &Account, yes: bool) -> Result<()> {
 }
 
 pub fn scope(name: &str) -> Result<()> {
-    let mut map = load()?;
+    let mut map = raw()?;
     let entry = map
         .get_mut(name)
         .with_context(|| format!("no account named {name}"))?;
@@ -599,7 +454,7 @@ pub fn add(
     let settings = room
         .map(|(room, _)| Settings::load(room.path()))
         .transpose()?;
-    let mut map = load()?;
+    let mut map = raw()?;
     let taken = |name: &str| {
         map.contains_key(name)
             || settings
@@ -659,7 +514,7 @@ pub fn link(name: &str, service: &str, dir: &Path, yes: bool) -> Result<()> {
     ensure!(valid_name(name), "invalid account name {name}");
     ensure!(dir.is_dir(), "{} is not a directory", dir.display());
     check_dir(dir)?;
-    let mut map = load()?;
+    let mut map = raw()?;
     ensure!(!map.contains_key(name), "account {name} already exists");
     confirm(yes)?;
     map.insert(
@@ -670,7 +525,7 @@ pub fn link(name: &str, service: &str, dir: &Path, yes: bool) -> Result<()> {
 }
 
 pub fn remove(name: &str) -> Result<()> {
-    let mut map = load()?;
+    let mut map = raw()?;
     let entry = map
         .remove(name)
         .with_context(|| format!("no account named {name}"))?;
@@ -794,7 +649,7 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                 let line = fs::read_to_string(out).unwrap();
                 assert!(line.starts_with(&account.dir.display().to_string()));
                 assert!(line.contains("auth login"));
-                assert_eq!(account.env().unwrap()[0].0, "CLAUDE_CONFIG_DIR");
+                assert_eq!(env(&account).unwrap()[0].0, "CLAUDE_CONFIG_DIR");
                 assert_eq!(
                     add("claude", None, Some("login"), true, true, None).unwrap(),
                     "claude3"
@@ -811,9 +666,9 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
         with_home("token_account_passes_secret_only_in_env", |_| {
             let name = add("claude", None, Some("token"), true, true, None).unwrap();
             let account = resolve(&name).unwrap();
-            assert!(account.env().is_err(), "no secret saved yet");
+            assert!(env(&account).is_err(), "no secret saved yet");
             save_secret(&account.dir, "tok-123\n").unwrap();
-            let env = account.env().unwrap();
+            let env = env(&account).unwrap();
             assert!(env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "tok-123".into())));
             let mode = fs::metadata(account.dir.join(SECRET))
                 .unwrap()
@@ -843,11 +698,11 @@ printf '%s %s\n' "$CLAUDE_CONFIG_DIR" "$*" > "$HOME/login.txt"
                 fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
                     .unwrap();
                 assert!(
-                    account.env().is_err(),
+                    env(&account).is_err(),
                     "world-readable secret must be refused"
                 );
                 save_secret(&account.dir, "k").unwrap();
-                assert!(account.env().is_ok(), "saving repairs the mode");
+                assert!(env(&account).is_ok(), "saving repairs the mode");
                 fs::remove_file(&path).unwrap();
                 std::os::unix::fs::symlink(home.join("elsewhere"), &path).unwrap();
                 assert!(
