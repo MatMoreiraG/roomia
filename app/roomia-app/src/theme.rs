@@ -236,6 +236,8 @@ pub struct Sizes {
     pub marker: f32,
     /// Height of a chair's progress bar.
     pub progress: f32,
+    /// Extra height above the text size in each chair line.
+    pub chair_line_gap: f32,
     /// Minimum height of an occupied chair.
     pub chair_height: f32,
     pub chair_min_width: f32,
@@ -488,15 +490,15 @@ impl Default for Sizes {
     fn default() -> Self {
         Self {
             text: 13.0,
-            text_small: 11.0,
-            text_label: 12.0,
+            text_small: 13.5,
+            text_label: 15.0,
             text_title: 15.0,
             sidebar_width: 244.0,
             bar_height: 40.0,
             row_height: 28.0,
             zone_height: 128.0,
             card_border_width: 1.0,
-            card_head_height: 28.0,
+            card_head_height: 35.0,
             pane_head_height: 30.0,
             button: 24.0,
             icon: 14.0,
@@ -513,8 +515,9 @@ impl Default for Sizes {
             icon_gap: 6.0,
             marker: 3.0,
             progress: 2.0,
-            chair_height: 36.0,
-            chair_min_width: 142.0,
+            chair_line_gap: 3.0,
+            chair_height: 44.0,
+            chair_min_width: 174.0,
             min_window_width: 1100.0,
             min_window_height: 640.0,
             window_width: 1440.0,
@@ -533,7 +536,7 @@ impl Sizes {
     }
 
     pub fn chair_line_height(&self) -> f32 {
-        (self.text_label.max(self.text_small).max(self.tint_dot) + self.tiny).ceil()
+        (self.text_label.max(self.text_small).max(self.tint_dot) + self.chair_line_gap).ceil()
     }
 
     pub fn free_chair_height(&self) -> f32 {
@@ -667,6 +670,9 @@ impl Theme {
             if !(value.is_finite() && value > 0.0) {
                 return Err(format!("sizes.{name} must be a positive number"));
             }
+        }
+        if !(s.chair_line_gap.is_finite() && s.chair_line_gap >= 0.0) {
+            return Err("sizes.chair_line_gap must be a nonnegative number".into());
         }
         if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
             return Err("fonts.ui and fonts.mono need at least one family".into());
