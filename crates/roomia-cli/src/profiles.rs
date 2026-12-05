@@ -386,7 +386,7 @@ pub fn setup(
         if !missing.is_empty() {
             writeln!(
                 asker.output,
-                "  note: {} not installed here (cursor: or not logged in); a room refuses to \
+                "  note: {} not installed here (cursor, devin: or not logged in); a room refuses to \
                  start until it is",
                 missing.join(", ")
             )?;

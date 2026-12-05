@@ -1040,10 +1040,10 @@ fn run_call(
         attempt.finish(&read_quota(finished), finished);
         let _ = jobs.record_quota_attempt(&job, attempt);
     }
-    if result
-        .as_ref()
-        .is_err_and(|error| error.is::<crate::adapters::opencode::FreeLimit>())
-    {
+    if result.as_ref().is_err_and(|error| {
+        error.is::<crate::adapters::opencode::FreeLimit>()
+            || error.is::<crate::adapters::devin::QuotaRefused>()
+    }) {
         jobs.record_limit_hit(&job)?;
     }
     let report = if let Some((worktree, before)) = worktree.zip(worktree_before.as_ref()) {
@@ -1222,7 +1222,8 @@ fn run_call(
     }
     if let Err(error) = &result {
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
-            || error.is::<crate::adapters::agy::QuotaRefused>();
+            || error.is::<crate::adapters::agy::QuotaRefused>()
+            || error.is::<crate::adapters::devin::QuotaRefused>();
         jobs::update_cli(|cli| {
             let can_retry =
                 if let Some(limit) = error.downcast_ref::<crate::adapters::opencode::FreeLimit>() {
@@ -1304,7 +1305,7 @@ pub(crate) fn role_command(
             routing: &routing,
             role: Some(role),
             hooks: Some(&hooks),
-            native: !matches!(agent, "opencode" | "copilot" | "cursor" | "local"),
+            native: !matches!(agent, "opencode" | "copilot" | "cursor" | "devin" | "local"),
         },
         sandbox,
         HomeMounts {

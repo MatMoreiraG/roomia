@@ -84,6 +84,7 @@ pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
                     | "gemini"
                     | "agent"
                     | "cursor-agent"
+                    | "devin"
             )
         };
         let wrapper = matches!(

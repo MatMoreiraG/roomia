@@ -13,7 +13,7 @@ use chrono::Utc;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use roomia_core::{
     adapter::{Adapter, Config},
-    adapters::{Agy, Claude, Codex, Copilot, Cursor, Local, OpenCode},
+    adapters::{Agy, Claude, Codex, Copilot, Cursor, Devin, Local, OpenCode},
     call_policy::{Continue, RoomPolicy, parse_duration},
     jobs::Jobs,
     quota::{Budgets, Threshold},
@@ -538,17 +538,20 @@ enum Agent {
     Copilot,
     /// Cursor CLI (`agent`), headless calls only.
     Cursor,
+    /// Devin CLI (`devin`), headless calls only.
+    Devin,
     Local,
 }
 
 impl Agent {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Codex,
         Self::Claude,
         Self::Agy,
         Self::Opencode,
         Self::Copilot,
         Self::Cursor,
+        Self::Devin,
         Self::Local,
     ];
 
@@ -564,6 +567,7 @@ impl Agent {
             Self::Opencode => "opencode",
             Self::Copilot => "copilot",
             Self::Cursor => "cursor",
+            Self::Devin => "devin",
             Self::Local => "local",
         }
     }
@@ -576,6 +580,7 @@ impl Agent {
             Self::Opencode => Box::new(OpenCode(config)),
             Self::Copilot => Box::new(Copilot(config)),
             Self::Cursor => Box::new(Cursor(config)),
+            Self::Devin => Box::new(Devin(config)),
             Self::Local => Box::new(Local(config)),
         }
     }

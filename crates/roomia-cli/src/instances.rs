@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     adapter::{Config, SecretEnv},
-    adapters::cursor,
+    adapters::{cursor, devin},
     names::Names,
     quota::{self, Budgets, Quota},
     room::Room,
@@ -196,7 +196,7 @@ impl Instance {
     }
 
     /// Whether every command the agent runs is found from `workspace` (see [`Self::commands`])
-    /// and, for Cursor, the CLI is logged in.
+    /// and, for Cursor and Devin, the CLI is logged in.
     pub fn installed_in(&self, workspace: &Path) -> bool {
         self.commands_found(workspace) && !self.logged_out(workspace)
     }
@@ -207,13 +207,21 @@ impl Instance {
             .all(|command| executable(workspace, command.as_ref()))
     }
 
-    /// Cursor only: the CLI is installed but `agent status` does not say it is logged in. Only its
-    /// exit status is read, never the login itself.
+    /// Cursor and Devin only: the CLI is installed but its status command does not say it is
+    /// logged in. Only the exit status is read, never the login itself.
     pub fn logged_out(&self, workspace: &Path) -> bool {
         // Unit tests never run the real CLI the user's PATH may hold.
-        self.adapter == Agent::Cursor
-            && self.commands_found(workspace)
-            && (cfg!(test) || !cursor::logged_in(&Config::default().home))
+        if !matches!(self.adapter, Agent::Cursor | Agent::Devin)
+            || !self.commands_found(workspace)
+            || cfg!(test)
+        {
+            return false;
+        }
+        match self.adapter {
+            Agent::Cursor => !cursor::logged_in(&Config::default().home),
+            Agent::Devin => !devin::logged_in(&Config::default().home),
+            _ => false,
+        }
     }
 
     /// The commands the agent needs on PATH.
@@ -224,6 +232,7 @@ impl Instance {
                 Config::default().local_ctl.into_os_string(),
             ],
             Agent::Cursor => vec![cursor::CLI.into()],
+            Agent::Devin => vec![devin::CLI.into()],
             adapter => vec![adapter.name().into()],
         }
     }
@@ -244,6 +253,7 @@ impl Instance {
             Agent::Agy => quota::read_agy(&config.home, path, now),
             Agent::Copilot => quota::copilot::read(settings.copilot(), &config.home, now),
             Agent::Cursor => cursor::quota(),
+            Agent::Devin => devin::quota(),
             Agent::Local => roomia_core::adapters::local::quota(),
             Agent::Opencode => quota::read_opencode(&config, now),
         };

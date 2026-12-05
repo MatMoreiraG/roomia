@@ -4,7 +4,10 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     adapter::{Config, Effort},
-    adapters::opencode::{FreeLimit, limit_first},
+    adapters::{
+        devin::QuotaRefused,
+        opencode::{FreeLimit, limit_first},
+    },
     call_policy::{Continue, Mode, RoomPolicy},
     jobs::{self, Jobs, Submission},
     merge_queue,
@@ -906,7 +909,7 @@ fn execute(
         let turn = match result {
             Ok(turn) => turn,
             Err(error) => {
-                let limited = error.is::<FreeLimit>();
+                let limited = error.is::<FreeLimit>() || error.is::<QuotaRefused>();
                 let reserved = error.is::<LimitReached>();
                 limit_hit |= limited;
                 let failure = format!("{name}: {error:#}");

@@ -82,6 +82,22 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # weight = 1
 # sandbox = "required"
 
+[devin]
+# Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
+# Devin shows no balance, so its quota is unknown; the free plan's limits are unknown too.
+# model = "adaptive"    # a family slug, alias or model UID from `devin models`
+# role = "junior"       # roles that restrict the shell (intern) are refused
+# default_role = "junior"
+# max_role = "junior"
+# lock_role = false
+# roles = ["junior"]
+# args = []
+# workspace = "exclusive"
+# tiers = ["junior"]
+# enabled = true
+# weight = 1
+# sandbox = "required"
+
 [local]
 # chairs = 1
 # roles = ["intern"]  # optional explicit lock
@@ -236,6 +252,7 @@ impl Default for Settings {
                 ("opencode", vec![Junior], 3),
                 ("copilot", vec![Junior], 2),
                 ("cursor", vec![Junior], 1),
+                ("devin", vec![Junior], 1),
                 ("local", vec![Junior], 2),
                 ("codex", vec![Junior, Senior], 2),
                 ("agy", vec![Junior, Senior], 1),

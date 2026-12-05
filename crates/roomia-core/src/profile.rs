@@ -683,7 +683,7 @@ model = "sonnet"
             Some(login.canonicalize()?.as_path())
         );
         let routing: toml::Table = toml::from_str(&rendered.routing)?;
-        for agent in ["codex", "agy", "copilot", "cursor", "local"] {
+        for agent in ["codex", "agy", "copilot", "cursor", "devin", "local"] {
             assert_eq!(
                 routing[agent]["enabled"],
                 toml::Value::Boolean(false),
