@@ -72,7 +72,7 @@ code exists but was not run against the real CLI here.
 
 | Program | Status line | Finished-job notice | Extra accounts | Leading roomia |
 | --- | --- | --- | --- | --- |
-| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config` |
+| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config`; with job notices a local-scope entry by `claude mcp add-json` |
 | Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; `owed` on tool replies and `job_wait` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: login or API key | `roomia lead`, `-c mcp_servers.roomia.*` |
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
@@ -186,6 +186,26 @@ set `ROOMIA_LEADER=agy` in that server's `env` if posture should use the agy acc
 
 For Claude Code 2.1.80 or later, `roomia lead` requests the Roomia channel with
 `--dangerously-load-development-channels server:roomia`. Claude Code asks for confirmation at startup.
+That option finds only a server in a project `.mcp.json` or in Claude's local scope; one given
+with `--mcp-config` is reported as not configured (seen live on 2.1.337, #82). So before it
+starts Claude Code, `roomia lead` runs `claude mcp get roomia` and then
+`claude mcp add-json --scope local roomia` with the leader's environment (its `CLAUDE_CONFIG_DIR`)
+in the folder the leader starts in. The entry runs `roomia --room ROOM mcp --claude-channel` with
+`ROOMIA_LEADER` in its `env`. A local `roomia` entry that runs roomia's MCP server is removed
+first, so a stale room or leader is replaced on every launch. Any other `roomia` entry, in any
+scope, is left as it is. That launch then passes no `--mcp-config`, so there is one `roomia`
+server, and the channel option goes after the other arguments (before a `--`), since it takes
+every following non-option word as a server name. If the check, removal or registration fails,
+or the `roomia` entry is not roomia, `roomia lead` prints one line and starts as before:
+`--mcp-config` without the channel flag. With notices off (setting, flag, or a version before
+2.1.80) the same check runs, and a local entry with `--claude-channel` is removed, so a leftover
+cannot send notices or name another room. A local roomia entry without that flag is the user's
+own and stays. Only `claude mcp` commands are used; roomia does not read or write Claude's
+config files, and no project file is written. The check costs one `claude mcp get` per launch,
+which also connects to the configured server. Two leaders started in the same folder with the
+same config dir share the entry; the later launch's room wins for any restart of the server.
+Tested with a fake `claude` (`tests/lead.rs`); the `claude mcp get` output format is taken from
+2.1.x and anything it does not recognize counts as not roomia.
 Once the MCP connection is initialized, Roomia sends one notice for unread background jobs that
 finish close together. Notices contain job IDs and statuses. Use `job_result` to read the results.
 Set `channel = false` under `[on_finish]` in `room.toml`, or pass
