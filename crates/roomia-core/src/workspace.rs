@@ -1719,8 +1719,9 @@ fn worktree_git(
     let output = cmd.output().context("could not run git")?;
     ensure!(
         output.status.success(),
-        "git {} failed: {}{}",
+        "git {} failed ({}): {}{}",
         operation.as_ref().to_string_lossy(),
+        output.status,
         String::from_utf8_lossy(&output.stderr),
         String::from_utf8_lossy(&output.stdout)
     );
