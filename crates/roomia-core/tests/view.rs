@@ -1,0 +1,214 @@
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, FileType},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Instant, SystemTime},
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{TimeDelta, Utc};
+use roomia_core::{
+    jobs::Status,
+    quota::Reading,
+    room::Room,
+    view::{Mode, Options, RoomView, RoomsIndex},
+};
+use serde_json::{Value, json};
+
+#[test]
+fn snapshots_leave_state_and_processes_untouched() -> Result<()> {
+    const FIXTURE: &str = "ROOMIA_READ_ONLY_FIXTURE";
+    if let Some(root) = env::var_os(FIXTURE) {
+        return check_read_only(Path::new(&root));
+    }
+
+    let root = tempfile::tempdir()?;
+    let output = Command::new(env::current_exe()?)
+        .args(["--exact", "snapshots_leave_state_and_processes_untouched"])
+        .env_clear()
+        .env(FIXTURE, root.path())
+        .env("HOME", root.path().join("home"))
+        .env("XDG_STATE_HOME", root.path().join("state"))
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("PATH", root.path().join("bin"))
+        .env("ROOMIA_LOCAL_CTL", "local_ctl")
+        .env("TMPDIR", root.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn check_read_only(root: &Path) -> Result<()> {
+    let now = Utc::now();
+    let earlier = now - TimeDelta::hours(1);
+    let options = Options {
+        mode: Mode::ReadOnly,
+        now,
+        progress_bytes: 65_536,
+    };
+    let binary_dir = root.join("bin");
+    fs::create_dir(&binary_dir)?;
+    for name in ["gh", "opencode", "agent", "devin", "local_ctl"] {
+        let script = binary_dir.join(name);
+        fs::write(
+            &script,
+            format!("#!/bin/sh\n: > \"$HOME/spawned-{name}\"\n"),
+        )?;
+        fs::set_permissions(script, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let config = root.join("home/.config/roomia");
+    fs::create_dir_all(config.join("profiles"))?;
+    fs::write(config.join("profiles/fixture.toml"), "[room]\nchairs = 2\n")?;
+    let cache = root.join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join("copilot-quota.json"),
+        serde_json::to_vec(&json!({
+            "attempted_at": earlier, "read_at": earlier, "snapshot": {
+                "sku": "free", "entitlement": 200.0, "remaining": 150.0,
+                "unlimited": false, "overage_permitted": false, "overage_count": 0.0,
+                "reset": now + TimeDelta::days(1), "verified": true
+            }
+        }))?,
+    )?;
+    fs::write(
+        cache.join("opencode-quota.json"),
+        serde_json::to_vec(&json!({
+            "hit_at": earlier, "allowance_at": earlier, "stats_since": earlier.date_naive(),
+            "tokens_at_hit": 1_000, "allowances": [2_000],
+            "usage": {"read_at": now, "tokens": 1_500}
+        }))?,
+    )?;
+
+    let room = Room::init(root.join("room"))?;
+    let empty = Room::init(root.join("empty"))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[room]\nchairs = 3\n[profile]\nname = 'fixture'\n",
+    )?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[copilot]\n[opencode]\n[cursor]\n[devin]\n[local]\n",
+    )?;
+    let jobs = room.path().join("jobs");
+    fs::create_dir(&jobs)?;
+    let backlog = room.path().join("backlog");
+    fs::create_dir(&backlog)?;
+    fs::write(backlog.join("task.md"), "Check the output")?;
+    let worker_lock = fs::File::create(backlog.join(".worker.lock"))?;
+    worker_lock.lock()?;
+    for (id, status, chair, handoff) in [
+        ("stale", "running", Some(1), false),
+        ("handoff", "handoff", None, true),
+    ] {
+        fs::write(
+            jobs.join(format!("{id}.json")),
+            serde_json::to_vec(&json!({
+                "id": id, "status": status, "chair": chair, "agent": "codex",
+                "task": "Check the output", "started": earlier, "pid": u32::MAX - 1,
+                "handoff": handoff,
+            }))?,
+        )?;
+    }
+    let handoffs = room.path().join("deliverables/handoff");
+    fs::create_dir_all(&handoffs)?;
+    fs::write(handoffs.join("handoff.result.md"), "Result")?;
+
+    let before = tree(root)?;
+    assert!(RoomView::build(&empty, &options)?.jobs.is_empty());
+    let view = RoomView::build(&room, &options)?;
+    assert!(RoomsIndex::read()?.rooms.is_empty());
+    assert_eq!(tree(root)?, before);
+    assert!(!root.join("state").exists());
+    assert!(!empty.path().join("jobs").exists());
+    assert!(!room.path().join("profile-custom.toml").exists());
+
+    for (id, status, recorded) in [
+        ("stale", Status::Failed, "running"),
+        ("handoff", Status::Done, "handoff"),
+    ] {
+        let job = view.jobs.iter().find(|job| job.id == id).unwrap();
+        assert_eq!(job.status, status);
+        assert!(job.stale && job.unread);
+        let record: Value = serde_json::from_slice(&fs::read(jobs.join(format!("{id}.json")))?)?;
+        assert_eq!(record["status"], recorded);
+        assert!(record["finished"].is_null());
+    }
+    let profile = view.profile.unwrap().unwrap();
+    assert!(profile.custom);
+    for name in ["cursor", "devin", "local", "opencode"] {
+        assert!(
+            view.installed_agents.iter().any(|agent| agent == name),
+            "{name}"
+        );
+    }
+    assert!(view.local.is_none());
+    assert_eq!(view.worker.unwrap().queued, 1);
+    for account in ["copilot", "opencode"] {
+        let quota = &view
+            .quotas
+            .iter()
+            .find(|group| group.account == account)
+            .unwrap()
+            .quota;
+        assert_eq!(quota.windows[0].used, Reading::Estimate(25.0));
+    }
+    Ok(())
+}
+
+fn tree(root: &Path) -> Result<BTreeMap<PathBuf, (FileType, u64, SystemTime)>> {
+    fn walk(
+        path: &Path,
+        entries: &mut BTreeMap<PathBuf, (FileType, u64, SystemTime)>,
+    ) -> Result<()> {
+        let metadata = fs::symlink_metadata(path)?;
+        entries.insert(
+            path.to_owned(),
+            (metadata.file_type(), metadata.len(), metadata.modified()?),
+        );
+        if metadata.is_dir() {
+            for child in fs::read_dir(path)? {
+                walk(&child?.path(), entries)?;
+            }
+        }
+        Ok(())
+    }
+
+    let mut entries = BTreeMap::new();
+    walk(root, &mut entries)?;
+    Ok(entries)
+}
+
+#[test]
+#[ignore = "measures snapshot time on an existing room"]
+fn snapshot_time_on_this_repo() -> Result<()> {
+    let path = env::var_os("ROOMIA_SNAPSHOT_ROOM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.roomia"));
+    let room = Room::open(path).context("set ROOMIA_SNAPSHOT_ROOM to an initialized room")?;
+    let mut times = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let start = Instant::now();
+        RoomView::build(
+            &room,
+            &Options {
+                mode: Mode::ReadOnly,
+                now: Utc::now(),
+                progress_bytes: 65_536,
+            },
+        )?;
+        times.push(start.elapsed());
+    }
+    times.sort_unstable();
+    println!("50 snapshots: p50 {:?}, p95 {:?}", times[24], times[47]);
+    Ok(())
+}
