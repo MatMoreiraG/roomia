@@ -21,7 +21,7 @@ use roomia_core::{
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     instances,
-    jobs::{JobPolls, Jobs},
+    jobs::{JobPolls, JobWait, Jobs},
     names::Names,
     posture::{self, Mode},
     quota::{Quota, Reading},
@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod elicitation;
+mod job_channel;
 use elicitation::Elicitation;
 
 const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
@@ -54,6 +55,7 @@ const MAX_WAIT_JOBS: usize = 8;
 #[derive(Default)]
 struct Connection {
     called_agent: bool,
+    claude_channel: bool,
     polls: Mutex<JobPolls>,
     elicitation: Elicitation,
     asked_trust: Mutex<bool>,
@@ -71,6 +73,10 @@ struct Connection {
 }
 
 impl Connection {
+    fn claude_channel(&self) -> bool {
+        self.claude_channel && self.client().as_deref() == Some("claude-code")
+    }
+
     fn wait_cancelled(&self, id: &str) -> bool {
         self.closed.load(Ordering::Relaxed) || self.waits.lock().unwrap().get(id) == Some(&true)
     }
@@ -128,10 +134,20 @@ impl Connection {
     }
 }
 
-pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) -> Result<()> {
+pub fn serve(
+    room: &Room,
+    mut input: impl BufRead,
+    output: impl Write + Send,
+    claude_channel: bool,
+) -> Result<()> {
     let mut line = Vec::new();
+    let called_agent = env::var_os("ROOMIA_ROLE").is_some();
+    let home = env::var_os("HOME").map(std::path::PathBuf::from);
     let connection = Connection {
-        called_agent: env::var_os("ROOMIA_ROLE").is_some(),
+        called_agent,
+        claude_channel: claude_channel
+            && !called_agent
+            && StatuslineConfig::load(home.as_deref(), room.path()).on_finish_channel,
         ..Connection::default()
     };
     let writer = Mutex::new(Ok(output));
@@ -146,6 +162,7 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
         }
     };
     let read = thread::scope(|scope| -> Result<()> {
+        let mut channel = None;
         let read = (|| {
             while input.read_until(b'\n', &mut line)? != 0 {
                 match serde_json::from_slice::<Value>(&line) {
@@ -170,6 +187,20 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
                             *cancelled = true;
                         }
                     }
+                    Ok(request)
+                        if request["method"] == "notifications/initialized"
+                            && request["jsonrpc"] == "2.0"
+                            && request.get("id").is_none()
+                            && connection.initialized.load(Ordering::Relaxed)
+                            && connection.claude_channel()
+                            && channel.is_none() =>
+                    {
+                        let started = Utc::now();
+                        let (connection, write) = (&connection, &write);
+                        channel = Some(scope.spawn(move || {
+                            job_channel::watch(room, connection, started, write);
+                        }));
+                    }
                     Ok(reply)
                         if reply.get("method").is_none()
                             && (reply.get("result").is_some() || reply.get("error").is_some()) =>
@@ -184,6 +215,9 @@ pub fn serve(room: &Room, mut input: impl BufRead, output: impl Write + Send) ->
             Ok(())
         })();
         connection.closed.store(true, Ordering::Relaxed);
+        if let Some(channel) = channel {
+            channel.thread().unpark();
+        }
         connection.elicitation.close();
         read
     });
@@ -218,8 +252,9 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     let params = &request["params"];
     // Tools can run concurrently and request elicitation before they are ready to reply.
     let rpc_id = id.to_string();
-    let tool_reply =
-        (method == "tools/call").then(|| call_tool(room, params, connection, write, &rpc_id));
+    let mut active_wait = None;
+    let tool_reply = (method == "tools/call")
+        .then(|| call_tool(room, params, connection, write, &rpc_id, &mut active_wait));
     let mut reported = connection.replies.lock().unwrap();
     let is_wait = method == "tools/call" && params["name"] == "job_wait";
     if is_wait && connection.wait_cancelled(&rpc_id) {
@@ -235,9 +270,13 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             *connection.client.lock().unwrap() =
                 params["clientInfo"]["name"].as_str().map(str::to_owned);
             connection.initialized.store(true, Ordering::Relaxed);
+            let mut capabilities = json!({"tools": {}, "prompts": {}});
+            if connection.claude_channel() {
+                capabilities["experimental"] = json!({"claude/channel": {}});
+            }
             json!({
                 "protocolVersion": version,
-                "capabilities": {"tools": {}, "prompts": {}},
+                "capabilities": capabilities,
                 "instructions": instructions(room, connection),
                 "serverInfo": {"name": "roomia", "version": env!("CARGO_PKG_VERSION")}
             })
@@ -281,7 +320,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     write(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
 }
 
-const ON_FINISH: &str = "\nRoomia cannot wake an idle leader. On your next interaction, report unread finishes together. Use an active job_wait when needed. Ask agents to run outstanding checks.";
+const ON_FINISH: &str = "\nOn your next interaction, report unread finishes together. Use an active job_wait when needed. Ask agents to run outstanding checks.";
 
 /// A leader that calls the account it runs on pays about what doing the work costs and then
 /// waits, so the call must say why: a stronger model, work in parallel with its own, or reading
@@ -298,11 +337,15 @@ fn require_reason_for_own_account(own_agents: &[String], called: &str) -> Result
 fn instructions(room: &Room, connection: &Connection) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
-    let mut text = if config.on_finish_report {
-        format!("{INSTRUCTIONS}{ON_FINISH}")
-    } else {
-        INSTRUCTIONS.to_owned()
-    };
+    let mut text = INSTRUCTIONS.to_owned();
+    if connection.claude_channel() {
+        text.push_str("\nWhen Claude Code loads Roomia as a channel, its events list finished background job IDs and statuses. Read a result with job_result using the selector 'id <job ID>'.");
+    } else if config.on_finish_report {
+        text.push_str("\nRoomia cannot wake an idle leader.");
+    }
+    if config.on_finish_report {
+        text.push_str(ON_FINISH);
+    }
     // A setup that cannot be read must not keep the leader from connecting.
     if let Some(briefing) = connection.brief(room) {
         text.push_str("\n\n");
@@ -663,6 +706,7 @@ fn call_tool(
     connection: &Connection,
     write: &impl Fn(Option<Value>),
     rpc_id: &str,
+    active_wait: &mut Option<JobWait>,
 ) -> Result<Value> {
     let name = params["name"].as_str().context("expected a tool name")?;
     let empty = json!({});
@@ -979,7 +1023,8 @@ fn call_tool(
             let mut pending_status = Vec::new();
             let cancelled = || connection.wait_cancelled(rpc_id);
             let started = Instant::now();
-            let ready = jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?;
+            let wait = active_wait.insert(jobs.begin_wait(selectors.iter().map(String::as_str))?);
+            let ready = jobs.wait_for_any(wait, Duration::from_secs(seconds), cancelled)?;
             ensure!(!cancelled(), "wait cancelled");
             let mut has_unread = false;
             for (id, status, seen) in ready {
@@ -1317,7 +1362,8 @@ mod tests {
                 };
                 for compact in [false, true] {
                     let params = json!({"name": "room_status", "arguments": {"compact": compact}});
-                    let status = call_tool(&room, &params, &connection, &|_| {}, "1").unwrap();
+                    let status =
+                        call_tool(&room, &params, &connection, &|_| {}, "1", &mut None).unwrap();
                     assert_eq!(
                         status["merge_queue"],
                         json!({"length": 0, "testing": null, "parked": []})

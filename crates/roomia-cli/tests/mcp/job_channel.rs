@@ -1,0 +1,241 @@
+use std::{
+    io,
+    process::{Child, ChildStdin},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    thread,
+    time::Instant,
+};
+
+use roomia_core::{jobs::Jobs, room::atomic_write};
+
+use super::*;
+
+struct Client {
+    child: Child,
+    input: Option<ChildStdin>,
+    messages: Receiver<Result<Value>>,
+}
+
+impl Client {
+    fn start(room: &Room, fixture: &Path, args: &[&str], called: bool) -> Result<Self> {
+        let mut command = cli(room, fixture);
+        command
+            .arg("mcp")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if called {
+            command.env("ROOMIA_ROLE", "junior");
+        }
+        let mut child = command.spawn()?;
+        let input = child.stdin.take();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let (send, messages) = mpsc::channel();
+        thread::spawn(move || {
+            for line in (&mut output).lines() {
+                let message = line
+                    .map_err(anyhow::Error::from)
+                    .and_then(|line| Ok(serde_json::from_str(&line)?));
+                if send.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            messages,
+        })
+    }
+
+    fn send(&mut self, message: Value) -> io::Result<()> {
+        writeln!(self.input.as_mut().unwrap(), "{message}")
+    }
+
+    fn receive(&self) -> Result<Value> {
+        self.messages
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .context("expected an MCP message")?
+    }
+
+    fn initialize(&mut self, name: &str) -> Result<Value> {
+        self.send(request(
+            1,
+            "initialize",
+            json!({
+                "protocolVersion":"2026-07-28", "clientInfo":{"name":name}
+            }),
+        ))?;
+        self.receive()
+    }
+
+    fn initialized(&mut self) -> Result<()> {
+        self.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+        self.send(request(2, "ping", json!({})))?;
+        assert_eq!(self.receive()?["id"], 2);
+        Ok(())
+    }
+
+    fn expect_quiet(&self) {
+        let received = self
+            .messages
+            .recv_timeout(std::time::Duration::from_millis(1250));
+        assert!(
+            matches!(received, Err(RecvTimeoutError::Timeout)),
+            "{received:?}"
+        );
+    }
+
+    fn close(mut self) -> Result<()> {
+        drop(self.input.take());
+        assert!(self.child.wait()?.success());
+        Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn record(room: &Room, id: &str, status: &str, extra: Value) -> Result<PathBuf> {
+    let dir = room.path().join("jobs");
+    fs::create_dir_all(&dir)?;
+    let mut job = json!({
+        "id": id, "agent": "codex", "task": "Job task outside the channel",
+        "pid": 0, "started": Utc::now() - Duration::seconds(1), "status": status,
+        "background": true, "finished": (status != "merging").then(Utc::now),
+        "error": "Job error outside the channel",
+        "result": {}
+    });
+    job.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    atomic_write(
+        &dir.join(format!("{id}.md")),
+        b"Agent output outside the channel",
+    )?;
+    let path = dir.join(format!("{id}.json"));
+    atomic_write(&path, &serde_json::to_vec(&job)?)?;
+    Ok(path)
+}
+
+#[test]
+fn batches_only_new_unread_background_finishes_without_reading_them() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let other = Room::init(dir.path().join("other"))?;
+    record(&room, "old", "done", json!({}))?;
+    let channel = &["--claude-channel"];
+    let mut client = Client::start(&room, dir.path(), channel, false)?;
+    let hello = client.initialize("claude-code")?;
+    assert_eq!(hello["result"]["protocolVersion"], "2025-11-25");
+    let capabilities = &hello["result"]["capabilities"];
+    assert_eq!(capabilities["tools"], json!({}));
+    assert_eq!(capabilities["experimental"], json!({"claude/channel": {}}));
+    record(&room, "before-init", "done", json!({}))?;
+    client.expect_quiet();
+    client.initialized()?;
+    client.initialized()?; // A duplicate handshake must leave just one sender.
+
+    record(&room, "waiting", "merging", json!({}))?;
+    record(&room, "pending", "merging", json!({}))?;
+    let mut wait = cli(&room, dir.path())
+        .args([
+            "job",
+            "wait",
+            "waiting",
+            "pending",
+            "--until",
+            "all",
+            "--timeout",
+            "10s",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let started = Instant::now();
+    while !Jobs::new(&room).actively_waited_on("pending") {
+        assert!(started.elapsed().as_secs() < 5, "CLI wait did not start");
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    record(&room, "waiting", "done", json!({}))?;
+    record(&room, "foreground", "done", json!({"background":false}))?;
+    record(&other, "elsewhere", "done", json!({}))?;
+
+    let done = record(&room, "ready-done", "done", json!({}))?;
+    record(&room, "read", "done", json!({}))?;
+    record(&room, "dismissed", "failed", json!({}))?;
+    client.send(tool(3, "job_result", json!({"id":"read"})))?;
+    client.send(tool(4, "job_dismiss", json!({"id":"dismissed"})))?;
+    for _ in 0..2 {
+        let response = client.receive()?;
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+    let failed = record(&room, "ready-failed", "failed", json!({}))?;
+    let before = (fs::read(&done)?, fs::read(&failed)?);
+
+    let notice = client.receive()?;
+    assert_eq!(notice["method"], "notifications/claude/channel");
+    assert_eq!(notice["jsonrpc"], "2.0");
+    assert!(notice.get("id").is_none());
+    let content = notice["params"]["content"].as_str().unwrap();
+    assert_eq!(
+        content.lines().collect::<Vec<_>>(),
+        [
+            "Background jobs finished:",
+            "ready-failed: failed",
+            "ready-done: done"
+        ]
+    );
+    assert!(
+        wait.try_wait()?.is_none(),
+        "actively waited-on result was released"
+    );
+    assert_eq!((fs::read(done)?, fs::read(failed)?), before);
+    record(&room, "pending", "done", json!({}))?;
+    assert!(wait.wait_with_output()?.status.success());
+    client.expect_quiet(); // The original two jobs are still unread.
+    client.close()?;
+
+    let mut next = Client::start(&room, dir.path(), channel, false)?;
+    next.initialize("claude-code")?;
+    next.initialized()?;
+    next.expect_quiet();
+    next.close()
+}
+
+#[test]
+fn called_agents_other_clients_and_disabled_rooms_do_not_send_notices() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let channel = &["--claude-channel"][..];
+    let cases = [
+        (channel, "claude-code", true, true),
+        (channel, "codex", false, true),
+        (&[][..], "claude-code", false, true),
+        (channel, "claude-code", false, false),
+    ];
+    for (i, (args, client_name, called, enabled)) in cases.into_iter().enumerate() {
+        if !enabled {
+            fs::write(
+                room.path().join("room.toml"),
+                "[on_finish]\nchannel = false\n",
+            )?;
+        }
+        let mut client = Client::start(&room, dir.path(), args, called)?;
+        let hello = client.initialize(client_name)?;
+        assert_eq!(hello["result"]["capabilities"]["tools"], json!({}));
+        assert!(
+            hello["result"]["capabilities"]
+                .get("experimental")
+                .is_none()
+        );
+        client.initialized()?;
+        record(&room, &format!("finish-{i}"), "done", json!({}))?;
+        client.expect_quiet();
+        client.close()?;
+    }
+    Ok(())
+}

@@ -43,6 +43,8 @@ pub struct Config {
     pub leader_grace_minutes: f64,
     /// `[on_finish] report`: the leader reports unread finishes at the next interaction.
     pub on_finish_report: bool,
+    /// `[on_finish] channel`: send background-job notices to a Claude Code leader.
+    pub on_finish_channel: bool,
     /// `[on_finish] leave_after`: with `report` on, minutes a finished job stays on the status
     /// line after the leader read its result.
     pub leave_after_read_minutes: f64,
@@ -71,6 +73,7 @@ impl Default for Config {
             leader_dismiss: false,
             leader_grace_minutes: 120.0,
             on_finish_report: true,
+            on_finish_channel: true,
             leave_after_read_minutes: 2.0,
             show_quota: true,
             show_role: true,
@@ -141,6 +144,9 @@ impl Config {
         if let Some(toml::Value::Table(mut table)) = root.remove("on_finish") {
             if let Ok(Some(value)) = field(&mut table, "report") {
                 self.on_finish_report = value;
+            }
+            if let Ok(Some(value)) = field(&mut table, "channel") {
+                self.on_finish_channel = value;
             }
             if let Ok(Some(value)) = field::<f64>(&mut table, "leave_after")
                 && value.is_finite()

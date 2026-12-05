@@ -14,18 +14,20 @@
 //! environment, since a CLI may start MCP servers with only a few of its variables.
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use roomia_core::quota;
+use roomia_core::{adapter::capture, instances::LEADER_VAR, quota, statusline};
 use serde_json::{Value, json};
 
 use crate::account;
-use roomia_core::instances::LEADER_VAR;
 
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
 const MCP_TOOL_TIMEOUT_MS: &str = "660000";
@@ -106,6 +108,7 @@ pub fn command(
     exe: &Path,
     home: &Path,
     extra: &[String],
+    job_notifications: bool,
 ) -> Result<Launch> {
     let service = lead.service.as_str();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
@@ -138,9 +141,19 @@ pub fn command(
             if env::var_os("MCP_TOOL_TIMEOUT").is_none() {
                 cmd.env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS);
             }
-            let servers = json!({"mcpServers": {"roomia": {
+            let mut servers = json!({"mcpServers": {"roomia": {
                 "type": "stdio", "command": exe, "args": args,
             }}});
+            if job_notifications && claude_channel_supported(cmd.get_program()) {
+                let server = &mut servers["mcpServers"]["roomia"];
+                server["args"]
+                    .as_array_mut()
+                    .expect("MCP arguments")
+                    .push(json!("--claude-channel"));
+                server["env"] = server_env;
+                // This variadic option needs a following flag to delimit its server list.
+                cmd.args(["--dangerously-load-development-channels", "server:roomia"]);
+            }
             cmd.arg("--mcp-config").arg(servers.to_string());
             // A config dir other than the default does not load `~/.claude/CLAUDE.md`.
             if lead.dir.is_some()
@@ -207,6 +220,28 @@ pub fn command(
     Ok(Launch::Run(cmd))
 }
 
+fn claude_channel_supported(program: &OsStr) -> bool {
+    // The research preview flags are deliberately hidden from Claude Code's help.
+    let mut probe = Command::new(program);
+    probe.arg("--version");
+    let Ok(output) = capture(probe, Duration::from_secs(3)) else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .next()
+            .and_then(|version| {
+                let mut parts = version.split('.');
+                Some((
+                    parts.next()?.parse::<u32>().ok()?,
+                    parts.next()?.parse::<u32>().ok()?,
+                    parts.next()?.parse::<u32>().ok()?,
+                ))
+            })
+            .is_some_and(|version| version >= (2, 1, 80))
+}
+
 /// Whether the MCP config `file` has a `roomia` server for `room`.
 fn registered(file: &Path, room: &Path) -> bool {
     let Ok(config) = fs::read_to_string(file)
@@ -239,7 +274,7 @@ fn codex_instructions_note(lead: &Lead, home: &Path) -> Option<String> {
     })
 }
 
-pub fn run(room: &Path, name: &str, extra: &[String]) -> Result<()> {
+pub fn run(room: &Path, name: &str, extra: &[String], no_job_notifications: bool) -> Result<()> {
     let lead = resolve(name)?;
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
     if let Some(dir) = &lead.dir {
@@ -255,7 +290,17 @@ pub fn run(room: &Path, name: &str, extra: &[String]) -> Result<()> {
     let room = room
         .canonicalize()
         .with_context(|| format!("no room at {}", room.display()))?;
-    match command(&lead, &room, &env::current_exe()?, &home, extra)? {
+    let job_notifications = lead.service == "claude"
+        && !no_job_notifications
+        && statusline::Config::load(Some(&home), &room).on_finish_channel;
+    match command(
+        &lead,
+        &room,
+        &env::current_exe()?,
+        &home,
+        extra,
+        job_notifications,
+    )? {
         Launch::Run(cmd) => {
             let error = roomia_core::platform::exec(cmd);
             bail!("could not start {}: {error}", lead.service)
@@ -317,6 +362,7 @@ mod tests {
             Path::new("/bin/roomia"),
             home.path(),
             &["--resume".into()],
+            false,
         ));
         let envs = envs(&cmd);
         let dir = home.path().join(".claude-claude2").display().to_string();
@@ -351,6 +397,7 @@ mod tests {
                     Path::new("/bin/roomia"),
                     home,
                     &[],
+                    false,
                 ));
                 assert!(envs(&cmd).contains(&("CLAUDE_CONFIG_DIR".into(), None)));
                 assert!(envs(&cmd).contains(&(LEADER_VAR.into(), Some("claude".into()))));
@@ -376,6 +423,7 @@ mod tests {
             Path::new("/bin/roomia"),
             home.path(),
             &[],
+            false,
         ));
         assert_eq!(
             args(&cmd),

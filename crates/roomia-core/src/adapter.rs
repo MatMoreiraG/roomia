@@ -1383,7 +1383,7 @@ fn workspace_prompt<'a>(
     Ok(prompt)
 }
 
-pub(crate) struct Output {
+pub struct Output {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -1494,7 +1494,8 @@ pub(crate) fn spawn(
     spawn_checked(cmd, limits, on_line, || Ok(()))
 }
 
-pub(crate) fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
+/// Run a provider command without terminal input or job logging.
+pub fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
     spawn(
         cmd,
         ProcessLimits {
