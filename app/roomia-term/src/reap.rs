@@ -96,10 +96,50 @@ pub fn members(all: &[Process], leaders: &[u32]) -> BTreeSet<u32> {
     found
 }
 
-/// The live processes of the sessions led by `leaders`.
+/// Whether a `/proc/PID/cmdline` (NUL separated) is a Roomia background job runner, which is
+/// started in a session of its own so a job survives its leader.
+pub fn is_job_runner(cmdline: &[u8]) -> bool {
+    let mut args = cmdline.split(|b| *b == 0).filter(|arg| !arg.is_empty());
+    let program = args.next().unwrap_or_default();
+    program.rsplit(|b| *b == b'/').next() == Some(b"roomia") && args.any(|arg| arg == b"job-run")
+}
+
+/// `members` without the job runners (and what they started): a pane closing must not end a
+/// job the leader delegated, since jobs outlive their leader on purpose.
+fn without_job_runners(
+    all: &[Process],
+    mut found: BTreeSet<u32>,
+    leaders: &[u32],
+) -> BTreeSet<u32> {
+    let runners: Vec<u32> = found
+        .iter()
+        .copied()
+        .filter(|pid| !leaders.contains(pid))
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| is_job_runner(&line))
+        })
+        .collect();
+    let mut kept: BTreeSet<u32> = runners.iter().copied().collect();
+    loop {
+        let before = kept.len();
+        let children: Vec<u32> = all
+            .iter()
+            .filter(|process| kept.contains(&process.parent))
+            .map(|process| process.pid)
+            .collect();
+        kept.extend(children);
+        if kept.len() == before {
+            break;
+        }
+    }
+    found.retain(|pid| !kept.contains(pid));
+    found
+}
+
+/// The live processes of the sessions led by `leaders`, except detached job runners.
 pub fn tree(leaders: &[u32]) -> BTreeSet<u32> {
     let all = processes();
-    let mut found = members(&all, leaders);
+    let mut found = without_job_runners(&all, members(&all, leaders), leaders);
     found.retain(|pid| alive_in(&all, *pid));
     found
 }
@@ -181,6 +221,17 @@ mod tests {
         );
         assert!(parse_stat("7 (x) Z 1 7 7 0").unwrap().zombie);
         assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[test]
+    fn recognizes_job_runners() {
+        assert!(is_job_runner(
+            b"/home/u/.local/bin/roomia\0--room\0/p/.roomia\0job-run\0abc12\0"
+        ));
+        assert!(is_job_runner(b"roomia\0--room\0r\0job-run\0x\0"));
+        assert!(!is_job_runner(b"/usr/bin/roomia\0lead\0"));
+        assert!(!is_job_runner(b"/usr/bin/cat\0job-run\0"));
+        assert!(!is_job_runner(b""));
     }
 
     #[test]
