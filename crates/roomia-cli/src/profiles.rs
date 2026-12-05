@@ -116,6 +116,7 @@ fn difference(room: &Room, strict: bool) -> Result<Option<(Profile, custom::Diff
 }
 
 /// The room's profile for `room_status`: its label, what differs and what the leader may change.
+#[cfg(test)]
 pub fn status_json(room: &Room) -> serde_json::Value {
     match difference(room, false) {
         Ok(None) => serde_json::Value::Null,

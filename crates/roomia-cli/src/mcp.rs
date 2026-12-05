@@ -14,13 +14,14 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(test)]
 use chrono::Local;
 use chrono::{DateTime, Utc};
+#[cfg(test)]
+use roomia_core::merge_queue;
 use roomia_core::{
     action_cost,
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
     instances,
     jobs::{JobPolls, Jobs},
-    merge_queue,
     names::Names,
     posture::{self, Mode},
     quota::{Quota, Reading},
@@ -29,7 +30,7 @@ use roomia_core::{
     route::{Settings, Tier},
     statusline::Config as StatuslineConfig,
     trust,
-    view::json::quota_json,
+    view::{Mode as ViewMode, Options as ViewOptions, RoomView, json as view_json},
     worker,
 };
 use serde_json::{Value, json};
@@ -733,57 +734,7 @@ fn call_tool(
                 None => DEFAULT_MINUTES,
             };
             connection.ensure_trust(room, write)?;
-            let mut permissions = agent_roles(room)?;
-            let settings = Settings::load(room.path())?;
-            let agents = instances::all(room, &settings)?;
-            let quota_agents = instances::quota_instances(room.path(), &settings, None)?;
-            let installed: Vec<_> = agents
-                .iter()
-                .filter(|agent| agent.installed(room))
-                .map(instances::Instance::name)
-                .collect();
-            let jobs = Jobs::new(room);
-            let (jobs, unread) = if compact {
-                let (jobs, unread) = jobs.overview_with_unread()?;
-                (jobs, Some(unread))
-            } else {
-                (jobs.overview()?, None)
-            };
-            let (local, worker) = briefing::runtime_status(room, &agents);
-            let Value::Object(status) = json!({
-                "workspace": room.workspace(),
-                "installed_agents": installed,
-                "sessions": room.sessions()?,
-                "chairs": RoomPolicy::load(room.path())?.chairs,
-                "profile": crate::profiles::status_json(room),
-                "jobs": jobs,
-                "merge_queue": merge_queue::status(room)
-                    .unwrap_or_else(|error| json!({"error": format!("{error:#}")})),
-                "quotas": quotas_json(room, &settings, &quota_agents)?,
-                "local": local.map(|status| json!({
-                    "ready": status.ready, "reason": status.reason,
-                    "busy": status.busy.is_busy(), "slots_processing": status.busy.slots_processing,
-                    "server_online": status.server_online,
-                })),
-                "worker": worker.map(|status| json!({
-                    "running": status.running, "queued": status.queued,
-                }))
-            }) else {
-                unreachable!()
-            };
-            permissions
-                .as_object_mut()
-                .expect("agent status is an object")
-                .extend(status);
-            if let Some(unread) = unread {
-                permissions["board_path"] = json!(room.path().join("board.md"));
-                permissions["minutes_path"] = json!(room.path().join("minutes.md"));
-                permissions["unread_jobs"] = json!(unread);
-            } else {
-                permissions["board"] = room.read_board()?.into();
-                permissions["minutes"] = room.recent_minutes(n)?.into();
-            }
-            Ok(permissions)
+            room_status(room, compact, n)
         }
         "call_agent" => {
             can_delegate()?;
@@ -1285,6 +1236,94 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     Ok(())
 }
 
+fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
+    let mut permissions = agent_roles(room)?;
+    let now = Utc::now();
+    // Refresh reconciles and reads the jobs under the same lock.
+    let view = RoomView::build(
+        room,
+        &ViewOptions {
+            mode: ViewMode::Refresh,
+            now,
+            progress_bytes: 0,
+        },
+    )?;
+    permissions
+        .as_object_mut()
+        .expect("agent status is an object")
+        .extend(view_json::status_fields(&view, compact, now));
+    if compact {
+        permissions["board_path"] = json!(room.path().join("board.md"));
+        permissions["minutes_path"] = json!(room.path().join("minutes.md"));
+        permissions["unread_jobs"] = json!(
+            view.unread
+                .iter()
+                .take(10)
+                .map(view_json::job_entry)
+                .collect::<Vec<_>>()
+        );
+    } else {
+        permissions["board"] = room.read_board()?.into();
+        permissions["minutes"] = room.recent_minutes(n)?.into();
+    }
+    Ok(permissions)
+}
+
+#[cfg(test)]
+fn legacy_room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
+    let mut permissions = agent_roles(room)?;
+    let settings = Settings::load(room.path())?;
+    let agents = instances::all(room, &settings)?;
+    let quota_agents = instances::quota_instances(room.path(), &settings, None)?;
+    let installed: Vec<_> = agents
+        .iter()
+        .filter(|agent| agent.installed(room))
+        .map(instances::Instance::name)
+        .collect();
+    let jobs = Jobs::new(room);
+    let (jobs, unread) = if compact {
+        let (jobs, unread) = jobs.overview_with_unread()?;
+        (jobs, Some(unread))
+    } else {
+        (jobs.overview()?, None)
+    };
+    let (local, worker) = briefing::runtime_status(room, &agents);
+    let Value::Object(status) = json!({
+        "workspace": room.workspace(),
+        "installed_agents": installed,
+        "sessions": room.sessions()?,
+        "chairs": RoomPolicy::load(room.path())?.chairs,
+        "profile": crate::profiles::status_json(room),
+        "jobs": jobs,
+        "merge_queue": merge_queue::status(room)
+            .unwrap_or_else(|error| json!({"error": format!("{error:#}")})),
+        "quotas": quotas_json(room, &settings, &quota_agents)?,
+        "local": local.map(|status| json!({
+            "ready": status.ready, "reason": status.reason,
+            "busy": status.busy.is_busy(), "slots_processing": status.busy.slots_processing,
+            "server_online": status.server_online,
+        })),
+        "worker": worker.map(|status| json!({
+            "running": status.running, "queued": status.queued,
+        }))
+    }) else {
+        unreachable!()
+    };
+    permissions
+        .as_object_mut()
+        .expect("agent status is an object")
+        .extend(status);
+    if let Some(unread) = unread {
+        permissions["board_path"] = json!(room.path().join("board.md"));
+        permissions["minutes_path"] = json!(room.path().join("minutes.md"));
+        permissions["unread_jobs"] = json!(unread);
+    } else {
+        permissions["board"] = room.read_board()?.into();
+        permissions["minutes"] = room.recent_minutes(n)?.into();
+    }
+    Ok(permissions)
+}
+
 fn quotas_json(
     room: &Room,
     settings: &Settings,
@@ -1295,7 +1334,7 @@ fn quotas_json(
     Ok(instances::quotas(room.path(), settings, agents)?
         .into_iter()
         .map(|group| {
-            let mut value = quota_json(&group.quota, now);
+            let mut value = view_json::quota_json(&group.quota, now);
             // Shown by the names the user chose; calls accept them as well as the ids.
             for key in ["account", "agent"] {
                 if let Some(id) = value[key].as_str() {
@@ -1313,6 +1352,9 @@ fn quotas_json(
         })
         .collect())
 }
+
+#[cfg(test)]
+mod status_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1494,7 +1536,7 @@ mod tests {
             error: None,
         };
         assert_eq!(
-            quota_json(&quota, now)["windows"][0]["used"],
+            view_json::quota_json(&quota, now)["windows"][0]["used"],
             json!({"kind": "range", "used_percent_low": 80.0, "used_percent_high": 90.0, "estimate": true})
         );
     }
@@ -1516,7 +1558,7 @@ mod tests {
             plan: None,
             error: None,
         };
-        let value = quota_json(&quota, now);
+        let value = view_json::quota_json(&quota, now);
         let window = &value["windows"][0];
         assert_eq!(window["resets_at"], json!(reset));
         assert_eq!(
@@ -1547,7 +1589,7 @@ mod tests {
             error: None,
         };
         assert!(quota.call_warnings(None, None, now).is_empty());
-        let value = quota_json(&quota, now);
+        let value = view_json::quota_json(&quota, now);
         let window = &value["windows"][0];
         assert_eq!(window["age_seconds"], 90);
         assert_eq!(window["stale"], true);
