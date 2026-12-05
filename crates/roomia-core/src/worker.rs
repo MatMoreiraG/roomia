@@ -224,21 +224,54 @@ pub struct Status {
 pub fn status(room: &Room) -> Result<Status> {
     let backlog = room.path().join("backlog");
     let queued = queued(&backlog)?.len();
-    let lock = backlog.join(".worker.lock");
-    let running = if lock.try_exists()? {
-        let file = OpenOptions::new().read(true).write(true).open(&lock)?;
-        match file.try_lock() {
-            Ok(()) => {
-                file.unlock()?;
-                false
-            }
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        false
+    let running = match File::open(backlog.join(".worker.lock")) {
+        Ok(file) => worker_lock_held(&file)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
     };
     Ok(Status { running, queued })
+}
+
+#[cfg(target_os = "linux")]
+fn worker_lock_held(file: &File) -> Result<bool> {
+    use nix::sys::stat::{major, minor};
+    use std::os::unix::fs::MetadataExt;
+
+    if crate::state::ofd_lock_held(file)? {
+        return Ok(true);
+    }
+    // Older workers hold only a BSD flock. Check the kernel's lock table without taking one.
+    let metadata = file.metadata()?;
+    let dev = metadata.dev();
+    let key = format!("{:02x}:{:02x}:{}", major(dev), minor(dev), metadata.ino());
+    let locks = match fs::read_to_string("/proc/locks") {
+        Ok(locks) => locks,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(locks.lines().any(|line| {
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        fields.next() == Some("FLOCK") && fields.nth(3) == Some(key.as_str())
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn worker_lock_held(file: &File) -> Result<bool> {
+    match file.try_lock_shared() {
+        Ok(()) => {
+            file.unlock()?;
+            Ok(false)
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Why a queued task is waiting, for example for the local machine to be plugged in.
@@ -371,8 +404,7 @@ fn run_capped(
         .create(true)
         .truncate(false)
         .open(backlog.join(".worker.lock"))?;
-    lock.try_lock()
-        .context("could not acquire room worker lock")?;
+    let _worker_lock = lock_worker(lock)?;
     if !trust::is_trusted(room)? {
         eprintln!("{}; ignoring backlog.verify", trust::notice(room));
     }
@@ -430,9 +462,46 @@ fn run_capped(
             thread::sleep(sleep.min(Duration::from_millis(200)));
         }
     }
-    // A concurrent fork can briefly retain a copy of the lock descriptor.
-    lock.unlock()?;
     Ok(())
+}
+
+struct WorkerLock(File);
+
+impl Drop for WorkerLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the file description. Clear the status lock
+        // before releasing the flock that allows the next worker to start.
+        #[cfg(target_os = "linux")]
+        {
+            use nix::{
+                fcntl::{FcntlArg, fcntl},
+                libc,
+            };
+
+            let mut request = crate::state::exclusive_lock_request();
+            request.l_type = libc::F_UNLCK as _;
+            let _ = fcntl(&self.0, FcntlArg::F_OFD_SETLK(&request));
+        }
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock_worker(file: File) -> Result<WorkerLock> {
+    file.try_lock()
+        .context("could not acquire room worker lock")?;
+    let lock = WorkerLock(file);
+    #[cfg(target_os = "linux")]
+    {
+        use nix::fcntl::{FcntlArg, fcntl};
+
+        // Keep the flock for mutual exclusion with workers started by older binaries.
+        fcntl(
+            &lock.0,
+            FcntlArg::F_OFD_SETLK(&crate::state::exclusive_lock_request()),
+        )
+        .context("could not acquire room worker status lock")?;
+    }
+    Ok(lock)
 }
 
 fn run_task(
@@ -600,6 +669,30 @@ fn verify(room: &Room, script: &str) -> (bool, String) {
 mod tests {
     use super::*;
     use crate::{adapter::Adapter, quota::Quota};
+
+    #[test]
+    fn worker_status_reads_the_lock_through_a_read_only_descriptor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(".worker.lock");
+        let file = File::create(&path)?;
+        let probe = File::open(&path)?;
+        assert!(!worker_lock_held(&probe)?);
+        // A duplicate keeps the same open file description alive, like a child before exec.
+        let inherited = file.try_clone()?;
+        let worker = lock_worker(file)?;
+        assert!(worker_lock_held(&probe)?);
+        assert!(matches!(
+            File::open(&path)?.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(worker);
+        assert!(!worker_lock_held(&probe)?);
+        let next_worker = lock_worker(OpenOptions::new().write(true).open(&path)?)?;
+        assert!(worker_lock_held(&probe)?);
+        drop(inherited);
+        drop(next_worker);
+        Ok(())
+    }
 
     struct Fake;
 

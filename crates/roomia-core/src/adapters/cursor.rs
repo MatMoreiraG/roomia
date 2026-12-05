@@ -340,11 +340,19 @@ pub fn logged_in(home: &Path) -> bool {
     })
 }
 
-fn logged_in_with(path: &Path, now: DateTime<Utc>, check: impl FnOnce() -> bool) -> bool {
-    if let Some(status) = fs::read(path)
+/// The last known login status, regardless of the refresh interval.
+pub fn logged_in_cached(home: &Path) -> Option<bool> {
+    read_status(&cache_dir(home).join(STATUS_FILE)).map(|status| status.logged_in)
+}
+
+fn read_status(path: &Path) -> Option<Status> {
+    fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Status>(&bytes).ok())
-    {
+}
+
+fn logged_in_with(path: &Path, now: DateTime<Utc>, check: impl FnOnce() -> bool) -> bool {
+    if let Some(status) = read_status(path) {
         let ttl = if status.logged_in {
             LOGGED_IN_TTL
         } else {

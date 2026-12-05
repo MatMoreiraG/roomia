@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::{
     accounts::{self, Account},
@@ -18,6 +18,7 @@ use crate::{
     quota::{self, Budgets, Quota},
     room::Room,
     route::{Settings, resolve_config_dir},
+    view::Mode,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -237,7 +238,23 @@ impl Instance {
     /// Whether every command the agent runs is found from `workspace` (see [`Self::commands`])
     /// and, for Cursor and Devin, the CLI is logged in.
     pub fn installed_in(&self, workspace: &Path) -> bool {
-        self.commands_found(workspace) && !self.logged_out(workspace)
+        self.installed_in_mode(workspace, Mode::Refresh)
+    }
+
+    pub fn installed_in_mode(&self, workspace: &Path, mode: Mode) -> bool {
+        if !self.commands_found(workspace) {
+            return false;
+        }
+        match (mode, self.adapter) {
+            (Mode::Refresh, _) => !self.logged_out(workspace),
+            (Mode::ReadOnly, Agent::Cursor) => {
+                cursor::logged_in_cached(&Config::default().home).unwrap_or(true)
+            }
+            (Mode::ReadOnly, Agent::Devin) => {
+                devin::logged_in_cached(&Config::default().home).unwrap_or(true)
+            }
+            (Mode::ReadOnly, _) => true,
+        }
     }
 
     fn commands_found(&self, workspace: &Path) -> bool {
@@ -281,20 +298,48 @@ impl Instance {
     }
 
     pub fn quota(&self, path: &Path, settings: &Settings, budgets: &Budgets) -> Quota {
+        self.quota_in(path, settings, budgets, Mode::Refresh)
+    }
+
+    pub fn quota_in(
+        &self,
+        path: &Path,
+        settings: &Settings,
+        budgets: &Budgets,
+        mode: Mode,
+    ) -> Quota {
+        self.quota_at(path, settings, budgets, mode, Utc::now())
+    }
+
+    pub(crate) fn quota_at(
+        &self,
+        path: &Path,
+        settings: &Settings,
+        budgets: &Budgets,
+        mode: Mode,
+        now: DateTime<Utc>,
+    ) -> Quota {
         let mut config = Config::default();
         self.configure(&mut config);
-        let now = Utc::now();
         let mut quota = match self.adapter {
             Agent::Codex => quota::read_codex_account(&config.home, self.dir.as_deref(), now),
             Agent::Claude => {
                 quota::read_claude_account(&config.home, path, self.dir.as_deref(), now)
             }
             Agent::Agy => quota::read_agy(&config.home, path, now),
-            Agent::Copilot => quota::copilot::read(settings.copilot(), &config.home, now),
+            Agent::Copilot => match mode {
+                Mode::ReadOnly => {
+                    quota::copilot::read_cached(settings.copilot(), &config.home, now)
+                }
+                Mode::Refresh => quota::copilot::read(settings.copilot(), &config.home, now),
+            },
             Agent::Cursor => cursor::quota(),
             Agent::Devin => devin::quota(),
             Agent::Local => crate::adapters::local::quota(),
-            Agent::Opencode => quota::read_opencode(&config, now),
+            Agent::Opencode => match mode {
+                Mode::ReadOnly => quota::read_opencode_cached(&config, now),
+                Mode::Refresh => quota::read_opencode(&config, now),
+            },
         };
         quota.agent = self.account_name().to_owned();
         quota.with_limits(settings.account_limits(

@@ -26,7 +26,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::{
     call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
@@ -192,8 +194,31 @@ impl MergeOutcome {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MergeQueueView {
+    pub length: usize,
+    pub testing: Option<QueueHead>,
+    pub parked: Vec<ParkedMerge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct QueueHead {
+    pub id: String,
+    pub room: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ParkedMerge {
+    pub id: String,
+    pub reason: Value,
+}
+
 /// Reports the workspace queue and the parked merges recorded in this room.
 pub fn status(room: &Room) -> Result<Value> {
+    Ok(serde_json::to_value(snapshot(room)?)?)
+}
+
+pub fn snapshot(room: &Room) -> Result<MergeQueueView> {
     let directory = state::base_path()?.join("workspaces");
     let queue = Queue::at(room, &directory)?;
     let mut length = 0;
@@ -202,11 +227,18 @@ pub fn status(room: &Room) -> Result<Value> {
         if let Some(entry) = read_entry(&path)? {
             length += 1;
             if entry.state == EntryState::Testing && valid_id(&entry.id) && holder_alive(&entry) {
-                testing = Some(json!({"id": entry.id, "room": entry.room}));
+                testing = Some(QueueHead {
+                    id: entry.id,
+                    room: entry.room,
+                });
             }
         }
     }
-    Ok(json!({"length": length, "testing": testing, "parked": Jobs::new(room).parked_merges()?}))
+    Ok(MergeQueueView {
+        length,
+        testing,
+        parked: Jobs::new(room).parked_merges()?,
+    })
 }
 
 /// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on
