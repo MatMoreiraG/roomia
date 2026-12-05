@@ -5,15 +5,12 @@ use std::{env, path::PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
-    action_cost,
-    adapters::local::LocalStatus,
-    burn, instances,
+    action_cost, burn, instances,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::{CostEntry, Room},
     route::Settings,
     view::{self, Mode},
-    worker,
 };
 
 use roomia_core::names::Names;
@@ -75,7 +72,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
     let (local_status, worker_status) = if leader_only {
         (None, None)
     } else {
-        runtime_status(room, &instances)
+        view::runtime(room, &instances, Mode::Refresh)
     };
     let home = env::var_os("HOME").map(PathBuf::from);
     let history = home
@@ -199,13 +196,6 @@ pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
     let rules = Rules::load(home.as_deref(), room.path());
     let setup = setup(room, client, &rules, true)?;
     Ok((posture::assess(&setup, &rules, Utc::now()), rules))
-}
-
-pub(crate) fn runtime_status(
-    room: &Room,
-    agents: &[instances::Instance],
-) -> (Option<LocalStatus>, Option<worker::Status>) {
-    view::runtime(room, agents, Mode::Refresh)
 }
 
 /// The posture and the briefing text for the leader of `room`.

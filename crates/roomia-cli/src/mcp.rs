@@ -30,7 +30,7 @@ use roomia_core::{
     route::{Settings, Tier},
     statusline::Config as StatuslineConfig,
     trust,
-    view::{Mode as ViewMode, Options as ViewOptions, RoomView, json as view_json},
+    view::{AccountQuota, Mode as ViewMode, Options as ViewOptions, RoomView, json as view_json},
     worker,
 };
 use serde_json::{Value, json};
@@ -1157,7 +1157,13 @@ fn call_tool(
                 .unwrap_or(false);
             let refreshed =
                 refresh.then(|| refresh_accounts(room.path(), &settings, &agents, name.is_some()));
-            let mut reply = json!({"quotas": quotas_json(room, &settings, &agents)?});
+            let now = Utc::now();
+            let names = Names::load();
+            let quotas: Vec<_> = instances::quotas(room.path(), &settings, &agents)?
+                .into_iter()
+                .map(|group| AccountQuota::with_names(group, &names))
+                .collect();
+            let mut reply = json!({"quotas": view_json::quotas_json(&quotas, now)});
             if let Some(lines) = refreshed {
                 reply["refresh"] = json!(lines);
             }
@@ -1267,90 +1273,6 @@ fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
         permissions["minutes"] = room.recent_minutes(n)?.into();
     }
     Ok(permissions)
-}
-
-#[cfg(test)]
-fn legacy_room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
-    let mut permissions = agent_roles(room)?;
-    let settings = Settings::load(room.path())?;
-    let agents = instances::all(room, &settings)?;
-    let quota_agents = instances::quota_instances(room.path(), &settings, None)?;
-    let installed: Vec<_> = agents
-        .iter()
-        .filter(|agent| agent.installed(room))
-        .map(instances::Instance::name)
-        .collect();
-    let jobs = Jobs::new(room);
-    let (jobs, unread) = if compact {
-        let (jobs, unread) = jobs.overview_with_unread()?;
-        (jobs, Some(unread))
-    } else {
-        (jobs.overview()?, None)
-    };
-    let (local, worker) = briefing::runtime_status(room, &agents);
-    let Value::Object(status) = json!({
-        "workspace": room.workspace(),
-        "installed_agents": installed,
-        "sessions": room.sessions()?,
-        "chairs": RoomPolicy::load(room.path())?.chairs,
-        "profile": crate::profiles::status_json(room),
-        "jobs": jobs,
-        "merge_queue": merge_queue::status(room)
-            .unwrap_or_else(|error| json!({"error": format!("{error:#}")})),
-        "quotas": quotas_json(room, &settings, &quota_agents)?,
-        "local": local.map(|status| json!({
-            "ready": status.ready, "reason": status.reason,
-            "busy": status.busy.is_busy(), "slots_processing": status.busy.slots_processing,
-            "server_online": status.server_online,
-        })),
-        "worker": worker.map(|status| json!({
-            "running": status.running, "queued": status.queued,
-        }))
-    }) else {
-        unreachable!()
-    };
-    permissions
-        .as_object_mut()
-        .expect("agent status is an object")
-        .extend(status);
-    if let Some(unread) = unread {
-        permissions["board_path"] = json!(room.path().join("board.md"));
-        permissions["minutes_path"] = json!(room.path().join("minutes.md"));
-        permissions["unread_jobs"] = json!(unread);
-    } else {
-        permissions["board"] = room.read_board()?.into();
-        permissions["minutes"] = room.recent_minutes(n)?.into();
-    }
-    Ok(permissions)
-}
-
-fn quotas_json(
-    room: &Room,
-    settings: &Settings,
-    agents: &[instances::Instance],
-) -> Result<Vec<Value>> {
-    let now = Utc::now();
-    let names = Names::load();
-    Ok(instances::quotas(room.path(), settings, agents)?
-        .into_iter()
-        .map(|group| {
-            let mut value = view_json::quota_json(&group.quota, now);
-            // Shown by the names the user chose; calls accept them as well as the ids.
-            for key in ["account", "agent"] {
-                if let Some(id) = value[key].as_str() {
-                    value[key] = names.show(id).into();
-                }
-            }
-            value["agents"] = json!(
-                group
-                    .agents
-                    .iter()
-                    .map(|agent| names.show(agent))
-                    .collect::<Vec<_>>()
-            );
-            value
-        })
-        .collect())
 }
 
 #[cfg(test)]

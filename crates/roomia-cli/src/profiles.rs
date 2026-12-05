@@ -101,40 +101,19 @@ pub fn ensure_room_valid(room: &Room) -> Result<()> {
     Ok(())
 }
 
-/// The room's difference from its profile, with the file kept current (or, not `strict`, kept
-/// current when the room can be written); `None` without a profile.
-fn difference(room: &Room, strict: bool) -> Result<Option<(Profile, custom::Difference)>> {
+/// The room's difference from its profile, with the file kept current.
+fn difference(room: &Room) -> Result<Option<(Profile, custom::Difference)>> {
     let Some(profile) = leader::room_profile_of(room.path())? else {
         return Ok(None);
     };
     let difference = custom::compare(room.path(), &profile, account_dir)?;
-    let recorded = custom::record(room.path(), &difference);
-    if strict {
-        recorded?;
-    }
+    custom::record(room.path(), &difference)?;
     Ok(Some((profile, difference)))
-}
-
-/// The room's profile for `room_status`: its label, what differs and what the leader may change.
-#[cfg(test)]
-pub fn status_json(room: &Room) -> serde_json::Value {
-    match difference(room, false) {
-        Ok(None) => serde_json::Value::Null,
-        Ok(Some((profile, difference))) => serde_json::json!({
-            "name": profile.name,
-            "label": difference.label(),
-            "custom": difference.is_custom(),
-            "differs": difference.custom.iter().map(custom::Setting::name).collect::<Vec<_>>(),
-            "leader_may_change": profile.leader_may_change,
-            "changed_by_leader": difference.leader.iter().map(custom::Setting::name).collect::<Vec<_>>(),
-        }),
-        Err(error) => serde_json::json!({"error": format!("{error:#}")}),
-    }
 }
 
 /// `roomia profile diff`: the room's label, then each setting that differs from the profile.
 pub fn diff(room: &Room) -> Result<()> {
-    let Some((profile, difference)) = difference(room, true)? else {
+    let Some((profile, difference)) = difference(room)? else {
         println!("this room has no profile: room.toml has no [profile] name");
         return Ok(());
     };
