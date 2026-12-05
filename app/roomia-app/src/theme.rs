@@ -155,6 +155,7 @@ pub struct Theme {
     pub opacity: Opacity,
     pub transparency: Transparency,
     pub motion: Motion,
+    pub terminal: TerminalTheme,
     /// Hue of each agent program (`claude`, `codex`...), used for dots, cards and chairs.
     /// Programs not listed use `neutral`.
     pub tints: BTreeMap<String, Color>,
@@ -312,6 +313,91 @@ pub struct Motion {
     pub sidebar_ms: u64,
 }
 
+/// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
+/// `selection`, which is laid over `background`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TerminalTheme {
+    pub background: Color,
+    pub foreground: Color,
+    pub cursor: Color,
+    pub selection: Color,
+    /// The 16 ANSI colours: black, red, green, yellow, blue, magenta, cyan, white, then the
+    /// bright ones in the same order.
+    pub ansi: [Color; 16],
+    /// Monospace families, the first installed one wins. Nerd Fonts and CJK fonts installed on
+    /// the system are added as fallbacks for icons and wide characters.
+    pub font: Vec<String>,
+    pub font_size: f32,
+    /// Line height as a multiple of `font_size`.
+    pub line_height: f32,
+}
+
+impl Default for TerminalTheme {
+    /// V5's pane colours, with ANSI colours drawn from the theme's own hues.
+    fn default() -> Self {
+        let c = Colors::default();
+        Self {
+            background: Color::rgb(0x161719),
+            foreground: c.text,
+            cursor: c.accent_2,
+            // 115/255 survives the two hex digits of the file form exactly.
+            selection: c.accent.alpha(115.0 / 255.0),
+            ansi: [
+                Color::rgb(0x2a2b30),
+                c.bad,
+                c.good,
+                c.warn,
+                c.accent_2,
+                Color::rgb(0xb88cc4),
+                Color::rgb(0x5cb2a6),
+                Color::rgb(0xd6d6d3),
+                Color::rgb(0x6b6e75),
+                Color::rgb(0xf29a78),
+                Color::rgb(0x66d98c),
+                Color::rgb(0xedc073),
+                c.accent_3,
+                Color::rgb(0xcfa8dc),
+                Color::rgb(0x85cfc4),
+                Color::rgb(0xffffff),
+            ],
+            font: [
+                "JetBrainsMonoNL Nerd Font Mono",
+                "JetBrainsMono Nerd Font Mono",
+                "JetBrains Mono",
+                "Cascadia Mono",
+                "Noto Sans Mono",
+                "DejaVu Sans Mono",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            font_size: 14.0,
+            line_height: 1.3,
+        }
+    }
+}
+
+impl Color {
+    /// `0xRRGGBB` with alpha ignored.
+    pub fn rgb_u32(self) -> u32 {
+        u32::from_be_bytes([0, self.r, self.g, self.b])
+    }
+
+    /// `0xRRGGBB` of this colour laid over an opaque `base`.
+    pub fn over(self, base: Color) -> u32 {
+        let mix = |top: u8, bottom: u8| {
+            (f32::from(top) * self.a + f32::from(bottom) * (1.0 - self.a)).round() as u8
+        };
+        u32::from_be_bytes([
+            0,
+            mix(self.r, base.r),
+            mix(self.g, base.g),
+            mix(self.b, base.b),
+        ])
+    }
+}
+
 impl Default for Theme {
     /// The V5 mockup's values.
     fn default() -> Self {
@@ -326,6 +412,7 @@ impl Default for Theme {
             opacity: Opacity::default(),
             transparency: Transparency::default(),
             motion: Motion::default(),
+            terminal: TerminalTheme::default(),
             tints: [
                 ("claude", tint(108, 152, 112)),
                 ("codex", tint(92, 158, 150)),
@@ -557,6 +644,16 @@ impl Theme {
         if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
             return Err("fonts.ui and fonts.mono need at least one family".into());
         }
+        let term = &self.terminal;
+        if term.font.is_empty() {
+            return Err("terminal.font needs at least one family".into());
+        }
+        if !(term.font_size.is_finite() && (4.0..=72.0).contains(&term.font_size)) {
+            return Err("terminal.font_size must be between 4 and 72".into());
+        }
+        if !(term.line_height.is_finite() && (0.8..=3.0).contains(&term.line_height)) {
+            return Err("terminal.line_height must be between 0.8 and 3".into());
+        }
         Ok(())
     }
 
@@ -679,6 +776,7 @@ mod tests {
         assert_eq!(back.sizes, theme.sizes);
         assert_eq!(back.fonts, theme.fonts);
         assert_eq!(back.tints.len(), theme.tints.len());
+        assert_eq!(back.terminal, theme.terminal);
         assert!(!back.transparency.enabled);
     }
 
@@ -705,6 +803,24 @@ mod tests {
         assert!(Theme::parse("[transparency]\nopacity = 1.5\n").is_err());
         assert!(Theme::parse("[sizes]\ntext = 0\n").is_err());
         assert!(Theme::parse("[fonts]\nui = []\n").is_err());
+    }
+
+    #[test]
+    fn terminal_colours_and_checks() {
+        let theme = Theme::parse(
+            "[terminal]\nbackground = \"#000000\"\nselection = \"rgba(255, 255, 255, 0.5)\"\nfont_size = 16\n",
+        )
+        .unwrap();
+        let term = &theme.terminal;
+        assert_eq!(term.background.rgb_u32(), 0x000000);
+        assert_eq!(term.selection.over(term.background), 0x808080);
+        assert_eq!(term.font_size, 16.0);
+        assert_eq!(term.ansi, TerminalTheme::default().ansi);
+        assert_eq!(Color::rgba(0x102030, 0.2).rgb_u32(), 0x102030);
+        assert!(Theme::parse("[terminal]\nfont = []\n").is_err());
+        assert!(Theme::parse("[terminal]\nfont_size = 0\n").is_err());
+        assert!(Theme::parse("[terminal]\nline_height = 9\n").is_err());
+        assert!(Theme::parse("[terminal]\nansi = [\"#000000\"]\n").is_err());
     }
 
     #[test]

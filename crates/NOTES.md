@@ -397,7 +397,12 @@ Shared calls use snapshots at call boundaries. Roomia credits net changes observ
 old entries and lists missing rooms with `exists: false`. The room view projects stale
 jobs in memory, reads cached quota and caps progress reads at 64 KiB per running job.
 The command leaves files untouched, starts no processes and opens no sockets.
+In `Mode::ReadOnly`, an account or instance that cannot be resolved (for example, its
+`config_dir` is gone) is left out of `installed_agents` and `quotas` and listed in
+`account_issues` with the reason; the rest of the room still reads. `Mode::Refresh` still fails
+on it, so `account_issues` is always empty there.
 MCP `room_status` uses `Mode::Refresh` to persist stale job changes and run live probes.
+`accounts::LEAD_SERVICES` lists the CLIs `roomia lead` can start (`lead::LEADERS` in the CLI).
 
 `view::watch_paths` and `view::index_watch_paths` list files, directories and paths to
 poll. Watch directories without recursion and watch parents for atomic replacements.

@@ -10,6 +10,7 @@ crates. GPUI is pinned in `app/Cargo.toml` to the spike's commit `48293a7`.
 | --- | --- | --- |
 | `program` | no | `Program` (shell, `sh -c` line, exec), `SpawnOptions`, environment scrub |
 | `pty` | no | `Session`: PTY, reader and writer threads, debounced resize, exit, title, bell |
+| `reap` | no | end a session's whole process tree: `SIGHUP`, grace, `SIGKILL` (Linux `/proc`) |
 | `emulator` | no | parse under the grid lock, answer queries, collect OSC 52/title/bell |
 | `grid` | no | `snapshot`: copy only changed rows under the lock; `screen_text` |
 | `input` | no | paste, wheel (reports, alt-screen arrows, scroll), focus reports, drag autoscroll |
@@ -34,6 +35,18 @@ crates. GPUI is pinned in `app/Cargo.toml` to the spike's commit `48293a7`.
 - A std `Mutex` is used. If profiling shows the UI waiting on a reader that keeps the lock
   under a flood, the next step is Alacritty's `FairMutex` (lease and unfair lock), or a smaller
   read chunk.
+
+## Host API added for the app (step 2)
+
+- `Session::pid()`: the session leader's process id.
+- `reap::tree(&[pid])` and `reap::end(&[pid], grace)`: every process in the PTY's session plus
+  every descendant of its leader (one that started its own session included). `end` sends
+  `SIGHUP`, waits up to `grace`, lists the session again and sends `SIGKILL` to what is left.
+  Never this process. Without `/proc` (not Linux) only the leader is known.
+- `TerminalView::set_config(config, cx)`: new font, cell size or palette while the program runs.
+  Rows are shaped again; query replies use the new colours and cell size (the answers are shared
+  with the reader thread through a mutex and copied once per read chunk).
+- `CellMetrics::measure(font, size, line_height, cx)`: cell width from the font's `m` advance.
 
 ## Phase 1 list: status
 
@@ -66,8 +79,8 @@ Left for a follow-up:
 - Mouse reporting: clicks, drags and motion (modes 1000/1002/1003, SGR and X10). Only the wheel
   is reported today.
 - IME preedit: an input handler for composition (keys arrive as `key_char` only today).
-- Also open: cell metrics come from config (9 × 18 px at 15 px), not measured from the font;
-  the scrollbar cannot be dragged; latency instrumentation and the cat benchmark stayed in the
+- Also open: the default config's cell metrics are fixed (9 × 18 px at 15 px; hosts can use
+  `CellMetrics::measure`); the scrollbar cannot be dragged; latency instrumentation and the cat benchmark stayed in the
   spike.
 
 ## Tests
@@ -77,7 +90,8 @@ Left for a follow-up:
   font names, environment scrub.
 - `tests/pty.rs`, headless on a real PTY: `printf` into the grid, then a debounced resize checked
   on the grid and on the PTY (`stty size`); replies reaching the program; the session-leader
-  shell and foreground tty; environment; exit code and Ctrl+C; title and bell; echo round trip.
+  shell and foreground tty; environment; exit code and Ctrl+C; title and bell; echo round trip; ending a session's whole tree (a child
+  that ignores `SIGHUP`, one in its own session, the shell) with nothing left running.
   `roomia_user_terminal_probe` is ignored: it needs `TTY_PROBE` and a user shell.
 
 ```sh

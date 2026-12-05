@@ -22,6 +22,11 @@ pub struct RoomDetails {
     pub chairs: Vec<Chair>,
     /// Jobs that are not finished: seated, queued, handed off or waiting to merge.
     pub jobs: Vec<JobLine>,
+    /// Accounts core could not read (for example a config folder that is gone), with the reason.
+    /// The rest of the room is still shown.
+    pub account_issues: Vec<(String, String)>,
+    /// Accounts the Start control offers (`leader::lead_choices`); filled by `read::room`.
+    pub lead_choices: Vec<super::leader::StartChoice>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -111,7 +116,7 @@ impl RoomDetails {
             },
             (None, None) => Leader::None,
         };
-        Self::new(
+        let mut details = Self::new(
             view.room.clone(),
             view.project.clone(),
             view.workspace.clone(),
@@ -121,7 +126,13 @@ impl RoomDetails {
             view.chairs.total,
             &view.jobs,
             now,
-        )
+        );
+        details.account_issues = view
+            .account_issues
+            .iter()
+            .map(|issue| (issue.account.clone(), issue.error.clone()))
+            .collect();
+        details
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -198,6 +209,8 @@ impl RoomDetails {
             chairs_busy,
             chairs,
             jobs,
+            account_issues: Vec::new(),
+            lead_choices: Vec::new(),
         }
     }
 }

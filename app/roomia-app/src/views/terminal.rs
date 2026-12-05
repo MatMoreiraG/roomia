@@ -1,0 +1,590 @@
+//! The leader terminals: one `roomia-term` view per room whose leader the user started here.
+//!
+//! A terminal lives as long as the app, whichever room is selected: switching rooms only stops
+//! drawing it, its program keeps running and its grid keeps filling. Closing the window with a
+//! running leader asks first, then ends every process the leaders started (`state::leader`).
+
+use std::{path::Path, time::Duration};
+
+use gpui::{
+    AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
+    SharedString, Styled, Subscription, Window, div, prelude::*, px,
+};
+use roomia_term::{
+    Exit,
+    element::{CellMetrics, TerminalConfig, TerminalEvent, TerminalView, terminal_font},
+    palette::Palette,
+};
+
+use super::{
+    RoomiaApp,
+    widgets::{button, hsla, tint_dot},
+};
+use crate::{
+    state::{
+        leader::{self, Launch, StartChoice},
+        room::{Leader, RoomDetails},
+    },
+    theme::{Color, Theme},
+};
+
+/// How long the quit fallback waits for leaders before it kills them.
+const QUIT_GRACE: Duration = Duration::from_millis(500);
+
+/// A room's leader terminal.
+pub struct LeaderPane {
+    pub view: Entity<TerminalView>,
+    pub launch: Launch,
+    /// The process id of the shell that runs `roomia lead` (the session leader on the PTY).
+    pub pid: Option<u32>,
+    /// The program behind the account, for its hue.
+    pub program: String,
+    /// Set once the program exited and its PTY closed.
+    pub exit: Option<Exit>,
+    _events: Subscription,
+}
+
+impl LeaderPane {
+    pub fn live(&self) -> bool {
+        self.exit.is_none()
+    }
+}
+
+/// The close request's state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closing {
+    Open,
+    /// The window was asked to close while leaders run; the user is asked to confirm.
+    Asking,
+    /// The user confirmed; the leaders are being ended.
+    Ending,
+}
+
+/// The terminal's palette from the theme.
+pub fn palette(theme: &Theme) -> Palette {
+    let t = &theme.terminal;
+    Palette {
+        foreground: t.foreground.rgb_u32(),
+        background: t.background.rgb_u32(),
+        cursor: Some(t.cursor.rgb_u32()),
+        selection: t.selection.over(t.background),
+        ansi: t.ansi.map(Color::rgb_u32),
+    }
+}
+
+/// The terminal's font, cell size and colours from the theme.
+pub fn terminal_config(theme: &Theme, cx: &App) -> TerminalConfig {
+    let t = &theme.terminal;
+    let installed: Vec<String> = cx
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let family = t
+        .font
+        .iter()
+        .find(|family| installed.contains(&family.to_lowercase()))
+        .unwrap_or(&t.font[0]);
+    let font = terminal_font(family, cx);
+    TerminalConfig {
+        metrics: CellMetrics::measure(&font, t.font_size, t.line_height, cx),
+        font,
+        palette: palette(theme),
+    }
+}
+
+/// How an exit reads in the pane.
+pub fn exit_text(exit: &Exit) -> String {
+    match exit {
+        Exit::Code(0) => "exited".to_owned(),
+        Exit::Code(code) => format!("exited with code {code}"),
+        Exit::Signal(signal) => format!("ended by {signal}"),
+    }
+}
+
+impl RoomiaApp {
+    /// Process ids of the leaders still running.
+    pub(super) fn live_leaders(&self) -> Vec<u32> {
+        self.leaders
+            .values()
+            .filter(|pane| pane.live())
+            .filter_map(|pane| pane.pid)
+            .collect()
+    }
+
+    pub(super) fn live_count(&self) -> usize {
+        self.leaders.values().filter(|pane| pane.live()).count()
+    }
+
+    /// Start `choice` as the leader of the room `details` describes. Runs only from a click.
+    pub(super) fn start_leader(
+        &mut self,
+        details: &RoomDetails,
+        choice: &StartChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let roomia = match &self.roomia {
+            Ok(path) => path.clone(),
+            Err(error) => {
+                self.start_error = Some((details.room.clone(), error.clone()));
+                cx.notify();
+                return;
+            }
+        };
+        let launch = Launch {
+            roomia,
+            room: details.room.clone(),
+            workspace: details.workspace.clone(),
+            account: choice.account.clone(),
+        };
+        self.launch(launch, choice.program.clone(), window, cx);
+    }
+
+    /// Start an exited leader again with the same account and folders. Runs only from a click.
+    pub(super) fn restart_leader(
+        &mut self,
+        room: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(pane) = self.leaders.get(room).filter(|pane| !pane.live()) {
+            let (launch, program) = (pane.launch.clone(), pane.program.clone());
+            self.launch(launch, program, window, cx);
+        }
+    }
+
+    fn launch(
+        &mut self,
+        launch: Launch,
+        program: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let room = launch.room.clone();
+        self.start_error = None;
+        let config = terminal_config(&self.theme, cx);
+        let (session, updates) = match launch.spawn(config.answers()) {
+            Ok(started) => started,
+            Err(error) => {
+                self.start_error = Some((room, format!("Could not start the leader: {error}")));
+                cx.notify();
+                return;
+            }
+        };
+        let pid = session.pid();
+        let view = cx.new(|cx| TerminalView::new(session, updates, config, cx));
+        let key = room.clone();
+        let events = cx.subscribe(&view, move |this, _, event: &TerminalEvent, cx| {
+            if let TerminalEvent::Exited(exit) = event
+                && let Some(pane) = this.leaders.get_mut(&key)
+            {
+                pane.exit = Some(exit.clone());
+                cx.notify();
+            }
+        });
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        // A restart replaces the exited pane; dropping it reaps its program.
+        self.leaders.insert(
+            room,
+            LeaderPane {
+                view,
+                launch,
+                pid,
+                program,
+                exit: None,
+                _events: events,
+            },
+        );
+        cx.notify();
+    }
+
+    /// Drop an exited leader's pane, so the room shows its Start control again.
+    pub(super) fn close_leader(&mut self, room: &Path, cx: &mut Context<Self>) {
+        if self.leaders.get(room).is_some_and(|pane| !pane.live()) {
+            self.leaders.remove(room);
+            cx.notify();
+        }
+    }
+
+    /// Apply a theme change to every terminal.
+    pub(super) fn retheme_terminals(&mut self, cx: &mut Context<Self>) {
+        if self.leaders.is_empty() {
+            return;
+        }
+        let config = terminal_config(&self.theme, cx);
+        for pane in self.leaders.values() {
+            let config = config.clone();
+            pane.view.update(cx, |view, cx| view.set_config(config, cx));
+        }
+    }
+
+    /// The window asks whether it may close. With running leaders, ask the user first.
+    pub fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.closing {
+            Closing::Ending => false,
+            _ if self.live_count() == 0 => true,
+            _ => {
+                self.closing = Closing::Asking;
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// The user confirmed: end every leader's processes off the UI thread, then close.
+    pub(super) fn end_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = Closing::Ending;
+        cx.notify();
+        let leaders = self.live_leaders();
+        cx.spawn_in(window, async move |this, cx| {
+            let left = cx
+                .background_executor()
+                .spawn(async move { leader::end_all(&leaders) })
+                .await;
+            if !left.is_empty() {
+                eprintln!("leader processes still running after the close: {left:?}");
+            }
+            let _ = this.update_in(cx, |this, window, _| {
+                this.leaders.clear();
+                window.remove_window();
+            });
+        })
+        .detach();
+    }
+
+    /// Last resort when the app quits another way (`--exit-after-ms`, a platform quit): end the
+    /// leaders that still run, with a short grace.
+    pub(super) fn end_leaders_now(&mut self) {
+        let leaders = self.live_leaders();
+        if !leaders.is_empty() {
+            let left = roomia_term::reap::end(&leaders, QUIT_GRACE);
+            if !left.is_empty() {
+                eprintln!("leader processes still running at quit: {left:?}");
+            }
+        }
+        self.leaders.clear();
+    }
+
+    /// The pane body for a room with a terminal: the terminal, and an exit bar once it ended.
+    pub(super) fn terminal_body(&self, room: &Path, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pane = self.leaders.get(room)?;
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let restart_error = self
+            .start_error
+            .as_ref()
+            .filter(|(failed, _)| failed == room)
+            .map(|(_, error)| error.clone());
+        let exit_bar = pane.exit.as_ref().map(|exit| {
+            let restart_room = room.to_owned();
+            let close_room = room.to_owned();
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(s.pad_small))
+                .px(px(s.pad))
+                .py(px(s.small))
+                .border_t_1()
+                .border_color(hsla(c.line))
+                .bg(hsla(c.card_base))
+                .text_size(px(s.text_label))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_color(hsla(if matches!(exit, Exit::Code(0)) {
+                            c.muted
+                        } else {
+                            c.bad
+                        }))
+                        .child(format!(
+                            "Leader {} ({}).",
+                            exit_text(exit),
+                            pane.launch.account
+                        ))
+                        .when_some(restart_error.clone(), |el, error| {
+                            el.child(div().text_color(hsla(c.bad)).child(error))
+                        }),
+                )
+                .child(
+                    button(theme, "leader-restart", "Start again", true).on_click(cx.listener(
+                        move |this, _, window, cx| this.restart_leader(&restart_room, window, cx),
+                    )),
+                )
+                .child(button(theme, "leader-close", "Close", false).on_click(
+                    cx.listener(move |this, _, _, cx| this.close_leader(&close_room, cx)),
+                ))
+        });
+        Some(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .m(px(s.pad_small))
+                        .rounded(px(theme.radii.row))
+                        .overflow_hidden()
+                        .bg(hsla(theme.terminal.background))
+                        .child(pane.view.clone()),
+                )
+                .children(exit_bar)
+                .into_any_element(),
+        )
+    }
+
+    /// Where the terminal goes for a room without one: the Start control, or why there is none.
+    pub(super) fn start_control(
+        &self,
+        details: &RoomDetails,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let mut body = div()
+            .flex_1()
+            .min_w_0()
+            .m(px(s.pad))
+            .p(px(s.pad))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap(px(s.pad_small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_label))
+            .text_color(hsla(c.muted))
+            .child(
+                div()
+                    .text_size(px(s.text_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child("Leader terminal"),
+            );
+        // Why the room's own leader is not among the choices, when it is not.
+        let leader_note = match &details.leader {
+            Leader::Configured { .. } => None,
+            Leader::None => Some((
+                "No leader is set for this room ([posture] leader in room.toml).".to_owned(),
+                c.faint,
+            )),
+            Leader::Problem(problem) => Some((
+                format!("The room's leader setting cannot be used: {problem}"),
+                c.bad,
+            )),
+        };
+        let choices = &details.lead_choices;
+        if choices.is_empty() {
+            body = body.child(
+                "No account that roomia lead can start was found: no supported CLI is \
+                 installed and no account of one is registered.",
+            );
+        } else {
+            let example = Launch {
+                roomia: "roomia".into(),
+                room: details.room.clone(),
+                workspace: details.workspace.clone(),
+                account: "ACCOUNT".into(),
+            }
+            .display();
+            body = body
+                .child(format!(
+                    "No leader runs in this window for this room. Start runs this in {}:",
+                    self.short(&details.workspace)
+                ))
+                .child(
+                    div()
+                        .font(self.fonts.mono.clone())
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.text))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(example),
+                )
+                .child(div().flex().flex_wrap().gap(px(s.pad_small)).children(
+                    choices.iter().enumerate().map(|(ix, choice)| {
+                        let details = details.clone();
+                        let choice = choice.clone();
+                        let label: SharedString = if choice.configured {
+                            format!("Start {} (room's leader)", choice.account)
+                        } else {
+                            format!("Start {}", choice.account)
+                        }
+                        .into();
+                        button(
+                            &theme,
+                            gpui::ElementId::NamedInteger("start".into(), ix as u64),
+                            label,
+                            choice.configured,
+                        )
+                        .child(tint_dot(&theme, theme.tint(&choice.program), true))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.start_leader(&details, &choice, window, cx)
+                            },
+                        ))
+                    }),
+                ))
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(
+                            "A leader started elsewhere (another terminal) is not shown here; \
+                             check before starting a second one.",
+                        ),
+                );
+        }
+        body = body.when_some(leader_note, |el, (text, color)| {
+            el.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(color))
+                    .child(text),
+            )
+        });
+        let error = self
+            .start_error
+            .as_ref()
+            .filter(|(room, _)| *room == details.room)
+            .map(|(_, error)| error.clone())
+            .or_else(|| self.roomia.as_ref().err().cloned());
+        body.when_some(error, |el, error| {
+            el.child(div().text_color(hsla(c.bad)).child(error))
+        })
+        .into_any_element()
+    }
+
+    /// The close confirmation, drawn over the window.
+    pub(super) fn closing_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.closing == Closing::Open {
+            return None;
+        }
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let mut rooms: Vec<(String, String)> = self
+            .leaders
+            .iter()
+            .filter(|(_, pane)| pane.live())
+            .map(|(room, pane)| (self.room_name(room), pane.launch.account.clone()))
+            .collect();
+        rooms.sort();
+        let count = rooms.len();
+        let ending = self.closing == Closing::Ending;
+        let title = if ending {
+            "Ending the leaders...".to_owned()
+        } else if count == 1 {
+            "A leader is still running".to_owned()
+        } else {
+            format!("{count} leaders are still running")
+        };
+        let card = div()
+            .w(px(s.sidebar_width * 1.8))
+            .p(px(s.pad + s.small))
+            .flex()
+            .flex_col()
+            .gap(px(s.pad_small))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .shadow(vec![
+                gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
+                    .blur_radius(px(theme.card.shadow_blur)),
+            ])
+            .text_size(px(s.text_label))
+            .text_color(hsla(c.muted))
+            .child(
+                div()
+                    .text_size(px(s.text_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child(title),
+            )
+            .child(
+                "Closing the window ends their terminals and every program they started. \
+                 The conversations stay on disk and can be resumed.",
+            )
+            .children(rooms.into_iter().map(|(room, account)| {
+                div()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.text))
+                    .child(format!("{room}: {account}"))
+            }))
+            .when(!ending, |el| {
+                el.child(
+                    div()
+                        .pt(px(s.small))
+                        .flex()
+                        .justify_end()
+                        .gap(px(s.pad_small))
+                        .child(button(theme, "close-cancel", "Cancel", false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.closing = Closing::Open;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            button(theme, "close-confirm", "End them and close", true).on_click(
+                                cx.listener(|this, _, window, cx| this.end_and_close(window, cx)),
+                            ),
+                        ),
+                )
+            });
+        Some(
+            div()
+                .id("closing")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(hsla(c.shadow))
+                // Keep clicks and scrolls from reaching the window under the dialog.
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// The room's name as the sidebar shows it.
+    pub(super) fn room_name(&self, room: &Path) -> String {
+        self.shell
+            .list
+            .position(room)
+            .map(|ix| self.shell.list.rows[ix].name.clone())
+            .unwrap_or_else(|| self.short(room))
+    }
+
+    /// Whether the room has a terminal here, and whether its leader still runs.
+    pub(super) fn leader_state(&self, room: &Path) -> Option<bool> {
+        self.leaders.get(room).map(LeaderPane::live)
+    }
+
+    /// Focus the selected room's terminal, if it has one.
+    pub(super) fn focus_selected_terminal(&self, window: &mut Window, cx: &mut App) {
+        if let Some(pane) = self
+            .shell
+            .selected()
+            .and_then(|room| self.leaders.get(room))
+        {
+            pane.view.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            // Keys must not reach a terminal that is no longer shown.
+            window.blur(cx);
+        }
+    }
+}

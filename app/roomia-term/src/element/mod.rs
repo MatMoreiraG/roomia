@@ -70,6 +70,26 @@ pub struct CellMetrics {
     pub font_size: f32,
 }
 
+impl CellMetrics {
+    /// The cell of `font` at `font_size` pixels: the advance of `m` wide (every glyph of a
+    /// monospace font has it) and `line_height` times the font size tall. Falls back to the
+    /// usual 0.6 em width when the font cannot be measured.
+    pub fn measure(font: &Font, font_size: f32, line_height: f32, cx: &App) -> Self {
+        let text = cx.text_system();
+        let width = text
+            .advance(text.resolve_font(font), px(font_size), 'm')
+            .map(|advance| f32::from(advance.width))
+            .ok()
+            .filter(|width| width.is_finite() && *width > 0.)
+            .unwrap_or(font_size * 0.6);
+        Self {
+            width,
+            height: (font_size * line_height).round().max(1.),
+            font_size,
+        }
+    }
+}
+
 impl Default for CellMetrics {
     fn default() -> Self {
         Self {
@@ -212,6 +232,20 @@ impl TerminalView {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    pub fn config(&self) -> &TerminalConfig {
+        &self.config
+    }
+
+    /// Change the font, cell size or colours while the program runs, for example after a theme
+    /// change. Every row is shaped again; the grid follows a new cell size on the next frame, and
+    /// query replies report the new colours from now on.
+    pub fn set_config(&mut self, config: TerminalConfig, cx: &mut Context<Self>) {
+        self.session.set_answers(config.answers());
+        self.config = config;
+        self.rows.clear();
+        cx.notify();
     }
 
     pub fn title(&self) -> Option<&str> {

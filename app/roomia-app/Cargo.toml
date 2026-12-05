@@ -12,6 +12,7 @@ chrono.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 roomia-core.workspace = true
+roomia-term.workspace = true
 serde.workspace = true
 toml.workspace = true
 

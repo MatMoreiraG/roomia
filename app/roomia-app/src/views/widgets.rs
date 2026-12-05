@@ -306,6 +306,42 @@ pub fn pill(theme: &Theme, text: impl Into<SharedString>, color: Color, backgrou
         .child(text.into())
 }
 
+/// A text button: filled with the accent when `primary`, else outlined.
+pub fn button(
+    theme: &Theme,
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> gpui::Stateful<Div> {
+    use gpui::InteractiveElement;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    div()
+        .id(id)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(s.icon_gap))
+        .h(px(s.button + s.small))
+        .px(px(s.pad))
+        .rounded(px(theme.radii.button))
+        .cursor_pointer()
+        .text_size(px(s.text_label))
+        .font_weight(FontWeight::MEDIUM)
+        .when(primary, |el| {
+            el.bg(hsla(c.accent))
+                .text_color(hsla(c.text))
+                .hover(|style| style.bg(hsla(c.accent_2)))
+        })
+        .when(!primary, |el| {
+            el.border_1()
+                .border_color(hsla(c.line))
+                .text_color(hsla(c.text))
+                .hover(|style| style.bg(hsla(c.hover)))
+        })
+        .child(label.into())
+}
+
 /// Faint text for an empty or not yet wired area.
 pub fn note(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()

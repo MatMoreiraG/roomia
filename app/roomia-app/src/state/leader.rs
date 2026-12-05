@@ -1,0 +1,328 @@
+//! Starting a room's leader in the app's terminal, and ending it. No GPUI types.
+//!
+//! The app adds nothing to `roomia lead`: it runs `roomia --room ROOM lead ACCOUNT` on a PTY, in
+//! the room's project folder, under a `/bin/sh` that stays session leader (so `lead`'s
+//! user-terminal check sees the same thing as in a terminal the user typed it in). Nothing starts
+//! without the user's click.
+
+use std::{
+    collections::BTreeSet,
+    env,
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use roomia_term::{Program, Session, SpawnOptions, Updates, emulator::Answers, pty::GridSize};
+
+use roomia_core::accounts::LEAD_SERVICES;
+
+use super::room::Leader;
+
+/// How long the leaders get to exit after `SIGHUP` before they are killed.
+pub const END_GRACE: Duration = Duration::from_millis(1500);
+
+/// An account the user can start as the room's leader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartChoice {
+    /// The name `roomia lead` takes, as the user named it.
+    pub account: String,
+    /// The program behind it (`claude`, `codex`...), for its hue.
+    pub program: String,
+    /// The room's own leader (`[posture] leader`).
+    pub configured: bool,
+}
+
+/// The accounts the room's data supports as leader, without duplicates: the room's configured
+/// leader first, then the primary of each CLI `roomia lead` can start that is installed for the
+/// room (`installed`, built-in names), then the registered accounts of those CLIs
+/// (`registered`, name and service). Core has no single "accounts that can lead" call yet (app
+/// plan, section 5, item 7); this is built from what it does read.
+pub fn lead_choices(
+    leader: &Leader,
+    installed: &[String],
+    registered: &[(String, String)],
+) -> Vec<StartChoice> {
+    let mut choices: Vec<StartChoice> = Vec::new();
+    let mut add = |account: &str, program: &str, configured: bool| {
+        if !choices.iter().any(|choice| choice.account == account) {
+            choices.push(StartChoice {
+                account: account.to_owned(),
+                program: program.to_owned(),
+                configured,
+            });
+        }
+    };
+    if let Leader::Configured { account, program } = leader {
+        add(account, program, true);
+    }
+    for service in LEAD_SERVICES {
+        if installed.iter().any(|name| name == service) {
+            add(service, service, false);
+        }
+    }
+    for (name, service) in registered {
+        if LEAD_SERVICES.contains(&service.as_str()) {
+            add(name, service, false);
+        }
+    }
+    choices
+}
+
+/// The `roomia` the app runs: `explicit` (`--roomia`), else the one next to the app's own
+/// executable, else the first on `PATH`.
+pub fn find_roomia(explicit: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return if is_executable(path) {
+            Ok(path.to_owned())
+        } else {
+            Err(format!(
+                "--roomia {} is not an executable file",
+                path.display()
+            ))
+        };
+    }
+    let beside = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("roomia")));
+    let on_path: Vec<PathBuf> = env::var_os("PATH")
+        .map(|path| {
+            env::split_paths(&path)
+                .map(|dir| dir.join("roomia"))
+                .collect()
+        })
+        .unwrap_or_default();
+    beside
+        .into_iter()
+        .chain(on_path)
+        .find(|path| is_executable(path))
+        .ok_or_else(|| {
+            "roomia was not found next to the app or on PATH; start the app with --roomia FILE"
+                .to_owned()
+        })
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// What the app runs for a room's leader.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub roomia: PathBuf,
+    /// The room folder, passed as `--room`.
+    pub room: PathBuf,
+    /// The room's project folder: the working directory.
+    pub workspace: PathBuf,
+    pub account: String,
+}
+
+impl Launch {
+    /// `/bin/sh -c 'trap : INT; "$0" --room "$1" lead "$2"; exit $?' ROOMIA ROOM ACCOUNT`. The
+    /// paths and the name go in as arguments, never into the script, so nothing needs quoting.
+    pub fn program(&self) -> Program {
+        let script = Program::shell_script(r#""$0" --room "$1" lead "$2""#);
+        Program::Exec {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                script.into(),
+                self.roomia.clone().into_os_string(),
+                self.room.clone().into_os_string(),
+                OsString::from(&self.account),
+            ],
+        }
+    }
+
+    /// The command as the user would type it, for display.
+    pub fn display(&self) -> String {
+        format!(
+            "roomia --room {} lead {}",
+            self.room.display(),
+            self.account
+        )
+    }
+
+    pub fn options(&self, answers: Answers) -> SpawnOptions {
+        SpawnOptions {
+            cwd: Some(self.workspace.clone()),
+            answers,
+            size: GridSize::new(120, 36),
+            ..SpawnOptions::default()
+        }
+    }
+
+    pub fn spawn(&self, answers: Answers) -> io::Result<(Session, Updates)> {
+        if !self.workspace.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the project folder {} is gone", self.workspace.display()),
+            ));
+        }
+        Session::spawn(&self.program(), &self.options(answers))
+    }
+}
+
+/// End every process the leaders started (see [`roomia_term::reap::end`]). Returns those still
+/// running afterwards, which should be none.
+pub fn end_all(leaders: &[u32]) -> BTreeSet<u32> {
+    if leaders.is_empty() {
+        return BTreeSet::new();
+    }
+    roomia_term::reap::end(leaders, END_GRACE)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    #[test]
+    fn lists_the_configured_leader_then_other_accounts_that_can_lead() {
+        let configured = Leader::Configured {
+            account: "work".into(),
+            program: "claude".into(),
+        };
+        let installed = ["codex".to_owned(), "cursor".to_owned(), "claude".to_owned()];
+        let registered = [
+            ("work".to_owned(), "claude".to_owned()),
+            ("spare".to_owned(), "codex".to_owned()),
+            ("other".to_owned(), "devin".to_owned()),
+        ];
+        let choices = lead_choices(&configured, &installed, &registered);
+        let listed: Vec<(&str, &str, bool)> = choices
+            .iter()
+            .map(|c| (c.account.as_str(), c.program.as_str(), c.configured))
+            .collect();
+        // Cursor and Devin cannot lead; the configured account is not listed twice.
+        assert_eq!(
+            listed,
+            [
+                ("work", "claude", true),
+                ("claude", "claude", false),
+                ("codex", "codex", false),
+                ("spare", "codex", false),
+            ]
+        );
+        assert!(lead_choices(&Leader::None, &[], &[]).is_empty());
+        let problem = Leader::Problem("gone".into());
+        assert_eq!(lead_choices(&problem, &installed, &[]).len(), 2);
+    }
+
+    #[test]
+    fn finds_an_explicit_roomia_or_refuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("roomia");
+        fs::write(&file, "#!/bin/sh\n").unwrap();
+        assert!(find_roomia(Some(&file)).is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_roomia(Some(&file)), Ok(file.clone()));
+        assert!(find_roomia(Some(&dir.path().join("none"))).is_err());
+    }
+
+    /// A stand-in for `roomia`: prints a banner with what it was given, starts a child that
+    /// ignores `SIGHUP` (so ending it needs the `SIGKILL` step), and waits like a leader would.
+    /// It never starts an agent.
+    const FAKE_ROOMIA: &str = "#!/bin/sh
+echo \"fake leader: $1 $2 $3 $4 in $(pwd)\"
+(trap '' HUP; exec sleep 300) &
+echo \"helper $!\"
+exec sleep 300
+";
+
+    fn wait_for(session: &Session, text: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let screen = session.screen_text();
+            if screen.contains(text) {
+                return screen;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out waiting for {text:?}; screen:\n{screen}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn running(pid: u32) -> bool {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| roomia_term::reap::parse_stat(&stat))
+            .is_some_and(|process| !process.zombie)
+    }
+
+    /// Start: the fake leader's banner appears in the grid, with the room, the account and the
+    /// project folder as working directory. Close: every process it started is gone.
+    #[test]
+    fn starts_a_fake_leader_and_ends_it_without_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let roomia = dir.path().join("bin/roomia");
+        fs::create_dir_all(roomia.parent().unwrap()).unwrap();
+        fs::write(&roomia, FAKE_ROOMIA).unwrap();
+        fs::set_permissions(&roomia, fs::Permissions::from_mode(0o755)).unwrap();
+        // A space in the path checks that nothing is split or quoted wrongly.
+        fs::create_dir_all(dir.path().join("my project")).unwrap();
+        let workspace = dir.path().join("my project").canonicalize().unwrap();
+        let launch = Launch {
+            roomia: find_roomia(Some(&roomia)).unwrap(),
+            room: workspace.join(".roomia"),
+            workspace: workspace.clone(),
+            account: "work".into(),
+        };
+        assert_eq!(
+            launch.display(),
+            format!("roomia --room {}/.roomia lead work", workspace.display())
+        );
+
+        let (mut session, _updates) = launch.spawn(Answers::default()).unwrap();
+        let screen = wait_for(&session, "helper ");
+        let banner = format!(
+            "fake leader: --room {}/.roomia lead work in {}",
+            workspace.display(),
+            workspace.display()
+        );
+        assert!(
+            screen.replace('\n', "").contains(&banner),
+            "banner missing:\n{screen}"
+        );
+        let helper: u32 = screen
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("helper "))
+            .and_then(|pid| pid.trim().parse().ok())
+            .expect("helper pid");
+        let leader = session.pid().unwrap();
+        assert!(running(leader) && running(helper));
+
+        let left = end_all(&[leader]);
+        assert!(left.is_empty(), "still running: {left:?}");
+        assert!(!running(helper), "the helper outlived the close");
+        assert!(session.exit_status().is_some() || !running(leader));
+        drop(session);
+        assert!(!running(leader));
+    }
+
+    #[test]
+    fn a_missing_project_folder_is_reported_before_starting() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            roomia: "/bin/true".into(),
+            room: dir.path().join("gone/.roomia"),
+            workspace: dir.path().join("gone"),
+            account: "work".into(),
+        };
+        let Err(error) = launch.spawn(Answers::default()) else {
+            panic!("started in a missing folder");
+        };
+        assert!(error.to_string().contains("is gone"), "{error}");
+    }
+}

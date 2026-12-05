@@ -53,6 +53,41 @@ fn grid_dims(session: &Session) -> (usize, usize) {
     (term.columns(), term.screen_lines())
 }
 
+/// Ending a session ends its whole tree: a child that ignores `SIGHUP`, one that started its
+/// own session, and the shell itself. Nothing is left running.
+#[test]
+fn ending_a_session_leaves_no_processes() {
+    let mut session =
+        spawn("(trap '' HUP; exec sleep 301) & setsid sleep 302 & sleep 303 & echo started; wait");
+    wait_for_text(&mut session, "started");
+    let leader = session.pid().expect("pid");
+    // The three sleeps start in the background; wait until all are listed.
+    let start = Instant::now();
+    let mut tree = roomia_term::reap::tree(&[leader]);
+    while tree.len() < 4 && start.elapsed() < TIMEOUT {
+        thread::sleep(Duration::from_millis(10));
+        tree = roomia_term::reap::tree(&[leader]);
+    }
+    assert!(
+        tree.len() >= 4,
+        "expected the shell and three sleeps: {tree:?}"
+    );
+
+    let left = roomia_term::reap::end(&[leader], Duration::from_millis(300));
+    assert!(left.is_empty(), "still running: {left:?}");
+    for pid in &tree {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        let zombie = roomia_term::reap::parse_stat(&stat).map(|p| p.zombie);
+        assert!(
+            zombie.is_none_or(|zombie| zombie),
+            "{pid} still runs: {stat}"
+        );
+    }
+    wait(&mut session, "exit", |s| {
+        s.is_eof() && s.exit_status().is_some()
+    });
+}
+
 /// Phase 1's headless test: spawn `printf`, read the grid, resize, then check rows and columns
 /// on both sides (the grid and the program's PTY).
 #[test]

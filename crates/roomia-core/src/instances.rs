@@ -538,6 +538,67 @@ pub fn all(room: &Room, settings: &Settings) -> Result<Vec<Instance>> {
         .collect()
 }
 
+/// An instance or account a read-only view left out because it could not be resolved, for
+/// example because its config folder is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// The instance or account id.
+    pub name: String,
+    pub error: String,
+}
+
+fn skip(skipped: &mut Vec<Skipped>, name: &str, error: &anyhow::Error) {
+    if !skipped.iter().any(|entry| entry.name == name) {
+        skipped.push(Skipped {
+            name: name.to_owned(),
+            error: format!("{error:#}"),
+        });
+    }
+}
+
+/// Like [`all`], but an instance that cannot be resolved is left out and added to `skipped`
+/// instead of failing the whole list.
+pub fn all_or_skip(room: &Room, settings: &Settings, skipped: &mut Vec<Skipped>) -> Vec<Instance> {
+    names(settings)
+        .filter_map(|name| match Instance::resolve(room, settings, name) {
+            Ok(instance) => Some(instance),
+            Err(error) => {
+                skip(skipped, name, &error);
+                None
+            }
+        })
+        .collect()
+}
+
+/// Like [`quota_instances`] without a name, but an instance or registered account that cannot
+/// be resolved is left out and added to `skipped` instead of failing the whole list.
+pub fn quota_instances_or_skip(
+    path: &Path,
+    settings: &Settings,
+    skipped: &mut Vec<Skipped>,
+) -> Vec<Instance> {
+    let mut instances = Vec::new();
+    for name in names(settings) {
+        match Instance::resolve_at(path, settings, name) {
+            Ok(instance) => instances.push(instance),
+            Err(error) => skip(skipped, name, &error),
+        }
+    }
+    for account in accounts::all() {
+        let name = account.name.clone();
+        if instances.iter().any(|instance| instance.name == name)
+            || skipped.iter().any(|entry| entry.name == name)
+        {
+            continue;
+        }
+        match Instance::registered(path, account) {
+            Ok(instance) => instances.push(instance),
+            Err(error) => skip(skipped, &name, &error),
+        }
+    }
+    instances
+}
+
 pub struct AccountQuota {
     pub quota: Quota,
     pub agents: Vec<String>,

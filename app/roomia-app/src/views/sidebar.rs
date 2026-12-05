@@ -207,14 +207,17 @@ impl RoomiaApp {
             .filter_map(|ix| self.shell.list.rows.get(ix).cloned().map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let is_selected = selected.as_deref() == Some(row.path.as_path());
-                let text = if row.running { c.text } else { c.faint };
+                // A leader running in this window counts as running too.
+                let lead = self.leader_state(&row.path);
+                let running = row.running || lead == Some(true);
+                let text = if running { c.text } else { c.faint };
                 let title: SharedString = row.path.display().to_string().into();
                 let path = row.path.clone();
                 let dot = div()
                     .size(px(s.status_dot))
                     .rounded_full()
                     .flex_none()
-                    .when(row.running, |el| {
+                    .when(running, |el| {
                         el.bg(hsla(c.good)).shadow(vec![
                             gpui::BoxShadow::new(
                                 px(0.),
@@ -224,7 +227,7 @@ impl RoomiaApp {
                             .blur_radius(px(s.status_dot)),
                         ])
                     })
-                    .when(!row.running, |el| el.border_1().border_color(hsla(c.faint)));
+                    .when(!running, |el| el.border_1().border_color(hsla(c.faint)));
                 let name = div()
                     .flex_1()
                     .min_w_0()
@@ -237,8 +240,8 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .when(row.running, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .when(!row.running, |el| el.opacity(theme.opacity.stopped))
+                            .when(running, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .when(!running, |el| el.opacity(theme.opacity.stopped))
                             .child(row.name.clone()),
                     )
                     .when_some(row.hint.clone(), |el, hint| {
@@ -250,8 +253,15 @@ impl RoomiaApp {
                                 .child(hint),
                         )
                     });
-                let count = if row.running {
-                    Some(format!("{} working", row.working))
+                let count = match (lead, row.running) {
+                    (Some(true), true) => Some(format!("leader · {} working", row.working)),
+                    (Some(true), false) => Some("leader".to_owned()),
+                    (Some(false), _) => Some("leader exited".to_owned()),
+                    (None, true) => Some(format!("{} working", row.working)),
+                    (None, false) => None,
+                };
+                let count = if count.is_some() {
+                    count
                 } else if !row.exists {
                     Some("missing".to_owned())
                 } else {
