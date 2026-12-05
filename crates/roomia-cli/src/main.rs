@@ -35,6 +35,7 @@ mod lesson_log;
 mod manual;
 mod mcp;
 mod providers;
+mod statusline;
 
 #[derive(Parser)]
 #[command(about = "Run AI agents in a shared room")]
@@ -52,8 +53,11 @@ enum Action {
         #[command(subcommand)]
         command: HandoffAction,
     },
-    /// Show room jobs in a Claude Code status line.
+    /// Show room jobs in a status line.
     Statusline {
+        /// Read room jobs and leader quota without the Claude Code stdin hook.
+        #[arg(long)]
+        standalone: bool,
         #[arg(long)]
         no_color: bool,
     },
@@ -734,8 +738,15 @@ fn run(
             can_delegate()?;
             println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
         }
-        Action::Statusline { no_color } => {
-            providers::claude_code::statusline::run(explicit_room, no_color)
+        Action::Statusline {
+            standalone,
+            no_color,
+        } => {
+            if standalone {
+                statusline::standalone(Room::open(room_path)?.path(), no_color)?;
+            } else {
+                providers::claude_code::statusline::run(explicit_room, no_color);
+            }
         }
         Action::Init { workspace } => {
             human_command()?;

@@ -87,6 +87,111 @@ fn discovers_rooms_and_stays_silent_on_garbage_or_missing_room() -> Result<()> {
 }
 
 #[test]
+fn standalone_shows_jobs_and_codex_quota_without_ingesting_stdin() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path();
+    let room = roomia_core::room::Room::init(home.join(".roomia"))?;
+    let sessions = home.join("leader/sessions");
+    fs::create_dir_all(&sessions)?;
+    let now = Utc::now();
+    fs::write(
+        sessions.join("rollout-leader.jsonl"),
+        json!({"timestamp": now, "payload": {"rate_limits": {
+            "primary": {"used_percent": 84, "resets_at": now + TimeDelta::hours(2)}
+        }}})
+        .to_string(),
+    )?;
+    fs::create_dir_all(room.path().join("jobs"))?;
+    fs::write(
+        room.path().join("jobs/job01.json"),
+        json!({
+            "id": "job01", "chair": 1, "agent": "claude", "status": "done",
+            "started": now - TimeDelta::minutes(1), "finished": now
+        })
+        .to_string(),
+    )?;
+    let output = |args: &[&str], input: &[u8]| -> Result<String> {
+        let mut child = roomia(home)
+            .args(args)
+            .env("ROOMIA_LEADER", "codex")
+            .env("ROOMIA_LEADER_DIR", home.join("leader"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(input)?;
+        let output = child.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let payload = json!({"rate_limits": {"five_hour": {
+        "used_percentage": 99, "resets_at": (now + TimeDelta::hours(4)).timestamp()
+    }}})
+    .to_string();
+    let args = ["statusline", "--standalone", "--no-color"];
+    let text = output(&args, payload.as_bytes())?;
+    let account = format!("codex ({})", home.join("leader").display());
+    assert!(text.contains("#1F") && text.contains("1 unread"), "{text}");
+    assert!(text.contains(&format!("{account} 5 h 84%")), "{text}");
+    assert!(!home.join(".cache/roomia/claude-rate.json").exists());
+
+    let brief = output(&["briefing"], b"")?;
+    assert!(
+        brief.contains(&format!("{account} (leader): 5h 84%")),
+        "{brief}"
+    );
+    assert!(brief.contains("posture conserve"), "{brief}");
+
+    fs::write(
+        room.path().join("room.toml"),
+        "[statusline]\nquota = false\n",
+    )?;
+    let text = output(&args, b"")?;
+    assert!(text.contains("#1F") && text.contains("1 unread"), "{text}");
+    assert!(!text.contains(&account), "{text}");
+    Ok(())
+}
+
+#[test]
+fn standalone_keeps_an_unlinked_opencode_directory_separate_from_primary() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path();
+    roomia_core::room::Room::init(home.join(".roomia"))?;
+    let now = Utc::now();
+    let cache = home.join(".cache/roomia");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join("opencode-quota.json"),
+        json!({"hit_at": now, "limited_until": now + TimeDelta::hours(2)}).to_string(),
+    )?;
+    let dir = home.join("opencode-profile");
+    fs::create_dir(&dir)?;
+    let mut command = roomia(home);
+    command
+        .args(["statusline", "--standalone"])
+        .env("ROOMIA_LEADER", "opencode");
+    let primary = command.output()?;
+    assert!(primary.status.success());
+    let primary = String::from_utf8(primary.stdout)?;
+    assert!(primary.contains("opencode Free limited until"), "{primary}");
+    let separate = command.env("ROOMIA_LEADER_DIR", &dir).output()?;
+    assert!(separate.status.success());
+    let separate = String::from_utf8(separate.stdout)?;
+    assert!(
+        separate.contains(&format!(
+            "opencode ({}) No learned OpenCode free allowance",
+            dir.display()
+        )),
+        "{separate}"
+    );
+    Ok(())
+}
+
+#[test]
 fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path();
