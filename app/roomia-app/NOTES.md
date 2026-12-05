@@ -33,8 +33,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
 | `src/theme.rs` | no | `Theme`, colour parsing, the theme file and its watcher |
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
-| `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list above Quota |
-| `src/views/quota.rs` | yes | account quota card at the bottom of the sidebar |
+| `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list, Quota and Memory |
+| `src/views/quota.rs` | yes | scrollable account quota card |
 | `src/views/center.rs` | yes | canvas, top placeholders, leader pane and full-width Chairs card |
 | `src/views/widgets.rs` | yes | colour conversion, fonts, icons, tinted card, pills, tooltip |
 
@@ -46,13 +46,16 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - `RoomsIndex::read` and `RoomView::build` in `Mode::ReadOnly` are core's read-only paths: no
   writes to rooms or the registry, no child processes. A unit test reads a fixture room with a
   dead runner under a private home and compares the room folder and the home before and after.
-- Rooms whose folder is gone are counted and hidden; the rooms footer has Show/Hide. The list is
-  a `uniform_list`, so only visible rows are built.
+- Rooms whose folder is gone are counted and hidden. The footer offers Show while they are hidden,
+  and the Rooms header offers Hide while they are shown. The list is a `uniform_list`, so only
+  visible rows are built.
 - Temporary rooms are omitted from the sidebar. `--room DIR` can still open one directly.
 - "Running" means live jobs or a running leader recorded by `roomia lead` (core's `leaders`,
   through `RoomsIndex`). A room with only a leader elsewhere reads `leader elsewhere` in the
   sidebar and `leader running elsewhere` in the pane head.
-- The Quota card sits at the bottom of the sidebar and scrolls independently of the rooms list.
+- Quota sits above the fixed Memory placeholder and scrolls independently of the rooms list.
+  The cards retract with the sidebar. Quota shrinks down to a theme minimum to leave space for
+  at least two room rows at the default minimum window height.
   Account-wide readings come from the selected room's read-only snapshot. The last readings stay
   visible while another room loads. With no selection or no readings, the card says "No quota yet."
   Each window gets its own line with usage, local reset time, and ask and cap marks. Credits appear

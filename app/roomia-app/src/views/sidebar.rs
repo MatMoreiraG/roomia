@@ -1,4 +1,4 @@
-//! The retractable sidebar: the rooms list and account quotas.
+//! The retractable sidebar: rooms, account quotas, and the Memory placeholder.
 
 use std::{ops::Range, time::Duration};
 
@@ -9,7 +9,7 @@ use gpui::{
 
 use super::{
     RoomiaApp,
-    widgets::{Icon, hsla, tip},
+    widgets::{Icon, card, card_head, hsla, tip},
 };
 
 impl RoomiaApp {
@@ -54,6 +54,20 @@ impl RoomiaApp {
             );
 
         let list = &self.shell.list;
+        let missing = list.missing;
+        let show_missing = self.shell.show_missing;
+        let missing_action = |label| {
+            div()
+                .id("toggle-missing")
+                .cursor_pointer()
+                .text_color(hsla(c.accent_2))
+                .hover(|style| style.text_color(hsla(c.text)))
+                .child(label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.shell.toggle_missing();
+                    cx.notify();
+                }))
+        };
         let summary: SharedString = if self.shell.index_loaded() {
             list.summary().into()
         } else {
@@ -69,13 +83,39 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
             .child("Rooms")
-            .child(summary);
+            .child(
+                div()
+                    .flex()
+                    .gap(px(s.small))
+                    .child(summary)
+                    .when(missing > 0 && show_missing, |el| {
+                        el.child(missing_action("Hide"))
+                    }),
+            );
+
+        let footer = (missing > 0 && !show_missing).then(|| {
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .gap_x(px(s.small))
+                .px(px(s.pad + s.small))
+                .py(px(s.pad_small))
+                .border_t_1()
+                .border_color(hsla(c.line))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(format!("{missing} rooms with missing folders hidden."))
+                .child(missing_action("Show"))
+        });
 
         let count = list.rows.len();
+        // Reserve two room rows so a short window shrinks Quota first.
+        let min_rows_height = px(2.0 * (s.row_height + s.tiny));
         let rows: AnyElement = if let Some(error) = self.shell.index_error() {
             div()
                 .flex_1()
-                .min_h_0()
+                .min_h(min_rows_height)
                 .overflow_hidden()
                 .px(px(s.pad + s.small))
                 .text_size(px(s.text_small))
@@ -85,7 +125,7 @@ impl RoomiaApp {
         } else if self.shell.index_loaded() && count == 0 {
             div()
                 .flex_1()
-                .min_h_0()
+                .min_h(min_rows_height)
                 .overflow_hidden()
                 .px(px(s.pad + s.small))
                 .text_size(px(s.text_label))
@@ -102,68 +142,24 @@ impl RoomiaApp {
             )
             .track_scroll(&self.list_scroll)
             .flex_1()
-            .min_h_0()
+            .min_h(min_rows_height)
             .px(px(s.pad_small))
             .py(px(s.tiny))
             .into_any_element()
         };
 
-        let missing = list.missing;
-        let footer = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(s.tiny))
-            .px(px(s.pad + s.small))
-            .py(px(s.pad_small))
-            .border_t_1()
-            .border_color(hsla(c.line))
-            .text_size(px(s.text_small))
-            .text_color(hsla(c.faint))
-            .when(missing > 0, |el| {
-                let (text, action) = if self.shell.show_missing {
-                    (
-                        format!("{missing} rooms with missing folders shown."),
-                        "Hide",
-                    )
-                } else {
-                    (
-                        format!("{missing} rooms with missing folders hidden."),
-                        "Show",
-                    )
-                };
-                el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_x(px(s.small))
-                        .child(text)
-                        .child(
-                            div()
-                                .id("toggle-missing")
-                                .cursor_pointer()
-                                .text_color(hsla(c.accent_2))
-                                .hover(|style| style.text_color(hsla(c.text)))
-                                .child(action)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.shell.toggle_missing();
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            .when_some(self.index_took, |el, took| {
-                el.child(
-                    div()
-                        .font(self.fonts.mono.clone())
-                        .child(format!("registry read in {} ms", took.as_millis())),
-                )
-            })
-            .child(
-                div()
-                    .pt(px(s.small))
-                    .child("Memory (the room's vault graph) comes in a later step."),
-            );
+        let memory = card(
+            &theme,
+            c.neutral,
+            card_head(&theme, "Memory", ""),
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .child("Vault graph comes in a later step"),
+        )
+        .flex_none()
+        .h(px(s.memory_card_height))
+        .m(px(s.pad_small));
 
         let inner = div()
             .w(px(width))
@@ -173,16 +169,17 @@ impl RoomiaApp {
             .child(head)
             .child(label)
             .child(rows)
-            .child(footer)
+            .children(footer)
             .child(
-                div()
-                    .flex()
-                    .flex_none()
+                self.quota_card()
+                    .flex_initial()
                     .h(px(s.quota_card_height))
+                    .min_h(px(s.quota_card_min_height.min(s.quota_card_height)))
                     .max_h(gpui::relative(s.quota_max_height_fraction))
-                    .p(px(s.pad_small))
-                    .child(self.quota_card()),
-            );
+                    .mx(px(s.pad_small))
+                    .mt(px(s.pad_small)),
+            )
+            .child(memory);
 
         let open = self.sidebar_open;
         let shell = div()
