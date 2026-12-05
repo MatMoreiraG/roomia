@@ -1,1 +1,0 @@
-Review the proposed changes in `diff.patch` against the current project. Write `REVIEW.md` with one actionable finding per bullet, beginning with the affected file and its line number in the resulting file (`path.py:42`). Explain the triggering condition and impact. Focus on defects introduced by the patch.

@@ -134,7 +134,7 @@ By default a retry never moves to another account of the same service. Setting `
 
 ## Benchmarks
 
-`bench/` has a small suite that compares agents on tasks with a hidden check. The results are narrow: the tasks were well specified puzzles. In it a free DeepSeek model through OpenCode passed every well-specified task, about 1.5 to 3 times slower than the paid CLIs. It says nothing yet about vague specs or long sessions. Results are in `bench/RESULTS.md`.
+A small suite compared agents on tasks with a hidden check. The results are narrow: the tasks were well specified puzzles. In it a free DeepSeek model through OpenCode passed every well-specified task, about 1.5 to 3 times slower than the paid CLIs. It says nothing yet about vague specs or long sessions. Results are in `bench/RESULTS.md`.
 
 ## Plans
 

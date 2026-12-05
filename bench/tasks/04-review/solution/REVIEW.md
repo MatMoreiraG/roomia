@@ -1,4 +1,0 @@
-- catalog.py:21 Enrollment writes outside the lock. Two callers competing for the last seat can both pass the capacity check and overbook.
-- catalog.py:31 A patron name containing an apostrophe breaks the query because the name is interpolated as SQL. Bind the name as a parameter.
-- catalog.py:37 The strict comparison rejects attendees who are exactly the minimum age.
-- catalog.py:45 Delivery errors are suppressed, so the calling job cannot detect a failure and retry.

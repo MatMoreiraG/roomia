@@ -1,1 +1,0 @@
-Read the HarborWatch codebase and write `ARCHITECTURE.md` for a developer joining the project. Keep it to one page (at most 450 words). Describe how the application starts, how data moves through it, where durable state lives, and what the operator receives.
