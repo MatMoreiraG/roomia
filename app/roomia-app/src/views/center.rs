@@ -12,12 +12,15 @@ use gpui::{
 
 use super::{
     RoomiaApp,
-    widgets::{Icon, card, card_head, hsla, icon, later_card, note, pill, tint_dot},
+    widgets::{Icon, card, card_head, hsla, icon, later_card, note, pill, tint_dot, tip},
 };
 use crate::{
     state::{
         Details,
-        room::{Chair, JobLine, JobState, Leader, RoomDetails, clock},
+        room::{
+            Chair, JobLine, JobState, Leader, QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow,
+            RoomDetails, clock,
+        },
     },
     theme::{Color, Theme},
 };
@@ -73,7 +76,7 @@ impl RoomiaApp {
         let bottom = zone(
             s.card_strip_height() + 2.0 * s.card_body_pad_y() + row_height,
             chairs.flex_grow(1.7),
-            later_card(&theme, "Quota"),
+            self.quota_card(),
         );
 
         div()
@@ -583,6 +586,162 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    fn quota_card(&self) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let body = match self.shell.details() {
+            Some(Details::Ready(details)) if !details.quotas.is_empty() => div()
+                .id("quota-body")
+                .size_full()
+                .overflow_y_scroll()
+                .child(
+                    div().flex().flex_col().gap(px(s.tiny)).children(
+                        details
+                            .quotas
+                            .iter()
+                            .enumerate()
+                            .map(|(i, row)| self.quota_row(i, row)),
+                    ),
+                )
+                .into_any_element(),
+            Some(Details::Ready(_)) => self.chairs_note("No account quotas."),
+            Some(Details::Failed(_)) => self.chairs_note("Room details unavailable."),
+            _ if self.shell.selected().is_some() => self.chairs_note("Reading the room..."),
+            _ => self.chairs_note("Select a room to see its quotas."),
+        };
+        card(theme, self.pane_tint(), card_head(theme, "Quota", ""), body)
+    }
+
+    fn quota_row(&self, index: usize, row: &QuotaRow) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let body = match &row.status {
+            QuotaStatus::Error(error) => div()
+                .id("quota-error")
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(hsla(c.warn))
+                .tooltip(tip(
+                    error.clone().into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                ))
+                .child(error.clone())
+                .into_any_element(),
+            QuotaStatus::Windows(windows) if windows.is_empty() => div()
+                .text_color(hsla(c.muted))
+                .child("—")
+                .into_any_element(),
+            QuotaStatus::Windows(windows) => div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(s.pad_small))
+                .children(
+                    windows
+                        .iter()
+                        .enumerate()
+                        .map(|(i, window)| self.quota_window(i, window)),
+                )
+                .into_any_element(),
+        };
+        div()
+            .id(("quota-account", index))
+            .min_h(px(s.quota_line_height * 2.0 + s.quota_mark_height))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(s.pad_small))
+            .text_size(px(s.text))
+            .line_height(px(s.chair_line_height()))
+            .child(
+                div()
+                    .id("quota-name")
+                    .flex_none()
+                    .w(px(s.quota_account_width))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .tooltip(tip(
+                        row.account.clone().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child(row.account.clone()),
+            )
+            .child(body)
+    }
+
+    fn quota_window(&self, index: usize, reading: &QuotaWindow) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let color = match reading.level {
+            QuotaLevel::Good => c.good,
+            QuotaLevel::NearAsk => c.warn,
+            QuotaLevel::AtCap => c.bad,
+        };
+        let age = reading.age.as_ref().map(|age| format!("Read {age}"));
+        div()
+            .id(("quota-window", index))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .text_size(px(s.quota_text))
+            .line_height(px(s.quota_line_height))
+            .whitespace_nowrap()
+            .when_some(age, |el, age| {
+                el.tooltip(tip(age.into(), theme.clone(), self.fonts.ui.clone()))
+            })
+            .child(
+                div()
+                    .h(px(s.quota_line_height))
+                    .flex()
+                    .gap(px(s.tiny))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .child(reading.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(if reading.level == QuotaLevel::AtCap {
+                                c.bad
+                            } else {
+                                c.text
+                            }))
+                            .child(reading.label.clone()),
+                    )
+                    .when(reading.stale, |el| {
+                        el.child(div().flex_none().text_color(hsla(c.warn)).child("stale"))
+                    }),
+            )
+            .child(quota_bar(theme, reading, color))
+            .child(
+                div()
+                    .h(px(s.quota_line_height))
+                    .flex()
+                    .justify_between()
+                    .gap(px(s.tiny))
+                    .text_color(hsla(c.muted))
+                    .children(
+                        reading
+                            .reset
+                            .iter()
+                            .chain(&reading.credits)
+                            .map(|text| div().min_w_0().text_ellipsis().child(text.clone())),
+                    ),
+            )
+    }
+
     fn chair(&self, chair: &Chair) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
@@ -700,6 +859,60 @@ impl RoomiaApp {
                     }),
             )
     }
+}
+
+fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl IntoElement {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let bar_height = px(s.quota_bar_height);
+    let mark_width = px(s.quota_mark_width);
+    let used = reading
+        .used_percent
+        .map(|percent| (percent / 100.0).clamp(0.0, 1.0));
+    let track_color = hsla(c.line_soft);
+    let used_color = hsla(used_color);
+    let marks = [(reading.ask, hsla(c.warn)), (reading.cap, hsla(c.bad))];
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = bounds.size.width;
+            let height = bounds.size.height;
+            let origin = bounds.origin + point(px(0.0), (height - bar_height) / 2.0);
+            window.paint_quad(fill(
+                gpui::Bounds {
+                    origin,
+                    size: size(width, bar_height),
+                },
+                track_color,
+            ));
+            if let Some(used) = used {
+                window.paint_quad(fill(
+                    gpui::Bounds {
+                        origin,
+                        size: size(width * used, bar_height),
+                    },
+                    used_color,
+                ));
+            }
+            let mark_width = mark_width.min(width);
+            for (percent, color) in marks {
+                if let Some(percent) = percent {
+                    let x = (width * (f32::from(percent) / 100.0) - mark_width / 2.0)
+                        .clamp(px(0.0), width - mark_width);
+                    window.paint_quad(fill(
+                        gpui::Bounds {
+                            origin: bounds.origin + point(x, px(0.0)),
+                            size: size(mark_width, height),
+                        },
+                        color,
+                    ));
+                }
+            }
+        },
+    )
+    .h(px(s.quota_mark_height))
+    .w_full()
+    .flex_none()
 }
 
 /// Text and pill colours of a job state.
