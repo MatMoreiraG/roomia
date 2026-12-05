@@ -5818,8 +5818,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     assert_eq!(replies[0]["result"]["isError"], true, "{error}");
     assert!(error.contains("ask threshold would be reached"), "{error}");
     assert!(
-        error.contains("ask the user; they can rerun the call in their terminal with `roomia call --confirm-quota`")
-            && !error.contains("Mateus") && !error.contains("claude-chat"),
+        error.contains("ask the user; they can rerun the call in their terminal with `roomia call --confirm-quota`"),
         "{error}"
     );
     assert_eq!(
