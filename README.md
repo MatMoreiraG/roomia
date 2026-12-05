@@ -32,10 +32,12 @@ may spend.
 - Parallel jobs. A call can run in the background in one of the room's chairs (four by default). The leader
   starts several and keeps going; `roomia job wait ID` blocks on one. Each job has an idle timeout and a hard
   cap per agent, and a job that times out keeps its session so you can resume it.
-- Isolated copies. With `worktrees = true` under `[workspace]` in `room.toml` (or `--worktree` per call), a
-  writing job gets its own Git worktree and object store. When it finishes, roomia checks the job did not
-  tamper with Git, commits its changes and merges them into your branch under the workspace lock. A merge
-  that does not apply cleanly keeps the job's worktree. Without worktrees, calls lock the shared checkout:
+- Isolated copies. In a Git workspace, a writing job gets its own Git worktree and object store by default.
+  Before the first one, roomia shows how much disk a checkout takes. When the job finishes, roomia checks
+  it did not tamper with Git, commits its changes, and queues the merge. The queue tests the result and
+  fast-forwards your branch. A merge that conflicts or fails its tests keeps the job's worktree. Set
+  `worktrees = false` under `[workspace]` in `room.toml` (or pass `--worktree=false` for one call) to
+  share the checkout instead. Without worktrees, calls lock the shared checkout:
   senior roles share the lock by default, other roles take it exclusively, and shared calls can report
   overlapping changes.
 - One leader. roomia runs as an MCP server (`roomia mcp`) with concurrent tool calls, so status and quota

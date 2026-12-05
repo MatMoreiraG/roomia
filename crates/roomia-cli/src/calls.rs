@@ -590,15 +590,24 @@ pub fn call(
             ),
         );
     }
+    // The room's first job checkout gets a disk estimate, shown before the job starts.
+    let mut checkout_notice = attempts
+        .iter()
+        .any(|attempt| uses_worktree(&roles, &policy, &attempt.config))
+        .then(|| workspace::first_checkout_notice(room).ok().flatten())
+        .flatten();
     if options.mcp {
         background |= policy.max_block.is_some_and(|limit| total > limit);
         // A blocking call would only show the quota warning once the work is done; start it in
         // the background so the leader reads the warning first and can cancel the job.
-        background |= !quota_warnings.is_empty();
+        background |= !quota_warnings.is_empty() || checkout_notice.is_some();
     } else if !background {
         // The CLI prints the warning before a blocking call starts, not after it ends.
         for warning in quota_warnings.drain(..) {
             eprintln!("Warning: {warning}");
+        }
+        if let Some(notice) = checkout_notice.take() {
+            eprintln!("Note: {notice}");
         }
     }
     let warning = policy
@@ -623,6 +632,7 @@ pub fn call(
                 .flatten(),
         )
         .chain(quota_warnings)
+        .chain(checkout_notice)
         .chain(
             attempts
                 .first()
@@ -697,6 +707,26 @@ pub fn call(
     Ok(result)
 }
 
+/// Whether the call would run in its own Git checkout: the room or call turns worktrees on and
+/// the role writes the workspace beyond `deliverables/` (the same test as the adapter's).
+fn uses_worktree(roles: &roles::Policy, policy: &RoomPolicy, config: &Config) -> bool {
+    if !config.worktree.unwrap_or(policy.worktrees()) {
+        return false;
+    }
+    let Some(capabilities) = config
+        .role
+        .as_deref()
+        .and_then(|role| roles.capabilities(role).ok())
+    else {
+        return false;
+    };
+    match capabilities.scope() {
+        roles::EditScope::Workspace => true,
+        roles::EditScope::Deliverables => false,
+        roles::EditScope::ReadOnly => capabilities.can.contains(&roles::Action::Commit),
+    }
+}
+
 fn append_warning(result: &mut Value, warning: String) {
     result["warning"] = match result["warning"].as_str() {
         Some(existing) => format!("{existing}\n{warning}"),
@@ -707,6 +737,12 @@ fn append_warning(result: &mut Value, warning: String) {
 
 pub fn worktrees(room: &Room, clean: bool) -> Result<()> {
     let leftovers = workspace::list_leftovers(room)?;
+    if !RoomPolicy::load(room.path())?.worktrees() {
+        println!("Worktrees are off for this room ([workspace] worktrees = false).");
+    }
+    if let Ok(estimate) = workspace::checkout_estimate(room) {
+        println!("{}", estimate.summary());
+    }
     if leftovers.is_empty() {
         println!("No leftover worktrees.");
     }

@@ -14,6 +14,8 @@ use crate::{platform::SandboxHome, workspace::Access};
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 pub const DEFAULT_HARD_TIMEOUT: Duration = Duration::from_secs(3600);
 pub const DEFAULT_PROGRESS_CHARS: usize = 400;
+/// Writing jobs run in their own Git checkout unless the room turns it off (issue 72).
+pub const DEFAULT_WORKTREES: bool = true;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -356,7 +358,8 @@ pub struct RoomPolicy {
     pub notes_path: Option<PathBuf>,
     pub default_junior: Access,
     pub default_senior: Access,
-    pub worktrees: bool,
+    /// `[workspace] worktrees`; `None` when room.toml leaves it out (see [`Self::worktrees`]).
+    pub worktrees: Option<bool>,
     pub merge: MergePolicy,
     pub tests: TestPolicy,
     pub leader: LeaderPolicy,
@@ -378,7 +381,7 @@ impl Default for RoomPolicy {
             notes_path: None,
             default_junior: Access::Exclusive,
             default_senior: Access::Shared,
-            worktrees: false,
+            worktrees: None,
             merge: MergePolicy::default(),
             tests: TestPolicy::default(),
             leader: LeaderPolicy::default(),
@@ -435,7 +438,7 @@ impl RoomPolicy {
                 field(&mut workspace, "default_junior")?.unwrap_or(policy.default_junior);
             policy.default_senior =
                 field(&mut workspace, "default_senior")?.unwrap_or(policy.default_senior);
-            policy.worktrees = field(&mut workspace, "worktrees")?.unwrap_or_default();
+            policy.worktrees = field(&mut workspace, "worktrees")?;
             known_fields(&workspace, "workspace")?;
         }
         let mut merge = field(&mut root, "merge")?.unwrap_or_default();
@@ -453,6 +456,12 @@ impl RoomPolicy {
             .unwrap_or(policy.leader.max_unread);
         known_fields(&leader, "leader")?;
         Ok(policy)
+    }
+
+    /// Whether writing jobs get their own Git checkout. On unless room.toml sets
+    /// `[workspace] worktrees = false`; a call's `worktree` option overrides both.
+    pub fn worktrees(&self) -> bool {
+        self.worktrees.unwrap_or(DEFAULT_WORKTREES)
     }
 
     pub fn background(&self, mode: Mode, hard_timeout: Duration) -> bool {
@@ -635,7 +644,26 @@ hide = [
         assert!(policy.tests.always.is_empty());
         assert!(policy.tests.env.is_empty());
         assert!(policy.tests.folders.is_empty());
-        assert!(!policy.worktrees);
+        assert!(policy.worktrees());
+        Ok(())
+    }
+
+    #[test]
+    fn worktrees_default_on_and_each_room_can_turn_them_off() -> Result<()> {
+        assert!(RoomPolicy::default().worktrees());
+        assert_eq!(RoomPolicy::default().worktrees, None);
+        // A [workspace] table without the key keeps the default and records no choice.
+        let unset = RoomPolicy::parse("[workspace]\ndefault_junior = \"shared\"")?;
+        assert!(unset.worktrees());
+        assert_eq!(unset.worktrees, None);
+        let off = RoomPolicy::parse("[workspace]\nworktrees = false")?;
+        assert!(!off.worktrees());
+        assert_eq!(off.worktrees, Some(false));
+        assert_eq!(
+            RoomPolicy::parse("[workspace]\nworktrees = true")?.worktrees,
+            Some(true)
+        );
+        assert!(error("[workspace]\nworktrees = \"no\"").contains("worktrees"));
         Ok(())
     }
 
@@ -761,7 +789,7 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
             policy.tests.folders.get(Path::new("crates/roomia-core")),
             Some(&"cargo test -p roomia-core".to_string())
         );
-        assert!(!policy.worktrees);
+        assert_eq!(policy.worktrees, Some(true));
         Ok(())
     }
 }
