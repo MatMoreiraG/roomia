@@ -44,7 +44,7 @@ impl Instance {
         Self::resolve_at(room.path(), settings, name)
     }
 
-    fn resolve_at(path: &Path, settings: &Settings, name: &str) -> Result<Self> {
+    pub fn resolve_at(path: &Path, settings: &Settings, name: &str) -> Result<Self> {
         let names = Names::load();
         let name = id(settings, &names, name);
         if settings.adapter(name) == Some(name) {
@@ -191,12 +191,25 @@ impl Instance {
     }
 
     pub fn installed(&self, room: &Room) -> bool {
-        let workspace = room.workspace();
+        self.installed_in(&room.workspace())
+    }
+
+    /// Whether every command the agent runs is found from `workspace` (see [`Self::commands`]).
+    pub fn installed_in(&self, workspace: &Path) -> bool {
+        self.commands()
+            .iter()
+            .all(|command| executable(workspace, command.as_ref()))
+    }
+
+    /// The commands the agent needs on PATH.
+    pub fn commands(&self) -> Vec<std::ffi::OsString> {
         if self.adapter == Agent::Local {
-            executable(&workspace, "opencode".as_ref())
-                && executable(&workspace, Config::default().local_ctl.as_os_str())
+            vec![
+                "opencode".into(),
+                Config::default().local_ctl.into_os_string(),
+            ]
         } else {
-            executable(&workspace, self.adapter.name().as_ref())
+            vec![self.adapter.name().into()]
         }
     }
 

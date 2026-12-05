@@ -1,0 +1,750 @@
+//! Room profiles (#67, part 1): a named set of room settings that a new room is made from.
+//!
+//! A profile is one TOML file, `profiles/NAME.toml` under the user's roomia config directory
+//! ([`crate::quota::config_root`], so `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`), plus the
+//! built-in [`STANDARD`] profile shipped in `profiles/standard.toml`. It holds every room setting
+//! except quota and the leader:
+//!
+//! - `description`: one line for `roomia profile list`.
+//! - `agents = ["claude", "codex"]`: the agents in the room. Each must be installed, or the room
+//!   refuses to start; built-in agents left out are written to routing.toml as disabled. Without
+//!   the list every built-in agent is in and routing skips the missing ones, as before profiles.
+//! - the room.toml tables ([`ROOM_TABLES`]) with the room.toml keys.
+//! - `[routing.AGENT]`: the routing.toml keys of an agent. A registered account (`claude2`) needs
+//!   no `adapter`; its adapter and directory come from the user's account list at `roomia init`.
+//!
+//! Quota (`[limits]`, an agent's `limits`), the leader (`[posture] leader`), the workspace path
+//! and an account's `config_dir` are refused with the reason: they belong to the user or the room.
+//!
+//! `roomia init [NAME]` renders the profile into the new room's room.toml and routing.toml
+//! ([`Profile::render`]) and records the profile in room.toml as `[profile] name = "NAME"`. The
+//! room files stay the place every reader looks, so nothing else changes; the profile file is
+//! never rewritten. Before a room comes up, [`check`] runs every room configuration reader and
+//! loads the room's profile, and the CLI adds the installed-agent check.
+//!
+//! Not built yet, with the place each one goes:
+//! - The install questionnaire writes `profiles/NAME.toml` and `[profile] default = "NAME"` in
+//!   `config.toml`; [`default_name`] already reads that key.
+//! - The 'leader may change' checkbox: the key [`LEADER_MAY_CHANGE`] is reserved in profiles and
+//!   refused for now. It would hold the setting paths (`room.chairs`) the leader may change.
+//! - The change log (what, when, why) of leader changes: nothing reads or writes one yet.
+//! - The custom-difference file: room.toml `[profile]` accepts only `name` today; a later key
+//!   there would link the room to its difference file, and comparing the room files with
+//!   [`Profile::render`] gives the difference.
+
+use std::{
+    collections::BTreeSet,
+    fmt, fs, io,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::{
+    call_policy::{RoomPolicy, field, known_fields},
+    quota::config_root,
+    roles,
+    room::Room,
+    route::{self, Settings, valid_agent_name},
+};
+
+/// The profile roomia ships; it gives the settings a room had before profiles existed.
+pub const STANDARD: &str = "standard";
+const STANDARD_TEXT: &str = include_str!("../profiles/standard.toml");
+
+/// The room.toml tables a profile may set.
+pub const ROOM_TABLES: [&str; 15] = [
+    "room",
+    "workspace",
+    "calls",
+    "mcp",
+    "merge",
+    "tests",
+    "leader",
+    "accounts",
+    "lessons",
+    "statusline",
+    "on_finish",
+    "posture",
+    "sandbox",
+    "protect",
+    "roles",
+];
+
+/// Reserved for the 'leader may change' checkbox (#67, not built yet).
+pub const LEADER_MAY_CHANGE: &str = "leader_may_change";
+
+const QUOTA: &str = "quota is not part of a profile: account limits live in the user-wide budgets \
+                     file and a room override is set by the user with `roomia limits set --room`";
+const ACCOUNTS: &str = "an account's directory is not part of a profile: name the account (for \
+                        example claude2) and roomia takes its directory from `roomia account`";
+
+/// Whether `name` can name a profile file: lowercase letters, digits, `-` and `_`.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+}
+
+/// The folder of the user's profiles.
+pub fn dir() -> Result<PathBuf> {
+    Ok(config_root()
+        .context("HOME or XDG_CONFIG_HOME is required to find profiles")?
+        .join("profiles"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    Builtin,
+    File(PathBuf),
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Builtin => f.write_str("built into roomia"),
+            Self::File(path) => write!(f, "{}", path.display()),
+        }
+    }
+}
+
+/// A profile's text and where it came from, without checking its settings.
+pub fn read(name: &str) -> Result<(Source, String)> {
+    ensure!(
+        valid_name(name),
+        "invalid profile name {name:?}: use lowercase letters, digits, - and _"
+    );
+    if name == STANDARD {
+        return Ok((Source::Builtin, STANDARD_TEXT.to_owned()));
+    }
+    let path = dir()?.join(format!("{name}.toml"));
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok((Source::File(path), text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => bail!(
+            "no profile named {name}: {} does not exist (`roomia profile list` shows the profiles)",
+            path.display()
+        ),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The user's default profile: `[profile] default` in the user `config.toml`, else
+/// [`STANDARD`]. The install questionnaire (not built yet) will set it.
+pub fn default_name() -> Result<String> {
+    let Some(path) = config_root().map(|root| root.join("config.toml")) else {
+        return Ok(STANDARD.into());
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(STANDARD.into()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let default = (|| -> Result<Option<String>> {
+        let mut root: toml::Table = toml::from_str(&text)?;
+        let Some(mut table) = field::<toml::Table>(&mut root, "profile")? else {
+            return Ok(None);
+        };
+        let name = field::<String>(&mut table, "default")?;
+        known_fields(&table, "profile")?;
+        if let Some(name) = &name {
+            ensure!(
+                valid_name(name),
+                "invalid profile name {name:?} in profile.default"
+            );
+        }
+        Ok(name)
+    })()
+    .with_context(|| format!("reading {}", path.display()))?;
+    Ok(default.unwrap_or_else(|| STANDARD.into()))
+}
+
+/// One line of `roomia profile list`.
+pub struct Entry {
+    pub name: String,
+    pub source: Source,
+    pub description: Option<String>,
+    /// Why the profile cannot be used, when it cannot.
+    pub error: Option<String>,
+}
+
+/// The standard profile, then the user's profiles by name, each checked.
+pub fn list() -> Result<Vec<Entry>> {
+    let entry = |name: String, source: Source, checked: Result<Option<String>>| {
+        let (description, error) = match checked {
+            Ok(description) => (description, None),
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+        Entry {
+            name,
+            source,
+            description,
+            error,
+        }
+    };
+    let describe = |name: &str, source: Source, text: &str| {
+        Profile::parse(name, source, text).map(|profile| profile.description)
+    };
+    let mut entries = vec![entry(
+        STANDARD.into(),
+        Source::Builtin,
+        describe(STANDARD, Source::Builtin, STANDARD_TEXT),
+    )];
+    let dir = dir()?;
+    let mut files = match fs::read_dir(&dir) {
+        Ok(files) => files
+            .map(|file| Ok(file?.path()))
+            .collect::<io::Result<Vec<_>>>()?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", dir.display())),
+    };
+    files.retain(|path| path.extension().is_some_and(|ext| ext == "toml"));
+    files.sort();
+    for path in files {
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let source = Source::File(path.clone());
+        let checked = if !valid_name(&name) {
+            Err(anyhow::anyhow!(
+                "not a valid profile name: use lowercase letters, digits, - and _"
+            ))
+        } else if name == STANDARD {
+            Err(anyhow::anyhow!(
+                "standard is roomia's own profile; give this file another name"
+            ))
+        } else {
+            fs::read_to_string(&path)
+                .map_err(anyhow::Error::from)
+                .and_then(|text| describe(&name, source.clone(), &text))
+        };
+        entries.push(entry(name, source, checked));
+    }
+    Ok(entries)
+}
+
+/// A checked profile.
+#[derive(Debug)]
+pub struct Profile {
+    pub name: String,
+    pub source: Source,
+    pub description: Option<String>,
+    /// The agents in the room; `None` keeps every built-in agent.
+    pub agents: Option<Vec<String>>,
+    /// The room.toml tables.
+    room: toml::Table,
+    /// `[routing.AGENT]` tables by agent.
+    routing: toml::Table,
+}
+
+/// A registered account a profile names, as `roomia account` knows it.
+pub struct AccountDir {
+    pub service: String,
+    pub dir: PathBuf,
+}
+
+/// The files a new room gets from a profile.
+pub struct Rendered {
+    pub room: String,
+    pub routing: String,
+}
+
+fn built_in(agent: &str) -> bool {
+    Settings::default().adapter(agent) == Some(agent)
+}
+
+/// An agent table without `adapter` whose name is not a built-in agent names a registered account.
+fn names_account(agent: &str, table: Option<&toml::Table>) -> bool {
+    !built_in(agent) && table.is_none_or(|table| !table.contains_key("adapter"))
+}
+
+impl Profile {
+    pub fn load(name: &str) -> Result<Self> {
+        let (source, text) = read(name)?;
+        Self::parse(name, source, &text)
+    }
+
+    pub fn parse(name: &str, source: Source, text: &str) -> Result<Self> {
+        Self::parse_text(name, source, text).with_context(|| format!("profile {name}"))
+    }
+
+    fn parse_text(name: &str, source: Source, text: &str) -> Result<Self> {
+        let mut root: toml::Table = toml::from_str(text)?;
+        let description = field::<String>(&mut root, "description")?;
+        let agents = field::<Vec<String>>(&mut root, "agents")
+            .context("agents must be an array of agent names")?;
+        if let Some(agents) = &agents {
+            ensure!(!agents.is_empty(), "agents must name at least one agent");
+            let mut seen = BTreeSet::new();
+            for agent in agents {
+                ensure!(
+                    valid_agent_name(agent),
+                    "invalid agent name {agent:?} in agents"
+                );
+                ensure!(seen.insert(agent), "agents names {agent} twice");
+            }
+        }
+        ensure!(
+            !root.contains_key(LEADER_MAY_CHANGE),
+            "{LEADER_MAY_CHANGE} is not supported yet; every setting is fixed by the profile"
+        );
+        ensure!(
+            !root.contains_key("profile"),
+            "[profile] belongs in a room's room.toml, not in a profile"
+        );
+        ensure!(!root.contains_key("limits"), "[limits]: {QUOTA}");
+        match root.get("workspace") {
+            Some(toml::Value::Table(table)) => ensure!(
+                !table.contains_key("path"),
+                "workspace.path belongs to the room, not to a profile"
+            ),
+            Some(_) => bail!("the workspace path belongs to the room, not to a profile"),
+            None => {}
+        }
+        if let Some(toml::Value::Table(table)) = root.get("posture") {
+            ensure!(
+                !table.contains_key("leader"),
+                "posture.leader: the leader is not part of a profile; set it in the room or with \
+                 ROOMIA_LEADER"
+            );
+        }
+        let routing: toml::Table = field(&mut root, "routing")
+            .context("routing must hold one table per agent")?
+            .unwrap_or_default();
+        for (key, value) in &root {
+            ensure!(
+                ROOM_TABLES.contains(&key.as_str()),
+                "unknown setting {key}; a profile takes description, agents, [routing.AGENT] and \
+                 the room.toml tables {}",
+                ROOM_TABLES.join(", ")
+            );
+            ensure!(value.is_table(), "{key} must be a table");
+        }
+        // The room settings go through the readers the room uses.
+        let room_text = toml::to_string(&root)?;
+        RoomPolicy::parse(&room_text)?;
+        roles::Policy::from_table(root.clone(), true)?;
+        crate::call_policy::sandbox_settings(&mut root.clone())?;
+        crate::lessons::max_lines_in(&room_text)?;
+        let mut own = toml::Table::new();
+        for (agent, value) in &routing {
+            let table = value
+                .as_table()
+                .with_context(|| format!("routing.{agent} must be a table"))?;
+            ensure!(
+                valid_agent_name(agent),
+                "invalid agent name {agent:?} in routing"
+            );
+            ensure!(
+                !table.contains_key("limits"),
+                "routing.{agent}.limits: {QUOTA}"
+            );
+            ensure!(
+                !table.contains_key("config_dir"),
+                "routing.{agent}.config_dir: {ACCOUNTS}"
+            );
+            if let Some(agents) = &agents {
+                ensure!(
+                    agents.contains(agent),
+                    "[routing.{agent}] is for an agent missing from agents"
+                );
+                ensure!(
+                    table.get("enabled") != Some(&toml::Value::Boolean(false)),
+                    "routing.{agent}.enabled = false contradicts agents, which puts {agent} in \
+                     the room"
+                );
+            }
+            if !names_account(agent, Some(table)) {
+                own.insert(agent.clone(), value.clone());
+            }
+        }
+        // Account tables are checked by `render`, once the account's adapter is known.
+        Settings::parse_at(&toml::to_string(&own)?, Path::new("/"))?;
+        Ok(Self {
+            name: name.into(),
+            source,
+            description,
+            agents,
+            room: root,
+            routing,
+        })
+    }
+
+    /// The room.toml and routing.toml of a new room at `room`. `account` looks up an agent the
+    /// profile names that is neither built in nor given an adapter.
+    pub fn render(
+        &self,
+        room: &Path,
+        account: impl Fn(&str) -> Result<Option<AccountDir>>,
+    ) -> Result<Rendered> {
+        let name = &self.name;
+        let mut room_text = roles::ROOM_DEFAULTS.to_owned();
+        room_text.push_str(&format!(
+            "\n# This room was created from profile {name} ({}).\n# The settings below come \
+             from it; the commented ones above are the defaults.\n",
+            self.source
+        ));
+        let mut pointer = toml::Table::new();
+        pointer.insert(
+            "profile".into(),
+            toml::Value::Table(toml::Table::from_iter([(
+                "name".to_owned(),
+                toml::Value::String(name.clone()),
+            )])),
+        );
+        room_text.push_str(&toml::to_string(&pointer)?);
+        if !self.room.is_empty() {
+            room_text.push('\n');
+            room_text.push_str(&toml::to_string(&self.room)?);
+        }
+        RoomPolicy::parse(&room_text).context("room.toml from the profile")?;
+
+        let mut document: toml_edit::DocumentMut = route::DEFAULT_CONFIG.parse()?;
+        let listed = self.agents.iter().flatten();
+        let accounts: BTreeSet<&String> = self
+            .routing
+            .iter()
+            .filter(|(agent, value)| names_account(agent, value.as_table()))
+            .map(|(agent, _)| agent)
+            .chain(listed.filter(|agent| names_account(agent, None)))
+            .collect();
+        for agent in accounts {
+            let found = account(agent)?.with_context(|| {
+                format!(
+                    "profile {name} names {agent}, which is neither a built-in agent nor an \
+                     account on this machine: add it with `roomia account add SERVICE --name \
+                     {agent}` or give [routing.{agent}] an adapter"
+                )
+            })?;
+            let table = table_mut(&mut document, agent)?;
+            table.insert("adapter", toml_edit::value(found.service));
+            table.insert(
+                "config_dir",
+                toml_edit::value(
+                    found
+                        .dir
+                        .to_str()
+                        .context("account directory is not UTF-8")?,
+                ),
+            );
+        }
+        for (agent, value) in &self.routing {
+            let settings = value.as_table().context("routing entry must be a table")?;
+            let table = table_mut(&mut document, agent)?;
+            for (key, value) in settings {
+                table.insert(key, edit_item(value)?);
+            }
+        }
+        if let Some(agents) = &self.agents {
+            for agent in Settings::default().agents() {
+                if !agents.iter().any(|listed| listed == agent) {
+                    table_mut(&mut document, agent)?.insert("enabled", toml_edit::value(false));
+                }
+            }
+        }
+        let routing = document.to_string();
+        Settings::parse_at(&routing, room).context("routing.toml from the profile")?;
+        Ok(Rendered {
+            room: room_text,
+            routing,
+        })
+    }
+}
+
+fn table_mut<'a>(
+    document: &'a mut toml_edit::DocumentMut,
+    agent: &str,
+) -> Result<&'a mut dyn toml_edit::TableLike> {
+    document
+        .entry(agent)
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .with_context(|| format!("[{agent}] must be a table"))
+}
+
+fn edit_item(value: &toml::Value) -> Result<toml_edit::Item> {
+    let mut wrapper = toml::Table::new();
+    wrapper.insert("value".into(), value.clone());
+    let mut document: toml_edit::DocumentMut = toml::to_string(&wrapper)?.parse()?;
+    document
+        .remove("value")
+        .context("could not convert a profile value")
+}
+
+/// The profile a room.toml points to with `[profile] name`.
+pub fn room_profile(text: &str) -> Result<Option<String>> {
+    let mut root: toml::Table = toml::from_str(text)?;
+    let Some(mut table) = field::<toml::Table>(&mut root, "profile")? else {
+        return Ok(None);
+    };
+    let name =
+        field::<String>(&mut table, "name")?.context("[profile] needs name = \"PROFILE\"")?;
+    ensure!(
+        valid_name(&name),
+        "invalid profile name {name:?} in [profile]"
+    );
+    known_fields(&table, "profile")?;
+    Ok(Some(name))
+}
+
+/// What [`check`] found.
+pub struct Check {
+    /// Every problem that keeps the room from starting, one line each.
+    pub problems: Vec<String>,
+    /// The room's profile, when it points to one that loads.
+    pub profile: Option<Profile>,
+    /// routing.toml, when it reads.
+    pub settings: Option<Settings>,
+}
+
+/// Runs every reader of the room's configuration and loads its profile, collecting all problems
+/// instead of stopping at the first. The CLI adds the check that the profile's agents are
+/// installed, which needs the account list.
+pub fn check(room: &Room) -> Check {
+    let path = room.path();
+    let mut problems = Vec::new();
+    let mut note = |result: Result<()>| {
+        if let Err(error) = result {
+            problems.push(format!("{error:#}"));
+        }
+    };
+    let config = path.join("room.toml");
+    let text = match fs::read_to_string(&config) {
+        Ok(text) => match toml::from_str::<toml::Table>(&text) {
+            Ok(_) => Some(text),
+            Err(error) => {
+                note(Err(error).with_context(|| format!("reading {}", config.display())));
+                None
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(String::new()),
+        Err(error) => {
+            note(Err(error).with_context(|| format!("reading {}", config.display())));
+            None
+        }
+    };
+    let mut profile = None;
+    if let Some(text) = text {
+        let context = || format!("reading {}", config.display());
+        note(RoomPolicy::load(path).map(drop));
+        note(roles::Policy::load(room).map(drop).with_context(context));
+        note(
+            crate::call_policy::sandbox_home(path)
+                .map(drop)
+                .with_context(context),
+        );
+        note(
+            crate::lessons::max_lines_in(&text)
+                .map(drop)
+                .with_context(context),
+        );
+        match room_profile(&text).with_context(context) {
+            Ok(Some(name)) => match Profile::load(&name) {
+                Ok(loaded) => profile = Some(loaded),
+                Err(error) => note(Err(error).with_context(|| {
+                    format!(
+                        "room.toml points to profile {name}; restore the profile or remove \
+                         [profile] from room.toml"
+                    )
+                })),
+            },
+            Ok(None) => {}
+            Err(error) => note(Err(error)),
+        }
+    }
+    let settings = match Settings::load(path) {
+        Ok(settings) => Some(settings),
+        Err(error) => {
+            note(Err(error));
+            None
+        }
+    };
+    Check {
+        problems,
+        profile,
+        settings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Profile> {
+        Profile::parse("test", Source::Builtin, text)
+    }
+
+    fn no_accounts(_: &str) -> Result<Option<AccountDir>> {
+        Ok(None)
+    }
+
+    #[test]
+    fn standard_renders_the_files_a_room_had_before_profiles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = Room::init(dir.path().join("legacy"))?;
+        let profile = Profile::load(STANDARD)?;
+        assert_eq!(profile.source, Source::Builtin);
+        assert!(profile.agents.is_none());
+        let rendered = profile.render(dir.path(), no_accounts)?;
+        assert_eq!(
+            rendered.routing,
+            fs::read_to_string(legacy.path().join("routing.toml"))?
+        );
+        assert!(rendered.room.starts_with(roles::ROOM_DEFAULTS));
+        assert_eq!(room_profile(&rendered.room)?.as_deref(), Some(STANDARD));
+        assert!(
+            STANDARD_TEXT.contains(crate::adapters::opencode::DEFAULT_FREE_MODEL),
+            "the standard profile keeps the OpenCode default model"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn renders_room_settings_agents_and_accounts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let login = dir.path().join("claude2-login");
+        fs::create_dir(&login)?;
+        let profile = parse(
+            r#"
+description = "small"
+agents = ["claude", "claude2", "opencode"]
+[room]
+chairs = 2
+[workspace]
+worktrees = false
+[roles.senior]
+max_time = "30m"
+[routing.claude]
+model = "opus"
+weight = 5
+tiers = ["junior", "senior"]
+[routing.claude2]
+model = "sonnet"
+"#,
+        )?;
+        assert_eq!(profile.description.as_deref(), Some("small"));
+        let rendered = profile.render(dir.path(), |agent| {
+            Ok((agent == "claude2").then(|| AccountDir {
+                service: "claude".into(),
+                dir: login.clone(),
+            }))
+        })?;
+        let policy = RoomPolicy::parse(&rendered.room)?;
+        assert_eq!(policy.chairs, 2);
+        assert_eq!(policy.worktrees, Some(false));
+        assert_eq!(room_profile(&rendered.room)?.as_deref(), Some("test"));
+        let settings = Settings::parse_at(&rendered.routing, dir.path())?;
+        assert_eq!(settings.model("claude"), Some("opus"));
+        assert_eq!(settings.adapter("claude2"), Some("claude"));
+        assert_eq!(settings.model("claude2"), Some("sonnet"));
+        assert_eq!(
+            settings.config_dir("claude2"),
+            Some(login.canonicalize()?.as_path())
+        );
+        let routing: toml::Table = toml::from_str(&rendered.routing)?;
+        for agent in ["codex", "agy", "copilot", "local"] {
+            assert_eq!(
+                routing[agent]["enabled"],
+                toml::Value::Boolean(false),
+                "{agent} is out"
+            );
+        }
+        assert!(routing["claude"].get("enabled").is_none());
+        // The commented defaults stay in routing.toml for reference.
+        assert!(rendered.routing.contains("# weight = 3"));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_account_is_refused_at_render() -> Result<()> {
+        let profile = parse("agents = [\"claude9\"]\n")?;
+        let error = profile
+            .render(Path::new("/"), no_accounts)
+            .err()
+            .context("should fail")?;
+        assert!(
+            format!("{error:#}").contains("roomia account add"),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_quota_leader_and_unknown_settings_with_reasons() {
+        for (text, reason) in [
+            ("[limits.claude]\nweekly_cap = 50\n", "quota is not part"),
+            (
+                "[routing.codex]\nlimits = { weekly = 50 }\n",
+                "quota is not part",
+            ),
+            ("[posture]\nleader = \"claude2\"\n", "leader is not part"),
+            ("[workspace]\npath = \"/x\"\n", "belongs to the room"),
+            ("workspace = \"/x\"\n", "belongs to the room"),
+            (
+                "[routing.claude2]\nconfig_dir = \"/x\"\n",
+                "account's directory",
+            ),
+            ("[rooom]\nchairs = 2\n", "unknown setting rooom"),
+            ("[room]\nchairs = 0\n", "chairs must be positive"),
+            ("[room]\nchair = 2\n", "unknown setting room.chair"),
+            ("[calls]\ntimeout = \"soon\"\n", "timeout"),
+            ("[routing.codex]\nweight = \"high\"\n", "weight"),
+            ("[routing.nope]\nadapter = \"nope\"\n", "unknown adapter"),
+            ("[sandbox]\nhome = \"open\"\n", "home"),
+            ("[lessons]\nmax_lines = 0\n", "max_lines"),
+            ("[roles.senior]\nmax_effort = \"huge\"\n", "effort"),
+            ("agents = []\n", "at least one"),
+            ("agents = [\"codex\", \"codex\"]\n", "twice"),
+            (
+                "agents = [\"codex\"]\n[routing.claude]\nmodel = \"opus\"\n",
+                "missing from agents",
+            ),
+            (
+                "agents = [\"codex\"]\n[routing.codex]\nenabled = false\n",
+                "contradicts agents",
+            ),
+            (
+                "leader_may_change = [\"room.chairs\"]\n",
+                "not supported yet",
+            ),
+            ("[profile]\nname = \"x\"\n", "room.toml"),
+            ("[room\n", "TOML"),
+        ] {
+            let error = format!("{:#}", parse(text).expect_err(text));
+            assert!(
+                error.to_lowercase().contains(&reason.to_lowercase()),
+                "{text:?} gave {error:?}"
+            );
+            assert!(error.starts_with("profile test"), "{error}");
+        }
+    }
+
+    #[test]
+    fn room_pointer_takes_only_a_valid_name() -> Result<()> {
+        assert_eq!(room_profile("[room]\nchairs = 2\n")?, None);
+        assert_eq!(
+            room_profile("[profile]\nname = \"mine\"\n")?.as_deref(),
+            Some("mine")
+        );
+        assert!(room_profile("[profile]\n").is_err());
+        assert!(room_profile("[profile]\nname = \"../x\"\n").is_err());
+        assert!(room_profile("[profile]\nname = \"x\"\ncustom = \"d.toml\"\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn names_are_file_safe() {
+        for good in ["standard", "issue-67-part1", "a_b", "9"] {
+            assert!(valid_name(good), "{good}");
+        }
+        for bad in ["", "-x", "_x", "A", "a/b", "a.b", "..", &"x".repeat(65)] {
+            assert!(!valid_name(bad), "{bad}");
+        }
+    }
+}

@@ -447,11 +447,16 @@ pub struct AgentRoles {
 impl Policy {
     pub fn load(room: &Room) -> Result<Self> {
         let trusted = trust::is_trusted(room)?;
-        let mut root: toml::Table = match fs::read_to_string(room.path().join("room.toml")) {
+        let root: toml::Table = match fs::read_to_string(room.path().join("room.toml")) {
             Ok(text) => toml::from_str(&text)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Default::default(),
             Err(error) => return Err(error.into()),
         };
+        Self::from_table(root, trusted)
+    }
+
+    /// The role policy of a parsed room.toml (or a profile's room settings).
+    pub(crate) fn from_table(mut root: toml::Table, trusted: bool) -> Result<Self> {
         let mut ignored = Vec::new();
         let mut roles: BTreeMap<_, _> = ["intern", "junior", "senior"]
             .into_iter()
