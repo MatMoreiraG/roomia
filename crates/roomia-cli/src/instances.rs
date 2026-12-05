@@ -119,6 +119,7 @@ fn stale_accounts(
     instances: &[Instance],
     quota: impl Fn(&Instance) -> Quota,
     now: chrono::DateTime<Utc>,
+    force: bool,
 ) -> Vec<&Instance> {
     let mut seen = Vec::new();
     instances
@@ -128,11 +129,13 @@ fn stale_accounts(
             let key = instance.quota_key();
             let fresh = seen.contains(&key);
             seen.push(key);
-            !fresh && is_stale(&quota(instance), now)
+            !fresh && (force || is_stale(&quota(instance), now))
         })
         .collect()
 }
 
+/// With `force`, every account counts as stale, so a deliberate manual refresh is not skipped by the
+/// 30 minute rule.
 /// Refresh each stale Claude account (a minimal paid call) and Codex account (its app-server, no
 /// model call). Returns one line per Claude or Codex account (and per other adapter when `named`); one failure never
 /// stops the rest.
@@ -141,13 +144,14 @@ pub fn refresh_accounts(
     settings: &Settings,
     instances: &[Instance],
     named: bool,
+    force: bool,
 ) -> Vec<String> {
     let budgets = Budgets::load(Some(path));
     let now = Utc::now();
     let quota = |i: &Instance| i.quota(path, settings, &budgets);
     let stale: Vec<_> = [Agent::Claude, Agent::Codex]
         .into_iter()
-        .flat_map(|adapter| stale_accounts(adapter, instances, quota, now))
+        .flat_map(|adapter| stale_accounts(adapter, instances, quota, now, force))
         .collect();
     let mut lines = Vec::new();
     for instance in instances {
@@ -232,9 +236,19 @@ mod tests {
                         _ => quota("codex", Some(TimeDelta::hours(9))),
                     },
                     now,
+                    false,
                 );
                 let names: Vec<_> = picked.iter().map(|i| i.name()).collect();
                 assert_eq!(names, ["claude2", "claude3"]);
+                let forced = stale_accounts(
+                    Agent::Claude,
+                    &all,
+                    |_| quota("claude", Some(TimeDelta::minutes(1))),
+                    now,
+                    true,
+                );
+                let names: Vec<_> = forced.iter().map(|i| i.name()).collect();
+                assert_eq!(names, ["claude1", "claude2", "claude3"]);
             },
         );
     }
