@@ -100,4 +100,6 @@ cargo build --release --target-dir /var/tmp/roomia-gpui-term-target
 9. Exit: after the CLI exits, the window closes and the log ends with `PANE0_EXIT=…` and `KEY_TO_GLYPH_P50_US=…`.
 10. Codex, 10 minutes: run `--cmd "roomia --room \"$ROOM\" lead codex"`, logged to `/var/tmp/gpui-term-codex.log`, and repeat 2, 4 (Shift+Enter under kitty flags), 6, 8 and 9.
 
+Fixes from the first human test (not re-checked in the GUI): dragging past the top or bottom edge scrolls every 50 ms and extends the selection; installed CJK fonts are appended to the font fallbacks, after the Nerd fonts; a `KEY_TO_GLYPH` sample counts only if output is painted within 500 ms of the key, and the rest are reported as `KEY_TO_GLYPH_DROPPED`; `--cmd` runs under `trap : INT`, so Ctrl+C ends the pane with `code 130` rather than `signal Interrupt` (the shell had re-raised SIGINT on itself).
+
 Record each failure as the step, the expected result and what was seen, plus the `KEY_TO_GLYPH_P50_US` values from both logs.

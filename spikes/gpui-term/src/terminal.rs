@@ -100,7 +100,12 @@ impl Program<'_> {
                 // would then lead its own session with this app as its parent.
                 let mut sh = CommandBuilder::new("/bin/sh");
                 sh.arg("-c");
-                sh.arg(format!("{line}\nexit $?"));
+                // Ctrl+C signals the whole foreground group, the shell included. A shell with no
+                // INT trap re-raises SIGINT on itself after a child dies of it, so the pane would
+                // end with "signal Interrupt" instead of the child's status. A no-op trap keeps
+                // the shell alive to run `exit $?` and, unlike `trap ''`, is reset on exec, so the
+                // command still gets the default SIGINT action.
+                sh.arg(format!("trap : INT\n{line}\nexit $?"));
                 sh
             }
         };
@@ -463,6 +468,8 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+        // The shell survives the SIGINT it shares with its child and reports 128 + SIGINT.
+        assert_eq!(pane.exit_status().as_deref(), Some("code 130"));
     }
 
     #[test]

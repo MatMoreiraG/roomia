@@ -2,6 +2,7 @@
 name = "gpui-term"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-only"
 
 [dependencies]
 gpui = { git = "https://github.com/zed-industries/zed", rev = "48293a780e93c758b15fe947a6a8e235fa6bde91" }
