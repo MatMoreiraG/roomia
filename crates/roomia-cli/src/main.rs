@@ -35,6 +35,7 @@ mod lesson_log;
 mod manual;
 mod mcp;
 mod plan;
+mod profiles;
 mod providers;
 mod statusline;
 
@@ -62,9 +63,18 @@ enum Action {
         #[arg(long)]
         no_color: bool,
     },
+    /// Create a room here from a profile (the default profile without NAME), or re-initialize
+    /// an existing room.
     Init {
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Profile for a new room; `roomia profile list` shows them.
+        profile: Option<String>,
+    },
+    /// List or show room profiles.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
     },
     /// Show agent roles and allowed actions.
     Agents {
@@ -269,6 +279,14 @@ enum Action {
         #[arg(long, hide = true)]
         run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// List roomia's standard profile and the user's profiles; * marks the default.
+    List,
+    /// Print a profile (the default without NAME) and check it.
+    Show { name: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -799,9 +817,16 @@ fn run(
                 providers::claude_code::statusline::run(explicit_room, no_color);
             }
         }
-        Action::Init { workspace } => {
+        Action::Profile { action } => match action {
+            ProfileAction::List => profiles::list()?,
+            ProfileAction::Show { name } => profiles::show(name.as_deref())?,
+        },
+        Action::Init { workspace, profile } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
+            let configured = existing
+                || room_path.join("room.toml").try_exists()?
+                || room_path.join("routing.toml").try_exists()?;
             // A new `.roomia` room works on the project folder that holds it, not on itself.
             let workspace = workspace.or_else(|| {
                 (room_path.file_name().is_some_and(|name| name == ".roomia")
@@ -816,7 +841,28 @@ fn run(
                     }
                 })
             });
-            let room = Room::init_with_workspace(room_path, workspace.as_deref())?;
+            let room = if configured {
+                // An existing room keeps its files; only missing ones are added, as before.
+                if let Some(name) = &profile {
+                    anyhow::bail!(
+                        "{} already holds a room configuration; `roomia init {name}` only \
+                         creates a new room",
+                        room_path.display()
+                    );
+                }
+                Room::init_with_workspace(room_path, workspace.as_deref())?
+            } else {
+                let name = profile.map_or_else(roomia_core::profile::default_name, Ok)?;
+                let path = cwd.join(room_path);
+                let agents_from = workspace.as_ref().map_or(&path, |dir| dir);
+                let rendered = profiles::render_for_init(&name, &path, &cwd.join(agents_from))?;
+                let room = Room::init_from_profile(room_path, workspace.as_deref(), &rendered)?;
+                println!(
+                    "created a room at {} with profile {name}",
+                    room.path().display()
+                );
+                room
+            };
             if !trust::is_trusted(&room)? {
                 if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
                     use io::Write;
@@ -908,6 +954,7 @@ fn run(
         Action::Lead { account, args } => {
             user_terminal()?;
             let room = Room::open(room_path)?;
+            profiles::ensure_room_valid(&room)?;
             lead::run(room.path(), &account, &args)?;
         }
         Action::Login { agent, yes } => {
@@ -1285,6 +1332,7 @@ fn run(
         Action::Worker { once, max_hours } => {
             human_command()?;
             let room = Room::open(room_path)?;
+            profiles::ensure_room_valid(&room)?;
             let max_duration = max_hours
                 .map(|hours| Duration::try_from_secs_f64(hours * 3600.0))
                 .transpose()
@@ -1476,6 +1524,7 @@ fn run(
         }
         Action::Mcp => {
             let room = Room::open(room_path)?;
+            profiles::ensure_room_valid(&room)?;
             mcp::serve(&room, io::stdin().lock(), io::stdout())?;
         }
     }

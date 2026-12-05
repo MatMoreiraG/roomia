@@ -400,12 +400,13 @@ impl RoomPolicy {
         result.with_context(|| format!("reading {}", path.display()))
     }
 
-    fn parse(text: &str) -> Result<Self> {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
         let mut policy = Self::default();
         let mut root: toml::Table = toml::from_str(text)?;
         let mut room = field(&mut root, "room")?.unwrap_or_default();
         policy.chairs = field(&mut room, "chairs")?.unwrap_or(policy.chairs);
         ensure!(policy.chairs > 0, "[room].chairs must be positive");
+        known_fields(&room, "room")?;
         let mut accounts = field(&mut root, "accounts")?.unwrap_or_default();
         policy.account_failover = field(&mut accounts, "failover")?.unwrap_or(false);
         known_fields(&accounts, "accounts")?;
@@ -518,7 +519,12 @@ pub(crate) fn sandbox_home(room: &Path) -> Result<(SandboxHome, Vec<PathBuf>)> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error.into()),
     };
-    let mut sandbox = field(&mut root, "sandbox")?.unwrap_or_default();
+    sandbox_settings(&mut root)
+}
+
+/// `[sandbox]` of a parsed room.toml (or a profile's room settings).
+pub(crate) fn sandbox_settings(root: &mut toml::Table) -> Result<(SandboxHome, Vec<PathBuf>)> {
+    let mut sandbox = field(root, "sandbox")?.unwrap_or_default();
     let home = field(&mut sandbox, "home")?.unwrap_or_default();
     let hide = field(&mut sandbox, "hide")?.unwrap_or_default();
     known_fields(&sandbox, "sandbox")?;
