@@ -1,0 +1,8 @@
+title = "Split a renderer into modules behind a Sink trait"
+kind = "refactor"
+timeout = 1200
+
+[check]
+restore = ["Cargo.toml", "tests/render.rs"]
+timeout = 300
+commands = [["cargo", "test", "--offline", "--test", "render", "--test", "hidden"]]

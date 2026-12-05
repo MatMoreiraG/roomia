@@ -1,0 +1,8 @@
+title = "Token bucket: four reported bugs"
+kind = "small fix"
+timeout = 900
+
+[check]
+restore = ["Cargo.toml", "tests/basic.rs"]
+timeout = 300
+commands = [["cargo", "test", "--offline", "--test", "basic", "--test", "hidden"]]

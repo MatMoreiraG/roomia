@@ -1,0 +1,138 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -21,6 +21,12 @@
+     pub expires_at: u64,
+ }
+ 
++impl Hold {
++    fn is_expired(&self, now: u64) -> bool {
++        now > self.expires_at
++    }
++}
++
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub enum Error {
+     UnknownSku(String),
+@@ -48,7 +54,9 @@
+ pub struct Stockroom {
+     items: BTreeMap<String, Item>,
+     holds: HashMap<u64, Hold>,
+-    next_id: u64,
++    /// Units held per SKU, kept in step with `holds` so `available` does not
++    /// scan every hold.
++    held: HashMap<String, u32>,
+ }
+ 
+ impl Stockroom {
+@@ -71,24 +79,28 @@
+         self.items.get(sku)
+     }
+ 
+-    /// Units on hand minus units in active holds.
+-    pub fn available(&self, sku: &str, now: u64) -> Result<u32, Error> {
++    /// Items in SKU order, `per_page` at a time. Pages past the end are empty.
++    pub fn page(&self, page: usize, per_page: usize) -> Vec<&Item> {
++        let items: Vec<&Item> = self.items.values().collect();
++        let start = page * per_page;
++        items[start..start + per_page].to_vec()
++    }
++
++    /// Units on hand minus units in active holds. Call `expire` first so
++    /// expired holds are not counted.
++    pub fn available(&self, sku: &str) -> Result<u32, Error> {
+         let item = self
+             .items
+             .get(sku)
+             .ok_or_else(|| Error::UnknownSku(sku.to_string()))?;
+-        let held: u32 = self
+-            .holds
+-            .values()
+-            .filter(|hold| hold.sku == sku && now < hold.expires_at)
+-            .map(|hold| hold.qty)
+-            .sum();
++        let held = self.held.get(sku).copied().unwrap_or(0);
+         Ok(item.on_hand - held)
+     }
+ 
+     /// Sets `qty` units aside until `now + ttl`.
+     pub fn hold(&mut self, sku: &str, qty: u32, now: u64, ttl: u64) -> Result<u64, Error> {
+-        let available = self.available(sku, now)?;
++        self.expire(now);
++        let available = self.available(sku)?;
+         if qty > available {
+             return Err(Error::NotEnough {
+                 sku: sku.to_string(),
+@@ -96,8 +108,7 @@
+                 available,
+             });
+         }
+-        self.next_id += 1;
+-        let id = self.next_id;
++        let id = self.holds.len() as u64 + 1;
+         self.holds.insert(
+             id,
+             Hold {
+@@ -107,9 +118,19 @@
+                 expires_at: now.saturating_add(ttl),
+             },
+         );
++        *self.held.entry(sku.to_string()).or_insert(0) += qty;
+         Ok(id)
+     }
+ 
++    /// Places one hold per line, all or nothing.
++    pub fn hold_all(&mut self, lines: &[(&str, u32)], now: u64, ttl: u64) -> Result<Vec<u64>, Error> {
++        let mut ids = Vec::with_capacity(lines.len());
++        for (sku, qty) in lines {
++            ids.push(self.hold(sku, *qty, now, ttl)?);
++        }
++        Ok(ids)
++    }
++
+     /// Cancels a hold.
+     pub fn release(&mut self, id: u64) -> Result<(), Error> {
+         self.holds.remove(&id).map(|_| ()).ok_or(Error::UnknownHold(id))
+@@ -118,7 +139,10 @@
+     /// Turns an active hold into a sale and returns its price in cents.
+     pub fn commit(&mut self, id: u64, now: u64) -> Result<u64, Error> {
+         let hold = self.holds.remove(&id).ok_or(Error::UnknownHold(id))?;
+-        if now >= hold.expires_at {
++        if let Some(held) = self.held.get_mut(&hold.sku) {
++            *held -= hold.qty;
++        }
++        if hold.is_expired(now) {
+             return Err(Error::Expired(id));
+         }
+         let item = self.items.get_mut(&hold.sku).expect("held items exist");
+@@ -126,10 +150,30 @@
+         Ok(u64::from(item.unit_cents) * u64::from(hold.qty))
+     }
+ 
++    /// Price in cents of buying `qty` of each SKU, or `None` if a SKU is unknown.
++    pub fn quote(&self, lines: &[(&str, u32)]) -> Option<u64> {
++        let mut total: u64 = 0;
++        for (sku, qty) in lines {
++            let item = self.items.get(*sku)?;
++            total += u64::from(item.unit_cents * qty);
++        }
++        Some(total)
++    }
++
+     /// Drops expired holds and returns how many were dropped.
+     pub fn expire(&mut self, now: u64) -> usize {
+         let before = self.holds.len();
+-        self.holds.retain(|_, hold| now < hold.expires_at);
++        let held = &mut self.held;
++        self.holds.retain(|_, hold| {
++            if hold.is_expired(now) {
++                if let Some(units) = held.get_mut(&hold.sku) {
++                    *units -= hold.qty;
++                }
++                false
++            } else {
++                true
++            }
++        });
+         before - self.holds.len()
+     }
+ }
