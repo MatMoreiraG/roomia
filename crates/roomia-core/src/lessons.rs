@@ -82,6 +82,11 @@ fn max_lines(room: &Path) -> Result<usize> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(DEFAULT_MAX_LINES),
         Err(error) => return Err(error.into()),
     };
+    max_lines_in(&text)
+}
+
+/// `[lessons] max_lines` of room.toml `text` (or a profile's room settings).
+pub(crate) fn max_lines_in(text: &str) -> Result<usize> {
     let document: toml_edit::DocumentMut = text.parse().context("could not parse room.toml")?;
     let Some(lessons) = document.get("lessons") else {
         return Ok(DEFAULT_MAX_LINES);
