@@ -2290,6 +2290,64 @@ fn names_a_leader_the_room_does_not_route_and_reads_its_quota() -> Result<()> {
 }
 
 #[test]
+fn resolves_a_leader_for_an_unbranded_mcp_client_and_reports_an_invalid_override() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[copilot]\nenabled = false\n",
+    )?;
+    let config = room.path().join("room.toml");
+    fs::write(&config, "[posture]\nleader = 'copilot'\n")?;
+    let cache = dir.path().join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    let now = Utc::now();
+    fs::write(
+        cache.join("copilot-quota.json"),
+        json!({"attempted_at": now, "read_at": now, "snapshot": {
+            "sku": "pro", "entitlement": 1500.0, "remaining": 225.0,
+            "unlimited": false, "overage_permitted": false, "overage_count": 0.0,
+            "verified": true, "reset": now + Duration::days(3)
+        }})
+        .to_string(),
+    )?;
+    let connect = |client: &str| -> Result<String> {
+        let replies = transcript(
+            &room,
+            dir.path(),
+            &[request(
+                1,
+                "initialize",
+                json!({"protocolVersion": "2025-11-25", "clientInfo": {"name": client}}),
+            )],
+            false,
+        )?;
+        Ok(replies[0]["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .to_owned())
+    };
+    let briefing = connect("my-wrapper")?;
+    assert!(
+        briefing.contains("copilot (leader): month 85%"),
+        "{briefing}"
+    );
+    assert!(
+        briefing.contains("posture conserve (month 85% used)"),
+        "{briefing}"
+    );
+
+    fs::write(&config, "[posture]\nleader = 'missing-account'\n")?;
+    let briefing = connect("copilot")?;
+    assert!(
+        briefing.contains("posture unknown (unknown leader account \"missing-account\")"),
+        "{briefing}"
+    );
+    assert!(!briefing.contains("copilot (leader)"), "{briefing}");
+    Ok(())
+}
+
+#[test]
 fn reminds_the_leader_of_its_posture_only_when_it_has_not_seen_it() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;

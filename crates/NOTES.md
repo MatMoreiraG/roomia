@@ -113,7 +113,7 @@ a room instance of that name winning. A name may not be another id or name, and 
 not take one. A name never changes with the role: the briefing shows `claude2 (leader)` and
 `claude (primary)` as marks. `~/.SERVICE-NAME` is recognised for the id and the name.
 
-Primary and leader (`account.rs`, `instances::session_account`, `lead.rs`): accounts live once per
+Primary and leader (`account.rs`, `instances::leader`, `lead.rs`): accounts live once per
 user in `~/.config/roomia/accounts.json`; rooms choose from them. The primary of a service is its
 built-in agent (`claude`, `codex`) on the CLI's default dir (`~/.claude`, `~/.codex`, or
 `ROOMIA_PRIMARY_CLAUDE_DIR` / `ROOMIA_PRIMARY_CODEX_DIR` when the main login lives elsewhere). It never
@@ -149,13 +149,15 @@ here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.
 set `ROOMIA_LEADER=agy` in that server's `env` if posture should use the agy account.
 
 Portable leader identity: any MCP client can name its account with `ROOMIA_LEADER=NAME` in the
-roomia server's `env` (one session), or `[posture] leader = "NAME"` (every session; the env var
-wins). NAME is a built-in agent (`agy`, `opencode`, `copilot`...) or a registered account. All six
-built-in adapters are always room instances (`route.rs` `Settings::default`, which `routing.toml`
-extends but never shrinks), so the named leader's quota comes from its own adapter's reader even
-when it is disabled or never routed (`names_a_leader_the_room_does_not_route_and_reads_its_quota`).
-Without a name or a recognised `clientInfo.name`, the briefing says posture unknown and suggests
-both settings.
+roomia server's `env` for one session, or with `[posture] leader = "NAME"` for every session.
+The environment takes precedence. NAME can be a built-in adapter (`agy`, `opencode`, `copilot`
+and others), a registered account or a room instance. The leader uses its adapter's quota reader even when the room never routes
+jobs to that account. With `ROOMIA_LEADER=claude`, `codex` or `opencode`, also set
+`ROOMIA_LEADER_DIR` to an existing absolute account directory for the briefing and standalone
+status line. For an isolated OpenCode profile, use the directory containing its `config`, `data`,
+`state` and `cache` subdirectories. An unregistered directory is shown with its path. agy and
+Copilot each use their existing single-account quota source. The briefing reports an unknown
+account when a name cannot be resolved and gives quota guidance when a reading is unavailable.
 
 Codex quota and usage fallback read rollouts under the selected directory. When a Codex run fails, roomia reads its rollout (the session file, never `auth.json`) for the provider error in `task_complete.error` (or an `error` event), such as a safety refusal that `codex exec` does not print, and puts it with the tokens used in the failure message; the cost log gets the same token counts. Claude's stream events and
 status line readings use a cache keyed by the canonical config directory. Legacy room readings apply
@@ -372,11 +374,16 @@ On 2026-12-01, `codex exec -m gpt-6-luna` with `-c mcp_servers.roomia.*` ran `ro
 
 #### Status line
 
-Roomia currently embeds chair markers in Claude Code's native footer through its command hook. Codex CLI's native footer supports built-in items only. The same room state is available through `roomia jobs` and MCP independently of the footer.
+Claude Code gets automatic footer updates through its command hook. For other leaders, run
+`ROOMIA_LEADER=codex roomia statusline --standalone --no-color` from within the room, or pass
+`--room PATH`. Replace `codex` with the leader's adapter or account name, or set `[posture] leader`
+in the room. A shell or panel can poll this command for job markers, unread results and the
+leader's quota. Standalone mode takes no stdin and uses the adapter's regular quota source, such
+as Codex rollouts or the agy cache. Job state is also available through `roomia jobs` and MCP.
 
 The footer counts unread background results in the current room. MCP tool replies report pending reads as soon as a job finishes, and `job_result` returns failed jobs with their reason and any available output paths.
 
-Add this to Claude Code’s `settings.json` to show recent room jobs and share the leader’s rate limits with Roomia. Use the `settings.json` of the config dir the leader runs with (`$CLAUDE_CONFIG_DIR/settings.json` for an account made by `roomia account add`); without it the leader's own quota stays empty. The reading is saved per account from any folder, also one without a room. Roomia never reads Claude's credentials to fetch usage itself.
+Add this to Claude Code’s `settings.json` to show recent room jobs and share the leader’s rate limits with Roomia. Use the `settings.json` of the config dir the leader runs with (`$CLAUDE_CONFIG_DIR/settings.json` for an account made by `roomia account add`). The hook saves readings per account from any folder, including outside a room. Delegated calls and an explicit quota refresh can also supply Claude readings.
 
 ```json
 {"statusLine":{"type":"command","command":"roomia statusline","refreshInterval":5}}

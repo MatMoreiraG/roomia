@@ -28,6 +28,18 @@ pub struct Instance {
 }
 
 impl Instance {
+    fn primary(adapter: Agent) -> Self {
+        let name = adapter.name();
+        let login = quota::primary_dir(name).and_then(|dir| registered_name(name, &dir));
+        Self {
+            name: name.into(),
+            adapter,
+            dir: None,
+            account: login.as_deref().unwrap_or(name).to_owned(),
+            login,
+        }
+    }
+
     pub fn resolve(room: &Room, settings: &Settings, name: &str) -> Result<Self> {
         Self::resolve_at(room.path(), settings, name)
     }
@@ -36,14 +48,7 @@ impl Instance {
         let names = Names::load();
         let name = id(settings, &names, name);
         if settings.adapter(name) == Some(name) {
-            let login = quota::account_dir(name, None).and_then(|dir| registered_name(name, &dir));
-            return Ok(Self {
-                name: name.into(),
-                adapter: Agent::parse(name)?,
-                dir: None,
-                account: login.as_deref().unwrap_or(name).to_owned(),
-                login,
-            });
+            return Ok(Self::primary(Agent::parse(name)?));
         }
         let registered = account::find(name)?;
         let adapter = if let Some(adapter) = settings.adapter(name) {
@@ -257,6 +262,83 @@ pub fn id<'a>(settings: &Settings, names: &'a Names, name: &'a str) -> &'a str {
 
 /// Set by `roomia lead`: the account the leader session runs on.
 pub const LEADER_VAR: &str = "ROOMIA_LEADER";
+
+/// Resolve a leader for quota and posture without requiring a routable room instance.
+pub fn leader(
+    path: &Path,
+    settings: &Settings,
+    rules: &roomia_core::posture::Rules,
+    client_adapter: Option<&str>,
+) -> Result<Option<Instance>> {
+    let explicit = std::env::var(LEADER_VAR)
+        .ok()
+        .filter(|name| !name.is_empty());
+    if let Some(name) = explicit.as_deref().or(rules.leader.as_deref()) {
+        let names = Names::load();
+        let id = id(settings, &names, name);
+        if explicit.is_some()
+            && let Some(dir) = std::env::var_os("ROOMIA_LEADER_DIR").filter(|dir| !dir.is_empty())
+        {
+            let adapter = Agent::parse(id)
+                .context("ROOMIA_LEADER_DIR needs a built-in adapter in ROOMIA_LEADER")?;
+            ensure!(
+                matches!(adapter, Agent::Claude | Agent::Codex | Agent::Opencode),
+                "ROOMIA_LEADER_DIR is unavailable for {id}"
+            );
+            let dir = PathBuf::from(dir);
+            ensure!(
+                dir.is_absolute() && dir.is_dir(),
+                "ROOMIA_LEADER_DIR must be an existing absolute directory"
+            );
+            return session_instance(path, settings, adapter, quota::account_dir(id, Some(&dir)))
+                .map(Some);
+        }
+        let instance = if let Ok(adapter) = Agent::parse(id) {
+            Instance::primary(adapter)
+        } else if settings.adapter(id).is_some() {
+            Instance::resolve_at(path, settings, id)?
+        } else if let Some(account) = account::find(id)? {
+            Instance::registered(path, account)?
+        } else {
+            anyhow::bail!("unknown leader account {name:?}");
+        };
+        return Ok(Some(instance));
+    }
+    client_adapter
+        .map(|name| {
+            let adapter = Agent::parse(name)?;
+            session_instance(path, settings, adapter, quota::session_dir(name))
+        })
+        .transpose()
+}
+
+fn session_instance(
+    path: &Path,
+    settings: &Settings,
+    adapter: Agent,
+    dir: Option<PathBuf>,
+) -> Result<Instance> {
+    let service = adapter.name();
+    let Some(dir) = dir.filter(|dir| Some(dir) != quota::primary_dir(service).as_ref()) else {
+        return Ok(Instance::primary(adapter));
+    };
+    if let Some(account) = account::owner(service, &dir) {
+        return Instance::registered(path, account);
+    }
+    if let Some(name) = settings.agents().find(|name| {
+        settings.adapter(name) == Some(service) && settings.config_dir(name) == Some(&dir)
+    }) {
+        return Instance::resolve_at(path, settings, name);
+    }
+    let name = format!("{service} ({})", dir.display());
+    Ok(Instance {
+        adapter,
+        dir: Some(dir),
+        name: name.clone(),
+        account: name,
+        login: None,
+    })
+}
 
 /// The account the session that started roomia (the leader's MCP client or status line) runs on,
 /// as the account name and the directory that keys its quota. `ROOMIA_LEADER` decides when it

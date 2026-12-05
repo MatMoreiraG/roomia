@@ -19,40 +19,22 @@ use roomia_core::names::Names;
 
 use crate::{account, instances};
 
-/// The account a leader session asks for by name: `ROOMIA_LEADER` (set by `roomia lead`) first,
-/// then `[posture] leader`.
-fn named_leader(rules: &Rules) -> Option<String> {
-    env::var(instances::LEADER_VAR)
-        .ok()
-        .filter(|name| !name.is_empty())
-        .or_else(|| rules.leader.clone())
-}
-
-/// Installed accounts, plus the leader's own even when the room never calls it. `client` is the
-/// MCP client name, which tells the leader's adapter; its account comes from the session the
-/// client started roomia in (`instances::session_account`), so a leader running from its own
-/// interactive config dir is still recognised as that account and not listed again as an agent.
+/// Installed accounts, plus the leader's own even when the room never calls it.
 fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
     let settings = Settings::load(room.path())?;
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load(Some(room.path()));
     let names = Names::load();
-    let named = named_leader(rules).and_then(|name| {
-        let name = instances::id(&settings, &names, &name).to_owned();
-        instances
-            .iter()
-            .find(|instance| instance.name == name || instance.account_name() == name)
-    });
-    let adapter = named
-        .map(|instance| instance.adapter.name())
-        .or_else(|| client.and_then(posture::leader_adapter));
-    let session = named
-        .is_none()
-        .then(|| adapter.map(instances::session_account))
-        .flatten();
-    let leader_key = named
-        .map(instances::Instance::quota_key)
-        .or_else(|| adapter.map(|adapter| (adapter, session.clone().and_then(|(_, dir)| dir))));
+    let (leader, leader_issue) = match instances::leader(
+        room.path(),
+        &settings,
+        rules,
+        client.and_then(posture::leader_adapter),
+    ) {
+        Ok(leader) => (leader, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let leader_key = leader.as_ref().map(instances::Instance::quota_key);
     let mut accounts = Vec::<(Account, _)>::new();
     for instance in &instances {
         let key = instance.quota_key();
@@ -100,44 +82,17 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         .zip(leader_key.as_ref())
         .map(|(home, (adapter, dir))| burn::path(home, adapter, dir.as_deref()));
     if !accounts.iter().any(|account| account.leader)
-        && let Some((adapter, dir)) = leader_key
-        && let Some(home) = home
+        && let Some(leader) = &leader
     {
-        let now = Utc::now();
-        let mut quota = match adapter {
-            "claude" => quota::read_claude_account(&home, room.path(), dir.as_deref(), now),
-            "codex" => quota::read_codex_account(&home, dir.as_deref(), now),
-            _ => quota::Quota {
-                agent: String::new(),
-                windows: Vec::new(),
-                limits: Default::default(),
-                plan: None,
-                error: None,
-            },
-        };
-        // Not an account roomia knows: name it by its directory so it is not mistaken for the
-        // primary.
-        quota.agent = session
-            .and_then(|(name, _)| name)
-            .or_else(|| {
-                dir.as_deref()
-                    .and_then(|dir| instances::registered_name(adapter, dir))
-            })
-            .unwrap_or_else(|| match dir.as_deref() {
-                Some(dir) => format!("{adapter} ({})", dir.display()),
-                None => adapter.to_owned(),
-            });
-        let limits =
-            settings.account_limits(room.path(), adapter, &quota.agent, dir.as_deref(), &budgets);
-        let quota = quota.with_limits(limits);
+        let quota = leader.quota(room.path(), &settings, &budgets);
         accounts.insert(
             0,
             Account {
                 name: names.show(&quota.agent).to_owned(),
-                agents: vec![quota.agent.clone()],
-                config_dir: quota::account_dir(adapter, dir.as_deref()),
+                config_dir: leader.quota_key().1,
+                free: is_free_plan(&quota, leader.adapter.name()),
                 quota,
-                free: false,
+                agents: Vec::new(),
                 leader: true,
                 primary: false,
             },
@@ -153,7 +108,8 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
     };
     Ok(Setup {
         accounts,
-        leader_adapter: adapter.map(str::to_owned),
+        leader_adapter: leader.map(|leader| leader.adapter.name().to_owned()),
+        leader_issue,
         local_status,
         worker_status,
         leader_readings,

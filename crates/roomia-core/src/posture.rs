@@ -111,6 +111,8 @@ pub struct Setup {
     pub accounts: Vec<Account>,
     /// The leader's adapter, when known; used for the advice on how to get a reading.
     pub leader_adapter: Option<String>,
+    /// A problem with the explicitly selected leader account.
+    pub leader_issue: Option<String>,
     /// Cheap local-model readiness snapshot, present only when local is in the room.
     pub local_status: Option<crate::adapters::local::LocalStatus>,
     /// Cheap backlog worker snapshot.
@@ -478,7 +480,10 @@ fn leader_mode(leader: Option<&Account>, rules: &Rules, now: DateTime<Utc>) -> (
 
 /// Every rule in one place: the leader's mode, then what to use first and what to avoid.
 pub fn assess(setup: &Setup, rules: &Rules, now: DateTime<Utc>) -> Posture {
-    let (computed, reason) = leader_mode(setup.leader(), rules, now);
+    let (computed, reason) = match &setup.leader_issue {
+        Some(issue) => (Mode::Unknown, issue.clone()),
+        None => leader_mode(setup.leader(), rules, now),
+    };
     let (mode, reason) = match rules.mode {
         Some(mode) if mode != computed => (
             mode,
@@ -614,12 +619,16 @@ fn used(window: &Window) -> String {
 fn reading_tip(adapter: Option<&str>) -> &'static str {
     match adapter {
         Some("claude") => {
-            " Add `roomia statusline` as statusLine in the settings.json of the config dir you run with."
+            " Set statusLine in the settings.json for this Claude Code session or run `roomia quota --refresh`."
         }
         Some("codex") => " Codex records it in its session files after your next turn.",
-        _ => {
-            " Set ROOMIA_LEADER in this session or [posture] leader to your account name if it is in room_status quotas."
+        Some("agy") => " Run `roomia quota agy` to check the account's reading.",
+        Some("opencode") => {
+            " OpenCode reports a usage estimate when Roomia has learned its free allowance."
         }
+        Some("copilot") => " Check the GitHub CLI login and the Copilot quota settings.",
+        Some(_) => "",
+        None => " Set ROOMIA_LEADER in this session or [posture] leader to your account name.",
     }
 }
 
