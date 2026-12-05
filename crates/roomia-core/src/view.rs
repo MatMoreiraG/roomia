@@ -261,6 +261,20 @@ impl RoomView {
     }
 }
 
+/// Read just the unread jobs, without loading room status, quota, or account state.
+pub fn unread_jobs(room: &Room, options: &Options) -> Result<Vec<JobView>> {
+    let records = Jobs::new(room);
+    let unread = match options.mode {
+        Mode::ReadOnly => records.snapshot(options.now)?.unread,
+        Mode::Refresh => records.refresh_snapshot()?.1,
+    };
+    let names = Names::load();
+    Ok(unread
+        .into_iter()
+        .map(|job| records.view_job(job, &names, options))
+        .collect())
+}
+
 fn project_name(workspace: &Path) -> String {
     workspace
         .file_name()

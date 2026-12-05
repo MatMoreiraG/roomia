@@ -112,10 +112,7 @@ enum Action {
         action: LessonAction,
     },
     /// Add a lesson to this room's log.
-    Lesson {
-        agent: String,
-        lesson: String,
-    },
+    Lesson { agent: String, lesson: String },
     /// Add and manage extra accounts of a service (claude2, codex2, ...).
     Account {
         #[command(subcommand)]
@@ -135,13 +132,9 @@ enum Action {
         list: bool,
     },
     /// Remove a workspace from the trust list.
-    Untrust {
-        path: Option<PathBuf>,
-    },
+    Untrust { path: Option<PathBuf> },
     /// Approve a pending role request.
-    ApproveRole {
-        id: String,
-    },
+    ApproveRole { id: String },
     /// Show or set the ask and cap thresholds for delegated calls.
     Limits {
         #[command(subcommand)]
@@ -255,9 +248,7 @@ enum Action {
         until: Option<WaitUntil>,
     },
     #[command(hide = true)]
-    JobRun {
-        id: String,
-    },
+    JobRun { id: String },
     /// Propose test commands for the workspace.
     Tests {
         #[command(subcommand)]
@@ -286,7 +277,10 @@ enum Action {
         #[arg(long)]
         leader: Option<String>,
     },
-    Mcp,
+    Mcp {
+        #[arg(long, hide = true)]
+        claude_channel: bool,
+    },
     /// Open an interactive leader session on ACCOUNT (claude, codex, opencode, copilot, agy or an
     /// extra account such as claude2) with roomia's MCP server for this room. A Claude or Codex
     /// account runs in its interactive config dir (`~/.SERVICE-NAME` or its first alias), not the
@@ -294,6 +288,9 @@ enum Action {
     /// block to add.
     Lead {
         account: String,
+        /// Turn off background job notices for this leader session.
+        #[arg(long)]
+        no_job_notifications: bool,
         /// Extra arguments for the CLI, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -763,7 +760,10 @@ fn main() -> Result<()> {
     let explicit_room = cli.room.is_some().then_some(room_path);
     let notify = !matches!(
         cli.command,
-        Action::Mcp | Action::JobRun { .. } | Action::Status { .. } | Action::Statusline { .. }
+        Action::Mcp { .. }
+            | Action::JobRun { .. }
+            | Action::Status { .. }
+            | Action::Statusline { .. }
     );
     let result = run(cli.command, cwd, room_path, explicit_room);
     if notify {
@@ -1012,11 +1012,15 @@ fn run(
                 AccountAction::Rename { name, new } => account::rename(&name, &new)?,
             }
         }
-        Action::Lead { account, args } => {
+        Action::Lead {
+            account,
+            no_job_notifications,
+            args,
+        } => {
             user_terminal()?;
             let room = Room::open(room_path)?;
             profiles::ensure_room_valid(&room)?;
-            lead::run(room.path(), &account, &args)?;
+            lead::run(room.path(), &account, &args, no_job_notifications)?;
         }
         Action::Login { agent, yes } => {
             human_command()?;
@@ -1586,10 +1590,10 @@ fn run(
             eprintln!("Interactive sessions do not take workspace locks.");
             println!("{command}");
         }
-        Action::Mcp => {
+        Action::Mcp { claude_channel } => {
             let room = Room::open(room_path)?;
             profiles::ensure_room_valid(&room)?;
-            mcp::serve(&room, io::stdin().lock(), io::stdout())?;
+            mcp::serve(&room, io::stdin().lock(), io::stdout(), claude_channel)?;
         }
     }
     Ok(())

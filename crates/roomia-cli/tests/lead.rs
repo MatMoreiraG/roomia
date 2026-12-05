@@ -108,6 +108,70 @@ fn run(command: &mut Command) -> Result<std::process::Output> {
 }
 
 #[test]
+fn claude_lead_enables_the_roomia_channel_and_keeps_older_clis_working() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake("claude")?;
+    let executable = fixture.home().join("claude");
+    let script = fs::read_to_string(&executable)?;
+    fs::write(
+        &executable,
+        script.replacen(
+            "#!/bin/sh\n",
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then
+    printf '%s (Claude Code)\n' "$FAKE_CLAUDE_VERSION"
+    exit 0
+fi
+"#,
+            1,
+        ),
+    )?;
+    let mut enabled = fixture.lead("claude", &["an initial prompt"]);
+    enabled.env("FAKE_CLAUDE_VERSION", "2.1.80");
+    run(&mut enabled)?;
+    let args = fixture.args("claude");
+    assert_eq!(
+        &args[..3],
+        [
+            "--dangerously-load-development-channels",
+            "server:roomia",
+            "--mcp-config"
+        ]
+    );
+    let config: Value = serde_json::from_str(&args[3])?;
+    assert_eq!(
+        config["mcpServers"]["roomia"]["args"],
+        json!(["--room", fixture.room_path(), "mcp", "--claude-channel"])
+    );
+    assert_eq!(args[4], "an initial prompt");
+
+    let config = fixture.room.path().join("room.toml");
+    for (version, flag, setting) in [
+        ("2.1.79", false, true),
+        ("unknown", false, true),
+        ("2.1.337", true, true),
+        ("2.1.337", false, false),
+    ] {
+        fs::write(&config, format!("[on_finish]\nchannel = {setting}\n"))?;
+        let mut command = fixture.lead("claude", &[]);
+        command.env("FAKE_CLAUDE_VERSION", version);
+        if flag {
+            command.arg("--no-job-notifications");
+        }
+        run(&mut command)?;
+        let args = fixture.args("claude");
+        assert_eq!(args[0], "--mcp-config");
+        let servers: Value = serde_json::from_str(&args[1])?;
+        assert_eq!(
+            servers["mcpServers"]["roomia"]["args"],
+            json!(["--room", fixture.room_path(), "mcp"])
+        );
+        assert_eq!(args.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn opencode_leads_with_roomia_in_its_config_content_and_keeps_its_own_environment() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.fake("opencode")?;

@@ -6,6 +6,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[path = "mcp/job_channel.rs"]
+mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};

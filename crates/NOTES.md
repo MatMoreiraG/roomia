@@ -161,6 +161,14 @@ CLI may start MCP servers with only a few of its variables. Tested with fake exe
 here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.json` (below) and
 set `ROOMIA_LEADER=agy` in that server's `env` if posture should use the agy account.
 
+For Claude Code 2.1.80 or later, `roomia lead` requests the Roomia channel with
+`--dangerously-load-development-channels server:roomia`. Claude Code asks for confirmation at startup.
+Once the MCP connection is initialized, Roomia sends one notice for unread background jobs that
+finish close together. Notices contain job IDs and statuses. Use `job_result` to read the results.
+Set `channel = false` under `[on_finish]` in `room.toml`, or pass
+`roomia lead ACCOUNT --no-job-notifications` for one launch. This setting applies at startup.
+[Claude Code channels](https://code.claude.com/docs/en/channels-reference#test-during-the-research-preview)
+
 Portable leader identity: any MCP client can name its account with `ROOMIA_LEADER=NAME` in the
 roomia server's `env` for one session, or with `[posture] leader = "NAME"` for every session.
 The environment takes precedence. NAME can be a built-in adapter (`agy`, `opencode`, `copilot`

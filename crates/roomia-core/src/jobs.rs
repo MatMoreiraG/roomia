@@ -606,6 +606,12 @@ pub fn brief_output_path(task: &str) -> Option<&str> {
 
 pub struct Jobs(PathBuf);
 
+/// Stable job IDs and shared locks held until the caller finishes delivering a wait.
+pub struct JobWait {
+    ids: Vec<String>,
+    _locks: Vec<File>,
+}
+
 pub(crate) struct JobSnapshot {
     pub visible: Vec<Job>,
     pub unread: Vec<Job>,
@@ -643,6 +649,44 @@ impl Jobs {
 
     pub fn new(room: &Room) -> Self {
         Self(room.path().join("jobs"))
+    }
+
+    /// Resolve a wait's selectors once, before a chair can be reassigned.
+    pub fn begin_wait<'a>(&self, selectors: impl IntoIterator<Item = &'a str>) -> Result<JobWait> {
+        let _lock = self.lock()?;
+        let mut ids = selectors
+            .into_iter()
+            .map(|selector| self.resolve(selector))
+            .collect::<Result<Vec<_>>>()?;
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        let locks = if env::var_os("ROOMIA_ROLE").is_none() {
+            ids.iter()
+                .filter_map(|id| self.wait_lock(id).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(JobWait { ids, _locks: locks })
+    }
+
+    fn wait_lock(&self, id: &str) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path(id, "wait")?)?;
+        file.lock_shared()?;
+        Ok(file)
+    }
+
+    pub fn actively_waited_on(&self, id: &str) -> bool {
+        self.path(id, "wait")
+            .ok()
+            .filter(|path| path.is_file())
+            .and_then(|path| File::open(path).ok())
+            .is_some_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
@@ -2285,8 +2329,9 @@ impl Jobs {
 
     pub fn wait(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
         let started = Instant::now();
+        let wait = self.begin_wait([prefix])?;
         let mut jobs = self.wait_jobs(
-            [prefix],
+            &wait,
             timeout,
             Duration::from_millis(50),
             || false,
@@ -2311,8 +2356,9 @@ impl Jobs {
         timeout: Option<Duration>,
     ) -> Result<Value> {
         let started = Instant::now();
+        let wait = self.begin_wait(selectors.iter().copied())?;
         let jobs = self.wait_jobs(
-            selectors.iter().copied(),
+            &wait,
             timeout,
             Duration::from_millis(50),
             || false,
@@ -2353,9 +2399,20 @@ impl Jobs {
         timeout: Duration,
         cancelled: impl Fn() -> bool,
     ) -> Result<Vec<(String, Status, bool)>> {
+        let wait = self.begin_wait(selectors.iter().map(String::as_str))?;
+        self.wait_for_any(&wait, timeout, cancelled)
+    }
+
+    /// Wait with a registration the caller can keep through delivery of the results.
+    pub fn wait_for_any(
+        &self,
+        wait: &JobWait,
+        timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<(String, Status, bool)>> {
         Ok(self
             .wait_jobs(
-                selectors.iter().map(String::as_str),
+                wait,
                 Some(timeout),
                 Duration::from_millis(250),
                 cancelled,
@@ -2371,30 +2428,21 @@ impl Jobs {
             .collect())
     }
 
-    fn wait_jobs<'a>(
+    fn wait_jobs(
         &self,
-        selectors: impl IntoIterator<Item = &'a str>,
+        wait: &JobWait,
         timeout: Option<Duration>,
         interval: Duration,
         cancelled: impl Fn() -> bool,
         ready: impl Fn(&[Job]) -> bool,
     ) -> Result<Vec<Job>> {
-        let ids = {
-            let _lock = self.lock()?;
-            let mut ids = selectors
-                .into_iter()
-                .map(|selector| self.resolve(selector))
-                .collect::<Result<Vec<_>>>()?;
-            let mut seen = HashSet::new();
-            ids.retain(|id| seen.insert(id.clone()));
-            ids
-        };
         let started = Instant::now();
         loop {
             ensure!(!cancelled(), "wait cancelled");
             let jobs = {
                 let _lock = self.lock()?;
-                ids.iter()
+                wait.ids
+                    .iter()
                     .map(|id| {
                         let mut job = self.read(id)?;
                         self.refresh(&mut job)?;
