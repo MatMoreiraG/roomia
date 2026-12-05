@@ -53,7 +53,9 @@ impl Refresh {
 
 fn command(binary: &Path, room: &Path) -> Command {
     let mut command = Command::new(binary);
-    command.args(["quota", "--refresh", "--room"]).arg(room);
+    command
+        .args(["quota", "--refresh", "--force", "--room"])
+        .arg(room);
     command
 }
 
@@ -90,7 +92,14 @@ mod tests {
         assert_eq!(command.get_program(), binary.as_os_str());
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
-            ["quota", "--refresh", "--room", room.to_str().unwrap()].map(OsStr::new),
+            [
+                "quota",
+                "--refresh",
+                "--force",
+                "--room",
+                room.to_str().unwrap()
+            ]
+            .map(OsStr::new),
         );
     }
 

@@ -16,7 +16,8 @@ use crate::{
     theme::{Color, Theme},
 };
 
-const REFRESH_TOOLTIP: &str = "Reads Claude quota again. Makes a tiny paid call on each Claude account whose reading is 30 minutes old or more.";
+const REFRESH_TOOLTIP: &str =
+    "Reads quota again now. Each Claude account costs one tiny paid call; Codex is free.";
 
 impl RoomiaApp {
     pub(super) fn quota_card(&self, cx: &mut Context<Self>) -> Div {

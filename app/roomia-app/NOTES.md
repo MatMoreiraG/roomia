@@ -67,11 +67,11 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   only unknown windows or an error follow in their original order. An error without a readable
   window shows its first line. Gemini's limited windows show a full bar in the bad colour and the
   label `limited`.
-- **Refresh** runs `roomia quota --refresh --room ROOM` only on a click. It passes the room as one
+- **Refresh** runs `roomia quota --refresh --force --room ROOM` only on a click. It passes the room as one
   argument and captures the command's output on a background thread, with a 60-second timeout.
   The button displays `Refreshing…` and ignores clicks while the command runs. The app re-reads
-  the room selected when it finishes. Failures appear briefly in the card head. The tooltip notes
-  that refresh can make a tiny paid call for Claude accounts with readings at least 30 minutes old.
+  the room selected when it finishes. Failures appear briefly in the card head. `--force` skips the 30 minute rule of the plain command, so every click refreshes every Claude
+  and Codex account. The tooltip says each Claude account costs one tiny paid call and Codex is free.
 
 ## Leader terminal
 

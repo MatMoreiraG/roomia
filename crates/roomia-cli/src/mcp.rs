@@ -1201,8 +1201,8 @@ fn call_tool(
                 .map(|value| value.as_bool().context("refresh must be a boolean"))
                 .transpose()?
                 .unwrap_or(false);
-            let refreshed =
-                refresh.then(|| refresh_accounts(room.path(), &settings, &agents, name.is_some()));
+            let refreshed = refresh
+                .then(|| refresh_accounts(room.path(), &settings, &agents, name.is_some(), false));
             let now = Utc::now();
             let names = Names::load();
             let quotas: Vec<_> = instances::quotas(room.path(), &settings, &agents)?

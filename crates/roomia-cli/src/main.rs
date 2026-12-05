@@ -281,6 +281,10 @@ enum Action {
         /// Make a minimal paid call on each Claude account whose reading is 30 minutes old or more.
         #[arg(long)]
         refresh: bool,
+        /// With --refresh, refresh every Claude and Codex account now, even when its reading is newer
+        /// than 30 minutes. Each Claude account costs one minimal paid call.
+        #[arg(long, requires = "refresh")]
+        force: bool,
     },
     /// Print the leader's posture and briefing, as MCP gives it on connect.
     Briefing {
@@ -1577,7 +1581,11 @@ fn run(
             human_command()?;
             worker::approve(&Room::open(room_path)?, &file, io::stdout().lock())?;
         }
-        Action::Quota { agent, refresh } => {
+        Action::Quota {
+            agent,
+            refresh,
+            force,
+        } => {
             let room = room_path
                 .join("sessions.json")
                 .is_file()
@@ -1591,7 +1599,8 @@ fn run(
                 .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
             instances::refresh_quotas(path, &workspace, &settings, &selected)?;
             if refresh {
-                for line in instances::refresh_accounts(path, &settings, &selected, agent.is_some())
+                for line in
+                    instances::refresh_accounts(path, &settings, &selected, agent.is_some(), force)
                 {
                     println!("{line}");
                 }
