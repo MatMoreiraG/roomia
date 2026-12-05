@@ -5,7 +5,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions, TryLockError},
     hash::{BuildHasher, RandomState},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
@@ -112,14 +112,17 @@ impl Status {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-struct Job {
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Job {
     id: String,
     chair: Option<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
+    // Only set on an in-memory projection that found the runner had died.
+    #[serde(skip)]
+    stale: bool,
     agent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
@@ -207,6 +210,7 @@ impl Job {
             chair: None,
             vacated_chairs: BTreeMap::new(),
             stopping: false,
+            stale: false,
             agent: config.agent(agent).into(),
             account: Some(config.account_name(agent).to_owned()),
             config_dir: config.account_dir(agent),
@@ -282,8 +286,7 @@ impl Job {
         }
     }
 
-    fn mark_finished(&mut self) {
-        let now = Utc::now();
+    fn mark_finished(&mut self, now: DateTime<Utc>) {
         if self.waiting_on.take().is_some() {
             self.started = now;
         }
@@ -1154,6 +1157,7 @@ impl Jobs {
             chair: None,
             vacated_chairs: BTreeMap::new(),
             stopping: false,
+            stale: false,
             agent: "agy".into(),
             account: None,
             config_dir: None,
@@ -1467,7 +1471,7 @@ impl Jobs {
         if was_merging {
             finish_merge_timing(&mut job);
         } else {
-            job.mark_finished();
+            job.mark_finished(Utc::now());
         }
         job.plan = None;
         let stop = run.as_ref().err().and_then(|error| stop_lesson(error));
@@ -1947,32 +1951,8 @@ impl Jobs {
         bail!("background jobs require Linux")
     }
 
-    fn handoff_result(&self, id: &str) -> PathBuf {
-        self.0
-            .with_file_name("deliverables")
-            .join("handoff")
-            .join(format!("{id}.result.md"))
-    }
-
     fn refresh(&self, job: &mut Job) -> Result<()> {
-        if job.status == Status::Handoff
-            && let Some(finished) = handoff_finished(&self.handoff_result(&job.id), job.started)
-        {
-            job.status = Status::Done;
-            job.finished = Some(finished);
-            self.save(job)?;
-        }
-        if (job.occupies_chair() || job.status == Status::Queued)
-            && !runner_alive(&self.0, &job.id, job.pid, job.birth)
-        {
-            if job.stopping {
-                job.stopping = false;
-            } else {
-                job.status = Status::Failed;
-                job.error = Some("stale job: runner exited without recording a result".into());
-                job.mark_finished();
-                job.plan = None;
-            }
+        if project(job, &self.0, Utc::now()) {
             self.save(job)?;
         }
         Ok(())
@@ -2019,6 +1999,25 @@ impl Jobs {
             self.refresh(job)?;
         }
         Ok(jobs)
+    }
+
+    /// Persist completed handoffs and stale runner states under the jobs lock.
+    pub fn reconcile(&self) -> Result<()> {
+        let _lock = self.lock()?;
+        self.refreshed()?;
+        Ok(())
+    }
+
+    /// Read the visible jobs and unread results without taking the jobs lock or saving.
+    #[allow(dead_code, reason = "read-only projection for the upcoming room view")]
+    pub(crate) fn snapshot(&self, now: DateTime<Utc>) -> Result<(Vec<Job>, Vec<Job>)> {
+        let mut jobs = self.records()?;
+        for job in &mut jobs {
+            project(job, &self.0, now);
+        }
+        // An unread job can outlive its chair assignment.
+        let unread = Self::unread_jobs(&jobs, now).into_iter().cloned().collect();
+        Ok((Self::visible(jobs), unread))
     }
 
     fn listed(&self) -> Result<Vec<Job>> {
@@ -2115,8 +2114,8 @@ impl Jobs {
             .collect()
     }
 
-    fn unread_jobs(jobs: &[Job]) -> Vec<&Job> {
-        let since = Utc::now() - chrono::TimeDelta::days(1);
+    fn unread_jobs(jobs: &[Job], now: DateTime<Utc>) -> Vec<&Job> {
+        let since = now - chrono::TimeDelta::days(1);
         let mut unread: Vec<_> = jobs
             .iter()
             .filter(|job| {
@@ -2137,7 +2136,7 @@ impl Jobs {
             return Ok(());
         };
         let jobs = self.refreshed()?;
-        let unread = Self::unread_jobs(&jobs);
+        let unread = Self::unread_jobs(&jobs, Utc::now());
         if unread.len() > max_unread {
             let first = unread[0];
             let ids = unread
@@ -2159,7 +2158,7 @@ impl Jobs {
     pub fn overview_with_unread(&self) -> Result<(Vec<Value>, Vec<Value>)> {
         let _lock = self.lock()?;
         let jobs = self.refreshed()?;
-        let unread = Self::unread_jobs(&jobs)
+        let unread = Self::unread_jobs(&jobs, Utc::now())
             .into_iter()
             .take(10)
             .map(Self::overview_entry)
@@ -2411,7 +2410,7 @@ impl Jobs {
         let mut result = match job.status {
             Status::Done if job.handoff => Ok(json!({
                 "agent": job.agent,
-                "text": read_handoff_reply(&self.handoff_result(id))?,
+                "text": read_handoff_reply(&handoff_result(&self.0, id))?,
                 "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
             })),
             Status::Done | Status::Blocked if job.result.is_some() => {
@@ -2516,7 +2515,7 @@ impl Jobs {
         let was_running = job.status == Status::Running;
         job.status = Status::Failed;
         job.error = Some(CANCELLED_ERROR.into());
-        job.mark_finished();
+        job.mark_finished(Utc::now());
         job.plan = None;
         if was_running {
             self.note_overrun(&mut job);
@@ -2697,7 +2696,7 @@ impl Jobs {
             if job.status == Status::Done {
                 push_text(
                     &mut text,
-                    &read_handoff_reply(&self.handoff_result(&job.id))?,
+                    &read_handoff_reply(&handoff_result(&self.0, &job.id))?,
                     progress_chars,
                 );
             }
@@ -2714,7 +2713,7 @@ impl Jobs {
             "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
             "hard_timeout_seconds": job.hard_timeout_seconds,
             "session": job.session, "error": job.error, "elapsed": elapsed, "waiting_on": job.waiting_on,
-            "handoff_result": job.handoff.then(|| self.handoff_result(&job.id)),
+            "handoff_result": job.handoff.then(|| handoff_result(&self.0, &job.id)),
             "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
             "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
@@ -2725,8 +2724,34 @@ impl Jobs {
     }
 }
 
+fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
+    let mut changed = false;
+    if job.status == Status::Handoff
+        && let Some(finished) = handoff_finished(&handoff_result(jobs_dir, &job.id), job.started)
+    {
+        job.status = Status::Done;
+        job.finished = Some(finished);
+        changed = true;
+    }
+    if (job.occupies_chair() || job.status == Status::Queued)
+        && !runner_alive(jobs_dir, &job.id, job.pid, job.birth)
+    {
+        if job.stopping {
+            job.stopping = false;
+        } else {
+            job.status = Status::Failed;
+            job.error = Some("stale job: runner exited without recording a result".into());
+            job.mark_finished(now);
+            job.plan = None;
+            job.stale = true;
+        }
+        changed = true;
+    }
+    changed
+}
+
 fn finish_merge_timing(job: &mut Job) {
-    job.mark_finished();
+    job.mark_finished(Utc::now());
     if let (Some(merging), Some(finished)) = (job.merge_started.take(), job.finished) {
         // Time in the merge queue is neither runtime nor an estimate sample.
         let waited = (finished - merging).max(chrono::Duration::zero());
@@ -2825,6 +2850,13 @@ fn handoff_path(room: &Path, id: &str, extension: &str) -> PathBuf {
         .join(format!("{id}.{extension}"))
 }
 
+fn handoff_result(jobs_dir: &Path, id: &str) -> PathBuf {
+    jobs_dir
+        .with_file_name("deliverables")
+        .join("handoff")
+        .join(format!("{id}.result.md"))
+}
+
 fn handoff_finished(path: &Path, started: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() {
@@ -2896,6 +2928,27 @@ fn push_text(text: &mut String, part: &str, limit: usize) {
     }
 }
 
+fn progress_event(line: &[u8]) -> Option<Value> {
+    let event: Value = serde_json::from_slice(line).ok()?;
+    (event["type"].is_string() || event["conversation_id"].is_string()).then_some(event)
+}
+
+fn progress_text(event: &Value) -> (bool, impl Iterator<Item = &str>) {
+    // Claude repeats the streamed answer in its result.
+    let result = claude::result_text(event);
+    let streamed = result.is_none().then(|| {
+        codex::event_text(event)
+            .or_else(|| opencode::event_text(event))
+            .or_else(|| agy::event_text(event))
+            .into_iter()
+            .chain(claude::assistant_text(event))
+    });
+    (
+        result.is_some(),
+        result.into_iter().chain(streamed.into_iter().flatten()),
+    )
+}
+
 fn progress(path: &Path, completed_reply: Option<&Path>, limit: usize) -> Result<Value> {
     let mut text = String::new();
     let mut events = 0;
@@ -2905,24 +2958,16 @@ fn progress(path: &Path, completed_reply: Option<&Path>, limit: usize) -> Result
             let mut reader = BufReader::new(file);
             let mut line = Vec::new();
             while reader.read_until(b'\n', &mut line)? != 0 {
-                if let Ok(event) = serde_json::from_slice::<Value>(&line)
-                    && (event["type"].is_string() || event["conversation_id"].is_string())
-                {
+                if let Some(event) = progress_event(&line) {
                     events += 1;
-                    let mut has_text = false;
-                    if let Some(part) = claude::result_text(&event) {
-                        // Claude repeats the streamed answer in its result.
+                    let (replaces, parts) = progress_text(&event);
+                    if replaces {
                         text.clear();
+                    }
+                    let mut has_text = false;
+                    for part in parts {
                         push_text(&mut text, part, limit);
-                        has_text = !part.is_empty();
-                    } else {
-                        let part = codex::event_text(&event)
-                            .or_else(|| opencode::event_text(&event))
-                            .or_else(|| agy::event_text(&event));
-                        for part in part.into_iter().chain(claude::assistant_text(&event)) {
-                            push_text(&mut text, part, limit);
-                            has_text |= !part.is_empty();
-                        }
+                        has_text |= !part.is_empty();
                     }
                     text_events += usize::from(has_text);
                 }
@@ -2939,6 +2984,45 @@ fn progress(path: &Path, completed_reply: Option<&Path>, limit: usize) -> Result
         push_text(&mut text, &fs::read_to_string(path)?, limit);
     }
     Ok(json!({"text": text, "events": events, "text_events": text_events}))
+}
+
+/// The last nonempty line of provider progress in the trailing bytes of a job log.
+#[allow(dead_code, reason = "bounded log reader for the upcoming room view")]
+pub(crate) fn progress_tail(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    let mut partial = false;
+    if start > 0 {
+        // A tail starting just after a newline already begins on a complete record.
+        file.seek(SeekFrom::Start(start - 1)).ok()?;
+        let mut previous = [0];
+        file.read_exact(&mut previous).ok()?;
+        partial = previous[0] != b'\n';
+    }
+    let mut reader = BufReader::new(file.take(len - start));
+    let mut line = Vec::new();
+    if partial {
+        reader.read_until(b'\n', &mut line).ok()?;
+        line.clear();
+    }
+
+    let mut last = None;
+    while reader.read_until(b'\n', &mut line).ok()? != 0 {
+        if let Some(event) = progress_event(&line) {
+            let (_, parts) = progress_text(&event);
+            if let Some(text) = parts
+                .flat_map(str::lines)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .last()
+            {
+                last = Some(text.chars().take(200).collect());
+            }
+        }
+        line.clear();
+    }
+    last
 }
 
 thread_local! {
@@ -3310,6 +3394,94 @@ fn interrupt(_job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_matches_reconciled_jobs_without_saving() -> Result<()> {
+        let now = Utc::now();
+        let config = Config::default();
+        for (status, stopping, reply, expected, stale) in [
+            (Status::Running, false, false, Status::Failed, true),
+            (Status::Waiting, false, false, Status::Failed, true),
+            (Status::Queued, false, false, Status::Failed, true),
+            (Status::Failed, true, false, Status::Failed, false),
+            (Status::Handoff, false, true, Status::Done, false),
+            (Status::Handoff, false, false, Status::Handoff, false),
+            (Status::Merging, false, false, Status::Merging, false),
+        ] {
+            let temp = tempfile::tempdir()?;
+            let jobs = Jobs(temp.path().join("jobs"));
+            let (visible, unread) = jobs.snapshot(now)?;
+            assert!(visible.is_empty() && unread.is_empty());
+            assert!(!jobs.0.exists());
+
+            let mut job = Job::running("fixture".into(), "claude", &config, "task", u32::MAX);
+            job.status = status;
+            job.stopping = stopping;
+            job.handoff = status == Status::Handoff;
+            job.chair = (status.seated() || stopping).then_some(1);
+            job.background = Some(true);
+            job.started = now - chrono::TimeDelta::minutes(1);
+            job.finished = stopping.then_some(job.started);
+            job.waiting_on = (status == Status::Waiting).then(|| "another-job".into());
+            if reply {
+                let result = handoff_result(&jobs.0, &job.id);
+                fs::create_dir_all(result.parent().context("missing handoff directory")?)?;
+                fs::write(result, "handoff reply")?;
+            }
+            let path = jobs.path(&job.id, "json")?;
+            fs::create_dir(&jobs.0)?;
+            let original = serde_json::to_vec(&job)?;
+            fs::write(&path, &original)?;
+
+            let (mut visible, mut unread) = jobs.snapshot(now)?;
+            assert_eq!(fs::read(&path)?, original);
+            for projected in visible.iter().chain(&unread) {
+                assert_eq!(projected.status, expected);
+                assert_eq!(projected.stale, stale);
+                assert!(!projected.stopping);
+                if stale {
+                    assert_eq!(projected.finished, Some(now));
+                    assert!(projected.waiting_on.is_none());
+                    assert_eq!(
+                        projected.started,
+                        if status == Status::Waiting {
+                            now
+                        } else {
+                            job.started
+                        }
+                    );
+                }
+            }
+
+            let before_reconcile = Utc::now();
+            jobs.reconcile()?;
+            let persisted = jobs.read(&job.id)?;
+            assert_eq!(persisted.status, expected);
+            assert!(!persisted.stale);
+            if stale {
+                let finished = persisted.finished.context("missing stale finish time")?;
+                assert!((before_reconcile..=Utc::now()).contains(&finished));
+                // Each path uses its own clock reading for the same transition.
+                for projected in visible.iter_mut().chain(&mut unread) {
+                    projected.finished = Some(finished);
+                    if status == Status::Waiting {
+                        projected.started = finished;
+                    }
+                }
+            }
+            // The projection-only flag is skipped by serialization.
+            assert_eq!(
+                serde_json::to_value(visible)?,
+                serde_json::to_value(jobs.listed()?)?
+            );
+            let records = jobs.records()?;
+            assert_eq!(
+                serde_json::to_value(unread)?,
+                serde_json::to_value(Jobs::unread_jobs(&records, Utc::now()))?
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn replacing_chair_six_removes_its_marker_and_preserves_job_history() -> Result<()> {
@@ -4605,6 +4777,8 @@ mod tests {
             view,
             json!({"text":"Claude result\nAgy\nOpenCode\nCodex","events":6,"text_events":5})
         );
+        assert_eq!(progress_tail(&path, u64::MAX).as_deref(), Some("Codex"));
+        assert_eq!(progress_tail(&path, 0), None);
         let large = format!("discarded{}", "é".repeat(399));
         let mut log = OpenOptions::new().append(true).open(&path)?;
         writeln!(
@@ -4617,6 +4791,15 @@ mod tests {
         assert_eq!(progress(&path, None, 2)?["text"], "é✓");
         assert_eq!(progress(&path, None, 0)?["text"], "");
         assert_eq!(view["events"], 7);
+        let event = json!({"type":"text","part":{"text":format!("heading\n  {large}✓  \n \t")}});
+        let entry = format!("{event}\n");
+        log.write_all(entry.as_bytes())?;
+        let bytes = entry.len() as u64;
+        assert_eq!(
+            progress_tail(&path, bytes),
+            Some(format!("discarded{}", "é".repeat(191)))
+        );
+        assert_eq!(progress_tail(&path, bytes - 1), None);
         Ok(())
     }
 
