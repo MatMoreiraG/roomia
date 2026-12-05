@@ -49,6 +49,77 @@ fn color(c: Color) -> u32 {
     }
 }
 
+/// Families that cover CJK ideographs, matched by name among the installed fonts.
+fn is_cjk_font(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "cjk",
+        "source han",
+        "noto sans sc",
+        "noto sans tc",
+        "noto sans jp",
+        "noto sans kr",
+        "noto serif sc",
+        "noto serif tc",
+        "noto serif jp",
+        "noto serif kr",
+        "wenquanyi",
+        "wqy",
+        "droid sans fallback",
+        "unifont",
+        "sarasa",
+        "ipagothic",
+        "ipaexgothic",
+        "takao",
+        "vl gothic",
+        "baekmuk",
+        "nanum",
+        "ar pl",
+        "ming",
+        "simsun",
+        "simhei",
+        "microsoft yahei",
+        "pingfang",
+        "hiragino",
+        "meiryo",
+        "yu gothic",
+        "malgun",
+    ]
+    .iter()
+    .any(|pattern| name.contains(pattern))
+}
+
+/// Order among CJK fallbacks: monospace first, so wide cells keep the terminal's look.
+fn cjk_rank(name: &str) -> u8 {
+    let name = name.to_ascii_lowercase();
+    if name.contains("mono") || name.contains("sarasa") || name.contains("wenquanyi") {
+        0
+    } else if name.contains("sans") {
+        1
+    } else {
+        2
+    }
+}
+
+/// How far past an edge a drag may sit, in lines scrolled per tick: 1 at the edge, more further out.
+fn edge_scroll(y: f32, top: f32, bottom: f32) -> i32 {
+    let (outside, sign) = if y < top {
+        (top - y, 1)
+    } else if y >= bottom {
+        (y - bottom + 1., -1)
+    } else {
+        return 0;
+    };
+    sign * (1 + (outside / CH) as i32).min(MAX_EDGE_LINES)
+}
+
+/// Most lines one autoscroll tick moves.
+const MAX_EDGE_LINES: i32 = 6;
+/// Time between autoscroll ticks while the pointer stays outside the pane.
+const EDGE_TICK: Duration = Duration::from_millis(50);
+/// A keypress sample counts only if output is painted within this long after the key.
+const KEY_WINDOW: Duration = Duration::from_millis(500);
+
 /// Nearest-rank percentiles of `samples`, printed as `{name}_P{p}_US`.
 fn report(name: &str, samples: &mut [u128], percentiles: &[usize]) {
     samples.sort_unstable();
@@ -81,6 +152,11 @@ struct Screen {
     panes: Vec<Pane>,
     active: usize,
     selecting: Option<usize>,
+    /// Last pointer position of the drag in progress, and when it last autoscrolled.
+    drag: Point<Pixels>,
+    edge: Instant,
+    /// Keypress samples dropped because no output followed within `KEY_WINDOW`.
+    dropped: u64,
     wheel: f32,
     focus: FocusHandle,
     first: Rc<Cell<bool>>,
@@ -192,6 +268,7 @@ impl Screen {
         };
         pane.term.lock().unwrap().selection = Some(Selection::new(kind, point, side));
         self.selecting = Some(i);
+        self.drag = event.position;
         cx.notify();
     }
 
@@ -200,11 +277,48 @@ impl Screen {
         if event.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let (point, side) = self.cell_at(i, event.position);
+        self.drag = event.position;
+        self.extend_selection(i);
+        cx.notify();
+    }
+
+    /// Move the selection end to the pointer's cell, clamped to the pane.
+    fn extend_selection(&self, i: usize) {
+        let (point, side) = self.cell_at(i, self.drag);
         if let Some(selection) = self.panes[i].term.lock().unwrap().selection.as_mut() {
             selection.update(point, side);
         }
+    }
+
+    /// While a drag sits above or below its pane, scroll the scrollback and extend the selection.
+    /// Called from a timer, since a still pointer produces no mouse events.
+    fn autoscroll(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = self.selecting else { return };
+        let bounds = self.bounds[i].get();
+        let lines = edge_scroll(
+            f32::from(self.drag.y),
+            f32::from(bounds.origin.y),
+            f32::from(bounds.origin.y + bounds.size.height),
+        );
+        if lines == 0 || self.edge.elapsed() < EDGE_TICK {
+            return;
+        }
+        self.edge = Instant::now();
+        self.panes[i]
+            .term
+            .lock()
+            .unwrap()
+            .scroll_display(Scroll::Delta(lines));
+        self.extend_selection(i);
         cx.notify();
+    }
+
+    /// Forget a pending key that no output answered within the window.
+    fn expire_pending(&mut self) {
+        if self.pending.is_some_and(|p| p.sent.elapsed() > KEY_WINDOW) {
+            self.pending = None;
+            self.dropped += 1;
+        }
     }
 
     fn mouse_up(&mut self, cx: &mut Context<Self>) {
@@ -275,9 +389,18 @@ impl Render for Screen {
         let answered = self
             .pending
             .filter(|p| self.panes[p.pane].reads.load(Ordering::Acquire) > p.reads);
-        if answered.is_some() {
+        let answered = answered.filter(|p| {
+            // Output that came long after the key is not an answer to it.
+            let late = p.sent.elapsed() > KEY_WINDOW;
+            self.dropped += u64::from(late);
+            !late
+        });
+        if self.pending.is_some_and(|p| {
+            answered.is_some() || self.panes[p.pane].reads.load(Ordering::Acquire) > p.reads
+        }) {
             self.pending = None;
         }
+        self.expire_pending();
         let latency = self.latency.clone();
         let count = self.panes.len();
         let cols = (count as f64).sqrt().ceil() as usize;
@@ -500,6 +623,7 @@ fn main() {
                             &mut latency_samples.borrow_mut(),
                             &[50, 90, 99],
                         );
+                        eprintln!("KEY_TO_GLYPH_DROPPED={}", this.dropped);
                         for (i, pane) in this.panes.iter_mut().enumerate() {
                             if let Some(status) = pane.exit_status() {
                                 eprintln!("PANE{i}_EXIT={status}");
@@ -539,6 +663,8 @@ fn main() {
                                 sample = Instant::now();
                             }
                             let Ok(done) = this.update(cx, |this, cx| {
+                                this.autoscroll(cx);
+                                this.expire_pending();
                                 for pane in &this.panes {
                                     if let Some(text) = pane.copied.lock().unwrap().take() {
                                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -590,6 +716,14 @@ fn main() {
                             name.clone(),
                         )
                     });
+                    let mut cjk_fonts: Vec<_> = cx
+                        .text_system()
+                        .all_font_names()
+                        .into_iter()
+                        .filter(|name| is_cjk_font(name))
+                        .collect();
+                    cjk_fonts.sort_by_key(|name| (cjk_rank(name), name.clone()));
+                    nerd_fonts.extend(cjk_fonts);
                     font.fallbacks = Some(FontFallbacks(Arc::new(nerd_fonts)));
                     font.features = FontFeatures(Arc::new(vec![
                         ("calt".into(), 0),
@@ -608,6 +742,9 @@ fn main() {
                         panes,
                         active: 0,
                         selecting: None,
+                        drag: Point::default(),
+                        edge: Instant::now(),
+                        dropped: 0,
                         wheel: 0.,
                         focus,
                         first: Rc::new(Cell::new(false)),
@@ -619,4 +756,29 @@ fn main() {
         .expect("open GPUI window");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CH, MAX_EDGE_LINES, cjk_rank, edge_scroll, is_cjk_font};
+
+    #[test]
+    fn edge_scroll_follows_the_pointer_outside_the_pane() {
+        assert_eq!(edge_scroll(50., 10., 100.), 0);
+        assert_eq!(edge_scroll(10., 10., 100.), 0);
+        assert_eq!(edge_scroll(9., 10., 100.), 1);
+        assert_eq!(edge_scroll(10. - 3. * CH, 10., 100.), 4);
+        assert_eq!(edge_scroll(100., 10., 100.), -1);
+        assert_eq!(edge_scroll(100. + 2. * CH, 10., 100.), -3);
+        assert_eq!(edge_scroll(-5000., 10., 100.), MAX_EDGE_LINES);
+        assert_eq!(edge_scroll(5000., 10., 100.), -MAX_EDGE_LINES);
+    }
+
+    #[test]
+    fn cjk_fonts_are_recognised_by_name() {
+        assert!(is_cjk_font("Noto Sans Mono CJK SC"));
+        assert!(is_cjk_font("WenQuanYi Micro Hei"));
+        assert!(!is_cjk_font("JetBrainsMonoNL Nerd Font Mono"));
+        assert!(cjk_rank("Noto Sans Mono CJK SC") < cjk_rank("Noto Sans CJK SC"));
+    }
 }

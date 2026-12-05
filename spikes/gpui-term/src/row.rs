@@ -66,7 +66,12 @@ impl Row {
             let len = text.len() - start;
             let mut face = font.clone();
             if matches!(cell.c as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
-                && let Some(family) = font.fallbacks.as_ref().and_then(|fonts| fonts.0.first())
+                && let Some(family) = font.fallbacks.as_ref().and_then(|fonts| {
+                    fonts
+                        .0
+                        .first()
+                        .filter(|name| name.to_ascii_lowercase().contains("nerd font"))
+                })
             {
                 face.family = family.clone().into();
             }
