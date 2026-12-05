@@ -34,7 +34,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/theme.rs` | no | `Theme`, colour parsing, the theme file and its watcher |
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
 | `src/views/sidebar.rs` | yes | retractable sidebar, virtualised rooms list |
-| `src/views/center.rs` | yes | canvas, zone cards, room pane, chairs card |
+| `src/views/center.rs` | yes | canvas, zone cards, room pane, chairs and quota cards |
 | `src/views/widgets.rs` | yes | colour conversion, fonts, icons, tinted card, pills, tooltip |
 
 ## Reading
@@ -51,6 +51,11 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - "Running" means live jobs or a running leader recorded by `roomia lead` (core's `leaders`,
   through `RoomsIndex`). A room with only a leader elsewhere reads `leader elsewhere` in the
   sidebar and `leader running elsewhere` in the pane head.
+- The Quota card uses the selected room's read-only snapshot. Its rows show each account's quota
+  windows, usage, local reset times, credits when available, and ask and cap marks. Bars turn amber
+  within five percentage points of ask and use the bad colour at cap or when limited. Hover over a
+  window for the reading's age. Core flags readings older than one minute as stale. Accounts with
+  quota errors show the first line of the error. Scroll the card to see more accounts.
 
 ## Leader terminal
 
@@ -132,7 +137,7 @@ setting and animation time. Views take all of them from it. The defaults are V5'
 - Leaders started without `roomia lead` (a plain agent CLI with roomia in its MCP config) are
   not recorded, so not seen.
 - Leaders do not outlive the app (plan Phase 10).
-- Merge queue, board, quota cards: shown as labelled "later step" cards. Jobs, Board and Memory
+- Merge queue and board are shown as labelled "later step" cards. Jobs, Board and Memory
   tabs say "Comes in a later step". No drag and drop, no pane tiling, no layout switch.
 - Importing terminal or VS Code colour themes.
 - Screenshot tests at 1440×900 and 1100×800 (not taken: screen capture is not used here).

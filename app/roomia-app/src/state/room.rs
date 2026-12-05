@@ -1,12 +1,16 @@
 //! What the centre shows for the selected room, built from core's read-only `RoomView`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt::Display,
+    path::{Path, PathBuf},
+};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, TimeZone, Utc};
 use roomia_core::{
     jobs::Status,
     leaders::LastSession,
-    view::{JobView, LeaderView, RoomView},
+    quota::{Limit, Reading, Window},
+    view::{AccountQuota, JobView, LeaderView, RoomView},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +27,7 @@ pub struct RoomDetails {
     pub chairs: Vec<Chair>,
     /// Jobs that are not finished: seated, queued, handed off or waiting to merge.
     pub jobs: Vec<JobLine>,
+    pub quotas: Vec<QuotaRow>,
     /// Accounts core could not read (for example a config folder that is gone), with the reason.
     /// The rest of the room is still shown.
     pub account_issues: Vec<(String, String)>,
@@ -102,6 +107,124 @@ pub struct JobLine {
     pub progress: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaRow {
+    pub account: String,
+    pub status: QuotaStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QuotaStatus {
+    Windows(Vec<QuotaWindow>),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaWindow {
+    pub name: String,
+    pub used_percent: Option<f32>,
+    pub label: String,
+    pub reset: Option<String>,
+    pub credits: Option<String>,
+    pub age: Option<String>,
+    pub stale: bool,
+    pub ask: Option<u8>,
+    pub cap: Option<u8>,
+    pub level: QuotaLevel,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaLevel {
+    Good,
+    NearAsk,
+    AtCap,
+}
+
+const QUOTA_ASK_HEADROOM: f32 = 5.0;
+
+impl QuotaRow {
+    fn from_account(
+        account: &AccountQuota,
+        now: &DateTime<impl TimeZone<Offset: Display>>,
+    ) -> Self {
+        let quota = &account.quota;
+        let status = if let Some(error) = &quota.error {
+            let first_line = error.lines().map(str::trim).find(|line| !line.is_empty());
+            QuotaStatus::Error(first_line.unwrap_or("Quota unavailable").to_owned())
+        } else {
+            QuotaStatus::Windows(
+                quota
+                    .windows
+                    .iter()
+                    .map(|window| {
+                        QuotaWindow::from_window(window, quota.limits.for_window(window), now)
+                    })
+                    .collect(),
+            )
+        };
+        Self {
+            account: account.account.clone(),
+            status,
+        }
+    }
+}
+
+impl QuotaWindow {
+    fn from_window(
+        window: &Window,
+        limit: Option<&Limit>,
+        now: &DateTime<impl TimeZone<Offset: Display>>,
+    ) -> Self {
+        let (used_percent, label) = match window.used {
+            Reading::Exact(value) => (Some(value), format!("{value:.0}%")),
+            Reading::Estimate(value) => (Some(value), format!("~{value:.0}%")),
+            // Core checks the high end of a range against the thresholds.
+            Reading::Range(low, high) => (
+                Some(high),
+                format!("~{:.0}–{:.0}%", low.floor(), high.ceil()),
+            ),
+            Reading::Limited => (Some(100.0), "limited".to_owned()),
+            Reading::Unknown => (None, "—".to_owned()),
+        };
+        let ask = limit.and_then(|limit| limit.ask);
+        let level = if window.used == Reading::Limited
+            || limit.is_some_and(|limit| limit.reached(window.used))
+            || limit.is_none() && used_percent.is_some_and(|used| used >= 100.0)
+        {
+            QuotaLevel::AtCap
+        } else if let (Some(used), Some(ask)) = (used_percent, ask)
+            && used >= f32::from(ask) - QUOTA_ASK_HEADROOM
+        {
+            QuotaLevel::NearAsk
+        } else {
+            QuotaLevel::Good
+        };
+        let reset = window.resets_at.map(|reset| {
+            let reset = reset.with_timezone(&now.timezone());
+            let format = if reset.date_naive() == now.date_naive() {
+                "%H:%M"
+            } else {
+                "%a %H:%M"
+            };
+            format!("resets {}", reset.format(format))
+        });
+        Self {
+            name: window.name.clone(),
+            used_percent,
+            label,
+            reset,
+            credits: window
+                .credits
+                .map(|credits| format!("{:.1}/{:.0} credits", credits.used, credits.cap)),
+            age: window.short_age(now.to_utc()),
+            stale: window.display_stale(now.to_utc()),
+            ask,
+            cap: limit.map(|limit| limit.cap),
+            level,
+        }
+    }
+}
+
 impl RoomDetails {
     pub fn from_view(view: &RoomView, now: DateTime<Utc>) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
@@ -136,6 +259,12 @@ impl RoomDetails {
             .account_issues
             .iter()
             .map(|issue| (issue.account.clone(), issue.error.clone()))
+            .collect();
+        let local_now = now.with_timezone(&Local);
+        details.quotas = view
+            .quotas
+            .iter()
+            .map(|account| QuotaRow::from_account(account, &local_now))
             .collect();
         details
     }
@@ -214,6 +343,7 @@ impl RoomDetails {
             chairs_busy,
             chairs,
             jobs,
+            quotas: Vec::new(),
             account_issues: Vec::new(),
             lead_choices: Vec::new(),
             existing: Vec::new(),
@@ -262,6 +392,10 @@ pub fn short_path(path: &Path, home: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
+    use roomia_core::{
+        names::Names,
+        quota::{Credits, Limits, Quota},
+    };
 
     use super::*;
 
@@ -369,5 +503,158 @@ mod tests {
         assert_eq!(short_path(home, Some(home)), "~");
         assert_eq!(short_path(Path::new("/srv/x"), Some(home)), "/srv/x");
         assert_eq!(short_path(Path::new("/srv/x"), None), "/srv/x");
+    }
+
+    fn quota_window(used: Reading) -> Window {
+        Window {
+            name: "5 h".into(),
+            used,
+            resets_at: None,
+            read_at: None,
+            credits: None,
+        }
+    }
+
+    #[test]
+    fn quota_readings_keep_their_value_and_label() {
+        let now = Utc::now();
+        for (used, percent, label, level) in [
+            (Reading::Exact(42.0), Some(42.0), "42%", QuotaLevel::Good),
+            (
+                Reading::Range(4.5, 12.5),
+                Some(12.5),
+                "~4–13%",
+                QuotaLevel::Good,
+            ),
+            (
+                Reading::Estimate(60.6),
+                Some(60.6),
+                "~61%",
+                QuotaLevel::Good,
+            ),
+            (Reading::Limited, Some(100.0), "limited", QuotaLevel::AtCap),
+            (Reading::Unknown, None, "—", QuotaLevel::Good),
+            (
+                Reading::Exact(112.0),
+                Some(112.0),
+                "112%",
+                QuotaLevel::AtCap,
+            ),
+        ] {
+            let window = QuotaWindow::from_window(&quota_window(used), None, &now);
+            assert_eq!(
+                (window.used_percent, window.label.as_str(), window.level),
+                (percent, label, level)
+            );
+            assert_eq!((window.ask, window.cap, window.reset), (None, None, None));
+        }
+    }
+
+    #[test]
+    fn quota_resets_use_the_local_day_and_clock() {
+        let now = DateTime::parse_from_rfc3339("2026-12-02T20:00:00-05:00").unwrap();
+        let mut window = quota_window(Reading::Exact(42.0));
+        for (utc, label) in [
+            ("2026-12-03T01:48:00Z", "resets 20:48"),
+            ("2026-12-03T10:14:00Z", "resets Thu 05:14"),
+        ] {
+            window.resets_at = Some(utc.parse().unwrap());
+            let view = QuotaWindow::from_window(&window, None, &now);
+            assert_eq!(view.reset.as_deref(), Some(label));
+        }
+    }
+
+    #[test]
+    fn quota_stale_tag_uses_the_core_cutoff() {
+        use roomia_core::quota::DISPLAY_STALE;
+
+        let now = Utc::now();
+        let mut window = quota_window(Reading::Exact(42.0));
+        assert!(!QuotaWindow::from_window(&window, None, &now).stale);
+        window.read_at = Some(now - DISPLAY_STALE);
+        let view = QuotaWindow::from_window(&window, None, &now);
+        assert!(!view.stale);
+        assert_eq!(view.age.as_deref(), Some("1m ago"));
+        window.read_at = Some(now - DISPLAY_STALE - TimeDelta::seconds(1));
+        assert!(QuotaWindow::from_window(&window, None, &now).stale);
+    }
+
+    #[test]
+    fn quota_marks_use_window_percentages_and_cap_takes_priority() {
+        let now = Utc::now();
+        let mut limit = Limit {
+            ask: Some(70),
+            cap: 85,
+            key: String::new(),
+            path: PathBuf::new(),
+            until: None,
+            routing_cap: None,
+        };
+        for (used, level) in [
+            (Reading::Exact(64.0), QuotaLevel::Good),
+            (Reading::Exact(65.0), QuotaLevel::NearAsk),
+            (Reading::Range(68.0, 85.0), QuotaLevel::AtCap),
+            (Reading::Unknown, QuotaLevel::Good),
+        ] {
+            let view = QuotaWindow::from_window(&quota_window(used), Some(&limit), &now);
+            assert_eq!(
+                (view.ask, view.cap, view.level),
+                (Some(70), Some(85), level)
+            );
+        }
+        limit.ask = None;
+        limit.cap = 0;
+        let view = QuotaWindow::from_window(&quota_window(Reading::Exact(0.0)), Some(&limit), &now);
+        assert_eq!(
+            (view.ask, view.cap, view.level),
+            (None, Some(0), QuotaLevel::AtCap)
+        );
+    }
+
+    fn monthly_account() -> AccountQuota {
+        let names = Names::from_pairs([("copilot", "work")]);
+        let mut month = quota_window(Reading::Exact(34.0));
+        month.name = "Month".into();
+        month.credits = Some(Credits {
+            used: 17.0,
+            cap: 50.0,
+        });
+        AccountQuota::with_names(
+            roomia_core::instances::AccountQuota {
+                quota: Quota {
+                    agent: "copilot".into(),
+                    windows: vec![month],
+                    limits: Limits::default(),
+                    plan: None,
+                    error: None,
+                },
+                agents: vec!["copilot".into()],
+            },
+            &names,
+        )
+    }
+
+    #[test]
+    fn account_quota_uses_the_mapped_name_and_keeps_monthly_credits() {
+        let row = QuotaRow::from_account(&monthly_account(), &Utc::now());
+        assert_eq!(row.account, "work");
+        let QuotaStatus::Windows(windows) = row.status else {
+            panic!("expected the monthly window");
+        };
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].name, "Month");
+        assert_eq!(windows[0].credits.as_deref(), Some("17.0/50 credits"));
+    }
+
+    #[test]
+    fn account_quota_error_replaces_windows_with_the_first_line() {
+        let mut account = monthly_account();
+        account.quota.error = Some("\n  Quota cache unavailable\nMore details".into());
+        let row = QuotaRow::from_account(&account, &Utc::now());
+        assert_eq!(row.account, "work");
+        assert_eq!(
+            row.status,
+            QuotaStatus::Error("Quota cache unavailable".into())
+        );
     }
 }
