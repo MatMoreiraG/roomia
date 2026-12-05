@@ -267,7 +267,7 @@ enum Action {
     },
     Quota {
         agent: Option<String>,
-        /// Make a minimal paid call on each Claude account whose reading is over an hour old.
+        /// Make a minimal paid call on each Claude account whose reading is 30 minutes old or more.
         #[arg(long)]
         refresh: bool,
     },

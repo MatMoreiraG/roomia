@@ -671,7 +671,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "quota",
             "Read quota usage and reset times.",
-            json!({"agent": agent, "refresh": {"type": "boolean", "description": "Refresh readings over an hour old. A Claude account gets a minimal paid call (one word, no context), which spends tokens; a Codex account is asked through its CLI app-server, which spends none. Use only when a stale reading matters. Not supported for other agents except agy, which refreshes on its own."}}),
+            json!({"agent": agent, "refresh": {"type": "boolean", "description": "Refresh readings 30 minutes old or more. A Claude account gets a minimal paid call (one word, no context), which spends tokens; a Codex account is asked through its CLI app-server, which spends none. Use only when a stale reading matters. Not supported for other agents except agy, which refreshes on its own."}}),
             &[],
         ),
         tool(

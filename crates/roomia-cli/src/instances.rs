@@ -101,15 +101,16 @@ pub fn refresh_quotas(
     Ok(())
 }
 
-/// A reading older than this, or none at all, counts as stale (the same hour `quota` flags).
-const STALE_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// A reading this old, or none at all, is refreshed. It is the age at which a cap can no longer be
+/// verified, so a refused call can always be fixed by refreshing.
+const STALE_AFTER: chrono::TimeDelta = roomia_core::quota::STALE_READING;
 
 fn is_stale(quota: &Quota, now: chrono::DateTime<Utc>) -> bool {
     quota.windows.is_empty()
         || quota
             .windows
             .iter()
-            .any(|window| window.read_at.is_none_or(|read| now - read > STALE_AFTER))
+            .any(|window| window.read_at.is_none_or(|read| now - read >= STALE_AFTER))
 }
 
 /// Instances of one adapter with a stale reading, one per underlying account.
@@ -225,8 +226,8 @@ mod tests {
                     Agent::Claude,
                     &all,
                     |instance| match instance.name() {
-                        "claude1" => quota("claude", Some(TimeDelta::minutes(59))),
-                        "claude2" => quota("claude2", Some(TimeDelta::minutes(61))),
+                        "claude1" => quota("claude", Some(TimeDelta::minutes(29))),
+                        "claude2" => quota("claude2", Some(TimeDelta::minutes(30))),
                         "claude3" => quota("claude3", None),
                         _ => quota("codex", Some(TimeDelta::hours(9))),
                     },
