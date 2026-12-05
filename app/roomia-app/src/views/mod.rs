@@ -2,6 +2,7 @@
 
 mod center;
 mod existing;
+mod quota;
 mod sidebar;
 mod terminal;
 mod widgets;

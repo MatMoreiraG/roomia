@@ -24,7 +24,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | Path | GPUI | Role |
 | --- | --- | --- |
 | `src/state/rooms.rs` | no | `RoomList`: rows from core's `RoomsIndex`, order, missing folders, name hints |
-| `src/state/room.rs` | no | `RoomDetails`: what the centre shows, from core's read-only `RoomView` |
+| `src/state/room.rs` | no | `RoomDetails`: room details and account quotas from core's read-only `RoomView` |
 | `src/state/mod.rs` | no | `Shell`: entries, selection, details; drops reads for a room no longer selected |
 | `src/state/read.rs` | no | the two blocking reads (`rooms`, `room`), run on background threads |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
@@ -33,8 +33,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
 | `src/theme.rs` | no | `Theme`, colour parsing, the theme file and its watcher |
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
-| `src/views/sidebar.rs` | yes | retractable sidebar, virtualised rooms list |
-| `src/views/center.rs` | yes | canvas, zone cards, room pane, chairs and quota cards |
+| `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list above Quota |
+| `src/views/quota.rs` | yes | account quota card at the bottom of the sidebar |
+| `src/views/center.rs` | yes | canvas, top placeholders, leader pane and full-width Chairs card |
 | `src/views/widgets.rs` | yes | colour conversion, fonts, icons, tinted card, pills, tooltip |
 
 ## Reading
@@ -45,17 +46,19 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - `RoomsIndex::read` and `RoomView::build` in `Mode::ReadOnly` are core's read-only paths: no
   writes to rooms or the registry, no child processes. A unit test reads a fixture room with a
   dead runner under a private home and compares the room folder and the home before and after.
-- Rooms whose folder is gone are counted and hidden; the sidebar footer has Show/Hide. The list is
+- Rooms whose folder is gone are counted and hidden; the rooms footer has Show/Hide. The list is
   a `uniform_list`, so only visible rows are built.
 - Temporary rooms are omitted from the sidebar. `--room DIR` can still open one directly.
 - "Running" means live jobs or a running leader recorded by `roomia lead` (core's `leaders`,
   through `RoomsIndex`). A room with only a leader elsewhere reads `leader elsewhere` in the
   sidebar and `leader running elsewhere` in the pane head.
-- The Quota card uses the selected room's read-only snapshot. Its rows show each account's quota
-  windows, usage, local reset times, credits when available, and ask and cap marks. Bars turn amber
-  within five percentage points of ask and use the bad colour at cap or when limited. Hover over a
-  window for the reading's age. Core flags readings older than one minute as stale. Accounts with
-  quota errors show the first line of the error. Scroll the card to see more accounts.
+- The Quota card sits at the bottom of the sidebar and scrolls independently of the rooms list.
+  Account-wide readings come from the selected room's read-only snapshot. The last readings stay
+  visible while another room loads. With no selection or no readings, the card says "No quota yet."
+  Each window gets its own line with usage, local reset time, and ask and cap marks. Credits appear
+  by the account name when available. Bars turn amber within five percentage points of ask and use
+  the bad colour at cap or when limited. Hover over a window for its details and reading age. Core
+  flags readings older than one minute as stale. Accounts with quota errors show the first line.
 
 ## Leader terminal
 

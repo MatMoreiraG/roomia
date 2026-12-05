@@ -263,7 +263,7 @@ fn card_shell(theme: &Theme, tint: Color, head: impl IntoElement) -> Div {
                 .bg(hsla(tint.alpha(style.head)))
                 .border_b(px(theme.sizes.card_border_width))
                 .border_color(hsla(tint.alpha(style.head_border)))
-                .text_size(px(theme.sizes.text_small))
+                .text_size(px(theme.sizes.text))
                 .child(head),
         )
 }
@@ -283,7 +283,7 @@ pub fn card_head(
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(theme.sizes.text_label))
+                .text_size(px(theme.sizes.text))
                 .child(title.into()),
         )
         .child(div().flex_1())
