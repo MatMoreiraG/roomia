@@ -242,8 +242,10 @@ pub struct Sizes {
     pub chair_height: f32,
     pub chair_min_width: f32,
     pub quota_card_height: f32,
+    pub quota_card_min_height: f32,
     /// The largest share of the sidebar the quota card can occupy.
     pub quota_max_height_fraction: f32,
+    pub memory_card_height: f32,
     /// Minimum space for the account name when credits appear alongside it.
     pub quota_account_width: f32,
     pub quota_text: f32,
@@ -530,8 +532,10 @@ impl Default for Sizes {
             chair_line_gap: 3.0,
             chair_height: 44.0,
             chair_min_width: 174.0,
-            quota_card_height: 224.0,
-            quota_max_height_fraction: 0.45,
+            quota_card_height: 336.0,
+            quota_card_min_height: 112.0,
+            quota_max_height_fraction: 0.55,
+            memory_card_height: 134.0,
             quota_account_width: 64.0,
             quota_text: text_small,
             quota_line_height: text_small,
