@@ -2103,7 +2103,13 @@ impl Jobs {
         (Self::visible(jobs), unread)
     }
 
-    pub(crate) fn view_job(&self, job: Job, names: &Names, options: &Options) -> JobView {
+    pub(crate) fn view_job(
+        &self,
+        room: &Room,
+        job: Job,
+        names: &Names,
+        options: &Options,
+    ) -> JobView {
         let progress = if job.status == Status::Running && options.progress_bytes > 0 {
             self.path(&job.id, "log")
                 .ok()
@@ -2114,7 +2120,13 @@ impl Jobs {
         JobView {
             label: job.label(),
             task: Self::task_summary(&job),
+            checkout: if job.has_seat() {
+                crate::workspace::job_checkout(room, &job.id)
+            } else {
+                None
+            },
             unread: job.unread_since(options.now - chrono::TimeDelta::days(1)),
+            full_task: job.task,
             id: job.id,
             chair: job.chair,
             agent: job.agent,

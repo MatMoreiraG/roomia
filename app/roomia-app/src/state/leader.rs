@@ -1,6 +1,6 @@
 //! Starting a room's leader in the app's terminal, and ending it. No GPUI types.
 //!
-//! The app adds nothing to `roomia lead`: it runs `roomia --room ROOM lead ACCOUNT` on a PTY, in
+//! The app runs `roomia --room ROOM lead ACCOUNT` on a PTY with `ROOMIA_APP=1`, in
 //! the room's project folder, under a `/bin/sh` that stays session leader (so `lead`'s
 //! user-terminal check sees the same thing as in a terminal the user typed it in). Nothing starts
 //! without the user's click.
@@ -193,6 +193,7 @@ shift 2
     pub fn options(&self, answers: Answers) -> SpawnOptions {
         SpawnOptions {
             cwd: Some(self.workspace.clone()),
+            env: vec![("ROOMIA_APP".into(), "1".into())],
             answers,
             size: GridSize::new(120, 36),
             ..SpawnOptions::default()
@@ -278,6 +279,7 @@ mod tests {
     /// It never starts an agent.
     const FAKE_ROOMIA: &str = "#!/bin/sh
 echo \"fake leader: $1 $2 $3 $4 in $(pwd)\"
+echo \"ROOMIA_APP=$ROOMIA_APP\"
 (trap '' HUP; exec sleep 300) &
 echo \"helper $!\"
 exec sleep 300
@@ -331,6 +333,7 @@ exec sleep 300
 
         let (mut session, _updates) = launch.spawn(Answers::default()).unwrap();
         let screen = wait_for(&session, "helper ");
+        assert!(screen.contains("ROOMIA_APP=1"), "{screen}");
         let banner = format!(
             "fake leader: --room {}/.roomia lead work in {}",
             workspace.display(),

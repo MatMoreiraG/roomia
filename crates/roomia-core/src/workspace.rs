@@ -152,7 +152,11 @@ impl Layout {
     fn new(room: &Room, id: &str) -> Result<Self> {
         let project = room.workspace().canonicalize()?;
         let directory = state::directory("worktrees")?;
-        state::external(&directory, room)?;
+        Self::in_directory(room, id, project, &directory)
+    }
+
+    fn in_directory(room: &Room, id: &str, project: PathBuf, directory: &Path) -> Result<Self> {
+        state::external(directory, room)?;
         let key = format!("{}-{id}", state::path_digest(room.path()));
         let job_dir = directory.join(&key);
         Ok(Self {
@@ -167,6 +171,19 @@ impl Layout {
     fn job_dir(&self) -> &Path {
         self.path.parent().expect("job checkout has a parent")
     }
+}
+
+/// Look up the checkout for display without creating state directories or running Git.
+pub(crate) fn job_checkout(room: &Room, id: &str) -> Option<PathBuf> {
+    let directory = state::base_path()
+        .ok()?
+        .join("worktrees")
+        .canonicalize()
+        .ok()?;
+    let project = room.workspace().canonicalize().ok()?;
+    let layout = Layout::in_directory(room, id, project, &directory).ok()?;
+    let record = fs::symlink_metadata(layout.job_dir().join(RECORD)).ok()?;
+    (record.is_file() && layout.path.is_dir()).then_some(layout.path)
 }
 
 fn shared_git(project: &Path) -> Result<(PathBuf, PathBuf)> {
@@ -3147,6 +3164,11 @@ mod tests {
         let job = Worktree::create(&room, "saved")?;
         let record = job.record_path();
         assert!(record.is_file());
+        assert_eq!(
+            job_checkout(&room, "saved").as_deref(),
+            Some(job.path.as_path())
+        );
+        assert_eq!(job_checkout(&room, "missing"), None);
         let head = commit_file(&job.path, "result", "job work")?;
         let loaded = Worktree::load(&room, "saved")?;
         assert_eq!(serde_json::to_value(&loaded)?, serde_json::to_value(&job)?);

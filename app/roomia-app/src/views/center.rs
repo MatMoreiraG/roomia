@@ -2,7 +2,7 @@
 //! region holds the selected room's pane: its leader terminal when the user started one here,
 //! else the room's real state next to the Start control (`terminal.rs`).
 
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
@@ -11,13 +11,13 @@ use gpui::{
 };
 
 use super::{
-    RoomiaApp,
-    widgets::{Icon, card, card_head, hsla, icon, later_card, note, pill, tint_dot},
+    RoomiaApp, marquee,
+    widgets::{Icon, card, card_head, hsla, icon, later_card, note, pill, tint_dot, wrapped_tip},
 };
 use crate::{
     state::{
         Details,
-        room::{Chair, JobLine, JobState, Leader, RoomDetails, clock},
+        room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
 };
@@ -513,10 +513,13 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let (meta, body, row_height) = match self.shell.details() {
             Some(Details::Ready(details)) => {
-                let meta = format!(
+                let mut meta = format!(
                     "{} · {} chairs · {} working",
                     details.name, details.chairs_total, details.chairs_busy
                 );
+                if details.unread > 0 {
+                    meta.push_str(&format!(" · {} unread", details.unread));
+                }
                 let row_height = if details.chairs_busy > 0 {
                     s.busy_chair_height()
                 } else {
@@ -525,6 +528,7 @@ impl RoomiaApp {
                 let body = if details.chairs.is_empty() {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
+                    let frame_requested = Rc::new(Cell::new(false));
                     div()
                         .id("chairs")
                         .size_full()
@@ -537,7 +541,7 @@ impl RoomiaApp {
                                     .flex_col()
                                     .min_w(px(s.chair_min_width))
                                     .h(px(row_height))
-                                    .child(self.chair(chair))
+                                    .child(self.chair(chair, frame_requested.clone()))
                             }),
                         ))
                         .into_any_element()
@@ -574,7 +578,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(&self, chair: &Chair) -> Div {
+    fn chair(&self, chair: &Chair, frame_requested: Rc<Cell<bool>>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -624,11 +628,28 @@ impl RoomiaApp {
             .estimate_minutes
             .filter(|minutes| *minutes > 0.0)
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
-        let detail = job
+        let mut detail = job
             .model
-            .as_ref()
-            .or(job.progress.as_ref())
-            .unwrap_or(&job.task);
+            .clone()
+            .or_else(|| job.progress.clone())
+            .unwrap_or_default();
+        if let Some(effort) = job.effort
+            && job.model.is_some()
+        {
+            detail.push_str(&format!(" · {}", effort.name()));
+        }
+        if let Some(role) = &job.role {
+            if !detail.is_empty() {
+                detail.push(' ');
+            }
+            detail.push_str(&format!("({role})"));
+        }
+        let (job_text, tooltip) = chair_job_text(
+            &job.title,
+            &job.folder,
+            self.home.as_deref(),
+            s.chair_folder_chars,
+        );
         base.h(px(s.busy_chair_height()))
             .child(
                 content
@@ -648,7 +669,7 @@ impl RoomiaApp {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(job.agent.clone()),
+                                    .child(format!("#{} {}", chair.number, job.agent)),
                             )
                             .child(
                                 div()
@@ -668,13 +689,33 @@ impl RoomiaApp {
                     .child(
                         div()
                             .flex_none()
+                            .h(px(s.chair_line_height()))
                             .pl(px(s.tint_dot + s.icon_gap))
                             .font(self.fonts.mono.clone())
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(detail.clone()),
+                            .child(detail),
+                    )
+                    .child(
+                        div().flex_none().pl(px(s.tint_dot + s.icon_gap)).child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "chair-job-{}-{}",
+                                    self.shell.selection, job.id
+                                )))
+                                .overflow_hidden()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .tooltip(wrapped_tip(
+                                    tooltip.into(),
+                                    theme.clone(),
+                                    self.fonts.ui.clone(),
+                                    s.chair_tooltip_width,
+                                ))
+                                .child(marquee::line(job_text.into(), theme, frame_requested)),
+                        ),
                     ),
             )
             .child(
