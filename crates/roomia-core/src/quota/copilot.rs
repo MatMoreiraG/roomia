@@ -4,13 +4,7 @@
 //! and quota fields are kept, cached outside the room). Without them the quota is an estimate from our own ledger,
 //! `$XDG_STATE_HOME/roomia/copilot.jsonl`, which stores the CLI's `totalNanoAiu` for every call.
 
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::Command,
-    time::Duration,
-};
+use std::{fs, io::Write, path::Path, process::Command, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc};
@@ -119,24 +113,31 @@ impl Entry {
     }
 }
 
-fn ledger_path() -> Option<PathBuf> {
-    Some(crate::state::base().ok()?.join("copilot.jsonl"))
-}
+const LEDGER: &str = "copilot.jsonl";
 
 /// Appends a call to the ledger. Bookkeeping never fails a call.
 pub fn record(entry: &Entry) {
-    let Some(path) = ledger_path() else { return };
+    let Ok(base) = crate::state::base() else {
+        return;
+    };
     let Ok(mut line) = serde_json::to_vec(entry) else {
         return;
     };
     line.push(b'\n');
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(base.join(LEDGER))
+    {
         let _ = file.write_all(&line);
     }
 }
 
 fn read_ledger() -> Vec<Entry> {
-    let Some(text) = ledger_path().and_then(|path| fs::read_to_string(path).ok()) else {
+    let Some(text) = crate::state::base_path()
+        .ok()
+        .and_then(|base| fs::read_to_string(base.join(LEDGER)).ok())
+    else {
         return Vec::new();
     };
     text.lines()
@@ -375,10 +376,7 @@ fn load_snapshot(
     now: DateTime<Utc>,
     fetch: impl FnOnce() -> Option<serde_json::Result<Value>>,
 ) -> Cache {
-    let mut cache: Cache = fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let mut cache = read_cache(path);
     let recent = cache
         .attempted_at
         .is_some_and(|at| (0..REFRESH_SECONDS).contains(&(now - at).num_seconds()));
@@ -445,6 +443,16 @@ pub fn pace(window: &Window, now: DateTime<Utc>) -> Option<f64> {
 pub fn read(settings: &CopilotSettings, home: &Path, now: DateTime<Utc>) -> Quota {
     let cache = load_snapshot(&cache_dir(home).join(CACHE_FILE), now, fetch_gh);
     build(settings, &read_ledger(), &cache, now)
+}
+
+/// Read the last live snapshot and ledger without attempting a refresh.
+pub fn read_cached(settings: &CopilotSettings, home: &Path, now: DateTime<Utc>) -> Quota {
+    let cache = read_cache(&cache_dir(home).join(CACHE_FILE));
+    build(settings, &read_ledger(), &cache, now)
+}
+
+fn read_cache(path: &Path) -> Cache {
+    crate::state::read_json(path).unwrap_or_default()
 }
 
 fn build(settings: &CopilotSettings, ledger: &[Entry], cache: &Cache, now: DateTime<Utc>) -> Quota {

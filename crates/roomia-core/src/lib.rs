@@ -26,6 +26,7 @@ mod state;
 pub mod statusline;
 pub mod test_runner;
 pub mod trust;
+pub mod view;
 pub mod worker;
 pub mod workspace;
 mod workspace_diff;

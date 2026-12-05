@@ -29,6 +29,14 @@ struct Cache {
     tokens_at_hit: Option<u64>,
     allowances: Vec<u64>,
     allowance_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Usage {
+    tokens: u64,
+    read_at: DateTime<Utc>,
 }
 
 fn path(config: &Config) -> PathBuf {
@@ -52,11 +60,55 @@ pub(crate) fn opencode_limited(config: &Config, now: DateTime<Utc>) -> Option<Da
 }
 
 pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
-    let cache = read_json::<Cache>(&path(config)).unwrap_or_default();
-    build(cache, now, |since| stats(config, since, now))
+    read_live(&path(config), now, |since| stats(config, since, now))
 }
 
-fn build(cache: Cache, now: DateTime<Utc>, usage: impl FnOnce(NaiveDate) -> Option<u64>) -> Quota {
+const STATS_UNAVAILABLE: &str = "OpenCode stats unavailable or changed";
+
+fn read_live(
+    path: &Path,
+    now: DateTime<Utc>,
+    stats: impl FnOnce(NaiveDate) -> Option<u64>,
+) -> Quota {
+    let cache: Cache = read_json(path).unwrap_or_default();
+    let hit_at = cache.hit_at;
+    build(cache, now, |since| {
+        let tokens = stats(since).ok_or(STATS_UNAVAILABLE)?;
+        let usage = Usage {
+            tokens,
+            read_at: now,
+        };
+        let _ = edit_json(path, |cache: &mut Cache| {
+            if cache.hit_at == hit_at
+                && cache.stats_since == Some(since)
+                && cache.usage.is_none_or(|previous| previous.read_at <= now)
+            {
+                cache.usage = Some(usage);
+            }
+            Ok(())
+        });
+        Ok(usage)
+    })
+}
+
+/// Use the last successful stats refresh for the current allowance window.
+pub fn read_opencode_cached(config: &Config, now: DateTime<Utc>) -> Quota {
+    read_cached(&path(config), now)
+}
+
+fn read_cached(path: &Path, now: DateTime<Utc>) -> Quota {
+    let cache: Cache = read_json(path).unwrap_or_default();
+    let usage = cache.usage;
+    build(cache, now, |_| {
+        usage.ok_or("OpenCode usage is not read in read-only mode")
+    })
+}
+
+fn build(
+    cache: Cache,
+    now: DateTime<Utc>,
+    usage: impl FnOnce(NaiveDate) -> Result<Usage, &'static str>,
+) -> Quota {
     let mut window = Window {
         name: "Free".into(),
         used: Reading::Unknown,
@@ -83,11 +135,19 @@ fn build(cache: Cache, now: DateTime<Utc>, usage: impl FnOnce(NaiveDate) -> Opti
         cache.tokens_at_hit,
         median(cache.allowances),
     ) {
-        if let Some(used) = usage(since).and_then(|tokens| tokens.checked_sub(baseline)) {
-            window.used = Reading::Estimate((100.0 * used as f64 / allowance).min(100.0) as f32);
-            window.read_at = Some(now);
-        } else {
-            error = Some("OpenCode stats unavailable or changed");
+        match usage(since).and_then(|usage| {
+            let used = usage
+                .tokens
+                .checked_sub(baseline)
+                .ok_or(STATS_UNAVAILABLE)?;
+            Ok((used, usage.read_at))
+        }) {
+            Ok((used, read_at)) => {
+                window.used =
+                    Reading::Estimate((100.0 * used as f64 / allowance).min(100.0) as f32);
+                window.read_at = Some(read_at);
+            }
+            Err(reason) => error = Some(reason),
         }
     } else {
         error = Some("No learned OpenCode free allowance");
@@ -106,7 +166,15 @@ pub(crate) fn record_opencode_limit(
     hit_at: DateTime<Utc>,
     until: Option<DateTime<Utc>>,
 ) -> Result<Option<LimitSample>> {
-    edit_json(&path(config), |cache: &mut Cache| {
+    record_limit(&path(config), hit_at, until)
+}
+
+fn record_limit(
+    path: &Path,
+    hit_at: DateTime<Utc>,
+    until: Option<DateTime<Utc>>,
+) -> Result<Option<LimitSample>> {
+    edit_json(path, |cache: &mut Cache| {
         if cache.hit_at.is_some_and(|previous| previous >= hit_at)
             || cache
                 .limited_until
@@ -123,6 +191,7 @@ pub(crate) fn record_opencode_limit(
         });
         cache.limited_until = until;
         cache.hit_at = Some(hit_at);
+        cache.usage = None;
         let first = cache.stats_since.is_none();
         Ok(Some(LimitSample {
             hit_at,
@@ -251,7 +320,12 @@ mod tests {
         let reset = cache.limited_until.unwrap();
         let baseline = cache.tokens_at_hit.unwrap();
         std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
-        let quota = build(cache, reset, |_| Some(baseline + baseline / 2));
+        let quota = build(cache, reset, |_| {
+            Ok(Usage {
+                tokens: baseline + baseline / 2,
+                read_at: reset,
+            })
+        });
         assert_eq!(quota.windows[0].used, Reading::Estimate(50.0));
 
         let new_hit = reset + TimeDelta::hours(1);
@@ -282,8 +356,40 @@ mod tests {
 
         sample().store_reading(&path, Some(2 * baseline)).unwrap();
         let quota = build(read_json(&path).unwrap(), new_reset, |_| {
-            Some(2 * baseline + baseline / 2)
+            Ok(Usage {
+                tokens: 2 * baseline + baseline / 2,
+                read_at: new_reset,
+            })
         });
         assert_eq!(quota.windows[0].used, Reading::Estimate(50.0));
+    }
+
+    #[test]
+    fn cached_read_uses_the_last_refresh_until_a_new_limit_hit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(CACHE);
+        let mut cache = stored_sample();
+        cache.allowance_at = cache.hit_at;
+        let reset = cache.limited_until.unwrap();
+        let baseline = cache.tokens_at_hit.unwrap();
+        std::fs::write(&path, serde_json::to_vec(&cache)?)?;
+
+        let missing = read_cached(&path, reset);
+        assert_eq!(missing.windows[0].used, Reading::Unknown);
+        assert_eq!(
+            missing.error.as_deref(),
+            Some("OpenCode usage is not read in read-only mode")
+        );
+        let live = read_live(&path, reset, |_| Some(baseline + baseline / 2));
+        let cached = read_cached(&path, reset + TimeDelta::minutes(1));
+        assert_eq!(live.windows[0].used, Reading::Estimate(50.0));
+        assert_eq!(cached.windows[0].used, live.windows[0].used);
+        assert_eq!(cached.windows[0].read_at, Some(reset));
+
+        let hit = reset + TimeDelta::hours(1);
+        let sample = record_limit(&path, hit, None)?.expect("new limit hit");
+        sample.store_reading(&path, Some(2 * baseline))?;
+        assert_eq!(read_cached(&path, hit).windows[0].used, Reading::Unknown);
+        Ok(())
     }
 }

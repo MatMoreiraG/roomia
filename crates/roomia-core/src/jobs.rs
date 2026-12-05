@@ -2069,15 +2069,19 @@ impl Jobs {
         Ok(self.listed()?.iter().map(Self::overview_entry).collect())
     }
 
-    pub(crate) fn parked_merges(&self) -> Result<Vec<Value>> {
+    pub(crate) fn parked_merges(&self) -> Result<Vec<crate::merge_queue::ParkedMerge>> {
         let mut jobs = self.records()?;
         jobs.sort_unstable_by(|a, b| b.finished.cmp(&a.finished).then_with(|| a.id.cmp(&b.id)));
         Ok(jobs
             .into_iter()
             .filter_map(|job| {
                 let merge = job.merge?;
-                (job.status == Status::Blocked && merge["state"] == "parked")
-                    .then(|| json!({"id": job.id, "reason": merge["reason"]}))
+                (job.status == Status::Blocked && merge["state"] == "parked").then(|| {
+                    crate::merge_queue::ParkedMerge {
+                        id: job.id,
+                        reason: merge["reason"].clone(),
+                    }
+                })
             })
             .collect())
     }
@@ -3168,33 +3172,12 @@ const RUNNER_START_GRACE: Duration = Duration::from_secs(5);
 const RUNNER_LOCK_FORMAT: &[u8] = b"ofd\n";
 
 #[cfg(target_os = "linux")]
-fn runner_lock_request() -> nix::libc::flock {
-    use nix::libc;
-
-    libc::flock {
-        l_type: libc::F_WRLCK as _,
-        l_whence: libc::SEEK_SET as _,
-        l_start: 0,
-        l_len: 0,
-        l_pid: 0,
-    }
-}
+use crate::state::exclusive_lock_request as runner_lock_request;
 
 fn runner_lock_held(file: &File) -> bool {
     #[cfg(target_os = "linux")]
-    {
-        use nix::{
-            fcntl::{FcntlArg, fcntl},
-            libc,
-        };
-
-        // GETLK observes the open-file-description lock without acquiring one.
-        let mut request = runner_lock_request();
-        if fcntl(file, FcntlArg::F_OFD_GETLK(&mut request)).is_ok()
-            && i32::from(request.l_type) != libc::F_UNLCK
-        {
-            return true;
-        }
+    if crate::state::ofd_lock_held(file).unwrap_or(false) {
+        return true;
     }
 
     // Empty files were used by older runners holding a BSD flock.

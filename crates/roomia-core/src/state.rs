@@ -15,6 +15,31 @@ impl Drop for UnlockOnDrop {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn exclusive_lock_request() -> nix::libc::flock {
+    use nix::libc;
+
+    libc::flock {
+        l_type: libc::F_WRLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ofd_lock_held(file: &fs::File) -> nix::Result<bool> {
+    use nix::{
+        fcntl::{FcntlArg, fcntl},
+        libc,
+    };
+
+    let mut request = exclusive_lock_request();
+    fcntl(file, FcntlArg::F_OFD_GETLK(&mut request))?;
+    Ok(i32::from(request.l_type) != libc::F_UNLCK)
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }

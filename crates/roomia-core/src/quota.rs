@@ -17,8 +17,8 @@ pub(crate) mod limits;
 pub use limits::{Budgets, Limit, LimitReached, Limits, Threshold, config_root};
 mod opencode;
 
-pub use opencode::read_opencode;
 pub(crate) use opencode::{opencode_limited, record_opencode_limit};
+pub use opencode::{read_opencode, read_opencode_cached};
 
 pub(crate) use agy::record_agy;
 pub use agy::{read_agy, refresh_agy};
