@@ -84,8 +84,7 @@ pub fn resolve(name: &str) -> Result<Lead> {
     let env = if account.auth == "login" {
         Vec::new()
     } else {
-        account
-            .env()?
+        account::env(&account)?
             .into_iter()
             .filter(|(key, _)| Some(key.as_str()) != variable)
             .collect()

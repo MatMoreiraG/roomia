@@ -145,7 +145,7 @@ impl Instance {
                 .dir
                 .clone()
                 .context("registered account has no config_dir")?;
-            config.env = SecretEnv(account.env()?);
+            config.env = SecretEnv(account::env(&account)?);
         }
         if self.dir.is_some() {
             config.env_remove = account::AUTH_VARS

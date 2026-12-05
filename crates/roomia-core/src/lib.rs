@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod action_cost;
 mod activity;
 pub mod adapter;
@@ -6,6 +7,7 @@ pub mod burn;
 pub mod call_policy;
 pub mod cost_summary;
 pub mod estimates;
+pub mod instances;
 pub mod jobs;
 pub mod lessons;
 pub mod merge_queue;
