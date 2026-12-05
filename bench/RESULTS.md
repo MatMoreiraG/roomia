@@ -2,6 +2,8 @@
 
 Measured 2026-12-01.
 
+The suite behind these numbers was written in Python and has been removed; it is in the git history. A new one is to be written in Rust.
+
 ## Suite v1 (six tasks)
 
 | Agent / model | Passed | Time per task | 5 h window / suite | Weekly / suite |
