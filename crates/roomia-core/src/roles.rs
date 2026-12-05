@@ -136,6 +136,9 @@ const READ_ONLY_GIT: [&str; 4] = [
     "git --no-pager status",
 ];
 
+pub(crate) const CARGO_VERIFICATION_COMMANDS: [&str; 4] =
+    ["cargo test", "cargo build", "cargo clippy", "cargo fmt"];
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
@@ -385,6 +388,12 @@ pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
 }
 
 impl Resolved {
+    pub(crate) fn preapproves_cargo(&self) -> bool {
+        self.name == "senior"
+            && self.capabilities.scope() == EditScope::Workspace
+            && self.capabilities.unrestricted_shell()
+    }
+
     /// Whether the role sandbox mounts a room separate from the workspace writable. Isolated
     /// checkouts, roles without room writes and roles that do not edit the workspace see it
     /// read-only, so no agent may be handed the room as a writable root then.

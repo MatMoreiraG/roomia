@@ -41,6 +41,9 @@ spikes/run-overnight.sh
 codex-out*.txt
 /.roomia/
 
+# Local chair report
+/deliverables/issue-65-report.md
+
 # python caches
 __pycache__/
 *.pyc
