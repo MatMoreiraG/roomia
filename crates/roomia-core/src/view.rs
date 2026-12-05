@@ -188,15 +188,22 @@ impl RoomView {
             .collect();
 
         let records = Jobs::new(room);
-        let (jobs, unread) = match mode {
-            Mode::ReadOnly => records.snapshot(now)?,
-            Mode::Refresh => records.refresh_snapshot()?,
+        let (jobs, unread, parked) = match mode {
+            Mode::ReadOnly => {
+                let snapshot = records.snapshot(now)?;
+                (snapshot.visible, snapshot.unread, Some(snapshot.parked))
+            }
+            Mode::Refresh => {
+                let (jobs, unread) = records.refresh_snapshot()?;
+                (jobs, unread, None)
+            }
         };
         let (local, worker) = runtime(room, &agents, mode);
         let sessions = room.sessions()?;
         let seats = RoomPolicy::load(path)?.chairs;
         let profile = profile_view(room, mode);
-        let merge_queue = merge_queue::snapshot(room).map_err(|error| format!("{error:#}"));
+        let merge_queue =
+            merge_queue::snapshot_with_parked(room, parked).map_err(|error| format!("{error:#}"));
         let names = Names::load();
         let quotas = instances::quotas_at(path, &settings, &quota_agents, mode, now)
             .into_iter()
