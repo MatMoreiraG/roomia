@@ -67,3 +67,31 @@ jobs:
       # Tests that need unprivileged user namespaces probe bwrap and skip when blocked
       # (Ubuntu 24.04 AppArmor, containers without the needed capabilities).
       - run: cargo test --all
+
+  # The GUI app is its own workspace, so the root commands above never build it.
+  app:
+    name: app
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Install system packages
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libfontconfig-dev libfreetype-dev libwayland-dev
+          libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: app
+          workspaces: app
+      - name: fmt
+        run: cargo fmt --manifest-path app/Cargo.toml --all --check
+      - name: clippy
+        run: cargo clippy --manifest-path app/Cargo.toml --locked --all-targets -- -D warnings
+      - run: cargo test --manifest-path app/Cargo.toml --locked
+      - name: test without the GUI
+        run: cargo test --manifest-path app/Cargo.toml --locked --no-default-features
