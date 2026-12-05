@@ -603,6 +603,23 @@ impl Jobs {
         let room = self.0.parent()?;
         owed_line(&statusline_jobs(room), Utc::now())
     }
+
+    /// Show the current batch on request or when a new result joins it.
+    pub fn owed_notice(&self, previous: &mut HashSet<String>, requested: bool) -> Option<String> {
+        let room = self.0.parent()?;
+        let jobs = statusline_jobs(room);
+        let unread: HashSet<_> = jobs
+            .iter()
+            .filter(|job| job.unread_finish())
+            .map(|job| job.id.clone())
+            .collect();
+        let arrived = !unread.is_subset(previous);
+        *previous = unread;
+        (requested || arrived)
+            .then(|| owed_line(&jobs, Utc::now()))
+            .flatten()
+    }
+
     pub fn new(room: &Room) -> Self {
         Self(room.path().join("jobs"))
     }
@@ -2201,7 +2218,7 @@ impl Jobs {
             timeout,
             Duration::from_millis(50),
             || false,
-            false,
+            |jobs| jobs.iter().any(|job| !job.status.pending()),
         )?;
         let job = jobs.pop().context("missing job")?;
         ensure!(
@@ -2227,7 +2244,14 @@ impl Jobs {
             timeout,
             Duration::from_millis(50),
             || false,
-            all,
+            |jobs| {
+                let mut finished = jobs.iter().map(|job| !job.status.pending());
+                if all {
+                    finished.all(|done| done)
+                } else {
+                    finished.any(|done| done)
+                }
+            },
         )?;
         let (pending, done): (Vec<_>, Vec<_>) =
             jobs.into_iter().partition(|job| job.status.pending());
@@ -2249,7 +2273,7 @@ impl Jobs {
         Ok(json!({"finished": finished, "pending": pending}))
     }
 
-    /// Follow the selected jobs through chair changes until any finish or the wait ends.
+    /// Follow stable IDs until an unread finish is ready, none are pending, or time runs out.
     /// Each entry carries whether the leader already saw that job's result.
     pub fn wait_any(
         &self,
@@ -2263,7 +2287,12 @@ impl Jobs {
                 Some(timeout),
                 Duration::from_millis(250),
                 cancelled,
-                false,
+                |jobs| {
+                    jobs.iter().all(|job| !job.status.pending())
+                        || jobs
+                            .iter()
+                            .any(|job| !job.status.pending() && job.seen_at.is_none())
+                },
             )?
             .into_iter()
             .map(|job| (job.id, job.status, job.seen_at.is_some()))
@@ -2276,7 +2305,7 @@ impl Jobs {
         timeout: Option<Duration>,
         interval: Duration,
         cancelled: impl Fn() -> bool,
-        all: bool,
+        ready: impl Fn(&[Job]) -> bool,
     ) -> Result<Vec<Job>> {
         let ids = {
             let _lock = self.lock()?;
@@ -2304,13 +2333,7 @@ impl Jobs {
             let sleep = timeout.map_or(interval, |timeout| {
                 interval.min(timeout.saturating_sub(started.elapsed()))
             });
-            let finished = |job: &Job| !job.status.pending();
-            let ready = if all {
-                jobs.iter().all(finished)
-            } else {
-                jobs.iter().any(finished)
-            };
-            if sleep.is_zero() || ready {
+            if sleep.is_zero() || ready(&jobs) {
                 return Ok(jobs);
             }
             thread::sleep(sleep);
@@ -2319,6 +2342,16 @@ impl Jobs {
 
     pub fn result(&self, id: &str) -> Result<Value> {
         self.read_result(id, None, false)
+    }
+
+    /// Recheck delivery under the jobs lock in case a concurrent request read the result.
+    pub fn wait_result(&self, id: &str) -> Result<Option<Value>> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if job.seen_at.is_some() {
+            return Ok(None);
+        }
+        self.read_job_result(&mut job, None, false).map(Some)
     }
 
     /// Mark finished jobs read once a reply has delivered them to the leader.
@@ -2363,15 +2396,25 @@ impl Jobs {
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
+        self.read_job_result(&mut job, note, report_failure)
+    }
+
+    fn read_job_result(
+        &self,
+        job: &mut Job,
+        note: Option<&str>,
+        report_failure: bool,
+    ) -> Result<Value> {
+        let id = &job.id;
         let mut result = match job.status {
             Status::Done if job.handoff => Ok(json!({
                 "agent": job.agent,
-                "text": read_handoff_reply(&self.handoff_result(&id))?,
+                "text": read_handoff_reply(&self.handoff_result(id))?,
                 "seconds": (job.finished.unwrap_or(job.started) - job.started).num_seconds(),
             })),
             Status::Done | Status::Blocked if job.result.is_some() => {
                 let mut result = job.result.clone().context("missing job result")?;
-                let path = self.path(&id, "md")?;
+                let path = self.path(id, "md")?;
                 let text = fs::read_to_string(&path)
                     .with_context(|| format!("could not read {}", path.display()))?;
                 if let Some(tests) = test_counts(&text) {
@@ -2391,8 +2434,8 @@ impl Jobs {
             Status::Handoff => bail!("handoff is still running"),
             Status::Merging => bail!("{} is waiting in the merge queue", job.label()),
             _ if report_failure => {
-                let partial = self.path(&id, "md")?;
-                let log = self.path(&id, "log")?;
+                let partial = self.path(id, "md")?;
+                let log = self.path(id, "log")?;
                 Ok(json!({
                     "agent": job.agent,
                     "status": job.status,
@@ -2428,7 +2471,7 @@ impl Jobs {
         }
         // The cost log is optional, including for failures that never started an adapter.
         if !job.handoff
-            && let Some(comparison) = self.comparison(&job)
+            && let Some(comparison) = self.comparison(job)
         {
             let line = comparison.summary();
             match &mut result {
@@ -2437,7 +2480,7 @@ impl Jobs {
             }
         }
         if dirty {
-            self.save(&job)?;
+            self.save(job)?;
         }
         if let Ok(result) = &mut result {
             if let Some(overrun) = &job.overrun {

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     io::{BufRead, Write},
     sync::{
@@ -55,8 +55,8 @@ struct Connection {
     client: Mutex<Option<String>>,
     /// The posture the leader last saw on this connection, and when.
     shown: Mutex<Option<(Mode, DateTime<Utc>)>>,
-    /// Keep posture updates in the same order as their replies on the wire.
-    replies: Mutex<()>,
+    /// Serialize replies and remember the unread batch last shown on this connection.
+    replies: Mutex<HashSet<String>>,
     /// Set by initialize: only a client that connected properly leads and gets reminders.
     initialized: AtomicBool,
     closed: AtomicBool,
@@ -213,7 +213,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     let rpc_id = id.to_string();
     let tool_reply =
         (method == "tools/call").then(|| call_tool(room, params, connection, write, &rpc_id));
-    let _replies = connection.replies.lock().unwrap();
+    let mut reported = connection.replies.lock().unwrap();
     let is_wait = method == "tools/call" && params["name"] == "job_wait";
     if is_wait && connection.wait_cancelled(&rpc_id) {
         return;
@@ -247,16 +247,10 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             let mut reply = tool_reply.expect("tool ran before locking replies");
             // A wait first finds jobs, then reads their results once the reply can be sent.
             if is_wait && let Ok(reply) = &mut reply {
-                let jobs = Jobs::new(room);
-                for finished in reply["finished"].as_array_mut().into_iter().flatten() {
-                    let id = finished["id"].as_str().expect("wait returned a job ID");
-                    match job_reply(jobs.result(&format!("id {id}")), false) {
-                        Ok(result) => finished["result"] = result,
-                        Err(error) => finished["error"] = format!("{error:#}").into(),
-                    }
-                }
+                complete_wait(&Jobs::new(room), reply);
             }
-            let reminder = if params["name"] == "room_status" {
+            let is_status = params["name"] == "room_status";
+            let reminder = if is_status {
                 if let Ok(Value::Object(status)) = &mut reply {
                     status.insert(
                         "briefing".into(),
@@ -270,7 +264,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             let (text, is_error) = reply_text(
                 reply,
                 reminder,
-                Jobs::new(room).owed(),
+                Jobs::new(room).owed_notice(&mut reported, is_status),
                 lesson_log::notices(room.path()),
             );
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
@@ -280,10 +274,8 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     write(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
 }
 
-const ON_FINISH: &str = "\nWhen a job finishes, tell the user what happened without waiting to be asked. Ask agents: run needed checks on their changes; skip the leader's completed checks.";
+const ON_FINISH: &str = "\nRoomia cannot wake an idle leader. On your next interaction, report unread finishes together. Use an active job_wait when needed. Ask agents to run outstanding checks.";
 
-/// The leader instructions, plus the reporting rule when `[on_finish] report` is on (the default),
-/// then the live briefing: the leader's posture from the room's setup and its own quota.
 /// A leader that calls the account it runs on pays about what doing the work costs and then
 /// waits, so the call must say why: a stronger model, work in parallel with its own, or reading
 /// that would fill its context.
@@ -295,6 +287,7 @@ fn require_reason_for_own_account(own_agents: &[String], called: &str) -> Result
     Ok(())
 }
 
+/// Leader instructions with the configured reporting rule and the live posture briefing.
 fn instructions(room: &Room, connection: &Connection) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
@@ -405,6 +398,28 @@ fn job_reply(reply: Result<Value>, full: bool) -> Result<Value> {
         }
     }
     Ok(value)
+}
+
+fn complete_wait(jobs: &Jobs, reply: &mut Value) {
+    let finished = reply["finished"].as_array_mut().expect("wait has results");
+    let mut already_delivered = Vec::new();
+    finished.retain_mut(|job| {
+        let id = job["id"].as_str().expect("wait returned a job ID");
+        let Some(result) = jobs.wait_result(id).transpose() else {
+            already_delivered.push(id.to_owned());
+            return false;
+        };
+        match job_reply(result, false) {
+            Ok(result) => job["result"] = result,
+            Err(error) => job["error"] = format!("{error:#}").into(),
+        }
+        true
+    });
+    if !already_delivered.is_empty() {
+        reply["already_delivered"] = json!(already_delivered);
+        reply["note"] =
+            "Use job_result to reread delivered jobs. Wait again only on pending IDs.".into();
+    }
 }
 
 fn job_selector(value: &Value) -> Result<String> {
@@ -567,7 +582,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "job_wait",
-            "Wait until any selected job finishes. Read all ready results and the IDs still pending. Use those IDs for the next wait.",
+            "Wait in this request for a new result from the selected jobs. Read all ready results together. Already-read jobs are listed by ID only and do not end a wait on pending jobs. Repeat only with pending IDs. Use job_result to reread a job.",
             json!({"ids": {"type": "array", "items": job, "minItems": 1, "maxItems": MAX_WAIT_JOBS}, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS, "default": DEFAULT_WAIT_SECONDS}}),
             &["ids"],
         ),
@@ -990,36 +1005,20 @@ fn call_tool(
             let started = Instant::now();
             let ready = jobs.wait_any(&selectors, Duration::from_secs(seconds), cancelled)?;
             ensure!(!cancelled(), "wait cancelled");
-            if !ready.is_empty()
-                && ready
-                    .iter()
-                    .all(|(_, status, seen)| *seen && !status.pending())
-            {
-                // A repeat wait on delivered jobs would resend every reply, so only name them.
-                let ids: Vec<&str> = ready.iter().map(|(id, ..)| id.as_str()).collect();
-                return Ok(json!({
-                    "finished": [],
-                    "pending": [],
-                    "already_delivered": ids,
-                    "note": "These jobs were already delivered. Use job_result for their text.",
-                }));
-            }
-            for (id, status, _) in ready {
+            let mut has_unread = false;
+            for (id, status, seen) in ready {
                 if status.pending() {
                     // Keep the explicit selector even for an ID made entirely of digits.
                     pending.push(format!("id {id}"));
                     pending_status.push(json!({"id": id, "status": status}));
                     continue;
                 }
+                has_unread |= !seen;
                 finished.push(json!({"id": id, "status": status}));
             }
-            let delivered: Vec<String> = finished
-                .iter()
-                .filter_map(|job| job["id"].as_str().map(str::to_owned))
-                .collect();
-            jobs.mark_seen(&delivered)?;
+            let timed_out = !has_unread && !pending.is_empty() && seconds > 0;
             let mut result = json!({"finished": finished, "pending": pending});
-            if finished.is_empty() && seconds > 0 {
+            if timed_out {
                 result["timed_out"] = true.into();
                 result["waited_seconds"] = started.elapsed().as_secs_f64().into();
                 result["pending_status"] = pending_status.into();
