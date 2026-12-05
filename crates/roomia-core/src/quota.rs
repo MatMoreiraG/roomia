@@ -1,7 +1,7 @@
 use std::{
     env, fmt,
     fs::{self, File},
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -515,12 +515,14 @@ fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
 }
 
 fn events(path: &Path) -> impl Iterator<Item = Value> {
-    File::open(path).into_iter().flat_map(|file| {
-        BufReader::new(file)
-            .split(b'\n')
-            .map_while(Result::ok)
-            .filter_map(|line| serde_json::from_slice(&line).ok())
-    })
+    File::open(path).into_iter().flat_map(file_events)
+}
+
+fn file_events(file: File) -> impl Iterator<Item = Value> {
+    BufReader::new(file)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_slice(&line).ok())
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -689,15 +691,45 @@ pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
     read_codex_account(home, None, now)
 }
 
+const ROLLOUT_TAIL_BYTES: u64 = 64 * 1024;
+
+fn last_rollout_rates(path: &Path) -> Option<(Value, Option<DateTime<Utc>>)> {
+    let rates = |event: Value| Some((last_rates(&event)?.clone(), timestamp(&event["timestamp"])));
+    let mut file = File::open(path).ok()?;
+    if let Ok(metadata) = file.metadata()
+        && metadata.len() > ROLLOUT_TAIL_BYTES
+        && file
+            .seek(SeekFrom::Start(metadata.len() - ROLLOUT_TAIL_BYTES))
+            .is_ok()
+    {
+        let mut tail = Vec::new();
+        if (&mut file)
+            .take(ROLLOUT_TAIL_BYTES)
+            .read_to_end(&mut tail)
+            .is_ok()
+        {
+            let mut lines = tail.split(|&byte| byte == b'\n');
+            // The first line can start in the middle of a record.
+            lines.next();
+            if let Some(found) = lines
+                .rev()
+                .find_map(|line| serde_json::from_slice(line).ok().and_then(rates))
+            {
+                return Some(found);
+            }
+        }
+        // Older readings and records longer than the tail need the full scan.
+        file.rewind().ok()?;
+    }
+    file_events(file).filter_map(rates).last()
+}
+
 pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
     let mut files = Vec::new();
     rollouts(sessions, &mut files);
     files.sort_unstable_by(|a, b| b.cmp(a));
     for (_, path) in files {
-        let Some((rates, read_at)) = events(&path)
-            .filter_map(|event| Some((last_rates(&event)?.clone(), timestamp(&event["timestamp"]))))
-            .last()
-        else {
+        let Some((rates, read_at)) = last_rollout_rates(&path) else {
             continue;
         };
 
@@ -1248,6 +1280,27 @@ mod tests {
                 .label("codex", now)
                 .starts_with("exhausted until")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_rollout_tail_finds_recent_rates_and_falls_back_to_older_rates() -> Result<()> {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rollout-test.jsonl");
+        let event = |used| json!({"payload":{"rate_limits":{"primary":{"used_percent":used}}}});
+        let notes = json!({"note": "x".repeat(ROLLOUT_TAIL_BYTES as usize + 1)});
+        fs::write(&path, format!("{}\n{notes}\n", event(12)))?;
+        let now = Utc::now();
+        let used = || read_codex_sessions(dir.path(), now).windows[0].used;
+        assert_eq!(used(), Reading::Exact(12.0));
+
+        let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+        writeln!(file, "{}", event(34))?;
+        writeln!(file, "{{invalid json")?;
+        write!(file, "{}", event(56))?;
+        assert_eq!(used(), Reading::Exact(56.0));
         Ok(())
     }
 
