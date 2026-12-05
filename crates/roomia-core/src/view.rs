@@ -1,6 +1,10 @@
 //! Typed snapshots of room state for readers and refresh callers.
 
-use std::{collections::BTreeMap, env, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    env,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
@@ -23,9 +27,11 @@ use crate::{
     trust, worker,
 };
 
+mod index;
 pub mod json;
 
 pub use crate::merge_queue::{MergeQueueView, ParkedMerge, QueueHead};
+pub use index::{RoomEntry, RoomsIndex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Mode {
@@ -209,11 +215,7 @@ impl RoomView {
             Err(error) => (None, Some(format!("{error:#}"))),
         };
         let busy = jobs.iter().filter(|job| job.has_seat()).count();
-        let project = workspace
-            .file_name()
-            .unwrap_or(workspace.as_os_str())
-            .to_string_lossy()
-            .into_owned();
+        let project = project_name(&workspace);
         Ok(Self {
             room: path.to_owned(),
             workspace,
@@ -248,6 +250,14 @@ impl RoomView {
             }),
         })
     }
+}
+
+fn project_name(workspace: &Path) -> String {
+    workspace
+        .file_name()
+        .unwrap_or(workspace.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn profile_view(room: &Room, mode: Mode) -> Option<Result<ProfileView, String>> {
