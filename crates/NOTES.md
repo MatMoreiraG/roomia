@@ -225,6 +225,12 @@ set the external diff helper to `/bin/false`. [Claude Code permissions](https://
 `delegate` controls Roomia delegation, with additional native subagent controls where supported.
 `room_writes` covers the board, minutes and backlog. Roomia itself still records jobs.
 
+Use `roomia call AGENT TASK --read-only` or pass `read_only: true` to MCP `call_agent` to
+review with the selected role's shell permissions. Calls with `kind: "review"` also use this
+mode. The Linux sandbox mounts the workspace and room read-only, including deliverables and
+Git metadata, and the call runs in the current checkout. If the sandbox is unavailable, the
+call is refused. Put findings in the reply.
+
 Hooks and read-only mounts enforce commit restrictions. Between-HEAD changes count as workspace
 changes for retry decisions. The edit-scope and protected-file audits use Git status against the
 captured HEAD so a leader commit can coexist with a dirty write on the same path. For roles that

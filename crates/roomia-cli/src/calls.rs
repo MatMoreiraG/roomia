@@ -9,7 +9,7 @@ use roomia_core::{
     jobs::{self, Jobs, Submission},
     merge_queue,
     quota::{Budgets, LimitReached},
-    roles,
+    roles::{self, EditScope},
     room::Room,
     route::{Settings, Tier, infer_tier},
     workspace::{self, LeftoverState},
@@ -74,25 +74,27 @@ fn idle_agents_note(agent: &str, ahead: usize, idle: &[String]) -> Option<String
 /// the agent has once written to the repository root instead. Say so before the job starts.
 fn output_path_note(room: &Room, attempt: &Attempt, task: &str) -> Option<String> {
     let role = attempt.config.role.as_deref()?;
-    let policy = roomia_core::roles::Policy::load(room).ok()?;
-    let scope = policy.capabilities(role).ok()?.scope();
+    let scope = if attempt.config.read_only {
+        EditScope::ReadOnly
+    } else {
+        roles::Policy::load(room)
+            .ok()?
+            .capabilities(role)
+            .ok()?
+            .scope()
+    };
     outside_deliverables(role, scope, task)
 }
 
-fn outside_deliverables(
-    role: &str,
-    scope: roomia_core::roles::EditScope,
-    task: &str,
-) -> Option<String> {
-    use roomia_core::roles::EditScope;
+fn outside_deliverables(role: &str, scope: EditScope, task: &str) -> Option<String> {
     if scope == EditScope::Workspace {
         return None;
     }
     let path = roomia_core::jobs::brief_output_path(task)?;
     let allowed = path.starts_with(".roomia/deliverables") || path.starts_with("deliverables/");
-    (!allowed).then(|| {
+    (scope == EditScope::ReadOnly || !allowed).then(|| {
         if scope == EditScope::ReadOnly {
-            format!("Role {role} is read-only, but the brief asks it to write to {path}.")
+            format!("This {role} call is read-only, but the brief asks it to write to {path}.")
         } else {
             format!(
                 "Role {role} can write only under .roomia/deliverables, but the brief asks it to write to {path}."
@@ -193,6 +195,7 @@ pub struct Options {
     pub override_quota_prediction: bool,
     pub confirm_quota: bool,
     pub worktree: Option<bool>,
+    pub read_only: bool,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -223,6 +226,7 @@ impl Attempt {
             "estimate": self.config.estimate,
             "override_quota_prediction": self.config.override_quota_prediction,
             "worktree": self.config.worktree,
+            "read_only": self.config.read_only,
             "timeout_secs": self.config.timeout.as_secs(),
             "timeout_nanos": self.config.timeout.subsec_nanos(),
             "hard_timeout": self.config.hard_timeout,
@@ -269,6 +273,7 @@ impl Attempt {
                 estimate: value["estimate"].as_f64(),
                 override_quota_prediction: value["override_quota_prediction"] == true,
                 worktree: value["worktree"].as_bool(),
+                read_only: value["read_only"] == true,
                 timeout: Duration::new(seconds, nanos as u32),
                 hard_timeout: value
                     .get("hard_timeout")
@@ -335,7 +340,7 @@ pub fn config(
         override_quota_prediction: options.override_quota_prediction,
         confirm_quota: options.confirm_quota,
         worktree: options.worktree,
-        read_only: options.kind.as_deref() == Some("review"),
+        read_only: options.read_only || options.kind.as_deref() == Some("review"),
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
@@ -710,7 +715,7 @@ pub fn call(
 /// Whether the call would run in its own Git checkout: the room or call turns worktrees on and
 /// the role writes the workspace beyond `deliverables/` (the same test as the adapter's).
 fn uses_worktree(roles: &roles::Policy, policy: &RoomPolicy, config: &Config) -> bool {
-    if !config.worktree.unwrap_or(policy.worktrees()) {
+    if config.read_only || !config.worktree.unwrap_or(policy.worktrees()) {
         return false;
     }
     let Some(capabilities) = config
@@ -1009,6 +1014,11 @@ mod tests {
         );
         assert!(
             outside_deliverables("intern", ReadOnly, outside)
+                .unwrap()
+                .contains("read-only")
+        );
+        assert!(
+            outside_deliverables("senior", ReadOnly, "Write to `.roomia/deliverables/a.md`.")
                 .unwrap()
                 .contains("read-only")
         );

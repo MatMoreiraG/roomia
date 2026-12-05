@@ -36,10 +36,7 @@ impl Adapter for Copilot {
             &self.0,
             prompt,
             |room, config, role, session, prompt| {
-                let mut cmd = headless_cmd(config, room, session.resume.as_deref(), prompt);
-                if role.capabilities.shell != ["*"] {
-                    cmd.args(["--deny-tool", "shell"]);
-                }
+                let cmd = headless_cmd(config, room, session.resume.as_deref(), prompt, role);
                 let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
                     state_dirs(&config.home)
                 })?;
@@ -110,7 +107,13 @@ impl Adapter for Copilot {
     }
 }
 
-fn headless_cmd(config: &Config, room: &Room, session: Option<&str>, prompt: &str) -> Command {
+fn headless_cmd(
+    config: &Config,
+    room: &Room,
+    session: Option<&str>,
+    prompt: &str,
+    role: &crate::roles::Resolved,
+) -> Command {
     let mut cmd = command("copilot", &room.workspace());
     cmd.args([
         "-p",
@@ -139,6 +142,12 @@ fn headless_cmd(config: &Config, room: &Room, session: Option<&str>, prompt: &st
         cmd.args(["--resume", id]);
     }
     cmd.args(&config.args);
+    if !role.capabilities.unrestricted_shell() {
+        cmd.args(["--deny-tool", "shell"]);
+    }
+    if role.capabilities.scope() == crate::roles::EditScope::ReadOnly {
+        cmd.arg("--deny-tool=write");
+    }
     cmd
 }
 
@@ -323,7 +332,15 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let cmd = headless_cmd(&config, &room, Some("session-1"), "prompt");
+        let mut role = crate::roles::Policy::load(&room)?.resolve(
+            &room,
+            "copilot",
+            "copilot",
+            &Default::default(),
+            None,
+            |_| Ok(None),
+        )?;
+        let cmd = headless_cmd(&config, &room, Some("session-1"), "prompt", &role);
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.windows(2).any(|pair| pair == ["-p", "prompt"]));
         assert!(
@@ -344,6 +361,13 @@ mod tests {
                 .any(|pair| pair == ["--reasoning-effort", "xhigh"])
         );
         assert!(args.windows(2).any(|pair| pair == ["--model", "gpt-5"]));
+        assert!(!args.iter().any(|arg| *arg == "--deny-tool=write"));
+
+        role.capabilities.restrict_to_read_only();
+        let cmd = headless_cmd(&config, &room, None, "prompt", &role);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.iter().any(|arg| *arg == "--deny-tool=write"));
+        assert!(!args.windows(2).any(|pair| pair == ["--deny-tool", "shell"]));
         Ok(())
     }
 
