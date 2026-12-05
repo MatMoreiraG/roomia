@@ -1,0 +1,8 @@
+[package]
+name = "gpui-look"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "48293a780e93c758b15fe947a6a8e235fa6bde91" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "48293a780e93c758b15fe947a6a8e235fa6bde91", default-features = false, features = ["wayland", "x11"] }
