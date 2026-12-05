@@ -62,13 +62,13 @@ impl Mode {
                 "Your quota is tight: only dispatch, check results and commit; delegate all reading, coding and review."
             }
             Self::Balanced => {
-                "Before each action weigh delegating against doing it yourself: do it only when briefing an agent would cost about as much (a one-line fix, a quick check)."
+                "Use route with your session length before long work. Compare doing it with briefing a delegate and budget for verification."
             }
             Self::Spend => {
                 "Your spare quota resets soon and is lost unused: do more yourself, still delegating what others fit better."
             }
             Self::Unknown => {
-                "Your own quota is unknown: act as if it were tight (dispatch, check, commit) until a reading arrives."
+                "Confirm your quota before long work. Reserve quota for verification while your headroom is uncertain."
             }
         }
     }
@@ -175,7 +175,7 @@ pub struct Rules {
     pub spare_within: f64,
     /// Other accounts at or above this are listed to avoid.
     pub avoid_used: f32,
-    /// A leader reading older than this is shown with its age.
+    /// A leader reading older than this is stale for posture and is shown with its age.
     pub stale_minutes: i64,
     /// Repeat the posture on a tool reply once it has not been shown for this long; 0 only on a
     /// change of mode.
@@ -404,14 +404,40 @@ fn leader_mode(leader: Option<&Account>, rules: &Rules, now: DateTime<Utc>) -> (
     let Some(leader) = leader else {
         return (Mode::Unknown, "no account matches the leader".into());
     };
-    let loads: Vec<_> = leader
-        .quota
-        .windows
-        .iter()
-        .filter_map(|window| Some((window, load(&leader.quota, window, now)?)))
-        .collect();
+    let mut loads = Vec::new();
+    let mut uncertain = None;
+    for window in &leader.quota.windows {
+        let zero_share = leader
+            .quota
+            .limits
+            .for_window(window)
+            .is_some_and(|limit| limit.cap == 0);
+        let stale = window.read_at.is_some_and(|at| {
+            at > now
+                || TimeDelta::try_minutes(rules.stale_minutes).is_some_and(|age| now - at > age)
+        });
+        let expired = window.resets_at.is_some_and(|reset| reset <= now);
+        if !zero_share
+            && (stale || expired || window.read_at.is_none() || window.used == Reading::Unknown)
+        {
+            uncertain.get_or_insert_with(|| {
+                let reason = if expired {
+                    "expired"
+                } else if stale {
+                    "stale"
+                } else {
+                    "unavailable"
+                };
+                format!("{} quota reading {reason}", short(window))
+            });
+        } else if let Some(load) = load(&leader.quota, window, now) {
+            loads.push((window, load));
+        }
+    }
     if loads.is_empty() {
-        return if leader.free {
+        return if let Some(reason) = uncertain {
+            (Mode::Unknown, reason)
+        } else if leader.free {
             (Mode::Balanced, "your account is free".into())
         } else {
             (Mode::Unknown, "no reading of your quota".into())
@@ -440,6 +466,9 @@ fn leader_mode(leader: Option<&Account>, rules: &Rules, now: DateTime<Utc>) -> (
                 ),
             );
         }
+    }
+    if let Some(reason) = uncertain {
+        return (Mode::Unknown, reason);
     }
     if let Some(spare) = spare(leader, rules, now) {
         return (Mode::Spend, spare);
@@ -764,6 +793,25 @@ mod tests {
     }
 
     #[test]
+    fn stale_or_expired_headroom_does_not_put_the_leader_in_spend_mode() {
+        let mut leader = leader(10.0, 50.0, TimeDelta::hours(10));
+        let rules = Rules::default();
+        assert_eq!(mode(vec![leader.clone()], &rules), Mode::Spend);
+
+        leader.quota.windows[0].read_at = Some(now() - TimeDelta::minutes(31));
+        let posture = assess(&setup(vec![leader.clone()]), &rules, now());
+        assert_eq!(posture.mode, Mode::Unknown);
+        assert_eq!(posture.reason, "5h quota reading stale");
+        assert!(posture.advice.contains("verification"));
+
+        leader.quota.windows[0].read_at = Some(now());
+        leader.quota.windows[0].resets_at = Some(now());
+        let posture = assess(&setup(vec![leader]), &rules, now());
+        assert_eq!(posture.mode, Mode::Unknown);
+        assert_eq!(posture.reason, "5h quota reading expired");
+    }
+
+    #[test]
     fn a_share_counts_as_the_whole_window() {
         let mut account = leader(70.0, 10.0, TimeDelta::days(3));
         account.quota.limits.windows = vec![(
@@ -914,7 +962,10 @@ mod tests {
         let setup = setup(vec![stale, opencode]);
         let rules = Rules::default();
         let text = briefing(&setup, &assess(&setup, &rules, now()), &rules, now());
-        assert!(text.contains("posture conserve (5h 85% used)"), "{text}");
+        assert!(
+            text.contains("posture unknown (5h quota reading stale)"),
+            "{text}"
+        );
         assert!(text.contains("(read 2 h ago)"), "{text}");
         assert!(text.contains("Agents: opencode free"), "{text}");
         assert!(text.contains("Use first: opencode (free)"), "{text}");

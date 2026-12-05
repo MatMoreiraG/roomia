@@ -799,8 +799,11 @@ pub struct Candidate {
     pub agent: String,
     pub model: Option<String>,
     pub weight: i64,
-    /// None: no weekly reading. Unlimited for free models, unknown (ranked last) for paid ones.
+    /// Weekly pace, when known.
     pub headroom_per_day: Option<f64>,
+    /// The short-window headroom used after weekly pace on a weight tie.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub five_hour: Option<FiveHourHeadroom>,
     pub free: bool,
     /// Copilot only: AI credits left per day until the monthly reset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -816,6 +819,21 @@ pub struct Candidate {
     pub preference: (String, usize),
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct FiveHourHeadroom {
+    pub points_left: f64,
+    pub seconds_until_reset: Option<i64>,
+}
+
+impl FiveHourHeadroom {
+    fn points_per_hour(&self) -> f64 {
+        let hours = self
+            .seconds_until_reset
+            .map_or(5.0, |seconds| seconds as f64 / 3600.0);
+        self.points_left / hours.max(0.5)
+    }
+}
+
 /// A long, written-out task: the only kind worth spending Copilot credits on.
 pub fn is_large_task(task: &str) -> bool {
     const CHARS: usize = 500;
@@ -826,9 +844,11 @@ pub fn is_large_task(task: &str) -> bool {
 
 impl Candidate {
     pub fn headroom_description(&self) -> String {
-        self.headroom_per_day.map_or_else(
+        let mut description = self.headroom_per_day.map_or_else(
             || {
-                if self.free {
+                if self.five_hour.is_some() {
+                    "weekly headroom unknown".into()
+                } else if self.free {
                     format!(
                         "{}, unlimited headroom",
                         if self.agent == "local" {
@@ -842,7 +862,15 @@ impl Candidate {
                 }
             },
             |value| format!("{value:.1}%/day headroom"),
-        )
+        );
+        if let Some(window) = &self.five_hour {
+            use std::fmt::Write;
+            let _ = write!(description, ", 5h {:.1} points left", window.points_left);
+            if let Some(seconds) = window.seconds_until_reset {
+                let _ = write!(description, ", resets in {} min", (seconds + 59) / 60);
+            }
+        }
+        description
     }
 }
 
@@ -938,29 +966,41 @@ pub fn route_for_call(
                 return None;
             }
             let mut headroom = None::<f64>;
+            let mut five_hour = None;
             for window in &quota.windows {
-                let used = match window.used {
-                    Reading::Exact(used) | Reading::Estimate(used) | Reading::Range(_, used) => {
-                        f64::from(used)
-                    }
-                    Reading::Limited => return None,
-                    Reading::Unknown => continue,
+                if window.used == Reading::Limited {
+                    return None;
+                }
+                let Some(used) = window.used.upper_used() else {
+                    continue;
                 };
-                let limit = quota
-                    .limits
-                    .for_window(window)
-                    .filter(|limit| limit.cap < 100);
                 let reset = window.resets_at.map(|reset| reset - now);
+                if reset.is_some_and(|reset| reset <= chrono::TimeDelta::zero()) {
+                    continue;
+                }
                 match window.name.as_str() {
                     "5 h" | "Free" if used >= 90.0 => return None,
                     "Weekly" if used >= 95.0 => return None,
+                    "5 h"
+                        if window.read_at.is_some_and(|at| {
+                            at <= now && now - at < crate::quota::STALE_READING
+                        }) && let Some((points_left, _)) =
+                            quota.window_headroom(window, now) =>
+                    {
+                        five_hour = Some(FiveHourHeadroom {
+                            points_left,
+                            seconds_until_reset: reset.map(|duration| duration.num_seconds()),
+                        });
+                    }
                     "Weekly" => {
                         let days =
                             reset.map_or(7.0, |duration| duration.as_seconds_f64() / 86400.0);
-                        let share_used = limit
-                            .and_then(|cap| cap.share_used(window.used))
-                            .map_or(used, f64::from);
-                        let daily = (100.0 - share_used) / days.max(0.5);
+                        let share_used = quota
+                            .limits
+                            .for_window(window)
+                            .and_then(|cap| cap.share_used(Reading::Exact(used)))
+                            .unwrap_or(used);
+                        let daily = f64::from(100.0 - share_used) / days.max(0.5);
                         headroom = Some(headroom.map_or(daily, |previous| previous.min(daily)));
                     }
                     _ => {}
@@ -981,6 +1021,7 @@ pub fn route_for_call(
                 model: settings.model(&quota.agent).map(str::to_owned),
                 weight: strength.weight,
                 headroom_per_day: headroom,
+                five_hour,
                 free: matches!(quota.plan.as_deref(), Some("free" | "local")),
                 pace_credits_per_day: pace,
                 preferred,
@@ -995,6 +1036,12 @@ pub fn route_for_call(
         None if candidate.free => f64::INFINITY,
         None => -1.0,
     };
+    let short_score = |candidate: &Candidate| {
+        candidate
+            .five_hour
+            .as_ref()
+            .map_or(-1.0, FiveHourHeadroom::points_per_hour)
+    };
     let class = |candidate: &Candidate| match (candidate.preferred, candidate.demoted) {
         (true, _) => 0,
         (_, true) => 2,
@@ -1005,6 +1052,7 @@ pub fn route_for_call(
             .cmp(&class(b))
             .then_with(|| b.weight.cmp(&a.weight))
             .then_with(|| score(b).total_cmp(&score(a)))
+            .then_with(|| short_score(b).total_cmp(&short_score(a)))
             .then_with(|| a.preference.cmp(&b.preference))
     });
     let Some(chosen) = ranked.first() else {
@@ -1048,7 +1096,7 @@ pub fn route_for_call(
                 "; weight {} vs {} {}",
                 chosen.weight, next.agent, next.weight
             ));
-        } else if score(chosen) > score(next) {
+        } else if (score(chosen), short_score(chosen)) > (score(next), short_score(next)) {
             reason.push_str(&format!(
                 " vs {} {}",
                 next.agent,
@@ -1272,6 +1320,55 @@ effort = "max"
                 .headroom_description()
                 .contains("unknown")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn short_window_breaks_weekly_ties_using_headroom_and_reset() -> Result<()> {
+        let settings = Settings::parse("[codex]\nweight = 1\n[claude]\nweight = 1")?;
+        let now = DateTime::from_timestamp_secs(0).unwrap();
+        let quota = |agent: &str, used, minutes| Quota {
+            agent: agent.into(),
+            windows: vec![
+                Window {
+                    name: "Weekly".into(),
+                    used: Reading::Exact(30.0),
+                    resets_at: Some(now + chrono::TimeDelta::days(3)),
+                    read_at: Some(now),
+                    credits: None,
+                },
+                Window {
+                    name: "5 h".into(),
+                    used,
+                    resets_at: Some(now + chrono::TimeDelta::minutes(minutes)),
+                    read_at: Some(now),
+                    credits: None,
+                },
+            ],
+            limits: Limits::default(),
+            plan: None,
+            error: None,
+        };
+        let mut quotas = [
+            quota("claude", Reading::Range(20.0, 80.0), 30),
+            quota("codex", Reading::Exact(40.0), 60),
+        ];
+        let pick = |quotas: &[Quota]| {
+            route("Design a cache", None, None, quotas, &settings, now, || {
+                true
+            })
+        };
+        let decision = pick(&quotas)?;
+        assert_eq!(decision.agent, "codex");
+        assert!(
+            decision
+                .reason
+                .contains("60.0 points left, resets in 60 min")
+        );
+        quotas[1].windows[1].resets_at = Some(now + chrono::TimeDelta::hours(3));
+        assert_eq!(pick(&quotas)?.agent, "claude");
+        quotas[0].windows[1].used = Reading::Range(20.0, 90.0);
+        assert_eq!(pick(&quotas)?.agent, "codex");
         Ok(())
     }
 

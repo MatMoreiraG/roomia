@@ -298,26 +298,42 @@ fn share(
     if account.free {
         return "free".into();
     }
-    let Some(prediction) = setup.quota_history.predict(
-        Period::FiveHour,
-        &account.quota.agent,
-        account.config_dir.as_deref(),
-        agent,
-        model,
-        effort,
-    ) else {
-        return if account.quota.five_hour().is_some() {
-            "5h cost unmeasured".into()
-        } else {
-            "no 5h window to measure".into()
-        };
+    let predict = |period| {
+        setup.quota_history.predict(
+            period,
+            &account.quota.agent,
+            account.config_dir.as_deref(),
+            agent,
+            model,
+            effort,
+        )
     };
-    let mut text = format!("{} points of 5h", prediction.range());
-    if let Some(ratio) = week_ratio {
+    let five = predict(Period::FiveHour);
+    let mut text = match five {
+        Some(prediction) => format!("{} points of 5h", prediction.range()),
+        None if account.quota.five_hour().is_some() => "5h cost unmeasured".into(),
+        None => "no 5h window to measure".into(),
+    };
+    let weekly = predict(Period::Weekly);
+    if let Some(prediction) = weekly {
+        text.push_str(&format!(", {} points of week", prediction.range()));
+    } else if let Some((prediction, ratio)) = five.zip(week_ratio) {
         text.push_str(&format!(", week {}", percent(prediction.high * ratio)));
     }
-    if let Some((left, _)) = account.quota.five_hour_headroom(now) {
+    if five.is_some()
+        && let Some((left, _)) = account.quota.five_hour_headroom(now)
+    {
         text.push_str(&format!(", {left:.1} points left"));
+    }
+    if weekly.is_some()
+        && let Some(window) = account
+            .quota
+            .windows
+            .iter()
+            .find(|window| window.name == "Weekly")
+        && let Some((left, _)) = account.quota.window_headroom(window, now)
+    {
+        text.push_str(&format!(", {left:.1} points left this week"));
     }
     text
 }
@@ -400,17 +416,35 @@ fn leader_line(
     };
     let mut parts = Vec::new();
     for window in &leader.quota.windows {
-        let used = match window.used {
-            Reading::Exact(used) | Reading::Estimate(used) => used,
-            Reading::Limited => 100.0,
-            _ => continue,
+        let Some(used) = window.used.upper_used() else {
+            continue;
         };
         let mut part = format!("{} {used:.0}%", short(&window.name));
+        if window.resets_at.is_some_and(|reset| reset <= now) {
+            part.push_str(" (reading expired)");
+            parts.push(part);
+            continue;
+        }
+        match window.read_at {
+            Some(at) if at <= now => {
+                if window.display_stale(now) {
+                    part.push_str(&format!(
+                        " (read {})",
+                        window.short_age(now).unwrap_or_default()
+                    ));
+                }
+            }
+            _ => part.push_str(" (reading time unknown)"),
+        }
         let resets = window
             .resets_at
             .filter(|reset| *reset > now)
             .map(|reset| (reset - now).num_minutes() as f64 / 60.0);
-        match crate::burn::rate(&setup.leader_readings, window, now) {
+        let rate = window
+            .read_at
+            .filter(|at| *at <= now && now - *at < crate::quota::STALE_READING)
+            .and_then(|_| crate::burn::rate(&setup.leader_readings, window, now));
+        match rate {
             Some(rate) => {
                 rates.insert(window.name.clone(), rate);
                 part.push_str(&format!(" {}", per_hour(rate)));
@@ -425,6 +459,9 @@ fn leader_line(
                         reach.filter(|reach| resets.is_none_or(|reset| *reach < reset))
                     {
                         part.push_str(&format!(", {what} in {}", span(reach)));
+                        if ask.session_hours.is_some_and(|hours| reach <= hours) {
+                            part.push_str(" (during session)");
+                        }
                     }
                 }
             }
@@ -899,18 +936,53 @@ mod tests {
             [],
             "t",
             Ask {
-                session_hours: None,
+                session_hours: Some(1.0),
                 reasoned: true,
             },
             now(),
         );
         assert!(
-            text.contains("5h 70% +42%/h, cap in 43 min, resets in 3.0 h"),
+            text.contains("5h 70% +42%/h, cap in 43 min (during session), resets in 3.0 h"),
             "{text}"
         );
-        assert!(text.contains("session length not given."), "{text}");
+        assert!(text.contains("session ~1.0 h left."), "{text}");
         assert!(!text.contains("one-line reason"), "{text}");
         assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    #[test]
+    fn the_leaders_own_cost_uses_measured_weekly_points_and_discloses_stale_usage() {
+        let mut setup = leader_setup(vec![]);
+        let leader = &mut setup.accounts[0];
+        leader.quota.windows[0].read_at = Some(now() - TimeDelta::minutes(40));
+        setup.quota_history = QuotaHistory::new(
+            [(10, 2.0), (12, 3.0), (14, 4.0)]
+                .into_iter()
+                .map(|(minutes, points)| {
+                    let mut job = attempt("claude2", "claude2", minutes, 12.0);
+                    let weekly = |sample: &Option<Sample>, used| {
+                        sample.clone().map(|sample| Sample {
+                            window: "Weekly".into(),
+                            used,
+                            resets_at: Some(now() + TimeDelta::days(4)),
+                            ..sample
+                        })
+                    };
+                    job.weekly_before = weekly(&job.before, 10.0);
+                    job.weekly_after = weekly(&job.after, 10.0 + points);
+                    job
+                })
+                .collect(),
+        );
+        let text = estimate(&setup, &[], [], "task", Ask::default(), now());
+        assert!(
+            text.contains("5h 40% (read 40m ago) (no rate yet)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("3.0–4.0 points of week") && text.contains("79.0 points left this week"),
+            "{text}"
+        );
     }
 
     #[test]

@@ -14,7 +14,10 @@ use std::{
 
 use chrono::{DateTime, Local, Utc};
 
-use crate::quota::{Limits, Quota};
+use crate::{
+    burn::{self, Sample},
+    quota::{Limits, Quota},
+};
 
 /// How often a running call re-reads its account quota.
 pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
@@ -24,7 +27,7 @@ pub(crate) const INTERVAL: Duration = Duration::from_secs(30);
 const MAX_AHEAD: f32 = 10.0;
 
 /// Last reading per window: points used and when it was taken.
-type Last = HashMap<String, (f32, DateTime<Utc>)>;
+type Last = HashMap<String, Sample>;
 
 type Read = Box<dyn Fn(DateTime<Utc>) -> Quota>;
 
@@ -69,16 +72,26 @@ impl Drop for Guard {
 pub(crate) fn start(
     read: Read,
     limits: Limits,
+    baseline: Option<&Quota>,
     checked_at: DateTime<Utc>,
     first: Instant,
 ) -> Guard {
+    let last = baseline
+        .into_iter()
+        .flat_map(|quota| &quota.windows)
+        .filter_map(burn::sample)
+        .filter(|sample| {
+            sample.at <= checked_at && sample.resets_at.is_none_or(|reset| reset > checked_at)
+        })
+        .map(|sample| (sample.window.clone(), sample))
+        .collect();
     WATCH.with_borrow_mut(|watch| {
         *watch = Some(Watch {
             read,
             limits,
             checked_at,
             next: first,
-            last: Last::new(),
+            last,
         });
     });
     Guard
@@ -134,25 +147,30 @@ fn approaching(
     last: &mut Last,
 ) -> Result<(), ShareReached> {
     for window in &quota.windows {
-        let Some(read_at) = window.read_at else {
+        let Some(sample) = burn::sample(window) else {
             continue;
         };
+        let read_at = sample.at;
         if read_at < since || window.resets_at.is_some_and(|reset| reset <= now) {
             continue;
         }
-        let Some(used) = window.used.minimum_used() else {
+        let used = sample.used;
+        let before = last.insert(window.name.clone(), sample);
+        let (Some(before), Some(limit)) = (before, limits.for_window(window)) else {
             continue;
         };
-        let before = last.insert(window.name.clone(), (used, read_at));
-        let (Some((before_used, before_at)), Some(limit)) = (before, limits.for_window(window))
-        else {
-            continue;
-        };
-        if read_at <= before_at || used <= before_used {
+        if read_at <= before.at
+            || used <= before.used
+            || before.resets_at.is_some_and(|reset| reset <= read_at)
+            || !burn::same_period(before.resets_at, window.resets_at)
+        {
             continue;
         }
-        let rate = (used - before_used) / (read_at - before_at).num_seconds().max(1) as f32;
-        let wait = (now - read_at).num_seconds().max(0) as f32 + INTERVAL.as_secs_f32();
+        let rate = (used - before.used) / (read_at - before.at).as_seconds_f32().max(1.0);
+        let until_poll = window.resets_at.map_or(INTERVAL.as_secs_f32(), |reset| {
+            (reset - now).as_seconds_f32().min(INTERVAL.as_secs_f32())
+        });
+        let wait = (now - read_at).as_seconds_f32().max(0.0) + until_poll;
         let ahead = (rate * wait).min(MAX_AHEAD);
         if limit.reached_by(window.used, ahead) {
             return Err(ShareReached(format!(
@@ -290,6 +308,7 @@ mod tests {
         let _guard = start(
             Box::new(move |now| quota(85.0, now, reset).with_limits(cap(80))),
             cap(80),
+            None,
             Utc::now(),
             Instant::now(),
         );
@@ -313,6 +332,7 @@ mod tests {
         let _guard = start(
             Box::new(move |now| quota(85.0, now, reset).with_limits(cap(80))),
             cap(80),
+            None,
             Utc::now(),
             Instant::now() + Duration::from_millis(250),
         );
@@ -335,6 +355,7 @@ mod tests {
         let _guard = start(
             Box::new(move |_| quota(85.0, read, reset).with_limits(cap(80))),
             cap(80),
+            None,
             read - TimeDelta::seconds(1),
             Instant::now(),
         );
@@ -349,6 +370,7 @@ mod tests {
         let _guard = start(
             Box::new(move |_| quota(75.0, initial_read, reset).with_limits(cap(70))),
             cap(80),
+            None,
             checked,
             Instant::now(),
         );
@@ -362,6 +384,7 @@ mod tests {
         let guard = start(
             Box::new(move |now| quota(85.0, now, reset).with_limits(cap(80))),
             cap(80),
+            None,
             Utc::now(),
             Instant::now() + INTERVAL,
         );
@@ -369,5 +392,23 @@ mod tests {
         drop(guard);
         assert!(check().is_ok());
         assert!(WATCH.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn projects_from_preflight_on_the_first_fresh_poll() {
+        let checked_at = Utc::now() - TimeDelta::seconds(15);
+        let read = checked_at - TimeDelta::seconds(15);
+        let reset = checked_at + TimeDelta::hours(2);
+        let baseline = quota(84.0, read, reset);
+        for (next_reset, should_stop) in [(reset, true), (reset + TimeDelta::hours(5), false)] {
+            let _guard = start(
+                Box::new(move |now| quota(88.0, now, next_reset).with_limits(cap(90))),
+                cap(90),
+                Some(&baseline),
+                checked_at,
+                Instant::now(),
+            );
+            assert_eq!(check().is_err(), should_stop);
+        }
     }
 }

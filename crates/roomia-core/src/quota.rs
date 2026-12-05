@@ -28,7 +28,7 @@ const CLAUDE_CACHE: &str = "claude-rate.json";
 /// fits; real use varies widely with the model and effort.
 pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
 /// A Claude or Codex reading older than this may hide work done since.
-const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+pub(crate) const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// A reading older than this is flagged stale in displays only; routing and warnings keep
 /// using `STALE_READING`.
 pub const DISPLAY_STALE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
@@ -187,7 +187,14 @@ impl Quota {
     }
 
     pub(crate) fn five_hour_headroom(&self, now: DateTime<Utc>) -> Option<(f64, bool)> {
-        let window = self.five_hour()?;
+        self.window_headroom(self.five_hour()?, now)
+    }
+
+    pub(crate) fn window_headroom(
+        &self,
+        window: &Window,
+        now: DateTime<Utc>,
+    ) -> Option<(f64, bool)> {
         if window.resets_at.is_some_and(|reset| reset <= now) {
             return None;
         }
@@ -196,7 +203,7 @@ impl Quota {
             .for_window(window)
             .filter(|limit| limit.cap < 100);
         let cap = limit.map_or(100.0, |limit| f64::from(limit.cap));
-        let left = (cap - f64::from(window.used.minimum_used()?)).max(0.0);
+        let left = (cap - f64::from(window.used.upper_used()?)).max(0.0);
         Some((left, limit.is_some()))
     }
 
@@ -269,7 +276,7 @@ impl Quota {
             .for_window(window)
             .map_or(100.0, |limit| f64::from(limit.cap));
         if let Some(minutes) = estimate
-            && let Some(used) = window.used.minimum_used()
+            && let Some(used) = window.used.upper_used()
         {
             if f64::from(used) >= cap {
                 let resets = reset.map_or_else(String::new, |reset| {
@@ -340,6 +347,13 @@ pub enum Reading {
 }
 
 impl Reading {
+    pub(crate) fn upper_used(self) -> Option<f32> {
+        match self {
+            Self::Range(_, high) => Some(high),
+            _ => self.minimum_used(),
+        }
+    }
+
     pub(crate) fn minimum_used(self) -> Option<f32> {
         match self {
             Self::Exact(value) | Self::Estimate(value) | Self::Range(value, _) => Some(value),
