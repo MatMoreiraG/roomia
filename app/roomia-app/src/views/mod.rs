@@ -2,6 +2,7 @@
 
 mod center;
 mod existing;
+mod jobs;
 mod marquee;
 mod quota;
 mod sidebar;
@@ -21,7 +22,7 @@ use gpui::{
 };
 
 use crate::{
-    state::{Details, Shell, leader, quota_refresh::Refresh, read},
+    state::{Details, Shell, job_read, jobs::JobsTab, leader, quota_refresh::Refresh, read},
     theme::{Loaded, Theme, ThemeSource},
 };
 use terminal::{Closing, LeaderPane};
@@ -34,6 +35,9 @@ const INDEX_EVERY: Duration = Duration::from_secs(3);
 const ROOM_EVERY: Duration = Duration::from_secs(1);
 /// How often the theme file is checked for a change.
 const THEME_EVERY: Duration = Duration::from_secs(1);
+/// How often the job history is read again while the Jobs tab is shown. Each read parses every
+/// job record of the room (hundreds), so it runs only on that tab and on a slower beat.
+const JOBS_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -100,6 +104,11 @@ pub struct RoomiaApp {
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
     room_read_revision: u64,
+    /// The Jobs tab: history rows, the open panel and loaded details.
+    jobs: JobsTab,
+    jobs_scroll: UniformListScrollHandle,
+    jobs_read: Option<Task<()>>,
+    jobs_read_revision: u64,
     quota_refresh: Refresh,
     quota_refresh_task: Option<Task<()>>,
     home: Option<PathBuf>,
@@ -130,6 +139,7 @@ impl RoomiaApp {
         let mut tasks = vec![
             Self::watch_rooms(cx),
             Self::watch_selected_room(cx),
+            Self::watch_jobs(cx),
             Self::watch_theme(source, cx),
         ];
         if let Some(delay) = options.exit_after {
@@ -173,6 +183,10 @@ impl RoomiaApp {
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             room_read_revision: 0,
+            jobs: JobsTab::default(),
+            jobs_scroll: UniformListScrollHandle::new(),
+            jobs_read: None,
+            jobs_read_revision: 0,
             quota_refresh: Refresh::default(),
             quota_refresh_task: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
@@ -274,6 +288,61 @@ impl RoomiaApp {
         });
     }
 
+    fn watch_jobs(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(JOBS_EVERY).await;
+                let Ok(selected) = this.read_with(cx, |app, _| {
+                    (app.tab == Tab::Jobs)
+                        .then(|| app.shell.selected().map(Path::to_owned))
+                        .flatten()
+                }) else {
+                    break;
+                };
+                if let Some(path) = selected {
+                    Self::read_job_history(this.clone(), path, cx).await;
+                }
+            }
+        })
+    }
+
+    /// Reads the selected room's job history now (the Jobs tab opened, a cancel finished).
+    fn read_jobs(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        self.jobs_read_revision += 1;
+        self.jobs_read =
+            Some(cx.spawn(async move |this, cx| Self::read_job_history(this, path, cx).await));
+    }
+
+    async fn read_job_history(
+        this: gpui::WeakEntity<Self>,
+        path: PathBuf,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let Ok(revision) = this.update(cx, |app, _| {
+            app.jobs.show_room(&path);
+            app.jobs_read_revision
+        }) else {
+            return;
+        };
+        let read_path = path.clone();
+        let rows = cx
+            .background_executor()
+            .spawn(async move { job_read::history(&read_path) })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            if app.jobs_read_revision != revision || app.shell.selected() != Some(path.as_path()) {
+                return;
+            }
+            if app.jobs.set_rows(&path, rows) {
+                app.refresh_open_job(cx);
+                cx.notify();
+            }
+        });
+    }
+
     fn watch_theme(mut source: ThemeSource, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
@@ -350,6 +419,7 @@ impl RoomiaApp {
         }
         self.tab = Tab::Leader;
         self.focus_pending = true;
+        self.jobs_scroll = UniformListScrollHandle::new();
         self.read_selected_room(cx);
         cx.notify();
     }
@@ -503,6 +573,9 @@ impl RoomiaApp {
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
+                        if tab == Tab::Jobs {
+                            this.read_jobs(cx);
+                        }
                         cx.notify();
                     }))
             }))
@@ -598,6 +671,7 @@ impl Render for RoomiaApp {
             .child(self.tab_bar(cx))
             .child(match self.tab {
                 Tab::Leader => self.leader_view(cx).into_any_element(),
+                Tab::Jobs => self.jobs_view(cx).into_any_element(),
                 _ => self.later_tab().into_any_element(),
             });
         div()

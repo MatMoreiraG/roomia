@@ -17,8 +17,9 @@ use super::{
 use crate::{
     state::{
         Details,
+        jobs::state_colors,
         leader_status::{LeaderStatus, Level, Usage},
-        room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
+        room::{Chair, JobLine, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
 };
@@ -795,16 +796,5 @@ fn usage_colour(theme: &Theme, usage: Usage) -> Color {
         Level::Green => c.good,
         Level::Amber => c.warn,
         Level::Red => c.leader_status_red,
-    }
-}
-
-/// Text and pill colours of a job state.
-fn state_colors(theme: &Theme, state: JobState) -> (Color, Color) {
-    let c = &theme.colors;
-    match state {
-        JobState::Working => (c.accent_2, c.accent.alpha(theme.opacity.pill)),
-        JobState::Waiting | JobState::Handoff => (c.warn, c.warn.alpha(theme.opacity.pill_soft)),
-        JobState::Queued => (c.muted, c.hover),
-        JobState::Merging => (c.accent_3, c.accent.alpha(theme.opacity.pill)),
     }
 }

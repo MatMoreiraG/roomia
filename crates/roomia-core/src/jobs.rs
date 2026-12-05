@@ -696,7 +696,7 @@ impl Jobs {
         Ok(UnlockOnDrop(lock))
     }
 
-    fn path(&self, id: &str, extension: &str) -> Result<PathBuf> {
+    pub(crate) fn path(&self, id: &str, extension: &str) -> Result<PathBuf> {
         ensure!(
             !id.is_empty()
                 && id.len() <= 100
@@ -2090,6 +2090,23 @@ impl Jobs {
         })
     }
 
+    /// Every job record, projected like `snapshot` and sorted newest first (by start, then id).
+    pub(crate) fn history(&self, now: DateTime<Utc>) -> Result<Vec<Job>> {
+        let mut jobs = self.records()?;
+        for job in &mut jobs {
+            project(job, &self.0, now);
+        }
+        jobs.sort_unstable_by(|a, b| b.started.cmp(&a.started).then_with(|| a.id.cmp(&b.id)));
+        Ok(jobs)
+    }
+
+    /// One job record, projected like `snapshot`, without taking the jobs lock.
+    pub(crate) fn projected(&self, id: &str, now: DateTime<Utc>) -> Result<Job> {
+        let mut job = self.read(id)?;
+        project(&mut job, &self.0, now);
+        Ok(job)
+    }
+
     pub(crate) fn refresh_snapshot(&self) -> Result<(Vec<Job>, Vec<Job>)> {
         let _lock = self.lock()?;
         // Live reconciliation stamps each finish as it is found, as the job overview does.
@@ -2126,6 +2143,12 @@ impl Jobs {
                 None
             },
             unread: job.unread_since(options.now - chrono::TimeDelta::days(1)),
+            quota_attempts: job
+                .quota_attempts
+                .iter()
+                .map(|attempt| attempt.view(names))
+                .collect(),
+            error: job.error,
             full_task: job.task,
             id: job.id,
             chair: job.chair,
@@ -2855,7 +2878,8 @@ impl Jobs {
     }
 }
 
-pub(crate) fn elapsed(
+/// Seconds a job has run: a waiting job shows zero and the merge queue wait does not count.
+pub fn elapsed(
     status: Status,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,

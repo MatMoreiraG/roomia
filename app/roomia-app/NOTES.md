@@ -28,6 +28,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/mod.rs` | no | `Shell`: entries, selection, details; drops reads for a room no longer selected |
 | `src/state/read.rs` | no | the two blocking reads (`rooms`, `room`), run on background threads |
 | `src/state/quota_refresh.rs` | no | manual quota command and button state |
+| `src/state/jobs.rs` | no | Jobs tab: history rows, durations, result colours, side panel and its detail cache |
+| `src/state/job_read.rs` | no | job history and one job's detail through core, final reply, `roomia job cancel` |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
 | `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
@@ -38,6 +40,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list, Quota and Memory |
 | `src/views/quota.rs` | yes | scrollable account quota card |
 | `src/views/center.rs` | yes | canvas, top placeholders, leader pane and full-width Chairs card |
+| `src/views/jobs.rs` | yes | Jobs tab: virtualised history list and the job side panel |
 | `src/views/widgets.rs` | yes | colour conversion, fonts, icons, tinted card, pills, tooltip |
 
 ## Reading
@@ -130,6 +133,32 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - The card head adds `N unread` when the selected room's snapshot has unread results. The count
   uses the snapshot's one-day window. The card height follows one row of tiles.
 
+## Jobs tab
+
+- History of every job of the selected room, newest first (by start time), from core's
+  read-only `view::job_history`. It reads each job record with no lock and no writes; a seated
+  or queued job whose runner is gone reads as failed, as in the room view. The list is a
+  `uniform_list`, so only visible rows are built (rooms hold hundreds of jobs).
+- The history is read when the tab opens and every 2 s while it stays open, never on other tabs.
+  A read that equals the previous one does not redraw. Selecting another room goes back to the
+  Leader tab and drops the Jobs state of the previous room.
+- Row: result dot, agent, model, duration, first line of the task. Dots: done `good`, failed
+  `bad`, limit hit and timeout `warn`, blocked `neutral`; running, waiting, queued, handoff and
+  merging use the Chairs card colours. Column widths are theme sizes (`jobs_*`).
+- A click opens the side panel (`sizes.jobs_panel_width`); the same row again or the X closes it.
+  The panel shows the result, agent (and account), model, effort, role, start and end in local
+  time, real duration against the estimate, error, the quota readings around each attempt, the
+  full task and the agent's final reply (`<id>.md`, first 256 KB). Actions: Copy id, Open log
+  (`<id>.log` with the system opener) and Cancel for running, waiting and queued jobs.
+- Details are read off the UI thread through core's `view::job_view` and kept per job id. A
+  cached detail is read again only when its row's status or finish time moved (a running job
+  finished), or when reopening a panel whose read failed.
+- Cancel runs `roomia --room ROOM job cancel ID` on a background thread with a 30 s timeout,
+  room and id as separate arguments, then reads the history again. The app never edits job
+  files. Failures show in the panel for a few seconds. Core only cancels background jobs once they
+  hold a chair; a foreground one comes back as that error.
+- Held back: the leader–agent transcript. Raw logs differ per agent; Open log is the way in.
+
 ## Theme
 
 One `Theme` object holds every colour, font family list, size, radius, opacity, transparency
@@ -176,7 +205,7 @@ setting and animation time. Views take all of them from it. The defaults are V5'
 - Leaders started without `roomia lead` (a plain agent CLI with roomia in its MCP config) are
   not recorded, so not seen.
 - Leaders do not outlive the app (plan Phase 10).
-- Merge queue and board are shown as labelled "later step" cards. Jobs, Board and Memory
+- Merge queue and board are shown as labelled "later step" cards. Board and Memory
   tabs say "Comes in a later step". No drag and drop, no pane tiling, no layout switch.
 - Importing terminal or VS Code colour themes.
 - Screenshot tests at 1440×900 and 1100×800 (not taken: screen capture is not used here).

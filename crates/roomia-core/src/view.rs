@@ -117,6 +117,31 @@ pub struct JobView {
     /// The projected status differs from the record on disk.
     pub stale: bool,
     pub progress: Option<String>,
+    /// Why the job failed, for in-process readers.
+    #[serde(skip)]
+    pub error: Option<String>,
+    /// Quota readings around each adapter attempt, for in-process readers.
+    #[serde(skip)]
+    pub quota_attempts: Vec<QuotaAttemptView>,
+}
+
+/// One adapter attempt of a job with the account-wide usage read before and after it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaAttemptView {
+    pub account: String,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub started: DateTime<Utc>,
+    pub finished: Option<DateTime<Utc>>,
+    pub five_hour: Option<UsageChange>,
+    pub weekly: Option<UsageChange>,
+}
+
+/// Percent of a quota window used when an attempt started and, once read, when it ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UsageChange {
+    pub before: f32,
+    pub after: Option<f32>,
 }
 
 impl JobView {
@@ -312,6 +337,40 @@ pub fn unread_jobs(room: &Room, options: &Options) -> Result<Vec<JobView>> {
         .into_iter()
         .map(|job| records.view_job(room, job, &names, options))
         .collect())
+}
+
+/// Every job of the room, newest first, read-only: no lock, no writes, no progress tails. A
+/// seated or queued job whose runner is gone reads as failed, as in `RoomView::build`.
+pub fn job_history(room: &Room, now: DateTime<Utc>) -> Result<Vec<JobView>> {
+    let records = Jobs::new(room);
+    let names = Names::load();
+    let options = history_options(now);
+    Ok(records
+        .history(now)?
+        .into_iter()
+        .map(|job| records.view_job(room, job, &names, &options))
+        .collect())
+}
+
+/// One job, read-only, projected like `job_history`.
+pub fn job_view(room: &Room, id: &str, now: DateTime<Utc>) -> Result<JobView> {
+    let records = Jobs::new(room);
+    let job = records.projected(id, now)?;
+    Ok(records.view_job(room, job, &Names::load(), &history_options(now)))
+}
+
+/// The path of a job's file with this extension (`md` for the final reply, `log` for the raw
+/// output). The id is checked; the file may not exist.
+pub fn job_file(room: &Room, id: &str, extension: &str) -> Result<PathBuf> {
+    Jobs::new(room).path(id, extension)
+}
+
+fn history_options(now: DateTime<Utc>) -> Options {
+    Options {
+        mode: Mode::ReadOnly,
+        now,
+        progress_bytes: 0,
+    }
 }
 
 fn project_name(workspace: &Path) -> String {
@@ -562,6 +621,120 @@ mod tests {
             json::status_fields(&refreshed, false, now)["jobs"],
             full["jobs"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn job_history_lists_every_job_newest_first_without_writing() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs_dir = room_path.join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        fs::write(room_path.join("sessions.json"), "{}")?;
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )?;
+        let room = Room::open(&room_path)?;
+        let now = Utc::now();
+        let at = |minutes| now - TimeDelta::minutes(minutes);
+        let records = [
+            json!({
+                "id": "old", "status": "done", "chair": 1, "agent": "codex",
+                "account": "history-account", "model": "m1", "effort": "high", "estimate": 4.0,
+                "task": "First line\nSecond line", "started": at(60), "finished": at(50),
+                "pid": 0, "error": null,
+                "quota_attempts": [{
+                    "agent": "codex", "account": "history-account", "config_dir": null,
+                    "model": "m1", "effort": "high", "started": at(60), "finished": at(50),
+                    "before": {"at": at(61), "window": "5 h", "used": 10.0},
+                    "after": {"at": at(50), "window": "5 h", "used": 14.5},
+                }],
+            }),
+            json!({
+                "id": "mid", "status": "limit_hit", "chair": null, "agent": "claude",
+                "task": "Hit the limit", "started": at(30), "finished": at(29), "pid": 0,
+                "error": "five-hour limit reached", "dismissed": at(20),
+            }),
+            json!({
+                "id": "dead", "status": "running", "chair": 2, "agent": "claude",
+                "task": "Runner is gone", "started": at(10), "pid": u32::MAX,
+            }),
+            json!({
+                "id": "dead-b", "status": "queued", "agent": "claude",
+                "task": "Same start, sorted by id", "started": at(10), "pid": u32::MAX,
+            }),
+        ];
+        for record in &records {
+            fs::write(
+                jobs_dir.join(format!("{}.json", record["id"].as_str().unwrap())),
+                serde_json::to_vec(record)?,
+            )?;
+        }
+        fs::write(jobs_dir.join("old.md"), "Final reply")?;
+        let before: Vec<_> = fs::read_dir(&jobs_dir)?
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+
+        let history = job_history(&room, now)?;
+        let ids: Vec<_> = history.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(ids, ["dead", "dead-b", "mid", "old"]);
+        let old = &history[3];
+        assert_eq!(old.full_task, "First line\nSecond line");
+        assert_eq!(old.task, "First line");
+        assert_eq!(old.finished, Some(at(50)));
+        assert_eq!(old.estimate_minutes, Some(4.0));
+        assert_eq!(old.effort, Some(Effort::High));
+        assert_eq!(old.error, None);
+        assert_eq!(
+            old.quota_attempts,
+            [QuotaAttemptView {
+                account: "history-account".into(),
+                model: Some("m1".into()),
+                effort: Some(Effort::High),
+                started: at(60),
+                finished: Some(at(50)),
+                five_hour: Some(UsageChange {
+                    before: 10.0,
+                    after: Some(14.5)
+                }),
+                weekly: None,
+            }]
+        );
+        let mid = &history[2];
+        assert_eq!(mid.status, Status::LimitHit);
+        assert_eq!(mid.error.as_deref(), Some("five-hour limit reached"));
+        // A dead runner reads as failed, as in the room view, while its file is left alone.
+        assert_eq!(history[0].status, Status::Failed);
+        assert!(history[0].stale);
+        assert_eq!(history[1].status, Status::Failed);
+
+        let one = job_view(&room, "mid", now)?;
+        assert_eq!(&one, mid);
+        assert!(job_view(&room, "../x", now).is_err());
+        assert_eq!(job_file(&room, "old", "md")?, jobs_dir.join("old.md"));
+        assert!(job_file(&room, "a/b", "md").is_err());
+
+        let serialized = serde_json::to_value(old)?;
+        assert!(serialized.get("error").is_none());
+        assert!(serialized.get("quota_attempts").is_none());
+        let after: Vec<_> = fs::read_dir(&jobs_dir)?
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let sorted = |mut files: Vec<(PathBuf, Vec<u8>)>| {
+            files.sort();
+            files
+        };
+        assert_eq!(sorted(after), sorted(before));
         Ok(())
     }
 }
