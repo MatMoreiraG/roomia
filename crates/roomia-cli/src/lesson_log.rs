@@ -13,7 +13,8 @@ use roomia_core::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::{instances::Instance, manual};
+use crate::manual;
+use roomia_core::instances::Instance;
 
 fn agent(room: &Room, name: &str) -> Result<Instance> {
     ensure!(
@@ -28,11 +29,11 @@ pub fn add(room: &Room, name: &str, text: &str, job: Option<&str>) -> Result<Val
     let agent = agent(room, name)?;
     let entry = Entry {
         date: Local::now().date_naive(),
-        job: Jobs::new(room).lesson_job(&agent.name, job)?,
+        job: Jobs::new(room).lesson_job(agent.name(), job)?,
         text: lessons::lesson_text(text)?,
         automatic: false,
     };
-    lessons::append(room.path(), &agent.name, entry.clone())?;
+    lessons::append(room.path(), agent.name(), entry.clone())?;
     Ok(json!({"ok": true, "agent": name, "lesson": entry.text, "entry": entry}))
 }
 
@@ -48,8 +49,8 @@ pub fn review(room: &Room, name: &str) -> Result<LessonReview> {
     let agent = agent(room, name)?;
     let card = manual::current_card(room, &agent);
     Ok(LessonReview {
-        review: lessons::review(room.path(), &agent.name, &card)?,
-        agent: agent.name,
+        review: lessons::review(room.path(), agent.name(), &card)?,
+        agent: agent.name().to_owned(),
         card,
     })
 }
@@ -137,7 +138,7 @@ pub fn promote(room: &Room, name: &str, text: &str, user: bool) -> Result<Value>
     } else {
         room.path().to_owned()
     };
-    let path = lessons::promote(&root, &agent.name, text)?;
+    let path = lessons::promote(&root, agent.name(), text)?;
     Ok(json!({"ok": true, "agent": name, "path": path}))
 }
 

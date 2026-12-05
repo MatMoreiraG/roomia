@@ -10,7 +10,8 @@ use roomia_core::{
 };
 use serde_json::Value;
 
-use crate::{instances::session_account, statusline};
+use crate::statusline;
+use roomia_core::instances::session_account;
 
 pub fn run(explicit: Option<&Path>, no_color: bool) {
     let Ok(input) = serde_json::from_reader::<_, Value>(io::stdin().lock()) else {

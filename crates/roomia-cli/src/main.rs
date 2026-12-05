@@ -12,6 +12,7 @@ use roomia_core::{
     adapter::Config,
     adapters::Local,
     call_policy::{Continue, RoomPolicy, parse_duration},
+    instances as core_instances,
     jobs::Jobs,
     quota::{Budgets, Threshold},
     roles,
@@ -37,6 +38,8 @@ mod plan;
 mod profiles;
 mod providers;
 mod statusline;
+
+use instances::InstanceLogin;
 
 #[derive(Parser)]
 #[command(about = "Run AI agents in a shared room")]
@@ -554,13 +557,13 @@ fn route_task_for_call(
     settings: &Settings,
     confirmed: bool,
 ) -> Result<Decision> {
-    let mut installed: Vec<_> = instances::all(room, settings)?
+    let mut installed: Vec<_> = core_instances::all(room, settings)?
         .into_iter()
         .filter(|instance| instance.installed(room))
         .collect();
     // Among equals, routing keeps this order: the user's account preference, primary first.
-    installed.sort_by_cached_key(instances::preference_rank);
-    let quotas: Vec<_> = instances::quotas(room.path(), settings, &installed)?
+    installed.sort_by_cached_key(core_instances::preference_rank);
+    let quotas: Vec<_> = core_instances::quotas(room.path(), settings, &installed)?
         .into_iter()
         .flat_map(|group| {
             group.agents.into_iter().map(move |agent| {
@@ -583,7 +586,7 @@ fn route_task_for_call(
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()
-            .any(|agent| agent.name == quota.agent && agent.adapter.name() == "agy");
+            .any(|agent| agent.name() == quota.agent && agent.adapter().name() == "agy");
         quota
             .windows
             .iter()
@@ -683,7 +686,7 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
-    let agents = instances::names(&settings)
+    let agents = core_instances::names(&settings)
         .map(|name| {
             let mut value = match settings.agent_roles(name, &roles) {
                 Ok(rules) => serde_json::to_value(rules)?,
@@ -993,9 +996,12 @@ fn run(
                 account::login(&agent)?;
             } else {
                 let room = Room::open(room_path)?;
-                let instance =
-                    instances::Instance::resolve(&room, &Settings::load(room.path())?, &agent)?;
-                instance.login(yes)?;
+                let instance = core_instances::Instance::resolve(
+                    &room,
+                    &Settings::load(room.path())?,
+                    &agent,
+                )?;
+                InstanceLogin::login(&instance, yes)?;
             }
         }
         Action::Agents { manual: Some(name) } => println!(
@@ -1388,12 +1394,12 @@ fn run(
                     let policy = RoomPolicy::load(room.path())?;
                     let mut names = names.into_iter().peekable();
                     while let Some(name) = names.next() {
-                        let instance = instances::Instance::resolve(&room, &settings, &name)?;
+                        let instance = core_instances::Instance::resolve(&room, &settings, &name)?;
                         let (mut config, _) =
                             calls::config(&name, &Default::default(), &settings, &policy);
                         instance.configure(&mut config);
                         instance.bind_login(&mut config)?;
-                        let adapter = instance.adapter.adapter(config);
+                        let adapter = instance.adapter().adapter(config);
                         let result = adapter.call(&room, prompt);
                         if names.peek().is_none()
                             || !result
@@ -1419,7 +1425,7 @@ fn run(
             human_command()?;
             let room = Room::open(room_path)?;
             if let Some(agent) = agent.as_deref().filter(|agent| *agent != "auto") {
-                instances::Instance::resolve(&room, &Settings::load(room.path())?, agent)?;
+                core_instances::Instance::resolve(&room, &Settings::load(room.path())?, agent)?;
             }
             let path = worker::add(&room, &task, agent.as_deref(), verify.as_deref(), repeat)?;
             println!("{}", path.display());
@@ -1477,7 +1483,7 @@ fn run(
                 .transpose()?;
             let path = room.as_ref().map_or(room_path, Room::path);
             let settings = Settings::load(path)?;
-            let selected = instances::quota_instances(path, &settings, agent.as_deref())?;
+            let selected = core_instances::quota_instances(path, &settings, agent.as_deref())?;
             let workspace = room
                 .as_ref()
                 .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
@@ -1488,11 +1494,11 @@ fn run(
                     println!("{line}");
                 }
             }
-            let quotas = instances::quotas(path, &settings, &selected)?;
+            let quotas = core_instances::quotas(path, &settings, &selected)?;
             let now = Utc::now();
             println!("{:<16} Quota", "Account");
             let names = roomia_core::names::Names::load();
-            for instances::AccountQuota { quota, agents } in quotas {
+            for core_instances::AccountQuota { quota, agents } in quotas {
                 let aliases = agents
                     .iter()
                     .filter(|name| **name != quota.agent)
@@ -1544,8 +1550,8 @@ fn run(
                 let (instance, mut config) = interactive_instance(&agent, &room)?;
                 instance.bind_login(&mut config)?;
                 let mut command = interactive_command(&instance, &config, &room)?;
-                config.env_args(&mut command, instance.adapter.name());
-                command.env(instances::LEADER_VAR, instance.account_name());
+                config.env_args(&mut command, instance.adapter().name());
+                command.env(core_instances::LEADER_VAR, instance.account_name());
                 return Err(roomia_core::platform::exec(command).into());
             }
             let command = open_command(&agent, &room)?;
@@ -1567,15 +1573,15 @@ fn print_limits(room: Option<&Room>) -> Result<()> {
     let mut accounts = std::collections::BTreeMap::new();
     if let Some(path) = path {
         let settings = Settings::load(path)?;
-        for instance in instances::quota_instances(path, &settings, None)? {
+        for instance in core_instances::quota_instances(path, &settings, None)? {
             accounts
                 .entry(instance.account_name().to_owned())
                 .or_insert_with(|| {
                     Some(settings.account_limits(
                         path,
-                        instance.adapter.name(),
+                        instance.adapter().name(),
                         instance.account_name(),
-                        instance.dir.as_deref(),
+                        instance.dir(),
                         &budgets,
                     ))
                 });
@@ -1640,9 +1646,9 @@ fn link_account(room: &Room, name: &str, label: Option<&str>) -> Result<()> {
     register_instance(room, name, &account.service, &dir, label)
 }
 
-fn interactive_instance(agent: &str, room: &Room) -> Result<(instances::Instance, Config)> {
+fn interactive_instance(agent: &str, room: &Room) -> Result<(core_instances::Instance, Config)> {
     let settings = Settings::load(room.path())?;
-    let instance = instances::Instance::resolve(room, &settings, agent)?;
+    let instance = core_instances::Instance::resolve(room, &settings, agent)?;
     let mut config = Config {
         args: if trust::is_trusted(room)? {
             settings.args(agent).to_vec()
@@ -1656,15 +1662,15 @@ fn interactive_instance(agent: &str, room: &Room) -> Result<(instances::Instance
 }
 
 fn interactive_command(
-    instance: &instances::Instance,
+    instance: &core_instances::Instance,
     config: &Config,
     room: &Room,
 ) -> Result<std::process::Command> {
     instance
-        .adapter
+        .adapter()
         .adapter(config.clone())
         .interactive_cmd(room)
-        .with_context(|| format!("no stored {} session", instance.name))
+        .with_context(|| format!("no stored {} session", instance.name()))
 }
 
 fn open_command(agent: &str, room: &Room) -> Result<String> {
@@ -1674,7 +1680,7 @@ fn open_command(agent: &str, room: &Room) -> Result<String> {
         "{} --room {} open {} --run",
         shell_quote(&env::current_exe()?.to_string_lossy()),
         shell_quote(&room.path().to_string_lossy()),
-        shell_quote(&instance.name),
+        shell_quote(instance.name()),
     ))
 }
 

@@ -7,7 +7,7 @@ use chrono::Utc;
 use roomia_core::{
     action_cost,
     adapters::local::{Local, LocalStatus},
-    burn,
+    burn, instances,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::{CostEntry, Room},
@@ -17,7 +17,7 @@ use roomia_core::{
 
 use roomia_core::names::Names;
 
-use crate::{account, instances};
+use crate::account;
 
 /// Installed accounts, plus the leader's own even when the room never calls it.
 fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
@@ -43,26 +43,26 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             continue;
         }
         let free = posture::is_free(
-            instance.adapter.name(),
+            instance.adapter().name(),
             None,
-            settings.model(&instance.name),
+            settings.model(instance.name()),
         );
         if let Some((account, _)) = accounts.iter_mut().find(|(_, other)| *other == key) {
-            account.agents.push(instance.name.clone());
-            account.free &= free || is_free_plan(&account.quota, instance.adapter.name());
+            account.agents.push(instance.name().to_owned());
+            account.free &= free || is_free_plan(&account.quota, instance.adapter().name());
             continue;
         }
         let quota = instance.quota(room.path(), &settings, &budgets);
-        let free = free || is_free_plan(&quota, instance.adapter.name());
-        let primary = instance.dir.is_none()
-            && quota::primary_dir(instance.adapter.name()).is_some()
-            && account::preference(instance.adapter.name()).len() > 1;
+        let free = free || is_free_plan(&quota, instance.adapter().name());
+        let primary = instance.dir().is_none()
+            && quota::primary_dir(instance.adapter().name()).is_some()
+            && account::preference(instance.adapter().name()).len() > 1;
         accounts.push((
             Account {
                 name: names.show(&quota.agent).to_owned(),
                 quota,
-                agents: vec![instance.name.clone()],
-                config_dir: quota::account_dir(instance.adapter.name(), key.1.as_deref()),
+                agents: vec![instance.name().to_owned()],
+                config_dir: quota::account_dir(instance.adapter().name(), key.1.as_deref()),
                 free,
                 leader,
                 primary,
@@ -90,7 +90,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             Account {
                 name: names.show(&quota.agent).to_owned(),
                 config_dir: leader.quota_key().1,
-                free: is_free_plan(&quota, leader.adapter.name()),
+                free: is_free_plan(&quota, leader.adapter().name()),
                 quota,
                 agents: Vec::new(),
                 leader: true,
@@ -108,7 +108,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
     };
     Ok(Setup {
         accounts,
-        leader_adapter: leader.map(|leader| leader.adapter.name().to_owned()),
+        leader_adapter: leader.map(|leader| leader.adapter().name().to_owned()),
         leader_issue,
         local_status,
         worker_status,
@@ -206,7 +206,7 @@ pub(crate) fn runtime_status(
 ) -> (Option<LocalStatus>, Option<worker::Status>) {
     let local = agents
         .iter()
-        .any(|agent| agent.adapter.name() == "local" && agent.installed(room))
+        .any(|agent| agent.adapter().name() == "local" && agent.installed(room))
         .then(|| Local::default().status(room).ok())
         .flatten();
     (local, worker::status(room).ok())

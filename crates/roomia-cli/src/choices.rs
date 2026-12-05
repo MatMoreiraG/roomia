@@ -5,7 +5,8 @@ use roomia_core::{
     route::Settings,
 };
 
-use crate::{Agent, instances::Instance};
+use crate::Agent;
+use roomia_core::instances::Instance;
 
 pub struct Choices<'a> {
     adapter: Agent,
@@ -15,7 +16,7 @@ pub struct Choices<'a> {
 
 impl<'a> Choices<'a> {
     pub fn load(instance: &Instance, settings: &'a Settings) -> Self {
-        let catalog = match instance.adapter {
+        let catalog = match instance.adapter() {
             Agent::Codex => instance
                 .quota_key()
                 .1
@@ -43,8 +44,8 @@ impl<'a> Choices<'a> {
             _ => None,
         };
         Self {
-            adapter: instance.adapter,
-            configured: settings.models(&instance.name),
+            adapter: instance.adapter(),
+            configured: settings.models(instance.name()),
             catalog,
         }
     }

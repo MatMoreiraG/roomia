@@ -16,6 +16,7 @@ use roomia_core::{
     action_cost,
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
+    instances,
     jobs::{JobPolls, Jobs},
     merge_queue,
     names::Names,
@@ -30,8 +31,9 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    agent_roles, briefing, calls, can_delegate, handoff, human_command, instances, lesson_log,
-    manual, open_command, route_task, shell_quote,
+    agent_roles, briefing, calls, can_delegate, handoff, human_command,
+    instances::{refresh_accounts, refresh_quotas},
+    lesson_log, manual, open_command, route_task, shell_quote,
 };
 
 mod elicitation;
@@ -734,7 +736,7 @@ fn call_tool(
             let installed: Vec<_> = agents
                 .iter()
                 .filter(|agent| agent.installed(room))
-                .map(|agent| &agent.name)
+                .map(instances::Instance::name)
                 .collect();
             let jobs = Jobs::new(room);
             let (jobs, unread) = if compact {
@@ -848,8 +850,8 @@ fn call_tool(
                 let instance = instances::Instance::resolve(room, &settings, name)?;
                 settings.validate_call_role(
                     &policy,
-                    &instance.name,
-                    instance.adapter.name(),
+                    instance.name(),
+                    instance.adapter().name(),
                     role,
                 )?;
             }
@@ -1192,15 +1194,14 @@ fn call_tool(
             let settings = Settings::load(room.path())?;
             let name = args.get("agent").map(|_| string("agent")).transpose()?;
             let agents = instances::quota_instances(room.path(), &settings, name)?;
-            instances::refresh_quotas(room.path(), &room.workspace(), &settings, &agents)?;
+            refresh_quotas(room.path(), &room.workspace(), &settings, &agents)?;
             let refresh = args
                 .get("refresh")
                 .map(|value| value.as_bool().context("refresh must be a boolean"))
                 .transpose()?
                 .unwrap_or(false);
-            let refreshed = refresh.then(|| {
-                instances::refresh_accounts(room.path(), &settings, &agents, name.is_some())
-            });
+            let refreshed =
+                refresh.then(|| refresh_accounts(room.path(), &settings, &agents, name.is_some()));
             let mut reply = json!({"quotas": quotas_json(room, &settings, &agents)?});
             if let Some(lines) = refreshed {
                 reply["refresh"] = json!(lines);

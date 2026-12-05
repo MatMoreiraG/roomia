@@ -4,7 +4,7 @@
 //! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it.
 use anyhow::{Context, Result, bail, ensure};
 pub use roomia_core::accounts::{
-    AUTH_VARS, Account, all, canonical, conventional_dir, find, owner, preference, raw, store,
+    AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,
 };
 use roomia_core::{
     names::Names,
@@ -617,6 +617,7 @@ fn json_list(accounts: &[Account], names: &Names) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use roomia_core::accounts::owner;
     fn with_home(test: &str, run: impl FnOnce(&Path)) {
         crate::with_test_home(&format!("account::tests::{test}"), run);
     }
