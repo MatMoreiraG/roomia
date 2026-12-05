@@ -1,0 +1,13 @@
+# Prints whether roomia's user-terminal check (the one `roomia lead` runs first) accepts the
+# terminal it runs in. Run it with `gpui-term --cmd` or the ignored `roomia_user_terminal_probe`
+# test.
+[package]
+name = "tty-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+roomia-core = { path = "../../../crates/roomia-core" }
