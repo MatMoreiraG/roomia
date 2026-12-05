@@ -1,6 +1,7 @@
 //! GPUI views. They draw `state` and the theme, and run every read on a background thread.
 
 mod center;
+mod close_jobs;
 mod existing;
 mod jobs;
 mod marquee;
@@ -119,6 +120,10 @@ pub struct RoomiaApp {
     /// The last failed start, by room.
     start_error: Option<(PathBuf, String)>,
     closing: Closing,
+    /// Rooms with running jobs while the close dialog asks about them.
+    close_rooms: Vec<PathBuf>,
+    /// Takes the keys while the close dialog is shown, so Escape reaches it.
+    close_focus: gpui::FocusHandle,
     /// "Resume here and end the other" in progress.
     takeover: Option<existing::Takeover>,
     /// Focus the selected room's terminal on the next frame (after a room change).
@@ -194,6 +199,8 @@ impl RoomiaApp {
             roomia,
             start_error: None,
             closing: Closing::Open,
+            close_rooms: Vec::new(),
+            close_focus: cx.focus_handle(),
             takeover: None,
             focus_pending: false,
             _tasks: tasks,

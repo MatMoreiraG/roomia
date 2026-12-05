@@ -477,6 +477,9 @@ In `Mode::ReadOnly`, an account or instance that cannot be resolved (for example
 `config_dir` is gone) is left out of `installed_agents` and `quotas` and listed in
 `account_issues` with the reason; the rest of the room still reads. `Mode::Refresh` still fails
 on it, so `account_issues` is always empty there.
+`RoomView::chair_results` holds the most recently finished job of each chair number (by finish
+time, from the chair the record names), for readers that keep a result in its chair until another
+job takes it. It is skipped in the JSON output.
 MCP `room_status` uses `Mode::Refresh` to persist stale job changes and run live probes.
 `accounts::LEAD_SERVICES` lists the CLIs `roomia lead` can start (`lead::LEADERS` in the CLI).
 

@@ -30,11 +30,13 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/quota_refresh.rs` | no | manual quota command and button state |
 | `src/state/jobs.rs` | no | Jobs tab: history rows, durations, result colours, side panel and its detail cache |
 | `src/state/job_read.rs` | no | job history and one job's detail through core, final reply, `roomia job cancel` |
+| `src/state/closing.rs` | no | closing with running jobs: rooms to ask about, jobs to cancel, the cancel and wait |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
 | `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
+| `src/views/close_jobs.rs` | yes | the running jobs dialog on close and its three choices |
 | `src/theme.rs` | no | `Theme`, colour parsing, the theme file and its watcher |
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
 | `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list, Quota and Memory |
@@ -117,16 +119,36 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   (`roomia_term::reap::end`: `SIGHUP` to the PTY session and every descendant of its leader, 1.5 s
   grace, then `SIGKILL`) and then closes the window. A platform quit and `--exit-after-ms` end
   them the same way with a 0.5 s grace, without asking.
+- **Close with running jobs.** Before the leader question, the close checks every room the app
+  knows: the registry's live job count (read every 3 s) and the selected room's last read (every
+  second) for running, waiting or queued jobs (`closing::rooms_with_jobs`). With any, a dialog
+  says "Jobs are running. Cancel them and close, or leave them running and close?", lists the
+  rooms and, when leaders run here, says they end either way. **Cancel jobs and close** reads
+  each room's history and runs `roomia job cancel` for every running, waiting and queued job
+  (`job_read::cancel`, one thread each), waits up to 10 s for them to stop, then closes anyway.
+  **Leave running and close** closes at once; job runners are not in any leader's process tree,
+  so they keep running. **Stay**, Escape or a click outside the card keeps the window. Both close
+  choices end this window's leaders as the leader confirmation does. A platform quit cannot be
+  held back, so it leaves jobs running.
 - **Input.** Keys, paste (Ctrl+Shift+V, Shift+Insert, middle click), selection and copy
   (Ctrl+Shift+C), wheel scrollback and resize are `roomia-term`'s; the app adds nothing.
 
 ## Chairs
 
-- Occupied tiles show the chair number, agent, state, elapsed time, and available model, effort
-  and role. The third line shows the first non-empty line of the job task and its working folder.
+- A chair shows its running or waiting job. Without one, it keeps the most recently finished job
+  (by finish time) whose record names that chair, until another job takes the chair; otherwise it
+  is free. Reading or dismissing a result does not free it here. Core adds those results as
+  `RoomView::chair_results` (left out of the JSON output), next to its visible jobs.
+- Occupied tiles show the agent (the chair number is the tile's place; free tiles say
+  `chair N`), state, elapsed time, and available model, effort and role. The third line shows the first non-empty line of the job task and its working folder.
   The read-only snapshot looks for the job's checkout and uses the room workspace when there is
   no checkout. Hover for the full title and path. The tile uses `~` for home and keeps the end of
   long folder paths.
+- A finished tile keeps the layout and shows the result instead of the live state: a dot and
+  label coloured like the Jobs tab (`done`, `failed`, `timeout`, `limit hit`, `blocked`) and the
+  final duration. No clock, no progress bar, and its line does not scroll.
+- The card head's `N working`, the room facts' `N of M busy` and the sidebar count only running
+  and waiting jobs, never finished ones.
 - A line that overflows pauses, scrolls left and repeats with a gap. A fitting line stays still.
   GPUI's frame timer runs the marquee only while a visible line needs it, and follows reduced
   motion. The selected room still refreshes every second. Sizes and motion come from the theme.

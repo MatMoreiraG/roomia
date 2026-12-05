@@ -165,10 +165,11 @@ fn main() -> ExitCode {
             },
             move |window, cx| {
                 let app = cx.new(|cx| views::RoomiaApp::new(theme, source, options, cx));
-                // Closing with running leaders asks first (see `views::terminal`).
+                // Closing with running jobs or leaders asks first (see `views::close_jobs` and
+                // `views::terminal`).
                 let weak = app.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    weak.update(cx, |app, cx| app.should_close(cx))
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |app, cx| app.should_close(window, cx))
                         .unwrap_or(true)
                 });
                 app

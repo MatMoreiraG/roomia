@@ -149,7 +149,7 @@ impl Dot {
     }
 }
 
-/// Text and pill colours of a live job state, shared with the Chairs card.
+/// Text and pill colours of a job state in the Chairs card; finished jobs use their dot colour.
 pub fn state_colors(theme: &Theme, state: JobState) -> (Color, Color) {
     let c = &theme.colors;
     match state {
@@ -157,6 +157,11 @@ pub fn state_colors(theme: &Theme, state: JobState) -> (Color, Color) {
         JobState::Waiting | JobState::Handoff => (c.warn, c.warn.alpha(theme.opacity.pill_soft)),
         JobState::Queued => (c.muted, c.hover),
         JobState::Merging => (c.accent_3, c.accent.alpha(theme.opacity.pill)),
+        // A result left in its chair takes its history dot colour.
+        JobState::Finished(status) => {
+            let colour = Dot::of(status).color(theme);
+            (colour, colour.alpha(theme.opacity.pill_soft))
+        }
     }
 }
 
@@ -426,6 +431,15 @@ mod tests {
         assert_eq!(Dot::of(Status::LimitHit).color(&theme), c.warn);
         assert_eq!(Dot::of(Status::Timeout).color(&theme), c.warn);
         assert_eq!(Dot::of(Status::Blocked).color(&theme), c.neutral);
+        for status in [
+            Status::Done,
+            Status::Failed,
+            Status::Timeout,
+            Status::Blocked,
+        ] {
+            let chair = state_colors(&theme, JobState::Finished(status)).0;
+            assert_eq!(chair, Dot::of(status).color(&theme));
+        }
         for (status, state) in [
             (Status::Running, JobState::Working),
             (Status::Queued, JobState::Queued),

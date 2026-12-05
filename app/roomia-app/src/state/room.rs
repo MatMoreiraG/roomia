@@ -67,6 +67,8 @@ pub enum JobState {
     Queued,
     Handoff,
     Merging,
+    /// A finished job still shown in its chair: done, failed, timeout, limit hit or blocked.
+    Finished(Status),
 }
 
 impl JobState {
@@ -88,6 +90,7 @@ impl JobState {
             Self::Queued => "queued",
             Self::Handoff => "handoff",
             Self::Merging => "merging",
+            Self::Finished(status) => super::jobs::result_label(status),
         }
     }
 
@@ -111,9 +114,76 @@ pub struct JobLine {
     pub task: String,
     pub title: String,
     pub folder: PathBuf,
+    /// Live time for a running job, the final duration for a finished one.
     pub elapsed_seconds: i64,
     pub estimate_minutes: Option<f64>,
     pub progress: Option<String>,
+    pub finished: Option<DateTime<Utc>>,
+}
+
+impl JobLine {
+    fn from_view(job: &JobView, state: JobState, workspace: &Path, now: DateTime<Utc>) -> Self {
+        Self {
+            state,
+            id: job.id.clone(),
+            chair: job.chair,
+            agent: job.account.clone().unwrap_or_else(|| job.agent.clone()),
+            program: program_of(&job.agent).to_owned(),
+            model: job.model.clone(),
+            effort: job.effort,
+            role: job.role.clone(),
+            task: job.task.clone(),
+            title: job_title(&job.full_task),
+            folder: job.checkout.as_deref().unwrap_or(workspace).to_owned(),
+            elapsed_seconds: job.elapsed(now),
+            estimate_minutes: job.estimate_minutes,
+            progress: job.progress.clone(),
+            finished: job.finished,
+        }
+    }
+}
+
+/// Fills the chairs: a running or waiting job on a chair wins; otherwise the chair keeps the
+/// most recently finished job (by finish time) whose record names that chair; otherwise it is
+/// free. Seated jobs beyond the configured count get a slot of their own after the others.
+/// `finished` may hold any jobs; those not finished are ignored.
+fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) -> Vec<Chair> {
+    let seated = |number: usize| {
+        live.iter()
+            .find(|job| job.state.seated() && job.chair == Some(number))
+    };
+    let last_result = |number: usize| {
+        finished
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Finished(_)) && job.chair == Some(number))
+            .max_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.id.cmp(&b.id)))
+    };
+    let mut chairs: Vec<Chair> = (1..=chairs_total)
+        .map(|number| Chair {
+            number,
+            job: seated(number).or_else(|| last_result(number)).cloned(),
+        })
+        .collect();
+    chairs.extend(
+        live.iter()
+            .filter(|job| job.state.seated())
+            .filter_map(|job| {
+                let number = job.chair.filter(|&chair| chair > chairs_total)?;
+                Some(Chair {
+                    number,
+                    job: Some(job.clone()),
+                })
+            }),
+    );
+    chairs
+}
+
+/// Chairs held by a running or waiting job; a finished job left in its chair does not count.
+fn busy_chairs(chairs: &[Chair]) -> usize {
+    chairs
+        .iter()
+        .filter(|chair| chair.job.as_ref().is_some_and(|job| job.state.seated()))
+        .count()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,6 +363,7 @@ impl RoomDetails {
             leader,
             view.chairs.total,
             &view.jobs,
+            &view.chair_results,
             now,
         );
         details.account_issues = view
@@ -316,27 +387,22 @@ impl RoomDetails {
         leader: Leader,
         chairs_total: usize,
         jobs: &[JobView],
+        chair_results: &[JobView],
         now: DateTime<Utc>,
     ) -> Self {
+        // Core's visible list keeps a finished job while it is its chair's latest assignment;
+        // `chair_results` adds the latest finish of every chair. Both are only candidates.
+        let finished: Vec<JobLine> = jobs
+            .iter()
+            .chain(chair_results)
+            .filter(|job| JobState::of(job.status).is_none())
+            .map(|job| JobLine::from_view(job, JobState::Finished(job.status), &workspace, now))
+            .collect();
         let mut jobs: Vec<JobLine> = jobs
             .iter()
             .filter_map(|job| {
-                Some(JobLine {
-                    state: JobState::of(job.status)?,
-                    id: job.id.clone(),
-                    chair: job.chair,
-                    agent: job.account.clone().unwrap_or_else(|| job.agent.clone()),
-                    program: program_of(&job.agent).to_owned(),
-                    model: job.model.clone(),
-                    effort: job.effort,
-                    role: job.role.clone(),
-                    task: job.task.clone(),
-                    title: job_title(&job.full_task),
-                    folder: job.checkout.as_ref().unwrap_or(&workspace).clone(),
-                    elapsed_seconds: job.elapsed(now),
-                    estimate_minutes: job.estimate_minutes,
-                    progress: job.progress.clone(),
-                })
+                let state = JobState::of(job.status)?;
+                Some(JobLine::from_view(job, state, &workspace, now))
             })
             .collect();
         jobs.sort_by(|a, b| {
@@ -348,31 +414,8 @@ impl RoomDetails {
                 .then_with(|| a.id.cmp(&b.id))
         });
 
-        let seated = |number: usize| {
-            jobs.iter()
-                .find(|job| job.state.seated() && job.chair == Some(number))
-                .cloned()
-        };
-        let mut chairs: Vec<Chair> = (1..=chairs_total)
-            .map(|number| Chair {
-                number,
-                job: seated(number),
-            })
-            .collect();
-        chairs.extend(
-            jobs.iter()
-                .filter(|job| job.state.seated())
-                .filter_map(|job| {
-                    job.chair
-                        .filter(|&chair| chair > chairs_total)
-                        .map(|c| (c, job))
-                })
-                .map(|(number, job)| Chair {
-                    number,
-                    job: Some(job.clone()),
-                }),
-        );
-        let chairs_busy = chairs.iter().filter(|chair| chair.job.is_some()).count();
+        let chairs = assign_chairs(chairs_total, &jobs, &finished);
+        let chairs_busy = busy_chairs(&chairs);
         Self {
             room,
             name,
@@ -520,6 +563,7 @@ mod tests {
             Leader::None,
             chairs,
             jobs,
+            &[],
             now,
         )
     }
@@ -572,6 +616,113 @@ mod tests {
         );
         assert_eq!(room.chairs[3].job.as_ref().unwrap().folder, room.workspace);
         assert_eq!(details(0, &[], now).chairs, []);
+    }
+
+    fn finished(id: &str, status: Status, chair: usize, ago: i64, now: DateTime<Utc>) -> JobView {
+        let mut job = job(id, status, Some(chair), ago + 10, now);
+        job.finished = Some(now - TimeDelta::minutes(ago));
+        job
+    }
+
+    fn slots(room: &RoomDetails) -> Vec<(usize, Option<&str>)> {
+        room.chairs
+            .iter()
+            .map(|chair| (chair.number, chair.job.as_ref().map(|job| job.id.as_str())))
+            .collect()
+    }
+
+    #[test]
+    fn a_running_job_beats_a_finished_one_on_its_chair() {
+        let now = Utc::now();
+        let jobs = [job("live", Status::Running, Some(1), 2, now)];
+        let results = [finished("old", Status::Done, 1, 5, now)];
+        let room = RoomDetails::new(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            2,
+            &jobs,
+            &results,
+            now,
+        );
+        assert_eq!(slots(&room), [(1, Some("live")), (2, None)]);
+        assert_eq!(
+            room.chairs[0].job.as_ref().unwrap().state,
+            JobState::Working
+        );
+    }
+
+    #[test]
+    fn a_chair_keeps_its_latest_finished_job_and_ignores_other_chairs() {
+        let now = Utc::now();
+        // Core's visible list still holds one finished job; the results add the others.
+        let jobs = [finished("visible", Status::Done, 1, 30, now)];
+        let results = [
+            finished("newest", Status::LimitHit, 1, 3, now),
+            finished("older", Status::Failed, 1, 9, now),
+            finished("far", Status::Done, 7, 1, now),
+            job("merging", Status::Merging, Some(2), 1, now),
+        ];
+        let room = RoomDetails::new(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            2,
+            &jobs,
+            &results,
+            now,
+        );
+        // A finished job beyond the chair count gets no slot; a merging job is not a result.
+        assert_eq!(slots(&room), [(1, Some("newest")), (2, None)]);
+        let shown = room.chairs[0].job.as_ref().unwrap();
+        assert_eq!(shown.state, JobState::Finished(Status::LimitHit));
+        assert_eq!(shown.state.label(), "limit hit");
+        // The final duration, not time since the start.
+        assert_eq!(shown.elapsed_seconds, 600);
+        // Finished jobs are not part of the unfinished list.
+        assert!(room.jobs.is_empty());
+    }
+
+    #[test]
+    fn busy_chairs_count_only_running_and_waiting_jobs() {
+        let now = Utc::now();
+        let jobs = [
+            job("run", Status::Running, Some(1), 2, now),
+            job("wait", Status::Waiting, Some(2), 2, now),
+        ];
+        let results = [
+            finished("done", Status::Done, 3, 4, now),
+            finished("blocked", Status::Blocked, 4, 4, now),
+        ];
+        let room = RoomDetails::new(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            5,
+            &jobs,
+            &results,
+            now,
+        );
+        assert_eq!(
+            slots(&room),
+            [
+                (1, Some("run")),
+                (2, Some("wait")),
+                (3, Some("done")),
+                (4, Some("blocked")),
+                (5, None)
+            ]
+        );
+        assert_eq!(room.chairs_busy, 2);
     }
 
     #[test]
