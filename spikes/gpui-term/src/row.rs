@@ -3,16 +3,25 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use gpui::*;
 use std::{ops::Range, sync::Arc};
 
+const SELECTION: u32 = 0x3a4d6a;
+
 pub struct Row {
     pub cells: Vec<Cell>,
     pub cursor: Option<usize>,
+    pub selected: Option<Range<usize>>,
     line: ShapedLine,
     backgrounds: Vec<(Range<usize>, u32)>,
     cursor_color: u32,
 }
 
 impl Row {
-    pub fn new(cells: Vec<Cell>, cursor: Option<usize>, font: &Font, window: &Window) -> Self {
+    pub fn new(
+        cells: Vec<Cell>,
+        cursor: Option<usize>,
+        selected: Option<Range<usize>>,
+        font: &Font,
+        window: &Window,
+    ) -> Self {
         let mut text = String::new();
         let mut runs: Vec<TextRun> = Vec::new();
         let mut columns = Vec::new();
@@ -105,6 +114,7 @@ impl Row {
         Self {
             cells,
             cursor,
+            selected,
             line,
             backgrounds,
             cursor_color,
@@ -123,6 +133,9 @@ impl Row {
         };
         for (span, color) in &self.backgrounds {
             quad(span.start, span.len(), *color);
+        }
+        if let Some(span) = &self.selected {
+            quad(span.start, span.len(), SELECTION);
         }
         if let Some(col) = self.cursor {
             quad(col, 1, self.cursor_color);
