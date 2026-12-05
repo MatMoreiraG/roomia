@@ -95,6 +95,13 @@ impl Shell {
         self.details.as_ref()
     }
 
+    pub fn quota_age_seconds(&self) -> Option<i64> {
+        match self.details() {
+            Some(Details::Ready(details)) => details.quota_age_seconds,
+            _ => None,
+        }
+    }
+
     pub fn quotas(&self) -> &[QuotaRow] {
         match self.details() {
             Some(Details::Ready(details)) => &details.quotas,
