@@ -70,6 +70,7 @@ pub enum Icon {
     Board,
     Memory,
     Folder,
+    Close,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -143,6 +144,10 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
                     (1.8, 4.2),
                 ],
             );
+        }
+        Icon::Close => {
+            poly(&mut p, &[(3.5, 3.5), (10.5, 10.5)]);
+            poly(&mut p, &[(10.5, 3.5), (3.5, 10.5)]);
         }
     }
     if let Ok(path) = p.build() {

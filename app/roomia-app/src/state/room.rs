@@ -70,7 +70,7 @@ pub enum JobState {
 }
 
 impl JobState {
-    fn of(status: Status) -> Option<Self> {
+    pub fn of(status: Status) -> Option<Self> {
         Some(match status {
             Status::Running => Self::Working,
             Status::Waiting => Self::Waiting,
@@ -505,6 +505,8 @@ mod tests {
             unread: false,
             stale: false,
             progress: None,
+            error: None,
+            quota_attempts: Vec::new(),
         }
     }
 

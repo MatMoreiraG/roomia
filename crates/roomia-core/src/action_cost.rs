@@ -67,6 +67,25 @@ impl QuotaAttempt {
         }
     }
 
+    /// What a reader shows of this attempt: the account, when it ran and the readings around it.
+    pub(crate) fn view(&self, names: &crate::names::Names) -> crate::view::QuotaAttemptView {
+        let change = |before: &Option<Sample>, after: &Option<Sample>| {
+            before.as_ref().map(|before| crate::view::UsageChange {
+                before: before.used,
+                after: after.as_ref().map(|after| after.used),
+            })
+        };
+        crate::view::QuotaAttemptView {
+            account: names.show(&self.account).to_owned(),
+            model: self.model.clone(),
+            effort: self.effort,
+            started: self.started,
+            finished: self.finished,
+            five_hour: change(&self.before, &self.after),
+            weekly: change(&self.weekly_before, &self.weekly_after),
+        }
+    }
+
     pub(crate) fn finish(&mut self, quota: &Quota, finished: DateTime<Utc>) {
         self.finished = Some(finished);
         self.after = exact_sample(quota, Period::FiveHour, finished);

@@ -247,6 +247,12 @@ pub struct Sizes {
     pub chair_folder_chars: usize,
     pub chair_marquee_gap: f32,
     pub chair_tooltip_width: f32,
+    /// Width of the Jobs tab's side panel.
+    pub jobs_panel_width: f32,
+    /// Columns of a Jobs history row; the title takes the rest.
+    pub jobs_agent_width: f32,
+    pub jobs_model_width: f32,
+    pub jobs_duration_width: f32,
     pub quota_card_height: f32,
     pub quota_card_min_height: f32,
     /// The largest share of the sidebar the quota card can occupy.
@@ -552,6 +558,10 @@ impl Default for Sizes {
             chair_folder_chars: 36,
             chair_marquee_gap: 28.0,
             chair_tooltip_width: 440.0,
+            jobs_panel_width: 460.0,
+            jobs_agent_width: 96.0,
+            jobs_model_width: 150.0,
+            jobs_duration_width: 64.0,
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
@@ -725,6 +735,10 @@ impl Theme {
             ("leader_context_bar_height", s.leader_context_bar_height),
             ("chair_marquee_gap", s.chair_marquee_gap),
             ("chair_tooltip_width", s.chair_tooltip_width),
+            ("jobs_panel_width", s.jobs_panel_width),
+            ("jobs_agent_width", s.jobs_agent_width),
+            ("jobs_model_width", s.jobs_model_width),
+            ("jobs_duration_width", s.jobs_duration_width),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(format!("sizes.{name} must be a positive number"));
