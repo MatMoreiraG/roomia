@@ -76,7 +76,14 @@ pub(crate) fn verify_user_terminal(pid: u32) -> Result<()> {
         let agent = |name: &str| {
             matches!(
                 name,
-                "claude" | "codex" | "agy" | "opencode" | "copilot" | "gemini"
+                "claude"
+                    | "codex"
+                    | "agy"
+                    | "opencode"
+                    | "copilot"
+                    | "gemini"
+                    | "agent"
+                    | "cursor-agent"
             )
         };
         let wrapper = matches!(

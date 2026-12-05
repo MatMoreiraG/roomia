@@ -139,6 +139,7 @@ pub fn leader_adapter(client: &str) -> Option<&'static str> {
         ("agy", "agy"),
         ("opencode", "opencode"),
         ("copilot", "copilot"),
+        ("cursor", "cursor"),
     ]
     .into_iter()
     .find_map(|(word, adapter)| client.contains(word).then_some(adapter))
@@ -148,7 +149,8 @@ pub fn leader_adapter(client: &str) -> Option<&'static str> {
 pub fn is_free(adapter: &str, plan: Option<&str>, model: Option<&str>) -> bool {
     match adapter {
         "local" => true,
-        "copilot" => false,
+        // Cursor shows no plan or balance; its free plan's limits are unknown.
+        "copilot" | "cursor" => false,
         // OpenCode reports the free allowance even when the selected model is paid.
         "opencode" => model.is_some_and(|model| {
             model
@@ -627,6 +629,7 @@ fn reading_tip(adapter: Option<&str>) -> &'static str {
             " OpenCode reports a usage estimate when Roomia has learned its free allowance."
         }
         Some("copilot") => " Check the GitHub CLI login and the Copilot quota settings.",
+        Some("cursor") => " Cursor shows no balance, so its quota stays unknown.",
         Some(_) => "",
         None => " Set ROOMIA_LEADER in this session or [posture] leader to your account name.",
     }

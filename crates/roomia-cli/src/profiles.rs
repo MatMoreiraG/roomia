@@ -47,6 +47,10 @@ fn missing_agents(
         .iter()
         .filter_map(|agent| match Instance::resolve_at(room, settings, agent) {
             Err(error) => Some(format!("profile {name} names agent {agent}: {error:#}")),
+            Ok(instance) if instance.logged_out(workspace) => Some(format!(
+                "profile {name} names agent {agent}, which is not logged in: `agent status` \
+                 failed. Log in with `agent login`, or remove {agent} from the profile's agents"
+            )),
             Ok(instance) if !instance.installed_in(workspace) => {
                 let commands = instance
                     .commands()
@@ -382,7 +386,8 @@ pub fn setup(
         if !missing.is_empty() {
             writeln!(
                 asker.output,
-                "  note: {} not installed here; a room refuses to start until it is",
+                "  note: {} not installed here (cursor: or not logged in); a room refuses to \
+                 start until it is",
                 missing.join(", ")
             )?;
         }
