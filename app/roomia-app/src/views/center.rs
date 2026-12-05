@@ -55,39 +55,26 @@ impl RoomiaApp {
         .absolute()
         .size_full();
 
-        let zone = |left: Div, right: Div, right_grow: f32| {
+        let zone = |height, left, right| {
             div()
-                .h(px(s.zone_height))
+                .h(px(height))
                 .flex_none()
                 .flex()
                 .gap(px(s.gap))
                 .child(left)
-                .child(right.flex_grow(right_grow))
+                .child(right)
         };
         let top = zone(
-            later_card(
-                &theme,
-                "Merge queue",
-                "The merge queue card comes with the operations cards.",
-            ),
-            later_card(
-                &theme,
-                "Board",
-                "The board's Now section comes with the operations cards.",
-            ),
-            1.,
+            s.card_strip_height(),
+            later_card(&theme, "Merge queue"),
+            later_card(&theme, "Board"),
         );
-        let bottom = div()
-            .h(px(s.zone_height))
-            .flex_none()
-            .flex()
-            .gap(px(s.gap))
-            .child(self.chairs_card().flex_grow(1.7))
-            .child(later_card(
-                &theme,
-                "Quota",
-                "Quota bars with ask and cap marks come with the operations cards.",
-            ));
+        let (chairs, row_height) = self.chairs_card();
+        let bottom = zone(
+            s.card_strip_height() + 2.0 * s.card_body_pad_y() + row_height,
+            chairs.flex_grow(1.7),
+            later_card(&theme, "Quota"),
+        );
 
         div()
             .flex_1()
@@ -530,45 +517,70 @@ impl RoomiaApp {
             )
     }
 
-    fn chairs_card(&self) -> Div {
+    fn chairs_card(&self) -> (Div, f32) {
         let theme = &self.theme;
-        let ready = match self.shell.details() {
-            Some(Details::Ready(details)) => Some(&**details),
-            _ => None,
+        let s = &theme.sizes;
+        let (meta, body, row_height) = match self.shell.details() {
+            Some(Details::Ready(details)) => {
+                let meta = format!(
+                    "{} · {} chairs · {} working",
+                    details.name, details.chairs_total, details.chairs_busy
+                );
+                let row_height = if details.chairs_busy > 0 {
+                    s.busy_chair_height()
+                } else {
+                    s.free_chair_height()
+                };
+                let body = if details.chairs.is_empty() {
+                    self.chairs_note("This room has no chairs configured.")
+                } else {
+                    div()
+                        .id("chairs")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .child(div().flex().flex_wrap().gap(px(s.icon_gap)).children(
+                            details.chairs.iter().map(|chair| {
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w(px(s.chair_min_width))
+                                    .h(px(row_height))
+                                    .child(self.chair(chair))
+                            }),
+                        ))
+                        .into_any_element()
+                };
+                (meta, body, row_height)
+            }
+            _ => {
+                let text = if self.shell.selected().is_some() {
+                    "Reading the room..."
+                } else {
+                    "Select a room to see its chairs."
+                };
+                (String::new(), self.chairs_note(text), s.free_chair_height())
+            }
         };
-        let tint = self.pane_tint();
-        let Some(details) = ready else {
-            let text = if self.shell.selected().is_some() {
-                "Reading the room..."
-            } else {
-                "Select a room to see its chairs."
-            };
-            return card(
+        (
+            card(
                 theme,
-                tint,
-                card_head(theme, "Chairs", ""),
-                note(theme, text),
-            );
-        };
-        let meta = format!(
-            "{} · {} chairs · {} working",
-            details.name, details.chairs_total, details.chairs_busy
-        );
-        let body: AnyElement = if details.chairs.is_empty() {
-            note(theme, "This room has no chairs configured.").into_any_element()
-        } else {
-            div()
-                .id("chairs")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_wrap()
-                .gap(px(theme.sizes.icon_gap))
-                .pt(px(theme.sizes.small))
-                .children(details.chairs.iter().map(|chair| self.chair(chair)))
-                .into_any_element()
-        };
-        card(theme, tint, card_head(theme, "Chairs", meta), body)
+                self.pane_tint(),
+                card_head(theme, "Chairs", meta),
+                body,
+            ),
+            row_height,
+        )
+    }
+
+    fn chairs_note(&self, text: &'static str) -> AnyElement {
+        let s = &self.theme.sizes;
+        note(&self.theme, text)
+            .py(px(s.tiny))
+            .line_height(px(s.chair_line_height()))
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .into_any_element()
     }
 
     fn chair(&self, chair: &Chair) -> Div {
@@ -581,34 +593,37 @@ impl RoomiaApp {
             .map(|job| theme.tint(&job.program))
             .unwrap_or(c.neutral);
         let base = div()
-            .flex_1()
+            .flex_none()
             .flex()
             .flex_col()
-            .min_w(px(s.chair_min_width))
-            .min_h(px(s.chair_height))
             .rounded(px(theme.radii.chair))
             .overflow_hidden()
             .bg(hsla(tint.alpha(theme.card.head)))
-            .border_1()
+            .border(px(s.card_border_width))
             .border_color(hsla(tint.alpha(theme.card.border * 0.9)))
-            .text_size(px(s.text_label));
-        let content = div().flex_1().min_w_0().px(px(s.pad_small)).py(px(s.tiny));
+            .text_size(px(s.text_label))
+            .line_height(px(s.chair_line_height()))
+            .whitespace_nowrap();
+        let content = div().flex_1().min_h_0().px(px(s.pad_small)).py(px(s.tiny));
         let Some(job) = &chair.job else {
-            return base.opacity(theme.opacity.free_chair).child(
-                content
-                    .flex()
-                    .items_center()
-                    .gap(px(s.icon_gap))
-                    .child(tint_dot(theme, tint, false))
-                    .child(format!("chair {}", chair.number))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child("free"),
-                    ),
-            );
+            return base
+                .h(px(s.free_chair_height()))
+                .opacity(theme.opacity.free_chair)
+                .child(
+                    content
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .child(tint_dot(theme, tint, false))
+                        .child(format!("chair {}", chair.number))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child("free"),
+                        ),
+                );
         };
         let (fg, _) = state_colors(theme, job.state);
         let over = job
@@ -619,63 +634,71 @@ impl RoomiaApp {
             .filter(|minutes| *minutes > 0.0)
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
         let detail = job
-            .progress
-            .clone()
-            .or_else(|| job.model.clone())
-            .unwrap_or_else(|| job.task.clone());
-        base.child(
-            content
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(s.icon_gap))
-                        .child(tint_dot(theme, tint, true))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(job.agent.clone()),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .flex_none()
-                                .flex()
-                                .gap(px(s.small))
-                                .text_size(px(s.text_small))
-                                .text_color(hsla(if over { c.warn } else { fg }))
-                                .child(job.state.label())
-                                .child(
-                                    div()
-                                        .font(self.fonts.mono.clone())
-                                        .child(clock(job.elapsed_seconds)),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .pl(px(s.tint_dot + s.icon_gap))
-                        .font(self.fonts.mono.clone())
-                        .text_size(px(s.text_small - 0.5))
-                        .text_color(hsla(c.faint))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(detail),
-                ),
-        )
-        .when_some(progress, |el, fraction| {
-            el.child(
+            .model
+            .as_ref()
+            .or(job.progress.as_ref())
+            .unwrap_or(&job.task);
+        base.h(px(s.busy_chair_height()))
+            .child(
+                content
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(s.icon_gap))
+                            .child(tint_dot(theme, tint, true))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(job.agent.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .gap(px(s.small))
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(if over { c.warn } else { fg }))
+                                    .child(job.state.label())
+                                    .child(
+                                        div()
+                                            .font(self.fonts.mono.clone())
+                                            .child(clock(job.elapsed_seconds)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .pl(px(s.tint_dot + s.icon_gap))
+                            .font(self.fonts.mono.clone())
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(detail.clone()),
+                    ),
+            )
+            .child(
                 div()
                     .flex_none()
                     .h(px(s.progress))
-                    .w(gpui::relative(fraction))
-                    .bg(hsla(if over { c.warn } else { c.accent_2 })),
+                    .bg(hsla(c.line_soft))
+                    .when_some(progress, |el, fraction| {
+                        el.child(div().h_full().w(gpui::relative(fraction)).bg(hsla(if over {
+                            c.warn
+                        } else {
+                            c.accent_2
+                        })))
+                    }),
             )
-        })
     }
 }
 

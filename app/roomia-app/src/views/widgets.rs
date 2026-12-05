@@ -217,8 +217,20 @@ fn wash(tint: Color, stops: [f32; 3], middle: f32) -> Div {
         )))
 }
 
-/// The tinted card shell: wash, tinted hairline, glow and drop shadow, with a header row.
 pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoElement) -> Div {
+    card_shell(theme, tint, head).child(
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .px(px(theme.sizes.pad))
+            .py(px(theme.sizes.card_body_pad_y()))
+            .child(body),
+    )
+}
+
+/// The tinted card shell, with a header row and optional body added by the caller.
+fn card_shell(theme: &Theme, tint: Color, head: impl IntoElement) -> Div {
     let style = &theme.card;
     div()
         .flex_1()
@@ -229,7 +241,7 @@ pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoE
         .flex_col()
         .rounded(px(theme.radii.card))
         .overflow_hidden()
-        .border_1()
+        .border(px(theme.sizes.card_border_width))
         .border_color(hsla(tint.alpha(style.border)))
         .bg(hsla(theme.colors.card_base))
         .shadow(vec![
@@ -249,19 +261,10 @@ pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoE
                 .gap(px(theme.sizes.pad_small))
                 .px(px(theme.sizes.pad))
                 .bg(hsla(tint.alpha(style.head)))
-                .border_b_1()
+                .border_b(px(theme.sizes.card_border_width))
                 .border_color(hsla(tint.alpha(style.head_border)))
                 .text_size(px(theme.sizes.text_small))
                 .child(head),
-        )
-        .child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .px(px(theme.sizes.pad))
-                .py(px(theme.sizes.pad_small * 0.5))
-                .child(body),
         )
 }
 
@@ -351,13 +354,12 @@ pub fn note(theme: &Theme, text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
-/// A card for something a later step wires up. It says so instead of showing invented data.
-pub fn later_card(theme: &Theme, title: &'static str, what: &'static str) -> Div {
-    card(
+/// A header for a card that will be wired up in a later step.
+pub fn later_card(theme: &Theme, title: &'static str) -> Div {
+    card_shell(
         theme,
         theme.colors.neutral,
         card_head(theme, title, "later step"),
-        note(theme, format!("Not wired yet. {what}")),
     )
 }
 
