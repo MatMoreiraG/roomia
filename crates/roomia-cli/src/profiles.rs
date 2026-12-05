@@ -11,6 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use roomia_core::{
     accounts::account_dir,
+    instances::Instance,
     profile::{
         self, Check, Profile, Rendered,
         custom::{self, shown},
@@ -20,8 +21,6 @@ use roomia_core::{
     room::Room,
     route::Settings,
 };
-
-use crate::instances::Instance;
 
 /// One line per agent of `profile` that cannot run here.
 fn missing_agents(

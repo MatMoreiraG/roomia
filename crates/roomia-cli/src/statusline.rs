@@ -8,6 +8,7 @@ use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use roomia_core::{
     estimates::Estimates,
+    instances,
     jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
     names::Names,
     posture::Rules,
@@ -16,8 +17,6 @@ use roomia_core::{
     route::{LocalBackend, Settings},
     statusline::{Config, PromptHistory, limit_for, medians, overdue, visible_jobs},
 };
-
-use crate::instances;
 
 pub fn standalone(room: &Path, no_color: bool) -> Result<()> {
     let home = env::var_os("HOME").map(PathBuf::from);
@@ -49,15 +48,16 @@ pub fn standalone(room: &Path, no_color: bool) -> Result<()> {
                     } else if window.used == Reading::Unknown {
                         None
                     } else {
-                        let label =
-                            if leader.adapter.name() == "agy" && window.used != Reading::Limited {
-                                "Weekly remaining"
-                            } else {
-                                &window.name
-                            };
+                        let label = if leader.adapter().name() == "agy"
+                            && window.used != Reading::Limited
+                        {
+                            "Weekly remaining"
+                        } else {
+                            &window.name
+                        };
                         Some(format!(
                             "{label} {}",
-                            window.label(leader.adapter.name(), now)
+                            window.label(leader.adapter().name(), now)
                         ))
                     }
                 })

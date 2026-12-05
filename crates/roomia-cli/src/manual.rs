@@ -9,6 +9,7 @@ use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
     adapter::Effort,
+    instances::{self, Instance},
     quota::{Budgets, Quota},
     roles,
     room::Room,
@@ -16,10 +17,7 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    choices::Choices,
-    instances::{self, Instance},
-};
+use crate::choices::Choices;
 
 /// Lines kept from the bundled card.
 const CARD_LINES: usize = 22;
@@ -126,9 +124,9 @@ fn compose(card: &str, user: Option<&Path>, room: &Path, name: &str) -> String {
 }
 
 pub(crate) fn current_card(room: &Room, agent: &Instance) -> String {
-    let bundled = card(agent.adapter.name()).unwrap_or_default();
+    let bundled = card(agent.adapter().name()).unwrap_or_default();
     let user = roomia_core::quota::config_root();
-    compose(bundled, user.as_deref(), room.path(), &agent.name)
+    compose(bundled, user.as_deref(), room.path(), agent.name())
 }
 
 pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
@@ -140,17 +138,17 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         let entries = agents
             .iter()
             .map(|agent| {
-                let adapter = agent.adapter.name();
+                let adapter = agent.adapter().name();
                 let quota = quotas
                     .iter()
-                    .find(|quota| quota.agents.contains(&agent.name))
+                    .find(|quota| quota.agents.iter().any(|name| name == agent.name()))
                     .map(|quota| quota_state(&quota.quota));
                 json!({
-                    "agent": agent.name,
+                    "agent": agent.name(),
                     "adapter": adapter,
-                    "label": settings.label(&agent.name),
+                    "label": settings.label(agent.name()),
                     "summary": summary(card(adapter).unwrap_or_default()),
-                    "roles": settings.agent_roles(&agent.name, &policy).ok(),
+                    "roles": settings.agent_roles(agent.name(), &policy).ok(),
                     "quota": quota,
                 })
             })
@@ -173,10 +171,10 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
     let choices = Choices::load(&agent, &settings);
     let rules = settings
         .agent_roles(
-            if settings.adapter(&agent.name).is_some() {
-                &agent.name
+            if settings.adapter(agent.name()).is_some() {
+                agent.name()
             } else {
-                agent.adapter.name()
+                agent.adapter().name()
             },
             &policy,
         )
@@ -185,7 +183,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .as_ref()
         .and_then(|rules| policy.capabilities(&rules.default_role).ok())
         .map_or(Effort::Max, |capabilities| capabilities.max_effort);
-    let model = settings.model(&agent.name);
+    let model = settings.model(agent.name());
     Ok(json!({
         "agent": name, "label": settings.label(name), "card": card,
         "quota": quota_state(&quota),

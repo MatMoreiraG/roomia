@@ -9,6 +9,7 @@ use roomia_core::{
         opencode::{FreeLimit, limit_first},
     },
     call_policy::{Continue, Mode, RoomPolicy},
+    instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
     quota::{Budgets, LimitReached},
@@ -19,7 +20,9 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{Agent, choices::Choices, instances::Instance, mcp::check_quota, route_task_for_call};
+use crate::{
+    Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, route_task_for_call,
+};
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
 use roomia_core::quota::GEMINI_HANDOFF_HINT as AGY_QUOTA_SUGGESTION;
@@ -51,15 +54,15 @@ fn busy_agent_note(room: &Room, jobs: &Jobs, agent: &str, started: &Value) -> Op
         return None;
     }
     let settings = Settings::load(room.path()).ok()?;
-    let idle: Vec<String> = crate::instances::all(room, &settings)
+    let idle: Vec<String> = instances::all(room, &settings)
         .ok()?
         .into_iter()
-        .filter(|instance| instance.installed(room) && instance.name != agent)
+        .filter(|instance| instance.installed(room) && instance.name() != agent)
         .filter(|instance| {
-            jobs.seated_for(&instance.name)
+            jobs.seated_for(instance.name())
                 .is_ok_and(|seated| seated.is_empty())
         })
-        .map(|instance| instance.name)
+        .map(|instance| instance.name().to_owned())
         .collect();
     idle_agents_note(agent, ahead, &idle)
 }
@@ -368,7 +371,7 @@ pub fn call(
     let settings = Settings::load(room.path())?;
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
-    let name = crate::instances::id(&settings, &names, name);
+    let name = instances::id(&settings, &names, name);
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
     let jobs = Jobs::new(room);
@@ -389,7 +392,7 @@ pub fn call(
         let mut identity = Config::default();
         instance.configure(&mut identity);
         ensure!(
-            identity.matches_account(instance.adapter.name(), &job),
+            identity.matches_account(instance.adapter().name(), &job),
             "{} belongs to a different account",
             job.label
         );
@@ -416,7 +419,7 @@ pub fn call(
     };
     // An explicit call is checked the same way from the CLI and from MCP.
     let checked = !auto;
-    let measured = |instance: &Instance| matches!(instance.adapter, Agent::Claude | Agent::Codex);
+    let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
     let budgets = Budgets::load(Some(room.path()));
     let primary_quota = (checked || measured(&agents[0]))
         .then(|| agents[0].quota(room.path(), &settings, &budgets));
@@ -436,13 +439,13 @@ pub fn call(
         .as_ref()
         .and_then(|note| note["reason"].as_str());
     for (index, instance) in agents.iter().enumerate() {
-        let (mut config, mode) = config(&instance.name, &options, &settings, &policy);
+        let (mut config, mode) = config(instance.name(), &options, &settings, &policy);
         config.confirm_quota &= index == 0;
         instance.configure(&mut config);
         if check_model
             && reason.is_none()
             && let Some(model) = options.model.as_deref()
-            && let Some(default) = settings.configured_model(&instance.name)
+            && let Some(default) = settings.configured_model(instance.name())
             && model != default
         {
             if index != 0 {
@@ -450,13 +453,13 @@ pub fn call(
             }
             anyhow::bail!(
                 "{} defaults to {default} in routing.toml. To call {model}, add a `reason` with one or two lines explaining why this model is needed.",
-                instance.name,
+                instance.name(),
             );
         }
         let mut prepare = || -> Result<_> {
             let choices = Choices::load(instance, &settings);
             let model_warning = choices.model_warning(
-                &instance.name,
+                instance.name(),
                 config.model.as_deref(),
                 options.allow_unknown_model,
             )?;
@@ -465,8 +468,8 @@ pub fn call(
             let role = settings.authorize_role(
                 room,
                 &roles,
-                &instance.name,
-                instance.adapter.name(),
+                instance.name(),
+                instance.adapter().name(),
                 options.role.as_deref(),
                 request,
             )?;
@@ -477,7 +480,7 @@ pub fn call(
                 .or_else(|| config.effort.map(Effort::name))
             {
                 config.effort = Some(choices.effort(
-                    &instance.name,
+                    instance.name(),
                     config.model.as_deref(),
                     &role,
                     cap.max_effort,
@@ -494,7 +497,7 @@ pub fn call(
                     review_role_note(
                         &settings,
                         &roles,
-                        &instance.name,
+                        instance.name(),
                         role,
                         task,
                         options.kind.as_deref(),
@@ -519,7 +522,7 @@ pub fn call(
             let forecast = quota_history
                 .as_ref()
                 .map_or_else(Default::default, |history| {
-                    history.forecast(instance.adapter.name(), &config)
+                    history.forecast(instance.adapter().name(), &config)
                 });
             // Auto can fall back if an attempt is refused. The adapter rechecks at dispatch.
             if index == 0 && checked {
@@ -543,7 +546,7 @@ pub fn call(
                     }
                     Ok(())
                 };
-                let preflight = agy_quota_refusal(preflight(), instance.adapter);
+                let preflight = agy_quota_refusal(preflight(), instance.adapter());
                 match quota.limits.warning() {
                     Some(warning) => preflight.with_context(|| format!("Warning: {warning}"))?,
                     None => preflight?,
@@ -569,15 +572,15 @@ pub fn call(
         }
         let limit_only = ordinary >= count;
         if !limit_only
-            && (index == 0 || policy.account_failover || instance.adapter != agents[0].adapter)
+            && (index == 0 || policy.account_failover || instance.adapter() != agents[0].adapter())
         {
             ordinary += 1;
             background |= policy.background(mode, config.hard_timeout);
             total = total.saturating_add(config.hard_timeout);
         }
         attempts.push(Attempt {
-            agent: instance.adapter,
-            account_dir: config.account_dir(instance.adapter.name()),
+            agent: instance.adapter(),
+            account_dir: config.account_dir(instance.adapter().name()),
             config,
             limit_only,
             model_warning,
@@ -650,7 +653,7 @@ pub fn call(
             review_role_note(
                 &settings,
                 &roles,
-                &agents[0].name,
+                agents[0].name(),
                 attempt.config.role.as_deref()?,
                 task,
                 options.kind.as_deref(),
@@ -854,17 +857,17 @@ fn execute(
         instance.configure(&mut current);
         let legacy_plan = config.config_dir.is_none() && config.account.is_some();
         ensure!(
-            instance.adapter == agent
+            instance.adapter() == agent
                 && config.account == current.account
                 && (legacy_plan || config.config_dir == current.config_dir)
                 && account_dir
                     .as_ref()
                     .is_none_or(|dir| Some(dir) == current.account_dir(agent.name()).as_ref()),
             "agent {} changed since the job was queued; submit the job again",
-            instance.name
+            instance.name()
         );
         instance.configure(&mut config);
-        let name = instance.name.as_str();
+        let name = instance.name();
         if background {
             jobs::check_cancelled()?;
         }

@@ -24,7 +24,8 @@ use anyhow::{Context, Result, bail, ensure};
 use roomia_core::quota;
 use serde_json::{Value, json};
 
-use crate::{account, instances::LEADER_VAR};
+use crate::account;
+use roomia_core::instances::LEADER_VAR;
 
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
 const MCP_TOOL_TIMEOUT_MS: &str = "660000";
