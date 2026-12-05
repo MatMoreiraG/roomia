@@ -1,0 +1,366 @@
+//! The install questionnaire's side that needs no terminal (#67, part 2): the questions with
+//! their pre-selected answers, the profile text the answers make, and the two files it writes,
+//! `profiles/NAME.toml` (never over an existing one) and `[profile] default` in the user
+//! `config.toml`. The CLI (`roomia setup`, and `roomia init` on first run) asks the questions.
+
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use super::{
+    LEADER_MAY_CHANGE, Profile, STANDARD, Source, config_file, configured_default, dir,
+    leader::{self, RoomFile, never_offered, set_item, target},
+    valid_name,
+};
+use crate::route::valid_agent_name;
+
+/// The profile name `roomia setup` offers.
+pub const DEFAULT_NAME: &str = "mine";
+pub const DEFAULT_DESCRIPTION: &str = "my rooms, from roomia setup";
+
+/// One question: a setting, its pre-selected value and whether it has the 'leader may change'
+/// checkbox (pre-selected off: a setting is fixed unless the user ticks it).
+#[derive(Clone, Debug)]
+pub struct Question {
+    pub setting: String,
+    pub prompt: String,
+    /// `None`: no value unless the user gives one (the provider's default model).
+    pub default: Option<toml::Value>,
+    /// Whether the checkbox is offered; quota, trust and permissions never are.
+    pub offer: bool,
+}
+
+impl Question {
+    /// The pre-selected value as the user would type it; empty without one.
+    pub fn default_text(&self) -> String {
+        match &self.default {
+            None => String::new(),
+            Some(toml::Value::String(text)) => text.clone(),
+            Some(value) => value.to_string(),
+        }
+    }
+}
+
+fn question(setting: &str, prompt: &str, default: Option<toml::Value>) -> Question {
+    Question {
+        setting: setting.into(),
+        prompt: prompt.into(),
+        default,
+        offer: never_offered(setting).is_none(),
+    }
+}
+
+/// The room questions, with the values the standard profile gives a room.
+pub fn room_questions() -> Vec<Question> {
+    use toml::Value::{Boolean, Integer, String};
+    vec![
+        question(
+            "room.chairs",
+            "Chairs: jobs that run at once",
+            Some(Integer(4)),
+        ),
+        question(
+            "workspace.worktrees",
+            "Give each writing job its own Git checkout",
+            Some(Boolean(true)),
+        ),
+        question(
+            "calls.mode",
+            "Calls wait for the reply (sync) or run in the background (background)",
+            Some(String("sync".into())),
+        ),
+        question(
+            "calls.timeout",
+            "Time a call may take before it is stopped",
+            Some(String("10m".into())),
+        ),
+        question(
+            "leader.max_unread",
+            "Finished jobs the leader may leave unread before another call",
+            Some(Integer(0)),
+        ),
+        question(
+            "merge.sandbox_tests",
+            "Run the project's tests in the sandbox",
+            Some(Boolean(true)),
+        ),
+    ]
+}
+
+/// The model question of `agent`; only OpenCode has a pre-selected model (the free one).
+pub fn model_question(agent: &str) -> Question {
+    let default = (agent == "opencode")
+        .then(|| toml::Value::String(crate::adapters::opencode::DEFAULT_FREE_MODEL.to_owned()));
+    question(
+        &format!("routing.{agent}.model"),
+        &format!("Default model of {agent} (empty: the provider's default)"),
+        default,
+    )
+}
+
+/// The agents whose model is asked: the chosen ones, or with every agent the installed ones
+/// and OpenCode, whose free model the standard profile sets.
+pub fn model_agents(agents: Option<&[String]>, installed: &[String]) -> Vec<String> {
+    match agents {
+        Some(agents) => agents.to_vec(),
+        None => {
+            let mut agents = installed.to_vec();
+            if !agents.iter().any(|agent| agent == "opencode") {
+                agents.push("opencode".into());
+            }
+            agents
+        }
+    }
+}
+
+/// Reads the agents answer: names separated by commas or spaces, or `all` for every built-in.
+pub fn parse_agents(text: &str) -> Result<Option<Vec<String>>> {
+    let names: Vec<String> = text
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() || names == ["all"] {
+        return Ok(None);
+    }
+    for name in &names {
+        ensure!(valid_agent_name(name), "invalid agent name {name:?}");
+    }
+    Ok(Some(names))
+}
+
+/// A setting the user answered.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub setting: String,
+    pub value: toml::Value,
+    pub leader_may_change: bool,
+}
+
+/// The answers of the questionnaire.
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    pub description: Option<String>,
+    pub agents: Option<Vec<String>>,
+    pub answers: Vec<Answer>,
+}
+
+impl Draft {
+    /// The profile text, checked as a profile.
+    pub fn text(&self) -> Result<String> {
+        let mut document = toml_edit::DocumentMut::new();
+        if let Some(description) = &self.description {
+            document["description"] = toml_edit::value(description.as_str());
+        }
+        if let Some(agents) = &self.agents {
+            document["agents"] = toml_edit::value(
+                agents
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<toml_edit::Array>(),
+            );
+        }
+        let marked: toml_edit::Array = self
+            .answers
+            .iter()
+            .filter(|answer| answer.leader_may_change)
+            .map(|answer| answer.setting.as_str())
+            .collect();
+        document[LEADER_MAY_CHANGE] = toml_edit::value(marked);
+        for answer in &self.answers {
+            let (file, mut keys) = target(&answer.setting)?;
+            if file == RoomFile::Routing {
+                keys.insert(0, "routing".into());
+            }
+            set_item(&mut document, &keys, super::edit_item(&answer.value)?)?;
+        }
+        let text = format!(
+            "# Made by `roomia setup`. Every setting is fixed unless leader_may_change names it; \
+             a leader\n# change is logged in the room's {}. `roomia profile show standard` \
+             lists what a profile takes.\n{document}",
+            leader::LOG
+        );
+        Profile::parse("setup", Source::Builtin, &text)?;
+        Ok(text)
+    }
+}
+
+/// Checks one answer alone, so a questionnaire can ask again.
+pub fn check_answer(setting: &str, value: &toml::Value) -> Result<()> {
+    Draft {
+        answers: vec![Answer {
+            setting: setting.into(),
+            value: value.clone(),
+            leader_may_change: false,
+        }],
+        ..Draft::default()
+    }
+    .text()
+    .map(drop)
+}
+
+/// Why `name` cannot name a new profile, if it cannot.
+pub fn check_new_name(name: &str) -> Result<PathBuf> {
+    ensure!(
+        valid_name(name),
+        "invalid profile name {name:?}: use lowercase letters, digits, - and _"
+    );
+    ensure!(
+        name != STANDARD,
+        "standard is roomia's own profile; choose another name"
+    );
+    let path = dir()?.join(format!("{name}.toml"));
+    if path.try_exists()? {
+        bail!(
+            "profile {name} already exists at {}; roomia never rewrites a profile, so choose \
+             another name",
+            path.display()
+        );
+    }
+    Ok(path)
+}
+
+/// Writes a new profile file; refuses to replace one.
+pub fn save(name: &str, text: &str) -> Result<PathBuf> {
+    let path = check_new_name(name)?;
+    Profile::parse(name, Source::File(path.clone()), text)?;
+    fs::create_dir_all(path.parent().context("profile path has no folder")?)?;
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            bail!("profile {name} already exists at {}", path.display())
+        }
+        Err(error) => return Err(error).with_context(|| format!("writing {}", path.display())),
+    };
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+/// Sets `[profile] default = "NAME"` in the user `config.toml`, keeping the rest of the file.
+pub fn set_default(name: &str) -> Result<PathBuf> {
+    Profile::load(name)?;
+    let path = config_file().context("HOME or XDG_CONFIG_HOME is required to find config.toml")?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut document: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("reading {}", path.display()))?;
+    set_item(
+        &mut document,
+        &["profile".into(), "default".into()],
+        toml_edit::value(name),
+    )?;
+    fs::create_dir_all(path.parent().context("config.toml has no folder")?)?;
+    crate::room::atomic_write(&path, document.to_string().as_bytes())?;
+    ensure!(
+        configured_default()?.as_deref() == Some(name),
+        "{} does not read back {name} as the default profile",
+        path.display()
+    );
+    Ok(path)
+}
+
+/// Whether this is the first run: no default profile chosen and no profile of the user's.
+pub fn first_run() -> Result<bool> {
+    if configured_default()?.is_some() {
+        return Ok(false);
+    }
+    Ok(super::list()?
+        .iter()
+        .all(|entry| entry.source == Source::Builtin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepting_every_default_gives_a_valid_profile_like_standard() -> Result<()> {
+        let answers = room_questions()
+            .into_iter()
+            .chain([model_question("opencode"), model_question("claude")])
+            .filter_map(|question| {
+                Some(Answer {
+                    value: question.default?,
+                    setting: question.setting,
+                    leader_may_change: false,
+                })
+            })
+            .collect();
+        let text = Draft {
+            description: Some(DEFAULT_DESCRIPTION.into()),
+            agents: None,
+            answers,
+        }
+        .text()?;
+        let profile = Profile::parse("mine", Source::Builtin, &text)?;
+        assert!(profile.leader_may_change.is_empty());
+        assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
+        assert!(
+            text.contains(crate::adapters::opencode::DEFAULT_FREE_MODEL),
+            "{text}"
+        );
+        assert!(!text.contains("[routing.claude]"), "no model asked: {text}");
+        Ok(())
+    }
+
+    #[test]
+    fn marks_and_bad_answers() -> Result<()> {
+        let text = Draft {
+            description: None,
+            agents: Some(vec!["codex".into()]),
+            answers: vec![
+                Answer {
+                    setting: "room.chairs".into(),
+                    value: toml::Value::Integer(3),
+                    leader_may_change: true,
+                },
+                Answer {
+                    setting: "routing.codex.model".into(),
+                    value: toml::Value::String("gpt-test".into()),
+                    leader_may_change: true,
+                },
+            ],
+        }
+        .text()?;
+        let profile = Profile::parse("mine", Source::Builtin, &text)?;
+        assert_eq!(
+            profile.leader_may_change,
+            ["room.chairs", "routing.codex.model"]
+        );
+        assert!(check_answer("room.chairs", &toml::Value::Integer(0)).is_err());
+        assert!(check_answer("calls.timeout", &toml::Value::String("soon".into())).is_err());
+        assert!(check_answer("calls.timeout", &toml::Value::String("5m".into())).is_ok());
+        assert!(
+            !room_questions()
+                .iter()
+                .find(|question| question.setting == "merge.sandbox_tests")
+                .is_some_and(|question| question.offer)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agents_answer() -> Result<()> {
+        assert_eq!(parse_agents("")?, None);
+        assert_eq!(parse_agents("all")?, None);
+        assert_eq!(
+            parse_agents("codex, claude2 opencode")?,
+            Some(vec!["codex".into(), "claude2".into(), "opencode".into()])
+        );
+        assert!(parse_agents("../x").is_err());
+        Ok(())
+    }
+}
