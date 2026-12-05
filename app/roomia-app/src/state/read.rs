@@ -57,6 +57,9 @@ pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
         leader::lead_choices(&details.leader, &view.installed_agents, &registered);
     if let Ok(dir) = leaders::directory() {
         details.existing = existing::read(&dir, &view.room, &existing::own_processes(own));
+        if details.existing.is_empty() {
+            details.last_session = leaders::last_session(&dir, &view.room);
+        }
     }
     Ok(details)
 }
@@ -180,5 +183,49 @@ mod tests {
         let error = room(&gone, &[]).unwrap_err();
         assert!(error.contains("no longer exists"), "{error}");
         assert!(!dir.path().join("gone").exists());
+    }
+
+    #[test]
+    fn saved_session_launch_uses_the_original_folder_and_codex_picker() {
+        let temp = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::read::tests::saved_session_launch_uses_the_original_folder_and_codex_picker",
+            temp.path(),
+        ) {
+            return;
+        }
+        let project = temp.path().join("project");
+        let original = temp.path().join("other folder");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&original).unwrap();
+        let fixture = Room::init_with_workspace(project.join(".roomia"), Some(&project)).unwrap();
+        let dir = leaders::directory().unwrap();
+        let record = leaders::Record {
+            room: fixture.path().to_owned(),
+            account: "codex".into(),
+            program: "codex".into(),
+            pid: 0,
+            birth: None,
+            wrapper: 0,
+            run: leaders::new_run_id(),
+            session: None,
+            transcript: None,
+            workspace: original.clone(),
+            started: Utc::now(),
+            resumed: None,
+            fork: false,
+        };
+        leaders::remember_start(&dir, &record, None).unwrap();
+        let saved = room_details_or_panic(fixture.path()).last_session.unwrap();
+        let fake = temp.path().join("roomia");
+        let launch = leader::Launch::resume_last(fake.clone(), &saved).unwrap();
+        assert_eq!(launch.roomia, fake);
+        assert_eq!(launch.room, fixture.path());
+        assert_eq!(launch.account, "codex");
+        assert_eq!(launch.args, ["--resume"]);
+        assert_eq!(launch.workspace, original);
+        fs::remove_dir(&original).unwrap();
+        let error = leader::Launch::resume_last(fake, &saved).unwrap_err();
+        assert!(error.to_string().contains("starting folder"));
     }
 }

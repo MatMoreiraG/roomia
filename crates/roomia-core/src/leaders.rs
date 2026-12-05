@@ -27,6 +27,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::state;
 
+mod history;
+pub use history::{LastSession, last_session, remember_exit, remember_start, sessions_for};
+
 /// The environment variable that carries a leader run's id into its CLI.
 pub const RUN_VAR: &str = "ROOMIA_LEADER_RUN";
 
@@ -105,20 +108,22 @@ pub fn record_path(dir: &Path, record: &Record) -> PathBuf {
 
 /// Write `record` in `dir` (created private if missing). Returns its file.
 pub fn write(dir: &Path, record: &Record) -> Result<PathBuf> {
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .with_context(|| format!("could not create {}", dir.display()))?;
-    }
+    private_dir(dir)?;
     let path = record_path(dir, record);
     crate::room::atomic_write(&path, &serde_json::to_vec_pretty(record)?)?;
     Ok(path)
 }
 
-fn read_record(path: &Path) -> Option<Record> {
+fn private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("could not create {}", dir.display()))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_RECORD_BYTES).read_to_end(&mut bytes).ok()?;
@@ -134,7 +139,7 @@ pub fn all_in(dir: &Path) -> Vec<Found> {
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .filter_map(|path| {
-            let record = read_record(&path)?;
+            let record = read_json::<Record>(&path)?;
             let liveness = liveness(&record);
             Some(Found {
                 path,
@@ -241,8 +246,8 @@ fn random_bytes(bytes: &mut [u8]) {
 }
 
 /// Record a session change the program reported (Claude Code's status line) for the running
-/// leader that is an ancestor of `pid`. Writes only when the session or transcript changed.
-/// Returns whether a record was updated.
+/// leader that is an ancestor of `pid`. Also saves the last session if it has not been recorded
+/// yet. Returns whether the running record or its history was updated.
 pub fn report_session(
     dir: &Path,
     pid: u32,
@@ -254,15 +259,7 @@ pub fn report_session(
         if found.liveness != Liveness::Running || !ancestors.contains(&found.record.pid) {
             continue;
         }
-        let mut record = found.record;
-        let transcript = transcript.map(Path::to_owned);
-        if record.session.as_deref() == Some(session) && record.transcript == transcript {
-            return Ok(false);
-        }
-        record.session = Some(session.to_owned());
-        record.transcript = transcript;
-        crate::room::atomic_write(&found.path, &serde_json::to_vec_pretty(&record)?)?;
-        return Ok(true);
+        return history::report(dir, found, session, transcript);
     }
     Ok(false)
 }
@@ -807,16 +804,19 @@ pub enum TakeOver {
 
 /// Whether `record`'s session can be resumed in place of it (after it is ended).
 pub fn resume_choice(record: &Record) -> TakeOver {
-    let support = support(&record.program);
-    match &record.session {
-        Some(id) if support.resume_by_id => TakeOver::ById(id.clone()),
+    resume_for(&record.program, record.session.as_deref())
+}
+
+fn resume_for(program: &str, id: Option<&str>) -> TakeOver {
+    let support = support(program);
+    match id {
+        Some(id) if support.resume_by_id => TakeOver::ById(id.to_owned()),
         _ if support.resume_picker => TakeOver::Picker,
         None if support.resume_by_id => TakeOver::No(format!(
-            "{} does not report its session id to roomia, so this session cannot be named for \
-             resuming",
-            record.program
+            "{program} does not report its session id to roomia, so this session cannot be named \
+             for resuming"
         )),
-        _ => TakeOver::No(format!("{} cannot resume a session", record.program)),
+        _ => TakeOver::No(format!("{program} cannot resume a session")),
     }
 }
 
@@ -1172,18 +1172,79 @@ mod tests {
         let run = new_run_id();
         let mut child = sleeper(&run, "exec sleep 30");
         let rec = record(dir.path(), child.id(), &run);
+        // A running record made by an older binary has no saved session yet.
         let path = write(dir.path(), &rec).unwrap();
+        assert!(sessions_for(dir.path(), dir.path()).is_empty());
+        assert!(report_session(dir.path(), child.id(), "s1", None).unwrap());
+        assert_eq!(
+            sessions_for(dir.path(), dir.path())[0].session.as_deref(),
+            Some("s1")
+        );
         // The child is the leader; it is its own ancestor list's first entry.
         let transcript = dir.path().join("s2.jsonl");
+        fs::write(&transcript, "{}\n").unwrap();
         assert!(report_session(dir.path(), child.id(), "s2", Some(&transcript)).unwrap());
         assert!(!report_session(dir.path(), child.id(), "s2", Some(&transcript)).unwrap());
+        assert!(!report_session(dir.path(), child.id(), "s2", None).unwrap());
         // This test process is not under the leader.
         assert!(!report_session(dir.path(), std::process::id(), "s3", None).unwrap());
-        let saved = read_record(&path).unwrap();
+        let saved: Record = read_json(&path).unwrap();
         assert_eq!(saved.session.as_deref(), Some("s2"));
-        assert_eq!(saved.transcript, Some(transcript));
+        assert_eq!(saved.transcript.as_deref(), Some(transcript.as_path()));
+        assert!(last_session(dir.path(), dir.path()).is_none());
         child.kill().unwrap();
         child.wait().unwrap();
+        assert_eq!(sweep(dir.path()), 1);
+        let saved = last_session(dir.path(), dir.path()).unwrap();
+        assert_eq!(saved.session.as_deref(), Some("s2"));
+        saved.check_resume(dir.path()).unwrap();
+        fs::remove_file(transcript).unwrap();
+        let error = saved.check_resume(dir.path()).unwrap_err();
+        assert!(error.to_string().contains("session no longer exists"));
+    }
+
+    #[test]
+    fn last_session_is_kept_per_room_and_account_after_exit() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let records = root.path().join("leaders");
+        let room = root.path().join("room");
+        let mut first = record(&room, 0, "first");
+        first.workspace = workspace.clone();
+        remember_start(&records, &first, None)?;
+        let mut second = record(&room, 0, "second");
+        second.account = "codex".into();
+        second.program = "codex".into();
+        second.session = None;
+        second.workspace = workspace.clone();
+        remember_start(&records, &second, None)?;
+        remember_exit(&records, &second)?;
+        assert_eq!(sessions_for(&records, &room).len(), 2);
+        assert!(sessions_for(&records, &workspace).is_empty());
+        let saved = last_session(&records, &room).unwrap();
+        assert_eq!(saved.account, "codex");
+        assert_eq!(saved.resume_choice(), TakeOver::Picker);
+        assert_eq!(saved.workspace, workspace);
+        saved.check_resume(&records)?;
+        fs::remove_dir(&workspace)?;
+        assert!(
+            saved
+                .check_resume(&records)
+                .unwrap_err()
+                .to_string()
+                .contains("starting folder")
+        );
+
+        let mut latest = record(&room, 0, "third");
+        latest.account = first.account.clone();
+        latest.program = "opencode".into();
+        latest.session = None;
+        remember_start(&records, &latest, None)?;
+        remember_exit(&records, &first)?;
+        assert_eq!(sessions_for(&records, &room).len(), 2);
+        assert!(last_session(&records, &room).is_none());
+        Ok(())
     }
 
     #[test]

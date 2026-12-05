@@ -2,7 +2,11 @@
 //! local-scope entry `job_channel::prepare` registered, and the user's global instructions for a
 //! config dir other than the default.
 
-use std::{env, fs, path::Path, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde_json::json;
 
@@ -13,6 +17,15 @@ use crate::lead::{Lead, McpServer, Resume, SessionArgs};
 
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
 const MCP_TOOL_TIMEOUT_MS: &str = "660000";
+
+pub(crate) fn session_store(cmd: &Command, home: &Path) -> PathBuf {
+    cmd.get_envs()
+        .find(|(key, _)| *key == "CLAUDE_CONFIG_DIR")
+        .and_then(|(_, value)| value)
+        .filter(|value| !value.is_empty())
+        .map_or_else(|| home.join(".claude"), PathBuf::from)
+        .join("projects")
+}
 
 /// `job_notifications` means roomia's local-scope entry is registered with the channel flag.
 pub(crate) fn configure(

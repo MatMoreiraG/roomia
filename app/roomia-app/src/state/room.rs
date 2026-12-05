@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use roomia_core::{
     jobs::Status,
+    leaders::LastSession,
     view::{JobView, LeaderView, RoomView},
 };
 
@@ -30,6 +31,7 @@ pub struct RoomDetails {
     /// Leaders of this room that run outside this window (`existing::read`); filled by
     /// `read::room`.
     pub existing: Vec<super::existing::ExistingLeader>,
+    pub last_session: Option<LastSession>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -215,6 +217,7 @@ impl RoomDetails {
             account_issues: Vec::new(),
             lead_choices: Vec::new(),
             existing: Vec::new(),
+            last_session: None,
         }
     }
 }

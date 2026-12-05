@@ -67,6 +67,9 @@ Done in this part:
 - Environment: launching-terminal variables and every inherited `CLAUDE*` variable are removed;
   `ROOMIA_*` is kept so `lead` still refuses agent ancestry.
 - Faint, underline and strikethrough attributes.
+- On Linux, the focused terminal accepts committed text from GPUI's input handler. When a dead
+  key and a letter do not compose, GPUI commits the pending accent before the letter's key
+  event. Key events already sent to the PTY stop before GPUI's text fallback.
 
 Left for a follow-up:
 - Key tables: the full key table (keypad application mode, more named keys, Super), kitty
@@ -78,7 +81,7 @@ Left for a follow-up:
   `grid::snapshot` and compared cell by cell.
 - Mouse reporting: clicks, drags and motion (modes 1000/1002/1003, SGR and X10). Only the wheel
   is reported today.
-- IME preedit: an input handler for composition (keys arrive as `key_char` only today).
+- Drawing IME preedit text and positioning the candidate window.
 - Also open: the default config's cell metrics are fixed (9 × 18 px at 15 px; hosts can use
   `CellMetrics::measure`); the scrollbar cannot be dragged; latency instrumentation and the cat benchmark stayed in the
   spike.

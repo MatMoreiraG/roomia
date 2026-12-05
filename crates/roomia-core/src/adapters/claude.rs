@@ -1,4 +1,6 @@
-use std::{collections::HashSet, env, path::Path, process::Command, time::Duration};
+use std::{
+    collections::HashSet, env, fs, io::ErrorKind, path::Path, process::Command, time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use chrono::Utc;
@@ -16,6 +18,37 @@ use crate::{
 
 #[derive(Default)]
 pub struct Claude(pub Config);
+
+pub(crate) fn leader_session_exists(
+    transcript: Option<&Path>,
+    projects: Option<&Path>,
+    id: &str,
+) -> std::io::Result<bool> {
+    if let Some(transcript) = transcript {
+        return transcript.try_exists();
+    }
+    let Some(projects) = projects else {
+        return Ok(true);
+    };
+    // Only UUIDs are file names. Let Claude resolve other names itself.
+    if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Ok(true);
+    }
+    let file = format!("{id}.jsonl");
+    // The CLI encodes project paths. Search its project directories without assuming that encoding.
+    let entries = match fs::read_dir(projects) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.path().join(&file).try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 impl Claude {
     fn headless_cmd(

@@ -121,6 +121,12 @@ signals the parent inherited as ignored stay ignored for the CLI. The exit code 
   (unless the user's own arguments after `--` choose the session). For Claude Code the status line
   (`roomia statusline`, when set up for that account) also reports `session_id` and
   `transcript_path`, so `/clear` and `/resume` inside the session update the record.
+- **Last session.** A separate record under `leaders/last/` in the same state directory keeps
+  the latest session per room and account. It includes the starting folder and time last used.
+  `roomia lead` saves it at launch and updates the time on exit. A Claude Code status report
+  updates it when the session changes and can fill it in for a leader started by an older binary.
+  The app uses the most recent account's session with the resume support below. For an unknown
+  Codex id the app opens Codex's session list.
 - **Resume and branch.** `roomia lead ACCOUNT --resume [ID] [--fork]` resumes a session, by id or
   from the program's own list where it has one; each program's module builds its arguments
   (`providers/<program>/lead.rs`, `session`) and refuses what the program cannot do. The facts

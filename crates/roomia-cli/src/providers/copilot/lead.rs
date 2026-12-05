@@ -1,6 +1,10 @@
 //! `roomia lead` for Copilot: the MCP server by `--additional-mcp-config`.
 
-use std::process::Command;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use serde_json::json;
 
@@ -8,6 +12,27 @@ use anyhow::{Result, bail, ensure};
 use roomia_core::leaders;
 
 use crate::lead::{McpServer, Resume, SessionArgs};
+
+pub(crate) fn session_store(home: &Path, extra: &[String]) -> PathBuf {
+    let config = extra
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .enumerate()
+        .filter_map(|(index, arg)| match arg.as_str() {
+            "--config-dir" => extra.get(index + 1).map(String::as_str),
+            arg => arg.strip_prefix("--config-dir="),
+        })
+        .last();
+    config
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("COPILOT_HOME")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| home.join(".copilot"))
+        .join("session-state")
+}
 
 pub(crate) fn configure(cmd: &mut Command, server: &McpServer) {
     let servers = json!({"mcpServers": {"roomia": {

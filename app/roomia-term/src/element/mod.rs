@@ -17,6 +17,8 @@
 //! and title changes.
 
 mod fonts;
+#[cfg(target_os = "linux")]
+mod ime;
 mod row;
 
 pub use fonts::{DEFAULT_FAMILY, terminal_font};
@@ -565,9 +567,17 @@ impl Render for TerminalView {
         let flash = self.bell.is_some();
         let slot = self.bounds.clone();
         let entity = cx.entity().downgrade();
+        #[cfg(target_os = "linux")]
+        let (focus, input_view) = (self.focus.clone(), cx.entity());
         let surface = canvas(
             |_, _, _| (),
             move |bounds, _, window, cx| {
+                #[cfg(target_os = "linux")]
+                window.handle_input(
+                    &focus,
+                    gpui::ElementInputHandler::new(bounds, input_view.clone()),
+                    cx,
+                );
                 if slot.replace(bounds).size != bounds.size {
                     // The grid size follows the bounds: render again with them.
                     let entity = entity.clone();
@@ -603,6 +613,7 @@ impl Render for TerminalView {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if this.key(&event.keystroke, cx) {
+                    // A handled key must not reach the platform's text input fallback.
                     cx.stop_propagation();
                 }
             }))

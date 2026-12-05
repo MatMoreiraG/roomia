@@ -123,6 +123,35 @@ pub struct Launch {
 }
 
 impl Launch {
+    /// Prepare a saved session launch on a background thread.
+    pub fn resume_last(
+        roomia: PathBuf,
+        saved: &roomia_core::leaders::LastSession,
+    ) -> anyhow::Result<Self> {
+        use roomia_core::{accounts, leaders};
+
+        let dir = leaders::directory()?;
+        saved.check_resume(&dir)?;
+        let args = super::existing::lead_args(&saved.resume_choice(), false)
+            .ok_or_else(|| anyhow::anyhow!("This program cannot resume the saved session."))?;
+        if !accounts::LEAD_SERVICES.contains(&saved.account.as_str()) {
+            anyhow::ensure!(
+                accounts::find(&saved.account)?
+                    .is_some_and(|account| account.service == saved.program),
+                "Account {} is unavailable for {}.",
+                saved.account,
+                saved.program
+            );
+        }
+        Ok(Self {
+            roomia,
+            room: saved.room.clone(),
+            workspace: saved.workspace.clone(),
+            account: saved.account.clone(),
+            args,
+        })
+    }
+
     /// `/bin/sh -c 'trap : INT; ...; exit $?' ROOMIA ROOM ACCOUNT [ARGS]`, running `ROOMIA --room
     /// ROOM lead ACCOUNT ARGS`. The paths, the name and the arguments go in as arguments, never
     /// into the script, so nothing needs quoting.

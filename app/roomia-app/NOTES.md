@@ -59,6 +59,11 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   then the primary of each CLI `roomia lead` supports that is installed for the room
   (`RoomView::installed_agents`), then registered accounts of those CLIs (from the accounts file
   only). Core has no single "accounts that can lead" call yet (plan section 5, item 7).
+- **Resume last session.** With no running leader, the most recent saved session is the
+  highlighted action when its program supports resuming it. The button shows the account,
+  program and last-used time in local time. An unknown Codex id opens Codex's session list.
+  The launch uses the saved starting folder. If that folder or the known local conversation
+  file is gone, the pane shows an error.
 - **What runs.** A click runs `/bin/sh -c 'trap : INT; "$0" --room "$1" lead "$2"; exit $?'
   ROOMIA ROOM ACCOUNT` on a PTY, with the room's project folder as working directory. The values
   are arguments, never part of the script, so nothing is quoted. The shell stays session leader,
@@ -72,7 +77,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   so keys never reach a hidden terminal.
 - **Exit.** The pane head shows `leader running here` or `leader exited (with code N / ended by
   SIGNAL)`, the sidebar row `leader` or `leader exited`. An exited pane keeps its last screen
-  and offers Start again and Close.
+  and offers Resume last session when supported, Start again and Close.
 - **Close.** Closing the window while a leader runs shows a confirmation over the window (rooms
   and accounts listed). Confirming ends every leader's process tree off the UI thread
   (`roomia_term::reap::end`: `SIGHUP` to the PTY session and every descendant of its leader, 1.5 s

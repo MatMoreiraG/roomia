@@ -266,7 +266,12 @@ pub fn run(
         &session,
     )? {
         Launch::Run(cmd) => {
-            let code = run_recorded(cmd, &lead, &room, &session, resume)?;
+            let store = match lead.service.as_str() {
+                "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
+                "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
+                _ => None,
+            };
+            let code = run_recorded(cmd, &lead, &room, &session, resume, store)?;
             std::process::exit(code)
         }
         Launch::Setup(text) => {
@@ -291,7 +296,9 @@ fn run_recorded(
     room: &Path,
     session: &SessionArgs,
     resume: Option<&Resume>,
+    session_store: Option<PathBuf>,
 ) -> Result<i32> {
+    let workspace = env::current_dir().context("could not find the leader's starting folder")?;
     let dir = leaders::directory();
     if let Ok(dir) = &dir {
         leaders::sweep(dir);
@@ -315,7 +322,7 @@ fn run_recorded(
         run: run.clone(),
         session: session.id.clone(),
         transcript: None,
-        workspace: env::current_dir().unwrap_or_default(),
+        workspace: workspace.clone(),
         started: chrono::Utc::now(),
         resumed: resume.and_then(|resume| resume.session.clone()),
         fork: resume.is_some_and(|resume| resume.fork),
@@ -323,15 +330,29 @@ fn run_recorded(
     // Written once the CLI shows the run id, so a reader can check it at once.
     leaders::wait_started(pid, birth, &run, Duration::from_secs(2));
     let path = match &dir {
-        Ok(dir) => leaders::write(dir, &record)
-            .map_err(|error| eprintln!("roomia: could not record the leader: {error:#}"))
-            .ok(),
+        Ok(dir) => {
+            if let Err(error) = leaders::remember_start(
+                dir,
+                &record,
+                session_store.map(|store| workspace.join(store)),
+            ) {
+                eprintln!("roomia: could not save the last leader session: {error:#}");
+            }
+            leaders::write(dir, &record)
+                .map_err(|error| eprintln!("roomia: could not record the leader: {error:#}"))
+                .ok()
+        }
         Err(error) => {
             eprintln!("roomia: could not record the leader: {error:#}");
             None
         }
     };
     let status = child.wait();
+    if let Ok(dir) = &dir
+        && let Err(error) = leaders::remember_exit(dir, &record)
+    {
+        eprintln!("roomia: could not update the last leader session: {error:#}");
+    }
     if let Some(path) = path {
         let _ = fs::remove_file(path);
     }

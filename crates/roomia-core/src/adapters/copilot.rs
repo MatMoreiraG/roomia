@@ -24,6 +24,18 @@ const ERROR_PREFIX: &str = "Copilot reported an error";
 #[derive(Default)]
 pub struct Copilot(pub Config);
 
+pub(crate) fn leader_session_exists(store: Option<&Path>, id: &str) -> std::io::Result<bool> {
+    use std::path::Component;
+
+    let mut components = Path::new(id).components();
+    match (store, components.next(), components.next()) {
+        (Some(store), Some(Component::Normal(id)), None) => {
+            store.join(id).join("events.jsonl").try_exists()
+        }
+        _ => Ok(true),
+    }
+}
+
 impl Adapter for Copilot {
     fn name(&self) -> &str {
         "copilot"
