@@ -211,7 +211,9 @@ pub struct Sizes {
     pub sidebar_width: f32,
     pub bar_height: f32,
     pub row_height: f32,
+    /// Maximum height of the leader takeover dialog's process list.
     pub zone_height: f32,
+    pub card_border_width: f32,
     pub card_head_height: f32,
     pub pane_head_height: f32,
     pub button: f32,
@@ -234,6 +236,7 @@ pub struct Sizes {
     pub marker: f32,
     /// Height of a chair's progress bar.
     pub progress: f32,
+    /// Minimum height of an occupied chair.
     pub chair_height: f32,
     pub chair_min_width: f32,
     pub min_window_width: f32,
@@ -492,6 +495,7 @@ impl Default for Sizes {
             bar_height: 40.0,
             row_height: 28.0,
             zone_height: 128.0,
+            card_border_width: 1.0,
             card_head_height: 28.0,
             pane_head_height: 30.0,
             button: 24.0,
@@ -509,13 +513,36 @@ impl Default for Sizes {
             icon_gap: 6.0,
             marker: 3.0,
             progress: 2.0,
-            chair_height: 38.0,
+            chair_height: 36.0,
             chair_min_width: 142.0,
             min_window_width: 1100.0,
             min_window_height: 640.0,
             window_width: 1440.0,
             window_height: 900.0,
         }
+    }
+}
+
+impl Sizes {
+    pub fn card_strip_height(&self) -> f32 {
+        self.card_head_height + 2.0 * self.card_border_width
+    }
+
+    pub fn card_body_pad_y(&self) -> f32 {
+        self.pad_small * 0.5
+    }
+
+    pub fn chair_line_height(&self) -> f32 {
+        (self.text_label.max(self.text_small).max(self.tint_dot) + self.tiny).ceil()
+    }
+
+    pub fn free_chair_height(&self) -> f32 {
+        self.chair_line_height() + 2.0 * (self.tiny + self.card_border_width)
+    }
+
+    pub fn busy_chair_height(&self) -> f32 {
+        self.chair_height
+            .max(self.free_chair_height() + self.chair_line_height() + self.progress)
     }
 }
 
