@@ -250,8 +250,8 @@ fn sandbox_command(
         .collect::<std::collections::BTreeSet<_>>();
     let mount = |dir: &Path| {
         if policy.role.is_none_or(|role| {
-            role.capabilities.scope() == EditScope::Workspace
-                && (dir == workspace || (isolated.is_none() && role.capabilities.room_writes))
+            (dir == workspace && role.capabilities.scope() == EditScope::Workspace)
+                || role.room_writable()
         }) {
             "--bind"
         } else {
@@ -668,6 +668,169 @@ mod tests {
             ]);
             spawn(wrap(wrapper, inner), Duration::from_secs(5), |_| Ok(()))?
                 .ensure_success("nested bubblewrap with /tmp/.git")?;
+        }
+        Ok(())
+    }
+
+    /// The last exact mount of `path` in the wrapper: `--bind` or `--ro-bind`.
+    fn mount_of<'a>(wrapper: &'a Command, path: &Path) -> Option<&'a std::ffi::OsStr> {
+        let args: Vec<_> = wrapper.get_args().collect();
+        args.windows(3)
+            .filter(|mount| {
+                (mount[0] == "--bind" || mount[0] == "--ro-bind")
+                    && mount[1] == path.as_os_str()
+                    && mount[2] == path.as_os_str()
+            })
+            .map(|mount| mount[0])
+            .next_back()
+    }
+
+    /// What Codex's workspace-write sandbox does with each writable root: bind it writable and
+    /// mount over a protected name inside it, which bwrap must first create.
+    fn codex_inner_bwrap(root: &Path) -> Command {
+        let mut inner = Command::new(BWRAP);
+        inner
+            .args(["--unshare-user", "--ro-bind", "/", "/", "--dev", "/dev"])
+            .arg("--bind")
+            .arg(root)
+            .arg(root)
+            .args(["--ro-bind", "/dev/null"])
+            .arg(root.join(".aws"))
+            .args(["--", "/bin/true"]);
+        inner
+    }
+
+    #[test]
+    fn isolated_codex_gets_no_room_writable_root_the_sandbox_mounts_read_only() -> Result<()> {
+        use crate::{
+            adapter::{Config, SessionRun},
+            adapters::Codex,
+            roles,
+            room::Room,
+            route::Settings,
+            workspace::Worktree,
+        };
+
+        let fixture = crate::sandbox_fixture_dir()?;
+        let project = fixture.path().join("project");
+        fs::create_dir(&project)?;
+        fs::write(project.join(".gitignore"), "/.roomia/\n")?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", ".gitignore"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output = crate::test_git(&project).args(args).output()?;
+            assert!(output.status.success(), "{:?}", output.stderr);
+        }
+        // A room inside the project with the project as its workspace, as `roomia init` makes.
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        let room_dir = room.path().canonicalize()?;
+        let settings = Settings::load(room.path())?;
+        let policy = roles::Policy::load(&room)?;
+        let mut role = settings.resolve_adapter_role(
+            &room,
+            &policy,
+            "codex",
+            "codex",
+            Some("senior"),
+            |_| Ok(None),
+        )?;
+        let codex = Codex(Config::default());
+        let add_dirs = |cmd: &Command| -> Vec<PathBuf> {
+            let args: Vec<_> = cmd.get_args().collect();
+            args.windows(2)
+                .filter(|pair| pair[0] == "--add-dir")
+                .map(|pair| PathBuf::from(pair[1]))
+                .collect()
+        };
+        let home = || HomeMounts {
+            home: fixture.path(),
+            mode: SandboxHome::Real,
+            hide: &[],
+        };
+
+        // In the room checkout the role writes the room, so Codex may use it as a writable root.
+        assert!(role.room_writable());
+        let shared = codex.headless_cmd(&room, &SessionRun::default(), "echo ok", Some(&role));
+        assert_eq!(
+            add_dirs(&shared)
+                .iter()
+                .map(|dir| dir.canonicalize())
+                .collect::<std::io::Result<Vec<_>>>()?,
+            std::slice::from_ref(&room_dir)
+        );
+
+        // In an isolated checkout the room is read-only, so Codex must not get it (#79).
+        let worktree = Worktree::create(&room, "codex-room")?;
+        role.protection.use_worktree(&worktree);
+        assert!(!role.room_writable());
+        let isolated = room.in_worktree(&worktree.path);
+        let cmd = codex.headless_cmd(&isolated, &SessionRun::default(), "echo ok", Some(&role));
+        assert!(add_dirs(&cmd).is_empty(), "{:?}", cmd.get_args());
+        let wrapper = sandbox_command(
+            &room_dir,
+            &worktree.path,
+            SandboxPolicy {
+                routing: &room_dir.join("routing.toml"),
+                role: Some(&role),
+                hooks: None,
+                native: true,
+            },
+            home(),
+            &[],
+        )?;
+        assert_eq!(mount_of(&wrapper, &room_dir), Some("--ro-bind".as_ref()));
+        assert_eq!(mount_of(&wrapper, &worktree.path), Some("--bind".as_ref()));
+
+        let mut probe = Command::new(BWRAP);
+        probe.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--",
+            "/bin/true",
+        ]);
+        if spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|out| out.status.success()) {
+            let outer = || {
+                let mut outer = Command::new(BWRAP);
+                outer.args(wrapper.get_args()).envs(
+                    wrapper
+                        .get_envs()
+                        .filter_map(|(key, value)| value.map(|value| (key, value))),
+                );
+                outer
+            };
+            // The failure the issue reports: a writable root on the read-only room.
+            let error = spawn(
+                wrap(outer(), codex_inner_bwrap(&room_dir)),
+                Duration::from_secs(5),
+                |_| Ok(()),
+            )?
+            .ensure_success("room as a Codex writable root")
+            .expect_err("the room is read-only in an isolated checkout");
+            assert!(
+                format!("{error:#}").contains("Read-only file system"),
+                "{error:#}"
+            );
+            // The checkout Codex does get stays usable.
+            spawn(
+                wrap(outer(), codex_inner_bwrap(&worktree.path)),
+                Duration::from_secs(5),
+                |_| Ok(()),
+            )?
+            .ensure_success("checkout as a Codex writable root")?;
         }
         Ok(())
     }

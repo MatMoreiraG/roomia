@@ -770,6 +770,77 @@ impl Worktree {
         })
     }
 
+    /// The files the sealed job adds when they are all it changes and every one looks like
+    /// junk an interrupted test run left behind: it lies in a `.tmp*` folder (what `tempfile`
+    /// creates) or the room checkout's ignore rules exclude it. `None` when the job changes
+    /// anything else, such as a tracked file (commit 954f75c landed only such folders).
+    pub(crate) fn fixture_only_change(&self) -> Result<Option<Vec<String>>> {
+        let head = self.sealed_head()?;
+        let project = &self.project;
+        let changed = |filter: Option<&str>| -> Result<Vec<String>> {
+            let range = format!("{}..{head}", self.base);
+            let mut args = vec!["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff"];
+            args.extend(filter);
+            args.extend([range.as_str(), "--"]);
+            // The job's commits are only in the private Git directory until it lands.
+            Ok(worktree_git(&self.common_git_dir, args)?
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .collect())
+        };
+        let added = changed(Some("--diff-filter=A"))?;
+        if added.is_empty() || added.len() != changed(None)?.len() {
+            return Ok(None);
+        }
+        let in_tmp_folder = |path: &str| {
+            let mut parts = path.split('/');
+            parts.next_back();
+            parts.any(|part| part.starts_with(".tmp"))
+        };
+        let rest: Vec<_> = added.iter().filter(|path| !in_tmp_folder(path)).collect();
+        if !rest.is_empty() {
+            let mut input = Vec::new();
+            for path in &rest {
+                input.extend_from_slice(path.as_bytes());
+                input.push(0);
+            }
+            let mut check = git_command(project);
+            check
+                .args(["check-ignore", "-z", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = check.spawn().context("could not run git check-ignore")?;
+            let mut stdin = child
+                .stdin
+                .take()
+                .context("git check-ignore has no stdin")?;
+            // Write from another thread so a long answer cannot fill the pipe and stall both.
+            let writer = std::thread::spawn(move || stdin.write_all(&input));
+            let output = child.wait_with_output()?;
+            writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("writing to git check-ignore panicked"))??;
+            // Exit 1 means no path is ignored.
+            ensure!(
+                matches!(output.status.code(), Some(0 | 1)),
+                "git check-ignore failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let ignored = output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .count();
+            if ignored != rest.len() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(added))
+    }
+
     /// Tracked paths with uncommitted or staged changes in the room checkout, for
     /// `land_when_dirty = "never"`.
     pub(crate) fn main_dirty_paths(&self) -> Result<Vec<String>> {
