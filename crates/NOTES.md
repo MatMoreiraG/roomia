@@ -585,6 +585,11 @@ as Codex rollouts or the agy cache. Job state is also available through `roomia 
 
 The footer counts unread background results in the current room. MCP groups unread notices on active tool replies, and `job_result` returns failed jobs with their reason and any available output paths.
 
+The desktop app sets `ROOMIA_APP=1` for its `roomia lead` child. When `ROOMIA_APP` is present,
+`roomia statusline` leaves stdout empty in hook and standalone mode. It still saves the Claude
+hook's rate limits, reading history and reported session, and maintains the room registry as usual.
+A terminal without this variable gets the usual status line.
+
 Add this to Claude Code’s `settings.json` to show recent room jobs and share the leader’s rate limits with Roomia. Use the `settings.json` of the config dir the leader runs with (`$CLAUDE_CONFIG_DIR/settings.json` for an account made by `roomia account add`). The hook saves readings per account from any folder, including outside a room. Delegated calls and an explicit quota refresh can also supply Claude readings.
 
 ```json

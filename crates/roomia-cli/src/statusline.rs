@@ -114,6 +114,10 @@ pub(crate) fn print(
     } else {
         String::new()
     };
+    // The app displays jobs, unread results and quota itself. Keep the hook's work above.
+    if env::var_os("ROOMIA_APP").is_some() {
+        return;
+    }
     let unread = if unread > 0 {
         format!("{unread} unread")
     } else {

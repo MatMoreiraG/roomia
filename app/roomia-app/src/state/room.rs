@@ -7,6 +7,7 @@ use std::{
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use roomia_core::{
+    adapter::Effort,
     instances::Agent,
     jobs::Status,
     leaders::LastSession,
@@ -24,6 +25,7 @@ pub struct RoomDetails {
     pub leader: Leader,
     pub chairs_total: usize,
     pub chairs_busy: usize,
+    pub unread: usize,
     /// One slot per chair, then any seated job whose chair is beyond the configured count.
     pub chairs: Vec<Chair>,
     /// Jobs that are not finished: seated, queued, handed off or waiting to merge.
@@ -103,8 +105,12 @@ pub struct JobLine {
     /// The program behind the agent (`claude`, `codex`...), for its hue.
     pub program: String,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub role: Option<String>,
     pub state: JobState,
     pub task: String,
+    pub title: String,
+    pub folder: PathBuf,
     pub elapsed_seconds: i64,
     pub estimate_minutes: Option<f64>,
     pub progress: Option<String>,
@@ -296,6 +302,7 @@ impl RoomDetails {
             .collect();
         details.quotas = QuotaRow::from_accounts(&view.quotas, &now.with_timezone(&Local));
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
+        details.unread = view.unread.len();
         details
     }
 
@@ -321,7 +328,11 @@ impl RoomDetails {
                     agent: job.account.clone().unwrap_or_else(|| job.agent.clone()),
                     program: program_of(&job.agent).to_owned(),
                     model: job.model.clone(),
+                    effort: job.effort,
+                    role: job.role.clone(),
                     task: job.task.clone(),
+                    title: job_title(&job.full_task),
+                    folder: job.checkout.as_ref().unwrap_or(&workspace).clone(),
                     elapsed_seconds: job.elapsed(now),
                     estimate_minutes: job.estimate_minutes,
                     progress: job.progress.clone(),
@@ -371,6 +382,7 @@ impl RoomDetails {
             leader,
             chairs_total,
             chairs_busy,
+            unread: 0,
             chairs,
             jobs,
             quotas: Vec::new(),
@@ -430,6 +442,30 @@ pub fn short_path(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+fn job_title(task: &str) -> String {
+    let Some(line) = task.lines().find(|line| !line.trim().is_empty()) else {
+        return "Untitled job".into();
+    };
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn chair_job_text(
+    title: &str,
+    folder: &Path,
+    home: Option<&Path>,
+    folder_chars: usize,
+) -> (String, String) {
+    let path = short_path(folder, home).replace(['\r', '\n'], " ");
+    let short = match path.char_indices().nth_back(folder_chars.saturating_sub(1)) {
+        Some((i, ch)) if i > 0 => format!("…{}", &path[i + ch.len_utf8()..]),
+        _ => path,
+    };
+    (
+        format!("{title} · {short}"),
+        format!("{title}\n{}", folder.display()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
@@ -459,6 +495,8 @@ mod tests {
             status,
             waiting_on: None,
             task: format!("task {id}"),
+            full_task: format!("task {id}"),
+            checkout: None,
             started: now - TimeDelta::minutes(minutes),
             finished: None,
             merge_started: None,
@@ -508,11 +546,12 @@ mod tests {
     #[test]
     fn fills_chair_slots_from_seated_jobs() {
         let now = Utc::now();
-        let jobs = [
+        let mut jobs = [
             job("a", Status::Running, Some(2), 1, now),
             job("b", Status::Running, Some(5), 1, now),
             job("q", Status::Queued, Some(1), 1, now),
         ];
+        jobs[0].checkout = Some("/state/a/checkout".into());
         let room = details(3, &jobs, now);
         let slots: Vec<_> = room
             .chairs
@@ -525,6 +564,11 @@ mod tests {
             [(1, None), (2, Some("a")), (3, None), (5, Some("b"))]
         );
         assert_eq!(room.chairs_busy, 2);
+        assert_eq!(
+            room.chairs[1].job.as_ref().unwrap().folder.as_path(),
+            Path::new("/state/a/checkout")
+        );
+        assert_eq!(room.chairs[3].job.as_ref().unwrap().folder, room.workspace);
         assert_eq!(details(0, &[], now).chairs, []);
     }
 
@@ -544,6 +588,29 @@ mod tests {
         assert_eq!(short_path(home, Some(home)), "~");
         assert_eq!(short_path(Path::new("/srv/x"), Some(home)), "/srv/x");
         assert_eq!(short_path(Path::new("/srv/x"), None), "/srv/x");
+    }
+
+    #[test]
+    fn chair_job_titles_and_paths() {
+        let home = Path::new("/home/u");
+        let folder = Path::new("/home/u/project");
+        let empty = job_title("\t\n \n");
+        assert_eq!(
+            chair_job_text(&empty, folder, Some(home), 24).0,
+            "Untitled job · ~/project"
+        );
+        assert_eq!(
+            job_title("\n  Update\t the   tests  \nDetails"),
+            "Update the tests"
+        );
+
+        let long = "é".repeat(200);
+        let task = format!("\n{long}\nDetails");
+        let title = job_title(&task);
+        let checkout = Path::new("/home/u/.local/share/roomia/worktrees/abc/écheckout");
+        let (line, tooltip) = chair_job_text(&title, checkout, Some(home), 13);
+        assert_eq!(line, format!("{long} · …bc/écheckout"));
+        assert_eq!(tooltip, format!("{long}\n{}", checkout.display()));
     }
 
     fn quota_window(used: Reading) -> Window {

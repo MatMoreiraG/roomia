@@ -241,6 +241,9 @@ pub struct Sizes {
     /// Minimum height of an occupied chair.
     pub chair_height: f32,
     pub chair_min_width: f32,
+    pub chair_folder_chars: usize,
+    pub chair_marquee_gap: f32,
+    pub chair_tooltip_width: f32,
     pub quota_card_height: f32,
     pub quota_card_min_height: f32,
     /// The largest share of the sidebar the quota card can occupy.
@@ -335,6 +338,8 @@ pub struct Motion {
     pub select_ms: u64,
     /// Sidebar opening and closing.
     pub sidebar_ms: u64,
+    pub chair_marquee_pause_ms: u64,
+    pub chair_marquee_pixels_per_sec: f32,
 }
 
 /// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
@@ -538,6 +543,9 @@ impl Default for Sizes {
             chair_line_gap: 3.0,
             chair_height: 44.0,
             chair_min_width: 174.0,
+            chair_folder_chars: 36,
+            chair_marquee_gap: 28.0,
+            chair_tooltip_width: 440.0,
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
@@ -584,6 +592,7 @@ impl Sizes {
     pub fn busy_chair_height(&self) -> f32 {
         self.chair_height
             .max(self.free_chair_height() + self.chair_line_height() + self.progress)
+            + self.chair_line_height()
     }
 }
 
@@ -653,6 +662,8 @@ impl Default for Motion {
         Self {
             select_ms: 160,
             sidebar_ms: 180,
+            chair_marquee_pause_ms: 700,
+            chair_marquee_pixels_per_sec: 38.0,
         }
     }
 }
@@ -704,6 +715,8 @@ impl Theme {
             ("row_height", s.row_height),
             ("bar_height", s.bar_height),
             ("canvas_step", s.canvas_step),
+            ("chair_marquee_gap", s.chair_marquee_gap),
+            ("chair_tooltip_width", s.chair_tooltip_width),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(format!("sizes.{name} must be a positive number"));
@@ -711,6 +724,13 @@ impl Theme {
         }
         if !(s.chair_line_gap.is_finite() && s.chair_line_gap >= 0.0) {
             return Err("sizes.chair_line_gap must be a nonnegative number".into());
+        }
+        if s.chair_folder_chars == 0 {
+            return Err("sizes.chair_folder_chars must be positive".into());
+        }
+        let speed = self.motion.chair_marquee_pixels_per_sec;
+        if !(speed.is_finite() && speed > 0.0) {
+            return Err("motion.chair_marquee_pixels_per_sec must be a positive number".into());
         }
         if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
             return Err("fonts.ui and fonts.mono need at least one family".into());

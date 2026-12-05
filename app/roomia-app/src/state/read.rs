@@ -164,6 +164,7 @@ mod tests {
         // file still says running (the tree comparison below).
         assert!(details.jobs.is_empty());
         assert_eq!(details.chairs_busy, 0);
+        assert_eq!(details.unread, 1);
         let (entries, _) = rooms(false);
         assert!(entries.is_ok());
         assert_eq!((tree(dir.path()), tree(&home)), before);

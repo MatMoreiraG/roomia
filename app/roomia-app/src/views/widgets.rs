@@ -368,6 +368,7 @@ pub struct Tip {
     text: SharedString,
     theme: Arc<Theme>,
     font: Font,
+    max_width: Option<f32>,
 }
 
 impl Render for Tip {
@@ -383,6 +384,7 @@ impl Render for Tip {
             .font(self.font.clone())
             .text_size(px(theme.sizes.text_small))
             .text_color(hsla(theme.colors.text))
+            .when_some(self.max_width, |el, width| el.max_w(px(width)))
             .child(self.text.clone())
     }
 }
@@ -392,8 +394,32 @@ pub fn tip(
     theme: Arc<Theme>,
     font: Font,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip(text, theme, font, None)
+}
+
+pub fn wrapped_tip(
+    text: SharedString,
+    theme: Arc<Theme>,
+    font: Font,
+    max_width: f32,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    tooltip(text, theme, font, Some(max_width))
+}
+
+fn tooltip(
+    text: SharedString,
+    theme: Arc<Theme>,
+    font: Font,
+    max_width: Option<f32>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |_, cx| {
         let (text, theme, font) = (text.clone(), theme.clone(), font.clone());
-        cx.new(|_| Tip { text, theme, font }).into()
+        cx.new(|_| Tip {
+            text,
+            theme,
+            font,
+            max_width,
+        })
+        .into()
     }
 }

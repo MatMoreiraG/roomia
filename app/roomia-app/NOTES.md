@@ -88,7 +88,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - **What runs.** A click runs `/bin/sh -c 'trap : INT; "$0" --room "$1" lead "$2"; exit $?'
   ROOMIA ROOM ACCOUNT` on a PTY, with the room's project folder as working directory. The values
   are arguments, never part of the script, so nothing is quoted. The shell stays session leader,
-  so `lead`'s user-terminal check sees what it sees in a terminal. The app adds no variables;
+  so `lead`'s user-terminal check sees what it sees in a terminal. The child gets `ROOMIA_APP=1`,
+  which silences `roomia statusline` output while keeping its state updates.
   `roomia-term` removes the launching terminal's variables and `CLAUDE*`, and keeps `ROOMIA_*`.
 - **Nothing starts on its own.** Selecting a room, `--room` and every timer only read. A start
   happens in `start_leader`/`restart_leader`, which only button clicks call.
@@ -106,6 +107,19 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   them the same way with a 0.5 s grace, without asking.
 - **Input.** Keys, paste (Ctrl+Shift+V, Shift+Insert, middle click), selection and copy
   (Ctrl+Shift+C), wheel scrollback and resize are `roomia-term`'s; the app adds nothing.
+
+## Chairs
+
+- Occupied tiles show the chair number, agent, state, elapsed time, and available model, effort
+  and role. The third line shows the first non-empty line of the job task and its working folder.
+  The read-only snapshot looks for the job's checkout and uses the room workspace when there is
+  no checkout. Hover for the full title and path. The tile uses `~` for home and keeps the end of
+  long folder paths.
+- A line that overflows pauses, scrolls left and repeats with a gap. A fitting line stays still.
+  GPUI's frame timer runs the marquee only while a visible line needs it, and follows reduced
+  motion. The selected room still refreshes every second. Sizes and motion come from the theme.
+- The card head adds `N unread` when the selected room's snapshot has unread results. The count
+  uses the snapshot's one-day window. The card height follows one row of tiles.
 
 ## Theme
 

@@ -26,7 +26,11 @@ fn roomia(home: &Path) -> Command {
 }
 
 fn statusline(home: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
-    let mut child = roomia(home)
+    run_statusline(roomia(home), args, input)
+}
+
+fn run_statusline(mut command: Command, args: &[&str], input: &[u8]) -> Result<Output> {
+    let mut child = command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -37,6 +41,51 @@ fn statusline(home: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     Ok(output)
+}
+
+#[test]
+fn app_statusline_stays_silent_and_saves_the_leaders_reading() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path();
+    let room = home.join(".roomia");
+    fs::create_dir_all(room.join("jobs"))?;
+    fs::write(room.join("room.toml"), "[statusline]\nicons = 'text'\n")?;
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    fs::write(config.join("budgets"), "claude 50 70 50 90\n")?;
+    let now = Utc::now();
+    fs::write(
+        room.join("jobs/job01.json"),
+        json!({
+            "id": "job01", "chair": 1, "agent": "codex", "status": "done",
+            "started": now - TimeDelta::seconds(3), "finished": now
+        })
+        .to_string(),
+    )?;
+    let payload = serde_json::to_vec(&json!({
+        "cwd": home,
+        "rate_limits": {"five_hour": {
+            "used_percentage": 42, "resets_at": (now + TimeDelta::hours(4)).timestamp()
+        }}
+    }))?;
+    let args = ["statusline", "--no-color"];
+    let mut app = roomia(home);
+    app.env("ROOMIA_APP", "1");
+    assert!(run_statusline(app, &args, &payload)?.stdout.is_empty());
+
+    let cache = home.join(".cache/roomia");
+    assert!(fs::read_to_string(cache.join("claude-rate.json"))?.contains("0.42"));
+    let history = fs::read_dir(cache.join("readings"))?
+        .next()
+        .unwrap()?
+        .path();
+    assert_eq!(roomia_core::burn::load(&history).len(), 1);
+
+    let output = statusline(home, &args, &payload)?;
+    let text = String::from_utf8(output.stdout)?;
+    assert!(text.starts_with("cx #1F 3s · 1 unread · "), "{text}");
+    assert!(text.contains("5 h 42% (ask 50, cap 70)"), "{text}");
+    Ok(())
 }
 
 #[test]

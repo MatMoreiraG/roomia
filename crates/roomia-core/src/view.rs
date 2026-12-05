@@ -102,6 +102,12 @@ pub struct JobView {
     pub status: Status,
     pub waiting_on: Option<String>,
     pub task: String,
+    /// Full task text for in-process readers. Serialized snapshots use the task summary.
+    #[serde(skip)]
+    pub full_task: String,
+    /// The checkout of a seated job when it has its own worktree.
+    #[serde(skip)]
+    pub checkout: Option<PathBuf>,
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
     pub merge_started: Option<DateTime<Utc>>,
@@ -268,11 +274,11 @@ impl RoomView {
             profile,
             jobs: jobs
                 .into_iter()
-                .map(|job| records.view_job(job, &names, options))
+                .map(|job| records.view_job(room, job, &names, options))
                 .collect(),
             unread: unread
                 .into_iter()
-                .map(|job| records.view_job(job, &names, options))
+                .map(|job| records.view_job(room, job, &names, options))
                 .collect(),
             merge_queue,
             quotas,
@@ -304,7 +310,7 @@ pub fn unread_jobs(room: &Room, options: &Options) -> Result<Vec<JobView>> {
     let names = Names::load();
     Ok(unread
         .into_iter()
-        .map(|job| records.view_job(job, &names, options))
+        .map(|job| records.view_job(room, job, &names, options))
         .collect())
 }
 
@@ -492,6 +498,8 @@ mod tests {
         assert_eq!(view.leader.as_ref().unwrap().account, "primary");
         assert_eq!(job("active").progress.as_deref(), Some("Working on it"));
         assert_eq!(job("active").task, "Do the work");
+        assert_eq!(job("active").full_task, "Do the work\nMore detail");
+        assert!(job("active").checkout.is_none());
         assert_eq!(job("active").account.as_deref(), Some("primary"));
         assert_eq!(job("queued").status, Status::Queued);
         assert_eq!(job("testing").elapsed(now), 300);
@@ -527,10 +535,12 @@ mod tests {
                 "parked": [{"id": "parked", "reason": "dirty checkout"}],
             })
         );
-        assert_eq!(
-            serde_json::to_value(&view)?["profile"]["Ok"]["name"],
-            "fixture"
-        );
+        let serialized = serde_json::to_value(&view)?;
+        assert_eq!(serialized["profile"]["Ok"]["name"], "fixture");
+        for job in serialized["jobs"].as_array().unwrap() {
+            assert!(job.get("full_task").is_none());
+            assert!(job.get("checkout").is_none());
+        }
 
         let dead_path = jobs_dir.join("dead.json");
         let read_dead = || -> Result<Value> { Ok(serde_json::from_slice(&fs::read(&dead_path)?)?) };
