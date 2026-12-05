@@ -24,14 +24,14 @@ use crate::{
 const MAX_ENTRY_BYTES: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize, Default, PartialEq, Debug)]
-struct Entry {
-    room: PathBuf,
-    updated: Option<DateTime<Utc>>,
+pub(crate) struct Entry {
+    pub(crate) room: PathBuf,
+    pub(crate) updated: Option<DateTime<Utc>>,
     #[serde(default)]
-    jobs: BTreeMap<String, Process>,
+    pub(crate) jobs: BTreeMap<String, Process>,
     /// Agent of each job that is running (seated), for the user-wide chair caps.
     #[serde(default)]
-    seated: BTreeMap<String, String>,
+    pub(crate) seated: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,7 +42,7 @@ pub(crate) struct Process {
 
 impl Process {
     /// Alive as a runner of job `id` in `room`, which also covers a pid this process cannot see.
-    fn alive(self, room: &Path, id: &str) -> bool {
+    pub(crate) fn alive(self, room: &Path, id: &str) -> bool {
         self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, self.birth)
     }
 }
@@ -92,7 +92,7 @@ impl<'a> Event<'a> {
     }
 }
 
-fn directory() -> Result<PathBuf> {
+pub(crate) fn directory() -> Result<PathBuf> {
     Ok(state::base_path()?.join("rooms"))
 }
 
@@ -105,6 +105,16 @@ fn read_entry(path: &Path) -> Option<Entry> {
     let mut bytes = Vec::new();
     file.take(MAX_ENTRY_BYTES).read_to_end(&mut bytes).ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+pub(crate) fn entries(dir: &Path) -> impl Iterator<Item = Entry> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| read_entry(&path))
 }
 
 /// Records job events of `room`. Reads the entry and writes it only when something changed.
@@ -160,12 +170,7 @@ pub(crate) fn seated_elsewhere(own: &Path, agent: &str) -> usize {
 
 fn seated_in(dir: &Path, own: &Path, agent: &str) -> usize {
     let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|file| read_entry(&file.path()))
+    entries(dir)
         .filter(|entry| entry.room != own)
         .map(|entry| {
             entry
@@ -243,12 +248,7 @@ fn other_rooms_in(
     recent: impl Fn(&Path) -> TimeDelta,
 ) -> Vec<PathBuf> {
     let own = own.canonicalize().unwrap_or_else(|_| own.to_owned());
-    let mut rooms = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|file| file.path().extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|file| read_entry(&file.path()))
+    let mut rooms = entries(dir)
         .filter(|entry| {
             entry.room.is_absolute()
                 && entry.room != own
@@ -493,6 +493,79 @@ mod tests {
         );
         record(&chat, &[seated], now())?;
         assert_eq!(read_entry(&path).unwrap().seated["abcde"], "codex");
+        Ok(())
+    }
+
+    #[test]
+    fn index_keeps_old_and_missing_rooms_and_counts_live_chairs() -> Result<()> {
+        use crate::{
+            room::Room,
+            view::{RoomEntry, RoomsIndex},
+        };
+
+        let root = tempfile::tempdir()?;
+        let registry = root.path().join("rooms");
+        assert!(RoomsIndex::read_in(&registry)?.rooms.is_empty());
+        assert!(!registry.exists());
+        fs::create_dir(&registry)?;
+        let missing = root.path().join("removed");
+        let room = room(root.path(), "active")?;
+        Room::init_with_workspace(&room, room.parent())?;
+        let old = now() - TimeDelta::days(60);
+        let dead = Process {
+            pid: u32::MAX - 1,
+            birth: None,
+        };
+        let mut stored = Entry {
+            room: room.clone(),
+            updated: Some(old),
+            ..Entry::default()
+        };
+        for (id, status, process, seated) in [
+            ("active", "running", me(), true),
+            ("queued", "queued", me(), false),
+            ("dead", "running", dead, true),
+            ("moved", "queued", me(), true),
+        ] {
+            stored.jobs.insert(id.into(), process);
+            if seated {
+                stored.seated.insert(id.into(), "codex".into());
+            }
+            fs::write(
+                room.join("jobs").join(format!("{id}.json")),
+                job_record(id, "codex", status, process).to_string(),
+            )?;
+        }
+        let gone = Entry {
+            room: missing.clone(),
+            updated: Some(now()),
+            ..Entry::default()
+        };
+        fs::write(entry_path(&registry, &missing), serde_json::to_vec(&gone)?)?;
+        fs::write(entry_path(&registry, &room), serde_json::to_vec(&stored)?)?;
+        fs::write(registry.join("broken.json"), "{")?;
+        assert_eq!(
+            RoomsIndex::read_in(&registry)?.rooms,
+            [
+                RoomEntry {
+                    room,
+                    exists: true,
+                    project: Some("active".into()),
+                    last_event: Some(old),
+                    live_jobs: 3,
+                    chairs_busy: 1,
+                },
+                RoomEntry {
+                    room: missing,
+                    exists: false,
+                    project: None,
+                    last_event: Some(now()),
+                    live_jobs: 0,
+                    chairs_busy: 0,
+                },
+            ]
+        );
+        assert_eq!(fs::read_dir(registry)?.count(), 3);
         Ok(())
     }
 
