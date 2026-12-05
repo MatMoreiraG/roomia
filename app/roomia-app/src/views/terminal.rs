@@ -10,6 +10,7 @@ use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
     SharedString, Styled, Subscription, Window, div, prelude::*, px,
 };
+use roomia_core::leaders::{LastSession, TakeOver};
 use roomia_term::{
     Exit,
     element::{CellMetrics, TerminalConfig, TerminalEvent, TerminalView, terminal_font},
@@ -201,6 +202,62 @@ impl RoomiaApp {
         cx.notify();
     }
 
+    fn resume_last(&mut self, saved: LastSession, window: &mut Window, cx: &mut Context<Self>) {
+        let roomia = match &self.roomia {
+            Ok(roomia) => roomia.clone(),
+            Err(error) => {
+                self.start_error = Some((saved.room, error.clone()));
+                cx.notify();
+                return;
+            }
+        };
+        let room = saved.room.clone();
+        let program = saved.program.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let launch = cx
+                .background_executor()
+                .spawn(async move { Launch::resume_last(roomia, &saved) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.shell.selected() != Some(room.as_path())
+                    || this.leader_state(&room) == Some(true)
+                    || this.closing != Closing::Open
+                {
+                    return;
+                }
+                match launch {
+                    Ok(launch) => this.launch(launch, program, window, cx),
+                    Err(error) => {
+                        this.start_error = Some((room, format!("{error:#}")));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn resume_last_button(&self, saved: &LastSession, cx: &mut Context<Self>) -> AnyElement {
+        let action = match saved.resume_choice() {
+            TakeOver::Picker => "Resume last session (opens session list)",
+            _ => "Resume last session",
+        };
+        let last_used = saved
+            .last_used
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M");
+        let label = format!(
+            "{action} · {} · {} · {last_used}",
+            saved.account, saved.program
+        );
+        let saved = saved.clone();
+        button(&self.theme, "resume-last", label, true)
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.resume_last(saved.clone(), window, cx)),
+            )
+            .into_any_element()
+    }
+
     /// Drop an exited leader's pane, so the room shows its Start control again.
     pub(super) fn close_leader(&mut self, room: &Path, cx: &mut Context<Self>) {
         if self.leaders.get(room).is_some_and(|pane| !pane.live()) {
@@ -269,7 +326,12 @@ impl RoomiaApp {
     }
 
     /// The pane body for a room with a terminal: the terminal, and an exit bar once it ended.
-    pub(super) fn terminal_body(&self, room: &Path, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn terminal_body(
+        &self,
+        room: &Path,
+        last_session: Option<&LastSession>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let pane = self.leaders.get(room)?;
         let theme = &self.theme;
         let c = &theme.colors;
@@ -285,6 +347,7 @@ impl RoomiaApp {
             div()
                 .flex_none()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(s.pad_small))
                 .px(px(s.pad))
@@ -310,10 +373,19 @@ impl RoomiaApp {
                             el.child(div().text_color(hsla(c.bad)).child(error))
                         }),
                 )
+                .when_some(last_session, |el, saved| {
+                    el.child(self.resume_last_button(saved, cx))
+                })
                 .child(
-                    button(theme, "leader-restart", "Start again", true).on_click(cx.listener(
-                        move |this, _, window, cx| this.restart_leader(&restart_room, window, cx),
-                    )),
+                    button(
+                        theme,
+                        "leader-restart",
+                        "Start again",
+                        last_session.is_none(),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.restart_leader(&restart_room, window, cx)
+                    })),
                 )
                 .child(button(theme, "leader-close", "Close", false).on_click(
                     cx.listener(move |this, _, _, cx| this.close_leader(&close_room, cx)),
@@ -385,7 +457,11 @@ impl RoomiaApp {
             )),
         };
         let choices = &details.lead_choices;
+        let resume = details.last_session.as_ref();
         if choices.is_empty() {
+            if let Some(saved) = resume {
+                body = body.child(div().child(self.resume_last_button(saved, cx)));
+            }
             body = body.child(
                 "No account that roomia lead can start was found: no supported CLI is \
                  installed and no account of one is registered.",
@@ -401,7 +477,7 @@ impl RoomiaApp {
             .display();
             body = body
                 .child(format!(
-                    "No leader runs in this window for this room. Start runs this in {}:",
+                    "No leader runs in this window for this room. Only sessions started by roomia are remembered. Start runs this in {}:",
                     self.short(&details.workspace)
                 ))
                 .child(
@@ -414,30 +490,37 @@ impl RoomiaApp {
                         .whitespace_nowrap()
                         .child(example),
                 )
-                .child(div().flex().flex_wrap().gap(px(s.pad_small)).children(
-                    choices.iter().enumerate().map(|(ix, choice)| {
-                        let details = details.clone();
-                        let choice = choice.clone();
-                        let label: SharedString = if choice.configured {
-                            format!("Start {} (room's leader)", choice.account)
-                        } else {
-                            format!("Start {}", choice.account)
-                        }
-                        .into();
-                        button(
-                            &theme,
-                            gpui::ElementId::NamedInteger("start".into(), ix as u64),
-                            label,
-                            choice.configured,
-                        )
-                        .child(tint_dot(&theme, theme.tint(&choice.program), true))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.start_leader(&details, &choice, window, cx)
-                            },
-                        ))
-                    }),
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(s.pad_small))
+                        .when_some(resume, |row, saved| {
+                            row.child(self.resume_last_button(saved, cx))
+                        })
+                        .children(choices.iter().enumerate().map(|(ix, choice)| {
+                            let details = details.clone();
+                            let choice = choice.clone();
+                            let label: SharedString = if choice.configured {
+                                format!("Start {} (room's leader)", choice.account)
+                            } else {
+                                format!("Start {}", choice.account)
+                            }
+                            .into();
+                            button(
+                                &theme,
+                                gpui::ElementId::NamedInteger("start".into(), ix as u64),
+                                label,
+                                choice.configured && resume.is_none(),
+                            )
+                            .child(tint_dot(&theme, theme.tint(&choice.program), true))
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.start_leader(&details, &choice, window, cx)
+                                },
+                            ))
+                        })),
+                )
                 .child(
                     div()
                         .text_size(px(s.text_small))

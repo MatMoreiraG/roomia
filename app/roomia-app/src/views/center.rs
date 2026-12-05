@@ -274,7 +274,17 @@ impl RoomiaApp {
                     .child(folder),
             );
 
-        let body: AnyElement = match (self.terminal_body(selected, cx), details) {
+        let mut last_session = None;
+        let mut show_terminal = true;
+        if let Some(Details::Ready(details)) = details {
+            last_session = details.last_session.as_ref();
+            show_terminal =
+                self.leader_state(selected) == Some(true) || details.existing.is_empty();
+        }
+        let terminal_body = show_terminal
+            .then(|| self.terminal_body(selected, last_session, cx))
+            .flatten();
+        let body: AnyElement = match (terminal_body, details) {
             (Some(terminal), _) => terminal,
             (None, None | Some(Details::Loading)) => note(&theme, "Reading the room...")
                 .px(px(s.pad))

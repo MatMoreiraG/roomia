@@ -506,6 +506,9 @@ while [ $i -lt 200 ]; do
     /bin/sleep 0.05
     i=$((i + 1))
 done
+for f in "$XDG_STATE_HOME"/roomia/leaders/last/*/*.json; do
+    if [ -e "$f" ]; then /bin/cp "$f" "$HOME/last-while-running.json"; break; fi
+done
 if [ "$MODE" = term ]; then
     trap 'echo passed-on > "$HOME/term"; exit 7' TERM
     kill -TERM "$PPID"
@@ -575,6 +578,13 @@ fn lead_records_the_running_leader_and_removes_the_record_when_it_exits() -> Res
     assert!(record["birth"].as_u64().is_some());
     assert_eq!(record["workspace"], fixture.home().display().to_string());
     assert!(fixture.leader_records().is_empty(), "record left behind");
+    let saved_while_running: Value = serde_json::from_str(&fs::read_to_string(
+        fixture.home().join("last-while-running.json"),
+    )?)?;
+    assert_eq!(saved_while_running["session"], session.as_str());
+    let saved = roomia_core::leaders::last_session(&leaders, fixture.room.path()).unwrap();
+    assert_eq!(saved.session.as_deref(), Some(session.as_str()));
+    assert_eq!(saved.workspace, fixture.home());
     Ok(())
 }
 
