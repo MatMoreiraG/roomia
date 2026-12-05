@@ -63,6 +63,10 @@ pub struct RoomView {
     pub chairs: Chairs,
     pub profile: Option<Result<ProfileView, String>>,
     pub jobs: Vec<JobView>,
+    /// The most recently finished job of each chair number (by finish time), for readers that
+    /// keep a result in its chair until another job takes it. Not part of the JSON output.
+    #[serde(skip)]
+    pub chair_results: Vec<JobView>,
     pub unread: Vec<JobView>,
     pub merge_queue: Result<MergeQueueView, String>,
     pub quotas: Vec<AccountQuota>,
@@ -252,14 +256,19 @@ impl RoomView {
             .collect();
 
         let records = Jobs::new(room);
-        let (jobs, unread, parked) = match mode {
+        let (jobs, unread, chair_results, parked) = match mode {
             Mode::ReadOnly => {
                 let snapshot = records.snapshot(now)?;
-                (snapshot.visible, snapshot.unread, Some(snapshot.parked))
+                (
+                    snapshot.visible,
+                    snapshot.unread,
+                    snapshot.chair_results,
+                    Some(snapshot.parked),
+                )
             }
             Mode::Refresh => {
-                let (jobs, unread) = records.refresh_snapshot()?;
-                (jobs, unread, None)
+                let (jobs, unread, chair_results) = records.refresh_snapshot()?;
+                (jobs, unread, chair_results, None)
             }
         };
         let (local, worker) = runtime(room, &agents, mode);
@@ -298,6 +307,10 @@ impl RoomView {
             chairs: Chairs { total: seats, busy },
             profile,
             jobs: jobs
+                .into_iter()
+                .map(|job| records.view_job(room, job, &names, options))
+                .collect(),
+            chair_results: chair_results
                 .into_iter()
                 .map(|job| records.view_job(room, job, &names, options))
                 .collect(),
@@ -596,6 +609,7 @@ mod tests {
         );
         let serialized = serde_json::to_value(&view)?;
         assert_eq!(serialized["profile"]["Ok"]["name"], "fixture");
+        assert!(serialized.get("chair_results").is_none());
         for job in serialized["jobs"].as_array().unwrap() {
             assert!(job.get("full_task").is_none());
             assert!(job.get("checkout").is_none());
@@ -735,6 +749,56 @@ mod tests {
             files
         };
         assert_eq!(sorted(after), sorted(before));
+        Ok(())
+    }
+
+    #[test]
+    fn chair_results_keep_the_latest_finish_of_each_chair() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs_dir = room_path.join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        fs::write(room_path.join("sessions.json"), "{}")?;
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )?;
+        let room = Room::open(&room_path)?;
+        let now = Utc::now();
+        let at = |minutes| now - TimeDelta::minutes(minutes);
+        let record = |id: &str, status: &str, chair: Option<usize>, started, finished| {
+            json!({
+                "id": id, "status": status, "chair": chair, "agent": "codex", "task": id,
+                "started": started, "finished": finished, "pid": 0, "seen_at": at(1),
+            })
+        };
+        let records = [
+            // Started later but finished first: finish time decides.
+            record("early-finish", "done", Some(1), at(40), Some(at(30))),
+            record("late-finish", "failed", Some(1), at(50), Some(at(20))),
+            record("other", "timeout", Some(2), at(30), Some(at(25))),
+            record("loose", "done", None, at(10), Some(at(5))),
+        ];
+        for record in &records {
+            fs::write(
+                jobs_dir.join(format!("{}.json", record["id"].as_str().unwrap())),
+                serde_json::to_vec(record)?,
+            )?;
+        }
+        let records = Jobs::new(&room);
+        let names = Names::load();
+        let results: Vec<_> = records
+            .snapshot(now)?
+            .chair_results
+            .into_iter()
+            .map(|job| records.view_job(&room, job, &names, &history_options(now)))
+            .map(|job| (job.chair, job.id))
+            .collect();
+        assert_eq!(
+            results,
+            [(Some(1), "late-finish".into()), (Some(2), "other".into())]
+        );
         Ok(())
     }
 }

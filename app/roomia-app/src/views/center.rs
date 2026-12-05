@@ -17,9 +17,9 @@ use super::{
 use crate::{
     state::{
         Details,
-        jobs::state_colors,
+        jobs::{duration, state_colors},
         leader_status::{LeaderStatus, Level, Usage},
-        room::{Chair, JobLine, Leader, RoomDetails, chair_job_text, clock},
+        room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
 };
@@ -517,7 +517,7 @@ impl RoomiaApp {
                 if details.unread > 0 {
                     meta.push_str(&format!(" · {} unread", details.unread));
                 }
-                let row_height = if details.chairs_busy > 0 {
+                let row_height = if details.chairs.iter().any(|chair| chair.job.is_some()) {
                     s.busy_chair_height()
                 } else {
                     s.free_chair_height()
@@ -618,12 +618,16 @@ impl RoomiaApp {
                 );
         };
         let (fg, _) = state_colors(theme, job.state);
-        let over = job
-            .estimate_minutes
-            .is_some_and(|minutes| job.elapsed_seconds as f64 > minutes * 60.0);
+        // A finished job stays until another job takes the chair: its result and final
+        // duration replace the clock, and nothing on the tile moves.
+        let finished = matches!(job.state, JobState::Finished(_));
+        let over = !finished
+            && job
+                .estimate_minutes
+                .is_some_and(|minutes| job.elapsed_seconds as f64 > minutes * 60.0);
         let progress = job
             .estimate_minutes
-            .filter(|minutes| *minutes > 0.0)
+            .filter(|minutes| !finished && *minutes > 0.0)
             .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
         let mut detail = job
             .model
@@ -666,7 +670,7 @@ impl RoomiaApp {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(format!("#{} {}", chair.number, job.agent)),
+                                    .child(job.agent.clone()),
                             )
                             .child(
                                 div()
@@ -674,13 +678,25 @@ impl RoomiaApp {
                                     .flex()
                                     .gap(px(s.small))
                                     .text_size(px(s.text_small))
+                                    .items_center()
                                     .text_color(hsla(if over { c.warn } else { fg }))
+                                    .when(finished, |el| {
+                                        el.child(
+                                            div()
+                                                .size(px(s.tint_dot))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(hsla(fg)),
+                                        )
+                                    })
                                     .child(job.state.label())
-                                    .child(
-                                        div()
-                                            .font(self.fonts.mono.clone())
-                                            .child(clock(job.elapsed_seconds)),
-                                    ),
+                                    .child(div().font(self.fonts.mono.clone()).child(
+                                        if finished {
+                                            duration(job.elapsed_seconds)
+                                        } else {
+                                            clock(job.elapsed_seconds)
+                                        },
+                                    )),
                             ),
                     )
                     .child(
@@ -711,7 +727,10 @@ impl RoomiaApp {
                                     self.fonts.ui.clone(),
                                     s.chair_tooltip_width,
                                 ))
-                                .child(marquee::line(job_text.into(), theme, frame_requested)),
+                                .when(finished, |el| el.text_ellipsis().child(job_text.clone()))
+                                .when(!finished, |el| {
+                                    el.child(marquee::line(job_text.into(), theme, frame_requested))
+                                }),
                         ),
                     ),
             )

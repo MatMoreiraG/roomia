@@ -1,0 +1,231 @@
+//! Closing the app while jobs run: which rooms to ask about and which jobs a "Cancel jobs and
+//! close" cancels. The decision is pure; `cancel_all` is the blocking part the views run on a
+//! background thread.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use roomia_core::view::RoomEntry;
+
+use super::{
+    job_read,
+    jobs::{JobRow, cancellable},
+    room::{JobState, RoomDetails},
+};
+
+/// How long "Cancel jobs and close" waits for the jobs to stop before closing anyway.
+pub const CANCEL_WAIT: Duration = Duration::from_secs(10);
+/// How often the histories are read again while waiting.
+const POLL_EVERY: Duration = Duration::from_millis(300);
+
+/// Rooms with running, waiting or queued jobs, from the state the app already reads: the
+/// registry's live job count of every room whose folder exists, and the selected room's last
+/// read. An empty list means the window closes as before, without asking.
+pub fn rooms_with_jobs(
+    entries: &[RoomEntry],
+    selected: Option<(&Path, &RoomDetails)>,
+) -> Vec<PathBuf> {
+    let mut rooms: BTreeSet<PathBuf> = entries
+        .iter()
+        .filter(|entry| entry.exists && entry.live_jobs > 0)
+        .map(|entry| entry.room.clone())
+        .collect();
+    if let Some((room, details)) = selected
+        && details.jobs.iter().any(|job| {
+            matches!(
+                job.state,
+                JobState::Working | JobState::Waiting | JobState::Queued
+            )
+        })
+    {
+        rooms.insert(room.to_owned());
+    }
+    rooms.into_iter().collect()
+}
+
+/// The jobs to cancel, as (room, id): every running, waiting or queued job in the histories.
+pub fn to_cancel(histories: &[(PathBuf, Vec<JobRow>)]) -> Vec<(PathBuf, String)> {
+    histories
+        .iter()
+        .flat_map(|(room, rows)| {
+            rows.iter()
+                .filter(|row| cancellable(row.status))
+                .map(move |row| (room.clone(), row.id.clone()))
+        })
+        .collect()
+}
+
+fn histories(rooms: &[PathBuf]) -> Vec<(PathBuf, Vec<JobRow>)> {
+    rooms
+        .iter()
+        .filter_map(|room| Some((room.clone(), job_read::history(room).ok()?)))
+        .collect()
+}
+
+/// Cancels every running, waiting or queued job of `rooms` with `roomia job cancel` (each in its
+/// own thread, as the Jobs panel does), then waits until none is left or `wait` runs out.
+/// Returns what went wrong; the caller closes either way.
+pub fn cancel_all(
+    roomia: Result<PathBuf, String>,
+    rooms: &[PathBuf],
+    wait: Duration,
+) -> Vec<String> {
+    let deadline = Instant::now() + wait;
+    let jobs = to_cancel(&histories(rooms));
+    let (sender, receiver) = mpsc::channel();
+    for (room, id) in &jobs {
+        let (sender, roomia, room, id) = (sender.clone(), roomia.clone(), room.clone(), id.clone());
+        thread::spawn(move || {
+            let result = job_read::cancel(roomia, &room, &id);
+            let _ = sender.send(result.map_err(|error| format!("{id}: {error}")));
+        });
+    }
+    drop(sender);
+    let mut problems = Vec::new();
+    for _ in &jobs {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left) {
+            Ok(Ok(())) => {}
+            Ok(Err(problem)) => problems.push(problem),
+            Err(_) => {
+                problems.push("some cancel commands did not finish in time".into());
+                return problems;
+            }
+        }
+    }
+    loop {
+        let left = to_cancel(&histories(rooms));
+        if left.is_empty() {
+            return problems;
+        }
+        if Instant::now() >= deadline {
+            let ids: Vec<_> = left.into_iter().map(|(_, id)| id).collect();
+            problems.push(format!("still running at close: {}", ids.join(", ")));
+            return problems;
+        }
+        thread::sleep(POLL_EVERY.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use roomia_core::{jobs::Status, view::JobView};
+
+    use super::*;
+    use crate::state::room::Leader;
+
+    fn entry(room: &str, exists: bool, live_jobs: usize) -> RoomEntry {
+        RoomEntry {
+            room: room.into(),
+            exists,
+            temporary: false,
+            project: None,
+            last_event: None,
+            live_jobs,
+            chairs_busy: 0,
+            leaders: Vec::new(),
+        }
+    }
+
+    fn job(id: &str, status: Status) -> JobView {
+        JobView {
+            id: id.into(),
+            chair: None,
+            label: String::new(),
+            agent: "codex".into(),
+            account: None,
+            model: None,
+            effort: None,
+            role: None,
+            status,
+            waiting_on: None,
+            task: id.into(),
+            full_task: id.into(),
+            checkout: None,
+            started: Utc::now(),
+            finished: None,
+            merge_started: None,
+            estimate_minutes: None,
+            handoff: false,
+            unread: false,
+            stale: false,
+            progress: None,
+            error: None,
+            quota_attempts: Vec::new(),
+        }
+    }
+
+    fn details(jobs: &[JobView]) -> RoomDetails {
+        RoomDetails::new(
+            "/r/sel".into(),
+            "sel".into(),
+            "/r".into(),
+            true,
+            None,
+            Leader::None,
+            2,
+            jobs,
+            &[],
+            Utc::now(),
+        )
+    }
+
+    #[test]
+    fn asks_only_when_a_known_room_has_live_jobs() {
+        let entries = [
+            entry("/r/a", true, 2),
+            entry("/r/idle", true, 0),
+            entry("/r/gone", false, 3),
+        ];
+        assert_eq!(rooms_with_jobs(&entries, None), [PathBuf::from("/r/a")]);
+        assert!(rooms_with_jobs(&entries[1..], None).is_empty());
+
+        // The selected room's last read counts too, even before the registry catches up.
+        let room = Path::new("/r/sel");
+        let queued = details(&[job("q", Status::Queued)]);
+        assert_eq!(
+            rooms_with_jobs(&entries[1..], Some((room, &queued))),
+            [PathBuf::from("/r/sel")]
+        );
+        // Merging and finished jobs do not hold the close back.
+        let merging = details(&[job("m", Status::Merging), job("d", Status::Done)]);
+        assert!(rooms_with_jobs(&entries[1..], Some((room, &merging))).is_empty());
+        // No duplicates when both sources name the same room.
+        let both = [entry("/r/sel", true, 1)];
+        assert_eq!(rooms_with_jobs(&both, Some((room, &queued))).len(), 1);
+    }
+
+    #[test]
+    fn cancels_running_waiting_and_queued_jobs_of_every_room() {
+        let row = |id: &str, status| JobRow::from_view(&job(id, status));
+        let histories = [
+            (
+                PathBuf::from("/r/a"),
+                vec![
+                    row("run", Status::Running),
+                    row("done", Status::Done),
+                    row("wait", Status::Waiting),
+                ],
+            ),
+            (
+                PathBuf::from("/r/b"),
+                vec![row("queue", Status::Queued), row("merge", Status::Merging)],
+            ),
+        ];
+        assert_eq!(
+            to_cancel(&histories),
+            [
+                (PathBuf::from("/r/a"), "run".to_owned()),
+                (PathBuf::from("/r/a"), "wait".to_owned()),
+                (PathBuf::from("/r/b"), "queue".to_owned()),
+            ]
+        );
+        assert!(to_cancel(&[]).is_empty());
+    }
+}

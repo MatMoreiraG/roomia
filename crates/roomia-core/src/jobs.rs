@@ -615,6 +615,7 @@ pub struct JobWait {
 pub(crate) struct JobSnapshot {
     pub visible: Vec<Job>,
     pub unread: Vec<Job>,
+    pub chair_results: Vec<Job>,
     pub parked: Vec<crate::merge_queue::ParkedMerge>,
 }
 
@@ -2082,10 +2083,11 @@ impl Jobs {
         for job in &mut jobs {
             project(job, &self.0, now);
         }
-        let (visible, unread) = Self::snapshot_lists(jobs, now);
+        let (visible, unread, chair_results) = Self::snapshot_lists(jobs, now);
         Ok(JobSnapshot {
             visible,
             unread,
+            chair_results,
             parked,
         })
     }
@@ -2107,17 +2109,33 @@ impl Jobs {
         Ok(job)
     }
 
-    pub(crate) fn refresh_snapshot(&self) -> Result<(Vec<Job>, Vec<Job>)> {
+    pub(crate) fn refresh_snapshot(&self) -> Result<(Vec<Job>, Vec<Job>, Vec<Job>)> {
         let _lock = self.lock()?;
         // Live reconciliation stamps each finish as it is found, as the job overview does.
         // A shared timestamp would tie simultaneous stale jobs and change result order.
         Ok(Self::snapshot_lists(self.refreshed()?, Utc::now()))
     }
 
-    fn snapshot_lists(jobs: Vec<Job>, now: DateTime<Utc>) -> (Vec<Job>, Vec<Job>) {
+    fn snapshot_lists(jobs: Vec<Job>, now: DateTime<Utc>) -> (Vec<Job>, Vec<Job>, Vec<Job>) {
         // An unread job can outlive its chair assignment.
         let unread = Self::unread_jobs(&jobs, now).into_iter().cloned().collect();
-        (Self::visible(jobs), unread)
+        let chair_results = Self::chair_results(&jobs);
+        (Self::visible(jobs), unread, chair_results)
+    }
+
+    /// The most recently finished job of each chair number, by finish time, from the chair the
+    /// record names. Reading or dismissing a result does not change it; a later job does.
+    fn chair_results(jobs: &[Job]) -> Vec<Job> {
+        let mut latest: BTreeMap<usize, &Job> = BTreeMap::new();
+        let key = |job: &Job| (job.finished.unwrap_or(job.started), job.id.clone());
+        for job in jobs.iter().filter(|job| !job.status.pending()) {
+            let Some(chair) = job.chair else { continue };
+            let entry = latest.entry(chair).or_insert(job);
+            if key(job) > key(entry) {
+                *entry = job;
+            }
+        }
+        latest.into_values().cloned().collect()
     }
 
     pub(crate) fn view_job(
@@ -3653,7 +3671,7 @@ mod tests {
             job.background = Some(true);
             fs::write(jobs.path(id, "json")?, serde_json::to_vec(&job)?)?;
         }
-        let (visible, unread) = jobs.refresh_snapshot()?;
+        let (visible, unread, _) = jobs.refresh_snapshot()?;
         assert_eq!(visible.len(), 2);
         assert!(visible[0].finished > visible[1].finished);
         assert_eq!(visible[0].id, unread[0].id);

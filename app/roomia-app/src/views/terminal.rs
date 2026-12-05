@@ -62,6 +62,10 @@ pub enum Closing {
     Asking,
     /// The user confirmed; the leaders are being ended.
     Ending,
+    /// The window was asked to close while jobs run; the user chooses what happens to them.
+    AskingJobs,
+    /// "Cancel jobs and close": the jobs are being cancelled.
+    CancellingJobs,
 }
 
 /// The terminal's palette from the theme.
@@ -287,17 +291,22 @@ impl RoomiaApp {
         }
     }
 
-    /// The window asks whether it may close. With running leaders, ask the user first.
-    pub fn should_close(&mut self, cx: &mut Context<Self>) -> bool {
-        match self.closing {
-            Closing::Ending => false,
-            _ if self.live_count() == 0 => true,
-            _ => {
-                self.closing = Closing::Asking;
-                cx.notify();
-                false
-            }
+    /// The window asks whether it may close. With running jobs, ask what happens to them (they
+    /// win over the leader question, which their dialog covers); with running leaders, ask too.
+    pub fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(
+            self.closing,
+            Closing::Ending | Closing::AskingJobs | Closing::CancellingJobs
+        ) || self.ask_about_jobs(window, cx)
+        {
+            return false;
         }
+        if self.live_count() == 0 {
+            return true;
+        }
+        self.closing = Closing::Asking;
+        cx.notify();
+        false
     }
 
     /// The user confirmed: end every leader's processes off the UI thread, then close.
@@ -562,8 +571,12 @@ impl RoomiaApp {
 
     /// The close confirmation, drawn over the window.
     pub(super) fn closing_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.closing == Closing::Open {
-            return None;
+        match self.closing {
+            Closing::Open => return None,
+            Closing::AskingJobs | Closing::CancellingJobs => return self.jobs_closing_overlay(cx),
+            // Nothing to show while the window goes away with no leader to end.
+            Closing::Ending if self.live_count() == 0 => return None,
+            _ => {}
         }
         let theme = &self.theme;
         let c = &theme.colors;

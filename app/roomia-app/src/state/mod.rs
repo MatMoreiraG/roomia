@@ -1,6 +1,7 @@
 //! App state with no GPUI types: the rooms list, the selection and the selected room's details.
 //! Reads go through `read`, which the views run on background threads.
 
+pub mod closing;
 pub mod existing;
 pub mod job_read;
 pub mod jobs;
@@ -56,6 +57,14 @@ impl Shell {
         match &self.entries {
             Some(Err(error)) => Some(error),
             _ => None,
+        }
+    }
+
+    /// The last registry read, empty when it failed or has not finished.
+    pub fn entries(&self) -> &[RoomEntry] {
+        match &self.entries {
+            Some(Ok(entries)) => entries,
+            _ => &[],
         }
     }
 
@@ -158,6 +167,7 @@ mod tests {
             None,
             Leader::None,
             0,
+            &[],
             &[],
             chrono::Utc::now(),
         )
