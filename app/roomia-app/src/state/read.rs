@@ -20,10 +20,10 @@ use super::{existing, leader, room::RoomDetails};
 /// Bytes read from the end of each running job's log for its last progress line.
 const PROGRESS_BYTES: usize = 2048;
 
-/// Every registry entry, with the time the read took.
-pub fn rooms() -> (Result<Vec<RoomEntry>, String>, Duration) {
+/// Read the rooms index and measure how long it took.
+pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Duration) {
     let start = Instant::now();
-    let rooms = RoomsIndex::read()
+    let rooms = RoomsIndex::read_with_temporary(include_temporary)
         .map(|index| index.rooms)
         .map_err(|error| format!("could not read the rooms registry: {error:#}"));
     (rooms, start.elapsed())
@@ -161,7 +161,7 @@ mod tests {
         // file still says running (the tree comparison below).
         assert!(details.jobs.is_empty());
         assert_eq!(details.chairs_busy, 0);
-        let (entries, _) = rooms();
+        let (entries, _) = rooms(false);
         assert!(entries.is_ok());
         assert_eq!((tree(dir.path()), tree(&home)), before);
     }

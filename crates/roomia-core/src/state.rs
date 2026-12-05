@@ -57,7 +57,46 @@ pub(crate) fn base() -> Result<PathBuf> {
 }
 
 pub(crate) fn base_path() -> Result<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(home) = test_state::home() {
+        return Ok(home.join("roomia"));
+    }
     Ok(root()?.join("roomia"))
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) mod test_state {
+    use std::{cell::RefCell, marker::PhantomData, path::PathBuf, rc::Rc};
+
+    thread_local! {
+        static HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Test-only override for in-process calls on the fixture's thread.
+    pub struct StateHome {
+        previous: Option<PathBuf>,
+        same_thread: PhantomData<Rc<()>>,
+    }
+
+    impl StateHome {
+        pub fn set(path: PathBuf) -> Self {
+            assert!(path.is_absolute());
+            Self {
+                previous: HOME.replace(Some(path)),
+                same_thread: PhantomData,
+            }
+        }
+    }
+
+    impl Drop for StateHome {
+        fn drop(&mut self) {
+            HOME.replace(self.previous.take());
+        }
+    }
+
+    pub(super) fn home() -> Option<PathBuf> {
+        HOME.with_borrow(Clone::clone)
+    }
 }
 
 pub(crate) fn external(path: &Path, room: &crate::room::Room) -> Result<()> {

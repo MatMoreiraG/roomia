@@ -14,7 +14,9 @@ use std::{
     time::Duration,
 };
 
-use roomia_core::leaders::{self, Activity, Ended, Grace, Liveness, Record, TakeOver};
+use roomia_core::leaders::{
+    self, Activity, Ended, Grace, LeftoverProcess, Liveness, Record, TakeOver,
+};
 
 /// How long the activity check watches the other leader before asking.
 pub const ACTIVITY_SAMPLE: Duration = Duration::from_millis(800);
@@ -113,28 +115,30 @@ pub fn activity(record: &Record) -> Activity {
     leaders::activity(record, ACTIVITY_SAMPLE)
 }
 
-/// End the other leader for "resume here and end the other". `Ok` only when it and everything
-/// carrying its run id are confirmed gone; otherwise the reason, and nothing may be resumed.
-pub fn end_for_resume(record: &Record, grace: Grace) -> Result<String, String> {
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resume {
+    Ready,
+    AskAbout(Vec<LeftoverProcess>),
+}
+
+/// End the other leader. Ask before resuming if any remaining processes need attention.
+pub fn end_for_resume(record: &Record, grace: Grace) -> Result<Resume, String> {
     match leaders::end(record, grace) {
-        Ok(Ended::Gone { signals }) if signals.is_empty() => {
-            Ok("the other leader had already exited".to_owned())
-        }
-        Ok(Ended::Gone { signals }) => Ok(format!(
-            "the other leader ended after {}",
-            signals.join(", ")
-        )),
-        Ok(Ended::LeftOver { pids, .. }) => Err(format!(
-            "the other leader exited, but processes it started still run ({}); nothing was \
-             resumed. Try again once they are gone.",
-            pids.iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+        Ok(Ended::Gone { .. }) => Ok(Resume::Ready),
+        Ok(Ended::LeftOver { processes, .. }) => Ok(Resume::AskAbout(processes)),
         Err(error) => Err(format!(
             "could not end the other leader: {error:#}. Nothing was resumed."
         )),
+    }
+}
+
+/// Retry after the leader's exit was confirmed. Only check the remaining processes.
+pub fn check_leftovers(record: &Record, wait: Duration) -> Resume {
+    let processes = leaders::wait_for_leftovers(&record.run, wait);
+    if processes.is_empty() {
+        Resume::Ready
+    } else {
+        Resume::AskAbout(processes)
     }
 }
 
@@ -271,7 +275,7 @@ mod tests {
         let reaper = thread::spawn(move || child.wait());
         let ended = end_for_resume(&other.record, Grace::default()).unwrap();
         reaper.join().unwrap().unwrap();
-        assert!(ended.contains("SIGHUP"), "{ended}");
+        assert_eq!(ended, Resume::Ready);
 
         let launch = Launch {
             roomia: fake_roomia(dir.path()),
@@ -298,15 +302,13 @@ mod tests {
         let _ = session.exit_status();
     }
 
-    /// When the other leader cannot be confirmed gone, nothing is resumed: here a helper it
-    /// started keeps its run id past the wait.
     #[test]
-    fn a_leader_not_confirmed_gone_blocks_the_resume() {
+    fn remaining_processes_require_confirmation() {
         let dir = tempfile::tempdir().unwrap();
         let run = leaders::new_run_id();
         let mut child = other_leader(
             &run,
-            "(trap '' HUP TERM; exec sleep 3) & : > READY; exec sleep 30",
+            "sleep 3 & : > READY; exec sleep 30",
             &dir.path().join("ready"),
         );
         let rec = record(dir.path(), dir.path(), child.id(), &run, "claude");
@@ -317,11 +319,25 @@ mod tests {
             kill: Duration::from_secs(1),
             children: Duration::from_millis(200),
         };
-        let error = end_for_resume(&rec, grace).unwrap_err();
+        let ended = end_for_resume(&rec, grace).unwrap();
         reaper.join().unwrap().unwrap();
-        assert!(error.contains("nothing was resumed"), "{error}");
+        let Resume::AskAbout(processes) = ended else {
+            panic!("expected a remaining process, got {ended:?}");
+        };
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].name, "sleep");
+        assert_ne!(processes[0].pid, rec.pid);
+        assert_eq!(leaders::liveness(&rec), Liveness::Gone);
+        assert_eq!(
+            check_leftovers(&rec, Duration::ZERO),
+            Resume::AskAbout(processes)
+        );
+        assert_eq!(check_leftovers(&rec, Duration::from_secs(5)), Resume::Ready);
+    }
 
-        // A record that is not verified (no start time) is never signalled.
+    #[test]
+    fn an_unverified_leader_blocks_resume() {
+        let dir = tempfile::tempdir().unwrap();
         let run = leaders::new_run_id();
         let mut child = other_leader(&run, ": > READY; exec sleep 30", &dir.path().join("ready2"));
         let unverified = Record {

@@ -352,28 +352,25 @@ impl Default for Grace {
 /// How [`end`] went.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ended {
-    /// The leader and every process carrying its run id are gone. `signals` lists what was sent.
+    /// The leader is gone and no remaining processes need attention.
     Gone { signals: Vec<&'static str> },
-    /// The leader is gone, but processes it started still carry its run id (not signalled,
-    /// since they are not the recorded leader).
+    /// The leader is gone. These processes still carry its run id and were left running.
     LeftOver {
         signals: Vec<&'static str>,
-        pids: Vec<u32>,
+        processes: Vec<LeftoverProcess>,
     },
 }
 
-impl Ended {
-    /// Whether nothing of the leader runs any more, so its session can be resumed elsewhere.
-    pub fn confirmed_gone(&self) -> bool {
-        matches!(self, Self::Gone { .. })
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftoverProcess {
+    pub pid: u32,
+    pub name: String,
 }
 
 /// End `record`'s leader: `SIGHUP`, then `SIGTERM`, then `SIGKILL`, each only after checking
 /// that the process is still the recorded leader (start time and run id), each sent through a
-/// process file descriptor opened before that check. Then wait for every process carrying the
-/// run id to exit. An error means the leader may still run: it was not verified, could not be
-/// signalled, or outlived `SIGKILL`.
+/// process file descriptor opened before that check. A successful result confirms the leader
+/// exited. Other processes carrying its run id get a grace period, except known clipboard helpers.
 pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
     let mut signals = Vec::new();
     for (signal, wait) in [
@@ -385,35 +382,34 @@ pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
             process::Sent::Gone => break,
             process::Sent::Sent => signals.push(signal.name()),
         }
-        if wait_until(wait, || liveness(record) == Liveness::Gone) {
+        if wait_until(wait, || {
+            process::exited(record.pid, record.birth).unwrap_or(false)
+        }) {
             break;
         }
     }
-    match liveness(record) {
-        Liveness::Gone => {}
-        Liveness::Running => anyhow::bail!(
-            "the leader (process {}) still runs after {}",
-            record.pid,
-            signals.join(", ")
-        ),
-        Liveness::Unverified(why) => anyhow::bail!(
-            "process {} can no longer be checked ({why}); it was not signalled again",
-            record.pid
-        ),
+    if !process::exited(record.pid, record.birth)? {
+        anyhow::bail!("the leader (process {}) has not exited", record.pid);
     }
-    let mut left = Vec::new();
-    wait_until(grace.children, || {
-        left = process::carrying(&record.run);
-        left.is_empty()
-    });
+    let left = wait_for_leftovers(&record.run, grace.children);
     Ok(if left.is_empty() {
         Ended::Gone { signals }
     } else {
         Ended::LeftOver {
             signals,
-            pids: left,
+            processes: left,
         }
     })
+}
+
+/// Wait for processes still carrying the run id after a leader exits. This only reads processes.
+pub fn wait_for_leftovers(run: &str, wait: Duration) -> Vec<LeftoverProcess> {
+    let mut left = Vec::new();
+    wait_until(wait, || {
+        left = process::carrying(run);
+        left.is_empty()
+    });
+    left
 }
 
 fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
@@ -441,7 +437,32 @@ mod process {
     use anyhow::{Result, bail};
     use nix::libc;
 
-    use super::Liveness;
+    use super::{LeftoverProcess, Liveness};
+
+    /// Check the process itself, even if it has since exec'd with a different environment.
+    pub(super) fn exited(pid: u32, birth: Option<u64>) -> Result<bool> {
+        let line = match fs::read(format!("/proc/{pid}/stat")) {
+            Ok(line) => line,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                return Ok(true);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let line = String::from_utf8_lossy(&line);
+        if let Some((_, fields)) = line.rsplit_once(')') {
+            let mut fields = fields.split_whitespace();
+            if matches!(fields.next(), Some("Z" | "X")) {
+                return Ok(true);
+            }
+            if let Some(current) = fields.nth(18).and_then(|field| field.parse::<u64>().ok()) {
+                return Ok(birth.is_some_and(|birth| birth != current));
+            }
+        }
+        bail!("could not check whether process {pid} exited")
+    }
 
     #[derive(Clone, Copy, Debug)]
     pub(super) enum Signal {
@@ -642,15 +663,33 @@ mod process {
         found
     }
 
-    /// Live processes whose environment carries the run id.
-    pub(super) fn carrying(run: &str) -> Vec<u32> {
+    /// Live processes carrying the run id, apart from known clipboard helpers.
+    pub(super) fn carrying(run: &str) -> Vec<LeftoverProcess> {
         let marker = marker(run);
-        all()
+        let mut processes: Vec<_> = all()
             .into_iter()
             .filter(|stat| !stat.zombie)
             .filter(|stat| matches!(environ_has(stat.pid, &marker), Ok(Some(true))))
-            .map(|stat| stat.pid)
-            .collect()
+            .filter_map(|stat| {
+                let pid = stat.pid;
+                let exe = fs::read_link(format!("/proc/{pid}/exe")).ok();
+                let name = exe.as_ref().and_then(|path| path.file_name());
+                if matches!(
+                    name.and_then(|name| name.to_str()),
+                    Some("wl-copy" | "xclip" | "xsel")
+                ) {
+                    return None;
+                }
+                let name = name
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .or_else(|| fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+                    .map(|name| name.chars().filter(|c| !c.is_control()).collect())
+                    .unwrap_or_else(|| "unknown process".into());
+                Some(LeftoverProcess { pid, name })
+            })
+            .collect();
+        processes.sort_by_key(|process| process.pid);
+        processes
     }
 }
 
@@ -658,7 +697,11 @@ mod process {
 mod process {
     use anyhow::{Result, bail};
 
-    use super::Liveness;
+    use super::{LeftoverProcess, Liveness};
+
+    pub(super) fn exited(_pid: u32, _birth: Option<u64>) -> Result<bool> {
+        bail!("checking whether the leader exited needs Linux")
+    }
 
     #[derive(Clone, Copy, Debug)]
     pub(super) enum Signal {
@@ -703,7 +746,7 @@ mod process {
         vec![pid]
     }
 
-    pub(super) fn carrying(_run: &str) -> Vec<u32> {
+    pub(super) fn carrying(_run: &str) -> Vec<LeftoverProcess> {
         Vec::new()
     }
 }
@@ -849,7 +892,11 @@ mod tests {
     fn a_record_is_running_only_with_its_start_time_and_run_id() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut child = sleeper(&run, "exec sleep 30");
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .env(RUN_VAR, &run)
+            .spawn()
+            .unwrap();
         let pid = child.id();
         let rec = record(dir.path(), pid, &run);
         let path = write(dir.path(), &rec).unwrap();
@@ -919,7 +966,6 @@ mod tests {
                 signals: vec!["SIGHUP", "SIGTERM"]
             }
         );
-        assert!(ended.confirmed_gone());
         assert_eq!(liveness(&rec), Liveness::Gone);
     }
 
@@ -927,14 +973,11 @@ mod tests {
     fn a_child_left_with_the_run_id_is_reported_not_signalled() {
         let run = new_run_id();
         let dir = tempfile::tempdir().unwrap();
-        // The helper outlives the leader and ignores the leader's signals.
+        // The helper can outlive the leader only if it is left alone.
         let ready = dir.path().join("ready");
         let mut child = sleeper(
             &run,
-            &format!(
-                "(trap '' HUP TERM; : > '{}'; exec sleep 4) & exec sleep 30",
-                ready.display()
-            ),
+            &format!("(: > '{}'; exec sleep 4) & exec sleep 30", ready.display()),
         );
         assert!(wait_until(Duration::from_secs(5), || ready.exists()));
         let rec = record(dir.path(), child.id(), &run);
@@ -950,18 +993,95 @@ mod tests {
         )
         .unwrap();
         reaper.join().unwrap().unwrap();
-        let Ended::LeftOver { signals, pids } = &ended else {
+        let Ended::LeftOver { signals, processes } = &ended else {
             panic!("expected a left-over helper, got {ended:?}");
         };
         assert_eq!(signals, &["SIGHUP"]);
-        assert_eq!(pids.len(), 1);
-        assert!(!ended.confirmed_gone());
+        assert_eq!(processes.len(), 1);
+        assert_eq!(processes[0].name, "sleep");
+        assert_eq!(liveness(&rec), Liveness::Gone);
         // It is still running: it was not signalled. It exits on its own.
-        assert!(process::carrying(&run).contains(&pids[0]));
+        assert_eq!(&process::carrying(&run), processes);
         assert!(wait_until(Duration::from_secs(5), || process::carrying(
             &run
         )
         .is_empty()));
+    }
+
+    #[test]
+    fn clipboard_helpers_can_outlive_a_verified_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_run_id();
+        let helper = dir.path().join("wl-copy");
+        fs::copy("/bin/sh", &helper).unwrap();
+        let mut clipboards = [None, Some("--primary")].map(|selection| {
+            let clipboard = Command::new(&helper)
+                .args(["-c", "read -r line", "wl-copy"])
+                .args(selection)
+                .env(RUN_VAR, &run)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            assert!(wait_started(
+                clipboard.id(),
+                birth(clipboard.id()),
+                &run,
+                Duration::from_secs(2)
+            ));
+            clipboard
+        });
+        let mut leader = sleeper(&run, "exec sleep 30");
+        let rec = record(dir.path(), leader.id(), &run);
+        let result = end(&rec, Grace::default());
+        if result.is_err() {
+            let _ = leader.kill();
+        }
+        leader.wait().unwrap();
+        for clipboard in &mut clipboards {
+            let running = clipboard.try_wait().unwrap().is_none();
+            drop(clipboard.stdin.take());
+            clipboard.wait().unwrap();
+            assert!(running);
+        }
+        assert_eq!(
+            result.unwrap(),
+            Ended::Gone {
+                signals: vec!["SIGHUP"]
+            }
+        );
+    }
+
+    #[test]
+    fn losing_the_run_marker_does_not_confirm_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_run_id();
+        let mut leader = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "read -r line; exec /usr/bin/env -u ROOMIA_LEADER_RUN /bin/sleep 30",
+            ])
+            .env(RUN_VAR, &run)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let rec = record(dir.path(), leader.id(), &run);
+        assert!(wait_started(
+            rec.pid,
+            rec.birth,
+            &run,
+            Duration::from_secs(2)
+        ));
+        use std::io::Write;
+        leader.stdin.take().unwrap().write_all(b"exec\n").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || liveness(&rec) == Liveness::Gone));
+        let result = end(&rec, Grace::default());
+        let running = leader.try_wait().unwrap().is_none();
+        if running {
+            leader.kill().unwrap();
+            leader.wait().unwrap();
+        }
+        assert!(running);
+        assert!(result.unwrap_err().to_string().contains("has not exited"));
     }
 
     #[test]
@@ -1021,17 +1141,21 @@ mod tests {
         let project = root.path().join("project");
         let room = project.join(".roomia");
         fs::create_dir_all(&project).unwrap();
-        crate::room::Room::init_with_workspace(&room, Some(&project)).unwrap();
-        let room = room.canonicalize().unwrap();
+        let fixture = crate::room::Room::init_with_workspace(&room, Some(&project)).unwrap();
+        let room = fixture.path().to_owned();
         let dir = root.path().join("leaders");
         let run = new_run_id();
         let mut child = sleeper(&run, "exec sleep 30");
         write(&dir, &record(&room, child.id(), &run)).unwrap();
         // A stale record of the same room is left out.
         write(&dir, &record(&room, u32::MAX - 1, &new_run_id())).unwrap();
-        let index = crate::view::RoomsIndex::read_in(&root.path().join("rooms"), &dir).unwrap();
+        let registry = root.path().join("rooms");
+        let index = crate::view::RoomsIndex::read_in(&registry, &dir).unwrap();
+        crate::registry::mark_temporary(&fixture).unwrap();
+        let hidden = crate::view::RoomsIndex::read_in(&registry, &dir).unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
+        assert!(hidden.rooms.is_empty());
         assert_eq!(index.rooms.len(), 1, "{index:?}");
         let entry = &index.rooms[0];
         assert_eq!(entry.room, room);

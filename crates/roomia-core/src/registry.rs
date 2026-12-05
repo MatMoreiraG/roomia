@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,8 @@ const MAX_ENTRY_BYTES: u64 = 64 * 1024;
 pub(crate) struct Entry {
     pub(crate) room: PathBuf,
     pub(crate) updated: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub(crate) temporary: bool,
     #[serde(default)]
     pub(crate) jobs: BTreeMap<String, Process>,
     /// Agent of each job that is running (seated), for the user-wide chair caps.
@@ -44,6 +46,12 @@ impl Process {
     /// Alive as a runner of job `id` in `room`, which also covers a pid this process cannot see.
     pub(crate) fn alive(self, room: &Path, id: &str) -> bool {
         self.pid != 0 && runner_alive(&room.join("jobs"), id, self.pid, self.birth)
+    }
+}
+
+impl Entry {
+    pub(crate) fn is_temporary(&self, dir: &Path) -> bool {
+        is_temporary(dir, &self.room) || (self.temporary && !self.room.is_dir())
     }
 }
 
@@ -100,6 +108,38 @@ fn entry_path(dir: &Path, room: &Path) -> PathBuf {
     dir.join(format!("{}.json", &state::path_digest(room)[..32]))
 }
 
+const TEMPORARY_MARKER: &str = ".temporary";
+
+pub(crate) fn is_temporary(dir: &Path, room: &Path) -> bool {
+    let worktrees = dir.with_file_name("worktrees");
+    let worktrees = worktrees.canonicalize().unwrap_or(worktrees);
+    room.starts_with(worktrees) || room.join(TEMPORARY_MARKER).is_file()
+}
+
+/// Mark a room as temporary so room listings hide it by default.
+pub fn mark_temporary(room: &crate::room::Room) -> Result<()> {
+    let dir = directory()?;
+    let room = room.path();
+    let marker = room.join(TEMPORARY_MARKER);
+    match fs::File::create_new(&marker) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && marker.is_file() => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("mark {} temporary", room.display()));
+        }
+    }
+    let path = entry_path(&dir, room);
+    if read_entry(&path).is_some_and(|entry| entry.room == room && !entry.temporary) {
+        state::edit_json(&path, |entry: &mut Entry| {
+            if entry.room == room {
+                entry.temporary = true;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 fn read_entry(path: &Path) -> Option<Entry> {
     let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
@@ -117,19 +157,73 @@ pub(crate) fn entries(dir: &Path) -> impl Iterator<Item = Entry> {
         .filter_map(|path| read_entry(&path))
 }
 
+/// List missing rooms and, when confirmed, remove only their registry entries.
+pub fn prune_missing(confirm: bool) -> Result<Vec<PathBuf>> {
+    prune_missing_in(&directory()?, confirm)
+}
+
+fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Vec<PathBuf>> {
+    let folder = match fs::File::open(dir) {
+        Ok(folder) => folder,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("open {}", dir.display())),
+    };
+    let _guard = if confirm {
+        folder.lock()?;
+        Some(state::UnlockOnDrop(folder))
+    } else {
+        None
+    };
+    let mut missing = Vec::new();
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let path = file.path();
+        if path.extension().is_none_or(|ext| ext != "json") || !file.file_type()?.is_file() {
+            continue;
+        }
+        let Some(entry) = read_entry(&path) else {
+            continue;
+        };
+        if !entry.room.is_absolute() {
+            continue;
+        }
+        // Keep entries for inaccessible paths, symlinks and paths occupied by other files.
+        if fs::symlink_metadata(&entry.room)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            if confirm {
+                fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+            }
+            missing.push(entry.room);
+        }
+    }
+    missing.sort();
+    Ok(missing)
+}
+
 /// Records job events of `room`. Reads the entry and writes it only when something changed.
 pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Result<()> {
     let dir = directory()?;
     let path = entry_path(&dir, room);
-    let changed = |entry: &Entry| entry.room != room || events.iter().any(|e| e.changes(entry));
-    if read_entry(&path).is_some_and(|entry| !changed(&entry)) {
+    let changed = |entry: &Entry, temporary| {
+        entry.room != room
+            || entry.temporary != temporary
+            || events.iter().any(|e| e.changes(entry))
+    };
+    if read_entry(&path).is_some_and(|entry| !changed(&entry, entry.is_temporary(&dir))) {
         return Ok(());
     }
     state::edit_json(&path, |entry: &mut Entry| {
-        if !changed(entry) {
+        let temporary = if entry.room == room {
+            entry.is_temporary(&dir)
+        } else {
+            is_temporary(&dir, room)
+        };
+        if !changed(entry, temporary) {
             return Ok(());
         }
         entry.room = room.to_owned();
+        entry.temporary = temporary;
         let mut updated = entry.updated.unwrap_or(now).max(now);
         for event in events {
             match event.process {
@@ -252,6 +346,7 @@ fn other_rooms_in(
         .filter(|entry| {
             entry.room.is_absolute()
                 && entry.room != own
+                && !is_temporary(dir, &entry.room)
                 && (entry
                     .updated
                     .is_some_and(|updated| now - updated <= recent(&entry.room))
@@ -374,6 +469,7 @@ mod tests {
             let entry = Entry {
                 room: room.clone(),
                 updated: Some(updated),
+                temporary: false,
                 jobs: jobs
                     .into_iter()
                     .enumerate()
@@ -432,6 +528,7 @@ mod tests {
         let entry = |room: &PathBuf, jobs: Vec<(&str, Process, Option<&str>)>| Entry {
             room: room.clone(),
             updated: Some(now()),
+            temporary: false,
             jobs: jobs.iter().map(|(id, p, _)| (id.to_string(), *p)).collect(),
             seated: jobs
                 .iter()
@@ -497,6 +594,70 @@ mod tests {
     }
 
     #[test]
+    fn temporary_rooms_are_hidden_even_when_recent_or_missing() -> Result<()> {
+        use crate::{room::Room, view::RoomsIndex};
+
+        let root = tempfile::tempdir()?;
+        let regular = Room::init(root.path().join("regular"))?;
+        let temporary = Room::init(root.path().join("temporary"))?;
+        let checkout = room(&directory()?.with_file_name("worktrees"), "job/checkout")?;
+        Room::init(&checkout)?;
+        for path in [regular.path(), temporary.path(), &checkout] {
+            fs::create_dir_all(path.join("jobs"))?;
+            record(path, &[], now())?;
+        }
+        mark_temporary(&temporary)?;
+        let index = RoomsIndex::read()?;
+        assert_eq!(index.rooms.len(), 1);
+        assert_eq!(index.rooms[0].room, regular.path());
+        assert_eq!(
+            other_rooms(root.path(), now(), |_| TimeDelta::hours(1)),
+            [regular.path()]
+        );
+        fs::remove_dir_all(temporary.path())?;
+        assert_eq!(RoomsIndex::read()?.rooms.len(), 1);
+        let all = RoomsIndex::read_with_temporary(true)?;
+        assert_eq!(all.rooms.len(), 3);
+        assert_eq!(all.rooms.iter().filter(|entry| entry.temporary).count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_previews_and_removes_only_registry_entries_for_missing_paths() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("rooms");
+        assert!(prune_missing_in(&dir, true)?.is_empty());
+        assert!(!dir.exists());
+        fs::create_dir(&dir)?;
+        let present = room(root.path(), "present")?;
+        let missing = root.path().join("missing");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&missing, &link)?;
+        for room in [&present, &missing, &link] {
+            let entry = Entry {
+                room: room.clone(),
+                ..Entry::default()
+            };
+            fs::write(entry_path(&dir, room), serde_json::to_vec(&entry)?)?;
+        }
+        let malformed = dir.join("broken.json");
+        fs::write(&malformed, b"{")?;
+        let missing_entry = entry_path(&dir, &missing);
+        let original = fs::read(&missing_entry)?;
+        assert_eq!(
+            prune_missing_in(&dir, false)?,
+            std::slice::from_ref(&missing)
+        );
+        assert_eq!(fs::read(&missing_entry)?, original);
+        assert_eq!(prune_missing_in(&dir, true)?, [missing]);
+        assert!(!missing_entry.exists());
+        assert!(entry_path(&dir, &present).is_file() && present.is_dir());
+        assert!(entry_path(&dir, &link).is_file() && link.is_symlink());
+        assert!(malformed.is_file());
+        Ok(())
+    }
+
+    #[test]
     fn index_keeps_old_and_missing_rooms_and_counts_live_chairs() -> Result<()> {
         use crate::{
             room::Room,
@@ -554,6 +715,7 @@ mod tests {
                 RoomEntry {
                     room,
                     exists: true,
+                    temporary: false,
                     project: Some("active".into()),
                     last_event: Some(old),
                     live_jobs: 3,
@@ -563,6 +725,7 @@ mod tests {
                 RoomEntry {
                     room: missing,
                     exists: false,
+                    temporary: false,
                     project: None,
                     last_event: Some(now()),
                     live_jobs: 0,

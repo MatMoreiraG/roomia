@@ -1,7 +1,7 @@
 use std::{fs, process::Command};
 
 use anyhow::{Result, ensure};
-use roomia_core::{lessons, room::Room};
+use roomia_core::{TestStateHome, jobs::Jobs, lessons, room::Room};
 use serde_json::{Value, json};
 
 #[test]
@@ -53,12 +53,60 @@ fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result
     assert_eq!(
         status["rooms"]["rooms"],
         json!([{
-            "room": room.path(), "project": "project", "exists": true,
+            "room": room.path(), "project": "project", "exists": true, "temporary": false,
             "last_event": null, "live_jobs": 0, "chairs_busy": 0, "leaders": [],
         }])
     );
     assert!(output.stderr.is_empty());
     assert_eq!(fs::read(log)?, before);
     assert!(!room.path().join("jobs").exists());
+    Ok(())
+}
+
+#[test]
+fn temporary_rooms_are_opt_in_and_pruning_requires_confirmation() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let _state = TestStateHome::set(state.clone());
+    let regular = Room::init(root.path().join("regular"))?;
+    let scratch = Room::init(root.path().join("scratch"))?;
+    for room in [&regular, &scratch] {
+        Jobs::new(room).gemini_handoff(room, "Fixture task")?;
+    }
+    let run = |room: &Room, args: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_roomia"))
+            .arg("--room")
+            .arg(room.path())
+            .args(args)
+            .current_dir(root.path())
+            .env_clear()
+            .env("HOME", root.path().join("home"))
+            .env("XDG_STATE_HOME", &state)
+            .env("PATH", root.path().join("bin"))
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    run(&scratch, &["init", "--temporary"])?;
+    let list = |args: &[&str]| -> Result<Vec<Value>> {
+        let output: Value = serde_json::from_str(&run(&regular, args)?)?;
+        Ok(output["rooms"]["rooms"].as_array().unwrap().clone())
+    };
+    assert_eq!(list(&["status", "--json"])?.len(), 1);
+    let all = list(&["status", "--json", "--all"])?;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[1]["room"], json!(scratch.path()));
+    assert_eq!(all[1]["temporary"], true);
+
+    fs::remove_dir_all(scratch.path())?;
+    assert!(run(&regular, &["rooms", "prune"])?.contains("Would remove registry entry"));
+    assert_eq!(list(&["status", "--json", "--all"])?.len(), 2);
+    assert!(run(&regular, &["rooms", "prune", "--confirm"])?.contains("Removed registry entry"));
+    assert_eq!(list(&["status", "--json", "--all"])?.len(), 1);
+    assert!(regular.path().join("sessions.json").exists());
     Ok(())
 }

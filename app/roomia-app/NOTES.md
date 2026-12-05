@@ -17,7 +17,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `--roomia FILE` | the `roomia` binary that starts leaders (default: next to the app, then `PATH`) |
 | `--exit-after-ms MS` | quit after MS ms and print what the window held (rooms, selection, theme) |
 | `--print-theme` | print the full default theme file |
-| `--list-rooms [--all]` | print the sidebar's rooms and the registry read time, without a window |
+| `--list-rooms [--all]` | print the sidebar's rooms and the registry read time, without a window. `--all` includes temporary and missing rooms |
 
 ## Layout
 
@@ -47,6 +47,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   dead runner under a private home and compares the room folder and the home before and after.
 - Rooms whose folder is gone are counted and hidden; the sidebar footer has Show/Hide. The list is
   a `uniform_list`, so only visible rows are built.
+- Temporary rooms are omitted from the sidebar. `--room DIR` can still open one directly.
 - "Running" means live jobs or a running leader recorded by `roomia lead` (core's `leaders`,
   through `RoomsIndex`). A room with only a leader elsewhere reads `leader elsewhere` in the
   sidebar and `leader running elsewhere` in the pane head.
@@ -112,10 +113,11 @@ setting and animation time. Views take all of them from it. The defaults are V5'
   offered (program support from `leaders::support`, or a process the app cannot verify).
 - **End the other.** A click first watches the other leader for 0.8 s (`leaders::activity`), then
   asks. When it looks mid-reply the dialog says so with the evidence and the button reads "End it
-  anyway and resume here". Confirming runs `leaders::end` off the UI thread; the resume starts
-  only if the leader and everything carrying its run id are confirmed gone. Otherwise the dialog
-  shows why and offers Try again; nothing is resumed.
-- **Branch.** Starts `roomia lead ACCOUNT --resume ID --fork` (Codex: `--resume --fork`, its own
+  anyway and resume here". Confirming runs `leaders::end` off the UI thread and requires the leader
+  to have exited before resuming. Clipboard helpers are skipped. If other processes remain, the
+  dialog shows each name and PID and offers Continue anyway, Try again and Cancel. Those processes
+  are left running. If the leader's exit cannot be confirmed, the dialog offers Try again and Cancel.
+- **Branch.** The highlighted choice starts `roomia lead ACCOUNT --resume ID --fork` (Codex: `--resume --fork`, its own
   list) at once; the other leader is not touched.
 - The resume runs in the other leader's folder when it still exists (Claude Code and Codex look
   for sessions by folder), with its account, as `roomia --room ROOM lead ACCOUNT --resume ...`.
