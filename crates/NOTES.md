@@ -237,9 +237,41 @@ pre-call file differed from Git’s index, recovery may require the leader's pre
 and cost rows carry the chosen role, including calls made by a detached runner. Claude’s text status
 line displays the role inline.
 
+## Job checkouts
+
+Writing jobs run in their own Git checkout by default (`[workspace] worktrees = true`). Roomia
+makes a shared clone of the workspace under `$XDG_STATE_HOME/roomia/worktrees/` (Git objects come
+from the project through an alternate) and checks out the room branch there. After the agent
+finishes, Roomia commits the job's changes, releases the chair and the agent lock, and queues the
+job in the workspace's merge queue. The queue merges each job onto the current branch, runs the
+`[tests]` commands in a separate integration checkout (sandboxed unless `[merge] sandbox_tests =
+false`), and fast-forwards the branch only when they pass. A job that conflicts, fails its tests or
+meets uncommitted edits to the same paths ends `blocked`, and its checkout stays for recovery
+(`roomia worktrees`, `roomia merge retry ID`). Deliverables-only and read-only roles never get a
+checkout.
+
+Set `worktrees = false` under `[workspace]` in `room.toml` to turn this off for a room; writing
+jobs then share the workspace under the locks below, as before. MCP `call_agent {worktree}` and
+`roomia call --worktree[=false]` override the room for one call. When a worktree cannot be used
+(no Git, the workspace is not the checkout root, a detached HEAD, a branch without commits, a room
+directory tracked in Git, submodules or Git LFS) the job uses the shared checkout and lock. The
+reply only warns about this when the room or the call asked for worktrees explicitly.
+
+Before the room's first job checkout, the call shows a disk estimate once: the tracked files at
+HEAD and the ignored build directories (`target`, `node_modules`, `.venv`, `venv`, `build`,
+`dist`) in the workspace. The CLI prints it before a blocking call starts. MCP runs that call in
+the background with the estimate in `warning`, so the leader reads it while the job starts.
+`roomia worktrees` repeats it. The room file `.worktree-notice` records that it was shown.
+
+Each checkout starts without build output. On this repository a checkout takes about 0.05 s and
+3.7 MiB, and a job that builds pays a cold build of about 35 s and 1.4 GiB in its own `target/`
+until its checkout is removed. A shared `CARGO_TARGET_DIR` saves little here, because the
+workspace crates rebuild in every new checkout (issue 72 J9 report). Accepted checkouts are
+removed; `roomia worktrees --clean` removes merged leftovers.
+
 ## Workspace locks
 
-Headless calls with edit or commit permissions use one lock per canonical workspace under `$XDG_STATE_HOME/roomia/workspaces/` (default `~/.local/state/roomia/workspaces/`). Senior roles use `shared` by default and other roles use `exclusive`. Override this per agent with `workspace = "shared"` or `"exclusive"` in `routing.toml`, or change the room defaults under `[workspace]` with `default_junior` and `default_senior`. For a separate project, use `path = "/absolute/project"` inside the table. The original top-level `workspace = "/absolute/project"` still works for rooms without the table.
+With worktrees off or unavailable, headless calls with edit or commit permissions use one lock per canonical workspace under `$XDG_STATE_HOME/roomia/workspaces/` (default `~/.local/state/roomia/workspaces/`). Senior roles use `shared` by default and other roles use `exclusive`. Override this per agent with `workspace = "shared"` or `"exclusive"` in `routing.toml`, or change the room defaults under `[workspace]` with `default_junior` and `default_senior`. For a separate project, use `path = "/absolute/project"` inside the table. The original top-level `workspace = "/absolute/project"` still works for rooms without the table.
 
 The resolved edit scope and commit permission determine whether a call needs the lock.
 Deliverables-only roles, including the default local intern, use the configured lock because
@@ -365,8 +397,11 @@ whole run so no other call resumes a session at the same time, and lets fresh ca
 again as soon as it has picked its session. With `session = "continue"` as the default, calls of that
 agent therefore run one at a time as before. Calls take the lowest free chair in arrival order among
 eligible jobs. An agent at its cap, or with a continuing call waiting, leaves its next job standing so
-other agents can take free chairs; its later jobs never pass that one. The workspace lock still
-applies after admission. If a retry changes to a busy agent, the job rejoins the queue.
+other agents can take free chairs; its later jobs never pass that one. Jobs in their own checkout
+take no workspace lock. When the agent finishes they show `merging`, which holds no chair, while the
+merge queue tests and lands them, so the next job is seated at once. In a room with worktrees off,
+the workspace lock still applies after admission. If a retry changes to a busy agent, the job
+rejoins the queue.
 
 To cap an agent over all rooms, add a `[chairs]` table to `~/.config/roomia/config.toml`, such as `codex = 3` and `local = 1`. The number is the most jobs of that agent running at once, summed over every room. Each room finds occupied seats in the room registry (`$XDG_STATE_HOME/roomia/rooms/`) and checks the live process and current job record for each seat. Both initial seating and a fallback that claims a capped agent hold the user-wide lock `rooms/.chairs.lock` through publication. A job waits queued while the cap is full. A cancelled background call keeps its room and global seat until the runner has reaped the adapter and recorded completion or the runner is detected dead. Zero and non-integer caps are ignored.
 
@@ -478,6 +513,8 @@ roomia worker --max-hours 4
 
 The worker holds an exclusive room lock and processes approved regular `backlog/*.md` files by ascending filename. Put `agent:`, `verify:` and `repeat:` headers before a blank line. No headers defaults to local. `backlog add` timestamps names and records the filename and SHA-256 hash under `$XDG_STATE_HOME/roomia/approved/` (default `~/.local/state/roomia/approved/`). `backlog list` marks hand-added or changed files as pending approval. Keep the approval directory outside both the room and the workspace. The worker logs pending versions once and skips them. `backlog approve <file|all>` displays the verify commands before recording approvals. The worker skips verification in untrusted workspaces, including for approved task files. Repeats get a fresh timestamp, keep their approval when unchanged, and use a stable log.
 
-Approved verification commands run in the workspace under an exclusive workspace lock. They use `/bin/sh` under the worker's permissions and have a ten-minute timeout. Success requires agent success and any verification to exit zero. Keep the last 40 combined output lines. Each run writes a dated minutes summary and the same summary to stderr.
+Tasks for writing agents run in their own checkout like other calls. A task whose merge does not
+land (conflict, failed tests, parked) is marked failed with the merge reason, and `verify:` runs
+only after the job has landed. Approved verification commands run in the workspace under an exclusive workspace lock. They use `/bin/sh` under the worker's permissions and have a ten-minute timeout. Success requires agent success and any verification to exit zero. Keep the last 40 combined output lines. Each run writes a dated minutes summary and the same summary to stderr.
 
 Empty queues and local power waits recheck every 60 s. `--once` runs at most one task, exits when no approved tasks are queued and waits if the next task needs local power. `--max-hours` limits new starts. On Linux, SIGINT and SIGTERM let the current task finish and record its outcome before exit. Agent and verification timeouts kill the process group.
