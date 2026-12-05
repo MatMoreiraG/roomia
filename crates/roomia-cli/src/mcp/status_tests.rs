@@ -1,0 +1,121 @@
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+};
+
+use chrono::TimeDelta;
+
+use super::*;
+
+#[test]
+fn room_status_matches_legacy_json() {
+    crate::with_test_home(
+        "mcp::status_tests::room_status_matches_legacy_json",
+        |home| {
+            compare_status(home).unwrap();
+        },
+    );
+}
+
+fn compare_status(home: &Path) -> Result<()> {
+    let cache = home.join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join("copilot-quota.json"),
+        r#"{"unverified":"fixture reading"}"#,
+    )?;
+    let empty = Room::init(home.join("empty"))?;
+    fs::write(empty.path().join("routing.toml"), "")?;
+
+    let room = Room::init(home.join("room"))?;
+    let workspace = home.join("project");
+    let alias = home.join("project-link");
+    fs::create_dir(&workspace)?;
+    symlink(&workspace, &alias)?;
+    fs::write(
+        room.path().join("room.toml"),
+        format!("workspace = {alias:?}\n[room]\nchairs = 4\n[profile]\nname = 'fixture'\n"),
+    )?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\n[review]\nadapter = 'codex'\n",
+    )?;
+    fs::write(
+        room.path().join("sessions.json"),
+        r#"{"codex":"session-1"}"#,
+    )?;
+    fs::write(room.path().join("board.md"), "# Status fixture\n")?;
+    fs::write(
+        room.path().join("minutes.md"),
+        "# Minutes\n\n## 2020-01-01T12:00:00Z — leader\n\nEarlier\n\n## 2020-01-01T13:00:00Z — leader\n\nLatest\n",
+    )?;
+    let room = Room::open(room.path())?;
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(config.join("profiles"))?;
+    fs::write(config.join("profiles/fixture.toml"), "[room]\nchairs = 2\n")?;
+    fs::write(
+        config.join("names.json"),
+        r#"{"codex":"primary","review":"reviewer"}"#,
+    )?;
+    let executable = home.join("codex");
+    fs::write(&executable, b"#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o755))?;
+
+    let jobs = room.path().join("jobs");
+    fs::create_dir(&jobs)?;
+    let started = Utc::now() - TimeDelta::minutes(10);
+    let mut locks = Vec::new();
+    let mut records = Vec::new();
+    for (id, state, chair) in [
+        ("running", "running", Some(1)),
+        ("queued", "queued", None),
+        ("merging", "merging", Some(2)),
+        ("parked", "blocked", Some(3)),
+        ("dead", "running", Some(4)),
+        ("handoff", "handoff", None),
+    ] {
+        let mut record = json!({
+            "id": id, "status": state, "chair": chair, "agent": "codex",
+            "started": started, "pid": u32::MAX - 1, "task": "Do the work\nMore detail",
+        });
+        if ["running", "queued"].contains(&id) {
+            let lock = fs::File::create(jobs.join(format!("{id}.run")))?;
+            lock.lock()?;
+            locks.push(lock);
+        }
+        if id == "parked" {
+            record["merge"] = json!({"state": "parked", "reason": "dirty checkout"});
+            record["finished"] = json!(started + TimeDelta::minutes(2));
+        }
+        if id == "handoff" {
+            record["handoff"] = json!(true);
+            let results = room.path().join("deliverables/handoff");
+            fs::create_dir_all(&results)?;
+            let result = results.join("handoff.result.md");
+            fs::write(&result, "Result")?;
+            fs::File::open(result)?.set_modified((started + TimeDelta::minutes(5)).into())?;
+        }
+        let path = jobs.join(format!("{id}.json"));
+        records.push((path, serde_json::to_vec(&record)?));
+    }
+
+    for fixture in [&empty, &room] {
+        for compact in [false, true] {
+            let reset = || -> Result<()> {
+                if fixture.path() == room.path() {
+                    for (path, record) in &records {
+                        fs::write(path, record)?;
+                    }
+                }
+                Ok(())
+            };
+            reset()?;
+            let legacy = legacy_room_status(fixture, compact, 1)?;
+            reset()?;
+            let current = room_status(fixture, compact, 1)?;
+            assert_eq!(legacy, current, "compact = {compact}");
+        }
+    }
+    Ok(())
+}
