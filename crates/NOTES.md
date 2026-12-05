@@ -6,6 +6,7 @@
 - [Job checkouts](#job-checkouts)
 - [Goal plans](#goal-plans)
 - [Workspace locks](#workspace-locks)
+- [Room snapshots](#room-snapshots)
 - [MCP](#mcp)
   - [Claude Code](#claude-code)
   - [Codex](#codex)
@@ -337,6 +338,27 @@ show `waiting` with the agent and chair holding the lock, including every holder
 is shared. Waiting time is excluded from runtime, estimate overruns, and call timeouts.
 
 Shared calls use snapshots at call boundaries. Roomia credits net changes observed while a call was the only active writer. When several calls could have produced a change, a warning names the paths and other jobs. Roomia keeps the last good snapshot if a later capture fails and accounts for jobs that ended during the gap. Background jobs can be cancelled while waiting. `roomia open` prints a command for an interactive session, which runs outside the locks.
+
+## Room snapshots
+
+`roomia status --json` prints an object with `room` (a `RoomView`) and `rooms`
+(a `RoomsIndex`, whose `rooms` array contains the registry entries). The index keeps
+old entries and lists missing rooms with `exists: false`. The room view projects stale
+jobs in memory, reads cached quota and caps progress reads at 64 KiB per running job.
+The command leaves files untouched, starts no processes and opens no sockets.
+MCP `room_status` uses `Mode::Refresh` to persist stale job changes and run live probes.
+
+`view::watch_paths` and `view::index_watch_paths` list files, directories and paths to
+poll. Watch directories without recursion and watch parents for atomic replacements.
+Watch the nearest existing ancestor of a missing path and refresh the watch set when
+the path appears. On Linux, watch for creation, moves into the directory and deletion
+of job JSON files. Ignore temporary files. A close after writing a `.run` file hints
+that a runner exited. Watch running jobs' logs when showing progress.
+
+Poll every five seconds for runner exits, changes to the worker lock and nested Codex
+rollouts. Rebuild periodically, every 30 to 60 seconds, for unread expiry, quota resets
+and stale readings. The status line reads job files through `statusline_jobs` and
+registers pending jobs through `register_pending`.
 
 ## MCP
 

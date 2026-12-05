@@ -14,7 +14,7 @@ use roomia_core::{
     jobs::Status,
     quota::Reading,
     room::Room,
-    view::{Mode, Options, RoomView, RoomsIndex},
+    view::{Mode, Options, RoomView, RoomsIndex, index_watch_paths, watch_paths},
 };
 use serde_json::{Value, json};
 
@@ -69,7 +69,8 @@ fn check_read_only(root: &Path) -> Result<()> {
     fs::create_dir_all(config.join("profiles"))?;
     fs::write(config.join("profiles/fixture.toml"), "[room]\nchairs = 2\n")?;
     let cache = root.join("cache/roomia");
-    fs::create_dir_all(&cache)?;
+    let account_cache = cache.join("accounts/fixture");
+    fs::create_dir_all(&account_cache)?;
     fs::write(
         cache.join("copilot-quota.json"),
         serde_json::to_vec(&json!({
@@ -91,13 +92,15 @@ fn check_read_only(root: &Path) -> Result<()> {
 
     let room = Room::init(root.join("room"))?;
     let empty = Room::init(root.join("empty"))?;
+    let alternate_config = room.path().join("alternate-config");
+    fs::create_dir(&alternate_config)?;
     fs::write(
         room.path().join("room.toml"),
         "[room]\nchairs = 3\n[profile]\nname = 'fixture'\n",
     )?;
     fs::write(
         room.path().join("routing.toml"),
-        "[copilot]\n[opencode]\n[cursor]\n[devin]\n[local]\n",
+        "[copilot]\n[opencode]\n[cursor]\n[devin]\n[local]\n[alternate]\nadapter = 'codex'\nconfig_dir = 'alternate-config'\n",
     )?;
     let jobs = room.path().join("jobs");
     fs::create_dir(&jobs)?;
@@ -127,6 +130,24 @@ fn check_read_only(root: &Path) -> Result<()> {
     assert!(RoomView::build(&empty, &options)?.jobs.is_empty());
     let view = RoomView::build(&room, &options)?;
     assert!(RoomsIndex::read()?.rooms.is_empty());
+    let paths = watch_paths(&room);
+    let state = root.join("state/roomia");
+    assert!(paths.dirs.contains(&jobs));
+    assert!(paths.dirs.contains(&handoffs));
+    assert!(paths.dirs.contains(&account_cache));
+    assert!(paths.dirs.iter().any(|dir| {
+        dir.starts_with(state.join("workspaces"))
+            && dir.extension().is_some_and(|ext| ext == "queue")
+    }));
+    assert!(paths.files.contains(&config.join("accounts.json")));
+    assert!(paths.files.contains(&room.path().join("board.md")));
+    assert!(paths.files.contains(&state.join("trusted.json")));
+    assert!(paths.poll.contains(&backlog.join(".worker.lock")));
+    assert!(paths.poll.contains(&root.join("home/.codex/sessions")));
+    assert!(paths.poll.contains(&alternate_config.join("sessions")));
+    let index = index_watch_paths();
+    assert_eq!(index.dirs, [state.join("rooms")]);
+    assert_eq!(index.poll, index.dirs);
     assert_eq!(tree(root)?, before);
     assert!(!root.join("state").exists());
     assert!(!empty.path().join("jobs").exists());
