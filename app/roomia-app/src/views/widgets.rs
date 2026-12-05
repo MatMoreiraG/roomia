@@ -1,0 +1,361 @@
+//! Small drawing pieces shared by the views: colour conversion, fonts, icons, the tinted card,
+//! pills and dots. Every colour, size and font comes from the theme.
+
+use std::sync::Arc;
+
+use gpui::{
+    AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks, FontWeight,
+    Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, Point,
+    Render, Rgba, SharedString, StrokeOptions, Styled, Window, canvas, div, fill, font,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative, size,
+};
+
+use crate::theme::{Color, Theme};
+
+pub fn hsla(color: Color) -> Hsla {
+    Rgba {
+        r: f32::from(color.r) / 255.0,
+        g: f32::from(color.g) / 255.0,
+        b: f32::from(color.b) / 255.0,
+        a: color.a,
+    }
+    .into()
+}
+
+/// The interface and monospace fonts, resolved against the installed families.
+#[derive(Clone)]
+pub struct Fonts {
+    pub ui: Font,
+    pub mono: Font,
+    pub ui_family: String,
+}
+
+impl Fonts {
+    pub fn resolve(theme: &Theme, cx: &App) -> Self {
+        let installed: Vec<String> = cx
+            .text_system()
+            .all_font_names()
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .collect();
+        let pick = |wanted: &[String]| -> Font {
+            let available: Vec<String> = wanted
+                .iter()
+                .filter(|family| installed.contains(&family.to_lowercase()))
+                .cloned()
+                .collect();
+            // Nothing installed matches: ask for the first name and let the system substitute.
+            let family = available.first().unwrap_or(&wanted[0]).clone();
+            let mut chosen = font(SharedString::from(family.clone()));
+            let rest: Vec<String> = available.into_iter().filter(|f| *f != family).collect();
+            if !rest.is_empty() {
+                chosen.fallbacks = Some(FontFallbacks(Arc::new(rest)));
+            }
+            chosen
+        };
+        let ui = pick(&theme.fonts.ui);
+        Self {
+            ui_family: ui.family.to_string(),
+            ui,
+            mono: pick(&theme.fonts.mono),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Side,
+    Chat,
+    Jobs,
+    Board,
+    Memory,
+    Folder,
+}
+
+fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
+    let o = |x: f32, y: f32| origin + point(px(x * s / 14.), px(y * s / 14.));
+    let width = 1.3 * s / 14.;
+    let mut p = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        miter_limit: 4.,
+    }));
+    let poly = |p: &mut PathBuilder, points: &[(f32, f32)]| {
+        p.move_to(o(points[0].0, points[0].1));
+        for &(x, y) in &points[1..] {
+            p.line_to(o(x, y));
+        }
+    };
+    match icon {
+        Icon::Side => {
+            poly(
+                &mut p,
+                &[
+                    (1.8, 2.5),
+                    (12.2, 2.5),
+                    (12.2, 11.5),
+                    (1.8, 11.5),
+                    (1.8, 2.5),
+                ],
+            );
+            poly(&mut p, &[(5.3, 2.5), (5.3, 11.5)]);
+        }
+        Icon::Chat => {
+            poly(
+                &mut p,
+                &[(2., 2.5), (12., 2.5), (12., 10.5), (2., 10.5), (2., 2.5)],
+            );
+            poly(&mut p, &[(4.5, 10.5), (4., 12.5), (6.5, 10.5)]);
+            poly(&mut p, &[(4.8, 5.5), (9.2, 5.5)]);
+            poly(&mut p, &[(4.8, 7.7), (7.4, 7.7)]);
+        }
+        Icon::Jobs => {
+            poly(&mut p, &[(2.5, 4.), (11.5, 4.)]);
+            poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
+            poly(&mut p, &[(2.5, 10.), (8.5, 10.)]);
+        }
+        Icon::Board => {
+            poly(
+                &mut p,
+                &[(2., 2.5), (6., 2.5), (6., 11.5), (2., 11.5), (2., 2.5)],
+            );
+            poly(
+                &mut p,
+                &[(8., 2.5), (12., 2.5), (12., 8.5), (8., 8.5), (8., 2.5)],
+            );
+        }
+        Icon::Memory => {
+            poly(&mut p, &[(5.5, 4.6), (8.5, 4.8)]);
+            poly(&mut p, &[(4.6, 6.), (5.9, 8.6)]);
+            poly(&mut p, &[(9.3, 6.3), (7.3, 8.7)]);
+        }
+        Icon::Folder => {
+            poly(
+                &mut p,
+                &[
+                    (1.8, 4.2),
+                    (1.8, 10.8),
+                    (12.2, 10.8),
+                    (12.2, 5.5),
+                    (6.8, 5.5),
+                    (5.5, 4.2),
+                    (1.8, 4.2),
+                ],
+            );
+        }
+    }
+    if let Ok(path) = p.build() {
+        window.paint_path(path, color);
+    }
+    if matches!(icon, Icon::Memory) {
+        for (x, y) in [(4., 4.5), (10., 5.), (6.5, 10.)] {
+            window.paint_quad(
+                fill(
+                    Bounds {
+                        origin: o(x - 1.5, y - 1.5),
+                        size: size(px(3. * s / 14.), px(3. * s / 14.)),
+                    },
+                    color,
+                )
+                .corner_radii(px(1.5 * s / 14.)),
+            );
+        }
+    }
+}
+
+pub fn icon(icon: Icon, size_px: f32, color: Color) -> impl IntoElement {
+    let color = hsla(color);
+    canvas(
+        move |_, _, _| (),
+        move |bounds, _, window, _| {
+            let pad = (f32::from(bounds.size.width) - size_px).max(0.) * 0.5;
+            draw_icon(
+                window,
+                bounds.origin + point(px(pad), px(pad)),
+                icon,
+                color,
+                size_px,
+            );
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
+pub fn tint_dot(theme: &Theme, tint: Color, filled: bool) -> Div {
+    let d = theme.sizes.tint_dot;
+    div()
+        .size(px(d))
+        .rounded_full()
+        .flex_none()
+        .when(filled, |el| {
+            el.bg(hsla(tint)).shadow(vec![
+                BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(theme.opacity.dot_glow)))
+                    .blur_radius(px(d - 1.)),
+            ])
+        })
+        .when(!filled, |el| el.border_1().border_color(hsla(tint)))
+}
+
+/// A three-stop wash: GPUI gradients take two stops, so the card is split at the middle stop.
+fn wash(tint: Color, stops: [f32; 3], middle: f32) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .child(div().flex_none().h(relative(middle)).bg(linear_gradient(
+            180.,
+            linear_color_stop(hsla(tint.alpha(stops[0])), 0.),
+            linear_color_stop(hsla(tint.alpha(stops[1])), 1.),
+        )))
+        .child(div().flex_1().bg(linear_gradient(
+            180.,
+            linear_color_stop(hsla(tint.alpha(stops[1])), 0.),
+            linear_color_stop(hsla(tint.alpha(stops[2])), 1.),
+        )))
+}
+
+/// The tinted card shell: wash, tinted hairline, glow and drop shadow, with a header row.
+pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoElement) -> Div {
+    let style = &theme.card;
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .relative()
+        .flex()
+        .flex_col()
+        .rounded(px(theme.radii.card))
+        .overflow_hidden()
+        .border_1()
+        .border_color(hsla(tint.alpha(style.border)))
+        .bg(hsla(theme.colors.card_base))
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.glow)))
+                .blur_radius(px(style.glow_blur)),
+            BoxShadow::new(px(0.), px(style.shadow_offset), hsla(theme.colors.shadow))
+                .blur_radius(px(style.shadow_blur)),
+        ])
+        .child(wash(tint, style.wash, style.wash_middle))
+        .child(
+            div()
+                .relative()
+                .h(px(theme.sizes.card_head_height))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(theme.sizes.pad_small))
+                .px(px(theme.sizes.pad))
+                .bg(hsla(tint.alpha(style.head)))
+                .border_b_1()
+                .border_color(hsla(tint.alpha(style.head_border)))
+                .text_size(px(theme.sizes.text_small))
+                .child(head),
+        )
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .px(px(theme.sizes.pad))
+                .py(px(theme.sizes.pad_small * 0.5))
+                .child(body),
+        )
+}
+
+/// A card head: bold title, and meta text pushed to the right.
+pub fn card_head(
+    theme: &Theme,
+    title: impl Into<SharedString>,
+    meta: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(theme.sizes.pad_small))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(theme.sizes.text_label))
+                .child(title.into()),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_color(hsla(theme.colors.faint))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(meta.into()),
+        )
+}
+
+pub fn pill(theme: &Theme, text: impl Into<SharedString>, color: Color, background: Color) -> Div {
+    div()
+        .flex_none()
+        .px(px(theme.sizes.pad_small * 0.875))
+        .rounded(px(theme.radii.pill))
+        .text_size(px(theme.sizes.text_small))
+        .line_height(px(theme.sizes.text_small + theme.sizes.icon_gap))
+        .text_color(hsla(color))
+        .bg(hsla(background))
+        .child(text.into())
+}
+
+/// Faint text for an empty or not yet wired area.
+pub fn note(theme: &Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(theme.sizes.text_label))
+        .text_color(hsla(theme.colors.faint))
+        .py(px(theme.sizes.pad_small))
+        .child(text.into())
+}
+
+/// A card for something a later step wires up. It says so instead of showing invented data.
+pub fn later_card(theme: &Theme, title: &'static str, what: &'static str) -> Div {
+    card(
+        theme,
+        theme.colors.neutral,
+        card_head(theme, title, "later step"),
+        note(theme, format!("Not wired yet. {what}")),
+    )
+}
+
+/// A small hover label, such as a room's full path.
+pub struct Tip {
+    text: SharedString,
+    theme: Arc<Theme>,
+    font: Font,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        div()
+            .px(px(theme.sizes.pad_small * 0.75))
+            .py(px(theme.sizes.pad_small * 0.25))
+            .rounded(px(theme.radii.button))
+            .bg(hsla(theme.colors.raised))
+            .border_1()
+            .border_color(hsla(theme.colors.line))
+            .font(self.font.clone())
+            .text_size(px(theme.sizes.text_small))
+            .text_color(hsla(theme.colors.text))
+            .child(self.text.clone())
+    }
+}
+
+pub fn tip(
+    text: SharedString,
+    theme: Arc<Theme>,
+    font: Font,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        let (text, theme, font) = (text.clone(), theme.clone(), font.clone());
+        cx.new(|_| Tip { text, theme, font }).into()
+    }
+}

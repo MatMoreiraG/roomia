@@ -1,0 +1,738 @@
+//! The theme: every colour, font, size, radius, transparency and animation time the app draws
+//! with. Views read only this object; nothing else in the app names a colour or a font.
+//!
+//! The defaults are the approved V5 mockup. A theme file (TOML) may set any subset of the keys;
+//! the rest keep their V5 values. `roomia-app --print-theme` prints the full default file.
+//! Unknown keys are refused so a typo is reported instead of silently ignored.
+//!
+//! This module has no GPUI types, so it can be tested and reused by another front end.
+
+use std::{
+    collections::BTreeMap,
+    env, fmt, fs,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use serde::{Deserialize, Serialize};
+
+/// An sRGB colour with straight alpha (0.0 to 1.0).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: f32,
+}
+
+impl Color {
+    pub const fn rgb(hex: u32) -> Self {
+        Self {
+            r: (hex >> 16) as u8,
+            g: (hex >> 8) as u8,
+            b: hex as u8,
+            a: 1.0,
+        }
+    }
+
+    pub const fn rgba(hex: u32, a: f32) -> Self {
+        let mut color = Self::rgb(hex);
+        color.a = a;
+        color
+    }
+
+    /// The same colour with its alpha multiplied by `factor`.
+    pub fn fade(self, factor: f32) -> Self {
+        Self {
+            a: (self.a * factor).clamp(0.0, 1.0),
+            ..self
+        }
+    }
+
+    /// The same colour with alpha `a`.
+    pub fn alpha(self, a: f32) -> Self {
+        Self {
+            a: a.clamp(0.0, 1.0),
+            ..self
+        }
+    }
+
+    /// Accepts `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` and `rgba(r, g, b, a)`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.trim();
+        let bad =
+            || format!("{text:?} is not a colour (use #rrggbb, #rrggbbaa or rgba(r, g, b, a))");
+        if let Some(hex) = text.strip_prefix('#') {
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(bad());
+            }
+            let digit = |i: usize| u8::from_str_radix(&hex[i..i + 1], 16).map_err(|_| bad());
+            let pair = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| bad());
+            return match hex.len() {
+                3 => Ok(Self {
+                    r: digit(0)? * 17,
+                    g: digit(1)? * 17,
+                    b: digit(2)? * 17,
+                    a: 1.0,
+                }),
+                6 | 8 => Ok(Self {
+                    r: pair(0)?,
+                    g: pair(2)?,
+                    b: pair(4)?,
+                    a: if hex.len() == 8 {
+                        f32::from(pair(6)?) / 255.0
+                    } else {
+                        1.0
+                    },
+                }),
+                _ => Err(bad()),
+            };
+        }
+        let (args, with_alpha) = if let Some(rest) = text.strip_prefix("rgba(") {
+            (rest, true)
+        } else if let Some(rest) = text.strip_prefix("rgb(") {
+            (rest, false)
+        } else {
+            return Err(bad());
+        };
+        let args = args.strip_suffix(')').ok_or_else(bad)?;
+        let parts: Vec<&str> = args.split(',').map(str::trim).collect();
+        if parts.len() != if with_alpha { 4 } else { 3 } {
+            return Err(bad());
+        }
+        let channel = |part: &str| part.parse::<u8>().map_err(|_| bad());
+        let a = if with_alpha {
+            let a: f32 = parts[3].parse().map_err(|_| bad())?;
+            if !(0.0..=1.0).contains(&a) {
+                return Err(bad());
+            }
+            a
+        } else {
+            1.0
+        };
+        Ok(Self {
+            r: channel(parts[0])?,
+            g: channel(parts[1])?,
+            b: channel(parts[2])?,
+            a,
+        })
+    }
+}
+
+impl fmt::Display for Color {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)?;
+        if self.a < 1.0 {
+            write!(f, "{:02x}", (self.a * 255.0).round() as u8)?;
+        }
+        Ok(())
+    }
+}
+
+impl TryFrom<String> for Color {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        Self::parse(&text)
+    }
+}
+
+impl From<Color> for String {
+    fn from(color: Color) -> Self {
+        color.to_string()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Theme {
+    pub name: String,
+    pub colors: Colors,
+    pub fonts: Fonts,
+    pub sizes: Sizes,
+    pub radii: Radii,
+    pub card: CardStyle,
+    pub opacity: Opacity,
+    pub transparency: Transparency,
+    pub motion: Motion,
+    /// Hue of each agent program (`claude`, `codex`...), used for dots, cards and chairs.
+    /// Programs not listed use `neutral`.
+    pub tints: BTreeMap<String, Color>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Colors {
+    /// Window background and the dotted canvas.
+    pub base: Color,
+    pub sidebar: Color,
+    pub bar: Color,
+    pub raised: Color,
+    pub hover: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub line: Color,
+    pub line_soft: Color,
+    pub accent: Color,
+    pub accent_2: Color,
+    pub accent_3: Color,
+    pub good: Color,
+    pub bad: Color,
+    pub warn: Color,
+    /// Solid colour under each card's tinted wash.
+    pub card_base: Color,
+    /// The dots of the canvas grid.
+    pub canvas_dot: Color,
+    /// The bounded leader region drawn over the canvas.
+    pub region: Color,
+    /// Drop shadow under cards.
+    pub shadow: Color,
+    pub neutral: Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fonts {
+    /// Interface font families, the first installed one wins.
+    pub ui: Vec<String>,
+    /// Monospace families for ids, counts and times.
+    pub mono: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Sizes {
+    pub text: f32,
+    pub text_small: f32,
+    pub text_label: f32,
+    pub text_title: f32,
+    pub sidebar_width: f32,
+    pub bar_height: f32,
+    pub row_height: f32,
+    pub zone_height: f32,
+    pub card_head_height: f32,
+    pub pane_head_height: f32,
+    pub button: f32,
+    pub icon: f32,
+    pub icon_small: f32,
+    pub status_dot: f32,
+    pub tint_dot: f32,
+    pub canvas_dot: f32,
+    pub canvas_step: f32,
+    /// Outer gap between cards and the canvas edge.
+    pub gap: f32,
+    /// Inner padding of cards and rows.
+    pub pad: f32,
+    pub pad_small: f32,
+    /// Small gaps: between a dot and its text, inside pills, around rows.
+    pub tiny: f32,
+    pub small: f32,
+    pub icon_gap: f32,
+    /// Width of the accent marker on the selected room.
+    pub marker: f32,
+    /// Height of a chair's progress bar.
+    pub progress: f32,
+    pub chair_height: f32,
+    pub chair_min_width: f32,
+    pub min_window_width: f32,
+    pub min_window_height: f32,
+    pub window_width: f32,
+    pub window_height: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Radii {
+    pub card: f32,
+    pub pane: f32,
+    pub region: f32,
+    pub row: f32,
+    pub button: f32,
+    pub pill: f32,
+    pub chair: f32,
+    pub logo: f32,
+}
+
+/// Alphas of the tinted card look: a three-stop wash, a tinted hairline and a soft glow.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CardStyle {
+    pub wash: [f32; 3],
+    /// Where the middle wash stop sits, from 0 (top) to 1 (bottom).
+    pub wash_middle: f32,
+    pub border: f32,
+    pub head: f32,
+    pub head_border: f32,
+    pub glow: f32,
+    pub glow_blur: f32,
+    pub shadow_blur: f32,
+    pub shadow_offset: f32,
+    pub pane_wash: [f32; 3],
+    pub pane_wash_middle: f32,
+    pub pane_border: f32,
+    pub pane_head: f32,
+    pub pane_glow: f32,
+    pub pane_glow_blur: f32,
+    pub pane_shadow_blur: f32,
+    pub pane_shadow_offset: f32,
+}
+
+/// Opacities of dimmed things and of tinted backgrounds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Opacity {
+    /// Names of stopped rooms.
+    pub stopped: f32,
+    /// Rows of rooms whose folder is gone.
+    pub missing: f32,
+    pub free_chair: f32,
+    /// Background of strong pills (working, merging) and of soft ones (waiting).
+    pub pill: f32,
+    pub pill_soft: f32,
+    /// Glow around status and tint dots.
+    pub dot_glow: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Transparency {
+    /// See-through window backgrounds, where the desktop supports it. Off by default.
+    pub enabled: bool,
+    /// Opacity of the window backgrounds when enabled (0.0 to 1.0). Text and cards stay opaque.
+    pub opacity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Motion {
+    /// Room selection highlight and the room view fading in.
+    pub select_ms: u64,
+    /// Sidebar opening and closing.
+    pub sidebar_ms: u64,
+}
+
+impl Default for Theme {
+    /// The V5 mockup's values.
+    fn default() -> Self {
+        let tint = |r: u8, g: u8, b: u8| Color { r, g, b, a: 1.0 };
+        Self {
+            name: "V5".into(),
+            colors: Colors::default(),
+            fonts: Fonts::default(),
+            sizes: Sizes::default(),
+            radii: Radii::default(),
+            card: CardStyle::default(),
+            opacity: Opacity::default(),
+            transparency: Transparency::default(),
+            motion: Motion::default(),
+            tints: [
+                ("claude", tint(108, 152, 112)),
+                ("codex", tint(92, 158, 150)),
+                ("opencode", tint(150, 130, 184)),
+                ("copilot", tint(184, 112, 140)),
+                ("local", tint(140, 142, 148)),
+                ("agy", tint(120, 150, 190)),
+                ("gemini", tint(120, 150, 190)),
+                ("cursor", tint(176, 150, 104)),
+                ("devin", tint(132, 150, 160)),
+            ]
+            .into_iter()
+            .map(|(name, color)| (name.to_owned(), color))
+            .collect(),
+        }
+    }
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Self {
+            base: Color::rgb(0x121315),
+            sidebar: Color::rgb(0x17181b),
+            bar: Color::rgb(0x151619),
+            raised: Color::rgb(0x25262a),
+            hover: Color::rgb(0x2f3035),
+            text: Color::rgb(0xf3f3f1),
+            muted: Color::rgb(0xa4a6aa),
+            faint: Color::rgb(0x8b8e94),
+            line: Color::rgba(0xf3f3f1, 0.10),
+            line_soft: Color::rgba(0xf3f3f1, 0.06),
+            accent: Color::rgb(0x3446f0),
+            accent_2: Color::rgb(0x7d89f7),
+            accent_3: Color::rgb(0xc3caff),
+            good: Color::rgb(0x3cc46b),
+            bad: Color::rgb(0xec835a),
+            warn: Color::rgb(0xe0a84a),
+            card_base: Color::rgb(0x17181a),
+            canvas_dot: Color::rgba(0xf3f3f1, 0.055),
+            region: Color::rgba(0x121315, 0.35),
+            shadow: Color::rgba(0x000000, 0.30),
+            neutral: Color::rgb(0x9698a0),
+        }
+    }
+}
+
+impl Default for Fonts {
+    fn default() -> Self {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        Self {
+            ui: names(&[
+                "Inter Tight",
+                "Inter",
+                "Noto Sans",
+                "Liberation Sans",
+                "DejaVu Sans",
+            ]),
+            mono: names(&[
+                "JetBrains Mono",
+                "Cascadia Mono",
+                "Noto Sans Mono",
+                "Liberation Mono",
+                "DejaVu Sans Mono",
+            ]),
+        }
+    }
+}
+
+impl Default for Sizes {
+    fn default() -> Self {
+        Self {
+            text: 13.0,
+            text_small: 11.0,
+            text_label: 12.0,
+            text_title: 15.0,
+            sidebar_width: 244.0,
+            bar_height: 40.0,
+            row_height: 28.0,
+            zone_height: 128.0,
+            card_head_height: 28.0,
+            pane_head_height: 30.0,
+            button: 24.0,
+            icon: 14.0,
+            icon_small: 12.0,
+            status_dot: 6.0,
+            tint_dot: 7.0,
+            canvas_dot: 1.2,
+            canvas_step: 18.0,
+            gap: 12.0,
+            pad: 12.0,
+            pad_small: 8.0,
+            tiny: 2.0,
+            small: 4.0,
+            icon_gap: 6.0,
+            marker: 3.0,
+            progress: 2.0,
+            chair_height: 38.0,
+            chair_min_width: 142.0,
+            min_window_width: 1100.0,
+            min_window_height: 640.0,
+            window_width: 1440.0,
+            window_height: 900.0,
+        }
+    }
+}
+
+impl Default for Radii {
+    fn default() -> Self {
+        Self {
+            card: 11.0,
+            pane: 11.0,
+            region: 14.0,
+            row: 7.0,
+            button: 6.0,
+            pill: 9.0,
+            chair: 8.0,
+            logo: 5.0,
+        }
+    }
+}
+
+impl Default for CardStyle {
+    fn default() -> Self {
+        Self {
+            wash: [0.10, 0.04, 0.025],
+            wash_middle: 0.55,
+            border: 0.24,
+            head: 0.08,
+            head_border: 0.16,
+            glow: 0.15,
+            glow_blur: 22.0,
+            shadow_blur: 24.0,
+            shadow_offset: 8.0,
+            pane_wash: [0.13, 0.06, 0.03],
+            pane_wash_middle: 0.45,
+            pane_border: 0.30,
+            pane_head: 0.16,
+            pane_glow: 0.16,
+            pane_glow_blur: 24.0,
+            pane_shadow_blur: 30.0,
+            pane_shadow_offset: 10.0,
+        }
+    }
+}
+
+impl Default for Opacity {
+    fn default() -> Self {
+        Self {
+            stopped: 0.75,
+            missing: 0.6,
+            free_chair: 0.5,
+            pill: 0.24,
+            pill_soft: 0.13,
+            dot_glow: 0.55,
+        }
+    }
+}
+
+impl Default for Transparency {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            opacity: 0.88,
+        }
+    }
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            select_ms: 160,
+            sidebar_ms: 180,
+        }
+    }
+}
+
+impl Theme {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut theme: Self = toml::from_str(text).map_err(|error| {
+            // One line, so it fits the tab bar: `line 3: unknown field ...`.
+            let message = error
+                .message()
+                .split('\n')
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            match error.span() {
+                Some(span) => {
+                    let line = text[..span.start.min(text.len())].matches('\n').count() + 1;
+                    format!("line {line}: {message}")
+                }
+                None => message,
+            }
+        })?;
+        theme.check()?;
+        // A [tints] table adds to or changes the default hues; it does not drop the others.
+        for (program, color) in Self::default().tints {
+            theme.tints.entry(program).or_insert(color);
+        }
+        Ok(theme)
+    }
+
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).expect("the theme always serializes")
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let t = &self.transparency;
+        if !(0.0..=1.0).contains(&t.opacity) {
+            return Err(format!(
+                "transparency.opacity must be between 0 and 1, not {}",
+                t.opacity
+            ));
+        }
+        let s = &self.sizes;
+        for (name, value) in [
+            ("text", s.text),
+            ("text_small", s.text_small),
+            ("text_label", s.text_label),
+            ("text_title", s.text_title),
+            ("row_height", s.row_height),
+            ("bar_height", s.bar_height),
+            ("canvas_step", s.canvas_step),
+        ] {
+            if !(value.is_finite() && value > 0.0) {
+                return Err(format!("sizes.{name} must be a positive number"));
+            }
+        }
+        if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
+            return Err("fonts.ui and fonts.mono need at least one family".into());
+        }
+        Ok(())
+    }
+
+    /// Hue for an agent program, `neutral` when the theme has none.
+    pub fn tint(&self, program: &str) -> Color {
+        self.tints
+            .get(program)
+            .copied()
+            .unwrap_or(self.colors.neutral)
+    }
+
+    /// A window background colour, made see-through only when transparency is on.
+    pub fn backdrop(&self, color: Color) -> Color {
+        if self.transparency.enabled {
+            color.fade(self.transparency.opacity)
+        } else {
+            color
+        }
+    }
+}
+
+/// The theme file the app reads: `--theme PATH`, else `theme.toml` in the roomia config folder
+/// (`$XDG_CONFIG_HOME/roomia`, default `~/.config/roomia`).
+pub fn default_path() -> Option<PathBuf> {
+    let config = env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(config.join("roomia").join("theme.toml"))
+}
+
+/// What the theme file held at the last check.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Loaded {
+    /// No file: the V5 defaults.
+    Default,
+    File(Box<Theme>),
+    /// The file could not be read or parsed. The app keeps the theme it had.
+    Error(String),
+}
+
+/// Watches one theme file by its modification time and size, so a change is picked up without a
+/// restart. Polled from a background task.
+#[derive(Debug)]
+pub struct ThemeSource {
+    path: Option<PathBuf>,
+    seen: Option<Option<(SystemTime, u64)>>,
+}
+
+impl ThemeSource {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self { path, seen: None }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// The file's state when it changed since the last call (always on the first call).
+    pub fn poll(&mut self) -> Option<Loaded> {
+        let stamp = self.path.as_deref().and_then(|path| {
+            let meta = fs::metadata(path).ok()?;
+            Some((meta.modified().ok()?, meta.len()))
+        });
+        if self.seen == Some(stamp) {
+            return None;
+        }
+        self.seen = Some(stamp);
+        let Some(path) = self.path.as_deref() else {
+            return Some(Loaded::Default);
+        };
+        Some(match fs::read_to_string(path) {
+            Ok(text) => match Theme::parse(&text) {
+                Ok(theme) => Loaded::File(Box::new(theme)),
+                Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Default,
+            Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_colour_forms() {
+        assert_eq!(Color::parse("#121315").unwrap(), Color::rgb(0x121315));
+        assert_eq!(Color::parse("#fff").unwrap(), Color::rgb(0xffffff));
+        let c = Color::parse("#f3f3f11a").unwrap();
+        assert_eq!((c.r, c.g, c.b), (0xf3, 0xf3, 0xf1));
+        assert!((c.a - 0x1a as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(
+            Color::parse("rgba(243, 243, 241, 0.10)").unwrap(),
+            Color::rgba(0xf3f3f1, 0.10)
+        );
+        assert_eq!(Color::parse("rgb(1,2,3)").unwrap(), Color::rgb(0x010203));
+        for bad in [
+            "",
+            "#12",
+            "#12345g",
+            "rgba(1,2,3)",
+            "rgb(256,0,0)",
+            "rgba(1,2,3,2)",
+            "red",
+        ] {
+            assert!(Color::parse(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn default_theme_round_trips_through_its_file_form() {
+        let theme = Theme::default();
+        let text = theme.to_toml();
+        let back = Theme::parse(&text).unwrap();
+        // Alphas go through two hex digits, so compare colours at that precision.
+        assert_eq!(back.colors.base, theme.colors.base);
+        assert!((back.colors.line.a - theme.colors.line.a).abs() < 0.5 / 255.0);
+        assert_eq!(back.sizes, theme.sizes);
+        assert_eq!(back.fonts, theme.fonts);
+        assert_eq!(back.tints.len(), theme.tints.len());
+        assert!(!back.transparency.enabled);
+    }
+
+    #[test]
+    fn a_partial_file_keeps_v5_for_the_rest() {
+        let theme = Theme::parse(
+            "[colors]\naccent = \"#ff0000\"\n[transparency]\nenabled = true\n[tints]\nclaude = \"#010203\"\n",
+        )
+        .unwrap();
+        assert_eq!(theme.colors.accent, Color::rgb(0xff0000));
+        assert_eq!(theme.colors.base, Colors::default().base);
+        assert!(theme.transparency.enabled);
+        assert_eq!(theme.transparency.opacity, Transparency::default().opacity);
+        assert_eq!(theme.tint("claude"), Color::rgb(0x010203));
+        assert_eq!(theme.tint("codex"), Theme::default().tint("codex"));
+        assert_eq!(theme.tint("unknown-program"), theme.colors.neutral);
+        assert_eq!(theme.sizes, Sizes::default());
+    }
+
+    #[test]
+    fn refuses_unknown_keys_and_bad_values() {
+        assert!(Theme::parse("[colors]\naccnet = \"#ff0000\"\n").is_err());
+        assert!(Theme::parse("[colors]\naccent = \"blue\"\n").is_err());
+        assert!(Theme::parse("[transparency]\nopacity = 1.5\n").is_err());
+        assert!(Theme::parse("[sizes]\ntext = 0\n").is_err());
+        assert!(Theme::parse("[fonts]\nui = []\n").is_err());
+    }
+
+    #[test]
+    fn backdrop_is_opaque_unless_transparency_is_on() {
+        let mut theme = Theme::default();
+        assert_eq!(theme.backdrop(theme.colors.base).a, 1.0);
+        theme.transparency.enabled = true;
+        theme.transparency.opacity = 0.5;
+        assert_eq!(theme.backdrop(theme.colors.base).a, 0.5);
+    }
+
+    #[test]
+    fn source_reports_changes_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.toml");
+        let mut source = ThemeSource::new(Some(path.clone()));
+        assert_eq!(source.poll(), Some(Loaded::Default));
+        assert_eq!(source.poll(), None);
+        fs::write(&path, "[colors]\naccent = \"#00ff00\"\n").unwrap();
+        match source.poll() {
+            Some(Loaded::File(theme)) => assert_eq!(theme.colors.accent, Color::rgb(0x00ff00)),
+            other => panic!("expected the file theme, got {other:?}"),
+        }
+        assert_eq!(source.poll(), None);
+        fs::write(&path, "[colors]\naccent = \"nope!\"\n").unwrap();
+        assert!(matches!(source.poll(), Some(Loaded::Error(_))));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(source.poll(), Some(Loaded::Default));
+        assert_eq!(ThemeSource::new(None).poll(), Some(Loaded::Default));
+    }
+}
