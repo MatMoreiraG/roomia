@@ -29,6 +29,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/read.rs` | no | the two blocking reads (`rooms`, `room`), run on background threads |
 | `src/state/quota_refresh.rs` | no | manual quota command and button state |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
+| `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
@@ -89,17 +90,25 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   ROOMIA ROOM ACCOUNT` on a PTY, with the room's project folder as working directory. The values
   are arguments, never part of the script, so nothing is quoted. The shell stays session leader,
   so `lead`'s user-terminal check sees what it sees in a terminal. The child gets `ROOMIA_APP=1`,
-  which silences `roomia statusline` output while keeping its state updates.
+  which silences `roomia statusline` output while keeping its state updates, and
+  `ROOMIA_APP_RECORD`, a fresh record path in a private folder under the leaders registry.
   `roomia-term` removes the launching terminal's variables and `CLAUDE*`, and keeps `ROOMIA_*`.
+- **Status.** When a Claude Code hook forwards its JSON to `roomia statusline`, the selected
+  room's one-second background read also reads that run's record. The pane head shows the model,
+  effort, context usage with a thin bar, and five-hour usage where present. Percentages are rounded
+  to whole numbers, green below 50, amber below 75, and red from 75. The head says
+  `waiting for data` until there is a usable report from this run. A custom Claude Code status
+  script can skip drawing in the app and still forward its JSON.
 - **Nothing starts on its own.** Selecting a room, `--room` and every timer only read. A start
   happens in `start_leader`/`restart_leader`, which only button clicks call.
 - **Switching rooms.** Terminals are kept by room folder for the life of the app. Another room
   only stops drawing them; their programs keep running and their grids keep filling. Coming back
   shows the same terminal and gives it the keyboard focus; a room without one takes the focus away,
   so keys never reach a hidden terminal.
-- **Exit.** The pane head shows `leader running here` or `leader exited (with code N / ended by
-  SIGNAL)`, the sidebar row `leader` or `leader exited`. An exited pane keeps its last screen
-  and offers Resume last session when supported, Start again and Close.
+- **Exit.** Ending a run removes its status record and its private folder. The pane head shows
+  `leader exited (with code N / ended by SIGNAL)` and the sidebar row shows `leader exited`.
+  An exited pane keeps its last screen and offers Resume last session when supported, Start again
+  and Close.
 - **Close.** Closing the window while a leader runs shows a confirmation over the window (rooms
   and accounts listed). Confirming ends every leader's process tree off the UI thread
   (`roomia_term::reap::end`: `SIGHUP` to the PTY session and every descendant of its leader, 1.5 s

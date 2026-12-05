@@ -19,6 +19,7 @@ libc = "0.2"
 anyhow = "1"
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 toml = "1.2"
 tempfile = "3"
 # Core is read in process; the app never becomes a dependency of core.

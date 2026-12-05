@@ -17,6 +17,7 @@ use super::{
 use crate::{
     state::{
         Details,
+        leader_status::{LeaderStatus, Level, Usage},
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
@@ -202,13 +203,8 @@ impl RoomiaApp {
                     .child(leader),
             )
             .map(|el| {
-                if lead == Some(true) {
-                    el.child(pill(
-                        &theme,
-                        "leader running here",
-                        c.good,
-                        c.good.alpha(theme.opacity.pill_soft),
-                    ))
+                if let Some(pane) = terminal.filter(|pane| pane.live()) {
+                    el.child(leader_status(&theme, pane.status.as_ref()))
                 } else if elsewhere {
                     el.child(pill(
                         &theme,
@@ -731,6 +727,74 @@ impl RoomiaApp {
                         })))
                     }),
             )
+    }
+}
+
+fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let Some(status) = status else {
+        return div().text_color(hsla(c.muted)).child("waiting for data");
+    };
+    let identity = match (&status.model, &status.effort) {
+        (Some(model), Some(effort)) => Some(format!("{model} · {effort}")),
+        (model, effort) => model.as_ref().or(effort.as_ref()).cloned(),
+    };
+    let context = status.context.map(|usage| {
+        let colour = hsla(usage_colour(theme, usage));
+        let fill = usage.percent.clamp(0, 100) as f32 / 100.0;
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(s.tiny))
+            .child("ctx")
+            .child(
+                div()
+                    .w(px(s.leader_context_bar_width))
+                    .h(px(s.leader_context_bar_height))
+                    .bg(hsla(c.line_soft))
+                    .child(div().w(gpui::relative(fill)).h_full().bg(colour)),
+            )
+            .child(
+                div()
+                    .text_color(colour)
+                    .child(format!("{}%", usage.percent)),
+            )
+    });
+    let five_hour = status.five_hour.map(|usage| {
+        div()
+            .flex_none()
+            .text_color(hsla(usage_colour(theme, usage)))
+            .child(format!("5h {}%", usage.percent))
+    });
+    let parts = [
+        identity.map(|text| div().min_w_0().truncate().child(text)),
+        context,
+        five_hour,
+    ];
+    let mut line = div()
+        .flex()
+        .items_center()
+        .min_w_0()
+        .gap(px(s.icon_gap))
+        .whitespace_nowrap()
+        .text_color(hsla(c.text));
+    for (index, part) in parts.into_iter().flatten().enumerate() {
+        if index > 0 {
+            line = line.child(div().flex_none().text_color(hsla(c.muted)).child("│"));
+        }
+        line = line.child(part);
+    }
+    line
+}
+
+fn usage_colour(theme: &Theme, usage: Usage) -> Color {
+    let c = &theme.colors;
+    match usage.level() {
+        Level::Green => c.good,
+        Level::Amber => c.warn,
+        Level::Red => c.leader_status_red,
     }
 }
 
