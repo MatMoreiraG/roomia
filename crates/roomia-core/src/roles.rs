@@ -27,7 +27,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # path = "/absolute/project"  # defaults to room directory
 # default_junior = "exclusive"
 # default_senior = "shared"
-# worktrees = false  # give each writing job its own Git checkout and merge on success
+# worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
 # [merge]
 # on_conflict = "ask_leader"  # ask_leader | same_agent | resolver
 # resolver_agent = ""  # required when on_conflict = "resolver"

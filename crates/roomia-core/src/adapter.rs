@@ -555,7 +555,16 @@ fn worktree_unavailable(room: &Room) -> Result<Option<&'static str>> {
         );
         Ok(output.stdout)
     };
-    let root = git(&["rev-parse", "--show-toplevel"])?;
+    let root = match git(&["rev-parse", "--show-toplevel"]) {
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(Some("Git is not installed"));
+        }
+        root => root?,
+    };
     let error = String::from_utf8_lossy(&root.stderr);
     if !root.status.success()
         && (error.contains("not a git repository") || error.contains("must be run in a work tree"))
@@ -766,9 +775,12 @@ fn run_call(
     let can_commit = capabilities.can.contains(&roles::Action::Commit);
     let writes_workspace = scope != roles::EditScope::ReadOnly || can_commit;
     let mut fallback_warning = None;
+    // Worktrees are on by default. Falling back to the shared checkout (no Git, submodules, a
+    // detached HEAD...) is only reported when the call or room.toml asked for a worktree.
+    let requested = config.worktree.or(policy.worktrees);
     if scope != roles::EditScope::Deliverables
         && writes_workspace
-        && config.worktree.unwrap_or(policy.worktrees)
+        && requested.unwrap_or(policy.worktrees())
     {
         jobs::update_cli(|cli| *cli = Default::default());
         let unavailable = match worktree_unavailable(room)? {
@@ -786,6 +798,7 @@ fn run_call(
             },
         };
         fallback_warning = unavailable
+            .filter(|_| requested.is_some())
             .map(|reason| format!("worktree unavailable: {reason}; used the shared checkout"));
     }
     if let Some(worktree) = &worktree {

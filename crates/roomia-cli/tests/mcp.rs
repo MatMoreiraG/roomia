@@ -156,6 +156,22 @@ fn transcript(room: &Room, path: &Path, lines: &[Value], malformed: bool) -> Res
     Ok(responses)
 }
 
+/// Replaces the room.toml of a room made by `Room::init_with_workspace` with one that keeps its
+/// workspace and sets `[workspace] worktrees = false`.
+fn share_the_checkout(room: &Room) -> Result<()> {
+    fs::write(
+        room.path().join("room.toml"),
+        format!(
+            "[workspace]\npath = {}\nworktrees = false\n",
+            serde_json::to_string(&room.workspace())?
+        ),
+    )?;
+    let reopened = Room::open(room.path())?;
+    anyhow::ensure!(reopened.workspace() == room.workspace());
+    anyhow::ensure!(!roomia_core::call_policy::RoomPolicy::load(room.path())?.worktrees());
+    Ok(())
+}
+
 fn content(reply: &Value) -> &str {
     reply["result"]["content"][0]["text"].as_str().unwrap()
 }
@@ -816,6 +832,8 @@ fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
     ])?;
     fs::write(workspace.join("unrelated.txt"), "already present")?;
     let room = Room::init_with_workspace(dir.path().join("room"), Some(&workspace))?;
+    // The fake keeps its session counters in ignored files of the checkout it runs in.
+    share_the_checkout(&room)?;
     let fake = dir.path().join("codex");
     fs::write(
         &fake,
@@ -2525,7 +2543,11 @@ impl WorktreeFixture {
         fixture.git(&project, &["init", "-b", "room-target"])?;
         fixture.git(&project, &["add", "."])?;
         fixture.git(&project, &["commit", "-m", "initial"])?;
-        let worktrees = if enabled { "worktrees = true\n" } else { "" };
+        let worktrees = if enabled {
+            "worktrees = true\n"
+        } else {
+            "worktrees = false\n"
+        };
         fs::write(
             fixture.room.path().join("room.toml"),
             format!(
@@ -2619,6 +2641,16 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn command(&self) -> Command {
         cli(&self.room, self.root.path())
+    }
+
+    /// Removes the fixture's `worktrees` key, so the room uses the default.
+    fn unset_worktrees(&self) -> Result<()> {
+        let path = self.room.path().join("room.toml");
+        let text = fs::read_to_string(&path)?;
+        let unset = text.replacen("worktrees = true\n", "", 1);
+        anyhow::ensure!(unset != text, "the fixture has no worktrees key");
+        fs::write(path, unset)?;
+        Ok(())
     }
 
     fn call(&self, args: &[&str]) -> Result<Value> {
@@ -2855,7 +2887,155 @@ fn isolated_merge_leaves_the_dirty_main_index_and_working_files_intact() -> Resu
 }
 
 #[test]
-fn default_mode_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
+fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    fixture.unset_worktrees()?;
+    let project = fixture.room.workspace();
+    // An ignored build directory the job checkout would rebuild from cold.
+    fs::create_dir(project.join("target"))?;
+    fs::write(project.join("target/artifact"), vec![1u8; 96 * 1024])?;
+    fs::create_dir_all(project.join(".git/info"))?;
+    fs::write(project.join(".git/info/exclude"), "/target/\n")?;
+    let head = fixture.git(&project, &["rev-parse", "HEAD"])?;
+
+    let first = fixture
+        .command()
+        .args(["call", "chair-a", "dirty"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{stderr}");
+    let note = stderr
+        .lines()
+        .find(|line| line.starts_with("Note: Writing jobs get their own Git checkout"))
+        .with_context(|| format!("missing checkout estimate: {stderr}"))?;
+    assert!(
+        note.contains("tracked files")
+            && note.contains("target/ in the project uses")
+            && note.contains("KiB")
+            && note.contains("worktrees = false under [workspace]"),
+        "{note}"
+    );
+    // The note comes before the job, which then ran in its own checkout and landed.
+    assert_ne!(
+        fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+        project.to_str().unwrap()
+    );
+    assert_eq!(fs::read_to_string(project.join("saved"))?, "job change\n");
+    assert_ne!(fixture.git(&project, &["rev-parse", "HEAD"])?, head);
+
+    // Once per room.
+    let second = fixture
+        .command()
+        .args(["call", "chair-a", "ordinary"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(!stderr.contains("Writing jobs get their own"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(project.join("ordinary"))?,
+        "shared checkout\n"
+    );
+    assert_eq!(fixture.git(&project, &["status", "--porcelain"])?, "");
+
+    let listed = fixture.command().arg("worktrees").output()?;
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        stdout.starts_with("Each job checkout: about ") && stdout.contains("(target/)"),
+        "{stdout}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_first_mcp_writing_call_returns_the_disk_estimate_before_its_checkout() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    fixture.unset_worktrees()?;
+    let mcp = |name: &str, args: Value| -> Result<Value> {
+        let reply = transcript(
+            &fixture.room,
+            fixture.root.path(),
+            &[tool(1, name, args)],
+            false,
+        )?;
+        Ok(data(&reply[0]))
+    };
+    let call = |task: &str| mcp("call_agent", json!({"agent": "chair-a", "task": task}));
+    // The estimate moves the first call to the background, so the leader reads it while the
+    // job starts and can cancel it.
+    let first = call("dirty")?;
+    let warning = first["warning"].as_str().context("missing estimate")?;
+    assert!(
+        warning.contains("Writing jobs get their own Git checkout")
+            && warning.contains("worktrees = false under [workspace]"),
+        "{first}"
+    );
+    fixture.wait(&first)?;
+    let done = mcp("job_result", json!({"id": first["id"]}))?;
+    assert_eq!(done["merge"]["state"], "accepted_unverified", "{done}");
+    // Later calls stay synchronous and carry no estimate.
+    let second = call("ordinary")?;
+    assert_eq!(second["text"], "done", "{second}");
+    assert!(
+        !second["warning"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Writing jobs get their own"),
+        "{second}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_default_falls_back_quietly_outside_git() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    fixture.unset_worktrees()?;
+    let project = fixture.room.workspace();
+    fs::rename(project.join(".git"), fixture.root.path().join("git-backup"))?;
+    let output = fixture
+        .command()
+        .args(["call", "chair-a", "ordinary"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("worktree unavailable") && !stderr.contains("Writing jobs"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("ordinary"))?,
+        "shared checkout\n"
+    );
+    assert!(!fixture.room.path().join(".worktree-notice").exists());
+    Ok(())
+}
+
+#[test]
+fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() -> Result<()> {
+    let fixture = WorktreeFixture::new(false, "required")?;
+    let project = fixture.room.workspace();
+    let output = fixture
+        .command()
+        .args(["call", "chair-a", "ordinary"])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("Writing jobs get their own"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("chair-a/cwd"))?,
+        project.to_str().unwrap()
+    );
+    assert!(!fixture.room.path().join(".worktree-notice").exists());
+    assert!(!fixture.root.path().join("state/roomia/worktrees").exists());
+    let listed = fixture.command().arg("worktrees").output()?;
+    assert!(
+        String::from_utf8_lossy(&listed.stdout)
+            .starts_with("Worktrees are off for this room ([workspace] worktrees = false).")
+    );
+    Ok(())
+}
+
+#[test]
+fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
     for enabled in [false, true] {
         let fixture = WorktreeFixture::new(enabled, "required")?;
         let project = fixture.room.workspace();
@@ -4539,7 +4719,8 @@ fn cli_approval_and_unwrapped_git_and_protected_path_audit() -> Result<()> {
     )?;
     fs::write(
         room.path().join("room.toml"),
-        "[protect]\npaths = ['deploy/**']\n",
+        // The audit of the shared checkout is under test, not a job worktree.
+        "[workspace]\nworktrees = false\n[protect]\npaths = ['deploy/**']\n",
     )?;
     fs::create_dir(room.path().join("deploy"))?;
     fs::write(room.path().join("deploy/settings.txt"), "before")?;
