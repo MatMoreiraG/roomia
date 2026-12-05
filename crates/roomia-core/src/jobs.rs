@@ -606,6 +606,12 @@ pub fn brief_output_path(task: &str) -> Option<&str> {
 
 pub struct Jobs(PathBuf);
 
+pub(crate) struct JobSnapshot {
+    pub visible: Vec<Job>,
+    pub unread: Vec<Job>,
+    pub parked: Vec<crate::merge_queue::ParkedMerge>,
+}
+
 #[derive(Default)]
 pub struct Submission {
     pub max_unread: Option<usize>,
@@ -2025,13 +2031,19 @@ impl Jobs {
         Ok(())
     }
 
-    /// Read the visible jobs and unread results without taking the jobs lock or saving.
-    pub(crate) fn snapshot(&self, now: DateTime<Utc>) -> Result<(Vec<Job>, Vec<Job>)> {
+    /// Read jobs and parked merges without taking the jobs lock or saving.
+    pub(crate) fn snapshot(&self, now: DateTime<Utc>) -> Result<JobSnapshot> {
         let mut jobs = self.records()?;
+        let parked = Self::parked_from(&jobs);
         for job in &mut jobs {
             project(job, &self.0, now);
         }
-        Ok(Self::snapshot_lists(jobs, now))
+        let (visible, unread) = Self::snapshot_lists(jobs, now);
+        Ok(JobSnapshot {
+            visible,
+            unread,
+            parked,
+        })
     }
 
     pub(crate) fn refresh_snapshot(&self) -> Result<(Vec<Job>, Vec<Job>)> {
@@ -2128,20 +2140,26 @@ impl Jobs {
     }
 
     pub(crate) fn parked_merges(&self) -> Result<Vec<crate::merge_queue::ParkedMerge>> {
-        let mut jobs = self.records()?;
-        jobs.sort_unstable_by(|a, b| b.finished.cmp(&a.finished).then_with(|| a.id.cmp(&b.id)));
-        Ok(jobs
-            .into_iter()
+        Ok(Self::parked_from(&self.records()?))
+    }
+
+    fn parked_from(jobs: &[Job]) -> Vec<crate::merge_queue::ParkedMerge> {
+        let mut parked: Vec<_> = jobs
+            .iter()
             .filter_map(|job| {
-                let merge = job.merge?;
-                (job.status == Status::Blocked && merge["state"] == "parked").then(|| {
-                    crate::merge_queue::ParkedMerge {
-                        id: job.id,
-                        reason: merge["reason"].clone(),
-                    }
-                })
+                let merge = job.merge.as_ref()?;
+                (job.status == Status::Blocked && merge["state"] == "parked")
+                    .then_some((job, merge))
             })
-            .collect())
+            .collect();
+        parked.sort_unstable_by_key(|(job, _)| (std::cmp::Reverse(job.finished), &job.id));
+        parked
+            .into_iter()
+            .map(|(job, merge)| crate::merge_queue::ParkedMerge {
+                id: job.id.clone(),
+                reason: merge["reason"].clone(),
+            })
+            .collect()
     }
 
     pub(crate) fn can_clean_worktree(&self, id: &str) -> Result<bool> {
@@ -3460,7 +3478,9 @@ mod tests {
         ] {
             let temp = tempfile::tempdir()?;
             let jobs = Jobs(temp.path().join("jobs"));
-            let (visible, unread) = jobs.snapshot(now)?;
+            let JobSnapshot {
+                visible, unread, ..
+            } = jobs.snapshot(now)?;
             assert!(visible.is_empty() && unread.is_empty());
             assert!(!jobs.0.exists());
 
@@ -3483,7 +3503,11 @@ mod tests {
             let original = serde_json::to_vec(&job)?;
             fs::write(&path, &original)?;
 
-            let (mut visible, mut unread) = jobs.snapshot(now)?;
+            let JobSnapshot {
+                mut visible,
+                mut unread,
+                ..
+            } = jobs.snapshot(now)?;
             assert_eq!(fs::read(&path)?, original);
             for projected in visible.iter().chain(&unread) {
                 assert_eq!(projected.status, expected);

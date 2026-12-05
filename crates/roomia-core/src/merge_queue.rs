@@ -219,6 +219,13 @@ pub fn status(room: &Room) -> Result<Value> {
 }
 
 pub fn snapshot(room: &Room) -> Result<MergeQueueView> {
+    snapshot_with_parked(room, None)
+}
+
+pub(crate) fn snapshot_with_parked(
+    room: &Room,
+    parked: Option<Vec<ParkedMerge>>,
+) -> Result<MergeQueueView> {
     let queue = Queue {
         dir: snapshot_dir(room)?,
     };
@@ -238,7 +245,10 @@ pub fn snapshot(room: &Room) -> Result<MergeQueueView> {
     Ok(MergeQueueView {
         length,
         testing,
-        parked: Jobs::new(room).parked_merges()?,
+        parked: match parked {
+            Some(parked) => parked,
+            None => Jobs::new(room).parked_merges()?,
+        },
     })
 }
 

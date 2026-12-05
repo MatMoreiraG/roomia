@@ -122,6 +122,14 @@ fn check_read_only(root: &Path) -> Result<()> {
             }))?,
         )?;
     }
+    fs::write(
+        jobs.join("parked.json"),
+        serde_json::to_vec(&json!({
+            "id": "parked", "status": "blocked", "agent": "codex", "pid": 0,
+            "task": "Check the output", "started": earlier, "finished": earlier,
+            "merge": {"state": "parked", "reason": "fixture reason"},
+        }))?,
+    )?;
     let handoffs = room.path().join("deliverables/handoff");
     fs::create_dir_all(&handoffs)?;
     fs::write(handoffs.join("handoff.result.md"), "Result")?;
@@ -166,6 +174,10 @@ fn check_read_only(root: &Path) -> Result<()> {
     }
     let profile = view.profile.unwrap().unwrap();
     assert!(profile.custom);
+    let parked = view.merge_queue.unwrap().parked;
+    assert_eq!(parked.len(), 1);
+    assert_eq!(parked[0].id, "parked");
+    assert_eq!(parked[0].reason, "fixture reason");
     for name in ["cursor", "devin", "local", "opencode"] {
         assert!(
             view.installed_agents.iter().any(|agent| agent == name),
