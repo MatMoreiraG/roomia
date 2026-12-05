@@ -1,4 +1,4 @@
-//! The retractable sidebar: the rooms list from the registry.
+//! The retractable sidebar: the rooms list and account quotas.
 
 use std::{ops::Range, time::Duration};
 
@@ -61,6 +61,7 @@ impl RoomiaApp {
         };
         let label = div()
             .flex()
+            .flex_none()
             .justify_between()
             .px(px(s.pad + s.small))
             .pt(px(s.pad_small + s.tiny))
@@ -74,6 +75,8 @@ impl RoomiaApp {
         let rows: AnyElement = if let Some(error) = self.shell.index_error() {
             div()
                 .flex_1()
+                .min_h_0()
+                .overflow_hidden()
                 .px(px(s.pad + s.small))
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.bad))
@@ -82,6 +85,8 @@ impl RoomiaApp {
         } else if self.shell.index_loaded() && count == 0 {
             div()
                 .flex_1()
+                .min_h_0()
+                .overflow_hidden()
                 .px(px(s.pad + s.small))
                 .text_size(px(s.text_label))
                 .text_color(hsla(c.faint))
@@ -97,6 +102,7 @@ impl RoomiaApp {
             )
             .track_scroll(&self.list_scroll)
             .flex_1()
+            .min_h_0()
             .px(px(s.pad_small))
             .py(px(s.tiny))
             .into_any_element()
@@ -167,7 +173,16 @@ impl RoomiaApp {
             .child(head)
             .child(label)
             .child(rows)
-            .child(footer);
+            .child(footer)
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .h(px(s.quota_card_height))
+                    .max_h(gpui::relative(s.quota_max_height_fraction))
+                    .p(px(s.pad_small))
+                    .child(self.quota_card()),
+            );
 
         let open = self.sidebar_open;
         let shell = div()

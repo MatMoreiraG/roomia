@@ -241,9 +241,14 @@ pub struct Sizes {
     /// Minimum height of an occupied chair.
     pub chair_height: f32,
     pub chair_min_width: f32,
+    pub quota_card_height: f32,
+    /// The largest share of the sidebar the quota card can occupy.
+    pub quota_max_height_fraction: f32,
+    /// Minimum space for the account name when credits appear alongside it.
     pub quota_account_width: f32,
     pub quota_text: f32,
     pub quota_line_height: f32,
+    pub quota_bar_min_width: f32,
     pub quota_bar_height: f32,
     pub quota_mark_height: f32,
     pub quota_mark_width: f32,
@@ -494,9 +499,10 @@ impl Default for Fonts {
 
 impl Default for Sizes {
     fn default() -> Self {
+        let text_small = 13.5;
         Self {
             text: 13.0,
-            text_small: 13.5,
+            text_small,
             text_label: 15.0,
             text_title: 15.0,
             sidebar_width: 244.0,
@@ -504,7 +510,7 @@ impl Default for Sizes {
             row_height: 28.0,
             zone_height: 128.0,
             card_border_width: 1.0,
-            card_head_height: 35.0,
+            card_head_height: 28.0,
             pane_head_height: 30.0,
             button: 24.0,
             icon: 14.0,
@@ -524,9 +530,12 @@ impl Default for Sizes {
             chair_line_gap: 3.0,
             chair_height: 44.0,
             chair_min_width: 174.0,
+            quota_card_height: 224.0,
+            quota_max_height_fraction: 0.45,
             quota_account_width: 64.0,
-            quota_text: 10.5,
-            quota_line_height: 10.5,
+            quota_text: text_small,
+            quota_line_height: text_small,
+            quota_bar_min_width: 24.0,
             quota_bar_height: 2.0,
             quota_mark_height: 3.0,
             quota_mark_width: 2.0,
@@ -545,6 +554,10 @@ impl Sizes {
 
     pub fn card_body_pad_y(&self) -> f32 {
         self.pad_small * 0.5
+    }
+
+    pub fn card_height_with_body(&self, content_height: f32) -> f32 {
+        self.card_strip_height() + 2.0 * self.card_body_pad_y() + content_height
     }
 
     pub fn chair_line_height(&self) -> f32 {

@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 
 use roomia_core::view::RoomEntry;
 
-use self::{room::RoomDetails, rooms::RoomList};
+use self::{
+    room::{QuotaRow, RoomDetails},
+    rooms::RoomList,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Details {
@@ -30,6 +33,8 @@ pub struct Shell {
     /// Counts selections, so each one can start its own animation.
     pub selection: u64,
     details: Option<Details>,
+    /// Keep the displayed account quotas while a newly selected room loads.
+    previous_quotas: Vec<QuotaRow>,
 }
 
 impl Shell {
@@ -79,12 +84,22 @@ impl Shell {
         }
         self.selected = Some(path.to_owned());
         self.selection += 1;
-        self.details = Some(Details::Loading);
+        if let Some(Details::Ready(details)) = self.details.replace(Details::Loading) {
+            self.previous_quotas = details.quotas;
+        }
         true
     }
 
     pub fn details(&self) -> Option<&Details> {
         self.details.as_ref()
+    }
+
+    pub fn quotas(&self) -> &[QuotaRow] {
+        match self.details() {
+            Some(Details::Ready(details)) => &details.quotas,
+            Some(Details::Loading) => &self.previous_quotas,
+            _ => &[],
+        }
     }
 
     /// Applies a room read. A read for a room that is no longer selected is dropped. Returns
@@ -100,6 +115,7 @@ impl Shell {
         if self.details.as_ref() == Some(&details) {
             return false;
         }
+        self.previous_quotas = Vec::new();
         self.details = Some(details);
         true
     }
@@ -176,5 +192,32 @@ mod tests {
             shell.details(),
             Some(&Details::Failed("folder is gone".into()))
         );
+    }
+
+    #[test]
+    fn keeps_account_quotas_visible_until_the_new_room_snapshot_arrives() {
+        let mut shell = Shell::default();
+        let first = Path::new("/a");
+        let next = Path::new("/b");
+        let latest = Path::new("/c");
+        let mut room = details("/a");
+        let row = QuotaRow {
+            account: "work".into(),
+            status: room::QuotaStatus::Error("Quota cache unavailable".into()),
+        };
+        room.quotas.push(row.clone());
+
+        assert!(shell.quotas().is_empty());
+        shell.select(first);
+        assert!(shell.quotas().is_empty());
+        assert!(shell.set_details(first, Ok(room)));
+        assert_eq!(shell.quotas(), std::slice::from_ref(&row));
+
+        shell.select(next);
+        shell.select(latest);
+        assert!(!shell.set_details(next, Ok(details("/b"))));
+        assert_eq!(shell.quotas(), std::slice::from_ref(&row));
+        assert!(shell.set_details(latest, Ok(details("/c"))));
+        assert!(shell.quotas().is_empty());
     }
 }
