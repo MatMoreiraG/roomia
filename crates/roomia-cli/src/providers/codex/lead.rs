@@ -5,7 +5,9 @@ use std::{path::Path, process::Command};
 use roomia_core::instances::LEADER_VAR;
 use serde_json::json;
 
-use crate::lead::{Lead, McpServer};
+use anyhow::Result;
+
+use crate::lead::{Lead, McpServer, Resume, SessionArgs};
 
 pub(crate) fn configure(cmd: &mut Command, server: &McpServer, lead: &Lead) {
     // JSON strings and arrays of strings are valid TOML values. Codex passes MCP servers
@@ -31,6 +33,22 @@ pub(crate) fn instructions_note(lead: &Lead, home: &Path) -> Option<String> {
             dir.display(),
             global.display()
         )
+    })
+}
+
+/// The session part of a Codex launch (`roomia_core::adapters::codex::LEAD_SESSIONS`): nothing
+/// for a new session (Codex has no option to set its id); `codex resume [ID]` or `codex fork
+/// [ID]`, which show Codex's list of this folder's sessions without an id. The id of a fork, or
+/// of a session picked from the list, is not known to roomia.
+pub(crate) fn session(resume: Option<&Resume>) -> Result<SessionArgs> {
+    let Some(resume) = resume else {
+        return Ok(SessionArgs::default());
+    };
+    let subcommand = if resume.fork { "fork" } else { "resume" };
+    Ok(SessionArgs {
+        subcommand: vec![subcommand.into()],
+        args: resume.session.iter().cloned().collect(),
+        id: resume.session.clone().filter(|_| !resume.fork),
     })
 }
 
@@ -61,6 +79,7 @@ mod tests {
             home.path(),
             &[],
             false,
+            &crate::lead::SessionArgs::default(),
         ));
         assert_eq!(
             args(&cmd),

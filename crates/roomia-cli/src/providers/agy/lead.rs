@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 
-use crate::lead::McpServer;
+use crate::lead::{McpServer, Resume, SessionArgs};
 
 /// Where agy reads its MCP servers (`crates/NOTES.md`, Gemini CLI and Antigravity).
 const MCP_CONFIG: &str = ".gemini/config/mcp_config.json";
@@ -43,4 +43,23 @@ fn registered(file: &Path, room: &Path) -> bool {
                 .filter_map(Value::as_str)
                 .any(|arg| arg == room.to_string_lossy() || real(arg).as_deref() == Some(room))
         })
+}
+
+/// The session part of an agy launch (`roomia_core::adapters::agy::LEAD_SESSIONS`): nothing for
+/// a new session (no option to set its id); `--conversation ID` to resume; no fork.
+pub(crate) fn session(resume: Option<&Resume>) -> anyhow::Result<SessionArgs> {
+    let Some(resume) = resume else {
+        return Ok(SessionArgs::default());
+    };
+    if resume.fork {
+        anyhow::bail!("agy has no option to branch a conversation");
+    }
+    let Some(id) = resume.session.clone() else {
+        anyhow::bail!("agy needs the conversation id to resume (roomia lead agy --resume ID)");
+    };
+    Ok(SessionArgs {
+        args: vec!["--conversation".into(), id.clone()],
+        id: Some(id),
+        ..SessionArgs::default()
+    })
 }

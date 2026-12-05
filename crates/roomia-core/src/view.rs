@@ -32,7 +32,7 @@ pub mod json;
 mod watch;
 
 pub use crate::merge_queue::{MergeQueueView, ParkedMerge, QueueHead};
-pub use index::{RoomEntry, RoomsIndex};
+pub use index::{RoomEntry, RoomsIndex, RunningLeader};
 pub use watch::{WatchSet, index_watch_paths, watch_paths};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

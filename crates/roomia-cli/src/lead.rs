@@ -16,10 +16,11 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use roomia_core::{instances::LEADER_VAR, quota, statusline};
+use roomia_core::{instances::LEADER_VAR, leaders, quota, statusline};
 use serde_json::{Value, json};
 
 use crate::{account, providers};
@@ -138,9 +139,48 @@ fn mcp_server(lead: &Lead, room: &Path, exe: &Path) -> McpServer {
     }
 }
 
+/// Resume a session instead of starting a new one (`roomia lead --resume [ID] [--fork]`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Resume {
+    /// The session to resume; `None` asks the program to show its own list, where it has one.
+    pub session: Option<String>,
+    /// Resume a copy under a new id, leaving the original as it is.
+    pub fork: bool,
+}
+
+/// What a launch adds for its session, from the program's module (`providers/<program>/lead.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionArgs {
+    /// Words before every other argument (Codex's `resume` or `fork` subcommand).
+    pub subcommand: Vec<String>,
+    /// Words before the user's extra arguments.
+    pub args: Vec<String>,
+    /// The session id the leader will run, when roomia knows it.
+    pub id: Option<String>,
+}
+
+/// The session arguments for `service`: a new session (with an id roomia picks, where the program
+/// takes one) or `resume`. Refuses what the program cannot do (`leaders::support`).
+pub fn session_args(
+    service: &str,
+    resume: Option<&Resume>,
+    extra: &[String],
+) -> Result<SessionArgs> {
+    match service {
+        "claude" => providers::claude_code::lead::session(resume, extra),
+        "codex" => providers::codex::lead::session(resume),
+        "opencode" => providers::opencode::lead::session(resume),
+        "copilot" => providers::copilot::lead::session(resume, extra),
+        "agy" => providers::agy::lead::session(resume),
+        other => bail!("roomia lead cannot start {other}"),
+    }
+}
+
 /// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server, or the
 /// setup to do first when the CLI takes MCP servers only from a file. For Claude Code,
-/// `job_notifications` means `job_channel::prepare` registered roomia's channel entry.
+/// `job_notifications` means `job_channel::prepare` registered roomia's channel entry. `session`
+/// comes from [`session_args`].
+#[allow(clippy::too_many_arguments)]
 pub fn command(
     lead: &Lead,
     room: &Path,
@@ -148,9 +188,13 @@ pub fn command(
     home: &Path,
     extra: &[String],
     job_notifications: bool,
+    session: &SessionArgs,
 ) -> Result<Launch> {
     let service = lead.service.as_str();
     let mut cmd = base_command(lead);
+    cmd.args(&session.subcommand);
+    let with_session: Vec<String> = session.args.iter().chain(extra).cloned().collect();
+    let extra = with_session.as_slice();
     let server = mcp_server(lead, room, exe);
     match service {
         "claude" => {
@@ -178,8 +222,15 @@ pub fn command(
     Ok(Launch::Run(cmd))
 }
 
-pub fn run(room: &Path, name: &str, extra: &[String], no_job_notifications: bool) -> Result<()> {
+pub fn run(
+    room: &Path,
+    name: &str,
+    extra: &[String],
+    no_job_notifications: bool,
+    resume: Option<&Resume>,
+) -> Result<()> {
     let lead = resolve(name)?;
+    let session = session_args(&lead.service, resume, extra)?;
     let home = PathBuf::from(env::var_os("HOME").context("HOME is not set")?);
     if let Some(dir) = &lead.dir {
         fs::DirBuilder::new()
@@ -205,10 +256,18 @@ pub fn run(room: &Path, name: &str, extra: &[String], no_job_notifications: bool
             &mcp_server(&lead, &room, &exe),
             wanted,
         );
-    match command(&lead, &room, &exe, &home, extra, job_notifications)? {
+    match command(
+        &lead,
+        &room,
+        &exe,
+        &home,
+        extra,
+        job_notifications,
+        &session,
+    )? {
         Launch::Run(cmd) => {
-            let error = roomia_core::platform::exec(cmd);
-            bail!("could not start {}: {error}", lead.service)
+            let code = run_recorded(cmd, &lead, &room, &session, resume)?;
+            std::process::exit(code)
         }
         Launch::Setup(text) => {
             println!("{text}");
@@ -218,6 +277,127 @@ pub fn run(room: &Path, name: &str, extra: &[String], no_job_notifications: bool
             );
             Ok(())
         }
+    }
+}
+
+/// Start the leader's CLI as a child, record it for the room (`roomia_core::leaders`) while it
+/// runs, and remove the record when it exits. The CLI gets the terminal as before: it is in this
+/// process's group, so the terminal's Ctrl+C and Ctrl+\ reach it directly (this process ignores
+/// them), and a hangup or `SIGTERM` sent to this process is passed on to it. Returns the exit code
+/// to leave with.
+fn run_recorded(
+    mut cmd: Command,
+    lead: &Lead,
+    room: &Path,
+    session: &SessionArgs,
+    resume: Option<&Resume>,
+) -> Result<i32> {
+    let dir = leaders::directory();
+    if let Ok(dir) = &dir {
+        leaders::sweep(dir);
+    }
+    let run = leaders::new_run_id();
+    cmd.env(leaders::RUN_VAR, &run);
+    signals::install();
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("could not start {}", lead.service))?;
+    let pid = child.id();
+    signals::forward_to(pid);
+    let birth = leaders::birth(pid);
+    let record = leaders::Record {
+        room: room.to_owned(),
+        account: lead.name.clone(),
+        program: lead.service.clone(),
+        pid,
+        birth,
+        wrapper: std::process::id(),
+        run: run.clone(),
+        session: session.id.clone(),
+        transcript: None,
+        workspace: env::current_dir().unwrap_or_default(),
+        started: chrono::Utc::now(),
+        resumed: resume.and_then(|resume| resume.session.clone()),
+        fork: resume.is_some_and(|resume| resume.fork),
+    };
+    // Written once the CLI shows the run id, so a reader can check it at once.
+    leaders::wait_started(pid, birth, &run, Duration::from_secs(2));
+    let path = match &dir {
+        Ok(dir) => leaders::write(dir, &record)
+            .map_err(|error| eprintln!("roomia: could not record the leader: {error:#}"))
+            .ok(),
+        Err(error) => {
+            eprintln!("roomia: could not record the leader: {error:#}");
+            None
+        }
+    };
+    let status = child.wait();
+    if let Some(path) = path {
+        let _ = fs::remove_file(path);
+    }
+    let status = status.with_context(|| format!("waiting for {}", lead.service))?;
+    Ok(signals::exit_code(status))
+}
+
+/// The parent's signal handling while the CLI runs.
+mod signals {
+    use std::{
+        os::unix::process::ExitStatusExt,
+        process::ExitStatus,
+        sync::atomic::{AtomicI32, Ordering},
+    };
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn forward(signal: libc::c_int) {
+        let pid = CHILD.load(Ordering::Relaxed);
+        if pid > 0 {
+            // SAFETY: kill is async-signal-safe.
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        }
+    }
+
+    extern "C" fn ignore(_: libc::c_int) {}
+
+    /// Catch (not ignore) the signals, so the CLI starts with their default actions: caught
+    /// signals are reset by exec, ignored ones would be inherited. A signal this process
+    /// inherited as ignored stays ignored, as the CLI had it before.
+    pub(super) fn install() {
+        for (signal, handler) in [
+            (libc::SIGINT, ignore as extern "C" fn(libc::c_int)),
+            (libc::SIGQUIT, ignore),
+            (libc::SIGHUP, forward),
+            (libc::SIGTERM, forward),
+        ] {
+            // SAFETY: plain sigaction calls with zeroed, then filled, structures.
+            unsafe {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(signal, std::ptr::null(), &mut old) != 0
+                    || old.sa_sigaction == libc::SIG_IGN
+                {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handler as usize;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, std::ptr::null_mut());
+            }
+        }
+    }
+
+    pub(super) fn forward_to(pid: u32) {
+        CHILD.store(i32::try_from(pid).unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// The CLI's exit code, or 128 + the signal that ended it.
+    pub(super) fn exit_code(status: ExitStatus) -> i32 {
+        status
+            .code()
+            .or_else(|| status.signal().map(|signal| 128 + signal))
+            .unwrap_or(1)
     }
 }
 
@@ -247,5 +427,95 @@ pub(crate) mod test_support {
         cmd.get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resume(session: Option<&str>, fork: bool) -> Resume {
+        Resume {
+            session: session.map(str::to_owned),
+            fork,
+        }
+    }
+
+    /// What each program's module accepts matches the support table the app reads
+    /// (`roomia_core::leaders::support`).
+    #[test]
+    fn session_arguments_agree_with_the_support_table() {
+        for service in LEADERS {
+            let support = leaders::support(service);
+            let new = session_args(service, None, &[]).unwrap();
+            assert_eq!(new.id.is_some(), support.sets_session_id, "{service} new");
+            for (session, fork, expected) in [
+                (Some("id"), false, support.resume_by_id),
+                (None, false, support.resume_picker),
+                (Some("id"), true, support.fork_by_id),
+                (None, true, support.fork_picker),
+            ] {
+                assert_eq!(
+                    session_args(service, Some(&resume(session, fork)), &[]).is_ok(),
+                    expected,
+                    "{service} session={session:?} fork={fork}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn claude_sessions_get_an_id_roomia_knows() {
+        let new = session_args("claude", None, &[]).unwrap();
+        let id = new.id.clone().unwrap();
+        assert_eq!(new.args, ["--session-id", id.as_str()]);
+
+        let own = |extra: &[&str]| {
+            let extra: Vec<String> = extra.iter().map(|arg| (*arg).to_owned()).collect();
+            session_args("claude", None, &extra).unwrap()
+        };
+        let given = own(&["--session-id", "u-1"]);
+        assert!(given.args.is_empty());
+        assert_eq!(given.id.as_deref(), Some("u-1"));
+        assert_eq!(own(&["-r", "x"]).id, None);
+        assert_eq!(own(&["--continue"]).id, None);
+        // After `--`, words are the prompt, not options.
+        assert!(own(&["--", "--resume"]).id.is_some());
+
+        let resumed = session_args("claude", Some(&resume(Some("s1"), false)), &[]).unwrap();
+        assert_eq!(resumed.args, ["--resume", "s1"]);
+        assert_eq!(resumed.id.as_deref(), Some("s1"));
+        let branch = session_args("claude", Some(&resume(Some("s1"), true)), &[]).unwrap();
+        let new_id = branch.id.clone().unwrap();
+        assert_ne!(new_id, "s1");
+        assert_eq!(
+            branch.args,
+            [
+                "--resume",
+                "s1",
+                "--fork-session",
+                "--session-id",
+                new_id.as_str()
+            ]
+        );
+        assert!(
+            session_args(
+                "claude",
+                Some(&resume(Some("s1"), false)),
+                &["--continue".into()]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn codex_resumes_by_subcommand_and_knows_only_a_named_session() {
+        let resumed = session_args("codex", Some(&resume(Some("t1"), false)), &[]).unwrap();
+        assert_eq!(resumed.subcommand, ["resume"]);
+        assert_eq!(resumed.args, ["t1"]);
+        assert_eq!(resumed.id.as_deref(), Some("t1"));
+        let picked = session_args("codex", Some(&resume(None, true)), &[]).unwrap();
+        assert_eq!(picked.subcommand, ["fork"]);
+        assert!(picked.args.is_empty() && picked.id.is_none());
     }
 }

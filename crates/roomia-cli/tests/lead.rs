@@ -72,6 +72,20 @@ impl Fixture {
             .collect()
     }
 
+    /// The arguments without the `--session-id UUID` roomia adds to a new session, checked.
+    fn session_args(&self, cli: &str) -> Vec<String> {
+        let mut args = self.args(cli);
+        let ix = args
+            .iter()
+            .position(|arg| arg == "--session-id")
+            .unwrap_or_else(|| panic!("no --session-id in {args:?}"));
+        let id = args.remove(ix + 1);
+        args.remove(ix);
+        assert_eq!(id.len(), 36, "{id}");
+        assert_eq!(id.matches('-').count(), 4, "{id}");
+        args
+    }
+
     fn env(&self, cli: &str) -> Vec<(String, String)> {
         fs::read_to_string(self.home().join(format!("{cli}.env")))
             .unwrap()
@@ -211,7 +225,7 @@ impl Claude {
 
     /// The `--mcp-config` launch without notices.
     fn assert_plain_launch(&self) -> Result<()> {
-        let args = self.fixture.args("claude");
+        let args = self.fixture.session_args("claude");
         assert_eq!(args.len(), 2, "{args:?}");
         assert_eq!(args[0], "--mcp-config");
         let servers: Value = serde_json::from_str(&args[1])?;
@@ -236,7 +250,7 @@ fn claude_lead_registers_the_channel_server_in_local_scope_and_replaces_a_stale_
     // No `--mcp-config`, so there is one `roomia` server: the registered one. The channel option
     // comes last, where it cannot take the prompt as a server name.
     assert_eq!(
-        claude.fixture.args("claude"),
+        claude.fixture.session_args("claude"),
         [
             "an initial prompt",
             "--dangerously-load-development-channels",
@@ -474,5 +488,137 @@ fn an_unknown_leader_names_the_supported_clis() -> Result<()> {
         stderr.contains("claude, codex, opencode, copilot, agy"),
         "{stderr}"
     );
+    Ok(())
+}
+
+/// A fake `copilot` that records its arguments, run id and process id, waits for its leader
+/// record and copies it, then exits 3. With `MODE=term` it asks its parent (`roomia lead`) to
+/// end, expects the `SIGTERM` passed on to it, and exits 7.
+const FAKE_RECORDED: &str = r#"#!/bin/sh
+for arg do printf '%s\n' "$arg"; done > "$HOME/copilot.args"
+printf '%s\n' "$ROOMIA_LEADER_RUN" > "$HOME/copilot.run"
+printf '%s\n' "$$" > "$HOME/copilot.pid"
+i=0
+while [ $i -lt 200 ]; do
+    for f in "$XDG_STATE_HOME"/roomia/leaders/*.json; do
+        if [ -e "$f" ]; then /bin/cp "$f" "$HOME/record.json"; break 2; fi
+    done
+    /bin/sleep 0.05
+    i=$((i + 1))
+done
+if [ "$MODE" = term ]; then
+    trap 'echo passed-on > "$HOME/term"; exit 7' TERM
+    kill -TERM "$PPID"
+    i=0
+    while [ $i -lt 100 ]; do /bin/sleep 0.05; i=$((i + 1)); done
+    exit 9
+fi
+exit 3
+"#;
+
+impl Fixture {
+    fn fake_recorded(&self) -> Result<()> {
+        let path = self.home().join("copilot");
+        fs::write(&path, FAKE_RECORDED)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    }
+
+    fn leader_records(&self) -> Vec<std::path::PathBuf> {
+        fs::read_dir(self.home().join("state/roomia/leaders"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect()
+    }
+
+    fn line(&self, name: &str) -> String {
+        fs::read_to_string(self.home().join(name))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+}
+
+#[test]
+fn lead_records_the_running_leader_and_removes_the_record_when_it_exits() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake_recorded()?;
+    // A stale record from a leader that is gone is removed at the next launch.
+    let leaders = fixture.home().join("state/roomia/leaders");
+    fs::create_dir_all(&leaders)?;
+    let stale = leaders.join("stale.json");
+    fs::write(
+        &stale,
+        json!({
+            "room": fixture.room_path(), "account": "copilot", "program": "copilot",
+            "pid": u32::MAX - 1, "birth": 1, "wrapper": 1, "run": "gone",
+            "workspace": "/", "started": "2026-12-01T00:00:00Z",
+        })
+        .to_string(),
+    )?;
+    let output = terminal_output(&mut fixture.lead("copilot", &[]))?;
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(!stale.exists(), "the stale record was not removed");
+
+    let record: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.home().join("record.json"))?)?;
+    let args = fixture.args("copilot");
+    let session = &args[args.iter().position(|arg| arg == "--session-id").unwrap() + 1];
+    assert_eq!(record["room"], fixture.room_path());
+    assert_eq!(record["account"], "copilot");
+    assert_eq!(record["program"], "copilot");
+    assert_eq!(record["pid"].to_string(), fixture.line("copilot.pid"));
+    assert_eq!(record["run"], fixture.line("copilot.run"));
+    assert_eq!(record["session"], session.as_str());
+    assert!(record["birth"].as_u64().is_some());
+    assert_eq!(record["workspace"], fixture.home().display().to_string());
+    assert!(fixture.leader_records().is_empty(), "record left behind");
+    Ok(())
+}
+
+#[test]
+fn lead_passes_a_terminate_signal_on_to_the_leader_and_still_removes_its_record() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake_recorded()?;
+    let output = terminal_output(fixture.lead("copilot", &[]).env("MODE", "term"))?;
+    assert_eq!(output.status.code(), Some(7), "{}", stderr(&output));
+    assert_eq!(fixture.line("term"), "passed-on");
+    assert!(fixture.home().join("record.json").exists());
+    assert!(fixture.leader_records().is_empty(), "record left behind");
+    Ok(())
+}
+
+#[test]
+fn lead_resumes_or_branches_each_program_its_own_way() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake("codex")?;
+    run(fixture
+        .lead("codex", &[])
+        .args(["--resume", "019a-session"]))?;
+    let args = fixture.args("codex");
+    assert_eq!(args[0], "resume");
+    assert_eq!(args[1], "-c");
+    assert_eq!(args.last().map(String::as_str), Some("019a-session"));
+
+    // Without an id, Codex shows its own list; a branch uses `codex fork`.
+    run(fixture.lead("codex", &[]).args(["--resume", "--fork"]))?;
+    let args = fixture.args("codex");
+    assert_eq!(args[0], "fork");
+    assert!(args.last().unwrap().starts_with("mcp_servers.roomia.env"));
+
+    // Programs without a fork option refuse a branch before starting anything.
+    fixture.fake("opencode")?;
+    let mut opencode = fixture.lead("opencode", &[]);
+    opencode.args(["--resume", "ses_1", "--fork"]);
+    let output = terminal_output(&mut opencode)?;
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("no option to branch"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.home().join("opencode.args").exists());
     Ok(())
 }

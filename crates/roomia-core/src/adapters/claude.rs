@@ -378,6 +378,21 @@ fn counts(usage: &Value) -> Usage {
     }
 }
 
+/// Session support of `roomia lead claude` (`leaders::support`). Checked against Claude Code
+/// 2.1.337's `--help`, its CLI reference and status line docs: `--session-id <uuid>` sets the id
+/// at start, `--resume <id>` resumes, `--fork-session` with `--resume` branches; the binary
+/// refuses `--session-id` with `--resume` unless `--fork-session` is also given. The status line
+/// input carries `session_id`, so `/clear` and `/resume` inside the session are reported when
+/// roomia's status line is set up.
+pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
+    sets_session_id: true,
+    resume_by_id: true,
+    resume_picker: false,
+    fork_by_id: true,
+    fork_picker: false,
+    checked: "Claude Code 2.1.337 --help and docs",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

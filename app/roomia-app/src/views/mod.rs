@@ -1,6 +1,7 @@
 //! GPUI views. They draw `state` and the theme, and run every read on a background thread.
 
 mod center;
+mod existing;
 mod sidebar;
 mod terminal;
 mod widgets;
@@ -104,6 +105,8 @@ pub struct RoomiaApp {
     /// The last failed start, by room.
     start_error: Option<(PathBuf, String)>,
     closing: Closing,
+    /// "Resume here and end the other" in progress.
+    takeover: Option<existing::Takeover>,
     /// Focus the selected room's terminal on the next frame (after a room change).
     focus_pending: bool,
     _tasks: Vec<Task<()>>,
@@ -169,6 +172,7 @@ impl RoomiaApp {
             roomia,
             start_error: None,
             closing: Closing::Open,
+            takeover: None,
             focus_pending: false,
             _tasks: tasks,
             _quit: quit,
@@ -218,9 +222,12 @@ impl RoomiaApp {
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
         let read_path = path.clone();
+        let own = this
+            .read_with(cx, |app, _| app.live_leaders())
+            .unwrap_or_default();
         let details = cx
             .background_executor()
-            .spawn(async move { read::room(&read_path) })
+            .spawn(async move { read::room(&read_path, &own) })
             .await;
         let _ = this.update(cx, |app, cx| {
             if app.shell.set_details(&path, details) {
@@ -557,6 +564,7 @@ impl Render for RoomiaApp {
             .text_color(hsla(theme.colors.text))
             .child(self.sidebar(cx))
             .child(main)
+            .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))
     }
 }

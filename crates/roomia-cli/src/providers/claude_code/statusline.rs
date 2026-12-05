@@ -40,6 +40,7 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
             &saved,
         );
     }
+    report_session(&input);
     let Some(room) = discover(explicit, &input) else {
         return;
     };
@@ -64,6 +65,24 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
             })
         },
     );
+}
+
+/// Under a leader `roomia lead` started (its run id is in the environment), keep the leader's
+/// record on the session Claude Code reports: `/clear` and `/resume` change it.
+fn report_session(input: &Value) {
+    if env::var_os(roomia_core::leaders::RUN_VAR).is_none() {
+        return;
+    }
+    let Some(session) = input["session_id"].as_str().filter(|id| !id.is_empty()) else {
+        return;
+    };
+    let transcript = input["transcript_path"]
+        .as_str()
+        .filter(|path| !path.is_empty())
+        .map(Path::new);
+    if let Ok(dir) = roomia_core::leaders::directory() {
+        let _ = roomia_core::leaders::report_session(&dir, std::process::id(), session, transcript);
+    }
 }
 
 fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc>) -> String {

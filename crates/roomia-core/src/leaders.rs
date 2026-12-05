@@ -1,0 +1,1090 @@
+//! The leaders running in each room, wherever they were started.
+//!
+//! `roomia lead` writes one record per run under `$XDG_STATE_HOME/roomia/leaders/` (default
+//! `~/.local/state/roomia/leaders/`) and removes it when its CLI exits. A record names the room,
+//! the account and program, the CLI's process id and start time, and the session id when the
+//! program lets roomia know it. The CLI also gets a random run id in its environment
+//! ([`RUN_VAR`]); a process is the recorded leader only if its start time matches and its
+//! environment carries that run id, so a process id the system gave to another program is never
+//! taken for the leader. A record whose process is gone is stale: readers ignore it and the next
+//! `roomia lead` removes it.
+//!
+//! [`end`] signals a leader only after that check, through a process file descriptor opened
+//! before the check, so the signal can never reach a process that took the id afterwards.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::state;
+
+/// The environment variable that carries a leader run's id into its CLI.
+pub const RUN_VAR: &str = "ROOMIA_LEADER_RUN";
+
+/// Larger files are not records written here.
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+
+/// One running leader, as `roomia lead` recorded it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    /// The room folder (canonical).
+    pub room: PathBuf,
+    /// The account, as the user named it to `roomia lead`.
+    pub account: String,
+    /// The program (`claude`, `codex`...).
+    pub program: String,
+    /// The CLI's process.
+    pub pid: u32,
+    /// The CLI's start time in clock ticks after boot (`/proc/PID/stat` field 22).
+    pub birth: Option<u64>,
+    /// The `roomia lead` process that waits for the CLI and removes this record.
+    pub wrapper: u32,
+    /// The run id in the CLI's environment ([`RUN_VAR`]).
+    pub run: String,
+    /// The program's session id, when roomia set it or the program reported it.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// The session's transcript, when the program reported it (Claude Code's status line).
+    #[serde(default)]
+    pub transcript: Option<PathBuf>,
+    /// The folder the CLI runs in.
+    pub workspace: PathBuf,
+    pub started: DateTime<Utc>,
+    /// The session this run resumed, if any, and whether it is a branch of it.
+    #[serde(default)]
+    pub resumed: Option<String>,
+    #[serde(default)]
+    pub fork: bool,
+}
+
+/// What a record's process is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    /// The recorded process runs: same start time, and its environment carries the run id.
+    Running,
+    /// The process exited, or its id now belongs to another process.
+    Gone,
+    /// A process with the recorded id and start time runs but its environment cannot be read
+    /// (another user, or a system without `/proc`); never signalled.
+    Unverified(String),
+}
+
+/// A record with its file and what its process is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub record: Record,
+    pub liveness: Liveness,
+}
+
+pub fn directory() -> Result<PathBuf> {
+    Ok(state::base_path()?.join("leaders"))
+}
+
+fn room_key(room: &Path) -> String {
+    state::path_digest(&canonical(room))[..32].to_owned()
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
+/// The file for `record` in `dir`.
+pub fn record_path(dir: &Path, record: &Record) -> PathBuf {
+    dir.join(format!("{}-{}.json", room_key(&record.room), record.run))
+}
+
+/// Write `record` in `dir` (created private if missing). Returns its file.
+pub fn write(dir: &Path, record: &Record) -> Result<PathBuf> {
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("could not create {}", dir.display()))?;
+    }
+    let path = record_path(dir, record);
+    crate::room::atomic_write(&path, &serde_json::to_vec_pretty(record)?)?;
+    Ok(path)
+}
+
+fn read_record(path: &Path) -> Option<Record> {
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES).read_to_end(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Every record in `dir`, with its liveness. Reads only.
+pub fn all_in(dir: &Path) -> Vec<Found> {
+    let mut found: Vec<Found> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| {
+            let record = read_record(&path)?;
+            let liveness = liveness(&record);
+            Some(Found {
+                path,
+                record,
+                liveness,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| (a.record.started, &a.record.run).cmp(&(b.record.started, &b.record.run)));
+    found
+}
+
+/// The leaders of each room whose process still runs (verified or not), oldest first. Reads
+/// only; stale records are left out, not removed.
+pub fn running_in(dir: &Path) -> BTreeMap<PathBuf, Vec<Found>> {
+    let mut rooms: BTreeMap<PathBuf, Vec<Found>> = BTreeMap::new();
+    for found in all_in(dir) {
+        if found.liveness != Liveness::Gone {
+            rooms
+                .entry(found.record.room.clone())
+                .or_default()
+                .push(found);
+        }
+    }
+    rooms
+}
+
+/// The running leaders of `room` in `dir`, oldest first.
+pub fn running_for(dir: &Path, room: &Path) -> Vec<Found> {
+    let room = canonical(room);
+    all_in(dir)
+        .into_iter()
+        .filter(|found| found.liveness != Liveness::Gone && canonical(&found.record.room) == room)
+        .collect()
+}
+
+/// Remove the records in `dir` whose process is gone. Returns how many were removed.
+pub fn sweep(dir: &Path) -> usize {
+    all_in(dir)
+        .into_iter()
+        .filter(|found| found.liveness == Liveness::Gone)
+        .filter(|found| fs::remove_file(&found.path).is_ok())
+        .count()
+}
+
+/// Whether `record`'s process still runs, checked by start time and run id.
+pub fn liveness(record: &Record) -> Liveness {
+    process::liveness(record.pid, record.birth, &record.run)
+}
+
+/// The start time of `pid`, for a new record.
+pub fn birth(pid: u32) -> Option<u64> {
+    crate::jobs::process_birth(pid)
+}
+
+/// Wait up to `limit` until a process just started with `run` in its environment shows it, so
+/// its record can be checked at once. Returns whether it does.
+pub fn wait_started(pid: u32, birth: Option<u64>, run: &str, limit: Duration) -> bool {
+    wait_until(limit, || {
+        !matches!(process::liveness(pid, birth, run), Liveness::Unverified(_))
+    }) && process::liveness(pid, birth, run) == Liveness::Running
+}
+
+/// A new random run id (32 hex digits).
+pub fn new_run_id() -> String {
+    let mut bytes = [0_u8; 16];
+    random_bytes(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A new random (version 4) UUID, for a program that takes its session id from the caller.
+pub fn new_session_uuid() -> String {
+    let mut bytes = [0_u8; 16];
+    random_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn random_bytes(bytes: &mut [u8]) {
+    if fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(bytes))
+        .is_ok()
+    {
+        return;
+    }
+    // Without /dev/urandom: the clock and process id, enough to tell runs apart.
+    let seed = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|since| since.as_nanos())
+        .unwrap_or_default()
+        ^ (u128::from(std::process::id()) << 64);
+    for (ix, byte) in bytes.iter_mut().enumerate() {
+        *byte = (seed >> ((ix % 16) * 8)) as u8 ^ (ix as u8).wrapping_mul(151);
+    }
+}
+
+/// Record a session change the program reported (Claude Code's status line) for the running
+/// leader that is an ancestor of `pid`. Writes only when the session or transcript changed.
+/// Returns whether a record was updated.
+pub fn report_session(
+    dir: &Path,
+    pid: u32,
+    session: &str,
+    transcript: Option<&Path>,
+) -> Result<bool> {
+    let ancestors = process::ancestors(pid);
+    for found in all_in(dir) {
+        if found.liveness != Liveness::Running || !ancestors.contains(&found.record.pid) {
+            continue;
+        }
+        let mut record = found.record;
+        let transcript = transcript.map(Path::to_owned);
+        if record.session.as_deref() == Some(session) && record.transcript == transcript {
+            return Ok(false);
+        }
+        record.session = Some(session.to_owned());
+        record.transcript = transcript;
+        crate::room::atomic_write(&found.path, &serde_json::to_vec_pretty(&record)?)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Whether a leader looks in the middle of a reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// It looks busy, with the evidence.
+    Busy(String),
+    /// Nothing suggests it is replying, with what was checked.
+    Idle(String),
+    /// Neither could be read.
+    Unknown(String),
+}
+
+/// Share of the sample time the leader's processes must use for it to count as busy.
+const BUSY_CPU_PERCENT: u64 = 10;
+/// A transcript written this recently means a reply is likely in progress.
+const BUSY_TRANSCRIPT: Duration = Duration::from_secs(15);
+
+/// Look at `record`'s leader for `sample`: the processor time its process tree uses, and the
+/// age of its transcript when known. An estimate: a leader waiting on its model's first token
+/// uses little processor time.
+pub fn activity(record: &Record, sample: Duration) -> Activity {
+    if liveness(record) == Liveness::Gone {
+        return Activity::Idle("it is no longer running".into());
+    }
+    let transcript_age = record
+        .transcript
+        .as_deref()
+        .and_then(|path| fs::metadata(path).ok()?.modified().ok()?.elapsed().ok());
+    if let Some(age) = transcript_age.filter(|age| *age < BUSY_TRANSCRIPT) {
+        return Activity::Busy(format!(
+            "its conversation file changed {} s ago",
+            age.as_secs()
+        ));
+    }
+    let before = process::tree_cpu_ms(record.pid);
+    thread::sleep(sample);
+    let after = process::tree_cpu_ms(record.pid);
+    let sample_ms = sample.as_millis().max(1) as u64;
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            let used = after.saturating_sub(before);
+            if used * 100 >= sample_ms * BUSY_CPU_PERCENT {
+                Activity::Busy(format!(
+                    "it used {used} ms of processor time in the last {sample_ms} ms"
+                ))
+            } else {
+                let file = match transcript_age {
+                    Some(age) => format!(", conversation file unchanged for {} s", age.as_secs()),
+                    None => String::new(),
+                };
+                Activity::Idle(format!(
+                    "{used} ms of processor time in the last {sample_ms} ms{file}"
+                ))
+            }
+        }
+        _ => Activity::Unknown("its processor use could not be read".into()),
+    }
+}
+
+/// Timing of [`end`].
+#[derive(Clone, Copy, Debug)]
+pub struct Grace {
+    /// After `SIGHUP` (a terminal closing), before `SIGTERM`.
+    pub hangup: Duration,
+    /// After `SIGTERM`, before `SIGKILL`.
+    pub term: Duration,
+    /// After `SIGKILL`.
+    pub kill: Duration,
+    /// For the processes the leader started that still carry its run id.
+    pub children: Duration,
+}
+
+impl Default for Grace {
+    fn default() -> Self {
+        Self {
+            hangup: Duration::from_secs(3),
+            term: Duration::from_secs(3),
+            kill: Duration::from_secs(2),
+            children: Duration::from_secs(3),
+        }
+    }
+}
+
+/// How [`end`] went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The leader and every process carrying its run id are gone. `signals` lists what was sent.
+    Gone { signals: Vec<&'static str> },
+    /// The leader is gone, but processes it started still carry its run id (not signalled,
+    /// since they are not the recorded leader).
+    LeftOver {
+        signals: Vec<&'static str>,
+        pids: Vec<u32>,
+    },
+}
+
+impl Ended {
+    /// Whether nothing of the leader runs any more, so its session can be resumed elsewhere.
+    pub fn confirmed_gone(&self) -> bool {
+        matches!(self, Self::Gone { .. })
+    }
+}
+
+/// End `record`'s leader: `SIGHUP`, then `SIGTERM`, then `SIGKILL`, each only after checking
+/// that the process is still the recorded leader (start time and run id), each sent through a
+/// process file descriptor opened before that check. Then wait for every process carrying the
+/// run id to exit. An error means the leader may still run: it was not verified, could not be
+/// signalled, or outlived `SIGKILL`.
+pub fn end(record: &Record, grace: Grace) -> Result<Ended> {
+    let mut signals = Vec::new();
+    for (signal, wait) in [
+        (process::Signal::Hangup, grace.hangup),
+        (process::Signal::Terminate, grace.term),
+        (process::Signal::Kill, grace.kill),
+    ] {
+        match process::signal_verified(record.pid, record.birth, &record.run, signal)? {
+            process::Sent::Gone => break,
+            process::Sent::Sent => signals.push(signal.name()),
+        }
+        if wait_until(wait, || liveness(record) == Liveness::Gone) {
+            break;
+        }
+    }
+    match liveness(record) {
+        Liveness::Gone => {}
+        Liveness::Running => anyhow::bail!(
+            "the leader (process {}) still runs after {}",
+            record.pid,
+            signals.join(", ")
+        ),
+        Liveness::Unverified(why) => anyhow::bail!(
+            "process {} can no longer be checked ({why}); it was not signalled again",
+            record.pid
+        ),
+    }
+    let mut left = Vec::new();
+    wait_until(grace.children, || {
+        left = process::carrying(&record.run);
+        left.is_empty()
+    });
+    Ok(if left.is_empty() {
+        Ended::Gone { signals }
+    } else {
+        Ended::LeftOver {
+            signals,
+            pids: left,
+        }
+    })
+}
+
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod process {
+    use std::{
+        collections::BTreeSet,
+        fs,
+        io::{self, ErrorKind},
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    use anyhow::{Result, bail};
+    use nix::libc;
+
+    use super::Liveness;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Signal {
+        Hangup,
+        Terminate,
+        Kill,
+    }
+
+    impl Signal {
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                Self::Hangup => "SIGHUP",
+                Self::Terminate => "SIGTERM",
+                Self::Kill => "SIGKILL",
+            }
+        }
+
+        fn number(self) -> i32 {
+            match self {
+                Self::Hangup => libc::SIGHUP,
+                Self::Terminate => libc::SIGTERM,
+                Self::Kill => libc::SIGKILL,
+            }
+        }
+    }
+
+    pub(super) enum Sent {
+        Sent,
+        Gone,
+    }
+
+    /// Whether `pid`'s environment holds `entry`; `None` while it is empty, as it is for a
+    /// moment while a new process starts.
+    fn environ_has(pid: u32, entry: &[u8]) -> io::Result<Option<bool>> {
+        let environ = fs::read(format!("/proc/{pid}/environ"))?;
+        Ok((!environ.is_empty())
+            .then(|| environ.split(|byte| *byte == 0).any(|item| item == entry)))
+    }
+
+    fn marker(run: &str) -> Vec<u8> {
+        format!("{}={run}", super::RUN_VAR).into_bytes()
+    }
+
+    pub(super) fn liveness(pid: u32, birth: Option<u64>, run: &str) -> Liveness {
+        if pid == 0 || run.is_empty() {
+            return Liveness::Gone;
+        }
+        let Some(current) = crate::jobs::process_birth(pid) else {
+            return Liveness::Gone;
+        };
+        if birth.is_some_and(|birth| birth != current) {
+            return Liveness::Gone;
+        }
+        match environ_has(pid, &marker(run)) {
+            Ok(Some(true)) if birth.is_some() => Liveness::Running,
+            // Without a recorded start time the run id alone is not enough to signal it.
+            Ok(Some(true)) => Liveness::Unverified("no start time was recorded".into()),
+            Ok(Some(false)) => Liveness::Gone,
+            Ok(None) => Liveness::Unverified("its environment is empty (still starting?)".into()),
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                Liveness::Gone
+            }
+            Err(error) => Liveness::Unverified(format!("its environment cannot be read: {error}")),
+        }
+    }
+
+    /// Signal `pid` only if it is the recorded leader. The process file descriptor is opened
+    /// first and the check made after, so a process that takes the id later cannot get it.
+    pub(super) fn signal_verified(
+        pid: u32,
+        birth: Option<u64>,
+        run: &str,
+        signal: Signal,
+    ) -> Result<Sent> {
+        let Ok(raw_pid) = i32::try_from(pid) else {
+            bail!("invalid process id {pid}");
+        };
+        // SAFETY: plain system call; the result is checked before use.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(Sent::Gone);
+            }
+            bail!("could not open process {pid} to signal it safely: {error}");
+        }
+        // SAFETY: `fd` is a new descriptor this function owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+        match liveness(pid, birth, run) {
+            Liveness::Running => {}
+            Liveness::Gone => return Ok(Sent::Gone),
+            Liveness::Unverified(why) => {
+                bail!("process {pid} is not verified as the recorded leader ({why}); not signalled")
+            }
+        }
+        // SAFETY: plain system call on a descriptor this function owns.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                signal.number(),
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(Sent::Gone);
+            }
+            bail!("could not send {} to process {pid}: {error}", signal.name());
+        }
+        Ok(Sent::Sent)
+    }
+
+    struct Stat {
+        pid: u32,
+        parent: u32,
+        zombie: bool,
+        cpu_ticks: u64,
+    }
+
+    fn stat(pid: &str) -> Option<Stat> {
+        let line = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = line.rsplit_once(')')?.1.split_whitespace();
+        let state = fields.next()?;
+        let parent = fields.next()?.parse().ok()?;
+        let mut rest = fields.skip(9);
+        let user: u64 = rest.next()?.parse().ok()?;
+        let system: u64 = rest.next()?.parse().ok()?;
+        Some(Stat {
+            pid: pid.parse().ok()?,
+            parent,
+            zombie: matches!(state, "Z" | "X"),
+            cpu_ticks: user + system,
+        })
+    }
+
+    fn all() -> Vec<Stat> {
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                name.bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| stat(name))?
+            })
+            .collect()
+    }
+
+    /// Processor time used by `pid` and its live descendants, in milliseconds.
+    pub(super) fn tree_cpu_ms(pid: u32) -> Option<u64> {
+        let all = all();
+        all.iter().find(|stat| stat.pid == pid && !stat.zombie)?;
+        let mut tree = BTreeSet::from([pid]);
+        loop {
+            let before = tree.len();
+            for stat in &all {
+                if tree.contains(&stat.parent) {
+                    tree.insert(stat.pid);
+                }
+            }
+            if tree.len() == before {
+                break;
+            }
+        }
+        let ticks: u64 = all
+            .iter()
+            .filter(|stat| tree.contains(&stat.pid))
+            .map(|stat| stat.cpu_ticks)
+            .sum();
+        // SAFETY: sysconf has no preconditions.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let hz = u64::try_from(hz).ok().filter(|hz| *hz > 0).unwrap_or(100);
+        Some(ticks * 1000 / hz)
+    }
+
+    /// `pid` and its ancestors.
+    pub(super) fn ancestors(pid: u32) -> Vec<u32> {
+        let mut found = vec![pid];
+        let mut current = pid;
+        while current > 1 && found.len() < 64 {
+            let Some(stat) = stat(&current.to_string()) else {
+                break;
+            };
+            if stat.parent == current || stat.parent == 0 {
+                break;
+            }
+            found.push(stat.parent);
+            current = stat.parent;
+        }
+        found
+    }
+
+    /// Live processes whose environment carries the run id.
+    pub(super) fn carrying(run: &str) -> Vec<u32> {
+        let marker = marker(run);
+        all()
+            .into_iter()
+            .filter(|stat| !stat.zombie)
+            .filter(|stat| matches!(environ_has(stat.pid, &marker), Ok(Some(true))))
+            .map(|stat| stat.pid)
+            .collect()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod process {
+    use anyhow::{Result, bail};
+
+    use super::Liveness;
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Signal {
+        Hangup,
+        Terminate,
+        Kill,
+    }
+
+    impl Signal {
+        pub(super) fn name(self) -> &'static str {
+            match self {
+                Self::Hangup => "SIGHUP",
+                Self::Terminate => "SIGTERM",
+                Self::Kill => "SIGKILL",
+            }
+        }
+    }
+
+    pub(super) enum Sent {
+        Sent,
+        Gone,
+    }
+
+    pub(super) fn liveness(_pid: u32, _birth: Option<u64>, _run: &str) -> Liveness {
+        Liveness::Unverified("checking a leader's process needs Linux".into())
+    }
+
+    pub(super) fn signal_verified(
+        _pid: u32,
+        _birth: Option<u64>,
+        _run: &str,
+        _signal: Signal,
+    ) -> Result<Sent> {
+        bail!("ending another leader needs Linux")
+    }
+
+    pub(super) fn tree_cpu_ms(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    pub(super) fn ancestors(pid: u32) -> Vec<u32> {
+        vec![pid]
+    }
+
+    pub(super) fn carrying(_run: &str) -> Vec<u32> {
+        Vec::new()
+    }
+}
+
+/// What a program lets roomia do with a running leader's session. Each program's facts live in
+/// its adapter (`adapters/<program>.rs`, `LEAD_SESSIONS`); the support table is in
+/// `crates/NOTES.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionSupport {
+    /// roomia picks the session id and passes it at start, so it is known.
+    pub sets_session_id: bool,
+    /// The program can resume a session by id.
+    pub resume_by_id: bool,
+    /// The program can resume from its own list of sessions (no id needed).
+    pub resume_picker: bool,
+    /// The program can resume a copy under a new id, leaving the original as it is.
+    pub fork_by_id: bool,
+    /// The program can fork from its own list of sessions.
+    pub fork_picker: bool,
+    /// Where these facts were checked.
+    pub checked: &'static str,
+}
+
+impl SessionSupport {
+    pub const NONE: Self = Self {
+        sets_session_id: false,
+        resume_by_id: false,
+        resume_picker: false,
+        fork_by_id: false,
+        fork_picker: false,
+        checked: "roomia lead cannot start this program",
+    };
+}
+
+/// The session support of `program`.
+pub fn support(program: &str) -> SessionSupport {
+    use crate::adapters;
+    match program {
+        "claude" => adapters::claude::LEAD_SESSIONS,
+        "codex" => adapters::codex::LEAD_SESSIONS,
+        "opencode" => adapters::opencode::LEAD_SESSIONS,
+        "copilot" => adapters::copilot::LEAD_SESSIONS,
+        "agy" => adapters::agy::LEAD_SESSIONS,
+        _ => SessionSupport::NONE,
+    }
+}
+
+/// How a running leader's session can be taken over elsewhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeOver {
+    /// Resume this session id.
+    ById(String),
+    /// The program shows its own list of sessions to pick from.
+    Picker,
+    /// Not possible, with the reason to show.
+    No(String),
+}
+
+/// Whether `record`'s session can be resumed in place of it (after it is ended).
+pub fn resume_choice(record: &Record) -> TakeOver {
+    let support = support(&record.program);
+    match &record.session {
+        Some(id) if support.resume_by_id => TakeOver::ById(id.clone()),
+        _ if support.resume_picker => TakeOver::Picker,
+        None if support.resume_by_id => TakeOver::No(format!(
+            "{} does not report its session id to roomia, so this session cannot be named for \
+             resuming",
+            record.program
+        )),
+        _ => TakeOver::No(format!("{} cannot resume a session", record.program)),
+    }
+}
+
+/// Whether `record`'s session can be resumed as a branch while it keeps running.
+pub fn fork_choice(record: &Record) -> TakeOver {
+    let support = support(&record.program);
+    match &record.session {
+        Some(id) if support.fork_by_id => TakeOver::ById(id.clone()),
+        _ if support.fork_picker => TakeOver::Picker,
+        None if support.fork_by_id => TakeOver::No(format!(
+            "{} does not report its session id to roomia, so this session cannot be named for \
+             a branch",
+            record.program
+        )),
+        _ => TakeOver::No(format!(
+            "{} has no way to branch a session (no fork option)",
+            record.program
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    fn record(room: &Path, pid: u32, run: &str) -> Record {
+        Record {
+            room: room.to_owned(),
+            account: "work".into(),
+            program: "claude".into(),
+            pid,
+            birth: birth(pid),
+            wrapper: std::process::id(),
+            run: run.into(),
+            session: Some("s1".into()),
+            transcript: None,
+            workspace: room.to_owned(),
+            started: Utc::now(),
+            resumed: None,
+            fork: false,
+        }
+    }
+
+    /// A child this test starts, with the run id in its environment.
+    fn sleeper(run: &str, script: &str) -> std::process::Child {
+        let child = Command::new("/bin/sh")
+            .args(["-c", script])
+            .env(RUN_VAR, run)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let marker = format!("{RUN_VAR}={run}");
+        assert!(wait_until(Duration::from_secs(5), || {
+            fs::read(format!("/proc/{}/environ", child.id()))
+                .is_ok_and(|env| env.split(|b| *b == 0).any(|item| item == marker.as_bytes()))
+        }));
+        child
+    }
+
+    #[test]
+    fn uuids_and_run_ids_have_their_shape() {
+        let uuid = new_session_uuid();
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(&uuid[14..15], "4");
+        assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
+        assert_ne!(new_run_id(), new_run_id());
+    }
+
+    #[test]
+    fn a_record_is_running_only_with_its_start_time_and_run_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_run_id();
+        let mut child = sleeper(&run, "exec sleep 30");
+        let pid = child.id();
+        let rec = record(dir.path(), pid, &run);
+        let path = write(dir.path(), &rec).unwrap();
+        assert_eq!(liveness(&rec), Liveness::Running);
+        assert_eq!(running_for(dir.path(), dir.path()).len(), 1);
+
+        // Same pid, another start time: a reused process id.
+        let reused = Record {
+            birth: rec.birth.map(|birth| birth + 1),
+            ..rec.clone()
+        };
+        assert_eq!(liveness(&reused), Liveness::Gone);
+        // Same pid and start time, another run id: not this leader.
+        let other = Record {
+            run: new_run_id(),
+            ..rec.clone()
+        };
+        assert_eq!(liveness(&other), Liveness::Gone);
+        // No start time recorded: never signalled.
+        let unknown = Record {
+            birth: None,
+            ..rec.clone()
+        };
+        assert!(matches!(liveness(&unknown), Liveness::Unverified(_)));
+        assert!(end(&unknown, Grace::default()).is_err());
+        assert_eq!(liveness(&rec), Liveness::Running, "nothing was signalled");
+
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(liveness(&rec), Liveness::Gone);
+        assert!(running_in(dir.path()).is_empty());
+        assert_eq!(all_in(dir.path()).len(), 1, "readers do not remove it");
+        assert_eq!(sweep(dir.path()), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn ending_a_leader_waits_for_it_and_for_what_carries_its_run_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_run_id();
+        // The leader ignores SIGHUP, so SIGTERM is needed; its helper exits soon after it.
+        let ready = dir.path().join("ready");
+        let mut child = sleeper(
+            &run,
+            &format!(
+                "trap '' HUP; (trap '' HUP TERM; sleep 0.3) & : > '{}'; exec sleep 30",
+                ready.display()
+            ),
+        );
+        assert!(wait_until(Duration::from_secs(5), || ready.exists()));
+        let rec = record(dir.path(), child.id(), &run);
+        let reaper = thread::spawn(move || child.wait());
+        let ended = end(
+            &rec,
+            Grace {
+                hangup: Duration::from_millis(300),
+                term: Duration::from_secs(3),
+                kill: Duration::from_secs(1),
+                children: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        reaper.join().unwrap().unwrap();
+        assert_eq!(
+            ended,
+            Ended::Gone {
+                signals: vec!["SIGHUP", "SIGTERM"]
+            }
+        );
+        assert!(ended.confirmed_gone());
+        assert_eq!(liveness(&rec), Liveness::Gone);
+    }
+
+    #[test]
+    fn a_child_left_with_the_run_id_is_reported_not_signalled() {
+        let run = new_run_id();
+        let dir = tempfile::tempdir().unwrap();
+        // The helper outlives the leader and ignores the leader's signals.
+        let ready = dir.path().join("ready");
+        let mut child = sleeper(
+            &run,
+            &format!(
+                "(trap '' HUP TERM; : > '{}'; exec sleep 4) & exec sleep 30",
+                ready.display()
+            ),
+        );
+        assert!(wait_until(Duration::from_secs(5), || ready.exists()));
+        let rec = record(dir.path(), child.id(), &run);
+        let reaper = thread::spawn(move || child.wait());
+        let ended = end(
+            &rec,
+            Grace {
+                hangup: Duration::from_secs(3),
+                term: Duration::from_secs(1),
+                kill: Duration::from_secs(1),
+                children: Duration::from_millis(200),
+            },
+        )
+        .unwrap();
+        reaper.join().unwrap().unwrap();
+        let Ended::LeftOver { signals, pids } = &ended else {
+            panic!("expected a left-over helper, got {ended:?}");
+        };
+        assert_eq!(signals, &["SIGHUP"]);
+        assert_eq!(pids.len(), 1);
+        assert!(!ended.confirmed_gone());
+        // It is still running: it was not signalled. It exits on its own.
+        assert!(process::carrying(&run).contains(&pids[0]));
+        assert!(wait_until(Duration::from_secs(5), || process::carrying(
+            &run
+        )
+        .is_empty()));
+    }
+
+    #[test]
+    fn a_gone_leader_is_not_signalled() {
+        let run = new_run_id();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .env(RUN_VAR, &run)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let birth = birth(pid);
+        child.wait().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Record {
+            birth: birth.or(Some(1)),
+            ..record(dir.path(), pid, &run)
+        };
+        assert_eq!(
+            end(&rec, Grace::default()).unwrap(),
+            Ended::Gone { signals: vec![] }
+        );
+    }
+
+    #[test]
+    fn activity_sees_processor_use_and_a_fresh_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_run_id();
+        let mut idle = sleeper(&run, "exec sleep 30");
+        let mut rec = record(dir.path(), idle.id(), &run);
+        assert!(matches!(
+            activity(&rec, Duration::from_millis(300)),
+            Activity::Idle(_)
+        ));
+        let transcript = dir.path().join("t.jsonl");
+        fs::write(&transcript, "{}\n").unwrap();
+        rec.transcript = Some(transcript);
+        assert!(matches!(
+            activity(&rec, Duration::from_millis(10)),
+            Activity::Busy(text) if text.contains("conversation file")
+        ));
+        idle.kill().unwrap();
+        idle.wait().unwrap();
+
+        let busy_run = new_run_id();
+        let mut busy = sleeper(&busy_run, "while :; do :; done");
+        let rec = record(dir.path(), busy.id(), &busy_run);
+        let seen = activity(&rec, Duration::from_millis(500));
+        busy.kill().unwrap();
+        busy.wait().unwrap();
+        assert!(matches!(seen, Activity::Busy(_)), "{seen:?}");
+    }
+
+    #[test]
+    fn the_rooms_index_lists_a_room_that_only_has_a_leader() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let room = project.join(".roomia");
+        fs::create_dir_all(&project).unwrap();
+        crate::room::Room::init_with_workspace(&room, Some(&project)).unwrap();
+        let room = room.canonicalize().unwrap();
+        let dir = root.path().join("leaders");
+        let run = new_run_id();
+        let mut child = sleeper(&run, "exec sleep 30");
+        write(&dir, &record(&room, child.id(), &run)).unwrap();
+        // A stale record of the same room is left out.
+        write(&dir, &record(&room, u32::MAX - 1, &new_run_id())).unwrap();
+        let index = crate::view::RoomsIndex::read_in(&root.path().join("rooms"), &dir).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(index.rooms.len(), 1, "{index:?}");
+        let entry = &index.rooms[0];
+        assert_eq!(entry.room, room);
+        assert!(entry.exists);
+        assert_eq!(entry.live_jobs, 0);
+        assert_eq!(entry.leaders.len(), 1, "{entry:?}");
+        assert_eq!(entry.leaders[0].account, "work");
+        assert!(entry.leaders[0].verified, "{entry:?}");
+    }
+
+    #[test]
+    fn a_status_line_report_updates_the_ancestor_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = new_run_id();
+        let mut child = sleeper(&run, "exec sleep 30");
+        let rec = record(dir.path(), child.id(), &run);
+        let path = write(dir.path(), &rec).unwrap();
+        // The child is the leader; it is its own ancestor list's first entry.
+        let transcript = dir.path().join("s2.jsonl");
+        assert!(report_session(dir.path(), child.id(), "s2", Some(&transcript)).unwrap());
+        assert!(!report_session(dir.path(), child.id(), "s2", Some(&transcript)).unwrap());
+        // This test process is not under the leader.
+        assert!(!report_session(dir.path(), std::process::id(), "s3", None).unwrap());
+        let saved = read_record(&path).unwrap();
+        assert_eq!(saved.session.as_deref(), Some("s2"));
+        assert_eq!(saved.transcript, Some(transcript));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn choices_follow_each_programs_support() {
+        let dir = Path::new("/r");
+        let mut rec = record(dir, 0, "x");
+        assert_eq!(resume_choice(&rec), TakeOver::ById("s1".into()));
+        assert_eq!(fork_choice(&rec), TakeOver::ById("s1".into()));
+        rec.program = "codex".into();
+        rec.session = None;
+        assert_eq!(resume_choice(&rec), TakeOver::Picker);
+        assert_eq!(fork_choice(&rec), TakeOver::Picker);
+        rec.program = "copilot".into();
+        rec.session = Some("u".into());
+        assert_eq!(resume_choice(&rec), TakeOver::ById("u".into()));
+        assert!(matches!(fork_choice(&rec), TakeOver::No(_)));
+        rec.program = "opencode".into();
+        rec.session = None;
+        assert!(
+            matches!(resume_choice(&rec), TakeOver::No(text) if text.contains("does not report"))
+        );
+        assert!(matches!(fork_choice(&rec), TakeOver::No(_)));
+        rec.program = "agy".into();
+        assert!(matches!(resume_choice(&rec), TakeOver::No(_)));
+        rec.program = "cursor".into();
+        assert!(matches!(resume_choice(&rec), TakeOver::No(_)));
+    }
+}

@@ -9,13 +9,13 @@ use std::{
 
 use chrono::Utc;
 use roomia_core::{
-    accounts,
+    accounts, leaders,
     names::Names,
     room::Room,
     view::{Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
 
-use super::{leader, room::RoomDetails};
+use super::{existing, leader, room::RoomDetails};
 
 /// Bytes read from the end of each running job's log for its last progress line.
 const PROGRESS_BYTES: usize = 2048;
@@ -29,8 +29,9 @@ pub fn rooms() -> (Result<Vec<RoomEntry>, String>, Duration) {
     (rooms, start.elapsed())
 }
 
-/// One room's details from a read-only `RoomView`.
-pub fn room(path: &Path) -> Result<RoomDetails, String> {
+/// One room's details from a read-only `RoomView`, with the leaders that run for it outside this
+/// window (`own` are the shells of this window's leader terminals).
+pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
     if !path.exists() {
         return Err(format!(
             "The room folder {} no longer exists.",
@@ -54,6 +55,9 @@ pub fn room(path: &Path) -> Result<RoomDetails, String> {
         .collect();
     details.lead_choices =
         leader::lead_choices(&details.leader, &view.installed_agents, &registered);
+    if let Ok(dir) = leaders::directory() {
+        details.existing = existing::read(&dir, &view.room, &existing::own_processes(own));
+    }
     Ok(details)
 }
 
@@ -163,7 +167,7 @@ mod tests {
     }
 
     fn room_details_or_panic(path: &Path) -> RoomDetails {
-        match room(path) {
+        match room(path, &[]) {
             Ok(details) => details,
             Err(error) => panic!("{error}"),
         }
@@ -173,7 +177,7 @@ mod tests {
     fn a_missing_folder_is_reported_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone/.roomia");
-        let error = room(&gone).unwrap_err();
+        let error = room(&gone, &[]).unwrap_err();
         assert!(error.contains("no longer exists"), "{error}");
         assert!(!dir.path().join("gone").exists());
     }

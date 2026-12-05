@@ -1,6 +1,7 @@
 # Core notes
 
 - [Programs](#programs)
+  - [Running leaders and their sessions](#running-leaders-and-their-sessions)
 - [Routing](#routing)
 - [Agent instances](#agent-instances)
 - [Roles and folder trust](#roles-and-folder-trust)
@@ -78,6 +79,66 @@ code exists but was not run against the real CLI here.
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
 | agy | `--standalone` only (agy cache, weekly remaining); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` prints the `mcp_config.json` block until roomia is registered there |
 | Cursor, Devin, local | not verified | no | no (`account add` refuses) | no (`roomia lead` refuses) |
+
+### Running leaders and their sessions
+
+`roomia lead` no longer replaces itself with the CLI: it starts the CLI as its child and stays as
+its parent (`lead.rs`, `run_recorded`). While the CLI runs, a record of it is kept in
+`$XDG_STATE_HOME/roomia/leaders/ROOMDIGEST-RUN.json` (`roomia-core/src/leaders.rs`): room,
+account, program, the CLI's process id and start time, the `roomia lead` process, a random run id,
+the session id when roomia knows it, the folder and the start time. The record is removed when the
+CLI exits. The CLI keeps the terminal: it is in the parent's process group, the parent ignores
+Ctrl+C and Ctrl+\ (the terminal sends them to both) and passes `SIGHUP` and `SIGTERM` on to it;
+signals the parent inherited as ignored stay ignored for the CLI. The exit code is the CLI's, or
+128 + the signal that ended it.
+
+- **Identity.** The CLI gets `ROOMIA_LEADER_RUN=RUN` in its environment. A process is the recorded
+  leader only when its start time (`/proc/PID/stat` field 22) matches and its environment carries
+  that run id, so a reused process id is never taken for the leader. A record whose process is
+  gone is stale: readers leave it out (`leaders::running_in`, `running_for`), the next
+  `roomia lead` removes it (`leaders::sweep`). A process whose environment cannot be read is
+  listed as unverified and never signalled.
+- **Ending one** (`leaders::end`, used by the app): `SIGHUP`, 3 s, `SIGTERM`, 3 s, `SIGKILL`, 2 s.
+  Before each signal the process is checked again, through a process file descriptor
+  (`pidfd_open`) opened before the check and used to send the signal, so a process that takes the
+  id in between cannot get it. Only the recorded process is signalled. Afterwards, any process
+  still carrying the run id (something the leader started) gets 3 s to exit; if one remains the
+  result is `LeftOver` and the leader does not count as confirmed gone.
+- **Mid-reply check** (`leaders::activity`): busy when the session's transcript (known for Claude
+  Code through its status line) changed in the last 15 s, or the leader's process tree used at
+  least 10% of the processor over the sample (the app samples 0.8 s). An estimate: a leader
+  waiting for its model's first token uses little processor time.
+- **Session id.** Where the program takes one, `roomia lead` picks a new UUID and passes it
+  (unless the user's own arguments after `--` choose the session). For Claude Code the status line
+  (`roomia statusline`, when set up for that account) also reports `session_id` and
+  `transcript_path`, so `/clear` and `/resume` inside the session update the record.
+- **Resume and branch.** `roomia lead ACCOUNT --resume [ID] [--fork]` resumes a session, by id or
+  from the program's own list where it has one; each program's module builds its arguments
+  (`providers/<program>/lead.rs`, `session`) and refuses what the program cannot do. The facts
+  per program are `LEAD_SESSIONS` in `roomia-core/src/adapters/<program>.rs`; a unit test checks
+  that both agree.
+- **Rooms index.** `RoomsIndex` entries carry `leaders` (running ones); a room with a running
+  leader and no jobs is listed too. `roomia status --json` shows them.
+- Only leaders started by `roomia lead` are recorded. A CLI started directly, with roomia only
+  in its MCP config, is not seen.
+
+What each program supports, checked on this machine with each CLI's `--help` (versions below) and
+its docs where they exist. "Session id" means roomia knows the running session's id.
+
+| Program (version checked) | Session id | Resume | Branch (fork) | What the app offers |
+| --- | --- | --- | --- | --- |
+| Claude Code 2.1.337 | yes: `--session-id UUID` at start; status line reports changes | `--resume ID` | `--resume ID --fork-session`; the binary requires `--fork-session` when `--session-id` is combined with `--resume`, so roomia also sets the branch's new id | both choices |
+| Codex 0.167.0 | no: no option to set it, no verified way to read it from a running session | `codex resume [ID]`; without an id, a list of this folder's sessions | `codex fork [ID]`; same list | both choices; Codex shows its list and the user picks |
+| Copilot CLI 1.0.118 | yes: `--session-id UUID` at start | `--resume ID` | no option | resume only; branch shown as not possible |
+| OpenCode 2.2.6 | no: `--session ID` creates a missing session, but the id format is not documented, so roomia does not set one | `--session ID`; `--continue` takes the last session | no option (help and CLI docs) | neither; the app says the id is not reported and that there is no branch option |
+| agy 1.5.25 | no option to set it | `--conversation ID`; `--continue` takes the most recent | no option | neither; the app says why |
+| Cursor, Devin, local | `roomia lead` cannot start them | | | |
+
+Not verified against the real CLIs (no real agent session was started here): that each program
+accepts these arguments in an interactive start as its help says, Claude Code's status line
+reaching the record, and the processor threshold on a real idle or replying session. Codex's
+running session id might be readable from its open rollout file; not checked, so not used.
+
 
 ## Routing
 
@@ -164,7 +225,7 @@ its aliases (`roomia account alias claude2 DIR`) and `~/.SERVICE-NAME` by conven
 `claude2` launcher uses `~/.claude-claude2`). The status line saves the reading under that account,
 so the leader's quota and the briefing agree; an unknown dir is shown as `claude (DIR)`, never as the
 primary. Aliases and conventional dirs are masked in sandboxed calls like account dirs. `roomia lead
-ACCOUNT [-- ARGS]` execs the CLI (`platform::exec`) in the account's interactive dir (first alias, else
+ACCOUNT [-- ARGS]` starts the CLI as its child (see "Running leaders and their sessions" under Programs) in the account's interactive dir (first alias, else
 `~/.SERVICE-NAME`, created 0700; the primary in its default), never the dir jobs use, with
 `--mcp-config` for roomia (`-c mcp_servers.roomia.*` for Codex), `ROOMIA_LEADER`, `MCP_TOOL_TIMEOUT`
 and, for Claude outside `~/.claude`, `~/.claude/CLAUDE.md` via `--append-system-prompt`. Codex only

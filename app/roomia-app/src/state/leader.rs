@@ -118,13 +118,20 @@ pub struct Launch {
     /// The room's project folder: the working directory.
     pub workspace: PathBuf,
     pub account: String,
+    /// `roomia lead` arguments after the account (`--resume ID`, `--fork`).
+    pub args: Vec<String>,
 }
 
 impl Launch {
-    /// `/bin/sh -c 'trap : INT; "$0" --room "$1" lead "$2"; exit $?' ROOMIA ROOM ACCOUNT`. The
-    /// paths and the name go in as arguments, never into the script, so nothing needs quoting.
+    /// `/bin/sh -c 'trap : INT; ...; exit $?' ROOMIA ROOM ACCOUNT [ARGS]`, running `ROOMIA --room
+    /// ROOM lead ACCOUNT ARGS`. The paths, the name and the arguments go in as arguments, never
+    /// into the script, so nothing needs quoting.
     pub fn program(&self) -> Program {
-        let script = Program::shell_script(r#""$0" --room "$1" lead "$2""#);
+        let script = Program::shell_script(
+            r#"roomia=$0 room=$1 account=$2
+shift 2
+"$roomia" --room "$room" lead "$account" "$@""#,
+        );
         Program::Exec {
             program: "/bin/sh".into(),
             args: vec![
@@ -133,17 +140,25 @@ impl Launch {
                 self.roomia.clone().into_os_string(),
                 self.room.clone().into_os_string(),
                 OsString::from(&self.account),
-            ],
+            ]
+            .into_iter()
+            .chain(self.args.iter().map(OsString::from))
+            .collect(),
         }
     }
 
     /// The command as the user would type it, for display.
     pub fn display(&self) -> String {
-        format!(
+        let mut line = format!(
             "roomia --room {} lead {}",
             self.room.display(),
             self.account
-        )
+        );
+        for arg in &self.args {
+            line.push(' ');
+            line.push_str(arg);
+        }
+        line
     }
 
     pub fn options(&self, answers: Answers) -> SpawnOptions {
@@ -278,6 +293,7 @@ exec sleep 300
             room: workspace.join(".roomia"),
             workspace: workspace.clone(),
             account: "work".into(),
+            args: Vec::new(),
         };
         assert_eq!(
             launch.display(),
@@ -319,6 +335,7 @@ exec sleep 300
             room: dir.path().join("gone/.roomia"),
             workspace: dir.path().join("gone"),
             account: "work".into(),
+            args: Vec::new(),
         };
         let Err(error) = launch.spawn(Answers::default()) else {
             panic!("started in a missing folder");

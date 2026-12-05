@@ -291,6 +291,13 @@ enum Action {
         /// Turn off background job notices for this leader session.
         #[arg(long)]
         no_job_notifications: bool,
+        /// Resume a session of ACCOUNT instead of starting a new one: by its id, or without one
+        /// from the program's own list where it has one (Codex).
+        #[arg(long, value_name = "SESSION", num_args = 0..=1, default_missing_value = "")]
+        resume: Option<String>,
+        /// With --resume: resume a copy under a new session id, leaving the original as it is.
+        #[arg(long, requires = "resume")]
+        fork: bool,
         /// Extra arguments for the CLI, after `--`.
         #[arg(last = true)]
         args: Vec<String>,
@@ -1015,12 +1022,24 @@ fn run(
         Action::Lead {
             account,
             no_job_notifications,
+            resume,
+            fork,
             args,
         } => {
             user_terminal()?;
             let room = Room::open(room_path)?;
             profiles::ensure_room_valid(&room)?;
-            lead::run(room.path(), &account, &args, no_job_notifications)?;
+            let resume = resume.map(|session| lead::Resume {
+                session: Some(session).filter(|session| !session.is_empty()),
+                fork,
+            });
+            lead::run(
+                room.path(),
+                &account,
+                &args,
+                no_job_notifications,
+                resume.as_ref(),
+            )?;
         }
         Action::Login { agent, yes } => {
             human_command()?;

@@ -318,6 +318,18 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     Ok(reply)
 }
 
+/// Session support of `roomia lead copilot` (`leaders::support`). Checked against GitHub
+/// Copilot CLI 1.0.118's `--help`: `--session-id <id>` sets the UUID of a new session (or resumes
+/// one), `--resume <id>` resumes; no fork option.
+pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
+    sets_session_id: true,
+    resume_by_id: true,
+    resume_picker: false,
+    fork_by_id: false,
+    fork_picker: false,
+    checked: "Copilot CLI 1.0.118 --help",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

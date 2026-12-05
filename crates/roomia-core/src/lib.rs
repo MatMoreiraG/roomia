@@ -9,6 +9,7 @@ pub mod cost_summary;
 pub mod estimates;
 pub mod instances;
 pub mod jobs;
+pub mod leaders;
 pub mod lessons;
 pub mod merge_queue;
 pub mod names;
