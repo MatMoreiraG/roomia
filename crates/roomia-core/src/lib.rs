@@ -12,6 +12,7 @@ pub mod merge_queue;
 pub mod names;
 pub mod platform;
 pub mod posture;
+pub mod profile;
 pub mod quota;
 pub mod registry;
 pub mod roles;

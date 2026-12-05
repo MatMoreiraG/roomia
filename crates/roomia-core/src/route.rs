@@ -552,7 +552,8 @@ impl Settings {
         Self::parse_at(text, Path::new("."))
     }
 
-    fn parse_at(text: &str, room: &Path) -> Result<Self> {
+    /// Parses routing.toml `text`; a relative `config_dir` resolves against `room`.
+    pub fn parse_at(text: &str, room: &Path) -> Result<Self> {
         let defaults = Self::default();
         let mut settings = Self::default();
         let root: toml::Table = toml::from_str(text)?;

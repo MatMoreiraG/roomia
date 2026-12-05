@@ -62,6 +62,47 @@ impl Room {
     }
 
     pub fn init_with_workspace(path: impl AsRef<Path>, workspace: Option<&Path>) -> Result<Self> {
+        let routing = crate::route::DEFAULT_CONFIG.replacen(
+            "[opencode]\n",
+            &format!(
+                "[opencode]\nmodel = \"{}\"\n",
+                crate::adapters::opencode::DEFAULT_FREE_MODEL
+            ),
+            1,
+        );
+        Self::init_files(
+            path.as_ref(),
+            workspace,
+            crate::roles::ROOM_DEFAULTS,
+            &routing,
+        )
+    }
+
+    /// Creates a new room whose room.toml and routing.toml come from `profile`. Refuses a
+    /// directory that already holds a room or either configuration file, so a profile never
+    /// overwrites settings.
+    pub fn init_from_profile(
+        path: impl AsRef<Path>,
+        workspace: Option<&Path>,
+        profile: &crate::profile::Rendered,
+    ) -> Result<Self> {
+        let path = path.as_ref();
+        for name in ["sessions.json", "room.toml", "routing.toml"] {
+            anyhow::ensure!(
+                !path.join(name).try_exists()?,
+                "{} already exists; a profile only sets up a new room",
+                path.join(name).display()
+            );
+        }
+        Self::init_files(path, workspace, &profile.room, &profile.routing)
+    }
+
+    fn init_files(
+        path: &Path,
+        workspace: Option<&Path>,
+        room_config: &str,
+        routing: &str,
+    ) -> Result<Self> {
         let setting = workspace
             .map(|dir| -> Result<String> {
                 let dir = dir.canonicalize().context("could not resolve workspace")?;
@@ -72,25 +113,16 @@ impl Room {
                     .to_owned())
             })
             .transpose()?;
-        let path = path.as_ref();
         fs::create_dir_all(path.join("deliverables"))?;
         let lock = File::open(path)?;
         lock.lock()?;
-        let routing = crate::route::DEFAULT_CONFIG.replacen(
-            "[opencode]\n",
-            &format!(
-                "[opencode]\nmodel = \"{}\"\n",
-                crate::adapters::opencode::DEFAULT_FREE_MODEL
-            ),
-            1,
-        );
         for (name, contents) in [
             ("minutes.md", ""),
             ("board.md", ""),
             ("costs.log", ""),
             ("sessions.json", "{}\n"),
-            ("routing.toml", &routing),
-            ("room.toml", crate::roles::ROOM_DEFAULTS),
+            ("routing.toml", routing),
+            ("room.toml", room_config),
         ] {
             let file = path.join(name);
             if !file.try_exists()? {

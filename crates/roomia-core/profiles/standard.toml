@@ -1,0 +1,24 @@
+# roomia's standard profile: the room a new user gets without choosing anything.
+#
+# A profile holds every room setting except quota and the leader. To make your own, run
+# `roomia profile show standard > ~/.config/roomia/profiles/NAME.toml`, edit it, and create a
+# room with `roomia init NAME`.
+#
+# - Top-level tables take the room.toml keys: [room], [workspace], [calls], [mcp], [merge],
+#   [tests], [leader], [accounts], [lessons], [statusline], [on_finish], [posture], [sandbox],
+#   [protect] and [roles.NAME]. room.toml in a new room lists every key with its default.
+# - [routing.AGENT] tables take the routing.toml keys of that agent (model, effort, weight,
+#   tiers, routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
+# - Not allowed: [limits] and an agent's `limits` (quota lives in the user-wide budgets file and
+#   `roomia limits`), [posture] leader, [workspace] path, and an agent's `config_dir` (accounts
+#   come from `roomia account`).
+
+description = "roomia's defaults: every installed agent, four chairs, a checkout per writing job"
+
+# The agents in the room. Each one must be installed, or the room refuses to start; built-in
+# agents left out are disabled. Without this list every built-in agent is in and routing skips
+# the ones that are not installed.
+# agents = ["claude", "codex", "opencode"]
+
+[routing.opencode]
+model = "opencode/deepseek-v4.1-flash-free"
