@@ -38,11 +38,12 @@ use serde_json::{Value, json};
 use crate::{
     agent_roles, briefing, calls, can_delegate, handoff, human_command,
     instances::{refresh_accounts, refresh_quotas},
-    lesson_log, manual, open_command, route_task, shell_quote,
+    lesson_log, manual, open_command,
+    providers::claude_code::job_channel,
+    route_task, shell_quote,
 };
 
 mod elicitation;
-mod job_channel;
 use elicitation::Elicitation;
 
 const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
@@ -74,7 +75,7 @@ struct Connection {
 
 impl Connection {
     fn claude_channel(&self) -> bool {
-        self.claude_channel && self.client().as_deref() == Some("claude-code")
+        self.claude_channel && job_channel::client_takes_it(self.client().as_deref())
     }
 
     fn wait_cancelled(&self, id: &str) -> bool {
@@ -198,7 +199,7 @@ pub fn serve(
                         let started = Utc::now();
                         let (connection, write) = (&connection, &write);
                         channel = Some(scope.spawn(move || {
-                            job_channel::watch(room, connection, started, write);
+                            job_channel::watch(room, &connection.closed, started, write);
                         }));
                     }
                     Ok(reply)
@@ -272,7 +273,7 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             connection.initialized.store(true, Ordering::Relaxed);
             let mut capabilities = json!({"tools": {}, "prompts": {}});
             if connection.claude_channel() {
-                capabilities["experimental"] = json!({"claude/channel": {}});
+                capabilities["experimental"] = job_channel::capability();
             }
             json!({
                 "protocolVersion": version,
@@ -339,7 +340,7 @@ fn instructions(room: &Room, connection: &Connection) -> String {
     let config = roomia_core::statusline::Config::load(home.as_deref(), room.path());
     let mut text = INSTRUCTIONS.to_owned();
     if connection.claude_channel() {
-        text.push_str("\nWhen Claude Code loads Roomia as a channel, its events list finished background job IDs and statuses. Read a result with job_result using the selector 'id <job ID>'.");
+        text.push_str(job_channel::INSTRUCTION);
     } else if config.on_finish_report {
         text.push_str("\nRoomia cannot wake an idle leader.");
     }

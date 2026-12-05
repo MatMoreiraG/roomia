@@ -1,16 +1,18 @@
 use std::{
     env, fmt,
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 mod agy;
+mod claude;
+mod codex;
 pub mod copilot;
 pub(crate) mod limits;
 
@@ -23,7 +25,16 @@ pub use opencode::{read_opencode, read_opencode_cached};
 pub(crate) use agy::record_agy;
 pub use agy::{read_agy, refresh_agy};
 
-const CLAUDE_CACHE: &str = "claude-rate.json";
+#[cfg(test)]
+pub(crate) use claude::read_claude_cached;
+pub use claude::{cache_claude_status, read_claude, read_claude_account, read_claude_saved};
+pub(crate) use claude::{claude_cache_dir, claude_info, write_claude_cache};
+
+pub use codex::{cache_codex_rates, read_codex, read_codex_account};
+pub(crate) use codex::{codex_sessions, rollouts};
+#[cfg(test)]
+pub(crate) use codex::{read_codex_in, write_codex_cache};
+
 /// A rough share of the 5 h window one minute of agent work uses, to tell whether an estimate
 /// fits; real use varies widely with the model and effort.
 pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
@@ -539,34 +550,6 @@ fn children(path: &Path) -> impl Iterator<Item = (PathBuf, fs::FileType)> {
         })
 }
 
-pub(crate) fn rollouts(root: &Path, files: &mut Vec<(SystemTime, PathBuf)>) {
-    for (path, kind) in children(root) {
-        if kind.is_dir() {
-            rollouts(&path, files);
-        } else if kind.is_file()
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
-            && let Some(time) = modified(&path)
-        {
-            files.push((time, path));
-        }
-    }
-}
-
-fn last_rates(event: &Value) -> Option<&Value> {
-    match event {
-        Value::Object(fields) => fields
-            .values()
-            .rev()
-            .find_map(last_rates)
-            .or_else(|| fields.get("rate_limits").filter(|rates| rates.is_object())),
-        Value::Array(items) => items.iter().rev().find_map(last_rates),
-        _ => None,
-    }
-}
-
 /// The config directory of an account: the selected one, or the primary login's (the CLI's own
 /// default under `HOME`) when none is selected. Never the environment's `CLAUDE_CONFIG_DIR` or
 /// `CODEX_HOME`: those belong to whichever session started roomia, which may be another account.
@@ -626,189 +609,12 @@ pub fn session_dir(adapter: &str) -> Option<PathBuf> {
         .or_else(|| primary_dir(adapter))
 }
 
-pub fn read_codex_account(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
-    let sessions = dir.map_or_else(|| codex_sessions(home), |dir| dir.join("sessions"));
-    read_codex_in(&sessions, &account_cache_dir(home, dir, "codex"), now)
-}
-
-pub(crate) fn read_codex_in(sessions: &Path, cache: &Path, now: DateTime<Utc>) -> Quota {
-    let from_sessions = read_codex_sessions(sessions, now);
-    let newest = from_sessions
-        .windows
-        .iter()
-        .filter_map(|window| window.read_at)
-        .max();
-    // A reading from the app-server wins when it is newer than the last session event.
-    match read_codex_cache(cache) {
-        Some((rates, read_at)) if newest.is_none_or(|seen| read_at >= seen) => {
-            let windows = codex_windows(&rates, Some(read_at), now);
-            if windows.is_empty() {
-                return from_sessions;
-            }
-            let plan = rates["plan_type"].as_str().map(str::to_owned);
-            quota("codex", windows, plan, None)
-        }
-        _ => from_sessions,
-    }
-}
-
-const CODEX_CACHE: &str = "codex-rate.json";
-
-fn read_codex_cache(cache: &Path) -> Option<(Value, DateTime<Utc>)> {
-    let event: Value = serde_json::from_slice(&fs::read(cache.join(CODEX_CACHE)).ok()?).ok()?;
-    let read_at = timestamp(&event["read_at"])?;
-    event["rate_limits"]
-        .is_object()
-        .then(|| (event["rate_limits"].clone(), read_at))
-}
-
-/// Save the app-server's reading of an account (`dir` is its `CODEX_HOME`; `None` is the primary).
-/// `rates` has the session-file shape: `primary` and `secondary` with `used_percent` and
-/// `resets_at`, plus `plan_type`.
-pub fn cache_codex_rates(
-    home: &Path,
-    dir: Option<&Path>,
-    rates: &Value,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    write_codex_cache(&account_cache_dir(home, dir, "codex"), rates, now)
-}
-
-pub(crate) fn write_codex_cache(cache: &Path, rates: &Value, now: DateTime<Utc>) -> Result<()> {
-    fs::create_dir_all(cache)?;
-    let bytes = serde_json::to_vec(&json!({"read_at": now, "rate_limits": rates}))?;
-    crate::room::atomic_write(&cache.join(CODEX_CACHE), &bytes)
-}
-
-/// The primary Codex account's sessions.
-pub(crate) fn codex_sessions(home: &Path) -> PathBuf {
-    primary_override("codex")
-        .unwrap_or_else(|| home.join(".codex"))
-        .join("sessions")
-}
-
-pub fn read_codex(home: &Path, now: DateTime<Utc>) -> Quota {
-    read_codex_account(home, None, now)
-}
-
-const ROLLOUT_TAIL_BYTES: u64 = 64 * 1024;
-
-fn last_rollout_rates(path: &Path) -> Option<(Value, Option<DateTime<Utc>>)> {
-    let rates = |event: Value| Some((last_rates(&event)?.clone(), timestamp(&event["timestamp"])));
-    let mut file = File::open(path).ok()?;
-    if let Ok(metadata) = file.metadata()
-        && metadata.len() > ROLLOUT_TAIL_BYTES
-        && file
-            .seek(SeekFrom::Start(metadata.len() - ROLLOUT_TAIL_BYTES))
-            .is_ok()
-    {
-        let mut tail = Vec::new();
-        if (&mut file)
-            .take(ROLLOUT_TAIL_BYTES)
-            .read_to_end(&mut tail)
-            .is_ok()
-        {
-            let mut lines = tail.split(|&byte| byte == b'\n');
-            // The first line can start in the middle of a record.
-            lines.next();
-            if let Some(found) = lines
-                .rev()
-                .find_map(|line| serde_json::from_slice(line).ok().and_then(rates))
-            {
-                return Some(found);
-            }
-        }
-        // Older readings and records longer than the tail need the full scan.
-        file.rewind().ok()?;
-    }
-    file_events(file).filter_map(rates).last()
-}
-
-pub(crate) fn read_codex_sessions(sessions: &Path, now: DateTime<Utc>) -> Quota {
-    let mut files = Vec::new();
-    rollouts(sessions, &mut files);
-    files.sort_unstable_by(|a, b| b.cmp(a));
-    for (_, path) in files {
-        let Some((rates, read_at)) = last_rollout_rates(&path) else {
-            continue;
-        };
-
-        let windows = codex_windows(&rates, read_at, now);
-        let windows = if windows.is_empty() {
-            exhausted_window(&rates, read_at, now).into_iter().collect()
-        } else {
-            windows
-        };
-        let error = windows
-            .is_empty()
-            .then_some("Rate-limit event has no windows");
-        return quota(
-            "codex",
-            windows,
-            rates["plan_type"].as_str().map(str::to_owned),
-            error,
-        );
-    }
-    quota("codex", vec![], None, Some("No rate-limit event found"))
-}
-
-fn codex_windows(rates: &Value, read_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Vec<Window> {
-    [("primary", "5 h"), ("secondary", "Weekly")]
-        .into_iter()
-        .filter(|(key, _)| rates[*key].is_object())
-        .map(|(key, name)| {
-            let resets_at = timestamp(&rates[key]["resets_at"]);
-            let used = if resets_at.is_some_and(|reset| reset <= now) {
-                Reading::Exact(0.0)
-            } else {
-                exact(rates[key]["used_percent"].as_f64())
-            };
-            Window {
-                name: name.into(),
-                used,
-                resets_at,
-                read_at,
-                credits: None,
-            }
-        })
-        .collect()
-}
-
-/// A rate-limit event with no window objects means the 5 h limit ran out: the reset comes as
-/// `resets_at` or `resets_in_seconds` on the event itself.
-fn exhausted_window(
-    rates: &Value,
-    read_at: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
-) -> Option<Window> {
-    let resets_at = timestamp(&rates["resets_at"]).or_else(|| {
-        let seconds = rates["resets_in_seconds"].as_f64()?;
-        Some(read_at? + chrono::Duration::seconds(seconds as i64))
-    })?;
-    (resets_at > now).then_some(Window {
-        name: "5 h".into(),
-        used: Reading::Limited,
-        resets_at: Some(resets_at),
-        read_at,
-        credits: None,
-    })
-}
-
-pub(crate) fn claude_info(event: &Value) -> Option<&Value> {
-    (event["type"] == "rate_limit_event" && event["rate_limit_info"].is_object())
-        .then_some(&event["rate_limit_info"])
-}
-
 pub(crate) fn cache_dir(home: &Path) -> PathBuf {
     env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".cache"))
         .join("roomia")
-}
-
-pub(crate) fn claude_cache_dir(home: &Path, config_dir: Option<&Path>) -> PathBuf {
-    account_cache_dir(home, config_dir, "claude")
 }
 
 fn account_cache_dir(home: &Path, config_dir: Option<&Path>, adapter: &str) -> PathBuf {
@@ -846,229 +652,12 @@ fn latest_in(
         .map(|(event, time)| (event, time.or(fallback)))
 }
 
-pub(crate) fn write_claude_cache(cache: &Path, event: &Value) -> Result<()> {
-    fs::create_dir_all(cache)?;
-    let lock = File::open(cache)?;
-    lock.lock()?;
-    let _guard = crate::state::UnlockOnDrop(lock);
-    let path = cache.join(CLAUDE_CACHE);
-    let mut windows = claude_windows(&path);
-    merge_claude(&mut windows, event);
-    save_claude_windows(&path, &windows)
-}
-
-const CLAUDE_WINDOWS: [(&str, &str); 2] = [("five_hour", "5 h"), ("seven_day", "Weekly")];
-
-#[derive(Clone)]
-struct ClaudeWindow {
-    data: Value,
-    observed: Option<DateTime<Utc>>,
-}
-
-fn claude_windows(path: &Path) -> [Option<ClaudeWindow>; 2] {
-    let mut windows = [None, None];
-    for event in events(path) {
-        merge_claude(&mut windows, &event);
-    }
-    let fallback = modified(path).map(Into::into);
-    for window in windows.iter_mut().flatten() {
-        window.observed = window.observed.or(fallback);
-    }
-    windows
-}
-
-fn merge_claude(windows: &mut [Option<ClaudeWindow>; 2], event: &Value) {
-    let Some(info) = claude_info(event) else {
-        return;
-    };
-    let observed = read_at(event);
-    for ((key, _), window) in CLAUDE_WINDOWS.into_iter().zip(windows) {
-        let unified = &info["unifiedWindows"][key];
-        let data = if unified.is_object() {
-            unified
-        } else if info["rateLimitType"] == key {
-            info
-        } else {
-            continue;
-        };
-        if window.as_ref().is_none_or(|old| old.observed <= observed) {
-            *window = Some(ClaudeWindow {
-                data: data.clone(),
-                observed,
-            });
-        }
-    }
-}
-
-fn save_claude_windows(path: &Path, windows: &[Option<ClaudeWindow>; 2]) -> Result<()> {
-    let mut bytes = Vec::new();
-    for ((key, _), window) in CLAUDE_WINDOWS.into_iter().zip(windows) {
-        if let Some(window) = window {
-            let mut data = window.data.clone();
-            data["rateLimitType"] = key.into();
-            if let Some(data) = data.as_object_mut() {
-                data.remove("unifiedWindows");
-            }
-            serde_json::to_writer(
-                &mut bytes,
-                &json!({
-                    "type": "rate_limit_event", "written_at": window.observed, "rate_limit_info": data
-                }),
-            )?;
-            bytes.push(b'\n');
-        }
-    }
-    crate::room::atomic_write(path, &bytes)
-}
-
-/// Save a status line reading for the account whose config directory is `dir` (the primary's
-/// when `None`).
-pub fn cache_claude_status(
-    home: &Path,
-    dir: Option<&Path>,
-    limits: &Value,
-    now: DateTime<Utc>,
-) -> Result<()> {
-    cache_claude_status_in(&claude_cache_dir(home, dir), limits, now)
-}
-
-fn cache_claude_status_in(cache: &Path, limits: &Value, now: DateTime<Utc>) -> Result<()> {
-    let readings = CLAUDE_WINDOWS.map(|(key, _)| {
-        let usage = limits[key]["used_percentage"]
-            .as_f64()
-            .filter(|value| (0.0..=100.0).contains(value))
-            .map(|value| value / 100.0);
-        let reset = timestamp(&limits[key]["resets_at"]);
-        (usage, reset)
-    });
-    if readings
-        .iter()
-        .all(|&(usage, reset)| usage.is_none() && reset.is_none())
-    {
-        return Ok(());
-    }
-
-    fs::create_dir_all(cache)?;
-    let lock = File::open(cache)?;
-    // A status line can wait for the next refresh if another process owns the cache.
-    if let Err(error) = lock.try_lock() {
-        return match error {
-            std::fs::TryLockError::WouldBlock => Ok(()),
-            _ => Err(error.into()),
-        };
-    }
-    let _guard = crate::state::UnlockOnDrop(lock);
-    let path = cache.join(CLAUDE_CACHE);
-    let mut windows = claude_windows(&path);
-    let mut changed = false;
-    for (window, (usage, reset)) in windows.iter_mut().zip(readings) {
-        if usage.is_none() && reset.is_none() {
-            continue;
-        }
-        if window.as_ref().is_some_and(|old| {
-            old.observed.is_some_and(|observed| {
-                let age = now - observed;
-                age < chrono::TimeDelta::zero()
-                    || (age < chrono::TimeDelta::seconds(60)
-                        && old.data["utilization"].as_f64() == usage
-                        && timestamp(&old.data["resetsAt"]) == reset)
-            })
-        }) {
-            continue;
-        }
-        *window = Some(ClaudeWindow {
-            data: json!({"utilization": usage, "resetsAt": reset}),
-            observed: Some(now),
-        });
-        changed = true;
-    }
-    if changed {
-        save_claude_windows(&path, &windows)?;
-    }
-    Ok(())
-}
-
-pub fn read_claude(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    read_claude_account(home, room, None, now)
-}
-
-pub(crate) fn read_claude_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    read_claude_windows(cache, Some(room), now)
-}
-
-pub fn read_claude_account(
-    home: &Path,
-    room: &Path,
-    dir: Option<&Path>,
-    now: DateTime<Utc>,
-) -> Quota {
-    let cache = claude_cache_dir(home, dir);
-    if cache == cache_dir(home) {
-        read_claude_cached(&cache, room, now)
-    } else {
-        read_claude_windows(&cache, None, now)
-    }
-}
-
-/// The account's saved status line and event readings only, without any room's legacy cache.
-pub fn read_claude_saved(home: &Path, dir: Option<&Path>, now: DateTime<Utc>) -> Quota {
-    read_claude_windows(&claude_cache_dir(home, dir), None, now)
-}
-
-fn read_claude_windows(cache: &Path, room: Option<&Path>, now: DateTime<Utc>) -> Quota {
-    let room = room
-        .map(|room| claude_windows(&room.join(CLAUDE_CACHE)))
-        .unwrap_or_default();
-    let cache = claude_windows(&cache.join(CLAUDE_CACHE));
-    let windows: Vec<_> = CLAUDE_WINDOWS
-        .into_iter()
-        .zip(room.into_iter().zip(cache))
-        .filter_map(|((_, name), (room, cache))| {
-            let window = room
-                .into_iter()
-                .chain(cache)
-                .max_by_key(|window| window.observed)?;
-            let resets_at = timestamp(&window.data["resetsAt"]);
-            let used = if resets_at.is_some_and(|reset| reset <= now) {
-                Reading::Exact(0.0)
-            } else {
-                exact(
-                    window.data["utilization"]
-                        .as_f64()
-                        .map(|value| value * 100.0),
-                )
-            };
-            Some(Window {
-                name: name.into(),
-                used,
-                resets_at,
-                read_at: window.observed,
-                credits: None,
-            })
-        })
-        .collect();
-    let error = windows
-        .is_empty()
-        .then_some("No Claude rate-limit windows found");
-    quota("claude", windows, None, error)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Result;
-    use serde_json::json;
 
     fn time(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
-    }
-
-    fn fixture(root: &Path, name: &str, lines: &[Value]) -> Result<()> {
-        let path = root.join(name);
-        fs::create_dir_all(path.parent().unwrap())?;
-        let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-        fs::write(path, text)?;
-        Ok(())
     }
 
     fn five_hour(used: Reading, read_ago: i64, reset_in: i64, share: Option<u8>) -> Quota {
@@ -1220,192 +809,5 @@ mod tests {
                 .is_ok()
         );
         assert!(tight.check_prediction(None, now).is_ok());
-    }
-
-    #[test]
-    fn codex_reads_last_rates_and_applies_reset() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        fixture(
-            home.path(),
-            ".codex/sessions/2026/12/01/rollout-test.jsonl",
-            &[
-                json!({"rate_limits":{"primary":{"used_percent":2}}}),
-                json!({"timestamp":"2026-12-01T03:48:00Z","payload":{"rate_limits":{
-                    "primary":{"used_percent":42,"resets_at": "2026-12-01T06:00:00Z"},
-                    "secondary":{"used_percent":81,"resets_at": "2026-12-07T06:00:00Z"},
-                    "plan_type":"fixture"
-                }}}),
-            ],
-        )?;
-        let now = time("2026-12-01T07:00:00Z");
-        let quota = read_codex_in(
-            &home.path().join(".codex/sessions"),
-            &home.path().join("cache"),
-            now,
-        );
-        assert_eq!(quota.plan.as_deref(), Some("fixture"));
-        assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
-        assert_eq!(quota.windows[0].note("codex", now), Some("window reset"));
-        assert_eq!(quota.windows[1].used.to_string(), "81%");
-        assert_eq!(quota.windows[1].age(now), "3h 12m ago");
-        Ok(())
-    }
-
-    #[test]
-    fn codex_without_windows_is_exhausted_until_reset() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        fixture(
-            home.path(),
-            ".codex/sessions/2026/12/01/rollout-test.jsonl",
-            &[
-                json!({"timestamp":"2026-12-01T17:34:00Z","payload":{"rate_limits":{
-                    "primary":null,"secondary":null,"resets_in_seconds":4680
-                }}}),
-            ],
-        )?;
-        let now = time("2026-12-01T17:40:00Z");
-        let quota = read_codex_in(
-            &home.path().join(".codex/sessions"),
-            &home.path().join("cache"),
-            now,
-        );
-        assert_eq!(quota.error, None);
-        assert_eq!(quota.windows[0].used, Reading::Limited);
-        assert_eq!(
-            quota.windows[0].resets_at,
-            Some(time("2026-12-01T18:52:00Z"))
-        );
-        assert!(
-            quota.windows[0]
-                .label("codex", now)
-                .starts_with("exhausted until")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn codex_rollout_tail_finds_recent_rates_and_falls_back_to_older_rates() -> Result<()> {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("rollout-test.jsonl");
-        let event = |used| json!({"payload":{"rate_limits":{"primary":{"used_percent":used}}}});
-        let notes = json!({"note": "x".repeat(ROLLOUT_TAIL_BYTES as usize + 1)});
-        fs::write(&path, format!("{}\n{notes}\n", event(12)))?;
-        let now = Utc::now();
-        let used = || read_codex_sessions(dir.path(), now).windows[0].used;
-        assert_eq!(used(), Reading::Exact(12.0));
-
-        let mut file = fs::OpenOptions::new().append(true).open(&path)?;
-        writeln!(file, "{}", event(34))?;
-        writeln!(file, "{{invalid json")?;
-        write!(file, "{}", event(56))?;
-        assert_eq!(used(), Reading::Exact(56.0));
-        Ok(())
-    }
-
-    #[test]
-    fn status_cache_preserves_separate_windows_and_refreshes_after_a_minute() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let cache = dir.path().join("cache");
-        let room = dir.path().join("room");
-        let now = time("2026-12-01T07:00:00Z");
-        let five = time("2026-12-01T09:00:00Z");
-        let seven = time("2026-12-04T09:00:00Z");
-        let limits = json!({
-            "five_hour": {"used_percentage": 42, "resets_at": five.timestamp()},
-            "seven_day": {"used_percentage": 81, "resets_at": seven},
-        });
-        cache_claude_status_in(&cache, &limits, now)?;
-        let initial = fs::read(cache.join(CLAUDE_CACHE))?;
-        let within = now + chrono::TimeDelta::seconds(59);
-        cache_claude_status_in(&cache, &limits, within)?;
-        assert_eq!(fs::read(cache.join(CLAUDE_CACHE))?, initial);
-        let minute = now + chrono::TimeDelta::seconds(60);
-        cache_claude_status_in(&cache, &json!({"five_hour":limits["five_hour"]}), minute)?;
-        let quota = read_claude_cached(&cache, &room, minute);
-        assert_eq!(quota.windows[0].resets_at, Some(five));
-        assert_eq!(quota.windows[0].read_at, Some(minute));
-        assert_eq!(quota.windows[1].resets_at, Some(seven));
-        assert_eq!(quota.windows[1].read_at, Some(now));
-
-        write_claude_cache(
-            &cache,
-            &json!({
-                "type":"rate_limit_event", "read_at":minute,
-                "rate_limit_info":{"rateLimitType":"five_hour","utilization":0.43}
-            }),
-        )?;
-        let quota = read_claude_cached(&cache, &room, minute);
-        assert_eq!(quota.windows[0].used, Reading::Exact(43.0));
-        assert_eq!(quota.windows[1].used, Reading::Exact(81.0));
-        Ok(())
-    }
-
-    #[test]
-    fn claude_reads_latest_cached_event() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        fixture(
-            root.path(),
-            CLAUDE_CACHE,
-            &[
-                json!({"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.12}}),
-                json!({"type":"rate_limit_event","written_at":"2026-12-01T03:48:00Z",
-                "rate_limit_info":{"rateLimitType":"five_hour","utilization":0.42,
-                "unifiedWindows":{"seven_day":{"utilization":0.81,"resetsAt":1796515200}}}}),
-                json!({"type":"result"}),
-            ],
-        )?;
-        let quota = read_claude_cached(
-            &root.path().join("cache"),
-            root.path(),
-            time("2026-12-01T07:00:00Z"),
-        );
-        assert_eq!(quota.windows[0].used, Reading::Exact(42.0));
-        assert_eq!(quota.windows[1].used, Reading::Exact(81.0));
-        assert_eq!(quota.windows[1].read_at, Some(time("2026-12-01T03:48:00Z")));
-        assert_eq!(
-            quota.windows[1].resets_at,
-            DateTime::from_timestamp_secs(1796515200)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn migration_compares_shared_and_legacy_observation_times() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let room = dir.path().join("room");
-        let cache = dir.path().join("cache");
-        let now = time("2026-12-02T07:00:00Z");
-        let older = time("2026-12-02T05:00:00Z");
-        let newer = time("2026-12-02T06:00:00Z");
-        fixture(
-            &room,
-            CLAUDE_CACHE,
-            &[json!({
-                "type": "rate_limit_event", "written_at": newer,
-                "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.35}
-            })],
-        )?;
-        let claude = |read_at| {
-            json!({
-                "type": "rate_limit_event", "read_at": read_at,
-                "rate_limit_info": {"rateLimitType": "five_hour", "utilization": 0.60}
-            })
-        };
-        write_claude_cache(&cache, &claude(older))?;
-        assert_eq!(
-            read_claude_cached(&cache, &room, now).windows[0].used,
-            Reading::Exact(35.0)
-        );
-        write_claude_cache(&cache, &claude(now))?;
-        write_claude_cache(&cache, &claude(older))?;
-        for room in [&room, &dir.path().join("other")] {
-            let quota = read_claude_cached(&cache, room, now);
-            assert_eq!(quota.windows[0].used, Reading::Exact(60.0));
-            assert_eq!(quota.windows[0].read_at, Some(now));
-        }
-
-        Ok(())
     }
 }

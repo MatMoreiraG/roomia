@@ -2,6 +2,8 @@
 
 Prototype for board item 3. Not installed, no settings touched, not loaded or run by Claude Code yet (see "Status").
 
+Claude Code only: it uses Claude Code's plugin API, and no other program loads it. Other leaders see jobs through `roomia statusline --standalone`, `roomia jobs` and MCP (`crates/NOTES.md`, Programs).
+
 The optional plugin gives Claude Code users a visual cue while the session is idle. The leader
 reports unread finishes on its next interaction or while an MCP `job_wait` request is active.
 
