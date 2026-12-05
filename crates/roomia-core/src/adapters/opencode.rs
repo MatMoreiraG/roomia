@@ -483,6 +483,29 @@ mod tests {
     }
 
     #[test]
+    fn read_only_call_denies_edits_and_keeps_the_role_shell() -> Result<()> {
+        use crate::roles::{Assignment, Policy};
+
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let mut role = Policy::load(&room)?.resolve(
+            &room,
+            "opencode",
+            "opencode",
+            &Assignment::default(),
+            None,
+            |_| Ok(None),
+        )?;
+        role.capabilities.restrict_to_read_only();
+        let content = r#"{"permission":{"edit":"allow","bash":"allow"}}"#;
+        let config: Value = serde_json::from_str(&role_config(content, &role))?;
+        assert_eq!(config["permission"]["edit"], "deny");
+        assert_eq!(config["permission"]["bash"], "allow");
+        assert!(config.get("shell").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn role_config_normalizes_non_object_permissions() -> Result<()> {
         use crate::roles::{Assignment, Policy};
 

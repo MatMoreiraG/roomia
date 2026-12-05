@@ -10,7 +10,7 @@ use crate::{
         json_lines, spawn, tokens, turn,
     },
     quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
-    roles::CARGO_VERIFICATION_COMMANDS,
+    roles::{CARGO_VERIFICATION_COMMANDS, EditScope},
     room::Room,
 };
 
@@ -42,6 +42,9 @@ impl Claude {
                 cmd.args(["--allowedTools", &allowed.join(",")]);
             }
             let mut denied = vec![];
+            if role.capabilities.scope() == EditScope::ReadOnly {
+                denied.extend(["Edit", "Write", "NotebookEdit"]);
+            }
             if !role.capabilities.unrestricted_shell() {
                 // Claude's built-in read-only rules apply even with an explicit allowlist.
                 denied.extend(["Bash", "Monitor"]);
@@ -436,6 +439,38 @@ mod tests {
                 pair == ["--disallowedTools", "Agent,Task,mcp__roomia__call_agent"]
             }));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_senior_denies_edit_tools_and_keeps_bash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let mut role = Policy::load(&room)?.resolve(
+            &room,
+            "claude",
+            "claude",
+            &Assignment::default(),
+            None,
+            |_| Ok(None),
+        )?;
+        role.capabilities.restrict_to_read_only();
+        let cmd =
+            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        let denied = args
+            .windows(2)
+            .find(|pair| pair[0] == "--disallowedTools")
+            .unwrap()[1]
+            .split(',')
+            .collect::<Vec<_>>();
+        assert!(
+            ["Edit", "Write", "NotebookEdit"]
+                .iter()
+                .all(|tool| denied.contains(tool))
+        );
+        assert!(!denied.contains(&"Bash"));
+        assert!(!args.contains(&"--allowedTools"));
         Ok(())
     }
 

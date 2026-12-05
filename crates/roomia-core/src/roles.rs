@@ -219,6 +219,13 @@ impl Capabilities {
         }
     }
 
+    pub(crate) fn restrict_to_read_only(&mut self) {
+        self.can.clear();
+        self.edit_scope = EditScope::ReadOnly;
+        self.room_writes = false;
+        self.delegate = false;
+    }
+
     pub(crate) fn unrestricted_shell(&self) -> bool {
         self.shell == ["*"]
     }
