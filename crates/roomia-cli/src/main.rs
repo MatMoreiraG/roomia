@@ -71,10 +71,25 @@ enum Action {
         /// Profile for a new room; `roomia profile list` shows them.
         profile: Option<String>,
     },
-    /// List or show room profiles.
+    /// List, show and compare room profiles; change a setting the profile lets the leader change.
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// Answer the install questions (everything pre-selected) to write your default profile.
+    Setup {
+        /// Name of the new profile (asked otherwise; `mine` when accepting every answer).
+        #[arg(long)]
+        name: Option<String>,
+        /// Accept every pre-selected answer without asking; also when stdin is not a terminal.
+        #[arg(long, short, conflicts_with = "ask")]
+        yes: bool,
+        /// Ask the questions even when stdin is not a terminal (answers piped in, one per line).
+        #[arg(long)]
+        ask: bool,
+        /// Do not make the new profile the default.
+        #[arg(long)]
+        no_default: bool,
     },
     /// Show agent roles and allowed actions.
     Agents {
@@ -287,6 +302,23 @@ enum ProfileAction {
     List,
     /// Print a profile (the default without NAME) and check it.
     Show { name: Option<String> },
+    /// Show how this room differs from its profile: "profile X" or "profile X (custom)".
+    Diff,
+    /// Put the profile's values back in this room's room.toml and routing.toml.
+    Reset,
+    /// Leader: change a setting the room's profile marks in leader_may_change. Logged.
+    Set {
+        /// The setting, such as room.chairs or routing.claude.model.
+        setting: String,
+        /// The new value as TOML (3, true, "10m"); a bare word is a string.
+        value: String,
+        /// Why; kept in the change log.
+        #[arg(long)]
+        reason: String,
+        /// Who makes the change, for the log.
+        #[arg(long, default_value = "leader (roomia profile set)")]
+        by: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -820,7 +852,50 @@ fn run(
         Action::Profile { action } => match action {
             ProfileAction::List => profiles::list()?,
             ProfileAction::Show { name } => profiles::show(name.as_deref())?,
+            ProfileAction::Diff => profiles::diff(&Room::open(room_path)?)?,
+            ProfileAction::Reset => {
+                human_command()?;
+                profiles::reset(&Room::open(room_path)?)?;
+            }
+            ProfileAction::Set {
+                setting,
+                value,
+                reason,
+                by,
+            } => {
+                anyhow::ensure!(
+                    env::var_os("ROOMIA_ROLE").is_none(),
+                    "only the room's leader may change a room setting"
+                );
+                profiles::set(&Room::open(room_path)?, &setting, &value, &reason, &by)?;
+            }
         },
+        Action::Setup {
+            name,
+            yes,
+            ask,
+            no_default,
+        } => {
+            human_command()?;
+            let interactive = ask || (!yes && io::stdin().is_terminal());
+            let options = profiles::SetupOptions {
+                name,
+                make_default: if no_default {
+                    Some(false)
+                } else if interactive {
+                    None
+                } else {
+                    Some(true)
+                },
+            };
+            profiles::setup(
+                &options,
+                &mut io::stdin().lock(),
+                &mut io::stdout(),
+                interactive,
+                &cwd,
+            )?;
+        }
         Action::Init { workspace, profile } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
@@ -852,7 +927,25 @@ fn run(
                 }
                 Room::init_with_workspace(room_path, workspace.as_deref())?
             } else {
-                let name = profile.map_or_else(roomia_core::profile::default_name, Ok)?;
+                let first_run = profile.is_none()
+                    && env::var_os("ROOMIA_ROLE").is_none()
+                    && io::stdin().is_terminal()
+                    && roomia_core::profile::setup::first_run()?;
+                let name = if first_run {
+                    // The first room on this machine: answer the install questions first.
+                    profiles::setup(
+                        &profiles::SetupOptions {
+                            name: None,
+                            make_default: None,
+                        },
+                        &mut io::stdin().lock(),
+                        &mut io::stdout(),
+                        true,
+                        &cwd,
+                    )?
+                } else {
+                    profile.map_or_else(roomia_core::profile::default_name, Ok)?
+                };
                 let path = cwd.join(room_path);
                 let agents_from = workspace.as_ref().map_or(&path, |dir| dir);
                 let rendered = profiles::render_for_init(&name, &path, &cwd.join(agents_from))?;

@@ -1,13 +1,21 @@
-//! `roomia profile list/show`, `roomia init [NAME]` and the check that runs before a room comes
-//! up. The profile format and the configuration readers live in `roomia_core::profile`; this
-//! module adds what needs the user's accounts: resolving the accounts a profile names and
-//! checking that its agents are installed.
+//! `roomia profile list/show/set/diff/reset`, `roomia setup`, `roomia init [NAME]` and the check
+//! that runs before a room comes up. The profile format and the configuration readers live in
+//! `roomia_core::profile`; this module adds what needs the user's accounts (resolving the
+//! accounts a profile names, checking that its agents are installed) and the terminal.
 
-use std::path::Path;
+use std::{
+    io::{BufRead, Write},
+    path::Path,
+};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use roomia_core::{
-    profile::{self, AccountDir, Check, Profile, Rendered},
+    profile::{
+        self, AccountDir, Check, Profile, Rendered,
+        custom::{self, shown},
+        leader,
+        setup::{self, Answer, Draft},
+    },
     room::Room,
     route::Settings,
 };
@@ -90,7 +98,347 @@ pub fn ensure_room_valid(room: &Room) -> Result<()> {
             room.path().display()
         ),
         &problems,
-    )
+    )?;
+    // Keep the difference file current; a room that cannot write it still starts.
+    if let Some(profile) = &profile {
+        let _ = custom::compare(room.path(), profile, account_dir)
+            .and_then(|difference| custom::record(room.path(), &difference));
+    }
+    Ok(())
+}
+
+/// The room's difference from its profile, with the file kept current (or, not `strict`, kept
+/// current when the room can be written); `None` without a profile.
+fn difference(room: &Room, strict: bool) -> Result<Option<(Profile, custom::Difference)>> {
+    let Some(profile) = leader::room_profile_of(room.path())? else {
+        return Ok(None);
+    };
+    let difference = custom::compare(room.path(), &profile, account_dir)?;
+    let recorded = custom::record(room.path(), &difference);
+    if strict {
+        recorded?;
+    }
+    Ok(Some((profile, difference)))
+}
+
+/// The room's profile for `room_status`: its label, what differs and what the leader may change.
+pub fn status_json(room: &Room) -> serde_json::Value {
+    match difference(room, false) {
+        Ok(None) => serde_json::Value::Null,
+        Ok(Some((profile, difference))) => serde_json::json!({
+            "name": profile.name,
+            "label": difference.label(),
+            "custom": difference.is_custom(),
+            "differs": difference.custom.iter().map(custom::Setting::name).collect::<Vec<_>>(),
+            "leader_may_change": profile.leader_may_change,
+            "changed_by_leader": difference.leader.iter().map(custom::Setting::name).collect::<Vec<_>>(),
+        }),
+        Err(error) => serde_json::json!({"error": format!("{error:#}")}),
+    }
+}
+
+/// `roomia profile diff`: the room's label, then each setting that differs from the profile.
+pub fn diff(room: &Room) -> Result<()> {
+    let Some((profile, difference)) = difference(room, true)? else {
+        println!("this room has no profile: room.toml has no [profile] name");
+        return Ok(());
+    };
+    println!("{} ({})", difference.label(), profile.source);
+    if difference.is_custom() {
+        println!(
+            "Differs from the profile (kept in {}):",
+            room.path().join(custom::FILE).display()
+        );
+        for setting in &difference.custom {
+            println!(
+                "  {}: {} here, {} in the profile",
+                setting.name(),
+                shown(setting.room.as_ref()),
+                shown(setting.profile.as_ref())
+            );
+        }
+    }
+    if !difference.leader.is_empty() {
+        let history = leader::history(room.path())?;
+        println!("Changed by the leader (the profile allows it; the room still follows it):");
+        for setting in &difference.leader {
+            let name = setting.name();
+            let last = history
+                .iter()
+                .rev()
+                .find(|change| change.setting == name)
+                .map(|change| {
+                    format!(
+                        " ({} by {}: {})",
+                        change.at.format("%Y-%m-%d %H:%M UTC"),
+                        change.by,
+                        change.reason
+                    )
+                })
+                .unwrap_or_default();
+            println!(
+                "  {name}: {} here, {} in the profile{last}",
+                shown(setting.room.as_ref()),
+                shown(setting.profile.as_ref())
+            );
+        }
+    }
+    if difference.is_custom() || !difference.leader.is_empty() {
+        println!("`roomia profile reset` puts the profile's values back.");
+    } else {
+        println!("The room matches its profile.");
+    }
+    Ok(())
+}
+
+/// `roomia profile reset`: the profile's values back in the room files.
+pub fn reset(room: &Room) -> Result<()> {
+    let profile = leader::room_profile_of(room.path())?
+        .context("this room has no profile: room.toml has no [profile] name")?;
+    let restored = custom::reset(room.path(), &profile, account_dir, "user")?;
+    if restored.is_empty() {
+        println!("the room already matches profile {}", profile.name);
+    }
+    for setting in &restored {
+        println!(
+            "{}: {} -> {}",
+            setting.name(),
+            shown(setting.room.as_ref()),
+            shown(setting.profile.as_ref())
+        );
+    }
+    if !restored.is_empty() {
+        println!(
+            "the room follows profile {} again; logged in {}",
+            profile.name,
+            room.path().join(leader::LOG).display()
+        );
+    }
+    Ok(())
+}
+
+/// `roomia profile set`: a leader change to a setting the profile marks.
+pub fn set(room: &Room, setting: &str, value: &str, reason: &str, by: &str) -> Result<()> {
+    let change = leader::change(
+        room.path(),
+        setting,
+        leader::value_from_text(value),
+        reason,
+        by,
+    )?;
+    let from = change
+        .from
+        .map_or_else(|| "(not set)".to_owned(), |value| value.to_string());
+    let to = change
+        .to
+        .map_or_else(String::new, |value| value.to_string());
+    println!(
+        "{setting}: {from} -> {to} (profile {} lets the leader change it); logged in {}",
+        change.profile,
+        room.path().join(leader::LOG).display()
+    );
+    Ok(())
+}
+
+/// Options of `roomia setup`.
+pub struct SetupOptions {
+    pub name: Option<String>,
+    /// Whether the new profile becomes the default; `None` asks (pre-selected yes).
+    pub make_default: Option<bool>,
+}
+
+/// Reads answers from `input`; at its end every remaining question keeps its value.
+struct Asker<'a, R, W> {
+    input: &'a mut R,
+    output: &'a mut W,
+    /// False: accept every pre-selected answer without asking.
+    interactive: bool,
+    ended: bool,
+}
+
+impl<R: BufRead, W: Write> Asker<'_, R, W> {
+    /// The answer to `prompt`, `None` to keep the pre-selected value.
+    fn ask(&mut self, prompt: &str, default: &str) -> Result<Option<String>> {
+        if !self.interactive || self.ended {
+            return Ok(None);
+        }
+        write!(self.output, "{prompt} [{default}]: ")?;
+        self.output.flush()?;
+        let mut line = String::new();
+        if self.input.read_line(&mut line)? == 0 {
+            self.ended = true;
+            writeln!(self.output)?;
+            return Ok(None);
+        }
+        let line = line.trim();
+        Ok((!line.is_empty()).then(|| line.to_owned()))
+    }
+
+    fn yes_no(&mut self, prompt: &str, default: bool) -> Result<bool> {
+        loop {
+            let shown = if default { "Y/n" } else { "y/N" };
+            match self
+                .ask(prompt, shown)?
+                .map(|answer| answer.to_ascii_lowercase())
+            {
+                None => return Ok(default),
+                Some(answer) if matches!(answer.as_str(), "y" | "yes") => return Ok(true),
+                Some(answer) if matches!(answer.as_str(), "n" | "no") => return Ok(false),
+                Some(_) => writeln!(self.output, "  answer y or n")?,
+            }
+        }
+    }
+
+    /// Asks until the answer passes `check`.
+    fn until<T>(
+        &mut self,
+        prompt: &str,
+        default: &str,
+        check: impl Fn(Option<&str>) -> Result<T>,
+    ) -> Result<T> {
+        loop {
+            let answer = self.ask(prompt, default)?;
+            match check(answer.as_deref()) {
+                Ok(value) => return Ok(value),
+                Err(error) if self.interactive && !self.ended => {
+                    writeln!(self.output, "  {error:#}")?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+/// The installed built-in agents, by name.
+fn installed_agents(dir: &Path) -> Vec<String> {
+    let settings = Settings::default();
+    settings
+        .agents()
+        .filter(|agent| {
+            Instance::resolve_at(dir, &settings, agent)
+                .is_ok_and(|instance| instance.installed_in(dir))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The install questionnaire: asks each profile setting with its value pre-selected and the
+/// 'leader may change' checkbox off, writes `profiles/NAME.toml` and, when chosen, sets it as the
+/// default profile. Not `interactive`, it accepts every pre-selected answer. Returns the name.
+pub fn setup(
+    options: &SetupOptions,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    interactive: bool,
+    cwd: &Path,
+) -> Result<String> {
+    let mut asker = Asker {
+        input,
+        output,
+        interactive,
+        ended: false,
+    };
+    if interactive {
+        writeln!(
+            asker.output,
+            "roomia setup: the settings your rooms start with. Enter keeps the value in brackets; \
+             Ctrl-D keeps every remaining one.\nA setting marked 'leader may change' can be \
+             changed by the room's leader, and each change is logged; the others are fixed.\n\
+             Quota, folder trust, commit or push permission, [tests] and the workspace path are \
+             not asked: they stay with you and the project."
+        )?;
+    }
+    let name = match &options.name {
+        Some(name) => {
+            setup::check_new_name(name)?;
+            name.clone()
+        }
+        None => asker.until("Profile name", setup::DEFAULT_NAME, |answer| {
+            let name = answer.unwrap_or(setup::DEFAULT_NAME);
+            setup::check_new_name(name)?;
+            Ok(name.to_owned())
+        })?,
+    };
+    let description = asker
+        .ask("Description", setup::DEFAULT_DESCRIPTION)?
+        .unwrap_or_else(|| setup::DEFAULT_DESCRIPTION.into());
+    let installed = installed_agents(cwd);
+    let agents_default = if installed.is_empty() {
+        "all".to_owned()
+    } else {
+        installed.join(", ")
+    };
+    let agents = asker.until(
+        "Agents in the room (names, or all)",
+        &agents_default,
+        |answer| setup::parse_agents(answer.unwrap_or(&agents_default)),
+    )?;
+    if let Some(agents) = &agents {
+        let missing: Vec<&str> = agents
+            .iter()
+            .filter(|agent| !installed.contains(agent))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            writeln!(
+                asker.output,
+                "  note: {} not installed here; a room refuses to start until it is",
+                missing.join(", ")
+            )?;
+        }
+    }
+    let questions = setup::room_questions().into_iter().chain(
+        setup::model_agents(agents.as_deref(), &installed)
+            .into_iter()
+            .map(|agent| setup::model_question(&agent)),
+    );
+    let mut answers = Vec::new();
+    for question in questions {
+        let default = question.default_text();
+        let value = asker.until(&question.prompt, &default, |answer| {
+            let value = match answer {
+                Some(text) => Some(leader::value_from_text(text)),
+                None => question.default.clone(),
+            };
+            if let Some(value) = &value {
+                setup::check_answer(&question.setting, value)?;
+            }
+            Ok(value)
+        })?;
+        let Some(value) = value else {
+            continue;
+        };
+        let leader_may_change = question.offer
+            && asker.yes_no(&format!("  leader may change {}?", question.setting), false)?;
+        answers.push(Answer {
+            setting: question.setting,
+            value,
+            leader_may_change,
+        });
+    }
+    let text = Draft {
+        description: Some(description),
+        agents,
+        answers,
+    }
+    .text()?;
+    let make_default = match options.make_default {
+        Some(choice) => choice,
+        None => asker.yes_no(&format!("Make {name} your default profile?"), true)?,
+    };
+    let path = setup::save(&name, &text)?;
+    writeln!(asker.output, "wrote profile {name} to {}", path.display())?;
+    if make_default {
+        let config = setup::set_default(&name)?;
+        writeln!(
+            asker.output,
+            "{name} is your default profile ({}); `roomia init` makes a room with it",
+            config.display()
+        )?;
+    } else {
+        writeln!(asker.output, "`roomia init {name}` makes a room with it")?;
+    }
+    Ok(name)
 }
 
 /// The files of a new room at `room` from profile `name`, checked before anything is written.

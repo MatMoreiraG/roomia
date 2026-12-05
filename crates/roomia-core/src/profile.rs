@@ -1,4 +1,4 @@
-//! Room profiles (#67, part 1): a named set of room settings that a new room is made from.
+//! Room profiles (#67): a named set of room settings that a new room is made from.
 //!
 //! A profile is one TOML file, `profiles/NAME.toml` under the user's roomia config directory
 //! ([`crate::quota::config_root`], so `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`), plus the
@@ -12,6 +12,9 @@
 //! - the room.toml tables ([`ROOM_TABLES`]) with the room.toml keys.
 //! - `[routing.AGENT]`: the routing.toml keys of an agent. A registered account (`claude2`) needs
 //!   no `adapter`; its adapter and directory come from the user's account list at `roomia init`.
+//! - `leader_may_change = ["room.chairs"]`: the 'leader may change' checkbox of each setting
+//!   ([`leader`]). Each named setting must have a value in the profile. Quota, folder trust and
+//!   the sandbox, commit or push permission, `[tests]` and the workspace path are never offered.
 //!
 //! Quota (`[limits]`, an agent's `limits`), the leader (`[posture] leader`), the workspace path
 //! and an account's `config_dir` are refused with the reason: they belong to the user or the room.
@@ -22,15 +25,18 @@
 //! never rewritten. Before a room comes up, [`check`] runs every room configuration reader and
 //! loads the room's profile, and the CLI adds the installed-agent check.
 //!
-//! Not built yet, with the place each one goes:
-//! - The install questionnaire writes `profiles/NAME.toml` and `[profile] default = "NAME"` in
-//!   `config.toml`; [`default_name`] already reads that key.
-//! - The 'leader may change' checkbox: the key [`LEADER_MAY_CHANGE`] is reserved in profiles and
-//!   refused for now. It would hold the setting paths (`room.chairs`) the leader may change.
-//! - The change log (what, when, why) of leader changes: nothing reads or writes one yet.
-//! - The custom-difference file: room.toml `[profile]` accepts only `name` today; a later key
-//!   there would link the room to its difference file, and comparing the room files with
-//!   [`Profile::render`] gives the difference.
+//! Part 2:
+//! - [`setup`]: the install questionnaire's files: `profiles/NAME.toml` and
+//!   `[profile] default = "NAME"` in `config.toml`, which [`default_name`] reads.
+//! - [`leader`]: a leader change to a marked setting, written to the room file and logged (what,
+//!   when, why, by whom) in the room's `profile-changes.jsonl`; a fixed setting is refused.
+//! - [`custom`]: compares the room files with [`Profile::render`]. Differences in fixed settings
+//!   make the room 'profile X (custom)'; they are kept in the room's `profile-custom.toml`, which
+//!   links to the profile, and `reset` goes back. room.toml keeps only `[profile] name`.
+
+pub mod custom;
+pub mod leader;
+pub mod setup;
 
 use std::{
     collections::BTreeSet,
@@ -70,7 +76,7 @@ pub const ROOM_TABLES: [&str; 14] = [
     "roles",
 ];
 
-/// Reserved for the 'leader may change' checkbox (#67, not built yet).
+/// The 'leader may change' checkbox: the settings (`room.chairs`) the leader may change.
 pub const LEADER_MAY_CHANGE: &str = "leader_may_change";
 
 const QUOTA: &str = "quota is not part of a profile: account limits live in the user-wide budgets \
@@ -135,14 +141,24 @@ pub fn read(name: &str) -> Result<(Source, String)> {
 }
 
 /// The user's default profile: `[profile] default` in the user `config.toml`, else
-/// [`STANDARD`]. The install questionnaire (not built yet) will set it.
+/// [`STANDARD`]. The install questionnaire ([`setup`]) sets it.
 pub fn default_name() -> Result<String> {
-    let Some(path) = config_root().map(|root| root.join("config.toml")) else {
-        return Ok(STANDARD.into());
+    Ok(configured_default()?.unwrap_or_else(|| STANDARD.into()))
+}
+
+/// The user `config.toml`, which holds `[profile] default`.
+pub fn config_file() -> Option<PathBuf> {
+    config_root().map(|root| root.join("config.toml"))
+}
+
+/// `[profile] default` in the user `config.toml`, when it is set.
+pub fn configured_default() -> Result<Option<String>> {
+    let Some(path) = config_file() else {
+        return Ok(None);
     };
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(STANDARD.into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
     let default = (|| -> Result<Option<String>> {
@@ -161,7 +177,7 @@ pub fn default_name() -> Result<String> {
         Ok(name)
     })()
     .with_context(|| format!("reading {}", path.display()))?;
-    Ok(default.unwrap_or_else(|| STANDARD.into()))
+    Ok(default)
 }
 
 /// One line of `roomia profile list`.
@@ -237,6 +253,8 @@ pub struct Profile {
     pub description: Option<String>,
     /// The agents in the room; `None` keeps every built-in agent.
     pub agents: Option<Vec<String>>,
+    /// The settings the leader may change (`room.chairs`); every other setting is fixed.
+    pub leader_may_change: Vec<String>,
     /// The room.toml tables.
     room: toml::Table,
     /// `[routing.AGENT]` tables by agent.
@@ -290,10 +308,11 @@ impl Profile {
                 ensure!(seen.insert(agent), "agents names {agent} twice");
             }
         }
-        ensure!(
-            !root.contains_key(LEADER_MAY_CHANGE),
-            "{LEADER_MAY_CHANGE} is not supported yet; every setting is fixed by the profile"
-        );
+        let leader_may_change = field::<Vec<String>>(&mut root, LEADER_MAY_CHANGE)
+            .with_context(|| {
+                format!("{LEADER_MAY_CHANGE} must be an array of settings such as \"room.chairs\"")
+            })?
+            .unwrap_or_default();
         ensure!(
             !root.contains_key("profile"),
             "[profile] belongs in a room's room.toml, not in a profile"
@@ -328,11 +347,7 @@ impl Profile {
             ensure!(value.is_table(), "{key} must be a table");
         }
         // The room settings go through the readers the room uses.
-        let room_text = toml::to_string(&root)?;
-        RoomPolicy::parse(&room_text)?;
-        roles::Policy::from_table(root.clone(), true)?;
-        crate::call_policy::sandbox_settings(&mut root.clone())?;
-        crate::lessons::max_lines_in(&room_text)?;
+        check_room_settings(&root)?;
         let mut own = toml::Table::new();
         for (agent, value) in &routing {
             let table = value
@@ -367,14 +382,23 @@ impl Profile {
         }
         // Account tables are checked by `render`, once the account's adapter is known.
         Settings::parse_at(&toml::to_string(&own)?, Path::new("/"))?;
+        leader::check_marks(&leader_may_change, &root, &routing)?;
         Ok(Self {
             name: name.into(),
             source,
             description,
             agents,
+            leader_may_change,
             room: root,
             routing,
         })
+    }
+
+    /// Whether the profile marks `setting` as one the leader may change.
+    pub fn leader_may_change(&self, setting: &str) -> bool {
+        self.leader_may_change
+            .iter()
+            .any(|marked| marked == setting)
     }
 
     /// The room.toml and routing.toml of a new room at `room`. `account` looks up an agent the
@@ -456,6 +480,16 @@ impl Profile {
             routing,
         })
     }
+}
+
+/// Runs the room.toml readers over a parsed room.toml or a profile's room tables.
+fn check_room_settings(root: &toml::Table) -> Result<()> {
+    let text = toml::to_string(root)?;
+    RoomPolicy::parse(&text)?;
+    roles::Policy::from_table(root.clone(), true)?;
+    crate::call_policy::sandbox_settings(&mut root.clone())?;
+    crate::lessons::max_lines_in(&text)?;
+    Ok(())
 }
 
 fn table_mut<'a>(
@@ -716,7 +750,20 @@ model = "sonnet"
             ),
             (
                 "leader_may_change = [\"room.chairs\"]\n",
-                "not supported yet",
+                "which the profile does not set",
+            ),
+            ("leader_may_change = \"room.chairs\"\n", "must be an array"),
+            (
+                "leader_may_change = [\"merge.sandbox_tests\"]\n[merge]\nsandbox_tests = true\n",
+                "never offered",
+            ),
+            (
+                "leader_may_change = [\"roles.senior.can\"]\n[roles.senior]\ncan = [\"edit\"]\n",
+                "commit or push",
+            ),
+            (
+                "leader_may_change = [\"room\"]\n[room]\nchairs = 2\n",
+                "is not a setting",
             ),
             ("[profile]\nname = \"x\"\n", "room.toml"),
             ("[room\n", "TOML"),

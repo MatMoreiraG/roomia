@@ -641,6 +641,12 @@ fn tools(room: &Room) -> Vec<Value> {
             json!({"agent": agent}),
             &["agent"],
         ),
+        tool(
+            "profile_change",
+            "Leader only. Change a room setting that the room's profile marks 'leader may change' (room_status profile.leader_may_change). The change is logged with what, when, why and who, and the room still follows its profile. A fixed setting is refused with the reason; quota, trust and commit or push permission are never changeable.",
+            json!({"setting": {"type": "string", "description": "Such as room.chairs or routing.claude.model."}, "value": {"description": "The new value: a number, boolean, string or array."}, "reason": {"type": "string", "description": "Why, in one line. Kept in the change log."}}),
+            &["setting", "value", "reason"],
+        ),
     ]
 }
 
@@ -743,6 +749,7 @@ fn call_tool(
                 "installed_agents": installed,
                 "sessions": room.sessions()?,
                 "chairs": RoomPolicy::load(room.path())?.chairs,
+                "profile": crate::profiles::status_json(room),
                 "jobs": jobs,
                 "merge_queue": merge_queue::status(room)
                     .unwrap_or_else(|error| json!({"error": format!("{error:#}")})),
@@ -1224,6 +1231,28 @@ fn call_tool(
             Ok(json!({"ok": true}))
         }
         "open_command" => Ok(json!(open_command(string("agent")?, room)?)),
+        "profile_change" => {
+            ensure!(
+                env::var_os("ROOMIA_ROLE").is_none(),
+                "only the room's leader may change a room setting"
+            );
+            let by = connection.client().map_or_else(
+                || "leader".to_owned(),
+                |client| format!("leader ({client})"),
+            );
+            let value = args.get("value").context("value is required")?;
+            let change = roomia_core::profile::leader::change(
+                room.path(),
+                string("setting")?,
+                roomia_core::profile::leader::value_from_json(value)?,
+                string("reason")?,
+                &by,
+            )?;
+            Ok(json!({
+                "changed": change,
+                "log": room.path().join(roomia_core::profile::leader::LOG),
+            }))
+        }
         _ => bail!("Unknown tool: {name}"),
     }
 }

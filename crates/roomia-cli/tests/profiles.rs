@@ -1,14 +1,15 @@
-//! Room profiles (#67 part 1): `roomia profile list/show`, `roomia init [NAME]` and the check
-//! that keeps an invalid room from starting.
+//! Room profiles (#67): `roomia profile list/show/set/diff/reset`, `roomia setup`,
+//! `roomia init [NAME]` and the check that keeps an invalid room from starting.
 
 use std::{
     fs,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use roomia_core::{room::Room, route::Settings};
 
 struct Fixture {
@@ -55,18 +56,39 @@ impl Fixture {
     }
 
     fn roomia(&self, args: &[&str]) -> Result<Output> {
+        self.run(args, &[], None)
+    }
+
+    /// Runs roomia with extra environment and, when given, `input` on stdin.
+    fn run(&self, args: &[&str], env: &[(&str, &str)], input: Option<&str>) -> Result<Output> {
         let home = self.home();
-        Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
+        command
             .env_clear()
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
             .env("XDG_STATE_HOME", home.join("state"))
             .env("PATH", home.join("bin"))
+            .envs(env.iter().copied())
             .current_dir(self.project())
-            .stdin(Stdio::null())
-            .args(args)
-            .output()?)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(args);
+        let Some(input) = input else {
+            return Ok(command.stdin(Stdio::null()).output()?);
+        };
+        let mut child = command.stdin(Stdio::piped()).spawn()?;
+        child
+            .stdin
+            .take()
+            .context("no stdin")?
+            .write_all(input.as_bytes())?;
+        Ok(child.wait_with_output()?)
+    }
+
+    fn config(&self) -> PathBuf {
+        self.home().join(".config/roomia")
     }
 }
 
@@ -285,5 +307,358 @@ fn profile_list_and_show() -> Result<()> {
         "{}",
         stderr(&broken)
     );
+    Ok(())
+}
+
+#[test]
+fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let config = fixture.config().join("config.toml");
+    fs::write(&config, "# mine\n[posture]\nmode = \"balanced\"\n")?;
+    let output = fixture.roomia(&["setup"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("mine is your default profile"));
+    let text = fs::read_to_string(fixture.config().join("profiles/mine.toml"))?;
+    assert!(text.contains("leader_may_change = []"), "{text}");
+    assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
+    let saved = fs::read_to_string(&config)?;
+    assert!(
+        saved.starts_with("# mine\n[posture]\nmode = \"balanced\"\n"),
+        "{saved}"
+    );
+    assert!(saved.contains("[profile]\ndefault = \"mine\"\n"), "{saved}");
+
+    // Never over an existing profile; another name can stay out of the default.
+    let again = fixture.roomia(&["setup", "--yes"])?;
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("already exists"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.config().join("profiles/mine.toml"))?,
+        text
+    );
+    let other = fixture.roomia(&["setup", "--name", "other", "--no-default"])?;
+    assert!(other.status.success(), "{}", stderr(&other));
+    assert!(fs::read_to_string(&config)?.contains("default = \"mine\""));
+
+    let init = fixture.roomia(&["init"])?;
+    assert!(init.status.success(), "{}", stderr(&init));
+    assert!(
+        stdout(&init).contains("with profile mine"),
+        "{}",
+        stdout(&init)
+    );
+    let diff = fixture.roomia(&["profile", "diff"])?;
+    assert!(diff.status.success(), "{}", stderr(&diff));
+    assert!(
+        stdout(&diff).starts_with("profile mine ("),
+        "{}",
+        stdout(&diff)
+    );
+    assert!(stdout(&diff).contains("matches its profile"));
+    Ok(())
+}
+
+#[test]
+fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.install("codex")?;
+    let answers = [
+        "team",     // name
+        "",         // description
+        "",         // agents: the installed codex
+        "0",        // chairs: refused, asked again
+        "3",        // chairs
+        "y",        // leader may change room.chairs
+        "",         // worktrees
+        "",         // its checkbox
+        "",         // calls.mode
+        "",         // its checkbox
+        "soon",     // calls.timeout: refused, asked again
+        "5m",       // calls.timeout
+        "",         // its checkbox
+        "",         // leader.max_unread
+        "",         // its checkbox
+        "",         // merge.sandbox_tests, no checkbox
+        "gpt-test", // codex model
+        "y",        // leader may change it
+        "n",        // not the default
+    ]
+    .join("\n");
+    let output = fixture.run(&["setup", "--ask"], &[], Some(&format!("{answers}\n")))?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let asked = stdout(&output);
+    assert!(
+        asked.contains("Agents in the room (names, or all) [codex]"),
+        "{asked}"
+    );
+    assert!(asked.contains("chairs must be positive"), "{asked}");
+    assert!(
+        asked.contains("leader may change room.chairs? [y/N]"),
+        "{asked}"
+    );
+    assert!(
+        !asked.contains("leader may change merge.sandbox_tests"),
+        "{asked}"
+    );
+    let text = fs::read_to_string(fixture.config().join("profiles/team.toml"))?;
+    assert!(
+        text.contains("leader_may_change = [\"room.chairs\", \"routing.codex.model\"]"),
+        "{text}"
+    );
+    assert!(text.contains("agents = [\"codex\"]"), "{text}");
+    assert!(text.contains("chairs = 3"), "{text}");
+    assert!(text.contains("timeout = \"5m\""), "{text}");
+    assert!(
+        text.contains("[routing.codex]\nmodel = \"gpt-test\""),
+        "{text}"
+    );
+    assert!(!fixture.config().join("config.toml").exists());
+
+    // Input that ends early keeps every remaining answer.
+    let short = fixture.run(&["setup", "--ask"], &[], Some("short\n"))?;
+    assert!(short.status.success(), "{}", stderr(&short));
+    let text = fs::read_to_string(fixture.config().join("profiles/short.toml"))?;
+    assert!(text.contains("chairs = 4"), "{text}");
+    assert!(fs::read_to_string(fixture.config().join("config.toml"))?.contains("\"short\""));
+    Ok(())
+}
+
+const MARKED: &str = "description = \"marked\"\nleader_may_change = [\"room.chairs\"]\n\
+                      [room]\nchairs = 2\n[calls]\ntimeout = \"5m\"\n";
+
+#[test]
+fn the_leader_changes_only_marked_settings_and_each_change_is_logged() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.profile("marked", MARKED)?;
+    let profile_file = fixture.config().join("profiles/marked.toml");
+    let created = fixture.roomia(&["init", "marked"])?;
+    assert!(created.status.success(), "{}", stderr(&created));
+    let room = fixture.room();
+
+    let set = fixture.roomia(&[
+        "profile",
+        "set",
+        "room.chairs",
+        "6",
+        "--reason",
+        "a wide batch",
+        "--by",
+        "claude2",
+    ])?;
+    assert!(set.status.success(), "{}", stderr(&set));
+    assert!(
+        stdout(&set).contains("room.chairs: 2 -> 6"),
+        "{}",
+        stdout(&set)
+    );
+    let config = fs::read_to_string(room.join("room.toml"))?;
+    assert!(config.contains("[room]\nchairs = 6\n"), "{config}");
+    let log = fs::read_to_string(room.join("profile-changes.jsonl"))?;
+    let entry: serde_json::Value = serde_json::from_str(log.lines().next().context("no log")?)?;
+    assert_eq!(entry["setting"], "room.chairs");
+    assert_eq!(entry["from"], 2);
+    assert_eq!(entry["to"], 6);
+    assert_eq!(entry["reason"], "a wide batch");
+    assert_eq!(entry["by"], "claude2");
+    assert_eq!(entry["profile"], "marked");
+    assert!(entry["at"].is_string());
+
+    // The room still follows its profile.
+    let diff = fixture.roomia(&["profile", "diff"])?;
+    let shown = stdout(&diff);
+    assert!(shown.starts_with("profile marked ("), "{shown}");
+    assert!(!shown.contains("(custom)"), "{shown}");
+    assert!(
+        shown.contains("room.chairs: 6 here, 2 in the profile"),
+        "{shown}"
+    );
+    assert!(shown.contains("by claude2: a wide batch"), "{shown}");
+    assert!(!room.join("profile-custom.toml").exists());
+
+    // A fixed setting is refused with the reason; nothing changes.
+    let fixed = fixture.roomia(&["profile", "set", "calls.timeout", "9m", "--reason", "x"])?;
+    assert!(!fixed.status.success());
+    assert!(
+        stderr(&fixed).contains("calls.timeout is fixed by profile marked"),
+        "{}",
+        stderr(&fixed)
+    );
+    for (setting, why) in [
+        ("limits.claude.weekly_cap", "quota is never offered"),
+        ("sandbox.home", "trust"),
+        ("roles.senior.can", "commit or push"),
+        ("tests.command", "not part of a profile"),
+        ("workspace.path", "not part of a profile"),
+    ] {
+        let refused = fixture.roomia(&["profile", "set", setting, "1", "--reason", "x"])?;
+        assert!(!refused.status.success(), "{setting}");
+        assert!(
+            stderr(&refused).contains(why),
+            "{setting}: {}",
+            stderr(&refused)
+        );
+    }
+    // A bad value is refused by the room's readers; no reason, no change.
+    let bad = fixture.roomia(&["profile", "set", "room.chairs", "0", "--reason", "x"])?;
+    assert!(
+        stderr(&bad).contains("chairs must be positive"),
+        "{}",
+        stderr(&bad)
+    );
+    let silent = fixture.roomia(&["profile", "set", "room.chairs", "3", "--reason", " "])?;
+    assert!(
+        stderr(&silent).contains("give a reason"),
+        "{}",
+        stderr(&silent)
+    );
+    // A called agent may not change the room.
+    let agent = fixture.run(
+        &["profile", "set", "room.chairs", "3", "--reason", "x"],
+        &[("ROOMIA_ROLE", "junior")],
+        None,
+    )?;
+    assert!(
+        stderr(&agent).contains("only the room's leader"),
+        "{}",
+        stderr(&agent)
+    );
+    assert_eq!(fs::read_to_string(room.join("room.toml"))?, config);
+    assert_eq!(fs::read_to_string(room.join("profile-changes.jsonl"))?, log);
+    assert_eq!(fs::read_to_string(&profile_file)?, MARKED);
+    Ok(())
+}
+
+#[test]
+fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.profile("marked", MARKED)?;
+    let created = fixture.roomia(&["init", "marked"])?;
+    assert!(created.status.success(), "{}", stderr(&created));
+    let room = fixture.room();
+    let path = room.join("room.toml");
+    let original = fs::read_to_string(&path)?;
+    let set = fixture.roomia(&["profile", "set", "room.chairs", "5", "--reason", "more"])?;
+    assert!(set.status.success(), "{}", stderr(&set));
+    // The user changes a fixed setting by hand; the project's tests are not a difference.
+    let text = fs::read_to_string(&path)?.replace("timeout = \"5m\"", "timeout = \"20m\"");
+    fs::write(&path, format!("{text}\n[tests]\ncommand = \"true\"\n"))?;
+
+    let diff = fixture.roomia(&["profile", "diff"])?;
+    assert!(diff.status.success(), "{}", stderr(&diff));
+    let shown = stdout(&diff);
+    assert!(shown.starts_with("profile marked (custom)"), "{shown}");
+    assert!(
+        shown.contains("calls.timeout: \"20m\" here, \"5m\" in the profile"),
+        "{shown}"
+    );
+    assert!(shown.contains("room.chairs: 5 here"), "{shown}");
+    let file = fs::read_to_string(room.join("profile-custom.toml"))?;
+    assert!(file.contains("profile = \"marked\""), "{file}");
+    assert!(file.contains("[calls]\ntimeout = \"20m\""), "{file}");
+    assert!(!file.contains("chairs"), "only fixed differences: {file}");
+    assert!(!file.contains("tests"), "{file}");
+
+    let reset = fixture.roomia(&["profile", "reset"])?;
+    assert!(reset.status.success(), "{}", stderr(&reset));
+    assert!(stdout(&reset).contains("follows profile marked again"));
+    assert!(!room.join("profile-custom.toml").exists());
+    let after = fs::read_to_string(&path)?;
+    assert!(
+        after.contains("command = \"true\""),
+        "room settings stay: {after}"
+    );
+    assert_eq!(after, format!("{original}\n[tests]\ncommand = \"true\"\n"));
+    let diff = fixture.roomia(&["profile", "diff"])?;
+    assert!(
+        stdout(&diff).contains("matches its profile"),
+        "{}",
+        stdout(&diff)
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.config().join("profiles/marked.toml"))?,
+        MARKED
+    );
+    let log = fs::read_to_string(room.join("profile-changes.jsonl"))?;
+    assert_eq!(log.lines().count(), 3, "{log}");
+    assert!(log.contains("back to profile marked"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn mcp_profile_change_and_room_status() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.profile("marked", MARKED)?;
+    let created = fixture.roomia(&["init", "marked"])?;
+    assert!(created.status.success(), "{}", stderr(&created));
+    let call = |id: u32, name: &str, arguments: serde_json::Value| {
+        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}})
+        .to_string()
+    };
+    let input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "claude-code"}}})
+        .to_string(),
+        call(
+            2,
+            "profile_change",
+            serde_json::json!({"setting": "room.chairs", "value": 3, "reason": "small job"}),
+        ),
+        call(
+            3,
+            "profile_change",
+            serde_json::json!({"setting": "calls.timeout", "value": "1m", "reason": "x"}),
+        ),
+    ];
+    // Tool calls run concurrently, so room_status goes in a second session.
+    let status = [
+        input[0].clone(),
+        call(4, "room_status", serde_json::json!({"compact": true})),
+    ];
+    let mut replies: Vec<serde_json::Value> = Vec::new();
+    for session in [&input[..], &status[..]] {
+        let input = format!("{}\n", session.join("\n"));
+        let output = fixture.run(&["mcp"], &[], Some(&input))?;
+        assert!(output.status.success(), "{}", stderr(&output));
+        for line in stdout(&output).lines() {
+            replies.push(serde_json::from_str(line)?);
+        }
+    }
+    let reply = |id: u32| {
+        replies
+            .iter()
+            .find(|reply| reply["id"] == id)
+            .unwrap_or_else(|| panic!("no reply {id}"))
+    };
+    let text = |id: u32| {
+        reply(id)["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+    };
+    assert_eq!(reply(2)["result"]["isError"], false, "{}", text(2));
+    let changed: serde_json::Value = serde_json::from_str(text(2))?;
+    assert_eq!(changed["changed"]["to"], 3);
+    assert_eq!(changed["changed"]["by"], "leader (claude-code)");
+    assert_eq!(reply(3)["result"]["isError"], true);
+    assert!(
+        text(3).contains("calls.timeout is fixed by profile marked"),
+        "{}",
+        text(3)
+    );
+    let status: serde_json::Value = serde_json::from_str(text(4))?;
+    assert_eq!(status["profile"]["label"], "profile marked", "{status}");
+    assert_eq!(
+        status["profile"]["leader_may_change"],
+        serde_json::json!(["room.chairs"])
+    );
+    assert_eq!(
+        status["profile"]["changed_by_leader"],
+        serde_json::json!(["room.chairs"])
+    );
+    assert_eq!(status["chairs"], 3);
     Ok(())
 }
