@@ -1,0 +1,24 @@
+[package]
+name = "roomia-term"
+version = "0.1.0"
+description = "Terminal element for the roomia app: PTY session, Alacritty grid and a GPUI view"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["gui"]
+# The GPUI view, key encoding and the demo. Without it the crate is the PTY half only, which a
+# headless host (a later daemon) can reuse without compiling GPUI.
+gui = ["dep:gpui", "dep:gpui_platform"]
+
+[dependencies]
+alacritty_terminal.workspace = true
+portable-pty.workspace = true
+futures.workspace = true
+gpui = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+
+[[example]]
+name = "demo"
+required-features = ["gui"]
