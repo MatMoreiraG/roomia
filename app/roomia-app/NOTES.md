@@ -28,6 +28,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/mod.rs` | no | `Shell`: entries, selection, details; drops reads for a room no longer selected |
 | `src/state/read.rs` | no | the two blocking reads (`rooms`, `room`), run on background threads |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
+| `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
+| `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
 | `src/theme.rs` | no | `Theme`, colour parsing, the theme file and its watcher |
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
@@ -45,9 +47,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   dead runner under a private home and compares the room folder and the home before and after.
 - Rooms whose folder is gone are counted and hidden; the sidebar footer has Show/Hide. The list is
   a `uniform_list`, so only visible rows are built.
-- "Running" means live jobs, from the registry. Core has no record of a running leader yet (plan
-  section 5, item 5), so a room with only its leader up shows as stopped, and the pane says "no
-  live jobs" rather than "stopped".
+- "Running" means live jobs or a running leader recorded by `roomia lead` (core's `leaders`,
+  through `RoomsIndex`). A room with only a leader elsewhere reads `leader elsewhere` in the
+  sidebar and `leader running elsewhere` in the pane head.
 
 ## Leader terminal
 
@@ -100,10 +102,28 @@ setting and animation time. Views take all of them from it. The defaults are V5'
   is measured from the font. A change reaches running terminals without a restart: rows are
   shaped again and query replies (OSC 10/11) report the new colours.
 
+## A leader that already runs elsewhere
+
+- The selected room's read (every second) also lists core's running leader records for the room
+  (`existing::read`), leaving out this window's own (every process in its terminals' sessions).
+- With such a leader and no terminal here, the pane shows no Start: it names the leader (account,
+  program, process, start, folder, session id or "not known to roomia") and offers
+  **Resume here and end the other** and **Resume here as a branch**, or, for each, why it is not
+  offered (program support from `leaders::support`, or a process the app cannot verify).
+- **End the other.** A click first watches the other leader for 0.8 s (`leaders::activity`), then
+  asks. When it looks mid-reply the dialog says so with the evidence and the button reads "End it
+  anyway and resume here". Confirming runs `leaders::end` off the UI thread; the resume starts
+  only if the leader and everything carrying its run id are confirmed gone. Otherwise the dialog
+  shows why and offers Try again; nothing is resumed.
+- **Branch.** Starts `roomia lead ACCOUNT --resume ID --fork` (Codex: `--resume --fork`, its own
+  list) at once; the other leader is not touched.
+- The resume runs in the other leader's folder when it still exists (Claude Code and Codex look
+  for sessions by folder), with its account, as `roomia --room ROOM lead ACCOUNT --resume ...`.
+
 ## Not in this step
 
-- A running-leader record (core item 5): a leader started outside this window is not seen, so
-  the app cannot warn before a second leader starts in the same room.
+- Leaders started without `roomia lead` (a plain agent CLI with roomia in its MCP config) are
+  not recorded, so not seen.
 - Leaders do not outlive the app (plan Phase 10).
 - Merge queue, board, quota cards: shown as labelled "later step" cards. Jobs, Board and Memory
   tabs say "Comes in a later step". No drag and drop, no pane tiling, no layout switch.

@@ -1,7 +1,7 @@
 //! The sidebar's rooms list, built from core's `RoomsIndex` entries.
 //!
-//! "Running" means the room has live jobs. Core has no record of a running leader yet (app plan,
-//! section 5, item 5), so a room whose only activity is its leader shows as stopped.
+//! "Running" means the room has live jobs or a running leader that `roomia lead` recorded (core's
+//! `leaders`), wherever it was started.
 
 use std::{
     collections::BTreeMap,
@@ -22,6 +22,8 @@ pub struct RoomRow {
     /// Chairs busy with a live job.
     pub working: usize,
     pub live_jobs: usize,
+    /// Running leaders recorded for the room, this window's own included.
+    pub leaders: usize,
     pub last_event: Option<DateTime<Utc>>,
 }
 
@@ -108,9 +110,10 @@ fn row(entry: &RoomEntry) -> RoomRow {
         name,
         hint: None,
         exists: entry.exists,
-        running: entry.exists && entry.live_jobs > 0,
+        running: entry.exists && (entry.live_jobs > 0 || !entry.leaders.is_empty()),
         working: entry.chairs_busy,
         live_jobs: entry.live_jobs,
+        leaders: entry.leaders.len(),
         last_event: entry.last_event,
     }
 }
@@ -150,6 +153,7 @@ mod tests {
             last_event: Some(Utc.with_ymd_and_hms(2026, 12, 1, hour, 0, 0).unwrap()),
             live_jobs: live,
             chairs_busy: busy,
+            leaders: Vec::new(),
         }
     }
 
@@ -192,6 +196,27 @@ mod tests {
         // A missing room is named after its project folder, not `room`.
         assert!(gone.name.starts_with("run"));
         assert_eq!(shown.summary(), "0 of 1 running");
+    }
+
+    #[test]
+    fn a_room_with_only_a_running_leader_counts_as_running() {
+        let mut idle = entry("/w/solo/.roomia", Some("solo"), 0, 0, 1);
+        idle.leaders.push(roomia_core::view::RunningLeader {
+            account: "work".into(),
+            program: "claude".into(),
+            pid: 1,
+            session: None,
+            started: Utc.with_ymd_and_hms(2026, 12, 1, 1, 0, 0).unwrap(),
+            verified: true,
+        });
+        let list = RoomList::build(
+            &[idle, entry("/w/other/.roomia", Some("other"), 0, 0, 2)],
+            false,
+        );
+        assert_eq!(names(&list), ["solo", "other"]);
+        assert!(list.rows[0].running);
+        assert_eq!((list.rows[0].leaders, list.rows[0].live_jobs), (1, 0));
+        assert_eq!(list.summary(), "1 of 2 running");
     }
 
     #[test]

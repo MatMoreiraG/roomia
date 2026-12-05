@@ -506,6 +506,19 @@ fn rate_limits_reply(mut next_line: impl FnMut() -> Option<String>) -> Result<Va
     bail!("codex app-server sent no rate-limit reply within 20 s")
 }
 
+/// Session support of `roomia lead codex` (`leaders::support`). Checked against codex-cli
+/// 0.167.0's `--help`: `codex resume [SESSION_ID]` and `codex fork [SESSION_ID]`, each showing a
+/// picker of this folder's sessions without an id. Codex has no option to set the id at start and
+/// roomia has no verified way to read a running session's id, so the app offers the pickers.
+pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
+    sets_session_id: false,
+    resume_by_id: true,
+    resume_picker: true,
+    fork_by_id: true,
+    fork_picker: true,
+    checked: "codex-cli 0.167.0 --help",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

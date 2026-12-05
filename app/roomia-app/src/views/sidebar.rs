@@ -257,6 +257,10 @@ impl RoomiaApp {
                     (Some(true), true) => Some(format!("leader · {} working", row.working)),
                     (Some(true), false) => Some("leader".to_owned()),
                     (Some(false), _) => Some("leader exited".to_owned()),
+                    (None, true) if row.live_jobs == 0 => Some("leader elsewhere".to_owned()),
+                    (None, true) if row.leaders > 0 => {
+                        Some(format!("leader elsewhere · {} working", row.working))
+                    }
                     (None, true) => Some(format!("{} working", row.working)),
                     (None, false) => None,
                 };

@@ -505,7 +505,11 @@ mod tests {
 
         let root = tempfile::tempdir()?;
         let registry = root.path().join("rooms");
-        assert!(RoomsIndex::read_in(&registry)?.rooms.is_empty());
+        assert!(
+            RoomsIndex::read_in(&registry, &root.path().join("leaders"))?
+                .rooms
+                .is_empty()
+        );
         assert!(!registry.exists());
         fs::create_dir(&registry)?;
         let missing = root.path().join("removed");
@@ -545,7 +549,7 @@ mod tests {
         fs::write(entry_path(&registry, &room), serde_json::to_vec(&stored)?)?;
         fs::write(registry.join("broken.json"), "{")?;
         assert_eq!(
-            RoomsIndex::read_in(&registry)?.rooms,
+            RoomsIndex::read_in(&registry, &root.path().join("leaders"))?.rooms,
             [
                 RoomEntry {
                     room,
@@ -554,6 +558,7 @@ mod tests {
                     last_event: Some(old),
                     live_jobs: 3,
                     chairs_busy: 1,
+                    leaders: Vec::new(),
                 },
                 RoomEntry {
                     room: missing,
@@ -562,6 +567,7 @@ mod tests {
                     last_event: Some(now()),
                     live_jobs: 0,
                     chairs_busy: 0,
+                    leaders: Vec::new(),
                 },
             ]
         );

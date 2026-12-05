@@ -243,6 +243,18 @@ fn quota_reset(message: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         .map(|time| time.to_utc())
 }
 
+/// Session support of `roomia lead agy` (`leaders::support`). Checked against agy 1.5.25's
+/// `--help`: `--conversation ID` (alias `--resume`, `-r`) resumes, `--continue` takes the most
+/// recent; no option to set the id at start and no fork option.
+pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::SessionSupport {
+    sets_session_id: false,
+    resume_by_id: true,
+    resume_picker: false,
+    fork_by_id: false,
+    fork_picker: false,
+    checked: "agy 1.5.25 --help",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

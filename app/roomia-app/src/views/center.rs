@@ -249,6 +249,14 @@ impl RoomiaApp {
                         .text_color(hsla(c.faint))
                         .child("no live jobs"),
                 ),
+                None if ready.is_some_and(|details| !details.existing.is_empty()) => {
+                    el.child(pill(
+                        &theme,
+                        "leader running elsewhere",
+                        c.warn,
+                        c.warn.alpha(theme.opacity.pill_soft),
+                    ))
+                }
                 None => el,
             })
             .child(div().flex_1())
@@ -336,7 +344,11 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
-        let start = self.start_control(details, cx);
+        let start = if details.existing.is_empty() {
+            self.start_control(details, cx)
+        } else {
+            self.existing_control(details, cx)
+        };
 
         let leader = match &details.leader {
             Leader::Configured { account, program } => {

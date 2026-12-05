@@ -27,6 +27,9 @@ pub struct RoomDetails {
     pub account_issues: Vec<(String, String)>,
     /// Accounts the Start control offers (`leader::lead_choices`); filled by `read::room`.
     pub lead_choices: Vec<super::leader::StartChoice>,
+    /// Leaders of this room that run outside this window (`existing::read`); filled by
+    /// `read::room`.
+    pub existing: Vec<super::existing::ExistingLeader>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +214,7 @@ impl RoomDetails {
             jobs,
             account_issues: Vec::new(),
             lead_choices: Vec::new(),
+            existing: Vec::new(),
         }
     }
 }

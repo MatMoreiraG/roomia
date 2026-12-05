@@ -1,6 +1,7 @@
 //! App state with no GPUI types: the rooms list, the selection and the selected room's details.
 //! Reads go through `read`, which the views run on background threads.
 
+pub mod existing;
 pub mod leader;
 pub mod read;
 pub mod room;
@@ -116,6 +117,7 @@ mod tests {
             last_event: None,
             live_jobs: live,
             chairs_busy: 0,
+            leaders: Vec::new(),
         }
     }
 

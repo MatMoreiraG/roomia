@@ -138,6 +138,7 @@ impl RoomiaApp {
             room: details.room.clone(),
             workspace: details.workspace.clone(),
             account: choice.account.clone(),
+            args: Vec::new(),
         };
         self.launch(launch, choice.program.clone(), window, cx);
     }
@@ -155,7 +156,7 @@ impl RoomiaApp {
         }
     }
 
-    fn launch(
+    pub(super) fn launch(
         &mut self,
         launch: Launch,
         program: String,
@@ -395,6 +396,7 @@ impl RoomiaApp {
                 room: details.room.clone(),
                 workspace: details.workspace.clone(),
                 account: "ACCOUNT".into(),
+                args: Vec::new(),
             }
             .display();
             body = body
@@ -441,8 +443,8 @@ impl RoomiaApp {
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.faint))
                         .child(
-                            "A leader started elsewhere (another terminal) is not shown here; \
-                             check before starting a second one.",
+                            "A leader started elsewhere with roomia lead shows here instead of \
+                             Start; one started another way (a plain agent CLI) is not seen.",
                         ),
                 );
         }
