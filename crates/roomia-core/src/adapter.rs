@@ -845,25 +845,6 @@ fn run_call(
         }
     };
     let measured = matches!(adapter, "claude" | "codex");
-    let quota_checked_at = Utc::now();
-    let quota = (measured || !limits.is_empty())
-        .then(|| read_quota(quota_checked_at).with_limits(limits.clone()));
-    if let Some(quota) = &quota {
-        let forecast = if measured && !limits.is_empty() {
-            jobs.quota_history()?.forecast(adapter, &config)
-        } else {
-            Default::default()
-        };
-        let check = quota.check_thresholds(config.confirm_quota, forecast, quota_checked_at);
-        if let Some(warning) = quota.limits.warning() {
-            check.with_context(|| format!("Warning: {warning}"))?;
-        } else {
-            check?;
-        }
-        if !config.override_quota_prediction {
-            quota.check_prediction(forecast.five_hour, quota_checked_at)?;
-        }
-    }
     let options = &config.sessions;
     let costs = if options.continuation == Continue::Latest(false) {
         Vec::new()
@@ -976,6 +957,26 @@ fn run_call(
         .then(|| Audit::capture(&role.protection))
         .transpose()?;
     let worktree_before = worktree.map(Worktree::snapshot).transpose()?;
+    let forecast = if measured && !limits.is_empty() {
+        jobs.quota_history()?.forecast(adapter, &config)
+    } else {
+        Default::default()
+    };
+    // Wait until session and workspace preparation are done to take the preflight reading.
+    let quota = (measured || !limits.is_empty())
+        .then(|| read_quota(Utc::now()).with_limits(limits.clone()));
+    let quota_checked_at = Utc::now();
+    if let Some(quota) = &quota {
+        let check = quota.check_thresholds(config.confirm_quota, forecast, quota_checked_at);
+        if let Some(warning) = quota.limits.warning() {
+            check.with_context(|| format!("Warning: {warning}"))?;
+        } else {
+            check?;
+        }
+        if !config.override_quota_prediction {
+            quota.check_prediction(forecast.five_hour, quota_checked_at)?;
+        }
+    }
     let quota_attempt = quota.as_ref().filter(|_| measured).map(|quota| {
         crate::action_cost::QuotaAttempt::start(
             adapter,
@@ -1018,6 +1019,7 @@ fn run_call(
                     quota.with_limits(limits)
                 }),
                 limits,
+                quota.as_ref(),
                 quota_checked_at,
                 Instant::now() + crate::share_watch::INTERVAL,
             )
