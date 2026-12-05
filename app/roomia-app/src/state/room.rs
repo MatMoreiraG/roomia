@@ -29,6 +29,8 @@ pub struct RoomDetails {
     /// Jobs that are not finished: seated, queued, handed off or waiting to merge.
     pub jobs: Vec<JobLine>,
     pub quotas: Vec<QuotaRow>,
+    /// Seconds since the newest quota reading of any account, when there is one.
+    pub quota_age_seconds: Option<i64>,
     /// Accounts core could not read (for example a config folder that is gone), with the reason.
     /// The rest of the room is still shown.
     pub account_issues: Vec<(String, String)>,
@@ -293,6 +295,7 @@ impl RoomDetails {
             .map(|issue| (issue.account.clone(), issue.error.clone()))
             .collect();
         details.quotas = QuotaRow::from_accounts(&view.quotas, &now.with_timezone(&Local));
+        details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details
     }
 
@@ -371,6 +374,7 @@ impl RoomDetails {
             chairs,
             jobs,
             quotas: Vec::new(),
+            quota_age_seconds: None,
             account_issues: Vec::new(),
             lead_choices: Vec::new(),
             existing: Vec::new(),
@@ -400,6 +404,16 @@ pub fn clock(seconds: i64) -> String {
     } else {
         format!("{m:02}:{s:02}")
     }
+}
+
+/// Seconds since the newest reading among all the accounts' windows.
+pub fn newest_quota_age(quotas: &[AccountQuota], now: DateTime<Utc>) -> Option<i64> {
+    quotas
+        .iter()
+        .flat_map(|account| &account.quota.windows)
+        .filter_map(|window| window.read_at)
+        .max()
+        .map(|read_at| (now - read_at).num_seconds().max(0))
 }
 
 /// A path for display, with the home folder shown as `~`.
@@ -749,6 +763,19 @@ mod tests {
         let rows = QuotaRow::from_accounts(&accounts, &Utc::now());
         let names: Vec<_> = rows.iter().map(|row| row.account.as_str()).collect();
         assert_eq!(names, ["zeta", "alpha", "unknown", "error", "empty-error"]);
+    }
+
+    #[test]
+    fn quota_age_counts_from_the_newest_reading() {
+        let now = Utc::now();
+        let mut account = monthly_account();
+        assert_eq!(newest_quota_age(std::slice::from_ref(&account), now), None);
+        let mut older = quota_window(Reading::Exact(10.0));
+        older.read_at = Some(now - TimeDelta::seconds(500));
+        let mut newer = quota_window(Reading::Exact(20.0));
+        newer.read_at = Some(now - TimeDelta::seconds(90));
+        account.quota.windows = vec![older, newer];
+        assert_eq!(newest_quota_age(&[account], now), Some(90));
     }
 
     #[test]

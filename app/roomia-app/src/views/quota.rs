@@ -11,7 +11,7 @@ use super::{
 use crate::{
     state::{
         quota_refresh,
-        room::{QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow},
+        room::{QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow, clock},
     },
     theme::{Color, Theme},
 };
@@ -107,6 +107,22 @@ impl RoomiaApp {
                     )
                 },
             ))
+            .when_some(self.shell.quota_age_seconds(), |el, age| {
+                el.child(
+                    div()
+                        .id("quota-age")
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_size(px(s.quota_text))
+                        .text_color(hsla(c.faint))
+                        .tooltip(tip(
+                            "Time since the newest quota reading.".into(),
+                            theme.clone(),
+                            self.fonts.ui.clone(),
+                        ))
+                        .child(format!("updated {}", clock(age))),
+                )
+            })
             .child(refresh)
     }
 
