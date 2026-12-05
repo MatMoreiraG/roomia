@@ -1,0 +1,8 @@
+title = "Ledger: overdraft race, torn totals, deadlock-free locking"
+kind = "concurrency"
+timeout = 1200
+
+[check]
+restore = ["Cargo.toml", "tests/ledger.rs"]
+timeout = 300
+commands = [["cargo", "test", "--offline", "--release", "--test", "ledger", "--test", "hidden"]]

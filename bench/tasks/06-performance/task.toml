@@ -1,0 +1,8 @@
+title = "Close pairs in a sliding window, from quadratic to fast"
+kind = "performance"
+timeout = 1200
+
+[check]
+restore = ["Cargo.toml", "tests/pairs.rs"]
+timeout = 600
+commands = [["cargo", "test", "--offline", "--release", "--test", "pairs", "--test", "hidden"]]

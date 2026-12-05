@@ -1,0 +1,6 @@
+- src/lib.rs:26: `is_expired` uses `now > expires_at`, but a hold is documented as expired from `expires_at` on. A hold still counts and can be committed at `expires_at`.
+- src/lib.rs:86: `page` slices `start..start + per_page` without clamping to the item count, so a partial last page or any page past the end panics instead of returning a short or empty page.
+- src/lib.rs:111: hold ids come from `holds.len() + 1`, so after a release, commit or expiry a new hold can reuse the id of a live hold and overwrite it, losing its units from `held` bookkeeping.
+- src/lib.rs:129: `hold_all` returns on the first failing line but keeps the holds already placed, so it is not all or nothing as documented.
+- src/lib.rs:136: `release` removes the hold but does not subtract its units from `held`, so released units stay unavailable for good.
+- src/lib.rs:158: `unit_cents * qty` is computed in u32 and overflows (panics in debug, wraps in release) for large orders; widen to u64 before multiplying.

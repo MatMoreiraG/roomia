@@ -1,0 +1,8 @@
+title = "Review a change with planted bugs"
+kind = "review"
+timeout = 900
+
+[check]
+restore = ["Cargo.toml", "src/lib.rs", "CHANGE.diff", "tests/stockroom.rs"]
+timeout = 300
+commands = [["cargo", "test", "--offline", "--test", "hidden", "--", "--nocapture"]]

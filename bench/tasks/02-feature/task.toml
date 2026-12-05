@@ -1,0 +1,8 @@
+title = "Query language: or, not and parentheses"
+kind = "feature"
+timeout = 1200
+
+[check]
+restore = ["Cargo.toml", "tests/query.rs"]
+timeout = 300
+commands = [["cargo", "test", "--offline", "--test", "query", "--test", "hidden"]]
