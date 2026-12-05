@@ -406,8 +406,8 @@ pub fn call(
     } else {
         vec![Instance::resolve(room, &settings, name)?]
     };
-    let checked = !auto
-        && (options.mcp || matches!(agents[0].adapter, Agent::Claude | Agent::Codex | Agent::Agy));
+    // An explicit call is checked the same way from the CLI and from MCP.
+    let checked = !auto;
     let measured = |instance: &Instance| matches!(instance.adapter, Agent::Claude | Agent::Codex);
     let budgets = Budgets::load(Some(room.path()));
     let primary_quota = (checked || measured(&agents[0]))
@@ -517,6 +517,7 @@ pub fn call(
             if index == 0 && checked {
                 let preflight = || -> Result<()> {
                     quota.check_thresholds(config.confirm_quota, forecast, now)?;
+                    quota.check_limited()?;
                     if options.mcp {
                         check_quota(quota)?;
                     }
@@ -829,6 +830,18 @@ fn execute(
             quota
                 .check_thresholds(config.confirm_quota, Default::default(), Utc::now())
                 .and_then(|()| check_quota(&quota))
+        } else if !auto {
+            // A queued explicit job can wait while quota fills: recheck before it starts.
+            let quota = instance.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
+            quota
+                .check_thresholds(config.confirm_quota, Default::default(), Utc::now())
+                .and_then(|()| {
+                    if mcp {
+                        check_quota(&quota)
+                    } else {
+                        quota.check_limited()
+                    }
+                })
         } else {
             Ok(())
         };

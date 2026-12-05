@@ -4825,6 +4825,20 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
         "{stderr}"
     );
 
+    // A CLI call also refuses a known limit before creating a job.
+    let output = cli(&room, home)
+        .args(["call", "opencode", "review this"])
+        .output()?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("quota is limited until"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(home.join("opencode-runs"))?
+            .lines()
+            .count(),
+        1
+    );
+
     // The limit is now known: the next call is refused before anything is dispatched.
     let reply = transcript(
         &room,
