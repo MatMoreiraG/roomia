@@ -1363,6 +1363,11 @@ fn workspace_prompt<'a>(
         }
         Notes::None => {}
     }
+    if options.notes != Notes::None || options.reply_lines > 0 {
+        prompt.to_mut().push_str(
+            "\n\nIf you cannot run a verification step requested in the task, name it in your reply and say what blocked it.",
+        );
+    }
     if options.reply_lines > 0 {
         prompt.to_mut().push_str(&format!(
             "\n\nReply in at most {} lines; put details in files.",
@@ -1841,6 +1846,7 @@ mod tests {
             assert!(line.contains(path.to_str().unwrap()));
         }
         assert!(pointer.ends_with("Reply in at most 5 lines; put details in files."));
+        assert!(pointer.contains("name it in your reply and say what blocked it."));
         assert!(!pointer.contains("Current work."));
         fs::write(dir.path().join("NOTES.md"), "")?;
         assert!(!default(None)?.contains("crates/NOTES.md"));

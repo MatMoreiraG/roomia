@@ -10,6 +10,7 @@ use crate::{
         json_lines, spawn, tokens, turn,
     },
     quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
+    roles::CARGO_VERIFICATION_COMMANDS,
     room::Room,
 };
 
@@ -35,6 +36,11 @@ impl Claude {
             cmd.args(["--autocompact", &limit.to_string()]);
         }
         if let Some(role) = role {
+            if role.preapproves_cargo() {
+                let allowed =
+                    CARGO_VERIFICATION_COMMANDS.map(|command| format!("Bash({command} *)"));
+                cmd.args(["--allowedTools", &allowed.join(",")]);
+            }
             let mut denied = vec![];
             if !role.capabilities.unrestricted_shell() {
                 // Claude's built-in read-only rules apply even with an explicit allowlist.
@@ -273,8 +279,38 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         result_text(&result),
         requests.result.unwrap_or(requests.assistant),
     )?;
+    let denied = denied_verification(&result);
+    if !denied.is_empty() {
+        reply.text = format!(
+            "Claude denied permission for {}.\n{}",
+            denied.join(", "),
+            reply.text
+        );
+    }
     reply.metrics = requests.metrics;
     Ok(reply)
+}
+
+fn denied_verification(result: &Value) -> Vec<&'static str> {
+    let denials = result["permission_denials"]
+        .as_array()
+        .into_iter()
+        .flatten();
+    let commands: Vec<_> = denials
+        .filter(|denial| denial["tool_name"] == "Bash")
+        .filter_map(|denial| denial["tool_input"]["command"].as_str())
+        .map(str::trim_start)
+        .collect();
+    CARGO_VERIFICATION_COMMANDS
+        .into_iter()
+        .filter(|prefix| {
+            commands.iter().any(|command| {
+                command
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            })
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -342,11 +378,13 @@ fn counts(usage: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quota::{Reading, read_claude_cached};
+    use crate::{
+        quota::{Reading, read_claude_cached},
+        roles::{Assignment, Policy},
+    };
 
     #[test]
     fn restricted_roles_do_not_expose_bash() -> Result<()> {
-        use crate::roles::{Assignment, Policy};
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let role = Policy::load(&room)?.resolve(
@@ -364,6 +402,103 @@ mod tests {
         assert!(
             args.windows(2).any(|pair| pair[0] == "--disallowedTools"
                 && pair[1].split(',').any(|tool| tool == "Bash"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_seniors_get_only_the_cargo_verification_allowlist() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        for agent in ["claude", "claude2"] {
+            let role = Policy::load(&room)?.resolve(
+                &room,
+                agent,
+                "claude",
+                &Assignment::default(),
+                Some("senior"),
+                |_| Ok(None),
+            )?;
+            let cmd = Claude::default().headless_cmd(
+                &room,
+                &SessionRun::default(),
+                "prompt",
+                Some(&role),
+            );
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            assert!(args.windows(2).any(|pair| {
+                pair == [
+                    "--allowedTools",
+                    "Bash(cargo test *),Bash(cargo build *),Bash(cargo clippy *),Bash(cargo fmt *)",
+                ]
+            }));
+            assert!(args.windows(2).any(|pair| {
+                pair == ["--disallowedTools", "Agent,Task,mcp__roomia__call_agent"]
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_allowlist_respects_role_restrictions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        for (role_name, settings, shell_disabled) in [
+            ("junior", "", false),
+            ("senior", "can = []", false),
+            ("senior", "edit_scope = \"deliverables\"", false),
+            ("senior", "shell = []", true),
+        ] {
+            std::fs::write(
+                room.path().join("room.toml"),
+                format!("[roles.senior]\n{settings}\n"),
+            )?;
+            let role = Policy::load(&room)?.resolve(
+                &room,
+                "claude",
+                "claude",
+                &Assignment::default(),
+                Some(role_name),
+                |_| Ok(None),
+            )?;
+            let cmd = Claude::default().headless_cmd(
+                &room,
+                &SessionRun::default(),
+                "prompt",
+                Some(&role),
+            );
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            assert!(!args.contains(&"--allowedTools"));
+            assert_eq!(
+                args.windows(2).any(|pair| {
+                    pair[0] == "--disallowedTools" && pair[1].split(',').any(|tool| tool == "Bash")
+                }),
+                shell_disabled
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reply_reports_denied_cargo_checks_without_echoing_shell_input() -> Result<()> {
+        let result = json!({
+            "type": "result",
+            "result": "Edited the source.",
+            "session_id": "session-1",
+            "permission_denials": [
+                {"tool_name": "Bash", "tool_input": {"command": "cargo test --workspace"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cargo test -p project"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cargo clippy"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cargo build-other"}},
+                {"tool_name": "Bash", "tool_input": {"command": "git init"}},
+                {"tool_name": "Write", "tool_input": {"command": "cargo fmt"}},
+                {"tool_name": "Bash", "tool_input": {}}
+            ]
+        });
+        let reply = parse(&serde_json::to_vec(&result)?)?;
+        assert_eq!(
+            reply.text,
+            "Claude denied permission for cargo test, cargo clippy.\nEdited the source."
         );
         Ok(())
     }
@@ -387,6 +522,7 @@ mod tests {
         );
         assert_eq!(reply.usage.input_tokens, 52467);
         assert_eq!(reply.usage.cached_tokens, 27001);
+        assert_eq!(reply.text, "Done");
         Ok(())
     }
 
