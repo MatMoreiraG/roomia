@@ -23,7 +23,8 @@ use super::{
 };
 use crate::{
     state::{
-        leader::{self, Launch, StartChoice},
+        leader::{self, Launch, StartChoice, StatusRecord},
+        leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
     },
     theme::{Color, Theme},
@@ -42,6 +43,8 @@ pub struct LeaderPane {
     pub program: String,
     /// Set once the program exited and its PTY closed.
     pub exit: Option<Exit>,
+    pub status_record: Option<StatusRecord>,
+    pub status: Option<LeaderStatus>,
     _events: Subscription,
 }
 
@@ -167,7 +170,9 @@ impl RoomiaApp {
         let room = launch.room.clone();
         self.start_error = None;
         let config = terminal_config(&self.theme, cx);
-        let (session, updates) = match launch.spawn(config.answers()) {
+        let started = roomia_core::leaders::directory()
+            .and_then(|dir| launch.spawn(config.answers(), &dir).map_err(Into::into));
+        let (session, updates, status_record) = match started {
             Ok(started) => started,
             Err(error) => {
                 self.start_error = Some((room, format!("Could not start the leader: {error}")));
@@ -183,6 +188,8 @@ impl RoomiaApp {
                 && let Some(pane) = this.leaders.get_mut(&key)
             {
                 pane.exit = Some(exit.clone());
+                pane.status_record = None;
+                pane.status = None;
                 cx.notify();
             }
         });
@@ -196,6 +203,8 @@ impl RoomiaApp {
                 pid,
                 program,
                 exit: None,
+                status_record: Some(status_record),
+                status: None,
                 _events: events,
             },
         );

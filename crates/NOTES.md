@@ -588,7 +588,10 @@ The footer counts unread background results in the current room. MCP groups unre
 The desktop app sets `ROOMIA_APP=1` for its `roomia lead` child. When `ROOMIA_APP` is present,
 `roomia statusline` leaves stdout empty in hook and standalone mode. It still saves the Claude
 hook's rate limits, reading history and reported session, and maintains the room registry as usual.
-A terminal without this variable gets the usual status line.
+When the app also passes `ROOMIA_APP_RECORD`, the Claude hook writes the exact stdin bytes to
+that path using a temporary file in the same directory and a rename. If the write fails, the
+other hook updates still run. Standalone mode takes no stdin. A terminal without `ROOMIA_APP`
+gets the usual status line.
 
 Add this to Claude Code’s `settings.json` to show recent room jobs and share the leader’s rate limits with Roomia. Use the `settings.json` of the config dir the leader runs with (`$CLAUDE_CONFIG_DIR/settings.json` for an account made by `roomia account add`). The hook saves readings per account from any folder, including outside a room. Delegated calls and an explicit quota refresh can also supply Claude readings.
 
@@ -597,6 +600,9 @@ Add this to Claude Code’s `settings.json` to show recent room jobs and share t
 ```
 
 To append jobs to an existing script, read stdin once with `input=$(cat)`. Pipe `printf '%s\n' "$input"` to the existing renderer and then pipe it again to `roomia statusline`. Remove `exec` from the first renderer so the shell can run both. Use `--no-color` for plain text or `--room PATH` to specify the room explicitly.
+
+A custom script can skip its own drawing when `ROOMIA_APP` is present and still forward the
+Claude Code JSON to `roomia statusline` so the app's pane head gets the report.
 
 The line shows up to four jobs and a `+N` count. The agent icon accompanies the chair number as `#3`, with `F` for done, `X` for an unsuccessful result and `Q` for a job still standing. A failed job keeps its run time and adds the time since it failed, as in `41s (5s)`. Blue means working, orange means past the estimate, green means done, amber marks a free-limit refusal, and red means failed or timed out. Set the estimate in minutes with `--estimate` or MCP `estimate`. Roomia falls back to the median of the agent’s last ten successful jobs, then to 80% of the configured timeout when there is one.
 

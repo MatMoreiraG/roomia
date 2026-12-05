@@ -16,7 +16,7 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 libc = "0.2"
+tempfile.workspace = true
 
 [dev-dependencies]
 roomia-core = { path = "../roomia-core", features = ["test-support"] }
-tempfile.workspace = true

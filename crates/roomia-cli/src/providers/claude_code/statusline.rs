@@ -1,5 +1,6 @@
 use std::{
-    env, io,
+    env,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -14,7 +15,7 @@ use crate::statusline;
 use roomia_core::instances::session_account;
 
 pub fn run(explicit: Option<&Path>, no_color: bool) {
-    let Ok(input) = serde_json::from_reader::<_, Value>(io::stdin().lock()) else {
+    let Some(input) = read_input() else {
         return;
     };
     if !input.is_object() {
@@ -65,6 +66,33 @@ pub fn run(explicit: Option<&Path>, no_color: bool) {
             })
         },
     );
+}
+
+fn read_input() -> Option<Value> {
+    let mut stdin = io::stdin().lock();
+    if env::var_os("ROOMIA_APP").is_some()
+        && let Some(path) = env::var_os("ROOMIA_APP_RECORD")
+    {
+        let mut raw = Vec::new();
+        stdin.read_to_end(&mut raw).ok()?;
+        // The pane can end while a hook is still running. Keep the normal hook updates
+        // even if its record directory has already been removed.
+        let _ = write_app_record(Path::new(&path), &raw);
+        serde_json::from_slice(&raw).ok()
+    } else {
+        serde_json::from_reader(stdin).ok()
+    }
+}
+
+fn write_app_record(path: &Path, raw: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(raw)?;
+    temporary.persist(path)?;
+    Ok(())
 }
 
 /// Under a leader `roomia lead` started (its run id is in the environment), keep the leader's

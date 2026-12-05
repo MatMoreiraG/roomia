@@ -284,7 +284,7 @@ mod tests {
             account: other.record.account.clone(),
             args: lead_args(&other.resume, false).unwrap(),
         };
-        let (mut session, _updates) = launch.spawn(Answers::default()).unwrap();
+        let (mut session, _updates, _status) = launch.spawn(Answers::default(), &records).unwrap();
         let expected = format!(
             "fake leader: --room {} lead work --resume 0b0e5c6a-1111-4222-8333-444455556666",
             room.display()

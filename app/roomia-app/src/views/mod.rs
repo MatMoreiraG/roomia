@@ -230,17 +230,45 @@ impl RoomiaApp {
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
         let read_path = path.clone();
-        let Ok((own, revision)) =
-            this.read_with(cx, |app, _| (app.live_leaders(), app.room_read_revision))
-        else {
+        let Ok((own, revision, record)) = this.read_with(cx, |app, _| {
+            let record = app
+                .leaders
+                .get(&path)
+                .and_then(|pane| pane.status_record.as_ref())
+                .map(|record| (record.path.clone(), record.started));
+            (app.live_leaders(), app.room_read_revision, record)
+        }) else {
             return;
         };
-        let details = cx
+        let (details, leader_status) = cx
             .background_executor()
-            .spawn(async move { read::room(&read_path, &own) })
+            .spawn(async move {
+                let details = read::room(&read_path, &own);
+                let status = record.map(|(path, started)| {
+                    let status = read::leader_status(&path, started);
+                    (path, started, status)
+                });
+                (details, status)
+            })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if app.room_read_revision == revision && app.shell.set_details(&path, details) {
+            if app.room_read_revision != revision {
+                return;
+            }
+            let mut changed = app.shell.set_details(&path, details);
+            // A read started before exit or restart belongs to the previous pane.
+            if let Some((record_path, started, status)) = leader_status
+                && let Some(pane) = app.leaders.get_mut(&path)
+                && pane
+                    .status_record
+                    .as_ref()
+                    .is_some_and(|record| record.path == record_path && record.started == started)
+                && pane.status != status
+            {
+                pane.status = status;
+                changed = true;
+            }
+            if changed {
                 cx.notify();
             }
         });

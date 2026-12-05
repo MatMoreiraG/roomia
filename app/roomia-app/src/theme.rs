@@ -181,6 +181,7 @@ pub struct Colors {
     pub good: Color,
     pub bad: Color,
     pub warn: Color,
+    pub leader_status_red: Color,
     /// Solid colour under each card's tinted wash.
     pub card_base: Color,
     /// The dots of the canvas grid.
@@ -216,6 +217,8 @@ pub struct Sizes {
     pub card_border_width: f32,
     pub card_head_height: f32,
     pub pane_head_height: f32,
+    pub leader_context_bar_width: f32,
+    pub leader_context_bar_height: f32,
     pub button: f32,
     pub icon: f32,
     pub icon_small: f32,
@@ -479,6 +482,7 @@ impl Default for Colors {
             good: Color::rgb(0x3cc46b),
             bad: Color::rgb(0xec835a),
             warn: Color::rgb(0xe0a84a),
+            leader_status_red: Color::rgb(0xf07178),
             card_base: Color::rgb(0x17181a),
             canvas_dot: Color::rgba(0xf3f3f1, 0.055),
             region: Color::rgba(0x121315, 0.35),
@@ -525,6 +529,8 @@ impl Default for Sizes {
             card_border_width: 1.0,
             card_head_height: 28.0,
             pane_head_height: 30.0,
+            leader_context_bar_width: 26.0,
+            leader_context_bar_height: 2.0,
             button: 24.0,
             icon: 14.0,
             icon_small: 12.0,
@@ -715,6 +721,8 @@ impl Theme {
             ("row_height", s.row_height),
             ("bar_height", s.bar_height),
             ("canvas_step", s.canvas_step),
+            ("leader_context_bar_width", s.leader_context_bar_width),
+            ("leader_context_bar_height", s.leader_context_bar_height),
             ("chair_marquee_gap", s.chair_marquee_gap),
             ("chair_tooltip_width", s.chair_tooltip_width),
         ] {

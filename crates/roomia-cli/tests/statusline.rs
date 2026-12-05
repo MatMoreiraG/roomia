@@ -44,7 +44,7 @@ fn run_statusline(mut command: Command, args: &[&str], input: &[u8]) -> Result<O
 }
 
 #[test]
-fn app_statusline_stays_silent_and_saves_the_leaders_reading() -> Result<()> {
+fn app_statusline_records_raw_input_and_saves_the_leaders_reading() -> Result<()> {
     let root = tempfile::tempdir()?;
     let home = root.path();
     let room = home.join(".roomia");
@@ -62,16 +62,24 @@ fn app_statusline_stays_silent_and_saves_the_leaders_reading() -> Result<()> {
         })
         .to_string(),
     )?;
-    let payload = serde_json::to_vec(&json!({
+    let report = json!({
         "cwd": home,
         "rate_limits": {"five_hour": {
             "used_percentage": 42, "resets_at": (now + TimeDelta::hours(4)).timestamp()
         }}
-    }))?;
+    });
+    let payload = format!(" \n{}\n\n", serde_json::to_string_pretty(&report)?);
     let args = ["statusline", "--no-color"];
+    let record = home.join("app-status.json");
+    fs::write(&record, "previous report")?;
     let mut app = roomia(home);
-    app.env("ROOMIA_APP", "1");
-    assert!(run_statusline(app, &args, &payload)?.stdout.is_empty());
+    app.env("ROOMIA_APP", "1").env("ROOMIA_APP_RECORD", &record);
+    assert!(
+        run_statusline(app, &args, payload.as_bytes())?
+            .stdout
+            .is_empty()
+    );
+    assert_eq!(fs::read(&record)?, payload.as_bytes());
 
     let cache = home.join(".cache/roomia");
     assert!(fs::read_to_string(cache.join("claude-rate.json"))?.contains("0.42"));
@@ -81,10 +89,83 @@ fn app_statusline_stays_silent_and_saves_the_leaders_reading() -> Result<()> {
         .path();
     assert_eq!(roomia_core::burn::load(&history).len(), 1);
 
-    let output = statusline(home, &args, &payload)?;
+    let mut app_without_record = roomia(home);
+    app_without_record.env("ROOMIA_APP", "1");
+    assert!(
+        run_statusline(app_without_record, &args, payload.as_bytes())?
+            .stdout
+            .is_empty()
+    );
+
+    let unused = home.join("unused.json");
+    let mut terminal = roomia(home);
+    terminal.env("ROOMIA_APP_RECORD", &unused);
+    let output = run_statusline(terminal, &args, payload.as_bytes())?;
+    assert!(!unused.exists());
     let text = String::from_utf8(output.stdout)?;
     assert!(text.starts_with("cx #1F 3s · 1 unread · "), "{text}");
     assert!(text.contains("5 h 42% (ask 50, cap 70)"), "{text}");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn app_statusline_still_updates_the_leaders_session() -> Result<()> {
+    use roomia_core::leaders::{self, Record};
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().canonicalize()?;
+    let room = home.join(".roomia");
+    let leaders_dir = home.join(".local/state/roomia/leaders");
+    let status_path = home.join("app-status.json");
+    let transcript = home.join("session.jsonl");
+    let run = leaders::new_run_id();
+    // Register the hook as the leader while it waits for the report on stdin.
+    let mut child = roomia(&home)
+        .arg("statusline")
+        .env(leaders::RUN_VAR, &run)
+        .env("ROOMIA_APP", "1")
+        .env("ROOMIA_APP_RECORD", &status_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let record = leaders::write(
+        &leaders_dir,
+        &Record {
+            room: room.clone(),
+            account: "claude".into(),
+            program: "claude".into(),
+            pid,
+            birth: leaders::birth(pid),
+            wrapper: pid,
+            run,
+            session: None,
+            transcript: None,
+            workspace: home.clone(),
+            started: Utc::now(),
+            resumed: None,
+            fork: false,
+        },
+    )?;
+    let payload = serde_json::to_vec(&json!({
+        "session_id": "reported-session",
+        "transcript_path": transcript
+    }))?;
+    child.stdin.take().unwrap().write_all(&payload)?;
+    let output = child.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stdout.is_empty() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(status_path)?, payload);
+    let updated: Record = serde_json::from_slice(&fs::read(record)?)?;
+    assert_eq!(updated.session.as_deref(), Some("reported-session"));
+    assert_eq!(updated.transcript.as_deref(), Some(transcript.as_path()));
+    let saved = leaders::last_session(&leaders_dir, &room).unwrap();
+    assert_eq!(saved.session.as_deref(), Some("reported-session"));
     Ok(())
 }
 

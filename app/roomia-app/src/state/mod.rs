@@ -3,6 +3,7 @@
 
 pub mod existing;
 pub mod leader;
+pub mod leader_status;
 pub mod quota_refresh;
 pub mod read;
 pub mod room;

@@ -1,17 +1,17 @@
 //! Starting a room's leader in the app's terminal, and ending it. No GPUI types.
 //!
-//! The app runs `roomia --room ROOM lead ACCOUNT` on a PTY with `ROOMIA_APP=1`, in
-//! the room's project folder, under a `/bin/sh` that stays session leader (so `lead`'s
-//! user-terminal check sees the same thing as in a terminal the user typed it in). Nothing starts
-//! without the user's click.
+//! The app runs `roomia --room ROOM lead ACCOUNT` on a PTY in the room's project folder, with
+//! `ROOMIA_APP=1` and a status record path for that run. The `/bin/sh` stays session leader so
+//! `lead` sees a user terminal. Nothing starts without the user's click.
 
 use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
-    io,
+    fs, io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use roomia_term::{Program, Session, SpawnOptions, Updates, emulator::Answers, pty::GridSize};
@@ -22,6 +22,32 @@ use super::room::Leader;
 
 /// How long the leaders get to exit after `SIGHUP` before they are killed.
 pub const END_GRACE: Duration = Duration::from_millis(1500);
+
+/// A private status record location owned by one terminal run.
+pub struct StatusRecord {
+    pub path: PathBuf,
+    pub started: SystemTime,
+    _directory: tempfile::TempDir,
+}
+
+impl StatusRecord {
+    fn new(leaders_dir: &Path) -> io::Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(leaders_dir)?;
+        let directory = tempfile::Builder::new()
+            .prefix("app-status-")
+            .rand_bytes(16)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(leaders_dir)?;
+        Ok(Self {
+            path: directory.path().join("status.json"),
+            started: SystemTime::now(),
+            _directory: directory,
+        })
+    }
+}
 
 /// An account the user can start as the room's leader.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,7 +130,6 @@ pub fn find_roomia(explicit: Option<&Path>) -> Result<PathBuf, String> {
 }
 
 fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
@@ -190,24 +215,36 @@ shift 2
         line
     }
 
-    pub fn options(&self, answers: Answers) -> SpawnOptions {
+    fn options(&self, answers: Answers, status: &StatusRecord) -> SpawnOptions {
         SpawnOptions {
             cwd: Some(self.workspace.clone()),
-            env: vec![("ROOMIA_APP".into(), "1".into())],
+            env: vec![
+                ("ROOMIA_APP".into(), "1".into()),
+                (
+                    "ROOMIA_APP_RECORD".into(),
+                    status.path.as_os_str().to_owned(),
+                ),
+            ],
             answers,
             size: GridSize::new(120, 36),
             ..SpawnOptions::default()
         }
     }
 
-    pub fn spawn(&self, answers: Answers) -> io::Result<(Session, Updates)> {
+    pub fn spawn(
+        &self,
+        answers: Answers,
+        leaders_dir: &Path,
+    ) -> io::Result<(Session, Updates, StatusRecord)> {
         if !self.workspace.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("the project folder {} is gone", self.workspace.display()),
             ));
         }
-        Session::spawn(&self.program(), &self.options(answers))
+        let status = StatusRecord::new(leaders_dir)?;
+        let (session, updates) = Session::spawn(&self.program(), &self.options(answers, &status))?;
+        Ok((session, updates, status))
     }
 }
 
@@ -280,6 +317,7 @@ mod tests {
     const FAKE_ROOMIA: &str = "#!/bin/sh
 echo \"fake leader: $1 $2 $3 $4 in $(pwd)\"
 echo \"ROOMIA_APP=$ROOMIA_APP\"
+printf '%s\\n' '{}' > \"$ROOMIA_APP_RECORD\"
 (trap '' HUP; exec sleep 300) &
 echo \"helper $!\"
 exec sleep 300
@@ -331,9 +369,14 @@ exec sleep 300
             format!("roomia --room {}/.roomia lead work", workspace.display())
         );
 
-        let (mut session, _updates) = launch.spawn(Answers::default()).unwrap();
+        let registry = dir.path().join("leaders");
+        let (mut session, _updates, status) = launch.spawn(Answers::default(), &registry).unwrap();
         let screen = wait_for(&session, "helper ");
         assert!(screen.contains("ROOMIA_APP=1"), "{screen}");
+        assert_eq!(fs::read(&status.path).unwrap(), b"{}\n");
+        let next = StatusRecord::new(&registry).unwrap();
+        assert_ne!(status.path, next.path);
+        assert!(!next.path.exists());
         let banner = format!(
             "fake leader: --room {}/.roomia lead work in {}",
             workspace.display(),
@@ -357,6 +400,9 @@ exec sleep 300
         assert!(session.exit_status().is_some() || !running(leader));
         drop(session);
         assert!(!running(leader));
+        let path = status.path.clone();
+        drop(status);
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[test]
@@ -369,7 +415,7 @@ exec sleep 300
             account: "work".into(),
             args: Vec::new(),
         };
-        let Err(error) = launch.spawn(Answers::default()) else {
+        let Err(error) = launch.spawn(Answers::default(), &dir.path().join("leaders")) else {
             panic!("started in a missing folder");
         };
         assert!(error.to_string().contains("is gone"), "{error}");

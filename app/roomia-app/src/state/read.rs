@@ -3,8 +3,10 @@
 //! write to a room or the registry and never start processes.
 
 use std::{
+    fs::File,
+    io::Read,
     path::Path,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use chrono::Utc;
@@ -15,7 +17,7 @@ use roomia_core::{
     view::{Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
 
-use super::{existing, leader, room::RoomDetails};
+use super::{existing, leader, leader_status::LeaderStatus, room::RoomDetails};
 
 /// Bytes read from the end of each running job's log for its last progress line.
 const PROGRESS_BYTES: usize = 2048;
@@ -64,11 +66,46 @@ pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
     Ok(details)
 }
 
+/// Read the same file whose modification time we checked, even if a hook replaces its path.
+pub fn leader_status(path: &Path, started: SystemTime) -> Option<LeaderStatus> {
+    let mut file = File::open(path).ok()?;
+    if file.metadata().ok()?.modified().ok()? < started {
+        return None;
+    }
+    let mut json = Vec::new();
+    file.read_to_end(&mut json).ok()?;
+    LeaderStatus::parse(&json)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, fs, path::PathBuf, time::SystemTime};
+    use std::{collections::BTreeMap, fs, path::PathBuf};
 
     use super::*;
+
+    #[test]
+    fn leader_status_waits_for_a_record_from_this_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        assert_eq!(leader_status(&path, started), None);
+        fs::write(&path, b"").unwrap();
+        assert_eq!(leader_status(&path, started), None);
+        fs::write(&path, br#"{"model":{"display_name":"Opus"}}"#).unwrap();
+        File::open(&path)
+            .unwrap()
+            .set_modified(started - Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(leader_status(&path, started), None);
+        File::open(&path)
+            .unwrap()
+            .set_modified(started + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            leader_status(&path, started).unwrap().model.as_deref(),
+            Some("Opus")
+        );
+    }
 
     /// Every file and folder under `root` with its size, modification time and bytes.
     fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, SystemTime, Vec<u8>)> {
