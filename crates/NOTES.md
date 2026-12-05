@@ -1,5 +1,6 @@
 # Core notes
 
+- [Programs](#programs)
 - [Routing](#routing)
 - [Agent instances](#agent-instances)
 - [Roles and folder trust](#roles-and-folder-trust)
@@ -55,6 +56,28 @@ The general file is `~/.config/roomia/budgets` (or `$XDG_CONFIG_HOME/roomia/budg
 agy reads quota through its own `swarm models` tool using `agy -p` with low effort. Roomia uses the lowest reported remaining percentage and its reset time when several models are returned. A probe costs about 1% of weekly quota. An explicit CLI or MCP quota query can refresh an absent or expired reading or one at least six hours old. Roomia also refreshes after eight calls and on a 429, with a ten-minute retry interval after a failed probe. Routing and MCP room status use the cache. Between readings, estimates subtract 0.10 percentage points per 1,000 input tokens and 0.22 per 1,000 output tokens reported by Roomia calls. An expired or missing reading without an active refusal leaves agy eligible when no cap is configured. During a running agy call, the watch only sees readings refreshed from outside the call. It cannot measure that call's spend as it happens. Every displayed reading (CLI table and MCP JSON `age_seconds`/`stale`) carries its age and is flagged stale after one minute (`DISPLAY_STALE`); this affects display only, and routing and refresh warnings keep the 30 minute `STALE_READING`. The quota command displays readings such as `94% (read 17:20)` and estimates such as `~91% (estimated, last read 2 h ago)`.
 
 Codex uses exec. The app-server, UI and PTY lifecycle are deferred. `open` prints a Roomia command for the user to run in their terminal. Interactive `open --run` and `lead` require a verified user terminal and count as the user's own provider use, outside delegated quotas. The platform trait provides Linux foreground lookup and group signaling.
+
+## Programs
+
+Code that only one program needs lives in that program's folder (#83). In the CLI that is
+`roomia-cli/src/providers/<program>/`: `claude_code` (status line hook, transcript, `lead`, extra
+account setup with `claude-account-settings.json`, the finished-job channel and its
+`--claude-channel` flag), `codex` (`lead`, extra account setup), `opencode`, `copilot` and `agy`
+(`lead`; agy also the Gemini handoff hint on quota refusals). In core it is `adapters/<program>.rs`
+for calls and `quota/<program>.rs` for quota readers. Shared files (`lead.rs`, `account.rs`,
+`mcp.rs`, `calls.rs`, `quota.rs`, `statusline.rs`) dispatch by adapter name and stay neutral.
+
+What the code shows per program; "no" means roomia has no code for it, "not verified" means the
+code exists but was not run against the real CLI here.
+
+| Program | Status line | Finished-job notice | Extra accounts | Leading roomia |
+| --- | --- | --- | --- | --- |
+| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config` |
+| Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; `owed` on tool replies and `job_wait` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: login or API key | `roomia lead`, `-c mcp_servers.roomia.*` |
+| OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
+| Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
+| agy | `--standalone` only (agy cache, weekly remaining); not verified | no | no (one instance only, Antigravity terms) | `roomia lead` prints the `mcp_config.json` block until roomia is registered there |
+| Cursor, Devin, local | not verified | no | no (`account add` refuses) | no (`roomia lead` refuses) |
 
 ## Routing
 

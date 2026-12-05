@@ -21,11 +21,11 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, route_task_for_call,
+    Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, providers,
+    route_task_for_call,
 };
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
-use roomia_core::quota::GEMINI_HANDOFF_HINT as AGY_QUOTA_SUGGESTION;
 const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
 
 /// A small role stops at a hard token cap, which one review of a large diff can pass; say so
@@ -180,16 +180,6 @@ fn lighter_role_note<'a>(
     Some(format!(
         "This reads as review work, and role {role} can edit the whole workspace. Role {lighter} can read the code and needs no approval; call it as {lighter}."
     ))
-}
-
-fn agy_quota_refusal(result: Result<()>, agent: Agent) -> Result<()> {
-    result.map_err(|error| {
-        if agent == Agent::Agy {
-            anyhow::anyhow!("{error} {AGY_QUOTA_SUGGESTION}")
-        } else {
-            error
-        }
-    })
 }
 
 #[derive(Default)]
@@ -546,7 +536,7 @@ pub fn call(
                     }
                     Ok(())
                 };
-                let preflight = agy_quota_refusal(preflight(), instance.adapter());
+                let preflight = providers::agy::quota_refusal(preflight(), instance.adapter());
                 match quota.limits.warning() {
                     Some(warning) => preflight.with_context(|| format!("Warning: {warning}"))?,
                     None => preflight?,
@@ -1055,23 +1045,6 @@ mod tests {
             1
         );
         assert_eq!(small_cap_note("senior", 3_000_000, false), None);
-    }
-
-    #[test]
-    fn agy_quota_refusals_suggest_gemini_handoff_without_changing_other_agents() {
-        let refusal = || anyhow::anyhow!("agy weekly quota exhausted");
-        assert_eq!(
-            agy_quota_refusal(Err(refusal()), Agent::Agy)
-                .unwrap_err()
-                .to_string(),
-            format!("agy weekly quota exhausted {AGY_QUOTA_SUGGESTION}")
-        );
-        assert_eq!(
-            agy_quota_refusal(Err(refusal()), Agent::Codex)
-                .unwrap_err()
-                .to_string(),
-            "agy weekly quota exhausted"
-        );
     }
 
     #[test]

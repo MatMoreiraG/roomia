@@ -1,7 +1,8 @@
 //! Extra accounts for the same service: `claude2`, `codex2`, ...
 //!
 //! An account is a name, a service and a config directory. roomia only points the child process at that
-//! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it.
+//! directory (CLAUDE_CONFIG_DIR / CODEX_HOME); it never opens the credential files inside it. What
+//! differs per CLI lives in `providers/claude_code/account.rs` and `providers/codex/account.rs`.
 use anyhow::{Context, Result, bail, ensure};
 pub use roomia_core::accounts::{
     AUTH_VARS, Account, all, canonical, conventional_dir, find, preference, raw, store,
@@ -20,26 +21,23 @@ use std::{
     process::Command,
 };
 
+use crate::providers::{claude_code, codex};
+
 const NOTICE: &str = "Use an account you own. roomia does not share or pool logins between people; \
 each instance is one of your own subscriptions or API accounts.";
-
-/// Permissions written into a new claude account so headless calls can edit and run dev tools without
-/// prompts. No sudo, no push, no network tools, no credential folders.
-const CLAUDE_SETTINGS: &str = include_str!("claude-account-settings.json");
 
 const SECRET: &str = ".roomia-secret";
 /// Environment for the child process only. A token or key is read from the account's private
 /// file at call time; it is never written to jobs, logs or accounts.json.
 pub fn env(account: &Account) -> Result<Vec<(String, String)>> {
     let dir = match account.service.as_str() {
-        "codex" => "CODEX_HOME",
-        _ => "CLAUDE_CONFIG_DIR",
+        "codex" => codex::account::DIR_VAR,
+        _ => claude_code::account::DIR_VAR,
     };
     let mut env = vec![(dir.to_owned(), account.dir.display().to_string())];
-    let names: &[&str] = match (account.service.as_str(), account.auth.as_str()) {
-        ("claude", "token") => &["CLAUDE_CODE_OAUTH_TOKEN"],
-        ("claude", "key") => &["ANTHROPIC_API_KEY"],
-        ("codex", "key") => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+    let names: &[&str] = match account.service.as_str() {
+        "claude" => claude_code::account::secret_vars(&account.auth),
+        "codex" => codex::account::secret_vars(&account.auth),
         _ => &[],
     };
     if !names.is_empty() {
@@ -119,7 +117,7 @@ fn choose_method(service: &str) -> Result<&'static str> {
     println!("How should {service} sign in?");
     println!("  1) Browser login (the CLI's own login)");
     if service == "claude" {
-        println!("  2) Subscription token (claude setup-token, long-lived, no browser later)");
+        println!("{}", claude_code::account::TOKEN_CHOICE);
     }
     println!("  3) API key (pay per use)");
     print!("Choice [1]: ");
@@ -337,35 +335,14 @@ fn confirm(yes: bool) -> Result<()> {
     Ok(())
 }
 
-fn have_token() -> Result<bool> {
-    ensure!(
-        std::io::stdin().is_terminal(),
-        "a token must be typed in a terminal"
-    );
-    print!("Do you already have a token (sk-ant-oat...)? [Y/n] ");
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    Ok(!matches!(line.trim(), "n" | "N" | "no"))
-}
-
-fn login_cmd_token(dir: &Path) -> Command {
-    let program = env::var("ROOMIA_ACCOUNT_CLI_CLAUDE").unwrap_or_else(|_| "claude".into());
-    let mut cmd = Command::new(program);
-    cmd.arg("setup-token").env("CLAUDE_CONFIG_DIR", dir);
-    for variable in AUTH_VARS {
-        cmd.env_remove(variable);
-    }
-    cmd
-}
-
 fn login_command(account: &Account, dir: PathBuf) -> Command {
     let service = account.service.to_uppercase();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{service}"))
         .unwrap_or_else(|_| account.service.clone());
     let mut cmd = Command::new(program);
     match account.service.as_str() {
-        "codex" => cmd.arg("login"),
+        "codex" => cmd.args(codex::account::LOGIN_ARGS),
+        // Claude Code and OpenCode.
         _ => cmd.args(["auth", "login"]),
     };
     // Login runs with the directory only; never with a stored secret.
@@ -392,12 +369,8 @@ pub fn login_account(account: &Account) -> Result<()> {
     match account.auth.as_str() {
         "login" => {}
         "token" => {
-            if account.service == "claude" && !have_token()? {
-                println!(
-                    "Generate a token (copy it from the output), then paste it below. If the \
-                     browser opens on the wrong account, open the printed URL in a private window."
-                );
-                let _ = login_cmd_token(&dir).status();
+            if account.service == "claude" {
+                claude_code::account::offer_token(&dir)?;
             }
             save_secret(&dir, &read_secret("Paste the token (hidden): ")?)?;
             return Ok(());
@@ -490,8 +463,8 @@ pub fn add(
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    if service == "claude" && !dir.join("settings.json").exists() {
-        fs::write(dir.join("settings.json"), CLAUDE_SETTINGS)?;
+    if service == "claude" {
+        claude_code::account::write_settings(&dir)?;
     }
     map.insert(
         name.clone(),

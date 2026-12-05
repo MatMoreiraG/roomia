@@ -278,8 +278,8 @@ enum Action {
         leader: Option<String>,
     },
     Mcp {
-        #[arg(long, hide = true)]
-        claude_channel: bool,
+        #[command(flatten)]
+        channel: providers::claude_code::job_channel::Flags,
     },
     /// Open an interactive leader session on ACCOUNT (claude, codex, opencode, copilot, agy or an
     /// extra account such as claude2) with roomia's MCP server for this room. A Claude or Codex
@@ -1160,7 +1160,7 @@ fn run(
                 .filter(|line| !line.is_empty());
             // The leader's windows before the call, kept with its reason and guess.
             let decision = (reason.is_some() || session_hours.is_some()).then(|| {
-                let leader = env::var_os("CLAUDECODE").map(|_| "claude");
+                let leader = providers::claude_code::running_leader();
                 let setup = briefing::estimate_inputs(&room, leader)
                     .ok()
                     .map(|(setup, _)| setup);
@@ -1336,7 +1336,7 @@ fn run(
                     candidate.headroom_description()
                 );
             }
-            let leader = env::var_os("CLAUDECODE").map(|_| "claude");
+            let leader = providers::claude_code::running_leader();
             let picks: Vec<_> = picks.iter().map(String::as_str).collect();
             let ask = roomia_core::action_cost::Ask {
                 session_hours,
@@ -1356,7 +1356,7 @@ fn run(
                     kind,
                     max_tasks,
                 } => {
-                    let leader = env::var_os("CLAUDECODE").map(|_| "claude");
+                    let leader = providers::claude_code::running_leader();
                     let proposal = plan::propose(
                         &room,
                         plan::Request {
@@ -1572,7 +1572,8 @@ fn run(
         }
         Action::Briefing { leader } => {
             let room = Room::open(room_path)?;
-            let leader = leader.or_else(|| env::var_os("CLAUDECODE").map(|_| "claude".into()));
+            let leader =
+                leader.or_else(|| providers::claude_code::running_leader().map(Into::into));
             println!("{}", briefing::brief(&room, leader.as_deref())?.1);
         }
         Action::Open { agent, run } => {
@@ -1590,10 +1591,15 @@ fn run(
             eprintln!("Interactive sessions do not take workspace locks.");
             println!("{command}");
         }
-        Action::Mcp { claude_channel } => {
+        Action::Mcp { channel } => {
             let room = Room::open(room_path)?;
             profiles::ensure_room_valid(&room)?;
-            mcp::serve(&room, io::stdin().lock(), io::stdout(), claude_channel)?;
+            mcp::serve(
+                &room,
+                io::stdin().lock(),
+                io::stdout(),
+                channel.claude_channel,
+            )?;
         }
     }
     Ok(())

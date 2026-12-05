@@ -1,6 +1,10 @@
+//! Claude Code's channel for finished-job notices: `roomia mcp --claude-channel`, started by
+//! `roomia lead` for a Claude Code leader, sends `notifications/claude/channel` events listing
+//! background jobs that finished.
+
 use std::{
     collections::HashSet,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -13,14 +17,34 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use super::Connection;
-
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const BATCH_WINDOW: Duration = Duration::from_millis(750);
 
-pub(super) fn watch(
+/// The hidden `roomia mcp` option that turns the channel on.
+pub(crate) const FLAG: &str = "--claude-channel";
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct Flags {
+    #[arg(long, hide = true)]
+    pub(crate) claude_channel: bool,
+}
+
+/// Only Claude Code takes the channel.
+pub(crate) fn client_takes_it(client: Option<&str>) -> bool {
+    client == Some("claude-code")
+}
+
+/// The server capability that declares the channel.
+pub(crate) fn capability() -> Value {
+    json!({"claude/channel": {}})
+}
+
+/// The leader instruction when the channel is on.
+pub(crate) const INSTRUCTION: &str = "\nWhen Claude Code loads Roomia as a channel, its events list finished background job IDs and statuses. Read a result with job_result using the selector 'id <job ID>'.";
+
+pub(crate) fn watch(
     room: &Room,
-    connection: &Connection,
+    closed: &AtomicBool,
     started: DateTime<Utc>,
     write: &impl Fn(Option<Value>),
 ) {
@@ -28,7 +52,7 @@ pub(super) fn watch(
     let mut notified = HashSet::new();
     let mut first_scan = true;
     let mut deadline = None;
-    while !connection.closed.load(Ordering::Relaxed) {
+    while !closed.load(Ordering::Relaxed) {
         let unread = view::unread_jobs(
             room,
             &Options {
@@ -63,7 +87,7 @@ pub(super) fn watch(
             if deadline.is_some_and(|time| Instant::now() >= time) {
                 deadline = None;
                 // Use the latest view so jobs read or dismissed during the batch disappear.
-                if !ready.is_empty() && !connection.closed.load(Ordering::Relaxed) {
+                if !ready.is_empty() && !closed.load(Ordering::Relaxed) {
                     let mut content = String::from("Background jobs finished:");
                     for job in ready {
                         let status = json!(job.status);
