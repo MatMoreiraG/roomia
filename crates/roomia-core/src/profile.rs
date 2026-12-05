@@ -3,7 +3,7 @@
 //! A profile is one TOML file, `profiles/NAME.toml` under the user's roomia config directory
 //! ([`crate::quota::config_root`], so `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`), plus the
 //! built-in [`STANDARD`] profile shipped in `profiles/standard.toml`. It holds every room setting
-//! except quota and the leader:
+//! except quota, the leader and the project's test commands:
 //!
 //! - `description`: one line for `roomia profile list`.
 //! - `agents = ["claude", "codex"]`: the agents in the room. Each must be installed, or the room
@@ -53,13 +53,12 @@ pub const STANDARD: &str = "standard";
 const STANDARD_TEXT: &str = include_str!("../profiles/standard.toml");
 
 /// The room.toml tables a profile may set.
-pub const ROOM_TABLES: [&str; 15] = [
+pub const ROOM_TABLES: [&str; 14] = [
     "room",
     "workspace",
     "calls",
     "mcp",
     "merge",
-    "tests",
     "leader",
     "accounts",
     "lessons",
@@ -76,6 +75,7 @@ pub const LEADER_MAY_CHANGE: &str = "leader_may_change";
 
 const QUOTA: &str = "quota is not part of a profile: account limits live in the user-wide budgets \
                      file and a room override is set by the user with `roomia limits set --room`";
+const TESTS: &str = "the test commands belong to the project, not to a profile: set [tests] in the room's room.toml";
 const ACCOUNTS: &str = "an account's directory is not part of a profile: name the account (for \
                         example claude2) and roomia takes its directory from `roomia account`";
 
@@ -299,6 +299,7 @@ impl Profile {
             "[profile] belongs in a room's room.toml, not in a profile"
         );
         ensure!(!root.contains_key("limits"), "[limits]: {QUOTA}");
+        ensure!(!root.contains_key("tests"), "[tests]: {TESTS}");
         match root.get("workspace") {
             Some(toml::Value::Table(table)) => ensure!(
                 !table.contains_key("path"),
@@ -684,6 +685,10 @@ model = "sonnet"
                 "quota is not part",
             ),
             ("[posture]\nleader = \"claude2\"\n", "leader is not part"),
+            (
+                "[tests]\ncommand = \"cargo test\"\n",
+                "test commands belong to the project",
+            ),
             ("[workspace]\npath = \"/x\"\n", "belongs to the room"),
             ("workspace = \"/x\"\n", "belongs to the room"),
             (

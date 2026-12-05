@@ -5,11 +5,11 @@
 # room with `roomia init NAME`.
 #
 # - Top-level tables take the room.toml keys: [room], [workspace], [calls], [mcp], [merge],
-#   [tests], [leader], [accounts], [lessons], [statusline], [on_finish], [posture], [sandbox],
+#   [leader], [accounts], [lessons], [statusline], [on_finish], [posture], [sandbox],
 #   [protect] and [roles.NAME]. room.toml in a new room lists every key with its default.
 # - [routing.AGENT] tables take the routing.toml keys of that agent (model, effort, weight,
 #   tiers, routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
-# - Not allowed: [limits] and an agent's `limits` (quota lives in the user-wide budgets file and
+# - Not allowed: [tests] (the test commands belong to the project, set them in the room), [limits] and an agent's `limits` (quota lives in the user-wide budgets file and
 #   `roomia limits`), [posture] leader, [workspace] path, and an agent's `config_dir` (accounts
 #   come from `roomia account`).
 
