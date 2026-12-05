@@ -39,7 +39,7 @@ pub(crate) use codex::{read_codex_in, write_codex_cache};
 /// fits; real use varies widely with the model and effort.
 pub const FIVE_HOUR_PERCENT_PER_MINUTE: f64 = 1.0;
 /// A Claude or Codex reading older than this may hide work done since.
-pub(crate) const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+pub const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// A reading older than this is flagged stale in displays only; routing and warnings keep
 /// using `STALE_READING`.
 pub const DISPLAY_STALE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
