@@ -22,7 +22,7 @@ const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--roomia FIL
 
   --room DIR         select this room at start (its project folder or room folder)
   --theme FILE       theme file to use and watch (default: theme.toml in the roomia config folder)
-  --roomia FILE      the roomia binary that starts leaders (default: next to this program, then PATH)
+  --roomia FILE      roomia binary for leader starts and quota refresh (default: beside the app, then PATH)
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
   --print-theme      print the default (V5) theme file and exit
   --list-rooms       print the sidebar's rooms and how long reading them took, then exit

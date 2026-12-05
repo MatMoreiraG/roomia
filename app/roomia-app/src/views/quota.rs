@@ -1,18 +1,25 @@
 //! Account quotas in the sidebar.
 
-use gpui::{Div, IntoElement, canvas, div, fill, point, prelude::*, px, size};
+use std::time::Instant;
+
+use gpui::{Context, Div, FontWeight, IntoElement, canvas, div, fill, point, prelude::*, px, size};
 
 use super::{
     RoomiaApp,
-    widgets::{card, card_head, hsla, tip},
+    widgets::{card, hsla, pill, tip},
 };
 use crate::{
-    state::room::{QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow},
+    state::{
+        quota_refresh,
+        room::{QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow},
+    },
     theme::{Color, Theme},
 };
 
+const REFRESH_TOOLTIP: &str = "Reads Claude quota again. Makes a tiny paid call on each Claude account whose reading is 30 minutes old or more.";
+
 impl RoomiaApp {
-    pub(super) fn quota_card(&self) -> Div {
+    pub(super) fn quota_card(&self, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
         let quotas = self.shell.quotas();
@@ -42,12 +49,91 @@ impl RoomiaApp {
                             .map(|(i, row)| self.quota_row(i, row)),
                     ),
             );
-        card(
+        card(theme, theme.colors.neutral, self.quota_head(cx), body)
+    }
+
+    fn quota_head(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let running = self.quota_refresh.is_running();
+        let enabled = !running && self.shell.selected().is_some();
+        let refresh = pill(
             theme,
-            theme.colors.neutral,
-            card_head(theme, "Quota", ""),
-            body,
+            if running { "Refreshing…" } else { "Refresh" },
+            if enabled { c.text } else { c.muted },
+            c.line_soft,
         )
+        .id("refresh-quota")
+        .tooltip(tip(
+            REFRESH_TOOLTIP.into(),
+            theme.clone(),
+            self.fonts.ui.clone(),
+        ))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(|style| style.bg(hsla(c.hover)))
+                .on_click(cx.listener(|this, _, _, cx| this.refresh_quota(cx)))
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Quota"),
+            )
+            .child(div().flex_1().min_w_0().when_some(
+                self.quota_refresh.error(Instant::now()),
+                |el, error| {
+                    el.child(
+                        div()
+                            .id("quota-refresh-error")
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(s.quota_text))
+                            .text_color(hsla(c.warn.alpha(theme.opacity.stopped)))
+                            .tooltip(tip(
+                                error.to_owned().into(),
+                                theme.clone(),
+                                self.fonts.ui.clone(),
+                            ))
+                            .child(error.lines().next().unwrap_or(error).to_owned()),
+                    )
+                },
+            ))
+            .child(refresh)
+    }
+
+    fn refresh_quota(&mut self, cx: &mut Context<Self>) {
+        let Some(room) = self.quota_refresh.start(self.shell.selected()) else {
+            return;
+        };
+        let binary = self.roomia.clone();
+        self.quota_refresh_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { quota_refresh::run(binary, &room) })
+                .await;
+            let failed = result.is_err();
+            let alive = this.update(cx, |app, cx| {
+                app.quota_refresh.finish(result, Instant::now());
+                app.read_selected_room(cx);
+                cx.notify();
+            });
+            if failed && alive.is_ok() {
+                cx.background_executor()
+                    .timer(quota_refresh::ERROR_VISIBLE_FOR)
+                    .await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            }
+        }));
+        cx.notify();
     }
 
     fn quota_row(&self, index: usize, row: &QuotaRow) -> impl IntoElement {
@@ -68,13 +154,6 @@ impl RoomiaApp {
                         self.fonts.ui.clone(),
                     ))
                     .child(error.clone())
-                    .into_any_element(),
-                None,
-            ),
-            QuotaStatus::Windows(windows) if windows.is_empty() => (
-                div()
-                    .text_color(hsla(c.muted))
-                    .child("—")
                     .into_any_element(),
                 None,
             ),

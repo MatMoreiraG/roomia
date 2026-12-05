@@ -1600,7 +1600,7 @@ fn run(
             let now = Utc::now();
             println!("{:<16} Quota", "Account");
             let names = roomia_core::names::Names::load();
-            for core_instances::AccountQuota { quota, agents } in quotas {
+            for core_instances::AccountQuota { quota, agents, .. } in quotas {
                 let aliases = agents
                     .iter()
                     .filter(|name| **name != quota.agent)

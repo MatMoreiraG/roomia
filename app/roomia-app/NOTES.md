@@ -14,7 +14,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | --- | --- |
 | `--room DIR` | select this room at start (the project folder or its `.roomia`/`room` folder) |
 | `--theme FILE` | use and watch this theme file instead of the default one |
-| `--roomia FILE` | the `roomia` binary that starts leaders (default: next to the app, then `PATH`) |
+| `--roomia FILE` | the `roomia` binary for leader starts and quota refresh (default: next to the app, then `PATH`) |
 | `--exit-after-ms MS` | quit after MS ms and print what the window held (rooms, selection, theme) |
 | `--print-theme` | print the full default theme file |
 | `--list-rooms [--all]` | print the sidebar's rooms and the registry read time, without a window. `--all` includes temporary and missing rooms |
@@ -27,6 +27,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/room.rs` | no | `RoomDetails`: room details and account quotas from core's read-only `RoomView` |
 | `src/state/mod.rs` | no | `Shell`: entries, selection, details; drops reads for a room no longer selected |
 | `src/state/read.rs` | no | the two blocking reads (`rooms`, `room`), run on background threads |
+| `src/state/quota_refresh.rs` | no | manual quota command and button state |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
 | `src/state/existing.rs` | no | leaders running elsewhere, take-over arguments, ending one before a resume |
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
@@ -61,7 +62,16 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   Each window gets its own line with usage, local reset time, and ask and cap marks. Credits appear
   by the account name when available. Bars turn amber within five percentage points of ask and use
   the bad colour at cap or when limited. Hover over a window for its details and reading age. Core
-  flags readings older than one minute as stale. Accounts with quota errors show the first line.
+  flags readings older than one minute as stale. The card hides local accounts and accounts with
+  neither windows nor an error. Accounts with readings come first, in core's order. Accounts with
+  only unknown windows or an error follow in their original order. An error without a readable
+  window shows its first line. Gemini's limited windows show a full bar in the bad colour and the
+  label `limited`.
+- **Refresh** runs `roomia quota --refresh --room ROOM` only on a click. It passes the room as one
+  argument and captures the command's output on a background thread, with a 60-second timeout.
+  The button displays `Refreshing…` and ignores clicks while the command runs. The app re-reads
+  the room selected when it finishes. Failures appear briefly in the card head. The tooltip notes
+  that refresh can make a tiny paid call for Claude accounts with readings at least 30 minutes old.
 
 ## Leader terminal
 

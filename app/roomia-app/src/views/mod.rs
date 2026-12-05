@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use crate::{
-    state::{Details, Shell, leader, read},
+    state::{Details, Shell, leader, quota_refresh::Refresh, read},
     theme::{Loaded, Theme, ThemeSource},
 };
 use terminal::{Closing, LeaderPane};
@@ -79,7 +79,7 @@ pub struct Options {
     pub theme_problem: Option<String>,
     pub room: Option<PathBuf>,
     pub exit_after: Option<Duration>,
-    /// `--roomia FILE`: the roomia binary that starts leaders.
+    /// `--roomia FILE`: the roomia binary to run.
     pub roomia: Option<PathBuf>,
 }
 
@@ -98,10 +98,13 @@ pub struct RoomiaApp {
     tab: Tab,
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
+    room_read_revision: u64,
+    quota_refresh: Refresh,
+    quota_refresh_task: Option<Task<()>>,
     home: Option<PathBuf>,
     /// Leader terminals by room folder. They stay alive while another room is shown.
     leaders: HashMap<PathBuf, LeaderPane>,
-    /// The roomia binary that starts leaders, or why there is none.
+    /// The roomia binary to run, or why there is none.
     roomia: Result<PathBuf, String>,
     /// The last failed start, by room.
     start_error: Option<(PathBuf, String)>,
@@ -168,6 +171,9 @@ impl RoomiaApp {
             tab: Tab::Leader,
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
+            room_read_revision: 0,
+            quota_refresh: Refresh::default(),
+            quota_refresh_task: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
             leaders: HashMap::new(),
             roomia,
@@ -223,15 +229,17 @@ impl RoomiaApp {
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
         let read_path = path.clone();
-        let own = this
-            .read_with(cx, |app, _| app.live_leaders())
-            .unwrap_or_default();
+        let Ok((own, revision)) =
+            this.read_with(cx, |app, _| (app.live_leaders(), app.room_read_revision))
+        else {
+            return;
+        };
         let details = cx
             .background_executor()
             .spawn(async move { read::room(&read_path, &own) })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if app.shell.set_details(&path, details) {
+            if app.room_read_revision == revision && app.shell.set_details(&path, details) {
                 cx.notify();
             }
         });
@@ -313,10 +321,18 @@ impl RoomiaApp {
         }
         self.tab = Tab::Leader;
         self.focus_pending = true;
-        // A new read replaces the previous one, so a slow read of an older room is dropped.
+        self.read_selected_room(cx);
+        cx.notify();
+    }
+
+    fn read_selected_room(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        // An older periodic read may still be running when a selection or refresh asks for a read.
+        self.room_read_revision += 1;
         self.room_read =
             Some(cx.spawn(async move |this, cx| Self::read_room(this, path, cx).await));
-        cx.notify();
     }
 
     /// One line on what the window holds, printed by `--exit-after-ms` for start-up checks.
