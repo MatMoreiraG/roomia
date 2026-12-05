@@ -781,12 +781,31 @@ mod tests {
 
     #[test]
     fn a_window_past_its_share_shows_the_same_rounded_percent_as_the_quota() {
-        let mut account = leader(100.6, 10.0, TimeDelta::days(3));
+        // 100.5 is where `round()` and the briefing's `{:.0}` disagree: the quota used to say
+        // 101% while the posture said 100%.
+        let mut account = leader(100.5, 10.0, TimeDelta::days(3));
         account.quota.windows[0].resets_at = Some(now() + TimeDelta::hours(2));
+        assert!(
+            account.quota.windows[0]
+                .label("claude", now())
+                .contains("100%")
+        );
         let setup = setup(vec![account]);
         let rules = Rules::default();
         let posture = assess(&setup, &rules, now());
-        assert!(posture.reason.contains("5h 101%"), "{}", posture.reason);
+        assert!(posture.reason.contains("5h 100%"), "{}", posture.reason);
+    }
+
+    #[test]
+    fn the_briefing_says_a_share_binds_unattended_calls_only() {
+        let setup = setup(vec![leader(20.0, 40.0, TimeDelta::days(3))]);
+        let rules = Rules::default();
+        let text = briefing(&setup, &assess(&setup, &rules, now()), &rules, now());
+        assert!(
+            text.contains("quota share limits unattended calls")
+                && text.contains("not watched interactive work"),
+            "{text}"
+        );
     }
 
     #[test]

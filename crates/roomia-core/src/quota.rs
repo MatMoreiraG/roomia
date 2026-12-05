@@ -62,6 +62,23 @@ impl Quota {
         self.check_thresholds(false, Default::default(), Utc::now())
     }
 
+    /// Refuse before dispatch when a provider says a window is exhausted, so the work can go to
+    /// another agent instead of failing after it starts.
+    pub fn check_limited(&self) -> Result<()> {
+        for window in &self.windows {
+            if window.used == Reading::Limited {
+                return Err(LimitReached(format!(
+                    "{} {} quota is {}",
+                    self.agent,
+                    window.name,
+                    window.label(&self.agent, Utc::now())
+                ))
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn check_thresholds(
         &self,
         confirmed: bool,
@@ -335,7 +352,7 @@ impl Reading {
 impl fmt::Display for Reading {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exact(value) => write!(f, "{}%", value.round()),
+            Self::Exact(value) => write!(f, "{value:.0}%"),
             Self::Range(low, high) => write!(f, "~{}–{}% (estimate)", low.floor(), high.ceil()),
             Self::Estimate(value) => write!(f, "~{}% (estimate)", value.round()),
             Self::Limited => f.write_str("limited"),
@@ -1053,6 +1070,19 @@ mod tests {
         assert_eq!(window("Weekly", 94.0).gemini_chat_hint(true), None);
         assert_eq!(window("5 h", 99.0).gemini_chat_hint(true), None);
         assert_eq!(window("Weekly", 99.0).gemini_chat_hint(false), None);
+    }
+
+    #[test]
+    fn a_limited_window_is_refused_before_dispatch() {
+        let error = five_hour(Reading::Limited, 1, 60, None)
+            .check_limited()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("claude3 5 h quota is limited until"),
+            "{error}"
+        );
     }
 
     #[test]
