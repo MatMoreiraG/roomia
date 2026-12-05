@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     adapter::{Config, Effort, Usage},
-    adapters::{agy, claude, codex, opencode},
+    adapters::{agy, claude, codex, devin, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
     estimates::{Estimates, limit},
@@ -1479,6 +1479,7 @@ impl Jobs {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
                     && !error.is::<crate::adapters::opencode::FreeLimit>()
+                    && !error.is::<crate::adapters::devin::QuotaRefused>()
                     && !error.is::<crate::quota::LimitReached>()
             })
             .and_then(|error| Some((self.late_output(&job)?, *error)));
@@ -1507,6 +1508,7 @@ impl Jobs {
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
                     error
                         if error.is::<crate::adapters::opencode::FreeLimit>()
+                            || error.is::<crate::adapters::devin::QuotaRefused>()
                             || error.is::<crate::quota::LimitReached>() =>
                     {
                         Status::LimitHit
@@ -2739,6 +2741,7 @@ fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
     } else if error.is::<crate::quota::LimitReached>()
         || error.is::<crate::share_watch::ShareReached>()
         || error.is::<opencode::FreeLimit>()
+        || error.is::<devin::QuotaRefused>()
         || error.is::<agy::QuotaRefused>()
     {
         Some("Agent stopped for quota.")

@@ -702,7 +702,7 @@ fn scripted_conversation() -> Result<()> {
             .contains("Earlier entry")
     );
     let quotas = data(&response[3]);
-    assert_eq!(quotas["quotas"].as_array().unwrap().len(), 7);
+    assert_eq!(quotas["quotas"].as_array().unwrap().len(), 8);
     assert_eq!(
         status["quotas"][2]["windows"][0]["used"],
         json!({"kind":"unknown"})
@@ -715,9 +715,13 @@ fn scripted_conversation() -> Result<()> {
     assert_eq!(quotas["quotas"][5]["agent"], "cursor");
     assert!(quotas["quotas"][5]["plan"].is_null());
     assert_eq!(quotas["quotas"][5]["windows"][0]["used"]["kind"], "unknown");
-    assert_eq!(quotas["quotas"][6]["agent"], "local");
-    assert_eq!(quotas["quotas"][6]["plan"], "local");
-    assert_eq!(quotas["quotas"][6]["windows"], json!([]));
+    // Devin shows no balance either: unknown, with no plan.
+    assert_eq!(quotas["quotas"][6]["agent"], "devin");
+    assert!(quotas["quotas"][6]["plan"].is_null());
+    assert_eq!(quotas["quotas"][6]["windows"][0]["used"]["kind"], "unknown");
+    assert_eq!(quotas["quotas"][7]["agent"], "local");
+    assert_eq!(quotas["quotas"][7]["plan"], "local");
+    assert_eq!(quotas["quotas"][7]["windows"], json!([]));
     assert_eq!(data(&response[4])["ok"], true);
     assert_eq!(data(&response[5])["ok"], true);
     let status = data(&response[6]);
@@ -7417,6 +7421,230 @@ fn cursor_is_routed_only_while_logged_in() -> Result<()> {
     // Logged out (and the cached answer gone): not eligible.
     fs::write(root.path().join("logged-out"), "")?;
     fs::remove_file(root.path().join("cache/roomia/cursor-status.json"))?;
+    let refused = route()?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("no eligible installed"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    Ok(())
+}
+
+const FAKE_DEVIN: &str = r#"#!/bin/sh
+case "$1" in
+    auth)
+        [ "$2" = status ] || exit 2
+        [ -e "$HOME/logged-out" ] && exit 1
+        exit 0 ;;
+    models)
+        printf 'Available models (2 families)\n\nAdaptive (adaptive)\n  adaptive    Adaptive  [$0.5 / 1M Input]\n\nSWE-2 (swe-2)\n  aliases: swe\n  swe-2-high    SWE-2 High  [$0.5 / 1M Input]\n'
+        exit 0 ;;
+esac
+log="$HOME/.local/share/devin/calls"
+mkdir -p "$HOME/.local/share/devin"
+printf 'call\n' >> "$log"
+printf '%s\n' "$@" >> "$log"
+printf 'cwd=%s\n' "$PWD" >> "$log"
+if (printf 'written\n' > pwned.txt) 2>/dev/null; then
+    printf 'write=ok\n' >> "$log"
+else
+    printf 'write=blocked\n' >> "$log"
+fi
+export=""
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "--export" ]; then export="$arg"; fi
+    prev="$arg"
+done
+case "$*" in
+    *fail-please*)
+        printf '%s\n' 'Error: quota exhausted, please upgrade or wait for the reset' >&2
+        exit 1 ;;
+esac
+printf '%s\n' 'pong'
+if [ -n "$export" ]; then
+    printf '%s\n' '{"schema_version":"ATIF-v1.7","session_id":"devin-1","steps":[],"final_metrics":{"total_prompt_tokens":140,"total_completion_tokens":20,"total_cached_tokens":40,"total_steps":3}}' > "$export"
+fi
+"#;
+
+/// The calls the fake Devin CLI logged, one block of lines per call.
+fn devin_calls(home: &Path) -> Result<Vec<String>> {
+    Ok(fs::read_to_string(home.join(".local/share/devin/calls"))?
+        .split("call\n")
+        .filter(|call| !call.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+#[test]
+fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart() -> Result<()> {
+    let root = fixture_dir()?;
+    let project = root.path().join("project");
+    fs::create_dir(&project)?;
+    let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+    fs::write(
+        room.path().join("room.toml"),
+        format!(
+            "[workspace]\npath = {}\nworktrees = false\n",
+            serde_json::to_string(&project)?
+        ),
+    )?;
+    trust_fixture(&room, root.path())?;
+    write_fixture_script(&root.path().join("devin"), FAKE_DEVIN)?;
+    let call = |args: &[&str]| cli(&room, root.path()).arg("call").args(args).output();
+    let stderr =
+        |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
+
+    // Read-only: --permission-mode normal, and the sandbox refuses the write the CLI attempts.
+    let read = call(&["devin", "Review the code", "--read-only"])?;
+    assert!(read.status.success(), "{}", stderr(&read));
+    assert_eq!(String::from_utf8(read.stdout)?.trim(), "pong");
+    assert!(!project.join("pwned.txt").exists());
+    let calls = devin_calls(root.path())?;
+    let first = &calls[0];
+    assert!(first.starts_with("-p\n"), "{first}");
+    assert!(first.contains("Review the code"), "{first}");
+    assert!(
+        first.contains(
+            "--respect-workspace-trust\nfalse\n--permission-mode\nnormal\n--process-model\nin-process\n--export\n"
+        ),
+        "{first}"
+    );
+    assert!(!first.contains("smart"), "{first}");
+    assert!(
+        first.contains(&format!("cwd={}\n", project.display())),
+        "{first}"
+    );
+    assert!(first.ends_with("write=blocked\n"), "{first}");
+
+    // Writing: --permission-mode smart and the routing model, in the workspace.
+    fs::write(
+        room.path().join("routing.toml"),
+        "[devin]\nmodel = 'swe-2-high'\n",
+    )?;
+    let write = call(&["devin", "Write the file"])?;
+    assert!(write.status.success(), "{}", stderr(&write));
+    assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
+    let second = &devin_calls(root.path())?[1];
+    assert!(
+        second.contains("--permission-mode\nsmart\n--process-model"),
+        "{second}"
+    );
+    assert!(second.contains("--model\nswe-2-high\n"), "{second}");
+    assert!(second.ends_with("write=ok\n"), "{second}");
+
+    // Usage reaches the cost log from the export's final_metrics.
+    let costs: Vec<Value> = fs::read_to_string(room.path().join("costs.log"))?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(costs.len(), 2);
+    assert_eq!(costs[1]["agent"], "devin");
+    assert_eq!(costs[1]["model"], "swe-2-high");
+    assert_eq!(
+        [
+            &costs[1]["input_tokens"],
+            &costs[1]["cached_tokens"],
+            &costs[1]["output_tokens"]
+        ],
+        [&json!(140), &json!(40), &json!(20)]
+    );
+
+    // Models are checked against `devin models`; the override lets an unknown one through.
+    let unknown = call(&["devin", "Write", "--model", "nope"])?;
+    assert!(!unknown.status.success());
+    assert!(
+        stderr(&unknown).contains("unsupported model \"nope\""),
+        "{}",
+        stderr(&unknown)
+    );
+    let allowed = call(&["devin", "Write", "--model", "nope", "--allow-unknown-model"])?;
+    assert!(allowed.status.success(), "{}", stderr(&allowed));
+    assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
+    // No effort setting.
+    let effort = call(&["devin", "Write", "--effort", "high"])?;
+    assert!(!effort.status.success());
+    assert!(
+        stderr(&effort).contains("none; omit effort"),
+        "{}",
+        stderr(&effort)
+    );
+
+    // A quota refusal fails the call as a limit, not a generic CLI failure.
+    let failed = call(&["devin", "fail-please"])?;
+    assert!(!failed.status.success());
+    assert!(
+        stderr(&failed).contains("devin usage limit reached"),
+        "{}",
+        stderr(&failed)
+    );
+    // A role that restricts the shell is refused before the CLI runs.
+    let before = devin_calls(root.path())?.len();
+    let intern = call(&["devin", "Look", "--role", "intern"])?;
+    assert!(!intern.status.success());
+    assert!(
+        stderr(&intern).contains("intern role restricts the shell"),
+        "{}",
+        stderr(&intern)
+    );
+    assert_eq!(devin_calls(root.path())?.len(), before);
+    Ok(())
+}
+
+#[test]
+fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    let home = fixture.root.path();
+    write_fixture_script(&home.join("devin"), FAKE_DEVIN)?;
+    let output = fixture
+        .command()
+        .args(["call", "devin", "Write the file"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let call = &devin_calls(home)?[0];
+    let cwd = call
+        .lines()
+        .find_map(|line| line.strip_prefix("cwd="))
+        .context("no cwd")?;
+    assert!(
+        Path::new(cwd).starts_with(home.join("state/roomia/worktrees")),
+        "{call}"
+    );
+    assert!(call.ends_with("write=ok\n"), "{call}");
+    // The job's commit lands on the room branch.
+    assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
+    Ok(())
+}
+
+#[test]
+fn devin_is_routed_only_while_logged_in() -> Result<()> {
+    let root = fixture_dir()?;
+    let room = Room::init(root.path().join("room"))?;
+    trust_fixture(&room, root.path())?;
+    write_fixture_script(&root.path().join("devin"), FAKE_DEVIN)?;
+    let route = || {
+        cli(&room, root.path())
+            .args(["route", "Format files"])
+            .output()
+    };
+    let picked = route()?;
+    assert!(
+        picked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&picked.stderr)
+    );
+    let stdout = String::from_utf8(picked.stdout)?;
+    assert!(stdout.starts_with("devin: junior task"), "{stdout}");
+
+    // Logged out (and the cached answer gone): not eligible.
+    fs::write(root.path().join("logged-out"), "")?;
+    fs::remove_file(root.path().join("cache/roomia/devin-status.json"))?;
     let refused = route()?;
     assert!(!refused.status.success());
     assert!(

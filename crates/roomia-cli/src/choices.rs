@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use roomia_core::{
     adapter::{Config, Effort},
-    adapters::{codex, cursor, opencode::DEFAULT_FREE_MODEL},
+    adapters::{codex, cursor, devin, opencode::DEFAULT_FREE_MODEL},
     route::Settings,
 };
 
@@ -24,6 +24,15 @@ impl<'a> Choices<'a> {
             // `agent --list-models`, cached for a day; no effort levels. Unit tests never run
             // the real CLI.
             Agent::Cursor if !cfg!(test) => cursor::models(&Config::default().home).map(|ids| {
+                ids.into_iter()
+                    .map(|slug| codex::Model {
+                        slug,
+                        supported_reasoning_levels: Vec::new(),
+                    })
+                    .collect()
+            }),
+            // `devin models`, cached for a day; family slugs, aliases and UIDs, no effort.
+            Agent::Devin if !cfg!(test) => devin::models(&Config::default().home).map(|ids| {
                 ids.into_iter()
                     .map(|slug| codex::Model {
                         slug,
@@ -89,8 +98,8 @@ impl<'a> Choices<'a> {
 
     pub fn efforts(&self, model: Option<&str>, max: Effort) -> Vec<Effort> {
         let model = model.map(|model| self.model_base(model));
-        // Cursor (v1) picks a model id only; it has no effort setting.
-        if self.adapter == Agent::Cursor
+        // Cursor and Devin (v1) pick a model id only; neither has an effort setting.
+        if matches!(self.adapter, Agent::Cursor | Agent::Devin)
             || (self.adapter == Agent::Copilot && matches!(model, None | Some("auto")))
             || (self.adapter == Agent::Opencode && matches!(model, None | Some(DEFAULT_FREE_MODEL)))
         {

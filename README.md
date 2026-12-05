@@ -4,7 +4,7 @@ Your subscriptions, working together.
 
 roomia lets the AI coding CLIs you already pay for work on your project at the same time. You talk to one
 leader, say Claude Code. It hands jobs to the other agents you have (Codex, Gemini through agy, Copilot,
-Cursor, OpenCode's free models, a local llama.cpp model), several at once, each in its own copy of the project. The
+Cursor, Cursor, Devin, OpenCode's free models, a local llama.cpp model), several at once, each in its own copy of the project. The
 results come back to the leader, which checks them and tells you what happened. It is for people who have
 more than one of these tools and are tired of using them one at a time.
 
@@ -45,8 +45,8 @@ may spend.
   `roomia statusline` shows running jobs in Claude Code's status line.
 - Visible limits. Codex and Claude read quota from their logs and rate-limit events. agy shows its weekly quota
   remaining and estimates it between readings. Copilot reads its premium credits, or keeps a ledger when it
-  cannot. OpenCode tracks free-tier cooldowns and estimates usage from local stats. Cursor shows no balance,
-  so its quota stays unknown and it ranks last on a tie. `roomia quota` shows one
+  cannot. OpenCode tracks free-tier cooldowns and estimates usage from local stats. Cursor and Devin show no
+  balance, so their quota stays unknown and they rank last on a tie. `roomia quota` shows one
   reading per account; `roomia cost` prints tokens per call, job or agent. Per-window limits are being built:
   for each account you set an `ask` level, where roomia asks you before spending more, and a `cap` it never
   crosses. A call that would pass the cap is refused or stopped.
@@ -62,7 +62,7 @@ may spend.
   the next eligible agent.
 
 roomia does not call model APIs and never handles your credentials. It drives the official CLIs (`claude`,
-`codex`, `agy`, `opencode`, `copilot`, Cursor's `agent`, a local llama.cpp model) the way you would from a terminal, with your own
+`codex`, `agy`, `opencode`, `copilot`, Cursor's `agent`, `devin`, a local llama.cpp model) the way you would from a terminal, with your own
 login.
 
 ## Try it

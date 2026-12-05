@@ -364,7 +364,7 @@ impl Assignment {
 pub(crate) fn default_role(agent: &str) -> &'static str {
     match agent {
         "codex" | "claude" | "agy" => "senior",
-        "opencode" | "copilot" | "cursor" => "junior",
+        "opencode" | "copilot" | "cursor" | "devin" => "junior",
         _ => "intern",
     }
 }
