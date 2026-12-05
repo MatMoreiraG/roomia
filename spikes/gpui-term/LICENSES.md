@@ -3,7 +3,7 @@
 roomia is GPL-3.0-only. Checked with cargo-deny 0.22 and `deny.toml`:
 
 ```
-cargo deny --manifest-path spikes/gpui-term/Cargo.toml --config deny.toml check licenses
+cargo deny --manifest-path spikes/gpui-term/Cargo.toml --config spikes/gpui-term/deny.toml check licenses
 ```
 
 Result: every dependency passes the allow list. The one error is the spike crate itself, which has no
