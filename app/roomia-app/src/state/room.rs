@@ -7,6 +7,7 @@ use std::{
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use roomia_core::{
+    instances::Agent,
     jobs::Status,
     leaders::LastSession,
     quota::{Limit, Reading, Window},
@@ -143,12 +144,37 @@ pub enum QuotaLevel {
 const QUOTA_ASK_HEADROOM: f32 = 5.0;
 
 impl QuotaRow {
+    fn from_accounts(
+        accounts: &[AccountQuota],
+        now: &DateTime<impl TimeZone<Offset: Display>>,
+    ) -> Vec<Self> {
+        let mut rows: Vec<_> = accounts
+            .iter()
+            .filter_map(|account| Self::from_account(account, now))
+            .collect();
+        rows.sort_by_key(|row| !row.status.has_reading());
+        rows
+    }
+
     fn from_account(
         account: &AccountQuota,
         now: &DateTime<impl TimeZone<Offset: Display>>,
-    ) -> Self {
+    ) -> Option<Self> {
         let quota = &account.quota;
-        let status = if let Some(error) = &quota.error {
+        if account.account == "local"
+            || quota.agent == "local"
+            || account.adapter == Agent::Local
+            || (quota.windows.is_empty() && quota.error.is_none())
+        {
+            return None;
+        }
+        let has_reading = quota
+            .windows
+            .iter()
+            .any(|window| window.used != Reading::Unknown);
+        let status = if let Some(error) = &quota.error
+            && !has_reading
+        {
             let first_line = error.lines().map(str::trim).find(|line| !line.is_empty());
             QuotaStatus::Error(first_line.unwrap_or("Quota unavailable").to_owned())
         } else {
@@ -162,10 +188,16 @@ impl QuotaRow {
                     .collect(),
             )
         };
-        Self {
+        Some(Self {
             account: account.account.clone(),
             status,
-        }
+        })
+    }
+}
+
+impl QuotaStatus {
+    fn has_reading(&self) -> bool {
+        matches!(self, Self::Windows(windows) if windows.iter().any(|window| window.used_percent.is_some()))
     }
 }
 
@@ -260,12 +292,7 @@ impl RoomDetails {
             .iter()
             .map(|issue| (issue.account.clone(), issue.error.clone()))
             .collect();
-        let local_now = now.with_timezone(&Local);
-        details.quotas = view
-            .quotas
-            .iter()
-            .map(|account| QuotaRow::from_account(account, &local_now))
-            .collect();
+        details.quotas = QuotaRow::from_accounts(&view.quotas, &now.with_timezone(&Local));
         details
     }
 
@@ -621,6 +648,7 @@ mod tests {
         });
         AccountQuota::with_names(
             roomia_core::instances::AccountQuota {
+                adapter: Agent::Copilot,
                 quota: Quota {
                     agent: "copilot".into(),
                     windows: vec![month],
@@ -636,7 +664,7 @@ mod tests {
 
     #[test]
     fn account_quota_uses_the_mapped_name_and_keeps_monthly_credits() {
-        let row = QuotaRow::from_account(&monthly_account(), &Utc::now());
+        let row = QuotaRow::from_account(&monthly_account(), &Utc::now()).unwrap();
         assert_eq!(row.account, "work");
         let QuotaStatus::Windows(windows) = row.status else {
             panic!("expected the monthly window");
@@ -646,15 +674,115 @@ mod tests {
         assert_eq!(windows[0].credits.as_deref(), Some("17.0/50 credits"));
     }
 
+    fn account_quota(
+        account: &str,
+        adapter: Agent,
+        used: &[Reading],
+        error: Option<&str>,
+    ) -> AccountQuota {
+        AccountQuota::with_names(
+            roomia_core::instances::AccountQuota {
+                adapter,
+                quota: Quota {
+                    agent: account.into(),
+                    windows: used.iter().copied().map(quota_window).collect(),
+                    limits: Limits::default(),
+                    plan: None,
+                    error: error.map(str::to_owned),
+                },
+                agents: vec![account.into()],
+            },
+            &Names::from_pairs([]),
+        )
+    }
+
     #[test]
-    fn account_quota_error_replaces_windows_with_the_first_line() {
-        let mut account = monthly_account();
-        account.quota.error = Some("\n  Quota cache unavailable\nMore details".into());
-        let row = QuotaRow::from_account(&account, &Utc::now());
-        assert_eq!(row.account, "work");
-        assert_eq!(
-            row.status,
-            QuotaStatus::Error("Quota cache unavailable".into())
+    fn hides_local_accounts_by_name_and_program_and_drops_empty_rows_without_errors() {
+        let now = Utc::now();
+        for account in [
+            account_quota("local", Agent::Codex, &[Reading::Exact(30.0)], None),
+            account_quota(
+                "private",
+                Agent::Local,
+                &[Reading::Unknown],
+                Some("Could not read quota"),
+            ),
+            account_quota("empty", Agent::Codex, &[], None),
+        ] {
+            assert!(QuotaRow::from_account(&account, &now).is_none());
+        }
+        let mut renamed = account_quota("local", Agent::Codex, &[Reading::Exact(30.0)], None);
+        renamed.account = "work".into();
+        assert!(QuotaRow::from_account(&renamed, &now).is_none());
+    }
+
+    #[test]
+    fn puts_readable_accounts_first_and_preserves_order_within_each_group() {
+        let accounts = [
+            account_quota(
+                "unknown",
+                Agent::Claude,
+                &[Reading::Unknown, Reading::Unknown],
+                None,
+            ),
+            account_quota(
+                "zeta",
+                Agent::Claude,
+                &[Reading::Unknown, Reading::Exact(20.0)],
+                None,
+            ),
+            account_quota(
+                "error",
+                Agent::Codex,
+                &[Reading::Unknown],
+                Some("Unavailable"),
+            ),
+            account_quota(
+                "alpha",
+                Agent::Agy,
+                &[Reading::Limited],
+                Some("Quota exhausted"),
+            ),
+            account_quota("empty-error", Agent::Codex, &[], Some("Unavailable")),
+            account_quota("empty", Agent::Codex, &[], None),
+        ];
+        let rows = QuotaRow::from_accounts(&accounts, &Utc::now());
+        let names: Vec<_> = rows.iter().map(|row| row.account.as_str()).collect();
+        assert_eq!(names, ["zeta", "alpha", "unknown", "error", "empty-error"]);
+    }
+
+    #[test]
+    fn account_quota_without_readable_windows_shows_the_first_error_line() {
+        for used in [&[][..], &[Reading::Unknown][..]] {
+            let account = account_quota(
+                "work",
+                Agent::Copilot,
+                used,
+                Some("\n  Quota cache unavailable\nMore details"),
+            );
+            let row = QuotaRow::from_account(&account, &Utc::now()).unwrap();
+            assert_eq!(
+                row.status,
+                QuotaStatus::Error("Quota cache unavailable".into())
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_limited_windows_take_priority_over_an_error() {
+        let account = account_quota(
+            "agy",
+            Agent::Agy,
+            &[Reading::Limited, Reading::Unknown],
+            Some("Quota exhausted"),
         );
+        let row = QuotaRow::from_account(&account, &Utc::now()).unwrap();
+        let QuotaStatus::Windows(windows) = row.status else {
+            panic!("expected Gemini's quota windows");
+        };
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].used_percent, Some(100.0));
+        assert_eq!(windows[0].label, "limited");
+        assert_eq!(windows[0].level, QuotaLevel::AtCap);
     }
 }

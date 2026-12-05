@@ -171,7 +171,7 @@ impl RoomiaApp {
             .child(rows)
             .children(footer)
             .child(
-                self.quota_card()
+                self.quota_card(cx)
                     .flex_initial()
                     .h(px(s.quota_card_height))
                     .min_h(px(s.quota_card_min_height.min(s.quota_card_height)))

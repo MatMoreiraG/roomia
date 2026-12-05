@@ -21,7 +21,7 @@ use crate::{
     view::Mode,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
     Codex,
     Claude,
@@ -600,6 +600,7 @@ pub fn quota_instances_or_skip(
 }
 
 pub struct AccountQuota {
+    pub adapter: Agent,
     pub quota: Quota,
     pub agents: Vec<String>,
 }
@@ -671,6 +672,7 @@ fn group_quotas(
         let key = instance.quota_key();
         let index = *indexes.entry(key).or_insert_with(|| {
             groups.push(AccountQuota {
+                adapter: instance.adapter(),
                 quota: read_quota(instance),
                 agents: Vec::new(),
             });

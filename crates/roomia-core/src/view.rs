@@ -139,6 +139,8 @@ pub struct ProfileView {
 pub struct AccountQuota {
     pub account: String,
     pub agents: Vec<String>,
+    #[serde(skip)]
+    pub adapter: crate::instances::Agent,
     #[serde(serialize_with = "json::quota_ser")]
     pub quota: Quota,
 }
@@ -152,6 +154,7 @@ impl AccountQuota {
                 .iter()
                 .map(|id| names.show(id).to_owned())
                 .collect(),
+            adapter: group.adapter,
             quota: group.quota,
         }
     }
