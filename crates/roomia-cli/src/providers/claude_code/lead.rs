@@ -1,9 +1,9 @@
-//! `roomia lead` for Claude Code: the MCP server by `--mcp-config`, the job notice channel when
-//! the CLI supports it, and the user's global instructions for a config dir other than the default.
+//! `roomia lead` for Claude Code: the MCP server by `--mcp-config`, or, with job notices, by the
+//! local-scope entry `job_channel::prepare` registered, and the user's global instructions for a
+//! config dir other than the default.
 
-use std::{env, ffi::OsStr, fs, path::Path, process::Command, time::Duration};
+use std::{env, fs, path::Path, process::Command};
 
-use roomia_core::adapter::capture;
 use serde_json::json;
 
 use crate::lead::{Lead, McpServer};
@@ -11,30 +11,26 @@ use crate::lead::{Lead, McpServer};
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
 const MCP_TOOL_TIMEOUT_MS: &str = "660000";
 
+/// `job_notifications` means roomia's local-scope entry is registered with the channel flag.
 pub(crate) fn configure(
     cmd: &mut Command,
     server: &McpServer,
     lead: &Lead,
     home: &Path,
+    extra: &[String],
     job_notifications: bool,
 ) {
     if env::var_os("MCP_TOOL_TIMEOUT").is_none() {
         cmd.env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS);
     }
-    let mut servers = json!({"mcpServers": {"roomia": {
-        "type": "stdio", "command": server.exe, "args": server.args,
-    }}});
-    if job_notifications && channel_supported(cmd.get_program()) {
-        let roomia = &mut servers["mcpServers"]["roomia"];
-        roomia["args"]
-            .as_array_mut()
-            .expect("MCP arguments")
-            .push(json!(super::job_channel::FLAG));
-        roomia["env"] = server.env.clone();
-        // This variadic option needs a following flag to delimit its server list.
-        cmd.args(["--dangerously-load-development-channels", "server:roomia"]);
+    // Claude Code does not find a channel server given by `--mcp-config`, and passing one there
+    // as well would make two `roomia` servers, so the registered entry is the only one.
+    if !job_notifications {
+        let servers = json!({"mcpServers": {"roomia": {
+            "type": "stdio", "command": server.exe, "args": server.args,
+        }}});
+        cmd.arg("--mcp-config").arg(servers.to_string());
     }
-    cmd.arg("--mcp-config").arg(servers.to_string());
     // A config dir other than the default does not load `~/.claude/CLAUDE.md`.
     if lead.dir.is_some()
         && let Ok(text) = fs::read_to_string(home.join(".claude/CLAUDE.md"))
@@ -42,28 +38,19 @@ pub(crate) fn configure(
     {
         cmd.arg("--append-system-prompt").arg(text);
     }
-}
-
-fn channel_supported(program: &OsStr) -> bool {
-    // The research preview flags are deliberately hidden from Claude Code's help.
-    let mut probe = Command::new(program);
-    probe.arg("--version");
-    let Ok(output) = capture(probe, Duration::from_secs(3)) else {
-        return false;
-    };
-    output.status.success()
-        && String::from_utf8_lossy(&output.stdout)
-            .split_whitespace()
-            .next()
-            .and_then(|version| {
-                let mut parts = version.split('.');
-                Some((
-                    parts.next()?.parse::<u32>().ok()?,
-                    parts.next()?.parse::<u32>().ok()?,
-                    parts.next()?.parse::<u32>().ok()?,
-                ))
-            })
-            .is_some_and(|version| version >= (2, 1, 80))
+    if !job_notifications {
+        cmd.args(extra);
+        return;
+    }
+    // The channel option takes a list of servers up to the next option, so it goes last, or
+    // before a `--` that ends the options, where it cannot take the user's prompt.
+    let end = extra
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(extra.len());
+    cmd.args(&extra[..end]);
+    cmd.args(["--dangerously-load-development-channels", "server:roomia"]);
+    cmd.args(&extra[end..]);
 }
 
 #[cfg(test)]

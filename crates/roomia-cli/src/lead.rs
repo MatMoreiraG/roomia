@@ -101,16 +101,8 @@ pub(crate) struct McpServer {
     pub env: Value,
 }
 
-/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server, or the
-/// setup to do first when the CLI takes MCP servers only from a file.
-pub fn command(
-    lead: &Lead,
-    room: &Path,
-    exe: &Path,
-    home: &Path,
-    extra: &[String],
-    job_notifications: bool,
-) -> Result<Launch> {
+/// The CLI for `lead` with its config directory and environment, before any arguments.
+fn base_command(lead: &Lead) -> Command {
     let service = lead.service.as_str();
     let program = env::var(format!("ROOMIA_ACCOUNT_CLI_{}", service.to_uppercase()))
         .unwrap_or_else(|_| service.to_owned());
@@ -133,21 +125,45 @@ pub fn command(
         cmd.env(key, value);
     }
     cmd.env(LEADER_VAR, &lead.name);
+    cmd
+}
+
+fn mcp_server(lead: &Lead, room: &Path, exe: &Path) -> McpServer {
     let room_text = room.display().to_string();
-    let server = McpServer {
+    McpServer {
         exe: exe.display().to_string(),
         args: json!(["--room", room_text, "mcp"]),
         room: room_text,
         env: json!({LEADER_VAR: lead.name}),
-    };
+    }
+}
+
+/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server, or the
+/// setup to do first when the CLI takes MCP servers only from a file. For Claude Code,
+/// `job_notifications` means `job_channel::prepare` registered roomia's channel entry.
+pub fn command(
+    lead: &Lead,
+    room: &Path,
+    exe: &Path,
+    home: &Path,
+    extra: &[String],
+    job_notifications: bool,
+) -> Result<Launch> {
+    let service = lead.service.as_str();
+    let mut cmd = base_command(lead);
+    let server = mcp_server(lead, room, exe);
     match service {
-        "claude" => providers::claude_code::lead::configure(
-            &mut cmd,
-            &server,
-            lead,
-            home,
-            job_notifications,
-        ),
+        "claude" => {
+            providers::claude_code::lead::configure(
+                &mut cmd,
+                &server,
+                lead,
+                home,
+                extra,
+                job_notifications,
+            );
+            return Ok(Launch::Run(cmd));
+        }
         "codex" => providers::codex::lead::configure(&mut cmd, &server, lead),
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
@@ -178,17 +194,18 @@ pub fn run(room: &Path, name: &str, extra: &[String], no_job_notifications: bool
     let room = room
         .canonicalize()
         .with_context(|| format!("no room at {}", room.display()))?;
+    let exe = env::current_exe()?;
+    let wanted =
+        !no_job_notifications && statusline::Config::load(Some(&home), &room).on_finish_channel;
+    // Claude Code finds a channel server only in its own MCP config, so the entry is set up (or a
+    // leftover one removed) before the launch; `false` falls back to a launch without notices.
     let job_notifications = lead.service == "claude"
-        && !no_job_notifications
-        && statusline::Config::load(Some(&home), &room).on_finish_channel;
-    match command(
-        &lead,
-        &room,
-        &env::current_exe()?,
-        &home,
-        extra,
-        job_notifications,
-    )? {
+        && providers::claude_code::job_channel::prepare(
+            &base_command(&lead),
+            &mcp_server(&lead, &room, &exe),
+            wanted,
+        );
+    match command(&lead, &room, &exe, &home, extra, job_notifications)? {
         Launch::Run(cmd) => {
             let error = roomia_core::platform::exec(cmd);
             bail!("could not start {}: {error}", lead.service)

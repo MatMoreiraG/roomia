@@ -107,67 +107,258 @@ fn run(command: &mut Command) -> Result<std::process::Output> {
     Ok(output)
 }
 
-#[test]
-fn claude_lead_enables_the_roomia_channel_and_keeps_older_clis_working() -> Result<()> {
-    let fixture = Fixture::new()?;
-    fixture.fake("claude")?;
-    let executable = fixture.home().join("claude");
-    let script = fs::read_to_string(&executable)?;
-    fs::write(
-        &executable,
-        script.replacen(
-            "#!/bin/sh\n",
-            r#"#!/bin/sh
+/// The fake `claude` answers `--version` and keeps one local-scope `roomia` entry per config dir
+/// for `claude mcp get`, `add-json` and `remove`, logging each `mcp` call with its folder and
+/// config dir to `claude.mcp`.
+const FAKE_CLAUDE: &str = r##"#!/bin/sh
 if [ "$1" = --version ]; then
     printf '%s (Claude Code)\n' "$FAKE_CLAUDE_VERSION"
     exit 0
 fi
-"#,
-            1,
-        ),
-    )?;
-    let mut enabled = fixture.lead("claude", &["an initial prompt"]);
-    enabled.env("FAKE_CLAUDE_VERSION", "2.1.80");
-    run(&mut enabled)?;
-    let args = fixture.args("claude");
+if [ "$1" = mcp ]; then
+    PATH=/usr/bin:/bin
+    printf '%s|%s|%s\n' "$PWD" "${CLAUDE_CONFIG_DIR-}" "$*" >> "$HOME/claude.mcp"
+    entry="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/local-roomia"
+    case "$2" in
+    get)
+        if [ -f "$entry" ]; then
+            printf 'roomia:\n  Scope: Local config (private to you in this project)\n'
+            printf '  Status: ok\n  Type: stdio\n  Command: %s\n  Args: %s\n' \
+                "$(sed 's/.*"command":"\([^"]*\)".*/\1/' "$entry")" \
+                "$(sed 's/.*"args":\[\([^]]*\)\].*/\1/' "$entry" | tr -d '"' | tr , ' ')"
+            printf '\nTo remove this server, run: claude mcp remove "roomia" -s local\n'
+            exit 0
+        fi
+        echo 'No MCP server found with name: roomia' >&2
+        exit 1 ;;
+    remove)
+        rm "$entry" || exit 1
+        exit 0 ;;
+    add-json)
+        if [ "$FAKE_MCP_FAIL" = add ]; then
+            echo 'could not write the config' >&2
+            exit 1
+        fi
+        if [ -f "$entry" ]; then
+            echo 'MCP server roomia already exists in local config' >&2
+            exit 1
+        fi
+        printf '%s\n' "$6" > "$entry"
+        exit 0 ;;
+    esac
+    exit 2
+fi
+"##;
+
+struct Claude {
+    fixture: Fixture,
+    /// The folder the leader starts in.
+    work: std::path::PathBuf,
+    /// The leader's config dir.
+    config: std::path::PathBuf,
+}
+
+impl Claude {
+    fn new() -> Result<Self> {
+        let fixture = Fixture::new()?;
+        fixture.fake("claude")?;
+        let executable = fixture.home().join("claude");
+        let script = fs::read_to_string(&executable)?;
+        fs::write(&executable, script.replacen("#!/bin/sh\n", FAKE_CLAUDE, 1))?;
+        let work = fixture.home().join("work");
+        let config = fixture.home().join(".claude-lead");
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(&config)?;
+        Ok(Self {
+            fixture,
+            work,
+            config,
+        })
+    }
+
+    fn lead(&self, version: &str, extra: &[&str]) -> Command {
+        let mut command = self.fixture.lead("claude", extra);
+        command
+            .current_dir(&self.work)
+            .env("ROOMIA_PRIMARY_CLAUDE_DIR", &self.config)
+            .env("FAKE_CLAUDE_VERSION", version);
+        command
+    }
+
+    fn entry_file(&self) -> std::path::PathBuf {
+        self.config.join("local-roomia")
+    }
+
+    fn entry(&self) -> Option<Value> {
+        let text = fs::read_to_string(self.entry_file()).ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    /// `claude mcp` calls since the last one taken.
+    fn mcp_calls(&self) -> Vec<String> {
+        let log = self.fixture.home().join("claude.mcp");
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+        let prefix = format!("{}|{}|", self.work.display(), self.config.display());
+        text.lines()
+            .map(|line| {
+                line.strip_prefix(&prefix)
+                    .unwrap_or_else(|| panic!("not in the leader's folder and config: {line}"))
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    /// The `--mcp-config` launch without notices.
+    fn assert_plain_launch(&self) -> Result<()> {
+        let args = self.fixture.args("claude");
+        assert_eq!(args.len(), 2, "{args:?}");
+        assert_eq!(args[0], "--mcp-config");
+        let servers: Value = serde_json::from_str(&args[1])?;
+        assert_eq!(
+            servers["mcpServers"]["roomia"]["args"],
+            json!(["--room", self.fixture.room_path(), "mcp"])
+        );
+        Ok(())
+    }
+}
+
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn claude_lead_registers_the_channel_server_in_local_scope_and_replaces_a_stale_one() -> Result<()>
+{
+    let claude = Claude::new()?;
+    let output = run(&mut claude.lead("2.1.337", &["an initial prompt"]))?;
+    assert_eq!(stderr(&output), "");
+    // No `--mcp-config`, so there is one `roomia` server: the registered one. The channel option
+    // comes last, where it cannot take the prompt as a server name.
     assert_eq!(
-        &args[..3],
+        claude.fixture.args("claude"),
         [
+            "an initial prompt",
             "--dangerously-load-development-channels",
-            "server:roomia",
-            "--mcp-config"
+            "server:roomia"
         ]
     );
-    let config: Value = serde_json::from_str(&args[3])?;
+    let entry = claude.entry().expect("registered");
+    assert_eq!(entry["type"], "stdio");
+    assert_eq!(entry["command"], env!("CARGO_BIN_EXE_roomia"));
     assert_eq!(
-        config["mcpServers"]["roomia"]["args"],
-        json!(["--room", fixture.room_path(), "mcp", "--claude-channel"])
+        entry["args"],
+        json!([
+            "--room",
+            claude.fixture.room_path(),
+            "mcp",
+            "--claude-channel"
+        ])
     );
-    assert_eq!(args[4], "an initial prompt");
+    assert_eq!(entry["env"]["ROOMIA_LEADER"], "claude");
+    let calls = claude.mcp_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0], "mcp get roomia");
+    assert!(calls[1].starts_with("mcp add-json --scope local roomia {"));
+    // Nothing is written in the folder itself.
+    assert_eq!(fs::read_dir(&claude.work)?.count(), 0);
 
-    let config = fixture.room.path().join("room.toml");
+    // An entry for another room is replaced on the next launch; a `--` keeps its place.
+    let stale = entry
+        .to_string()
+        .replace(&claude.fixture.room_path(), "/elsewhere/room");
+    fs::write(claude.entry_file(), stale)?;
+    run(&mut claude.lead("2.1.337", &["--resume", "--", "-prompt"]))?;
+    assert_eq!(
+        claude.fixture.args("claude"),
+        [
+            "--resume",
+            "--dangerously-load-development-channels",
+            "server:roomia",
+            "--",
+            "-prompt"
+        ]
+    );
+    assert_eq!(claude.entry(), Some(entry));
+    let calls = claude.mcp_calls();
+    assert_eq!(
+        calls[..2],
+        ["mcp get roomia", "mcp remove --scope local roomia"]
+    );
+    assert!(calls[2].starts_with("mcp add-json --scope local roomia {"));
+    Ok(())
+}
+
+#[test]
+fn claude_lead_keeps_a_foreign_roomia_entry_and_falls_back_on_failure() -> Result<()> {
+    let claude = Claude::new()?;
+    let foreign = r#"{"type":"stdio","command":"npx","args":["other-server"]}"#;
+    fs::write(claude.entry_file(), foreign)?;
+    let output = run(&mut claude.lead("2.1.337", &[]))?;
+    assert_eq!(fs::read_to_string(claude.entry_file())?, foreign);
+    claude.assert_plain_launch()?;
+    let message = stderr(&output);
+    assert_eq!(message.trim().lines().count(), 1, "{message}");
+    assert!(
+        message.contains("starting without job notices")
+            && message.contains("not Roomia; it was left as it is"),
+        "{message}"
+    );
+    assert_eq!(claude.mcp_calls(), ["mcp get roomia"]);
+
+    // With notices off the foreign entry is not touched and nothing is said.
+    let output = run(claude.lead("2.1.337", &[]).arg("--no-job-notifications"))?;
+    assert_eq!(stderr(&output), "");
+    assert_eq!(fs::read_to_string(claude.entry_file())?, foreign);
+    claude.assert_plain_launch()?;
+
+    fs::remove_file(claude.entry_file())?;
+    let output = run(claude.lead("2.1.337", &[]).env("FAKE_MCP_FAIL", "add"))?;
+    claude.assert_plain_launch()?;
+    let message = stderr(&output);
+    assert_eq!(message.trim().lines().count(), 1, "{message}");
+    assert!(
+        message.contains("starting without job notices")
+            && message.contains("could not write the config"),
+        "{message}"
+    );
+    assert_eq!(claude.entry(), None);
+    Ok(())
+}
+
+#[test]
+fn claude_lead_without_notices_removes_a_leftover_channel_entry() -> Result<()> {
+    let claude = Claude::new()?;
+    run(&mut claude.lead("2.1.337", &[]))?;
+    let registered = claude.entry().expect("registered");
+    let config = claude.fixture.room.path().join("room.toml");
     for (version, flag, setting) in [
         ("2.1.79", false, true),
         ("unknown", false, true),
         ("2.1.337", true, true),
         ("2.1.337", false, false),
     ] {
+        fs::write(claude.entry_file(), registered.to_string())?;
         fs::write(&config, format!("[on_finish]\nchannel = {setting}\n"))?;
-        let mut command = fixture.lead("claude", &[]);
-        command.env("FAKE_CLAUDE_VERSION", version);
+        let mut command = claude.lead(version, &[]);
         if flag {
             command.arg("--no-job-notifications");
         }
-        run(&mut command)?;
-        let args = fixture.args("claude");
-        assert_eq!(args[0], "--mcp-config");
-        let servers: Value = serde_json::from_str(&args[1])?;
-        assert_eq!(
-            servers["mcpServers"]["roomia"]["args"],
-            json!(["--room", fixture.room_path(), "mcp"])
-        );
-        assert_eq!(args.len(), 2);
+        let output = run(&mut command)?;
+        assert_eq!(stderr(&output), "", "{version} {flag} {setting}");
+        claude.assert_plain_launch()?;
+        assert_eq!(claude.entry(), None, "{version} {flag} {setting}");
+        claude.mcp_calls();
+        // Nothing left: one check, no other change.
+        run(claude.lead(version, &[]).arg("--no-job-notifications"))?;
+        assert_eq!(claude.mcp_calls(), ["mcp get roomia"]);
     }
+
+    // A roomia entry without the channel flag is the user's own and stays.
+    let own = r#"{"type":"stdio","command":"/opt/roomia","args":["--room","/r","mcp"]}"#;
+    fs::write(claude.entry_file(), own)?;
+    run(claude.lead("2.1.337", &[]).arg("--no-job-notifications"))?;
+    assert_eq!(fs::read_to_string(claude.entry_file())?, own);
     Ok(())
 }
 
