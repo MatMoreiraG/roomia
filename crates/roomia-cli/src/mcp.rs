@@ -11,7 +11,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Local, Utc};
+#[cfg(test)]
+use chrono::Local;
+use chrono::{DateTime, Utc};
 use roomia_core::{
     action_cost,
     adapter::Effort,
@@ -26,7 +28,9 @@ use roomia_core::{
     room::Room,
     route::{Settings, Tier},
     statusline::Config as StatuslineConfig,
-    trust, worker,
+    trust,
+    view::json::quota_json,
+    worker,
 };
 use serde_json::{Value, json};
 
@@ -1291,7 +1295,7 @@ fn quotas_json(
     Ok(instances::quotas(room.path(), settings, agents)?
         .into_iter()
         .map(|group| {
-            let mut value = quota_json(group.quota, now);
+            let mut value = quota_json(&group.quota, now);
             // Shown by the names the user chose; calls accept them as well as the ids.
             for key in ["account", "agent"] {
                 if let Some(id) = value[key].as_str() {
@@ -1308,54 +1312,6 @@ fn quotas_json(
             value
         })
         .collect())
-}
-
-fn quota_json(quota: Quota, now: DateTime<Utc>) -> Value {
-    let windows: Vec<_> = quota
-        .windows
-        .iter()
-        .map(|window| {
-            let used = match window.used {
-                Reading::Exact(value) => json!({"kind": "exact", "used_percent": value}),
-                Reading::Range(low, high) => {
-                    json!({"kind": "range", "used_percent_low": low, "used_percent_high": high, "estimate": true})
-                }
-                Reading::Estimate(value) => json!({"kind": "estimate", "used_percent": value, "estimate": true}),
-                Reading::Limited => json!({"kind": "limited", "used_percent": 100.0}),
-                Reading::Unknown => json!({"kind": "unknown"}),
-            };
-            let mut display = quota.display(window, now);
-            let age = window.read_at.map(|time| (now - time).num_seconds().max(0));
-            if let Some(reset) = window.resets_at
-                && !matches!(window.used, Reading::Limited)
-                && window.credits.is_none()
-            {
-                display.push_str(&format!(" · resets {} local", posture::reset_time(reset, now)));
-            }
-            let stale = window.display_stale(now);
-            if stale {
-                display.push_str(" · stale reading");
-            }
-            let mut value = json!({
-                "name": window.name, "used": used, "resets_at": window.resets_at,
-                "resets_at_local": window.resets_at.map(|time| time.with_timezone(&Local)),
-                "resets_in": window.resets_at.map(|time| (time - now).num_seconds().max(0)),
-                "read_at": window.read_at, "display": display, "age_seconds": age, "stale": stale,
-                "note": window.note(&quota.agent, now)
-            });
-            if let Some(credits) = window.credits {
-                value["credits"] = json!({"used": credits.used, "cap": credits.cap});
-            }
-            if let Some(limit) = quota.limits.for_window(window) {
-                value["limit"] = json!(limit);
-                value["share_used_percent"] = json!(limit.share_used(window.used));
-                value["limit_reached"] = limit.reached(window.used).into();
-                value["ask_reached"] = limit.ask_reached(window.used).into();
-            }
-            value
-        })
-        .collect();
-    json!({"account": quota.agent, "agent": quota.agent, "windows": windows, "plan": quota.plan, "error": quota.error})
 }
 
 #[cfg(test)]
@@ -1538,7 +1494,7 @@ mod tests {
             error: None,
         };
         assert_eq!(
-            quota_json(quota, now)["windows"][0]["used"],
+            quota_json(&quota, now)["windows"][0]["used"],
             json!({"kind": "range", "used_percent_low": 80.0, "used_percent_high": 90.0, "estimate": true})
         );
     }
@@ -1560,7 +1516,7 @@ mod tests {
             plan: None,
             error: None,
         };
-        let value = quota_json(quota, now);
+        let value = quota_json(&quota, now);
         let window = &value["windows"][0];
         assert_eq!(window["resets_at"], json!(reset));
         assert_eq!(
@@ -1591,7 +1547,7 @@ mod tests {
             error: None,
         };
         assert!(quota.call_warnings(None, None, now).is_empty());
-        let value = quota_json(quota, now);
+        let value = quota_json(&quota, now);
         let window = &value["windows"][0];
         assert_eq!(window["age_seconds"], 90);
         assert_eq!(window["stale"], true);

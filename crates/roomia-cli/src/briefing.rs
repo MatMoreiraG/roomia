@@ -6,12 +6,13 @@ use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
     action_cost,
-    adapters::local::{Local, LocalStatus},
+    adapters::local::LocalStatus,
     burn, instances,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::{CostEntry, Room},
     route::Settings,
+    view::{self, Mode},
     worker,
 };
 
@@ -204,12 +205,7 @@ pub(crate) fn runtime_status(
     room: &Room,
     agents: &[instances::Instance],
 ) -> (Option<LocalStatus>, Option<worker::Status>) {
-    let local = agents
-        .iter()
-        .any(|agent| agent.adapter().name() == "local" && agent.installed(room))
-        .then(|| Local::default().status(room).ok())
-        .flatten();
-    (local, worker::status(room).ok())
+    view::runtime(room, agents, Mode::Refresh)
 }
 
 /// The posture and the briefing text for the leader of `room`.

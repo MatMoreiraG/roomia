@@ -27,11 +27,13 @@ use crate::{
     estimates::{Estimates, limit},
     lessons::{self, Entry, JobContext},
     merge_queue::{MergeOutcome, MergeState, PendingMerge},
+    names::Names,
     registry,
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
     statusline::medians,
+    view::{JobView, Options},
 };
 
 const RECENT_HANDOFFS: usize = 20;
@@ -120,7 +122,7 @@ pub(crate) struct Job {
     vacated_chairs: BTreeMap<usize, DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     stopping: bool,
-    // Only set on an in-memory projection that found the runner had died.
+    // Only set when an in-memory projection changes the job's status.
     #[serde(skip)]
     stale: bool,
     agent: String,
@@ -259,6 +261,18 @@ impl Job {
 
     fn occupies_chair(&self) -> bool {
         self.status.seated() || self.stopping
+    }
+
+    pub(crate) fn has_seat(&self) -> bool {
+        self.chair.is_some() && self.status.seated()
+    }
+
+    fn unread_since(&self, since: DateTime<Utc>) -> bool {
+        self.background != Some(false)
+            && !self.status.pending()
+            && self.finished.is_some_and(|time| time >= since)
+            && self.seen_at.is_none()
+            && self.dismissed.is_none()
     }
 
     fn registry_event(&self) -> registry::Event<'_> {
@@ -423,15 +437,13 @@ impl JobSummary {
     }
 
     pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
-        if self.status == Status::Waiting {
-            return 0;
-        }
-        // Waiting in the merge queue is not runtime: the clock stops when the agent finished.
-        let end = match (self.status, self.merge_started) {
-            (Status::Merging, Some(merging)) => merging,
-            _ => self.finished.unwrap_or(now),
-        };
-        (end - self.started).num_seconds().max(0)
+        elapsed(
+            self.status,
+            self.started,
+            self.finished,
+            self.merge_started,
+            now,
+        )
     }
 
     /// Status line order: running, then queued (oldest first), then the most recently finished.
@@ -1952,8 +1964,13 @@ impl Jobs {
     }
 
     fn refresh(&self, job: &mut Job) -> Result<()> {
-        if project(job, &self.0, Utc::now()) {
+        self.refresh_at(job, Utc::now())
+    }
+
+    fn refresh_at(&self, job: &mut Job, now: DateTime<Utc>) -> Result<()> {
+        if project(job, &self.0, now) {
             self.save(job)?;
+            job.stale = false;
         }
         Ok(())
     }
@@ -1994,9 +2011,13 @@ impl Jobs {
     }
 
     fn refreshed(&self) -> Result<Vec<Job>> {
+        self.refreshed_with(Utc::now)
+    }
+
+    fn refreshed_with(&self, now: impl Fn() -> DateTime<Utc>) -> Result<Vec<Job>> {
         let mut jobs = self.records()?;
         for job in &mut jobs {
-            self.refresh(job)?;
+            self.refresh_at(job, now())?;
         }
         Ok(jobs)
     }
@@ -2009,15 +2030,54 @@ impl Jobs {
     }
 
     /// Read the visible jobs and unread results without taking the jobs lock or saving.
-    #[allow(dead_code, reason = "read-only projection for the upcoming room view")]
     pub(crate) fn snapshot(&self, now: DateTime<Utc>) -> Result<(Vec<Job>, Vec<Job>)> {
         let mut jobs = self.records()?;
         for job in &mut jobs {
             project(job, &self.0, now);
         }
+        Ok(Self::snapshot_lists(jobs, now))
+    }
+
+    pub(crate) fn refresh_snapshot(&self, now: DateTime<Utc>) -> Result<(Vec<Job>, Vec<Job>)> {
+        let _lock = self.lock()?;
+        Ok(Self::snapshot_lists(self.refreshed_with(|| now)?, now))
+    }
+
+    fn snapshot_lists(jobs: Vec<Job>, now: DateTime<Utc>) -> (Vec<Job>, Vec<Job>) {
         // An unread job can outlive its chair assignment.
         let unread = Self::unread_jobs(&jobs, now).into_iter().cloned().collect();
-        Ok((Self::visible(jobs), unread))
+        (Self::visible(jobs), unread)
+    }
+
+    pub(crate) fn view_job(&self, job: Job, names: &Names, options: &Options) -> JobView {
+        let progress = if job.status == Status::Running && options.progress_bytes > 0 {
+            self.path(&job.id, "log")
+                .ok()
+                .and_then(|path| progress_tail(&path, options.progress_bytes as u64))
+        } else {
+            None
+        };
+        JobView {
+            label: job.label(),
+            task: Self::task_summary(&job),
+            unread: job.unread_since(options.now - chrono::TimeDelta::days(1)),
+            id: job.id,
+            chair: job.chair,
+            agent: job.agent,
+            account: job.account.map(|id| names.show(&id).to_owned()),
+            model: job.model,
+            effort: job.effort,
+            role: job.role,
+            status: job.status,
+            waiting_on: job.waiting_on,
+            started: job.started,
+            finished: job.finished,
+            merge_started: job.merge_started,
+            estimate_minutes: job.estimate,
+            handoff: job.handoff,
+            stale: job.stale,
+            progress,
+        }
     }
 
     fn listed(&self) -> Result<Vec<Job>> {
@@ -2120,16 +2180,7 @@ impl Jobs {
 
     fn unread_jobs(jobs: &[Job], now: DateTime<Utc>) -> Vec<&Job> {
         let since = now - chrono::TimeDelta::days(1);
-        let mut unread: Vec<_> = jobs
-            .iter()
-            .filter(|job| {
-                job.background != Some(false)
-                    && !job.status.pending()
-                    && job.finished.is_some_and(|time| time >= since)
-                    && job.seen_at.is_none()
-                    && job.dismissed.is_none()
-            })
-            .collect();
+        let mut unread: Vec<_> = jobs.iter().filter(|job| job.unread_since(since)).collect();
         unread.sort_unstable_by_key(|job| (std::cmp::Reverse(job.finished), &job.id));
         unread
     }
@@ -2728,6 +2779,24 @@ impl Jobs {
     }
 }
 
+pub(crate) fn elapsed(
+    status: Status,
+    started: DateTime<Utc>,
+    finished: Option<DateTime<Utc>>,
+    merge_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> i64 {
+    if status == Status::Waiting {
+        return 0;
+    }
+    // Waiting in the merge queue does not count toward runtime.
+    let end = match (status, merge_started) {
+        (Status::Merging, Some(merging)) => merging,
+        _ => finished.unwrap_or(now),
+    };
+    (end - started).num_seconds().max(0)
+}
+
 fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     let mut changed = false;
     if job.status == Status::Handoff
@@ -2735,6 +2804,7 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     {
         job.status = Status::Done;
         job.finished = Some(finished);
+        job.stale = true;
         changed = true;
     }
     if (job.occupies_chair() || job.status == Status::Queued)
@@ -2991,7 +3061,6 @@ fn progress(path: &Path, completed_reply: Option<&Path>, limit: usize) -> Result
 }
 
 /// The last nonempty line of provider progress in the trailing bytes of a job log.
-#[allow(dead_code, reason = "bounded log reader for the upcoming room view")]
 pub(crate) fn progress_tail(path: &Path, max_bytes: u64) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -3387,7 +3456,7 @@ mod tests {
             (Status::Waiting, false, false, Status::Failed, true),
             (Status::Queued, false, false, Status::Failed, true),
             (Status::Failed, true, false, Status::Failed, false),
-            (Status::Handoff, false, true, Status::Done, false),
+            (Status::Handoff, false, true, Status::Done, true),
             (Status::Handoff, false, false, Status::Handoff, false),
             (Status::Merging, false, false, Status::Merging, false),
         ] {
@@ -3422,7 +3491,7 @@ mod tests {
                 assert_eq!(projected.status, expected);
                 assert_eq!(projected.stale, stale);
                 assert!(!projected.stopping);
-                if stale {
+                if stale && !reply {
                     assert_eq!(projected.finished, Some(now));
                     assert!(projected.waiting_on.is_none());
                     assert_eq!(
@@ -3441,7 +3510,7 @@ mod tests {
             let persisted = jobs.read(&job.id)?;
             assert_eq!(persisted.status, expected);
             assert!(!persisted.stale);
-            if stale {
+            if stale && !reply {
                 let finished = persisted.finished.context("missing stale finish time")?;
                 assert!((before_reconcile..=Utc::now()).contains(&finished));
                 // Each path uses its own clock reading for the same transition.
