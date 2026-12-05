@@ -9,9 +9,9 @@ use chrono::TimeDelta;
 use super::*;
 
 #[test]
-fn room_status_matches_legacy_json() {
+fn room_status_matches_legacy_snapshots() {
     crate::with_test_home(
-        "mcp::status_tests::room_status_matches_legacy_json",
+        "mcp::status_tests::room_status_matches_legacy_snapshots",
         |home| {
             compare_status(home).unwrap();
         },
@@ -100,22 +100,36 @@ fn compare_status(home: &Path) -> Result<()> {
         records.push((path, serde_json::to_vec(&record)?));
     }
 
-    for fixture in [&empty, &room] {
-        for compact in [false, true] {
-            let reset = || -> Result<()> {
-                if fixture.path() == room.path() {
-                    for (path, record) in &records {
-                        fs::write(path, record)?;
-                    }
+    let snapshots: Value = serde_json::from_str(
+        &include_str!("../../tests/fixtures/room-status.json")
+            .replace("$FIXTURE", home.to_str().unwrap()),
+    )?;
+    for (name, fixture) in [("empty", &empty), ("room", &room)] {
+        for (mode, compact) in [("full", false), ("compact", true)] {
+            if name == "room" {
+                for (path, record) in &records {
+                    fs::write(path, record)?;
                 }
-                Ok(())
-            };
-            reset()?;
-            let legacy = legacy_room_status(fixture, compact, 1)?;
-            reset()?;
-            let current = room_status(fixture, compact, 1)?;
-            assert_eq!(legacy, current, "compact = {compact}");
+            }
+            let expected = [
+                &snapshots["shared"],
+                &snapshots[name]["shared"],
+                &snapshots[name][mode],
+            ]
+            .into_iter()
+            .flat_map(|object| object.as_object().unwrap().clone())
+            .collect();
+            assert_eq!(
+                room_status(fixture, compact, 1)?,
+                Value::Object(expected),
+                "{name} {mode}"
+            );
         }
+    }
+    assert!(room.path().join("profile-custom.toml").is_file());
+    for (id, status) in [("dead", "failed"), ("handoff", "done")] {
+        let job: Value = serde_json::from_slice(&fs::read(jobs.join(format!("{id}.json")))?)?;
+        assert_eq!(job["status"], status);
     }
     Ok(())
 }

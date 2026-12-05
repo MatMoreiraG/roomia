@@ -38,6 +38,7 @@ pub enum Mode {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Options {
     pub mode: Mode,
+    /// Time for read-only job projection and quota readings. Refresh records live job events.
     pub now: DateTime<Utc>,
     /// Maximum number of bytes to read from each running job's log. Zero skips progress.
     pub progress_bytes: usize,
@@ -123,6 +124,20 @@ pub struct AccountQuota {
     pub quota: Quota,
 }
 
+impl AccountQuota {
+    pub fn with_names(group: instances::AccountQuota, names: &Names) -> Self {
+        Self {
+            account: names.show(&group.quota.agent).to_owned(),
+            agents: group
+                .agents
+                .iter()
+                .map(|id| names.show(id).to_owned())
+                .collect(),
+            quota: group.quota,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LeaderView {
     pub account: String,
@@ -167,7 +182,7 @@ impl RoomView {
         let records = Jobs::new(room);
         let (jobs, unread) = match mode {
             Mode::ReadOnly => records.snapshot(now)?,
-            Mode::Refresh => records.refresh_snapshot(now)?,
+            Mode::Refresh => records.refresh_snapshot()?,
         };
         let (local, worker) = runtime(room, &agents, mode);
         let sessions = room.sessions()?;
@@ -177,15 +192,7 @@ impl RoomView {
         let names = Names::load();
         let quotas = instances::quotas_at(path, &settings, &quota_agents, mode, now)
             .into_iter()
-            .map(|group| AccountQuota {
-                account: names.show(&group.quota.agent).to_owned(),
-                agents: group
-                    .agents
-                    .iter()
-                    .map(|id| names.show(id).to_owned())
-                    .collect(),
-                quota: group.quota,
-            })
+            .map(|group| AccountQuota::with_names(group, &names))
             .collect();
 
         let home = env::var_os("HOME").map(PathBuf::from);
@@ -466,7 +473,8 @@ mod tests {
         options.progress_bytes = 0;
         let refreshed = RoomView::build(&room, &options)?;
         assert_eq!(read_dead()?["status"], "failed");
-        assert_eq!(read_dead()?["finished"], json!(now));
+        let finished: DateTime<Utc> = serde_json::from_value(read_dead()?["finished"].clone())?;
+        assert!((now..=Utc::now()).contains(&finished));
         assert!(room.path().join(custom::FILE).is_file());
         assert!(
             refreshed

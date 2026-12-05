@@ -2011,13 +2011,9 @@ impl Jobs {
     }
 
     fn refreshed(&self) -> Result<Vec<Job>> {
-        self.refreshed_with(Utc::now)
-    }
-
-    fn refreshed_with(&self, now: impl Fn() -> DateTime<Utc>) -> Result<Vec<Job>> {
         let mut jobs = self.records()?;
         for job in &mut jobs {
-            self.refresh_at(job, now())?;
+            self.refresh_at(job, Utc::now())?;
         }
         Ok(jobs)
     }
@@ -2038,9 +2034,11 @@ impl Jobs {
         Ok(Self::snapshot_lists(jobs, now))
     }
 
-    pub(crate) fn refresh_snapshot(&self, now: DateTime<Utc>) -> Result<(Vec<Job>, Vec<Job>)> {
+    pub(crate) fn refresh_snapshot(&self) -> Result<(Vec<Job>, Vec<Job>)> {
         let _lock = self.lock()?;
-        Ok(Self::snapshot_lists(self.refreshed_with(|| now)?, now))
+        // Live reconciliation stamps each finish as it is found, as the job overview does.
+        // A shared timestamp would tie simultaneous stale jobs and change result order.
+        Ok(Self::snapshot_lists(self.refreshed()?, Utc::now()))
     }
 
     fn snapshot_lists(jobs: Vec<Job>, now: DateTime<Utc>) -> (Vec<Job>, Vec<Job>) {
@@ -3532,6 +3530,26 @@ mod tests {
                 serde_json::to_value(Jobs::unread_jobs(&records, Utc::now()))?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_snapshot_orders_stale_finishes_by_detection_time() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs(temp.path().join("jobs"));
+        let config = Config::default();
+        fs::create_dir(&jobs.0)?;
+        for (id, chair) in [("first", 1), ("second", 2)] {
+            let mut job = Job::running(id.into(), "codex", &config, "task", u32::MAX);
+            job.chair = Some(chair);
+            job.background = Some(true);
+            fs::write(jobs.path(id, "json")?, serde_json::to_vec(&job)?)?;
+        }
+        let (visible, unread) = jobs.refresh_snapshot()?;
+        assert_eq!(visible.len(), 2);
+        assert!(visible[0].finished > visible[1].finished);
+        assert_eq!(visible[0].id, unread[0].id);
+        assert_eq!(visible[1].id, unread[1].id);
         Ok(())
     }
 

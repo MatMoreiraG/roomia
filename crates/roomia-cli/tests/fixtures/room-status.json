@@ -1,0 +1,659 @@
+{
+  "shared": {
+    "chairs": 4,
+    "ignored_settings": ["backlog.verify"],
+    "local": null,
+    "trusted": false,
+    "worker": {
+      "queued": 0,
+      "running": false
+    }
+  },
+  "empty": {
+    "shared": {
+      "agents": [
+        {
+          "adapter": "codex",
+          "agent": "codex",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        },
+        {
+          "adapter": "claude",
+          "agent": "claude",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        },
+        {
+          "adapter": "agy",
+          "agent": "agy",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        },
+        {
+          "adapter": "opencode",
+          "agent": "opencode",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "copilot",
+          "agent": "copilot",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "cursor",
+          "agent": "cursor",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "devin",
+          "agent": "devin",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "local",
+          "agent": "local",
+          "allowed_roles": ["intern"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "intern",
+          "locked": false,
+          "max_role": "intern",
+          "role": "intern"
+        }
+      ],
+      "installed_agents": ["codex"],
+      "jobs": [],
+      "merge_queue": {
+        "length": 0,
+        "parked": [],
+        "testing": null
+      },
+      "profile": null,
+      "quotas": [
+        {
+          "account": "primary",
+          "agent": "primary",
+          "agents": ["primary"],
+          "error": "No rate-limit event found",
+          "plan": null,
+          "windows": []
+        },
+        {
+          "account": "claude",
+          "agent": "claude",
+          "agents": ["claude"],
+          "error": "No Claude rate-limit windows found",
+          "plan": null,
+          "windows": []
+        },
+        {
+          "account": "agy",
+          "agent": "agy",
+          "agents": ["agy"],
+          "error": "No current agy quota reading",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Weekly",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "opencode",
+          "agent": "opencode",
+          "agents": ["opencode"],
+          "error": "No learned OpenCode free allowance",
+          "plan": "free",
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Free",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "copilot",
+          "agent": "copilot",
+          "agents": ["copilot"],
+          "error": "Month counter unverified: fixture reading",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Month",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "cursor",
+          "agent": "cursor",
+          "agents": ["cursor"],
+          "error": "Cursor shows no balance; quota unknown",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Usage",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "devin",
+          "agent": "devin",
+          "agents": ["devin"],
+          "error": "Devin shows no balance; quota unknown",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Usage",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "local",
+          "agent": "local",
+          "agents": ["local"],
+          "error": null,
+          "plan": "local",
+          "windows": []
+        }
+      ],
+      "sessions": {},
+      "trust_notice": "untrusted: ask the user to run `roomia trust $FIXTURE/empty`",
+      "workspace": "$FIXTURE/empty"
+    },
+    "full": {
+      "board": "",
+      "minutes": ""
+    },
+    "compact": {
+      "board_path": "$FIXTURE/empty/board.md",
+      "minutes_path": "$FIXTURE/empty/minutes.md",
+      "unread_jobs": []
+    }
+  },
+  "room": {
+    "shared": {
+      "agents": [
+        {
+          "adapter": "codex",
+          "agent": "codex",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        },
+        {
+          "adapter": "claude",
+          "agent": "claude",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        },
+        {
+          "adapter": "agy",
+          "agent": "agy",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        },
+        {
+          "adapter": "opencode",
+          "agent": "opencode",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "copilot",
+          "agent": "copilot",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "cursor",
+          "agent": "cursor",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "devin",
+          "agent": "devin",
+          "allowed_roles": ["intern", "junior"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "junior",
+          "locked": false,
+          "max_role": "junior",
+          "role": "junior"
+        },
+        {
+          "adapter": "local",
+          "agent": "local",
+          "allowed_roles": ["intern"],
+          "approval_roles": [],
+          "can": ["edit"],
+          "default_role": "intern",
+          "locked": false,
+          "max_role": "intern",
+          "role": "intern"
+        },
+        {
+          "adapter": "codex",
+          "agent": "review",
+          "allowed_roles": ["intern", "junior", "senior"],
+          "approval_roles": [],
+          "can": ["edit", "commit"],
+          "default_role": "senior",
+          "locked": false,
+          "max_role": "senior",
+          "role": "senior"
+        }
+      ],
+      "installed_agents": ["codex", "review"],
+      "merge_queue": {
+        "length": 0,
+        "parked": [
+          {
+            "id": "parked",
+            "reason": "dirty checkout"
+          }
+        ],
+        "testing": null
+      },
+      "profile": {
+        "changed_by_leader": [],
+        "custom": true,
+        "differs": ["room.chairs", "routing.review.adapter"],
+        "label": "profile fixture (custom)",
+        "leader_may_change": [],
+        "name": "fixture"
+      },
+      "quotas": [
+        {
+          "account": "primary",
+          "agent": "primary",
+          "agents": ["primary", "reviewer"],
+          "error": "No rate-limit event found",
+          "plan": null,
+          "windows": []
+        },
+        {
+          "account": "claude",
+          "agent": "claude",
+          "agents": ["claude"],
+          "error": "No Claude rate-limit windows found",
+          "plan": null,
+          "windows": []
+        },
+        {
+          "account": "agy",
+          "agent": "agy",
+          "agents": ["agy"],
+          "error": "No current agy quota reading",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Weekly",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "opencode",
+          "agent": "opencode",
+          "agents": ["opencode"],
+          "error": "No learned OpenCode free allowance",
+          "plan": "free",
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Free",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "copilot",
+          "agent": "copilot",
+          "agents": ["copilot"],
+          "error": "Month counter unverified: fixture reading",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Month",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "cursor",
+          "agent": "cursor",
+          "agents": ["cursor"],
+          "error": "Cursor shows no balance; quota unknown",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Usage",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "devin",
+          "agent": "devin",
+          "agents": ["devin"],
+          "error": "Devin shows no balance; quota unknown",
+          "plan": null,
+          "windows": [
+            {
+              "age_seconds": null,
+              "display": "—",
+              "name": "Usage",
+              "note": null,
+              "read_at": null,
+              "resets_at": null,
+              "resets_at_local": null,
+              "resets_in": null,
+              "stale": false,
+              "used": {
+                "kind": "unknown"
+              }
+            }
+          ]
+        },
+        {
+          "account": "local",
+          "agent": "local",
+          "agents": ["local"],
+          "error": null,
+          "plan": "local",
+          "windows": []
+        }
+      ],
+      "sessions": {
+        "codex": "session-1"
+      },
+      "trust_notice": "untrusted: ask the user to run `roomia trust $FIXTURE/project-link`",
+      "workspace": "$FIXTURE/project-link"
+    },
+    "full": {
+      "board": "# Status fixture\n",
+      "jobs": [
+        {
+          "agent": "codex",
+          "chair": 2,
+          "id": "merging",
+          "label": "merging",
+          "status": "merging",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": 1,
+          "id": "running",
+          "label": "chair 1",
+          "status": "running",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": null,
+          "id": "queued",
+          "label": "queued",
+          "status": "queued",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": 4,
+          "id": "dead",
+          "label": "chair 4 (failed)",
+          "status": "failed",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": null,
+          "id": "handoff",
+          "label": "done",
+          "status": "done",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": 3,
+          "id": "parked",
+          "label": "chair 3 (blocked)",
+          "status": "blocked",
+          "task": "Do the work",
+          "waiting_on": null
+        }
+      ],
+      "minutes": "## 2020-01-01T13:00:00Z — leader\n\nLatest\n"
+    },
+    "compact": {
+      "board_path": "$FIXTURE/room/board.md",
+      "jobs": [
+        {
+          "agent": "codex",
+          "chair": 2,
+          "id": "merging",
+          "label": "merging",
+          "status": "merging",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": 1,
+          "id": "running",
+          "label": "chair 1",
+          "status": "running",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": null,
+          "id": "queued",
+          "label": "queued",
+          "status": "queued",
+          "task": "Do the work",
+          "waiting_on": null
+        }
+      ],
+      "minutes_path": "$FIXTURE/room/minutes.md",
+      "unread_jobs": [
+        {
+          "agent": "codex",
+          "chair": 4,
+          "id": "dead",
+          "label": "chair 4 (failed)",
+          "status": "failed",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": null,
+          "id": "handoff",
+          "label": "done",
+          "status": "done",
+          "task": "Do the work",
+          "waiting_on": null
+        },
+        {
+          "agent": "codex",
+          "chair": 3,
+          "id": "parked",
+          "label": "chair 3 (blocked)",
+          "status": "blocked",
+          "task": "Do the work",
+          "waiting_on": null
+        }
+      ]
+    }
+  }
+}
