@@ -1120,15 +1120,11 @@ fn call_tool(
 }
 
 pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
+    quota.check_limited()?;
     for window in &quota.windows {
         let used = match window.used {
             Reading::Exact(value) | Reading::Estimate(value) | Reading::Range(value, _) => value,
-            Reading::Limited => bail!(
-                "{} {} quota is {}",
-                quota.agent,
-                window.name,
-                window.label(&quota.agent, Utc::now())
-            ),
+            Reading::Limited => continue,
             Reading::Unknown => continue,
         };
         if matches!(window.name.as_str(), "5 h" | "Weekly") && used >= 95.0 {
