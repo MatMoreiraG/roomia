@@ -1,0 +1,176 @@
+//! App state with no GPUI types: the rooms list, the selection and the selected room's details.
+//! Reads go through `read`, which the views run on background threads.
+
+pub mod read;
+pub mod room;
+pub mod rooms;
+
+use std::path::{Path, PathBuf};
+
+use roomia_core::view::RoomEntry;
+
+use self::{room::RoomDetails, rooms::RoomList};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Details {
+    /// The first read for the selected room has not finished.
+    Loading,
+    Ready(RoomDetails),
+    Failed(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Shell {
+    entries: Option<Result<Vec<RoomEntry>, String>>,
+    pub list: RoomList,
+    pub show_missing: bool,
+    selected: Option<PathBuf>,
+    /// Counts selections, so each one can start its own animation.
+    pub selection: u64,
+    details: Option<Details>,
+}
+
+impl Shell {
+    /// Applies a new registry read. Returns whether anything shown changed.
+    pub fn set_entries(&mut self, entries: Result<Vec<RoomEntry>, String>) -> bool {
+        if self.entries.as_ref() == Some(&entries) {
+            return false;
+        }
+        self.entries = Some(entries);
+        self.rebuild();
+        true
+    }
+
+    pub fn index_error(&self) -> Option<&str> {
+        match &self.entries {
+            Some(Err(error)) => Some(error),
+            _ => None,
+        }
+    }
+
+    /// The first registry read has finished.
+    pub fn index_loaded(&self) -> bool {
+        self.entries.is_some()
+    }
+
+    pub fn toggle_missing(&mut self) {
+        self.show_missing = !self.show_missing;
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let entries = match &self.entries {
+            Some(Ok(entries)) => entries.as_slice(),
+            _ => &[],
+        };
+        self.list = RoomList::build(entries, self.show_missing);
+    }
+
+    pub fn selected(&self) -> Option<&Path> {
+        self.selected.as_deref()
+    }
+
+    /// Selects a room. Returns false when it was already selected.
+    pub fn select(&mut self, path: &Path) -> bool {
+        if self.selected.as_deref() == Some(path) {
+            return false;
+        }
+        self.selected = Some(path.to_owned());
+        self.selection += 1;
+        self.details = Some(Details::Loading);
+        true
+    }
+
+    pub fn details(&self) -> Option<&Details> {
+        self.details.as_ref()
+    }
+
+    /// Applies a room read. A read for a room that is no longer selected is dropped. Returns
+    /// whether anything shown changed.
+    pub fn set_details(&mut self, path: &Path, details: Result<RoomDetails, String>) -> bool {
+        if self.selected.as_deref() != Some(path) {
+            return false;
+        }
+        let details = match details {
+            Ok(details) => Details::Ready(details),
+            Err(error) => Details::Failed(error),
+        };
+        if self.details.as_ref() == Some(&details) {
+            return false;
+        }
+        self.details = Some(details);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{room::Leader, *};
+
+    fn entry(room: &str, exists: bool, live: usize) -> RoomEntry {
+        RoomEntry {
+            room: room.into(),
+            exists,
+            project: exists.then(|| room.trim_start_matches('/').to_owned()),
+            last_event: None,
+            live_jobs: live,
+            chairs_busy: 0,
+        }
+    }
+
+    fn details(room: &str) -> RoomDetails {
+        RoomDetails::new(
+            room.into(),
+            "n".into(),
+            room.into(),
+            false,
+            None,
+            Leader::None,
+            0,
+            &[],
+            chrono::Utc::now(),
+        )
+    }
+
+    #[test]
+    fn reports_changes_only_and_keeps_the_selection_across_reads() {
+        let mut shell = Shell::default();
+        assert!(!shell.index_loaded());
+        assert!(shell.set_entries(Ok(vec![entry("/a", true, 0), entry("/gone", false, 0)])));
+        assert!(!shell.set_entries(Ok(vec![entry("/a", true, 0), entry("/gone", false, 0)])));
+        assert_eq!(shell.list.rows.len(), 1);
+        assert_eq!(shell.list.missing, 1);
+
+        assert!(shell.select(Path::new("/a")));
+        assert!(!shell.select(Path::new("/a")));
+        assert_eq!(shell.selection, 1);
+        assert_eq!(shell.details(), Some(&Details::Loading));
+
+        assert!(shell.set_entries(Ok(vec![entry("/a", true, 2)])));
+        assert_eq!(shell.selected(), Some(Path::new("/a")));
+        assert!(shell.list.rows[0].running);
+
+        shell.toggle_missing();
+        assert!(shell.show_missing);
+        assert!(shell.set_entries(Err("registry unreadable".into())));
+        assert_eq!(shell.index_error(), Some("registry unreadable"));
+        assert!(shell.list.rows.is_empty());
+    }
+
+    #[test]
+    fn drops_reads_for_a_room_that_is_no_longer_selected() {
+        let mut shell = Shell::default();
+        shell.select(Path::new("/a"));
+        shell.select(Path::new("/b"));
+        assert_eq!(shell.selection, 2);
+        assert!(!shell.set_details(Path::new("/a"), Ok(details("/a"))));
+        assert_eq!(shell.details(), Some(&Details::Loading));
+        assert!(shell.set_details(Path::new("/b"), Ok(details("/b"))));
+        assert!(!shell.set_details(Path::new("/b"), Ok(details("/b"))));
+        assert!(shell.set_details(Path::new("/b"), Err("folder is gone".into())));
+        assert_eq!(
+            shell.details(),
+            Some(&Details::Failed("folder is gone".into()))
+        );
+    }
+}

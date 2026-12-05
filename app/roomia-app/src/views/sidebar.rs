@@ -1,0 +1,326 @@
+//! The retractable sidebar: the rooms list from the registry.
+
+use std::{ops::Range, time::Duration};
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
+    ParentElement, SharedString, Styled, Window, div, ease_in_out, prelude::*, px, uniform_list,
+};
+
+use super::{
+    RoomiaApp,
+    widgets::{Icon, hsla, tip},
+};
+
+impl RoomiaApp {
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let width = s.sidebar_width;
+
+        let head = div()
+            .h(px(s.bar_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .pl(px(s.pad + s.tiny))
+            .pr(px(s.pad_small))
+            .child(
+                div()
+                    .size(px(s.icon + s.tiny))
+                    .rounded(px(theme.radii.logo))
+                    .bg(hsla(c.accent))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(s.status_dot))
+                            .rounded(px(theme.radii.logo * 0.4))
+                            .bg(hsla(c.accent_3)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("roomia"),
+            )
+            .child(
+                self.icon_button("close-sidebar", Icon::Side, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            );
+
+        let list = &self.shell.list;
+        let summary: SharedString = if self.shell.index_loaded() {
+            list.summary().into()
+        } else {
+            "reading...".into()
+        };
+        let label = div()
+            .flex()
+            .justify_between()
+            .px(px(s.pad + s.small))
+            .pt(px(s.pad_small + s.tiny))
+            .pb(px(s.small))
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.faint))
+            .child("Rooms")
+            .child(summary);
+
+        let count = list.rows.len();
+        let rows: AnyElement = if let Some(error) = self.shell.index_error() {
+            div()
+                .flex_1()
+                .px(px(s.pad + s.small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.bad))
+                .child(error.to_owned())
+                .into_any_element()
+        } else if self.shell.index_loaded() && count == 0 {
+            div()
+                .flex_1()
+                .px(px(s.pad + s.small))
+                .text_size(px(s.text_label))
+                .text_color(hsla(c.faint))
+                .child("No rooms yet. Rooms appear here once they have run a job.")
+                .into_any_element()
+        } else {
+            uniform_list(
+                "rooms",
+                count,
+                cx.processor(|this, range: Range<usize>, _window: &mut Window, cx| {
+                    this.room_rows(range, cx)
+                }),
+            )
+            .track_scroll(&self.list_scroll)
+            .flex_1()
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .into_any_element()
+        };
+
+        let missing = list.missing;
+        let footer = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .px(px(s.pad + s.small))
+            .py(px(s.pad_small))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.faint))
+            .when(missing > 0, |el| {
+                let (text, action) = if self.shell.show_missing {
+                    (
+                        format!("{missing} rooms with missing folders shown."),
+                        "Hide",
+                    )
+                } else {
+                    (
+                        format!("{missing} rooms with missing folders hidden."),
+                        "Show",
+                    )
+                };
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x(px(s.small))
+                        .child(text)
+                        .child(
+                            div()
+                                .id("toggle-missing")
+                                .cursor_pointer()
+                                .text_color(hsla(c.accent_2))
+                                .hover(|style| style.text_color(hsla(c.text)))
+                                .child(action)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.shell.toggle_missing();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.index_took, |el, took| {
+                el.child(
+                    div()
+                        .font(self.fonts.mono.clone())
+                        .child(format!("registry read in {} ms", took.as_millis())),
+                )
+            })
+            .child(
+                div()
+                    .pt(px(s.small))
+                    .child("Memory (the room's vault graph) comes in a later step."),
+            );
+
+        let inner = div()
+            .w(px(width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(label)
+            .child(rows)
+            .child(footer);
+
+        let open = self.sidebar_open;
+        let shell = div()
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .bg(hsla(theme.backdrop(c.sidebar)))
+            .border_color(hsla(c.line))
+            .child(inner);
+        if self.sidebar_moves == 0 {
+            return shell
+                .w(px(if open { width } else { 0. }))
+                .when(open, |el| el.border_r_1())
+                .into_any_element();
+        }
+        shell
+            .with_animation(
+                ElementId::NamedInteger("sidebar".into(), self.sidebar_moves),
+                Animation::new(Duration::from_millis(theme.motion.sidebar_ms))
+                    .with_easing(ease_in_out),
+                move |el, t| {
+                    let shown = if open { t } else { 1. - t };
+                    el.w(px(width * shown))
+                        .when(shown > 0., |el| el.border_r_1())
+                },
+            )
+            .into_any_element()
+    }
+
+    fn room_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let selected = self.shell.selected().map(ToOwned::to_owned);
+        let selection = self.shell.selection;
+        range
+            .filter_map(|ix| self.shell.list.rows.get(ix).cloned().map(|row| (ix, row)))
+            .map(|(ix, row)| {
+                let is_selected = selected.as_deref() == Some(row.path.as_path());
+                let text = if row.running { c.text } else { c.faint };
+                let title: SharedString = row.path.display().to_string().into();
+                let path = row.path.clone();
+                let dot = div()
+                    .size(px(s.status_dot))
+                    .rounded_full()
+                    .flex_none()
+                    .when(row.running, |el| {
+                        el.bg(hsla(c.good)).shadow(vec![
+                            gpui::BoxShadow::new(
+                                px(0.),
+                                px(0.),
+                                hsla(c.good.alpha(theme.opacity.dot_glow)),
+                            )
+                            .blur_radius(px(s.status_dot)),
+                        ])
+                    })
+                    .when(!row.running, |el| el.border_1().border_color(hsla(c.faint)));
+                let name = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(s.icon_gap))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .when(row.running, |el| el.font_weight(FontWeight::SEMIBOLD))
+                            .when(!row.running, |el| el.opacity(theme.opacity.stopped))
+                            .child(row.name.clone()),
+                    )
+                    .when_some(row.hint.clone(), |el, hint| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child(hint),
+                        )
+                    });
+                let count = if row.running {
+                    Some(format!("{} working", row.working))
+                } else if !row.exists {
+                    Some("missing".to_owned())
+                } else {
+                    None
+                };
+                let mark_height = s.row_height * 0.43;
+                let element = div()
+                    .id(ElementId::NamedInteger("room".into(), ix as u64))
+                    .relative()
+                    .h(px(s.row_height))
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .pl(px(s.pad))
+                    .pr(px(s.pad_small))
+                    .rounded(px(theme.radii.row))
+                    .cursor_pointer()
+                    .text_color(hsla(text))
+                    .when(!row.exists, |el| el.opacity(theme.opacity.missing))
+                    .when(!is_selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .tooltip(tip(title, theme.clone(), self.fonts.mono.clone()))
+                    .child(dot)
+                    .child(name)
+                    .when_some(count, |el, count| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .font(self.fonts.mono.clone())
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child(count),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(path.clone(), cx)));
+                if !is_selected {
+                    return element.into_any_element();
+                }
+                // The selected row: raised background and the accent marker grow in.
+                let raised = c.raised;
+                let accent = c.accent_2;
+                let top = (s.row_height - mark_height) / 2.;
+                element
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(s.marker))
+                            .top(px(top))
+                            .w(px(s.marker))
+                            .h(px(mark_height))
+                            .rounded(px(s.tiny))
+                            .bg(hsla(accent))
+                            .with_animation(
+                                ElementId::NamedInteger("mark".into(), selection),
+                                Animation::new(Duration::from_millis(theme.motion.select_ms))
+                                    .with_easing(ease_in_out),
+                                move |el, t| {
+                                    el.h(px(mark_height * t))
+                                        .top(px(top + mark_height * (1. - t) / 2.))
+                                },
+                            ),
+                    )
+                    .with_animation(
+                        ElementId::NamedInteger("selected".into(), selection),
+                        Animation::new(Duration::from_millis(theme.motion.select_ms))
+                            .with_easing(ease_in_out),
+                        move |el, t| el.bg(hsla(raised.alpha(raised.a * t))),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+}

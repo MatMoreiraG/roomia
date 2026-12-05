@@ -1,0 +1,169 @@
+//! The app's reads of roomia state. Each one is a plain blocking function: the views run them on
+//! background threads, never on the UI thread. They use core's read-only paths only, so they never
+//! write to a room or the registry and never start processes.
+
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use chrono::Utc;
+use roomia_core::{
+    room::Room,
+    view::{Mode, Options, RoomEntry, RoomView, RoomsIndex},
+};
+
+use super::room::RoomDetails;
+
+/// Bytes read from the end of each running job's log for its last progress line.
+const PROGRESS_BYTES: usize = 2048;
+
+/// Every registry entry, with the time the read took.
+pub fn rooms() -> (Result<Vec<RoomEntry>, String>, Duration) {
+    let start = Instant::now();
+    let rooms = RoomsIndex::read()
+        .map(|index| index.rooms)
+        .map_err(|error| format!("could not read the rooms registry: {error:#}"));
+    (rooms, start.elapsed())
+}
+
+/// One room's details from a read-only `RoomView`.
+pub fn room(path: &Path) -> Result<RoomDetails, String> {
+    if !path.exists() {
+        return Err(format!(
+            "The room folder {} no longer exists.",
+            path.display()
+        ));
+    }
+    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    let now = Utc::now();
+    let options = Options {
+        mode: Mode::ReadOnly,
+        now,
+        progress_bytes: PROGRESS_BYTES,
+    };
+    let view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
+    Ok(RoomDetails::from_view(&view, now))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, path::PathBuf, time::SystemTime};
+
+    use super::*;
+
+    /// Every file and folder under `root` with its size, modification time and bytes.
+    fn tree(root: &Path) -> BTreeMap<PathBuf, (u64, SystemTime, Vec<u8>)> {
+        let mut found = BTreeMap::new();
+        let mut stack = vec![root.to_owned()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                let bytes = if meta.is_file() {
+                    fs::read(&path).unwrap()
+                } else {
+                    stack.push(path.clone());
+                    Vec::new()
+                };
+                found.insert(path, (meta.len(), meta.modified().unwrap(), bytes));
+            }
+        }
+        found
+    }
+
+    /// Reruns one test of this binary with a private home, config, state and cache, so it reads no
+    /// user files and its environment changes do not reach other tests.
+    fn isolated(test: &str, dir: &Path) -> bool {
+        if std::env::var_os("ROOMIA_APP_ISOLATED").is_some() {
+            return false;
+        }
+        let home = dir.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env("ROOMIA_APP_ISOLATED", "1")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("PATH", dir.join("bin"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[test]
+    fn reading_a_room_leaves_its_folder_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::read::tests::reading_a_room_leaves_its_folder_untouched",
+            dir.path(),
+        ) {
+            return;
+        }
+        let room = dir.path().join("project/.roomia");
+        let jobs = room.join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(room.join("sessions.json"), "{}").unwrap();
+        let workspace = dir.path().join("project");
+        fs::write(
+            room.join("room.toml"),
+            format!(
+                "workspace = {workspace:?}\n[room]\nchairs = 2\n[posture]\nleader = \"codex\"\n"
+            ),
+        )
+        .unwrap();
+        // A job record whose runner is gone: a refreshing read would mark it failed.
+        fs::write(
+            jobs.join("j1.json"),
+            r#"{"id":"j1","status":"running","chair":1,"agent":"codex","task":"Fix it",
+                "started":"2026-12-01T10:00:00Z","pid":4294967295}"#,
+        )
+        .unwrap();
+        // The private home holds the registry and caches; it must stay as it is too.
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let before = (tree(dir.path()), tree(&home));
+
+        let details = room_details_or_panic(&room);
+        assert_eq!(details.name, "project");
+        assert_eq!(details.chairs_total, 2);
+        assert_eq!(
+            details.leader,
+            super::super::room::Leader::Configured {
+                account: "codex".into(),
+                program: "codex".into()
+            }
+        );
+        // The read projects the dead runner's job as failed, so it is not unfinished, while its
+        // file still says running (the tree comparison below).
+        assert!(details.jobs.is_empty());
+        assert_eq!(details.chairs_busy, 0);
+        let (entries, _) = rooms();
+        assert!(entries.is_ok());
+        assert_eq!((tree(dir.path()), tree(&home)), before);
+    }
+
+    fn room_details_or_panic(path: &Path) -> RoomDetails {
+        match room(path) {
+            Ok(details) => details,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_folder_is_reported_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone/.roomia");
+        let error = room(&gone).unwrap_err();
+        assert!(error.contains("no longer exists"), "{error}");
+        assert!(!dir.path().join("gone").exists());
+    }
+}

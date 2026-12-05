@@ -1,0 +1,19 @@
+[package]
+name = "roomia-app"
+version = "0.1.0"
+description = "The roomia desktop app: rooms sidebar and the selected room's view"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+roomia-core.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

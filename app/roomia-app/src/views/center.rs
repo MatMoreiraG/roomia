@@ -1,0 +1,634 @@
+//! The Leader tab: the dotted canvas with the operations cards around the leader region. The
+//! region holds the selected room's pane. Its leader terminal is the next step; until then the
+//! pane shows the room's real state next to a placeholder that says so.
+
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
+    IntoElement, ParentElement, SharedString, Styled, Window, canvas, div, ease_in_out, fill,
+    point, prelude::*, px, size,
+};
+
+use super::{
+    RoomiaApp,
+    widgets::{Icon, card, card_head, hsla, icon, later_card, note, pill, tint_dot},
+};
+use crate::{
+    state::{
+        Details,
+        room::{Chair, JobLine, JobState, Leader, RoomDetails, clock},
+    },
+    theme::{Color, Theme},
+};
+
+impl RoomiaApp {
+    pub(super) fn leader_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let dot = hsla(theme.colors.canvas_dot);
+        let (step, dot_size) = (s.canvas_step, s.canvas_dot);
+        let grid = canvas(
+            |_, _, _| (),
+            move |bounds, _, window: &mut Window, _| {
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let mut y = step * 0.5;
+                while y < h {
+                    let mut x = step * 0.5;
+                    while x < w {
+                        window.paint_quad(
+                            fill(
+                                gpui::Bounds {
+                                    origin: bounds.origin + point(px(x), px(y)),
+                                    size: size(px(dot_size), px(dot_size)),
+                                },
+                                dot,
+                            )
+                            .corner_radii(px(dot_size * 0.5)),
+                        );
+                        x += step;
+                    }
+                    y += step;
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+
+        let zone = |left: Div, right: Div, right_grow: f32| {
+            div()
+                .h(px(s.zone_height))
+                .flex_none()
+                .flex()
+                .gap(px(s.gap))
+                .child(left)
+                .child(right.flex_grow(right_grow))
+        };
+        let top = zone(
+            later_card(
+                &theme,
+                "Merge queue",
+                "The merge queue card comes with the operations cards.",
+            ),
+            later_card(
+                &theme,
+                "Board",
+                "The board's Now section comes with the operations cards.",
+            ),
+            1.,
+        );
+        let bottom = div()
+            .h(px(s.zone_height))
+            .flex_none()
+            .flex()
+            .gap(px(s.gap))
+            .child(self.chairs_card().flex_grow(1.7))
+            .child(later_card(
+                &theme,
+                "Quota",
+                "Quota bars with ask and cap marks come with the operations cards.",
+            ));
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(s.gap))
+            .pt(px(s.gap))
+            .px(px(s.gap + s.tiny))
+            .pb(px(s.gap + s.tiny))
+            .bg(hsla(theme.backdrop(theme.colors.base)))
+            .child(grid)
+            .child(top)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .p(px(s.pad_small + s.tiny))
+                    .rounded(px(theme.radii.region))
+                    .border_1()
+                    .border_color(hsla(theme.colors.line_soft))
+                    .bg(hsla(theme.colors.region))
+                    .child(self.pane(cx)),
+            )
+            .child(bottom)
+    }
+
+    fn pane_tint(&self) -> Color {
+        match self.shell.details() {
+            Some(Details::Ready(RoomDetails {
+                leader: Leader::Configured { program, .. },
+                ..
+            })) => self.theme.tint(program),
+            _ => self.theme.colors.neutral,
+        }
+    }
+
+    fn selected_running(&self) -> bool {
+        self.shell
+            .selected()
+            .and_then(|path| self.shell.list.position(path))
+            .is_some_and(|ix| self.shell.list.rows[ix].running)
+    }
+
+    fn pane(&self, _cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let Some(selected) = self.shell.selected() else {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(s.icon_gap))
+                .rounded(px(theme.radii.pane))
+                .border_1()
+                .border_color(hsla(c.line))
+                .text_color(hsla(c.faint))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla(c.muted))
+                        .child("No room selected"),
+                )
+                .child("Click a room in the sidebar to see it here.")
+                .into_any_element();
+        };
+        let tint = self.pane_tint();
+        let running = self.selected_running();
+        let row_name = self
+            .shell
+            .list
+            .position(selected)
+            .map(|ix| self.shell.list.rows[ix].name.clone());
+        let details = self.shell.details();
+        let ready = match details {
+            Some(Details::Ready(details)) => Some(details),
+            _ => None,
+        };
+        let name = ready
+            .map(|details| details.name.clone())
+            .or(row_name)
+            .unwrap_or_else(|| selected.display().to_string());
+        let leader: SharedString = match ready.map(|details| &details.leader) {
+            Some(Leader::Configured { account, .. }) => account.clone().into(),
+            Some(Leader::None) => "no leader set".into(),
+            Some(Leader::Problem(_)) => "leader setting unreadable".into(),
+            None => "".into(),
+        };
+        let folder = ready
+            .map(|details| self.short(&details.workspace))
+            .unwrap_or_else(|| self.short(selected));
+
+        let style = &theme.card;
+        let head = div()
+            .h(px(s.pane_head_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.icon_gap))
+            .pl(px(s.pad))
+            .pr(px(s.pad_small))
+            .bg(hsla(tint.alpha(style.pane_head)))
+            .border_b_1()
+            .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
+            .text_size(px(s.text_small))
+            .child(tint_dot(&theme, tint, running))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(s.text_label))
+                    .child(name),
+            )
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(c.muted))
+                    .child(leader),
+            )
+            .when(!running, |el| {
+                el.child(
+                    div()
+                        .px(px(s.icon_gap))
+                        .rounded(px(theme.radii.button))
+                        .border_1()
+                        .border_color(hsla(c.line))
+                        .text_color(hsla(c.faint))
+                        .child("no live jobs"),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.icon_gap))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(hsla(c.faint))
+                    .child(icon(Icon::Folder, s.icon_small, c.faint))
+                    .child(folder),
+            );
+
+        let body: AnyElement = match details {
+            None | Some(Details::Loading) => note(&theme, "Reading the room...")
+                .px(px(s.pad))
+                .into_any_element(),
+            Some(Details::Failed(error)) => div()
+                .p(px(s.pad))
+                .text_size(px(s.text_label))
+                .text_color(hsla(c.bad))
+                .child(error.clone())
+                .into_any_element(),
+            Some(Details::Ready(details)) => self.room_body(details).into_any_element(),
+        };
+        let body = div().flex_1().min_h_0().flex().child(body).with_animation(
+            ElementId::NamedInteger("pane".into(), self.shell.selection),
+            Animation::new(Duration::from_millis(theme.motion.select_ms)).with_easing(ease_in_out),
+            |el, t| el.opacity(t),
+        );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .rounded(px(theme.radii.pane))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(tint.alpha(style.pane_border)))
+            .bg(hsla(c.card_base))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.pane_glow)))
+                    .blur_radius(px(style.pane_glow_blur)),
+                BoxShadow::new(px(0.), px(style.pane_shadow_offset), hsla(c.shadow))
+                    .blur_radius(px(style.pane_shadow_blur)),
+            ])
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(gpui::relative(style.pane_wash_middle))
+                            .bg(gpui::linear_gradient(
+                                180.,
+                                gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[0])), 0.),
+                                gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 1.),
+                            )),
+                    )
+                    .child(div().flex_1().bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[1])), 0.),
+                        gpui::linear_color_stop(hsla(tint.alpha(style.pane_wash[2])), 1.),
+                    ))),
+            )
+            .child(head.relative())
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Left: the leader terminal's place. Right: the room's facts and its unfinished jobs.
+    fn room_body(&self, details: &RoomDetails) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let placeholder = div()
+            .flex_1()
+            .min_w_0()
+            .m(px(s.pad))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(s.icon_gap))
+            .rounded(px(theme.radii.card))
+            .border_1()
+            .border_color(hsla(c.line))
+            .text_color(hsla(c.faint))
+            .text_size(px(s.text_label))
+            .child(
+                div()
+                    .text_size(px(s.text_title))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child("Leader terminal"),
+            )
+            .child("Comes in the next step: the room's leader will run here.");
+
+        let leader = match &details.leader {
+            Leader::Configured { account, program } => {
+                format!("{account} ({program}), from the room settings")
+            }
+            Leader::None => "none set in the room settings".to_owned(),
+            Leader::Problem(problem) => format!("unreadable: {problem}"),
+        };
+        let facts = [
+            ("Workspace", self.short(&details.workspace)),
+            ("Room folder", self.short(&details.room)),
+            ("Leader", leader),
+            (
+                "Profile",
+                details.profile.clone().unwrap_or_else(|| "none".to_owned()),
+            ),
+            (
+                "Trusted",
+                if details.trusted { "yes" } else { "no" }.to_owned(),
+            ),
+            (
+                "Chairs",
+                format!("{} of {} busy", details.chairs_busy, details.chairs_total),
+            ),
+        ];
+        let label_width = s.sidebar_width * 0.36;
+        let facts = div()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .children(facts.into_iter().map(|(label, value)| {
+                div()
+                    .flex()
+                    .gap(px(s.pad_small))
+                    .text_size(px(s.text_label))
+                    .child(
+                        div()
+                            .w(px(label_width))
+                            .flex_none()
+                            .text_color(hsla(c.faint))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(value),
+                    )
+            }));
+
+        let jobs_title = if details.jobs.is_empty() {
+            "No unfinished jobs.".to_owned()
+        } else {
+            format!("Unfinished jobs ({})", details.jobs.len())
+        };
+        let jobs = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .pt(px(s.pad))
+                    .pb(px(s.small))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(jobs_title),
+            )
+            .children(
+                details
+                    .jobs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, job)| self.job_row(i, job)),
+            );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .child(placeholder)
+            .child(
+                div()
+                    .id("room-facts")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .py(px(s.pad))
+                    .pr(px(s.pad + s.tiny))
+                    .child(facts)
+                    .child(jobs),
+            )
+    }
+
+    fn job_row(&self, index: usize, job: &JobLine) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let (fg, bg) = state_colors(theme, job.state);
+        div()
+            .h(px(s.row_height - s.tiny))
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .text_size(px(s.text_label))
+            .when(index > 0, |el| {
+                el.border_t_1().border_color(hsla(c.line_soft))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(job.id.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(job.task.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(job.agent.clone()),
+            )
+            .child(pill(theme, job.state.label(), fg, bg))
+            .child(
+                div()
+                    .flex_none()
+                    .font(self.fonts.mono.clone())
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(clock(job.elapsed_seconds)),
+            )
+    }
+
+    fn chairs_card(&self) -> Div {
+        let theme = &self.theme;
+        let ready = match self.shell.details() {
+            Some(Details::Ready(details)) => Some(details),
+            _ => None,
+        };
+        let tint = self.pane_tint();
+        let Some(details) = ready else {
+            let text = if self.shell.selected().is_some() {
+                "Reading the room..."
+            } else {
+                "Select a room to see its chairs."
+            };
+            return card(
+                theme,
+                tint,
+                card_head(theme, "Chairs", ""),
+                note(theme, text),
+            );
+        };
+        let meta = format!(
+            "{} · {} chairs · {} working",
+            details.name, details.chairs_total, details.chairs_busy
+        );
+        let body: AnyElement = if details.chairs.is_empty() {
+            note(theme, "This room has no chairs configured.").into_any_element()
+        } else {
+            div()
+                .id("chairs")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_wrap()
+                .gap(px(theme.sizes.icon_gap))
+                .pt(px(theme.sizes.small))
+                .children(details.chairs.iter().map(|chair| self.chair(chair)))
+                .into_any_element()
+        };
+        card(theme, tint, card_head(theme, "Chairs", meta), body)
+    }
+
+    fn chair(&self, chair: &Chair) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let tint = chair
+            .job
+            .as_ref()
+            .map(|job| theme.tint(&job.program))
+            .unwrap_or(c.neutral);
+        let base = div()
+            .relative()
+            .flex_1()
+            .min_w(px(s.chair_min_width))
+            .h(px(s.chair_height))
+            .px(px(s.pad_small))
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.chair))
+            .overflow_hidden()
+            .bg(hsla(tint.alpha(theme.card.head)))
+            .border_1()
+            .border_color(hsla(tint.alpha(theme.card.border * 0.9)))
+            .text_size(px(s.text_label));
+        let Some(job) = &chair.job else {
+            return base.opacity(theme.opacity.free_chair).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.icon_gap))
+                    .child(tint_dot(theme, tint, false))
+                    .child(format!("chair {}", chair.number))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child("free"),
+                    ),
+            );
+        };
+        let (fg, _) = state_colors(theme, job.state);
+        let over = job
+            .estimate_minutes
+            .is_some_and(|minutes| job.elapsed_seconds as f64 > minutes * 60.0);
+        let progress = job
+            .estimate_minutes
+            .filter(|minutes| *minutes > 0.0)
+            .map(|minutes| (job.elapsed_seconds as f64 / (minutes * 60.0)).clamp(0.0, 1.0) as f32);
+        let detail = job
+            .progress
+            .clone()
+            .or_else(|| job.model.clone())
+            .unwrap_or_else(|| job.task.clone());
+        base.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(s.icon_gap))
+                .child(tint_dot(theme, tint, true))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(job.agent.clone()),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .gap(px(s.small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(if over { c.warn } else { fg }))
+                        .child(job.state.label())
+                        .child(
+                            div()
+                                .font(self.fonts.mono.clone())
+                                .child(clock(job.elapsed_seconds)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .pl(px(s.tint_dot + s.icon_gap))
+                .font(self.fonts.mono.clone())
+                .text_size(px(s.text_small - 0.5))
+                .text_color(hsla(c.faint))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(detail),
+        )
+        .when_some(progress, |el, fraction| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .h(px(s.progress))
+                    .w(gpui::relative(fraction))
+                    .bg(hsla(if over { c.warn } else { c.accent_2 })),
+            )
+        })
+    }
+}
+
+/// Text and pill colours of a job state.
+fn state_colors(theme: &Theme, state: JobState) -> (Color, Color) {
+    let c = &theme.colors;
+    match state {
+        JobState::Working => (c.accent_2, c.accent.alpha(theme.opacity.pill)),
+        JobState::Waiting | JobState::Handoff => (c.warn, c.warn.alpha(theme.opacity.pill_soft)),
+        JobState::Queued => (c.muted, c.hover),
+        JobState::Merging => (c.accent_3, c.accent.alpha(theme.opacity.pill)),
+    }
+}
