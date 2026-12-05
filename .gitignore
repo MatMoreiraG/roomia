@@ -46,4 +46,4 @@ __pycache__/
 *.pyc
 
 # test fixtures left behind by interrupted runs
-/crates/roomia-cli/.tmp*/
+/crates/*/.tmp*/
