@@ -652,6 +652,31 @@ impl Step<'_> {
 fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
     let policy = RoomPolicy::load(step.room.path())?;
     let worktree = &step.pending.worktree;
+    if let Some(paths) = worktree.fixture_only_change()? {
+        // A job that changed no source but left test fixtures behind would land them as its
+        // only commit, as in 954f75c. Refuse; the leader can delete them and retry.
+        const SHOWN: usize = 5;
+        let more = paths.len().saturating_sub(SHOWN);
+        return Ok(MergeOutcome::new(
+            MergeState::Blocked,
+            format!(
+                "the job only adds files in leftover test fixture folders or ignored paths \
+                 ({}{}) and no source change; nothing landed. Land them by hand from the \
+                 kept worktree if they are wanted",
+                paths
+                    .iter()
+                    .take(SHOWN)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                if more == 0 {
+                    String::new()
+                } else {
+                    format!(" and {more} more")
+                }
+            ),
+        ));
+    }
     let mut retests = 0;
     loop {
         if step.cancel.requested() {
@@ -1346,6 +1371,70 @@ mod tests {
             WaitStatus::Exited(_, code) => Ok(code),
             other => bail!("merge child ended with {other:?}"),
         }
+    }
+
+    /// A job that leaves `files` uncommitted, sealed the way Roomia seals a finished job.
+    fn leaves(fx: &Fixture, id: &str, files: &[&str]) -> Result<PendingMerge> {
+        let worktree = Worktree::create(&fx.room, id)?;
+        for file in files {
+            let path = worktree.path.join(file);
+            fs::create_dir_all(path.parent().expect("file in a folder"))?;
+            fs::write(path, "fixture\n")?;
+        }
+        let head = worktree.seal(id)?;
+        Ok(PendingMerge::new(worktree, head))
+    }
+
+    #[test]
+    fn a_job_that_only_adds_test_fixture_folders_is_refused() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n")?;
+        let before = fx.head()?;
+
+        // What 954f75c landed: folders left by interrupted `tempfile` fixtures, nothing else.
+        let junk = leaves(
+            &fx,
+            "junk",
+            &[
+                "crates/core/.tmp35YutK/workspace/inside.txt",
+                "crates/core/.tmpOOf3Yb/outside",
+            ],
+        )?;
+        let head = junk.head.clone();
+        let outcome = fx.process("junk", junk);
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        let reason = outcome.reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("crates/core/.tmp35YutK/workspace/inside.txt"),
+            "{reason}"
+        );
+        assert!(reason.contains("nothing landed"), "{reason}");
+        assert!(outcome.recovery.is_some());
+        assert_eq!(fx.head()?, before);
+        assert!(!fx.landed(&head)?);
+
+        // Paths the room checkout now ignores count as fixtures too.
+        fs::write(fx.project.join(".gitignore"), "scratch/\n")?;
+        git(&fx.project, &["add", ".gitignore"])?;
+        git(&fx.project, &["commit", "-qm", "ignore scratch"])?;
+        let before = fx.head()?;
+        let ignored = leaves(&fx, "ignored", &["scratch/state", "x/.tmpAbCdEf/y"])?;
+        let outcome = fx.process("ignored", ignored);
+        assert_eq!(outcome.state, MergeState::Blocked, "{outcome:?}");
+        assert_eq!(fx.head()?, before);
+
+        // A source change next to a leftover fixture still lands.
+        let mixed = leaves(&fx, "mixed", &["src.rs", "crates/core/.tmpZz9Yy8/left"])?;
+        let head = mixed.head.clone();
+        let outcome = fx.process("mixed", mixed);
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert!(fx.landed(&head)?);
+
+        // So does a job that adds an ordinary new file.
+        let plain = leaves(&fx, "plain", &["notes/new.md"])?;
+        let outcome = fx.process("plain", plain);
+        assert!(outcome.state.landed(), "{outcome:?}");
+        Ok(())
     }
 
     #[test]

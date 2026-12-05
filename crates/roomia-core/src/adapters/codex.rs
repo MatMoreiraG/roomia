@@ -60,7 +60,7 @@ impl Codex {
             .map_or_else(|| codex_sessions(&self.0.home), |dir| dir.join("sessions"))
     }
 
-    fn headless_cmd(
+    pub(crate) fn headless_cmd(
         &self,
         room: &Room,
         session: &SessionRun,
@@ -70,7 +70,12 @@ impl Codex {
         let mut cmd = command(self.name(), &room.workspace());
         cmd.args(["exec", "--sandbox", "workspace-write"]);
         cmd.arg("--cd").arg(room.workspace());
-        if let Some(dir) = room.notes_dir() {
+        // Codex's own bubblewrap creates protected mount points (`.git`, `.aws`...) in every
+        // writable root. A room the role sandbox mounts read-only, as in an isolated checkout,
+        // makes that fail and no shell command starts (#79). Codex can still read it.
+        if let Some(dir) = room.notes_dir()
+            && role.is_none_or(crate::roles::Resolved::room_writable)
+        {
             cmd.arg("--add-dir").arg(dir);
         }
         cmd.args(["--skip-git-repo-check", "--json"]);

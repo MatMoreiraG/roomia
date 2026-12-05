@@ -385,6 +385,15 @@ pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
 }
 
 impl Resolved {
+    /// Whether the role sandbox mounts a room separate from the workspace writable. Isolated
+    /// checkouts, roles without room writes and roles that do not edit the workspace see it
+    /// read-only, so no agent may be handed the room as a writable root then.
+    pub(crate) fn room_writable(&self) -> bool {
+        self.capabilities.scope() == EditScope::Workspace
+            && self.capabilities.room_writes
+            && self.protection.isolated.is_none()
+    }
+
     pub(crate) fn check_usage(&self, usage: crate::adapter::Usage) -> Result<()> {
         let tokens = weighted_tokens(usage);
         let cap = self.capabilities.token_cap();
