@@ -26,7 +26,7 @@ pub use fonts::{DEFAULT_FAMILY, terminal_font};
 use crate::{
     emulator::Answers,
     grid::{self, View},
-    input::{self, Wheel},
+    input::{self, MouseAction, MouseModifiers, Wheel},
     keys,
     palette::Palette,
     program::{Program, SpawnOptions},
@@ -41,13 +41,14 @@ use alacritty_terminal::{
 use futures::StreamExt;
 use gpui::{
     App, Bounds, ClipboardItem, Context, DispatchPhase, Entity, EventEmitter, FocusHandle,
-    Focusable, Font, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, Render, ScrollEvent, Task, WeakEntity, Window, canvas, div, fill,
-    point, prelude::*, px, rgb, rgba, size,
+    Focusable, Font, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, NavigationDirection, Pixels, Point, Render, ScrollEvent, Task,
+    WeakEntity, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 use row::Row;
 use std::{
     cell::Cell,
+    collections::HashSet,
     io,
     rc::Rc,
     time::{Duration, Instant},
@@ -154,6 +155,9 @@ pub struct TerminalView {
     selecting: bool,
     drag: Point<Pixels>,
     edge: Instant,
+    /// Buttons whose press was sent to the program, and the last reported viewport cell.
+    reported_buttons: HashSet<MouseButton>,
+    reported_cell: Option<(TermMode, usize, usize)>,
     /// Wheel movement not yet worth a whole line.
     wheel: f32,
     bell: Option<Instant>,
@@ -224,6 +228,8 @@ impl TerminalView {
             selecting: false,
             drag: Point::default(),
             edge: now,
+            reported_buttons: HashSet::new(),
+            reported_cell: None,
             wheel: 0.,
             bell: None,
             title: None,
@@ -390,9 +396,31 @@ impl TerminalView {
         (GridPoint::new(line, Column(column)), side)
     }
 
-    fn mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        // Clicks are not reported to the program yet, so a drag selects even when it asked for
-        // the mouse (as the agent CLIs do).
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = *self.session.lock().mode();
+        if !event.modifiers.shift && mode.intersects(TermMode::MOUSE_MODE) {
+            self.focus.focus(window, cx);
+            self.reported_buttons.remove(&event.button);
+            if self.report_mouse(
+                MouseAction::Press(terminal_button(event.button)),
+                mode,
+                event.modifiers,
+                event.position,
+            ) {
+                self.reported_buttons.insert(event.button);
+            }
+            return;
+        }
+        match event.button {
+            MouseButton::Left => self.focus.focus(window, cx),
+            MouseButton::Middle => {
+                self.focus.focus(window, cx);
+                let text = cx.read_from_primary().and_then(|item| item.text());
+                self.paste(text, cx);
+                return;
+            }
+            _ => return,
+        }
         let (point, side) = self.grid_point(event.position);
         let kind = match event.click_count {
             2 => SelectionType::Semantic,
@@ -404,6 +432,49 @@ impl TerminalView {
         self.drag = event.position;
         self.edge = Instant::now();
         cx.notify();
+    }
+
+    fn report_mouse(
+        &mut self,
+        action: MouseAction,
+        mode: TermMode,
+        modifiers: Modifiers,
+        position: Point<Pixels>,
+    ) -> bool {
+        let (column, line, _) = self.viewport_cell(position);
+        let protocol = mode & (TermMode::MOUSE_MODE | TermMode::SGR_MOUSE);
+        let cell = (protocol, column, line);
+        if matches!(action, MouseAction::Move(_)) && self.reported_cell == Some(cell) {
+            return false;
+        }
+        let Some(bytes) =
+            input::mouse_report(action, mode, mouse_modifiers(modifiers), column, line)
+        else {
+            return false;
+        };
+        self.reported_cell = Some(cell);
+        self.session.send(&bytes);
+        true
+    }
+
+    fn mouse_move(&mut self, event: &MouseMoveEvent) {
+        if self.selecting || event.modifiers.shift {
+            return;
+        }
+        // A drag belongs to the program only if it received the press in this pane.
+        if event
+            .pressed_button
+            .is_some_and(|button| !self.reported_buttons.contains(&button))
+        {
+            return;
+        }
+        let mode = *self.session.lock().mode();
+        self.report_mouse(
+            MouseAction::Move(event.pressed_button.map(terminal_button)),
+            mode,
+            event.modifiers,
+            event.position,
+        );
     }
 
     fn drag_to(
@@ -428,11 +499,22 @@ impl TerminalView {
         }
     }
 
-    fn mouse_up(&mut self, button: MouseButton, cx: &mut Context<Self>) {
-        if button != MouseButton::Left || !self.selecting {
+    fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.reported_buttons.remove(&event.button) {
+            let mode = *self.session.lock().mode();
+            self.report_mouse(
+                MouseAction::Release(terminal_button(event.button)),
+                mode,
+                event.modifiers,
+                event.position,
+            );
+        }
+        if event.button != MouseButton::Left || !self.selecting {
             return;
         }
         self.selecting = false;
+        self.drag = event.position;
+        self.extend_selection();
         let text = {
             let mut term = self.session.lock();
             if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -441,7 +523,8 @@ impl TerminalView {
             term.selection_to_string()
         };
         if let Some(text) = text {
-            cx.write_to_primary(ClipboardItem::new_string(text));
+            cx.write_to_primary(ClipboardItem::new_string(text.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
         cx.notify();
     }
@@ -475,9 +558,18 @@ impl TerminalView {
             return;
         }
         self.wheel -= lines as f32 * height;
-        let mode = *self.session.lock().mode();
+        let mut mode = *self.session.lock().mode();
+        if event.modifiers.shift && mode.intersects(TermMode::MOUSE_MODE) {
+            mode.remove(TermMode::MOUSE_MODE | TermMode::ALTERNATE_SCROLL);
+        }
         let (column, line, _) = self.viewport_cell(event.position);
-        match input::wheel(lines, mode, column, line) {
+        match input::wheel_with_modifiers(
+            lines,
+            mode,
+            mouse_modifiers(event.modifiers),
+            column,
+            line,
+        ) {
             Wheel::Send(bytes) => self.session.send(&bytes),
             Wheel::Scroll(lines) => {
                 self.session.lock().scroll_display(Scroll::Delta(lines));
@@ -500,7 +592,25 @@ impl TerminalView {
     }
 }
 
-/// Window-wide pointer listeners, so a selection drag keeps working outside the pane.
+fn terminal_button(button: MouseButton) -> input::MouseButton {
+    match button {
+        MouseButton::Left => input::MouseButton::Left,
+        MouseButton::Middle => input::MouseButton::Middle,
+        MouseButton::Right => input::MouseButton::Right,
+        MouseButton::Navigate(NavigationDirection::Back) => input::MouseButton::Back,
+        MouseButton::Navigate(NavigationDirection::Forward) => input::MouseButton::Forward,
+    }
+}
+
+fn mouse_modifiers(modifiers: Modifiers) -> MouseModifiers {
+    MouseModifiers {
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        control: modifiers.control,
+    }
+}
+
+/// Window-wide pointer listeners keep selection drags and button releases working outside the pane.
 fn listen_for_drag(view: &WeakEntity<TerminalView>, window: &mut Window) {
     let moved = view.clone();
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
@@ -512,8 +622,8 @@ fn listen_for_drag(view: &WeakEntity<TerminalView>, window: &mut Window) {
     });
     let released = view.clone();
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-        if phase == DispatchPhase::Bubble {
-            let _ = released.update(cx, |this, cx| this.mouse_up(event.button, cx));
+        if phase == DispatchPhase::Capture {
+            let _ = released.update(cx, |this, cx| this.mouse_up(event, cx));
         }
     });
 }
@@ -614,21 +724,10 @@ impl Render for TerminalView {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
-                    this.mouse_down(event, cx);
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
-                    let text = cx.read_from_primary().and_then(|item| item.text());
-                    this.paste(text, cx);
-                }),
-            )
+            .on_any_mouse_down(cx.listener(|this, event, window, cx| {
+                this.mouse_down(event, window, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, event, _, _| this.mouse_move(event)))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| this.wheel(event, cx)))
             .child(surface)
     }

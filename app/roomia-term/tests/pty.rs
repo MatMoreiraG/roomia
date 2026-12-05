@@ -127,6 +127,13 @@ fn replies_reach_the_program_through_the_pty() {
 }
 
 #[test]
+fn osc52_copy_reaches_the_session_clipboard_queue() {
+    let session = run("printf '\\033]52;c;aGk=\\007'");
+    assert_eq!(session.take_clipboard().as_deref(), Some("hi"));
+    assert_eq!(session.take_clipboard(), None);
+}
+
+#[test]
 fn command_runs_under_a_session_leader_shell_with_a_foreground_tty() {
     let session = run("awk '{print \"STAT\", $1, $4, $5, $6, $7, $8}' /proc/self/stat");
     let text = session.screen_text();

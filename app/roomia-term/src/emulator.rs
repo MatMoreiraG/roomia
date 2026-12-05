@@ -10,7 +10,7 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::Dimensions,
-    term::Config,
+    term::{Config, Osc52},
     vte::ansi::Processor,
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -71,6 +71,7 @@ pub struct Output {
 pub fn new_term(size: GridSize, listener: Listener) -> Term<Listener> {
     let config = Config {
         kitty_keyboard: true,
+        osc52: Osc52::OnlyCopy,
         ..Config::default()
     };
     Term::new(config, &size, listener)
@@ -168,5 +169,11 @@ mod tests {
         assert!(out.bell);
         assert_eq!(out.clipboard.as_deref(), Some("hi"));
         assert!(out.reply.is_empty());
+    }
+
+    #[test]
+    fn osc52_clipboard_and_primary_queries_get_no_reply() {
+        let (out, _) = feed(b"\x1b]52;c;?\x07\x1b]52;p;?\x1b\\");
+        assert_eq!(out, Output::default());
     }
 }

@@ -1,4 +1,4 @@
-//! Input encodings that need no GUI types: paste, wheel, focus reports, drag autoscroll.
+//! Input encodings that need no GUI types: paste, mouse, focus reports, drag autoscroll.
 //! Key encoding lives in [`crate::keys`] because it reads GPUI keystrokes.
 
 use alacritty_terminal::term::TermMode;
@@ -19,6 +19,81 @@ pub fn focus_report(focused: bool) -> &'static [u8] {
     if focused { b"\x1b[I" } else { b"\x1b[O" }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MouseButton {
+    Left = 0,
+    Middle = 1,
+    Right = 2,
+    Back = 128,
+    Forward = 129,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAction {
+    Press(MouseButton),
+    Release(MouseButton),
+    Move(Option<MouseButton>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MouseModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub control: bool,
+}
+
+/// Encode a pointer event over a zero-based viewport cell when its tracking mode allows it.
+pub fn mouse_report(
+    action: MouseAction,
+    mode: TermMode,
+    modifiers: MouseModifiers,
+    column: usize,
+    line: usize,
+) -> Option<Vec<u8>> {
+    let (button, release) = match action {
+        MouseAction::Press(button) if mode.intersects(TermMode::MOUSE_MODE) => {
+            (button as u8, false)
+        }
+        MouseAction::Release(button) if mode.intersects(TermMode::MOUSE_MODE) => {
+            (button as u8, true)
+        }
+        MouseAction::Move(Some(button))
+            if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION) =>
+        {
+            (32 | button as u8, false)
+        }
+        MouseAction::Move(None) if mode.contains(TermMode::MOUSE_MOTION) => (35, false),
+        _ => return None,
+    };
+    encode_mouse(button, release, mode, modifiers, column, line)
+}
+
+fn encode_mouse(
+    button: u8,
+    release: bool,
+    mode: TermMode,
+    modifiers: MouseModifiers,
+    column: usize,
+    line: usize,
+) -> Option<Vec<u8>> {
+    let (x, y) = (column.checked_add(1)?, line.checked_add(1)?);
+    let flags = (u8::from(modifiers.shift) << 2)
+        | (u8::from(modifiers.alt) << 3)
+        | (u8::from(modifiers.control) << 4);
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let code = button | flags;
+        let suffix = if release { 'm' } else { 'M' };
+        Some(format!("\x1b[<{code};{x};{y}{suffix}").into_bytes())
+    } else {
+        // The legacy encoding has one byte per coordinate, limiting each axis to 223 cells.
+        let x = u8::try_from(x).ok()?.checked_add(32)?;
+        let y = u8::try_from(y).ok()?.checked_add(32)?;
+        let code = if release { 3 } else { button } | flags;
+        Some(vec![0x1b, b'[', b'M', code + 32, x, y])
+    }
+}
+
 /// What a wheel movement does.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wheel {
@@ -32,17 +107,21 @@ pub enum Wheel {
 /// 0. With mouse reporting on it becomes button 64/65 reports (SGR or X10); on the alternate
 /// screen with alternate scroll it becomes arrows; otherwise it scrolls the history.
 pub fn wheel(lines: i32, mode: TermMode, column: usize, line: usize) -> Wheel {
+    wheel_with_modifiers(lines, mode, MouseModifiers::default(), column, line)
+}
+
+pub(crate) fn wheel_with_modifiers(
+    lines: i32,
+    mode: TermMode,
+    modifiers: MouseModifiers,
+    column: usize,
+    line: usize,
+) -> Wheel {
     let count = lines.unsigned_abs() as usize;
     if mode.intersects(TermMode::MOUSE_MODE) {
         let button = if lines > 0 { 64 } else { 65 };
-        let (x, y) = (column + 1, line + 1);
-        let report = if mode.contains(TermMode::SGR_MOUSE) {
-            format!("\x1b[<{button};{x};{y}M").into_bytes()
-        } else {
-            let byte = |v: usize| (32 + v).min(255) as u8;
-            vec![0x1b, b'[', b'M', byte(button), byte(x), byte(y)]
-        };
-        Wheel::Send(report.repeat(count))
+        let report = encode_mouse(button, false, mode, modifiers, column, line);
+        Wheel::Send(report.unwrap_or_default().repeat(count))
     } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
         let arrow: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
             (true, true) => b"\x1bOA",
@@ -84,6 +163,80 @@ mod tests {
     }
 
     #[test]
+    fn sgr_mouse_events() {
+        use MouseAction::*;
+        use MouseButton::*;
+
+        let mode = TermMode::MOUSE_MOTION | TermMode::SGR_MOUSE;
+        let modifiers = MouseModifiers {
+            shift: true,
+            alt: true,
+            control: true,
+        };
+        for (action, expected) in [
+            (Press(Left), "\x1b[<28;4;2M"),
+            (Press(Forward), "\x1b[<157;4;2M"),
+            (Release(Middle), "\x1b[<29;4;2m"),
+            (Move(Some(Right)), "\x1b[<62;4;2M"),
+            (Move(None), "\x1b[<63;4;2M"),
+        ] {
+            assert_eq!(
+                mouse_report(action, mode, modifiers, 3, 1).as_deref(),
+                Some(expected.as_bytes())
+            );
+        }
+        assert_eq!(
+            mouse_report(Press(Right), mode, MouseModifiers::default(), 223, 300).as_deref(),
+            Some(b"\x1b[<2;224;301M".as_slice())
+        );
+    }
+
+    #[test]
+    fn x10_mouse_events_and_coordinate_limit() {
+        use MouseAction::*;
+        use MouseButton::*;
+
+        let mode = TermMode::MOUSE_MOTION;
+        let modifiers = MouseModifiers {
+            alt: true,
+            ..MouseModifiers::default()
+        };
+        for (action, expected) in [
+            (Press(Middle), b"\x1b[M)!\xff"),
+            (Release(Right), b"\x1b[M+!\xff"),
+            (Move(Some(Left)), b"\x1b[MH!\xff"),
+            (Move(None), b"\x1b[MK!\xff"),
+        ] {
+            assert_eq!(
+                mouse_report(action, mode, modifiers, 0, 222).as_deref(),
+                Some(expected.as_slice())
+            );
+        }
+        assert_eq!(mouse_report(Press(Left), mode, modifiers, 223, 0), None);
+        assert_eq!(mouse_report(Press(Left), mode, modifiers, 0, 223), None);
+    }
+
+    #[test]
+    fn mouse_modes_gate_each_event() {
+        use MouseAction::*;
+
+        let button = MouseButton::Left;
+        let supported =
+            |action, mode| mouse_report(action, mode, MouseModifiers::default(), 0, 0).is_some();
+        for (mode, clicks, drag, motion) in [
+            (TermMode::SGR_MOUSE, false, false, false),
+            (TermMode::MOUSE_REPORT_CLICK, true, false, false),
+            (TermMode::MOUSE_DRAG, true, true, false),
+            (TermMode::MOUSE_MOTION, true, true, true),
+        ] {
+            assert_eq!(supported(Press(button), mode), clicks);
+            assert_eq!(supported(Release(button), mode), clicks);
+            assert_eq!(supported(Move(Some(button)), mode), drag);
+            assert_eq!(supported(Move(None), mode), motion);
+        }
+    }
+
+    #[test]
     fn wheel_reports_arrows_or_scrolls() {
         let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
         assert_eq!(wheel(1, sgr, 3, 2), Wheel::Send(b"\x1b[<64;4;3M".to_vec()));
@@ -93,6 +246,15 @@ mod tests {
         );
         let x10 = TermMode::MOUSE_REPORT_CLICK;
         assert_eq!(wheel(1, x10, 0, 0), Wheel::Send(b"\x1b[M`!!".to_vec()));
+        assert_eq!(wheel(1, x10, 223, 0), Wheel::Send(vec![]));
+        let control = MouseModifiers {
+            control: true,
+            ..MouseModifiers::default()
+        };
+        assert_eq!(
+            wheel_with_modifiers(-1, sgr, control, 3, 2),
+            Wheel::Send(b"\x1b[<81;4;3M".to_vec())
+        );
         let alt = TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL;
         assert_eq!(wheel(1, alt, 0, 0), Wheel::Send(b"\x1b[A".to_vec()));
         assert_eq!(
