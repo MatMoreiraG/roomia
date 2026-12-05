@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     adapter::{Config, SecretEnv},
+    adapters::cursor,
     names::Names,
     quota::{self, Budgets, Quota},
     room::Room,
@@ -194,22 +195,36 @@ impl Instance {
         self.installed_in(&room.workspace())
     }
 
-    /// Whether every command the agent runs is found from `workspace` (see [`Self::commands`]).
+    /// Whether every command the agent runs is found from `workspace` (see [`Self::commands`])
+    /// and, for Cursor, the CLI is logged in.
     pub fn installed_in(&self, workspace: &Path) -> bool {
+        self.commands_found(workspace) && !self.logged_out(workspace)
+    }
+
+    fn commands_found(&self, workspace: &Path) -> bool {
         self.commands()
             .iter()
             .all(|command| executable(workspace, command.as_ref()))
     }
 
+    /// Cursor only: the CLI is installed but `agent status` does not say it is logged in. Only its
+    /// exit status is read, never the login itself.
+    pub fn logged_out(&self, workspace: &Path) -> bool {
+        // Unit tests never run the real CLI the user's PATH may hold.
+        self.adapter == Agent::Cursor
+            && self.commands_found(workspace)
+            && (cfg!(test) || !cursor::logged_in(&Config::default().home))
+    }
+
     /// The commands the agent needs on PATH.
     pub fn commands(&self) -> Vec<std::ffi::OsString> {
-        if self.adapter == Agent::Local {
-            vec![
+        match self.adapter {
+            Agent::Local => vec![
                 "opencode".into(),
                 Config::default().local_ctl.into_os_string(),
-            ]
-        } else {
-            vec![self.adapter.name().into()]
+            ],
+            Agent::Cursor => vec![cursor::CLI.into()],
+            adapter => vec![adapter.name().into()],
         }
     }
 
@@ -228,6 +243,7 @@ impl Instance {
             }
             Agent::Agy => quota::read_agy(&config.home, path, now),
             Agent::Copilot => quota::copilot::read(settings.copilot(), &config.home, now),
+            Agent::Cursor => cursor::quota(),
             Agent::Local => roomia_core::adapters::local::quota(),
             Agent::Opencode => quota::read_opencode(&config, now),
         };

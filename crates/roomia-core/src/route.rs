@@ -66,6 +66,22 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # pace_credits = 9.6   # credits per day: while remaining / days left is above this, auto routing prefers copilot for large tasks
 # overage = false      # true if you set a budget on GitHub: usage past 100% keeps counting instead of counting as spent
 
+[cursor]
+# Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
+# Cursor shows no balance, so its quota is unknown; the free plan's limits are unknown too.
+# model = "auto"       # an id from `agent --list-models`
+# role = "junior"      # roles that restrict the shell (intern) are refused
+# default_role = "junior"
+# max_role = "junior"
+# lock_role = false
+# roles = ["junior"]
+# args = []
+# workspace = "exclusive"
+# tiers = ["junior"]
+# enabled = true
+# weight = 1
+# sandbox = "required"
+
 [local]
 # chairs = 1
 # roles = ["intern"]  # optional explicit lock
@@ -219,6 +235,7 @@ impl Default for Settings {
             [
                 ("opencode", vec![Junior], 3),
                 ("copilot", vec![Junior], 2),
+                ("cursor", vec![Junior], 1),
                 ("local", vec![Junior], 2),
                 ("codex", vec![Junior, Senior], 2),
                 ("agy", vec![Junior, Senior], 1),

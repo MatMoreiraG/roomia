@@ -39,6 +39,7 @@ fn card(adapter: &str) -> Option<&'static str> {
         "claude" => include_str!("../../roomia-core/agents/claude.md"),
         "codex" => include_str!("../../roomia-core/agents/codex.md"),
         "copilot" => include_str!("../../roomia-core/agents/copilot.md"),
+        "cursor" => include_str!("../../roomia-core/agents/cursor.md"),
         "local" => include_str!("../../roomia-core/agents/local.md"),
         "opencode" => include_str!("../../roomia-core/agents/opencode.md"),
         _ => return None,

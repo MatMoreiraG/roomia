@@ -1304,7 +1304,7 @@ pub(crate) fn role_command(
             routing: &routing,
             role: Some(role),
             hooks: Some(&hooks),
-            native: !matches!(agent, "opencode" | "copilot" | "local"),
+            native: !matches!(agent, "opencode" | "copilot" | "cursor" | "local"),
         },
         sandbox,
         HomeMounts {

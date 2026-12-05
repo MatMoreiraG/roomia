@@ -16,6 +16,7 @@
 - [Call sessions and cost](#call-sessions-and-cost)
 - [OpenCode](#opencode)
 - [Copilot](#copilot)
+- [Cursor](#cursor)
 - [Local and backlog](#local-and-backlog)
 
 Run from the repo root. Set `CARGO_TARGET_DIR=crates/roomia-core/target` to keep build output there.
@@ -564,6 +565,14 @@ Without gh or the endpoint, quota falls back to the ledger, `$XDG_STATE_HOME/roo
 ```
 
 Pace is credits left divided by days left until the reset (at least one day). Above `pace_credits`, auto routing ranks copilot first for a large task (500 characters or six non-empty lines). At or below it, or for a small task, copilot ranks last, still available if nothing else is. The settings only change preference and display, not permissions. A failed call reports the CLI's last `Error:` line from stderr instead of `CLI exited with code N`. Every field name read from the CLI events and the `gh` response (`totalNanoAiu`, `totalApiDurationMs`, `quota_snapshots.*`) is parsed tolerantly and was not verified against a live run in tests.
+
+## Cursor
+
+`adapters/cursor.rs`, v1: headless calls only (no `lead`, no `open`, no quota reader, no effort). The CLI is `agent` (also `cursor-agent`). A call runs `agent -p --trust --output-format json [--mode ask | --force] [--model ID] [--resume ID] [args] PROMPT` in the call's workdir, so `--trust` covers only that folder (the job's checkout for a writing job). Writing roles add `--force` (without it print mode only proposes edits); a read-only call (`--read-only`, kind `review`, or a role with read-only scope) adds `--mode ask` and runs in roomia's bubblewrap sandbox like Copilot (`native: false`), which mounts the workspace and room read-only. That mount is what stops writes: `tests/mcp.rs` runs a fake `agent` that tries to write in its workdir and the write is refused. `--mode ask` alone was not checked against the real CLI here (running `agent` needed an approval this session did not have), and no CLI `--sandbox` flag is passed because its values were not verified. Roles that restrict the shell (intern) are refused: the CLI has no headless switch to turn its shell off. The sandbox mounts `~/.cursor` (created) and `~/.config/cursor` (when present) writable for the call; both are in `SECRET_PATHS`, so other agents' sandboxes hide them. `CURSOR_API_KEY` is removed from the child environment; roomia never reads the login.
+
+The reply is the `{"type":"result",...}` object (whole stdout or its last JSON line). `is_error: true` or a subtype other than `success` fails the call with `Cursor reported an error: MESSAGE` and still logs the tokens. Usage: input = `inputTokens` + `cacheReadTokens` + `cacheWriteTokens` (assumed exclusive of cache, as Cursor's dashboard lists them apart), cached = `cacheReadTokens`, output = `outputTokens` (which already holds `reasoningTokens`: 27 output for a 26-token reasoning "pong"). Job progress reads the same `result` field as Claude's.
+
+Models: explicit, then `routing.toml` `model`, then the CLI default `auto` (no flag sent). `Choices` checks the id against `agent --list-models` (`id - Label` lines), cached in `$XDG_CACHE_HOME/roomia/cursor-models.json` for a day, keeping a stale list when a refresh fails; `--allow-unknown-model` lets a missing id through. Quota: one `Usage` window with an unknown reading and no plan, so routing treats it as paid with no reading (last on a weight tie); default weight 1, tier junior, default role junior. Installed means `agent` on PATH and `agent status` exiting 0 (`Instance::installed_in`; the exit status is cached in `cursor-status.json`, 10 minutes when logged in, 1 minute when not). That one check gates routing, `roomia setup`'s pre-selected agents, and the profile check before `init`, `mcp`, `lead` and `worker` (a profile naming cursor while logged out is refused with `agent login`). The free plan's limits are unknown. Not verified live: `--resume` with the result's `session_id`, the sandboxed CLI finding its login (if the login lives in a keyring outside the mounts, a call fails with the CLI's own message), and `--list-models` output beyond the lines quoted above.
 
 ## Local and backlog
 

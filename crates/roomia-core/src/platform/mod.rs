@@ -24,6 +24,8 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".claude.json",
     ".gemini",
     ".config/gh",
+    ".cursor",
+    ".config/cursor",
     ".config/tg-claude",
     ".config/roomia/accounts",
     ".aws",

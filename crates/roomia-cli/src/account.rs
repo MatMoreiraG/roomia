@@ -384,7 +384,9 @@ pub fn order(names: &[String]) -> Result<()> {
     save(&map)
 }
 
-const BUILT_IN: [&str; 6] = ["claude", "codex", "agy", "opencode", "copilot", "local"];
+const BUILT_IN: [&str; 7] = [
+    "claude", "codex", "agy", "opencode", "copilot", "cursor", "local",
+];
 
 /// Every account id: the built-in agents (the primary accounts of claude and codex among them)
 /// and the registered accounts.
