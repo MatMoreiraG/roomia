@@ -278,7 +278,6 @@ impl Audit {
         after: &Self,
         role: &super::Resolved,
         report: &crate::workspace::Report,
-        read_only: bool,
     ) -> Option<String> {
         let capabilities = &role.capabilities;
         let can_commit = capabilities.can.contains(&Action::Commit);
@@ -342,11 +341,7 @@ impl Audit {
                 }
             }
         }
-        let scope = if read_only {
-            EditScope::ReadOnly
-        } else {
-            capabilities.scope()
-        };
+        let scope = capabilities.scope();
         if scope != EditScope::Workspace {
             let deliveries = role.protection.delivery_dirs();
             let paths = report
@@ -361,12 +356,7 @@ impl Audit {
                     || !deliveries.iter().any(|dir| path.starts_with(dir))
                 {
                     changes.push(format!(
-                        "write {}: {}",
-                        if read_only && capabilities.scope() != EditScope::ReadOnly {
-                            "in a call requested as read-only"
-                        } else {
-                            "outside the role's edit scope"
-                        },
+                        "write outside the role's edit scope: {}",
                         path.display()
                     ));
                 }
@@ -507,7 +497,6 @@ mod tests {
         before: Audit,
         call: Call<'a>,
         role: super::super::Resolved,
-        read_only: bool,
     }
 
     impl<'a> Job<'a> {
@@ -515,20 +504,13 @@ mod tests {
             let role = role(room, rank)?;
             let before = Audit::capture(&role.protection)?;
             let call = workspace.start(room, id)?;
-            Ok(Self {
-                before,
-                call,
-                role,
-                read_only: false,
-            })
+            Ok(Self { before, call, role })
         }
 
         fn finish(self) -> Result<Option<String>> {
             let report = self.call.finish()?;
             let after = Audit::capture(&self.role.protection)?;
-            Ok(self
-                .before
-                .violation(&after, &self.role, &report, self.read_only))
+            Ok(self.before.violation(&after, &self.role, &report))
         }
     }
 
@@ -737,14 +719,14 @@ mod tests {
         assert!(senior.finish()?.is_none());
 
         let mut senior = Job::start(&room, &workspace, "senior-review", 2)?;
-        senior.read_only = true;
+        senior.role.capabilities.restrict_to_read_only();
         fs::write(dir.path().join("lib.rs"), "changed")?;
         let blamed = senior.finish()?.context("expected a read-only violation")?;
-        assert!(blamed.contains("requested as read-only") && blamed.contains("lib.rs"));
+        assert!(blamed.contains("outside the role's edit scope") && blamed.contains("lib.rs"));
 
         // A peer writes while the read-only call runs: nothing is attributed to it.
         let mut review = Job::start(&room, &workspace, "review", 2)?;
-        review.read_only = true;
+        review.role.capabilities.restrict_to_read_only();
         let peer = Job::start(&room, &workspace, "peer", 2)?;
         fs::write(dir.path().join("other.rs"), "")?;
         assert!(peer.finish()?.is_none());

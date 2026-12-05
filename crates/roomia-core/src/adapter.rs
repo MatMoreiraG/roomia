@@ -224,7 +224,7 @@ impl std::fmt::Debug for SecretEnv {
 pub struct Config {
     pub home: PathBuf,
     pub role: Option<String>,
-    /// The caller asked for a read-only call; a write is reported even if the role may edit.
+    /// Forbid workspace and room writes for this call while keeping the role's shell policy.
     pub read_only: bool,
     pub model: Option<String>,
     pub args: Vec<String>,
@@ -726,6 +726,9 @@ fn run_call(
     if !role_policy.trusted {
         config.args.clear();
     }
+    if config.read_only {
+        role.capabilities.restrict_to_read_only();
+    }
     config.apply_role(&role.name, &role.capabilities)?;
     let Some(job) = jobs::current_id() else {
         return jobs
@@ -909,6 +912,11 @@ fn run_call(
         config.prompt,
         policy.notes_path.as_deref(),
     )?;
+    if config.read_only {
+        prompt
+            .to_mut()
+            .push_str("\n\nThis call is read-only. Return your findings in your reply.");
+    }
     if worktree.is_some() {
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call.");
     }
@@ -1071,12 +1079,7 @@ fn run_call(
     }
     let report = report?;
     let mut violation = if let Some(before) = before {
-        before.violation(
-            &Audit::capture(&role.protection)?,
-            &role,
-            &report,
-            config.read_only,
-        )
+        before.violation(&Audit::capture(&role.protection)?, &role, &report)
     } else {
         None
     };

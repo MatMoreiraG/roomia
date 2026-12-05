@@ -514,7 +514,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "call_agent",
             "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. Ask and cap still apply."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
+            json!({"agent": call_agent, "task": string, "role": string, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. Ask and cap still apply."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason}),
             &["task"],
         ),
         tool(
@@ -795,6 +795,11 @@ fn call_tool(
                 .get("worktree")
                 .map(|value| value.as_bool().context("worktree must be a boolean"))
                 .transpose()?;
+            let read_only = args
+                .get("read_only")
+                .map(|value| value.as_bool().context("read_only must be a boolean"))
+                .transpose()?
+                .unwrap_or_default();
             let continuation = args
                 .get("continue")
                 .map(|value| {
@@ -858,6 +863,7 @@ fn call_tool(
                     override_quota_prediction,
                     confirm_quota: false,
                     worktree,
+                    read_only,
                     tier: tier()?,
                     kind: kind()?,
                     timeout,
