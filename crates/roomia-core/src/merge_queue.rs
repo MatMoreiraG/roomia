@@ -219,8 +219,9 @@ pub fn status(room: &Room) -> Result<Value> {
 }
 
 pub fn snapshot(room: &Room) -> Result<MergeQueueView> {
-    let directory = state::base_path()?.join("workspaces");
-    let queue = Queue::at(room, &directory)?;
+    let queue = Queue {
+        dir: snapshot_dir(room)?,
+    };
     let mut length = 0;
     let mut testing = None;
     for path in queue.entries()? {
@@ -239,6 +240,11 @@ pub fn snapshot(room: &Room) -> Result<MergeQueueView> {
         testing,
         parked: Jobs::new(room).parked_merges()?,
     })
+}
+
+pub(crate) fn snapshot_dir(room: &Room) -> Result<PathBuf> {
+    let directory = state::base_path()?.join("workspaces");
+    Ok(Queue::at(room, &directory)?.dir)
 }
 
 /// Queues the sealed job, waits for its turn, tests and lands it, and records the outcome on

@@ -18,7 +18,9 @@ use roomia_core::{
     roles,
     room::Room,
     route::{Decision, Settings, Tier, register_instance, route_for_call, unlink_instance},
-    trust, worker,
+    trust,
+    view::{Mode as ViewMode, Options as ViewOptions, RoomView, RoomsIndex},
+    worker,
 };
 
 pub use roomia_core::instances::{Agent, executable};
@@ -52,6 +54,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Read the room without saving state or starting agent commands.
+    Status {
+        /// Print the room and room index as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Prepare a task for the user to paste into Gemini.
     Handoff {
         #[command(subcommand)]
@@ -755,7 +763,7 @@ fn main() -> Result<()> {
     let explicit_room = cli.room.is_some().then_some(room_path);
     let notify = !matches!(
         cli.command,
-        Action::Mcp | Action::JobRun { .. } | Action::Statusline { .. }
+        Action::Mcp | Action::JobRun { .. } | Action::Status { .. } | Action::Statusline { .. }
     );
     let result = run(cli.command, cwd, room_path, explicit_room);
     if notify {
@@ -773,6 +781,26 @@ fn run(
     explicit_room: Option<&Path>,
 ) -> Result<()> {
     match command {
+        Action::Status { json } => {
+            let room = Room::open(room_path)?;
+            let view = RoomView::build(
+                &room,
+                &ViewOptions {
+                    mode: ViewMode::ReadOnly,
+                    now: Utc::now(),
+                    progress_bytes: if json { 65_536 } else { 0 },
+                },
+            )?;
+            if json {
+                let rooms = RoomsIndex::read()?;
+                println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
+            } else {
+                println!(
+                    "{} ({}/{} chairs busy)",
+                    view.project, view.chairs.busy, view.chairs.total
+                );
+            }
+        }
         Action::Handoff {
             command: HandoffAction::Gemini { task },
         } => {
