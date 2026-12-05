@@ -11,7 +11,7 @@ mod job_channel;
 mod terminal;
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
-use roomia_core::room::Room;
+use roomia_core::{TestStateHome, room::Room};
 use serde_json::{Value, json};
 use terminal::terminal_output;
 
@@ -33,7 +33,7 @@ fn sandbox_visible(candidates: impl IntoIterator<Item = PathBuf>) -> Option<Path
 }
 
 // Place tools and fixtures where both sandbox modes can see them, wherever the checkout lives.
-fn fixture_dir() -> std::io::Result<tempfile::TempDir> {
+fn fixture_dir() -> std::io::Result<FixtureDir> {
     let base = sandbox_visible(
         [env!("CARGO_MANIFEST_DIR"), env!("CARGO_TARGET_TMPDIR")]
             .into_iter()
@@ -47,7 +47,21 @@ fn fixture_dir() -> std::io::Result<tempfile::TempDir> {
              run from a checkout, CARGO_TARGET_DIR or HOME elsewhere",
         )
     })?;
-    tempfile::tempdir_in(base)
+    let dir = tempfile::tempdir_in(base)?;
+    // In-process Jobs calls and the fixture's Roomia subprocesses must see the same state.
+    let state = TestStateHome::set(dir.path().join("state"));
+    Ok(FixtureDir { _state: state, dir })
+}
+
+struct FixtureDir {
+    _state: TestStateHome,
+    dir: tempfile::TempDir,
+}
+
+impl FixtureDir {
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
 }
 
 #[test]
@@ -2683,7 +2697,7 @@ fn wait_for_job_state(room: &Room, id: &str, ready: impl Fn(&Value) -> bool) -> 
 }
 
 struct WorktreeFixture {
-    root: tempfile::TempDir,
+    root: FixtureDir,
     room: Room,
 }
 
@@ -2693,6 +2707,7 @@ impl WorktreeFixture {
         let project = root.path().join("chair project");
         fs::create_dir(&project)?;
         let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        roomia_core::registry::mark_temporary(&room)?;
         let fixture = Self { root, room };
         fs::write(project.join(".gitignore"), "/.roomia/\n/ignored/\n")?;
         for name in ["shared", "protected", "leader"] {

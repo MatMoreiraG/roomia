@@ -59,6 +59,14 @@ enum Action {
         /// Print the room and room index as JSON.
         #[arg(long)]
         json: bool,
+        /// Include temporary rooms in the JSON index.
+        #[arg(long, requires = "json")]
+        all: bool,
+    },
+    /// Manage the rooms registry.
+    Rooms {
+        #[command(subcommand)]
+        action: RoomsAction,
     },
     /// Prepare a task for the user to paste into Gemini.
     Handoff {
@@ -78,6 +86,9 @@ enum Action {
     Init {
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Hide this room from room listings by default.
+        #[arg(long)]
+        temporary: bool,
         /// Profile for a new room; `roomia profile list` shows them.
         profile: Option<String>,
     },
@@ -307,6 +318,16 @@ enum Action {
         agent: String,
         #[arg(long, hide = true)]
         run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoomsAction {
+    /// Preview which registry entries have missing folders.
+    Prune {
+        /// Remove the matching entries from the registry.
+        #[arg(long)]
+        confirm: bool,
     },
 }
 
@@ -770,6 +791,7 @@ fn main() -> Result<()> {
         Action::Mcp { .. }
             | Action::JobRun { .. }
             | Action::Status { .. }
+            | Action::Rooms { .. }
             | Action::Statusline { .. }
     );
     let result = run(cli.command, cwd, room_path, explicit_room);
@@ -788,7 +810,7 @@ fn run(
     explicit_room: Option<&Path>,
 ) -> Result<()> {
     match command {
-        Action::Status { json } => {
+        Action::Status { json, all } => {
             let room = Room::open(room_path)?;
             let view = RoomView::build(
                 &room,
@@ -799,13 +821,35 @@ fn run(
                 },
             )?;
             if json {
-                let rooms = RoomsIndex::read()?;
+                let rooms = RoomsIndex::read_with_temporary(all)?;
                 println!("{}", serde_json::json!({ "room": view, "rooms": rooms }));
             } else {
                 println!(
                     "{} ({}/{} chairs busy)",
                     view.project, view.chairs.busy, view.chairs.total
                 );
+            }
+        }
+        Action::Rooms {
+            action: RoomsAction::Prune { confirm },
+        } => {
+            if confirm {
+                human_command()?;
+            }
+            let missing = roomia_core::registry::prune_missing(confirm)?;
+            if missing.is_empty() {
+                println!("No registry entries with missing room folders.");
+            }
+            for room in &missing {
+                let action = if confirm {
+                    "Removed registry entry for"
+                } else {
+                    "Would remove registry entry for"
+                };
+                println!("{action} {}", room.display());
+            }
+            if !confirm && !missing.is_empty() {
+                println!("Run `roomia rooms prune --confirm` to remove these entries.");
             }
         }
         Action::Handoff {
@@ -871,7 +915,11 @@ fn run(
                 &cwd,
             )?;
         }
-        Action::Init { workspace, profile } => {
+        Action::Init {
+            workspace,
+            profile,
+            temporary,
+        } => {
             human_command()?;
             let existing = room_path.join("sessions.json").try_exists()?;
             let configured = existing
@@ -931,6 +979,9 @@ fn run(
                 );
                 room
             };
+            if temporary {
+                roomia_core::registry::mark_temporary(&room)?;
+            }
             if !trust::is_trusted(&room)? {
                 if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
                     use io::Write;

@@ -113,6 +113,7 @@ mod tests {
         RoomEntry {
             room: room.into(),
             exists,
+            temporary: false,
             project: exists.then(|| room.trim_start_matches('/').to_owned()),
             last_event: None,
             live_jobs: live,

@@ -32,6 +32,10 @@ pub mod worker;
 pub mod workspace;
 mod workspace_diff;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use state::test_state::StateHome as TestStateHome;
+
 /// The first of `candidates` that the sandbox leaves visible: it masks /tmp, and /var/tmp in
 /// native mode.
 #[cfg(test)]

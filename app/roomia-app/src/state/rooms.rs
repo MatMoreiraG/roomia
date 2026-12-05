@@ -149,6 +149,7 @@ mod tests {
         RoomEntry {
             room: room.into(),
             exists: project.is_some(),
+            temporary: false,
             project: project.map(str::to_owned),
             last_event: Some(Utc.with_ymd_and_hms(2026, 12, 1, hour, 0, 0).unwrap()),
             live_jobs: live,

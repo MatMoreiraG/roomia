@@ -184,7 +184,7 @@ impl RoomiaApp {
             loop {
                 let (entries, took) = cx
                     .background_executor()
-                    .spawn(async { read::rooms() })
+                    .spawn(async { read::rooms(false) })
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     app.index_took = Some(took);

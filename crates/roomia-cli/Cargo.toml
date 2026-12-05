@@ -18,4 +18,5 @@ serde_json.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+roomia-core = { path = "../roomia-core", features = ["test-support"] }
 tempfile.workspace = true

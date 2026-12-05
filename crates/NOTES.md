@@ -44,6 +44,13 @@ Profile setup, leader changes and custom rooms (#67 part 2):
 
 `--room DIR` defaults to `./room`, or the nearest `.roomia` above the current folder. `roomia init` without `--room` creates `./.roomia` with the current folder as its workspace (an existing `./room` is re-initialized instead). Use `init --workspace W` to store a separate project directory in `room.toml`. Headless commands run in the workspace with stdin closed; one that continues a session holds the named agent's session lock. The workspace defaults to the room. A separate lock protects atomic session-map replacement. Cost and minutes appends are serialized. Costs include the requested model when supplied. The leader owns the minutes.
 
+Use `roomia init --temporary` to mark a room in a scratch or branch checkout. Roomia stores the
+mark in the room's `.temporary` file. Rooms under Roomia's job worktree directory are temporary
+automatically. The rooms index and the status line's list of other rooms skip temporary rooms by
+default. `roomia status --json --all` includes them in the index. A temporary room can still be
+opened directly and shows its own jobs. `roomia rooms prune` previews registry entries whose room
+folders are missing. `roomia rooms prune --confirm` removes those entries from the registry only.
+
 Quota percentages show usage except for agy’s provider display, which shows weekly quota remaining. Codex reads the last rate-limit record in the newest matching rollout under `CODEX_HOME` (default `~/.codex`). Expired Claude and Codex windows show zero. Account quota caches live in `$XDG_CACHE_HOME/roomia` (default `~/.cache/roomia`). Roomia also reads older room-local Claude events and agy refusals.
 
 Delegated calls use per-account ask and cap thresholds for the 5 h and weekly windows. At ask, or when recent jobs predict reaching ask, ask the user to rerun `roomia call ACCOUNT TASK --confirm-quota` and enter the phrase displayed in their terminal. On Linux, Roomia checks that it inherited its controlling terminal, is in its foreground, and has no recognized agent in its process ancestry. The confirmation applies to the named account or first automatic pick. At cap, or when recent jobs predict reaching cap, Roomia refuses dispatch. Auto routing skips refused candidates, and the adapter rechecks at dispatch, including for queued and backlog jobs. Roomia polls every 30 s during supported calls and stops the CLI at cap or when the observed rate projects reaching cap before the next poll. It re-reads the budgets and room overrides at each poll. It records the interruption and reports the files left by the job. An agent with unrestricted access under the same OS user can still rearrange its process ancestry, control a terminal, edit user files, or launch the provider directly.
@@ -101,9 +108,11 @@ signals the parent inherited as ignored stay ignored for the CLI. The exit code 
 - **Ending one** (`leaders::end`, used by the app): `SIGHUP`, 3 s, `SIGTERM`, 3 s, `SIGKILL`, 2 s.
   Before each signal the process is checked again, through a process file descriptor
   (`pidfd_open`) opened before the check and used to send the signal, so a process that takes the
-  id in between cannot get it. Only the recorded process is signalled. Afterwards, any process
-  still carrying the run id (something the leader started) gets 3 s to exit; if one remains the
-  result is `LeftOver` and the leader does not count as confirmed gone.
+  id in between cannot get it. Only the recorded process is signalled. Takeover requires the
+  original process to have exited. Processes still carrying the run id get 3 s to exit, with
+  `wl-copy`, `xclip` and `xsel` skipped by executable name. Any other process still running is
+  reported by name and PID as `LeftOver`. The app can ask the user to continue once the leader
+  has exited.
 - **Mid-reply check** (`leaders::activity`): busy when the session's transcript (known for Claude
   Code through its status line) changed in the last 15 s, or the leader's process tree used at
   least 10% of the processor over the sample (the app samples 0.8 s). An estimate: a leader

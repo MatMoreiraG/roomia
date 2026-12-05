@@ -135,13 +135,6 @@ impl RoomiaApp {
         }
     }
 
-    fn selected_running(&self) -> bool {
-        self.shell
-            .selected()
-            .and_then(|path| self.shell.list.position(path))
-            .is_some_and(|ix| self.shell.list.rows[ix].running)
-    }
-
     fn pane(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
@@ -169,12 +162,11 @@ impl RoomiaApp {
         };
         let tint = self.pane_tint();
         let lead = self.leader_state(selected);
-        let running = self.selected_running() || lead == Some(true);
-        let row_name = self
+        let row = self
             .shell
             .list
             .position(selected)
-            .map(|ix| self.shell.list.rows[ix].name.clone());
+            .map(|ix| &self.shell.list.rows[ix]);
         let details = self.shell.details();
         let ready = match details {
             Some(Details::Ready(details)) => Some(&**details),
@@ -182,19 +174,25 @@ impl RoomiaApp {
         };
         let name = ready
             .map(|details| details.name.clone())
-            .or(row_name)
+            .or_else(|| row.map(|row| row.name.clone()))
             .unwrap_or_else(|| selected.display().to_string());
         let terminal = self.leaders.get(selected);
-        let leader: SharedString = match ready.map(|details| &details.leader) {
-            _ if terminal.is_some() => terminal
-                .map(|pane| pane.launch.account.clone())
-                .unwrap_or_default()
-                .into(),
-            Some(Leader::Configured { account, .. }) => account.clone().into(),
-            Some(Leader::None) => "no leader set".into(),
-            Some(Leader::Problem(_)) => "leader setting unreadable".into(),
-            None => "".into(),
-        };
+        let other = ready.and_then(|details| details.existing.first());
+        let elsewhere = other.is_some() || row.is_some_and(|row| row.leaders > 0);
+        let running = row.is_some_and(|row| row.running) || elsewhere || lead == Some(true);
+        let active_account = terminal
+            .filter(|pane| pane.live())
+            .map(|pane| &pane.launch.account)
+            .or_else(|| other.map(|other| &other.record.account));
+        let leader: SharedString = active_account
+            .or_else(|| terminal.map(|pane| &pane.launch.account))
+            .map(|account| account.clone().into())
+            .unwrap_or_else(|| match ready.map(|details| &details.leader) {
+                Some(Leader::Configured { account, .. }) => account.clone().into(),
+                Some(Leader::None) if !elsewhere => "no leader set".into(),
+                Some(Leader::Problem(_)) if !elsewhere => "leader setting unreadable".into(),
+                _ => "".into(),
+            });
         let folder = ready
             .map(|details| self.short(&details.workspace))
             .unwrap_or_else(|| self.short(selected));
@@ -225,39 +223,41 @@ impl RoomiaApp {
                     .text_color(hsla(c.muted))
                     .child(leader),
             )
-            .map(|el| match terminal {
-                Some(pane) => match &pane.exit {
-                    None => el.child(pill(
+            .map(|el| {
+                if lead == Some(true) {
+                    el.child(pill(
                         &theme,
                         "leader running here",
                         c.good,
                         c.good.alpha(theme.opacity.pill_soft),
-                    )),
-                    Some(exit) => el.child(pill(
-                        &theme,
-                        format!("leader {}", super::terminal::exit_text(exit)),
-                        c.bad,
-                        c.bad.alpha(theme.opacity.pill_soft),
-                    )),
-                },
-                None if !running => el.child(
-                    div()
-                        .px(px(s.icon_gap))
-                        .rounded(px(theme.radii.button))
-                        .border_1()
-                        .border_color(hsla(c.line))
-                        .text_color(hsla(c.faint))
-                        .child("no live jobs"),
-                ),
-                None if ready.is_some_and(|details| !details.existing.is_empty()) => {
+                    ))
+                } else if elsewhere {
                     el.child(pill(
                         &theme,
                         "leader running elsewhere",
                         c.warn,
                         c.warn.alpha(theme.opacity.pill_soft),
                     ))
+                } else if let Some(exit) = terminal.and_then(|pane| pane.exit.as_ref()) {
+                    el.child(pill(
+                        &theme,
+                        format!("leader {}", super::terminal::exit_text(exit)),
+                        c.bad,
+                        c.bad.alpha(theme.opacity.pill_soft),
+                    ))
+                } else if !running {
+                    el.child(
+                        div()
+                            .px(px(s.icon_gap))
+                            .rounded(px(theme.radii.button))
+                            .border_1()
+                            .border_color(hsla(c.line))
+                            .text_color(hsla(c.faint))
+                            .child("no live jobs"),
+                    )
+                } else {
+                    el
                 }
-                None => el,
             })
             .child(div().flex_1())
             .child(
@@ -571,21 +571,21 @@ impl RoomiaApp {
             .map(|job| theme.tint(&job.program))
             .unwrap_or(c.neutral);
         let base = div()
-            .relative()
             .flex_1()
+            .flex()
+            .flex_col()
             .min_w(px(s.chair_min_width))
-            .h(px(s.chair_height))
-            .px(px(s.pad_small))
-            .py(px(s.tiny))
+            .min_h(px(s.chair_height))
             .rounded(px(theme.radii.chair))
             .overflow_hidden()
             .bg(hsla(tint.alpha(theme.card.head)))
             .border_1()
             .border_color(hsla(tint.alpha(theme.card.border * 0.9)))
             .text_size(px(s.text_label));
+        let content = div().flex_1().min_w_0().px(px(s.pad_small)).py(px(s.tiny));
         let Some(job) = &chair.job else {
             return base.opacity(theme.opacity.free_chair).child(
-                div()
+                content
                     .flex()
                     .items_center()
                     .gap(px(s.icon_gap))
@@ -614,52 +614,53 @@ impl RoomiaApp {
             .or_else(|| job.model.clone())
             .unwrap_or_else(|| job.task.clone());
         base.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(s.icon_gap))
-                .child(tint_dot(theme, tint, true))
+            content
                 .child(
                     div()
-                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.icon_gap))
+                        .child(tint_dot(theme, tint, true))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(job.agent.clone()),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .gap(px(s.small))
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(if over { c.warn } else { fg }))
+                                .child(job.state.label())
+                                .child(
+                                    div()
+                                        .font(self.fonts.mono.clone())
+                                        .child(clock(job.elapsed_seconds)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .pl(px(s.tint_dot + s.icon_gap))
+                        .font(self.fonts.mono.clone())
+                        .text_size(px(s.text_small - 0.5))
+                        .text_color(hsla(c.faint))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(job.agent.clone()),
-                )
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .gap(px(s.small))
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(if over { c.warn } else { fg }))
-                        .child(job.state.label())
-                        .child(
-                            div()
-                                .font(self.fonts.mono.clone())
-                                .child(clock(job.elapsed_seconds)),
-                        ),
+                        .child(detail),
                 ),
-        )
-        .child(
-            div()
-                .pl(px(s.tint_dot + s.icon_gap))
-                .font(self.fonts.mono.clone())
-                .text_size(px(s.text_small - 0.5))
-                .text_color(hsla(c.faint))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(detail),
         )
         .when_some(progress, |el, fraction| {
             el.child(
                 div()
-                    .absolute()
-                    .left_0()
-                    .bottom_0()
+                    .flex_none()
                     .h(px(s.progress))
                     .w(gpui::relative(fraction))
                     .bg(hsla(if over { c.warn } else { c.accent_2 })),

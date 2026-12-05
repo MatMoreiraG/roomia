@@ -26,7 +26,7 @@ const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--roomia FIL
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
   --print-theme      print the default (V5) theme file and exit
   --list-rooms       print the sidebar's rooms and how long reading them took, then exit
-  --all              with --list-rooms, include rooms whose folder is gone";
+  --all              with --list-rooms, include temporary and missing rooms";
 
 struct Args {
     room: Option<PathBuf>,
@@ -72,7 +72,7 @@ fn parse_args() -> Result<Args, String> {
 }
 
 fn list_rooms(all: bool) -> ExitCode {
-    let (entries, took) = state::read::rooms();
+    let (entries, took) = state::read::rooms(all);
     let entries = match entries {
         Ok(entries) => entries,
         Err(error) => {

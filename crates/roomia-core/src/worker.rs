@@ -1099,7 +1099,7 @@ mod tests {
             .write(true)
             .create_new(true)
             .open(backlog.join(".worker.lock"))?;
-        lock.lock()?;
+        let worker = lock_worker(lock)?;
         assert_eq!(
             status(&room)?,
             Status {
@@ -1107,7 +1107,7 @@ mod tests {
                 queued: 1
             }
         );
-        lock.unlock()?;
+        drop(worker);
         Ok(())
     }
 }

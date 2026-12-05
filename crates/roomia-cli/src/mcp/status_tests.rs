@@ -79,6 +79,10 @@ fn compare_status(home: &Path) -> Result<()> {
             "id": id, "status": state, "chair": chair, "agent": "codex",
             "started": started, "pid": u32::MAX - 1, "task": "Do the work\nMore detail",
         });
+        if id == "merging" {
+            // Running and merging share a display rank. Give them a defined order.
+            record["started"] = json!(started + TimeDelta::seconds(1));
+        }
         if ["running", "queued"].contains(&id) {
             let lock = fs::File::create(jobs.join(format!("{id}.run")))?;
             lock.lock()?;

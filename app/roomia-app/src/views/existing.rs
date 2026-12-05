@@ -9,14 +9,14 @@ use gpui::{
     AnyElement, Context, FontWeight, IntoElement, ParentElement, SharedString, Styled, Window, div,
     prelude::*, px,
 };
-use roomia_core::leaders::{Activity, Grace, TakeOver};
+use roomia_core::leaders::{Activity, Grace, LeftoverProcess, TakeOver};
 
 use super::{
     RoomiaApp,
     widgets::{button, hsla, tint_dot},
 };
 use crate::state::{
-    existing::{self, ExistingLeader},
+    existing::{self, ExistingLeader, Resume},
     leader::Launch,
     room::RoomDetails,
 };
@@ -37,6 +37,9 @@ pub enum Stage {
     Confirm(Activity),
     /// Ending the other leader.
     Ending,
+    CheckingLeftovers,
+    /// The leader exited. Ask about the processes still running.
+    LeftOver(Vec<LeftoverProcess>),
     /// It could not be ended or confirmed gone; nothing was resumed.
     Failed(String),
 }
@@ -137,7 +140,7 @@ impl RoomiaApp {
                         &theme,
                         gpui::ElementId::NamedInteger("resume-end".into(), ix as u64),
                         "Resume here and end the other",
-                        true,
+                        false,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.ask_end_and_resume(&details, &other, window, cx)
@@ -157,7 +160,7 @@ impl RoomiaApp {
                         &theme,
                         gpui::ElementId::NamedInteger("resume-branch".into(), ix as u64),
                         "Resume here as a branch",
-                        false,
+                        true,
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.resume_branch(&details, &other, window, cx)
@@ -246,46 +249,71 @@ impl RoomiaApp {
         let Some(takeover) = &mut self.takeover else {
             return;
         };
-        if !matches!(takeover.stage, Stage::Confirm(_) | Stage::Failed(_)) {
+        if !matches!(
+            takeover.stage,
+            Stage::Confirm(_) | Stage::Failed(_) | Stage::LeftOver(_)
+        ) {
             return;
         }
-        takeover.stage = Stage::Ending;
+        let retry_leftovers = matches!(takeover.stage, Stage::LeftOver(_));
+        takeover.stage = if retry_leftovers {
+            Stage::CheckingLeftovers
+        } else {
+            Stage::Ending
+        };
         cx.notify();
         let record = takeover.other.record.clone();
         cx.spawn_in(window, async move |this, cx| {
             let ended = cx
                 .background_executor()
-                .spawn(async move { existing::end_for_resume(&record, Grace::default()) })
+                .spawn(async move {
+                    let grace = Grace::default();
+                    if retry_leftovers {
+                        Ok(existing::check_leftovers(&record, grace.children))
+                    } else {
+                        existing::end_for_resume(&record, grace)
+                    }
+                })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(takeover) = this.takeover.take() else {
                     return;
                 };
-                match ended {
-                    Ok(_) => {
-                        let Some(args) = existing::lead_args(&takeover.other.resume, false) else {
-                            return;
-                        };
-                        this.launch_takeover(
-                            &takeover.room,
-                            &takeover.workspace,
-                            &takeover.other,
-                            args,
-                            window,
-                            cx,
-                        );
-                    }
-                    Err(why) => {
-                        this.takeover = Some(Takeover {
-                            stage: Stage::Failed(why),
-                            ..takeover
-                        });
-                        cx.notify();
-                    }
-                }
+                let stage = match ended {
+                    Ok(Resume::Ready) => return this.resume_ended(takeover, window, cx),
+                    Ok(Resume::AskAbout(processes)) => Stage::LeftOver(processes),
+                    Err(why) => Stage::Failed(why),
+                };
+                this.takeover = Some(Takeover { stage, ..takeover });
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn continue_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .takeover
+            .as_ref()
+            .is_some_and(|takeover| matches!(takeover.stage, Stage::LeftOver(_)))
+            && let Some(takeover) = self.takeover.take()
+        {
+            self.resume_ended(takeover, window, cx);
+        }
+    }
+
+    fn resume_ended(&mut self, takeover: Takeover, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(args) = existing::lead_args(&takeover.other.resume, false) {
+            self.launch_takeover(
+                &takeover.room,
+                &takeover.workspace,
+                &takeover.other,
+                args,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// "Resume here as a branch": the other keeps running; nothing is signalled.
@@ -390,9 +418,25 @@ impl RoomiaApp {
                     c.muted,
                     None,
                 ),
+                Stage::CheckingLeftovers => (
+                    "Checking remaining processes...",
+                    "Giving the remaining processes time to exit.".into(),
+                    c.muted,
+                    None,
+                ),
+                Stage::LeftOver(_) => (
+                    "The other leader exited",
+                    "These processes are still running and will be left alone.".into(),
+                    c.warn,
+                    Some("Try again"),
+                ),
                 Stage::Failed(why) => ("Not resumed", why.clone().into(), c.bad, Some("Try again")),
             };
-        let busy = matches!(takeover.stage, Stage::Checking | Stage::Ending);
+        let busy = matches!(
+            takeover.stage,
+            Stage::Checking | Stage::Ending | Stage::CheckingLeftovers
+        );
+        let has_leftovers = matches!(takeover.stage, Stage::LeftOver(_));
         let card = div()
             .w(px(s.sidebar_width * 1.9))
             .p(px(s.pad + s.small))
@@ -424,11 +468,29 @@ impl RoomiaApp {
                     .child(who),
             )
             .child(div().text_color(hsla(color)).child(text))
+            .when_some(
+                match &takeover.stage {
+                    Stage::LeftOver(processes) => Some(processes),
+                    _ => None,
+                },
+                |el, processes| {
+                    el.child(
+                        div()
+                            .id("takeover-leftovers")
+                            .max_h(px(s.zone_height))
+                            .overflow_y_scroll()
+                            .children(processes.iter().map(|process| {
+                                div().child(format!("{} (PID {})", process.name, process.pid))
+                            })),
+                    )
+                },
+            )
             .when(!busy, |el| {
                 el.child(
                     div()
                         .pt(px(s.small))
                         .flex()
+                        .flex_wrap()
                         .justify_end()
                         .gap(px(s.pad_small))
                         .child(button(theme, "takeover-cancel", "Cancel", false).on_click(
@@ -438,11 +500,21 @@ impl RoomiaApp {
                             }),
                         ))
                         .when_some(confirm, |el, label| {
-                            el.child(button(theme, "takeover-confirm", label, true).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.confirm_end_and_resume(window, cx)
-                                }),
-                            ))
+                            el.child(
+                                button(theme, "takeover-confirm", label, !has_leftovers).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.confirm_end_and_resume(window, cx)
+                                    }),
+                                ),
+                            )
+                        })
+                        .when(has_leftovers, |el| {
+                            el.child(
+                                button(theme, "takeover-continue", "Continue anyway", true)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.continue_anyway(window, cx)
+                                    })),
+                            )
                         }),
                 )
             });
