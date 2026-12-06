@@ -11,7 +11,9 @@ use super::{
 use crate::{
     state::{
         quota_refresh,
-        room::{QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow, clock},
+        room::{
+            QuotaBlock, QuotaLevel, QuotaProgram, QuotaStatus, QuotaWindow, clock, group_quotas,
+        },
         settings::secs,
     },
     theme::{Color, Theme},
@@ -45,10 +47,10 @@ impl RoomiaApp {
                         )
                     })
                     .children(
-                        quotas
+                        group_quotas(quotas)
                             .iter()
                             .enumerate()
-                            .map(|(i, row)| self.quota_row(i, row)),
+                            .map(|(i, program)| self.quota_program(i, program)),
                     ),
             );
         card(theme, theme.colors.neutral, self.quota_head(cx), body)
@@ -155,11 +157,57 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    fn quota_row(&self, index: usize, row: &QuotaRow) -> impl IntoElement {
+    fn quota_program(&self, index: usize, program: &QuotaProgram) -> impl IntoElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let blocks = program
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, block)| self.quota_block(i, block));
+        if !program.boxed {
+            return div()
+                .id(("quota-program", index))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .children(blocks);
+        }
+        div()
+            .id(("quota-program", index))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(s.quota_name_gap))
+            .child(
+                div()
+                    .id("quota-program-name")
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .tooltip(tip(
+                        program.name.clone().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child(program.name.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(s.quota_account_gap))
+                    .pl(px(s.quota_window_indent))
+                    .children(blocks),
+            )
+    }
+
+    fn quota_block(&self, index: usize, block: &QuotaBlock) -> impl IntoElement {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
-        let (body, credits) = match &row.status {
+        let (body, credits) = match &block.status {
             QuotaStatus::Error(error) => (
                 div()
                     .id("quota-error")
@@ -209,11 +257,11 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .text_ellipsis()
                             .tooltip(tip(
-                                row.account.clone().into(),
+                                block.title.clone().into(),
                                 theme.clone(),
                                 self.fonts.ui.clone(),
                             ))
-                            .child(row.account.clone()),
+                            .child(block.title.clone()),
                     )
                     .when_some(credits, |el, credits| {
                         el.child(

@@ -338,6 +338,110 @@ impl QuotaWindow {
     }
 }
 
+/// One program in the quota list. `boxed` is false when it has a single block, so the view draws
+/// that block alone and does not repeat the program name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaProgram {
+    pub name: String,
+    pub boxed: bool,
+    pub blocks: Vec<QuotaBlock>,
+}
+
+/// An account, or one model family of an account, with its windows or its error.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuotaBlock {
+    pub title: String,
+    pub status: QuotaStatus,
+}
+
+/// Splits `5 h Gemini` into (`5 h`, `Gemini`) and `Weekly Claude` into (`Weekly`, `Claude`).
+/// Any other name has no family and is returned as it is.
+fn split_family(name: &str) -> (&str, Option<&str>) {
+    for short in ["5 h", "Weekly"] {
+        if let Some(family) = name
+            .strip_prefix(short)
+            .and_then(|rest| rest.strip_prefix(' '))
+            .map(str::trim)
+            .filter(|family| !family.is_empty())
+        {
+            return (short, Some(family));
+        }
+    }
+    (name, None)
+}
+
+/// Groups the rows by program, then by account, then by model family. Programs and accounts come
+/// out alphabetically; inside an account, windows without a family come first, then the families
+/// alphabetically. A program with more than one block is boxed.
+pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
+    let mut sorted: Vec<&QuotaRow> = rows.iter().collect();
+    sorted.sort_by(|a, b| {
+        (program_of(&a.account), &a.account).cmp(&(program_of(&b.account), &b.account))
+    });
+    let mut programs: Vec<QuotaProgram> = Vec::new();
+    for row in &sorted {
+        let program = program_of(&row.account);
+        let accounts_in_program = sorted
+            .iter()
+            .filter(|other| program_of(&other.account) == program)
+            .count();
+        let blocks = row_blocks(row, accounts_in_program > 1);
+        match programs.last_mut() {
+            Some(last) if last.name == program => last.blocks.extend(blocks),
+            _ => programs.push(QuotaProgram {
+                name: program.to_owned(),
+                boxed: false,
+                blocks,
+            }),
+        }
+    }
+    for program in &mut programs {
+        program.boxed = program.blocks.len() > 1;
+    }
+    programs
+}
+
+/// The blocks of one account: one when it has at most one family, else one per family. `named`
+/// puts the account in a family title (`agy2 Claude`) when its program has other accounts.
+fn row_blocks(row: &QuotaRow, named: bool) -> Vec<QuotaBlock> {
+    let QuotaStatus::Windows(windows) = &row.status else {
+        return vec![QuotaBlock {
+            title: row.account.clone(),
+            status: row.status.clone(),
+        }];
+    };
+    let mut families: Vec<(Option<String>, Vec<QuotaWindow>)> = Vec::new();
+    for window in windows {
+        let (short, family) = split_family(&window.name);
+        let mut window = window.clone();
+        window.name = short.to_owned();
+        let family = family.map(str::to_owned);
+        match families.iter_mut().find(|(known, _)| *known == family) {
+            Some((_, group)) => group.push(window),
+            None => families.push((family, vec![window])),
+        }
+    }
+    if families.len() <= 1 {
+        let group = families.pop().map(|(_, group)| group).unwrap_or_default();
+        return vec![QuotaBlock {
+            title: row.account.clone(),
+            status: QuotaStatus::Windows(group),
+        }];
+    }
+    families.sort_by(|a, b| a.0.cmp(&b.0));
+    families
+        .into_iter()
+        .map(|(family, group)| QuotaBlock {
+            title: match family {
+                Some(family) if named => format!("{} {family}", row.account),
+                Some(family) => family,
+                None => row.account.clone(),
+            },
+            status: QuotaStatus::Windows(group),
+        })
+        .collect()
+}
+
 impl RoomDetails {
     pub fn from_view(view: &RoomView, now: DateTime<Utc>, near_cap: f32) -> Self {
         let profile = view.profile.as_ref().map(|profile| match profile {
@@ -1025,5 +1129,130 @@ mod tests {
         assert_eq!(windows[0].used_percent, Some(100.0));
         assert_eq!(windows[0].label, "limited");
         assert_eq!(windows[0].level, QuotaLevel::AtCap);
+    }
+
+    fn named_window(name: &str, percent: f32) -> QuotaWindow {
+        let mut window = QuotaWindow::from_window(
+            &quota_window(Reading::Exact(percent)),
+            None,
+            &Utc::now(),
+            5.0,
+        );
+        window.name = name.into();
+        window
+    }
+
+    fn windows_row(account: &str, names: &[&str]) -> QuotaRow {
+        QuotaRow {
+            account: account.into(),
+            status: QuotaStatus::Windows(
+                names.iter().map(|name| named_window(name, 10.0)).collect(),
+            ),
+        }
+    }
+
+    fn block_shape(program: &QuotaProgram) -> Vec<(&str, Vec<&str>)> {
+        program
+            .blocks
+            .iter()
+            .map(|block| {
+                let QuotaStatus::Windows(windows) = &block.status else {
+                    return (block.title.as_str(), Vec::new());
+                };
+                (
+                    block.title.as_str(),
+                    windows.iter().map(|w| w.name.as_str()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_single_account_with_one_family_has_no_program_block() {
+        let tree = group_quotas(&[windows_row("codex", &["5 h", "Weekly"])]);
+        assert_eq!(tree.len(), 1);
+        assert!(!tree[0].boxed);
+        assert_eq!(block_shape(&tree[0]), [("codex", vec!["5 h", "Weekly"])]);
+    }
+
+    #[test]
+    fn several_accounts_of_one_program_share_a_program_block() {
+        let tree = group_quotas(&[
+            windows_row("claude3", &["5 h", "Weekly"]),
+            windows_row("claude", &["5 h", "Weekly"]),
+            windows_row("claude2", &["5 h", "Weekly"]),
+        ]);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].name, "claude");
+        assert!(tree[0].boxed);
+        let titles: Vec<_> = tree[0].blocks.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["claude", "claude2", "claude3"]);
+    }
+
+    #[test]
+    fn agy_families_become_blocks_with_short_window_names() {
+        let tree = group_quotas(&[windows_row(
+            "agy",
+            &["5 h Gemini", "Weekly Gemini", "5 h Claude", "Weekly Claude"],
+        )]);
+        assert_eq!(tree.len(), 1);
+        assert!(tree[0].boxed);
+        assert_eq!(
+            block_shape(&tree[0]),
+            [
+                ("Claude", vec!["5 h", "Weekly"]),
+                ("Gemini", vec!["5 h", "Weekly"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn programs_are_alphabetical_and_errors_stay_in_their_account() {
+        let error = QuotaRow {
+            account: "codex".into(),
+            status: QuotaStatus::Error("No login".into()),
+        };
+        let tree = group_quotas(&[
+            error,
+            windows_row("claude2", &["5 h"]),
+            windows_row("agy", &["5 h Claude", "5 h Gemini"]),
+            windows_row("claude", &["5 h"]),
+        ]);
+        let names: Vec<_> = tree.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["agy", "claude", "codex"]);
+        assert_eq!(
+            [tree[0].boxed, tree[1].boxed, tree[2].boxed],
+            [true, true, false]
+        );
+        assert_eq!(tree[2].blocks[0].title, "codex");
+        assert_eq!(
+            tree[2].blocks[0].status,
+            QuotaStatus::Error("No login".into())
+        );
+    }
+
+    #[test]
+    fn names_without_a_family_suffix_are_unchanged() {
+        let names = ["5 h", "Weekly", "Month", "Usage", "Free", "Weekly  "];
+        let tree = group_quotas(&[windows_row("copilot", &names)]);
+        assert_eq!(
+            block_shape(&tree[0]),
+            [(
+                "copilot",
+                vec!["5 h", "Weekly", "Month", "Usage", "Free", "Weekly  "]
+            )]
+        );
+        assert_eq!(split_family("5 h Gemini"), ("5 h", Some("Gemini")));
+        assert_eq!(split_family("Premium requests"), ("Premium requests", None));
+    }
+
+    #[test]
+    fn two_accounts_with_families_name_the_account_in_each_title() {
+        let tree = group_quotas(&[
+            windows_row("agy2", &["5 h Claude", "5 h Gemini"]),
+            windows_row("agy", &["5 h"]),
+        ]);
+        let titles: Vec<_> = tree[0].blocks.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["agy", "agy2 Claude", "agy2 Gemini"]);
     }
 }
