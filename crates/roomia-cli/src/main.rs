@@ -40,6 +40,7 @@ mod plan;
 mod profiles;
 mod providers;
 mod statusline;
+mod vault;
 
 use instances::InstanceLogin;
 
@@ -220,6 +221,11 @@ enum Action {
     Plan {
         #[command(subcommand)]
         action: PlanAction,
+    },
+    /// The room vault: notes about the project kept in the room.
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
     },
     #[cfg(target_os = "linux")]
     Worker {
@@ -428,6 +434,19 @@ enum PlanAction {
     },
     /// Show where each task of a plan stands, with one summary line.
     Status { id: String },
+}
+
+#[derive(Subcommand)]
+enum VaultAction {
+    /// Create the room's vault and its git repository, or add what is missing.
+    Init,
+    /// List the active notes anchored at PATH (a file, or a folder for everything under it),
+    /// best first, flagging the ones whose code may have changed.
+    Notes {
+        /// A file or folder, relative to the current folder inside the workspace, else to the
+        /// workspace.
+        path: PathBuf,
+    },
 }
 
 fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
@@ -1468,6 +1487,16 @@ fn run(
                     let proposal = roomia_core::plan::Plan::load(room.path(), &id)?;
                     plan::print_status(&plan::status(&room, &proposal)?);
                 }
+            }
+        }
+        Action::Vault { action } => {
+            let room = Room::open(room_path)?;
+            match action {
+                VaultAction::Init => {
+                    let vault = roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
+                    println!("Vault ready at {}", vault.root().display());
+                }
+                VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
             }
         }
         #[cfg(target_os = "linux")]
