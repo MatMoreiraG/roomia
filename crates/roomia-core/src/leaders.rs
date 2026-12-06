@@ -28,7 +28,9 @@ use serde::{Deserialize, Serialize};
 use crate::state;
 
 mod history;
-pub use history::{LastSession, last_session, remember_exit, remember_start, sessions_for};
+pub use history::{
+    LastSession, last_session, remember_exit, remember_start, saved_rooms, sessions_for,
+};
 
 /// The environment variable that carries a leader run's id into its CLI.
 pub const RUN_VAR: &str = "ROOMIA_LEADER_RUN";
