@@ -932,9 +932,8 @@ impl SettingsWindow {
         if open {
             profile = profile.child(deferred(self.profile_menu(page, cx)).with_priority(1));
         }
-        let reset_all = (page.differs() && page.profile.is_some()).then(|| {
-            self.action_button("reset-all", "Reset all", false, RoomAction::ResetAll, cx)
-        });
+        let reset_all = (page.differs() && page.profile.is_some())
+            .then(|| self.action_button("reset-all", "Reset all", false, RoomAction::ResetAll, cx));
         let saving = self
             .view
             .editing

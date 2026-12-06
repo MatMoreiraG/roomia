@@ -497,7 +497,10 @@ impl RoomPage {
                 (Some(profile), difference.label())
             }
             Ok(None) => (None, "No profile: room.toml names none.".to_owned()),
-            Err(error) => (None, format!("The room's profile cannot be used: {error:#}")),
+            Err(error) => (
+                None,
+                format!("The room's profile cannot be used: {error:#}"),
+            ),
         };
         let rows = fields::for_room(room, profile.as_ref(), account_dir).map_err(text)?;
         let last_change = leader::history(room)
