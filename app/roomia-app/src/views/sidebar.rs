@@ -1,4 +1,4 @@
-//! The retractable sidebar: rooms, account quotas, and the Memory placeholder.
+//! The retractable sidebar: rooms, account quotas and a shortcut to the vault.
 
 use std::{ops::Range, time::Duration};
 
@@ -151,15 +151,22 @@ impl RoomiaApp {
         let memory = card(
             &theme,
             c.neutral,
-            card_head(&theme, "Memory", ""),
+            card_head(&theme, "Room vault", ""),
             div()
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.muted))
-                .child("Vault graph comes in a later step"),
+                .child("Notes, backlinks and graph"),
         )
+        .id("sidebar-memory")
         .flex_none()
         .h(px(s.memory_card_height))
-        .m(px(s.pad_small));
+        .m(px(s.pad_small))
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.tab = super::Tab::Memory;
+            this.read_memory(cx);
+            cx.notify();
+        }));
 
         let inner = div()
             .w(px(width))

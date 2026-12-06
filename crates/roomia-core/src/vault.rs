@@ -18,6 +18,7 @@
 
 mod audit;
 pub mod index;
+pub mod install;
 mod job;
 pub mod metrics;
 pub mod note;
@@ -25,6 +26,7 @@ pub mod retrieve;
 pub mod stale;
 mod write;
 
+pub use install::install_block;
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
 pub use write::{NoteActor, NoteChange};
 
@@ -102,6 +104,15 @@ pub struct Found {
     pub state: Staleness,
     /// Matched through a folder anchor that covers the path, not the file itself.
     pub by_folder: bool,
+}
+
+/// A note in the vault, including its current staleness when it has indexed anchors.
+#[derive(Debug)]
+pub struct Listed {
+    /// The note's path inside the vault.
+    pub path: String,
+    pub note: Note,
+    pub state: Staleness,
 }
 
 impl Found {
@@ -335,6 +346,62 @@ impl Vault {
             self.save_index(&index)?;
         }
         Ok(found)
+    }
+
+    /// Reads the visible vault notes and their indexed staleness. Log notes are included only
+    /// when requested; unlike `notes`, this does not filter retired or unanchored notes.
+    pub fn all_notes(&self, include_logs: bool) -> Result<Vec<Listed>> {
+        if !self.exists() {
+            return Ok(Vec::new());
+        }
+        let _lock = self.lock()?;
+        let project = Project::open(&self.workspace);
+        let mut index = self.load_index();
+        let before = serde_json::to_string(&index)?;
+        let notes = self.scan(&mut index)?;
+        let key = project.cache_key();
+        if index.cache.key != key {
+            index.cache.key.clone_from(&key);
+            index.cache.states.clear();
+        }
+        if key.is_some() {
+            let mut memo = Renames::new();
+            for entry in index.notes.values_mut() {
+                if !entry.anchors.is_empty() && entry.followed != key {
+                    project.follow(entry, &mut memo);
+                    entry.followed.clone_from(&key);
+                }
+            }
+        }
+
+        let mut listed = Vec::with_capacity(notes.len());
+        for (path, note) in notes {
+            let state = index
+                .notes
+                .get(&path)
+                .map(|entry| cached_note_state(&mut index.cache, &project, &path, entry, &key))
+                .unwrap_or(Staleness::Unknown);
+            listed.push(Listed { path, note, state });
+        }
+        if include_logs {
+            let mut logs = Vec::new();
+            list_log_notes(&self.root, &self.root.join("log"), &mut logs);
+            logs.sort();
+            for path in logs {
+                if let Ok(text) = fs::read_to_string(self.root.join(&path)) {
+                    listed.push(Listed {
+                        path,
+                        note: Note::parse(&text),
+                        state: Staleness::Unknown,
+                    });
+                }
+            }
+        }
+        listed.sort_by(|a, b| a.path.cmp(&b.path));
+        if serde_json::to_string(&index)? != before {
+            self.save_index(&index)?;
+        }
+        Ok(listed)
     }
 
     /// Reads every note outside `log/` and the dot folders, and brings the index entries up to
@@ -637,6 +704,33 @@ fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
         };
         if kind.is_dir() {
             list_notes(root, &path, out);
+        } else if kind.is_file() && rel.ends_with(".md") {
+            out.push(rel);
+        }
+    }
+}
+
+/// Note files below `log/`, relative to the vault root.
+fn list_log_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel) = rel.to_str().map(|rel| rel.replace('\\', "/")) else {
+            continue;
+        };
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            list_log_notes(root, &path, out);
         } else if kind.is_file() && rel.ends_with(".md") {
             out.push(rel);
         }

@@ -42,6 +42,7 @@ codex-out*.txt
 # Local reports and working notes
 /deliverables/*
 !/deliverables/vault-slice-4-report.md
+!/deliverables/app-memory-tab-report.md
 
 # python caches
 __pycache__/

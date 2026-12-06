@@ -463,6 +463,8 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   makes the vault its own git repository with a first commit by `roomia`. Its git runs with
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, hooks off and its own author, so the
   user's git settings change nothing.
+`roomia vault init` also installs the room-memory block (`vault/install.rs`) in `CLAUDE.md` and
+`AGENTS.md` (and an existing `GEMINI.md`), replacing it by its markers; `--no-instructions` skips it.
 - **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines
   (`[a, b]` or `- item` lists, `#` comments); unknown keys survive a read and write. Fields:
   type, summary (≤120 characters), paths, keys (≤3), scope, kind, supersedes, status, writer,

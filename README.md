@@ -102,6 +102,18 @@ Calls keep context small: a short prompt that points at the notes, bounded statu
 
 Headless jobs take the lowest free chair. Set `chairs` under `[room]` in `room.toml` to change capacity, or under an agent in `routing.toml` to cap that agent. A call waits in the queue if the room is full or its agent is busy. `roomia jobs` lists chairs and queued jobs, and `roomia job 3` shows the call in chair 3. `roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
 
+## Leader continuity
+
+`roomia lead ACCOUNT` opens an interactive session on any account that can lead: a Claude or Codex account, or the primary of opencode, copilot and agy. The leader can move between terminals and between model families without losing the thread, because it does not keep the thread in its own session. Before you switch, the outgoing leader writes a handoff to the room: open work, rules, messages, quota and the files in play. The next leader reads that first, then the board, the minutes and `room_status`, checks that each rule still holds and carries on. A handoff file lives in the room, so a Claude session, a Codex session and the next Claude account all start from the same place.
+
+The same command can pick a session back up. `roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone. Where the CLI has a session list, you can also choose from it.
+
+## Room memory (the vault)
+
+The vault is shared memory for the room: a small git repository of notes that every agent in the room reads and writes, one per room. It is also a way for you to follow a codebase through linked notes of your own. `roomia vault init` creates it (a plain `roomia init` already does) and `roomia vault init --no-instructions` skips touching your instruction files.
+
+Its folders: `knowledge/` for how and traps, `decisions/` for decisions and rules, `open/` for issues, `log/` for the day-by-day record and job history, and `user/` for your free notes. Notes are anchored to the files they are about, and `roomia vault notes PATH` lists the active ones before you edit a file. Jobs write their facts automatically, and an agent adds a short note only when it learns something the next one cannot see in the code; a job that learns nothing leaves an empty draft, which is fine. `roomia note new TYPE "summary"` files one by hand. Anything you write in `user/` is yours. Notes are English only for now.
+
 ## Safety
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.
