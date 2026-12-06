@@ -8,6 +8,7 @@ use crate::{
     estimates::{Estimates, Limit, limit},
     jobs::{JobSummary, Status},
     route::Settings,
+    settings::{self, SettingsFile},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -89,10 +90,19 @@ impl Default for Config {
 impl Config {
     pub fn load(home: Option<&Path>, room: &Path) -> Self {
         let mut config = Self::default();
-        if let Some(home) = home
-            && let Ok(text) = fs::read_to_string(home.join(".config/roomia/config.toml"))
-        {
-            let _ = config.apply(&text, true);
+        if let Some(home) = home {
+            let dir = home.join(".config/roomia");
+            if let Ok(text) = fs::read_to_string(dir.join("config.toml")) {
+                let _ = config.apply(&text, true);
+            }
+            if let Ok(file) = SettingsFile::load(&dir.join(settings::FILE_NAME)) {
+                if let Some(table) = file.section_toml("on_finish") {
+                    config.apply_on_finish(table);
+                }
+                if let Some(table) = file.section_toml("statusline") {
+                    let _ = config.apply_fields(table);
+                }
+            }
         }
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
             let _ = config.apply(&text, false);
@@ -141,19 +151,8 @@ impl Config {
             return Ok(());
         };
         let section = root.remove("statusline");
-        if let Some(toml::Value::Table(mut table)) = root.remove("on_finish") {
-            if let Ok(Some(value)) = field(&mut table, "report") {
-                self.on_finish_report = value;
-            }
-            if let Ok(Some(value)) = field(&mut table, "channel") {
-                self.on_finish_channel = value;
-            }
-            if let Ok(Some(value)) = field::<f64>(&mut table, "leave_after")
-                && value.is_finite()
-                && value >= 0.0
-            {
-                self.leave_after_read_minutes = value;
-            }
+        if let Some(toml::Value::Table(table)) = root.remove("on_finish") {
+            self.apply_on_finish(table);
         }
         if user_defaults {
             self.apply_fields(root)?;
@@ -162,6 +161,21 @@ impl Config {
             self.apply_fields(table)?;
         }
         Ok(())
+    }
+
+    fn apply_on_finish(&mut self, mut table: toml::Table) {
+        if let Ok(Some(value)) = field(&mut table, "report") {
+            self.on_finish_report = value;
+        }
+        if let Ok(Some(value)) = field(&mut table, "channel") {
+            self.on_finish_channel = value;
+        }
+        if let Ok(Some(value)) = field::<f64>(&mut table, "leave_after")
+            && value.is_finite()
+            && value >= 0.0
+        {
+            self.leave_after_read_minutes = value;
+        }
     }
 
     fn apply_fields(&mut self, mut table: toml::Table) -> Result<()> {
@@ -807,6 +821,81 @@ mod tests {
         assert_eq!(config.keep_prompts, 7);
         assert_eq!(config.keep_minutes, 25.0);
         assert!(!config.text_icons);
+        Ok(())
+    }
+
+    #[test]
+    fn loads_statusline_from_settings_json_with_config_toml_fallback() -> anyhow::Result<()> {
+        let room = tempfile::tempdir()?;
+
+        // Only settings.json.
+        let json_only = tempfile::tempdir()?;
+        let user = json_only.path().join(".config/roomia");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("settings.json"),
+            r#"{"statusline": {"keep_prompts": 3, "keep_minutes": 9.5, "icons": "text",
+                    "dismiss": "leader", "default_models": {"claude": "sonnet"}},
+                "on_finish": {"report": false, "leave_after": 4.5}}"#,
+        )?;
+        let config = Config::load(Some(json_only.path()), room.path());
+        assert_eq!(config.keep_prompts, 3);
+        assert_eq!(config.keep_minutes, 9.5);
+        assert!(config.text_icons);
+        assert!(config.leader_dismiss);
+        assert_eq!(
+            config.default_models.get("claude").map(String::as_str),
+            Some("sonnet")
+        );
+        assert!(!config.on_finish_report);
+        assert_eq!(config.leave_after_read_minutes, 4.5);
+
+        // Only config.toml.
+        let toml_only = tempfile::tempdir()?;
+        let user = toml_only.path().join(".config/roomia");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("config.toml"),
+            "[statusline]\nkeep_prompts = 7\nkeep_minutes = 8.5\nicons = 'text'\n\
+             [on_finish]\nreport = false\nchannel = false\n",
+        )?;
+        let config = Config::load(Some(toml_only.path()), room.path());
+        assert_eq!(config.keep_prompts, 7);
+        assert_eq!(config.keep_minutes, 8.5);
+        assert!(config.text_icons);
+        assert!(!config.on_finish_report);
+        assert!(!config.on_finish_channel);
+
+        // Both present with a conflict: settings.json wins per key, config.toml fills the rest.
+        let both = tempfile::tempdir()?;
+        let user = both.path().join(".config/roomia");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("config.toml"),
+            "[statusline]\nkeep_prompts = 7\nkeep_minutes = 8.5\nicons = 'text'\n\
+             [statusline.default_models]\nclaude = 'haiku'\ncodex = 'gpt-old'\n\
+             [on_finish]\nreport = false\nchannel = false\n",
+        )?;
+        fs::write(
+            user.join("settings.json"),
+            r#"{"statusline": {"keep_prompts": 2, "icons": "nerd",
+                    "default_models": {"claude": "sonnet"}},
+                "on_finish": {"report": true}}"#,
+        )?;
+        let config = Config::load(Some(both.path()), room.path());
+        assert_eq!(config.keep_prompts, 2);
+        assert_eq!(config.keep_minutes, 8.5);
+        assert!(!config.text_icons);
+        assert_eq!(
+            config.default_models.get("claude").map(String::as_str),
+            Some("sonnet")
+        );
+        assert_eq!(
+            config.default_models.get("codex").map(String::as_str),
+            Some("gpt-old")
+        );
+        assert!(config.on_finish_report);
+        assert!(!config.on_finish_channel);
         Ok(())
     }
 }

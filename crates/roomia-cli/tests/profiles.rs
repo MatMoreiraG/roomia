@@ -183,6 +183,41 @@ fn init_with_a_profile_writes_its_settings_and_the_default_comes_from_config() -
 }
 
 #[test]
+fn init_default_profile_reads_settings_json_before_config_toml() -> Result<()> {
+    // Only settings.json.
+    let fixture = Fixture::new()?;
+    fixture.install("codex")?;
+    fixture.profile("from-json", "agents = [\"codex\"]\n[room]\nchairs = 2\n")?;
+    fs::write(
+        fixture.config().join("settings.json"),
+        r#"{"profile": {"default": "from-json"}}"#,
+    )?;
+    let output = fixture.roomia(&["init"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("with profile from-json"));
+
+    // Both settings.json and config.toml with a conflict: settings.json wins.
+    let conflict = Fixture::new()?;
+    conflict.install("codex")?;
+    conflict.profile("from-json", "agents = [\"codex\"]\n[room]\nchairs = 2\n")?;
+    conflict.profile("from-toml", "agents = [\"codex\"]\n[room]\nchairs = 5\n")?;
+    fs::write(
+        conflict.config().join("config.toml"),
+        "[profile]\ndefault = \"from-toml\"\n",
+    )?;
+    fs::write(
+        conflict.config().join("settings.json"),
+        r#"{"profile": {"default": "from-json"}}"#,
+    )?;
+    let output = conflict.roomia(&["init"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("with profile from-json"));
+    let room_toml = fs::read_to_string(conflict.room().join("room.toml"))?;
+    assert!(room_toml.contains("chairs = 2"), "{room_toml}");
+    Ok(())
+}
+
+#[test]
 fn init_refuses_a_profile_whose_agent_is_not_installed_and_writes_nothing() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.profile("needs-claude", "agents = [\"claude\"]\n")?;
@@ -313,20 +348,22 @@ fn profile_list_and_show() -> Result<()> {
 #[test]
 fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Result<()> {
     let fixture = Fixture::new()?;
-    let config = fixture.config().join("config.toml");
-    fs::write(&config, "# mine\n[posture]\nmode = \"balanced\"\n")?;
+    let legacy = fixture.config().join("config.toml");
+    let legacy_text = "# mine\n[posture]\nmode = \"balanced\"\n";
+    fs::write(&legacy, legacy_text)?;
+    let settings = fixture.config().join("settings.json");
+    fs::write(&settings, "{\"future\": {\"keep\": true}}\n")?;
     let output = fixture.roomia(&["setup"])?;
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stdout(&output).contains("mine is your default profile"));
     let text = fs::read_to_string(fixture.config().join("profiles/mine.toml"))?;
     assert!(text.contains("leader_may_change = []"), "{text}");
     assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
-    let saved = fs::read_to_string(&config)?;
-    assert!(
-        saved.starts_with("# mine\n[posture]\nmode = \"balanced\"\n"),
-        "{saved}"
-    );
-    assert!(saved.contains("[profile]\ndefault = \"mine\"\n"), "{saved}");
+    // setup writes settings.json, keeps unknown keys, and never touches config.toml.
+    assert_eq!(fs::read_to_string(&legacy)?, legacy_text);
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
+    assert_eq!(saved["profile"]["default"], "mine");
+    assert_eq!(saved["future"]["keep"], true);
 
     // Never over an existing profile; another name can stay out of the default.
     let again = fixture.roomia(&["setup", "--yes"])?;
@@ -342,7 +379,9 @@ fn setup_accepts_every_answer_without_a_terminal_and_sets_the_default() -> Resul
     );
     let other = fixture.roomia(&["setup", "--name", "other", "--no-default"])?;
     assert!(other.status.success(), "{}", stderr(&other));
-    assert!(fs::read_to_string(&config)?.contains("default = \"mine\""));
+    let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&settings)?)?;
+    assert_eq!(saved["profile"]["default"], "mine");
+    assert_eq!(fs::read_to_string(&legacy)?, legacy_text);
 
     let init = fixture.roomia(&["init"])?;
     assert!(init.status.success(), "{}", stderr(&init));
@@ -417,13 +456,17 @@ fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() ->
         "{text}"
     );
     assert!(!fixture.config().join("config.toml").exists());
+    assert!(!fixture.config().join("settings.json").exists());
 
     // Input that ends early keeps every remaining answer.
     let short = fixture.run(&["setup", "--ask"], &[], Some("short\n"))?;
     assert!(short.status.success(), "{}", stderr(&short));
     let text = fs::read_to_string(fixture.config().join("profiles/short.toml"))?;
     assert!(text.contains("chairs = 4"), "{text}");
-    assert!(fs::read_to_string(fixture.config().join("config.toml"))?.contains("\"short\""));
+    assert!(!fixture.config().join("config.toml").exists());
+    let saved: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(fixture.config().join("settings.json"))?)?;
+    assert_eq!(saved["profile"]["default"], "short");
     Ok(())
 }
 

@@ -1,22 +1,25 @@
 //! The install questionnaire's side that needs no terminal (#67, part 2): the questions with
 //! their pre-selected answers, the profile text the answers make, and the two files it writes,
-//! `profiles/NAME.toml` (never over an existing one) and `[profile] default` in the user
-//! `config.toml`. The CLI (`roomia setup`, and `roomia init` on first run) asks the questions.
+//! `profiles/NAME.toml` (never over an existing one) and `profile.default` in `settings.json`.
+//! The CLI (`roomia setup`, and `roomia init` on first run) asks the questions.
 
 use std::{
     fs,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{
-    LEADER_MAY_CHANGE, Profile, STANDARD, Source, config_file, configured_default, dir,
+    LEADER_MAY_CHANGE, Profile, STANDARD, Source, configured_default, dir,
     leader::{self, RoomFile, never_offered, set_item, target},
     valid_name,
 };
-use crate::route::valid_agent_name;
+use crate::{
+    route::valid_agent_name,
+    settings::{self, SettingsFile},
+};
 
 /// The profile name `roomia setup` offers.
 pub const DEFAULT_NAME: &str = "mine";
@@ -245,31 +248,29 @@ pub fn save(name: &str, text: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Sets `[profile] default = "NAME"` in the user `config.toml`, keeping the rest of the file.
+/// Sets `profile.default` in `settings.json`, keeping the rest of the file and never touching
+/// `config.toml`.
 pub fn set_default(name: &str) -> Result<PathBuf> {
     Profile::load(name)?;
-    let path = config_file().context("HOME or XDG_CONFIG_HOME is required to find config.toml")?;
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let mut document: toml_edit::DocumentMut = text
-        .parse()
-        .with_context(|| format!("reading {}", path.display()))?;
-    set_item(
-        &mut document,
-        &["profile".into(), "default".into()],
-        toml_edit::value(name),
-    )?;
-    fs::create_dir_all(path.parent().context("config.toml has no folder")?)?;
-    crate::room::atomic_write(&path, document.to_string().as_bytes())?;
+    let path =
+        settings::path().context("HOME or XDG_CONFIG_HOME is required to find settings.json")?;
+    set_default_at(&path, name)?;
     ensure!(
         configured_default()?.as_deref() == Some(name),
         "{} does not read back {name} as the default profile",
         path.display()
     );
     Ok(path)
+}
+
+fn set_default_at(path: &Path, name: &str) -> Result<()> {
+    let mut file = SettingsFile::load(path)?;
+    file.set(
+        "profile.default",
+        serde_json::Value::String(name.to_owned()),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
 }
 
 /// Whether this is the first run: no default profile chosen and no profile of the user's.
@@ -361,6 +362,33 @@ mod tests {
             Some(vec!["codex".into(), "claude2".into(), "opencode".into()])
         );
         assert!(parse_agents("../x").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn set_default_writes_settings_json_keeping_other_keys_and_leaving_config_toml_alone()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let toml_path = dir.path().join("config.toml");
+        let json_path = dir.path().join("settings.json");
+        fs::write(&toml_path, "# keep\n[profile]\ndefault = \"old\"\n")?;
+        fs::write(
+            &json_path,
+            "{\"poll\": {\"room_ms\": 500}, \"future\": {\"a\": 1}}\n",
+        )?;
+        set_default_at(&json_path, "mine")?;
+        assert_eq!(
+            fs::read_to_string(&toml_path)?,
+            "# keep\n[profile]\ndefault = \"old\"\n"
+        );
+        let saved: serde_json::Value = serde_json::from_str(&fs::read_to_string(&json_path)?)?;
+        assert_eq!(saved["profile"]["default"], "mine");
+        assert_eq!(saved["poll"]["room_ms"], 500);
+        assert_eq!(saved["future"]["a"], 1);
+        assert_eq!(
+            super::super::configured_default_in(dir.path())?.as_deref(),
+            Some("mine")
+        );
         Ok(())
     }
 }
