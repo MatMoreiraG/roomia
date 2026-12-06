@@ -41,12 +41,22 @@ const PROMPT: &str = "Use your swarm tool with action \"models\". Reply with ONL
 pub const LIMITED_MESSAGE: &str =
     "Try gemini_handoff. Gemini chat has a separate limit from the agy CLI.";
 
-/// One quota pool reported by `swarm models` after grouping model variants by family prefix.
+/// Which window of a pool a reading describes. `/usage` names it; the `swarm models` probe does
+/// not, so its readings carry `None` and the kind is read from how far away the reset is.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+enum Kind {
+    FiveHour,
+    Weekly,
+}
+
+/// One quota pool window, from `/usage` or from `swarm models` with model variants grouped by
+/// family prefix. `resets_at` is `None` for a pool that was never used (no reset scheduled).
 #[derive(Clone, Debug, PartialEq)]
 struct FamilyReading {
     family: String,
+    kind: Option<Kind>,
     remaining: f64,
-    resets_at: DateTime<Utc>,
+    resets_at: Option<DateTime<Utc>>,
 }
 
 /// Derive a model's pool family from its name prefix (for example `claude-opus-5-5-high` ->
@@ -93,16 +103,43 @@ pub(super) fn read_interval(window: &str) -> TimeDelta {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Observation {
     remaining: f64,
-    resets_at: DateTime<Utc>,
+    /// `None`: the pool was never used, so no reset is scheduled.
+    resets_at: Option<DateTime<Utc>>,
     read_at: DateTime<Utc>,
+    /// Absent in older caches and in `swarm models` readings; see `Kind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<Kind>,
 }
 
 impl Observation {
+    fn is_five_hour(&self) -> bool {
+        match self.kind {
+            Some(kind) => kind == Kind::FiveHour,
+            None => self
+                .resets_at
+                .is_some_and(|resets_at| five_hour(self.read_at, resets_at)),
+        }
+    }
+
+    /// An unused pool has no reset, so it never expires; it is only re-read on its interval.
+    fn is_live(&self, now: DateTime<Utc>) -> bool {
+        self.resets_at.is_none_or(|resets_at| resets_at > now)
+    }
+
     fn effective_remaining(&self) -> f64 {
-        if five_hour(self.read_at, self.resets_at) {
+        // An unused pool is exactly 100%: there is no whole-percent rounding to be careful about.
+        if self.is_five_hour() && self.resets_at.is_some() {
             (self.remaining - SAFETY_MARGIN).max(0.0)
         } else {
             self.remaining
+        }
+    }
+
+    fn read_interval(&self) -> TimeDelta {
+        if self.is_five_hour() {
+            FIVE_HOUR_READ_INTERVAL
+        } else {
+            READ_INTERVAL
         }
     }
 }
@@ -110,7 +147,10 @@ impl Observation {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct FamilyState {
+    /// The 5 h window on a paid plan, otherwise the only window read.
     reading: Option<Observation>,
+    /// The weekly window, kept next to a 5 h `reading` (only `/usage` reports both).
+    weekly: Option<Observation>,
     refusal: Option<Refusal>,
     calls: u64,
     input: u64,
@@ -178,7 +218,7 @@ impl Cache {
         extra_input: u64,
         output: u64,
         now: DateTime<Utc>,
-    ) -> (Window, bool) {
+    ) -> Window {
         let limited_until = refusal
             .and_then(|refusal| refusal.resets_at)
             .filter(|reset| *reset > now);
@@ -188,7 +228,7 @@ impl Cache {
                 Some(reset),
                 refusal.map(|refusal| refusal.read_at),
             )
-        } else if let Some(reading) = reading.filter(|reading| reading.resets_at > now) {
+        } else if let Some(reading) = reading.filter(|reading| reading.is_live(now)) {
             let remaining = reading.effective_remaining();
             let used = 100.0 - remaining;
             let usage = if remaining == 0.0 {
@@ -199,28 +239,82 @@ impl Cache {
                 let cost = cost::points(calls, extra_input, output);
                 Reading::Estimate((used + cost).min(100.0) as f32)
             };
-            (usage, Some(reading.resets_at), Some(reading.read_at))
+            (usage, reading.resets_at, Some(reading.read_at))
         } else {
             (
                 Reading::Unknown,
-                reading.map(|reading| reading.resets_at),
+                reading.and_then(|reading| reading.resets_at),
                 reading.map(|reading| reading.read_at),
             )
         };
-        let paid = match (read_at, resets_at) {
-            (Some(read_at), Some(resets_at)) => five_hour(read_at, resets_at),
-            _ => reading.is_some_and(|reading| five_hour(reading.read_at, reading.resets_at)),
-        };
-        (
-            Window {
+        Window {
+            name,
+            used,
+            resets_at,
+            read_at,
+            credits: None,
+        }
+    }
+
+    /// The windows of one family: one per reading (5 h and weekly), plus one for a live refusal
+    /// whose kind no reading covers (a weekly 429 on a plan read only through `swarm models`).
+    fn family_windows(
+        family: &str,
+        state: &FamilyState,
+        shared_refusal: Option<&Refusal>,
+        single_weekly: bool,
+        unattributed_cost: f64,
+        now: DateTime<Utc>,
+    ) -> Vec<Window> {
+        let refusal = state
+            .refusal
+            .iter()
+            .chain(shared_refusal)
+            .max_by_key(|refusal| refusal.read_at);
+        // Whether the refusal's reset is a 5 h or a weekly one; only known for a live reset.
+        let refusal_kind = refusal.and_then(|refusal| {
+            let resets_at = refusal.resets_at.filter(|reset| *reset > now)?;
+            Some(five_hour(refusal.read_at, resets_at))
+        });
+        let build = |reading: Option<&Observation>, refusal: Option<&Refusal>, five: bool| {
+            let name = if single_weekly && !five {
+                window_name(false, None)
+            } else {
+                window_name(five, Some(family))
+            };
+            let mut window = Self::window_from_state(
                 name,
-                used,
-                resets_at,
-                read_at,
-                credits: None,
-            },
-            paid,
-        )
+                reading,
+                refusal,
+                state.calls,
+                state.extra_input(),
+                state.output,
+                now,
+            );
+            if unattributed_cost > 0.0
+                && let Reading::Exact(used) | Reading::Estimate(used) = window.used
+            {
+                window.used =
+                    Reading::Estimate((f64::from(used) + unattributed_cost).min(100.0) as f32);
+            }
+            window
+        };
+        let readings: Vec<&Observation> = state.reading.iter().chain(&state.weekly).collect();
+        let mut windows = Vec::with_capacity(readings.len() + 1);
+        for reading in &readings {
+            let five = reading.is_five_hour();
+            let applies = refusal_kind.is_none_or(|kind| kind == five)
+                && refusal.is_some_and(|refusal| refusal.read_at > reading.read_at);
+            windows.push(build(Some(reading), refusal.filter(|_| applies), five));
+        }
+        match refusal_kind {
+            Some(five) if !readings.iter().any(|r| r.is_five_hour() == five) => {
+                windows.push(build(None, refusal, five));
+            }
+            _ if readings.is_empty() => windows.push(build(None, refusal, false)),
+            _ => {}
+        }
+        windows
     }
 
     fn status(&self, legacy: Option<Refusal>, now: DateTime<Utc>) -> Quota {
@@ -234,15 +328,18 @@ impl Cache {
             let active_families: Vec<_> = self
                 .families
                 .iter()
-                .filter(|(_, state)| state.reading.is_some() || state.refusal.is_some())
+                .filter(|(_, state)| {
+                    state.reading.is_some() || state.weekly.is_some() || state.refusal.is_some()
+                })
                 .collect();
             if !active_families.is_empty() {
                 let single_weekly = active_families.len() == 1
+                    && active_families[0].1.weekly.is_none()
                     && active_families[0]
                         .1
                         .reading
                         .as_ref()
-                        .is_some_and(|reading| !five_hour(reading.read_at, reading.resets_at));
+                        .is_some_and(|reading| !reading.is_five_hour());
                 // Unattributed usage recorded when `model` was omitted on a multi-family plan
                 // applies conservatively when no per-family reading clears it.
                 let unattributed_cost = if self.input > 0 || self.output > 0 {
@@ -250,52 +347,18 @@ impl Cache {
                 } else {
                     0.0
                 };
-                let mut windows = Vec::with_capacity(active_families.len());
-                let mut any_paid = false;
+                let mut windows = Vec::with_capacity(active_families.len() * 2);
                 for (family, state) in active_families {
-                    let reading = state.reading.as_ref();
-                    let refusal = state
-                        .refusal
-                        .iter()
-                        .chain(shared_refusal)
-                        .max_by_key(|refusal| refusal.read_at)
-                        .filter(|refusal| {
-                            reading.is_none_or(|reading| refusal.read_at > reading.read_at)
-                        });
-                    let is_five = match (
-                        refusal.and_then(|r| Some((r.read_at, r.resets_at?))),
-                        reading,
-                    ) {
-                        (Some((read_at, resets_at)), _) if resets_at > now => {
-                            five_hour(read_at, resets_at)
-                        }
-                        (_, Some(reading)) => five_hour(reading.read_at, reading.resets_at),
-                        _ => false,
-                    };
-                    let name = if single_weekly && !is_five {
-                        window_name(false, None)
-                    } else {
-                        window_name(is_five, Some(family))
-                    };
-                    let (mut window, paid) = Self::window_from_state(
-                        name,
-                        reading,
-                        refusal,
-                        state.calls,
-                        state.extra_input(),
-                        state.output,
+                    windows.extend(Self::family_windows(
+                        family,
+                        state,
+                        shared_refusal,
+                        single_weekly,
+                        unattributed_cost,
                         now,
-                    );
-                    if unattributed_cost > 0.0
-                        && let Reading::Exact(used) | Reading::Estimate(used) = window.used
-                    {
-                        window.used = Reading::Estimate(
-                            (f64::from(used) + unattributed_cost).min(100.0) as f32,
-                        );
-                    }
-                    any_paid |= paid;
-                    windows.push(window);
+                    ));
                 }
+                let any_paid = windows.iter().any(Window::is_five_hour);
                 let error = if windows.iter().any(|w| w.used == Reading::Limited) {
                     Some(LIMITED_MESSAGE)
                 } else if windows.iter().all(|w| w.used == Reading::Unknown) {
@@ -320,10 +383,10 @@ impl Cache {
             reading,
         ) {
             (Some((read_at, resets_at)), _) if resets_at > now => five_hour(read_at, resets_at),
-            (_, Some(reading)) => five_hour(reading.read_at, reading.resets_at),
+            (_, Some(reading)) => reading.is_five_hour(),
             _ => false,
         };
-        let (window, paid) = Self::window_from_state(
+        let window = Self::window_from_state(
             window_name(is_five, None),
             reading,
             refusal,
@@ -336,7 +399,7 @@ impl Cache {
         quota(
             "agy",
             vec![window],
-            paid.then(|| "AI Pro or Ultra".to_owned()),
+            is_five.then(|| "AI Pro or Ultra".to_owned()),
             match used {
                 Reading::Limited => Some(LIMITED_MESSAGE),
                 Reading::Unknown => Some("No current agy quota reading"),
@@ -374,7 +437,15 @@ fn read_agy_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
 }
 
 pub fn refresh_agy(home: &Path, room: &Path) {
-    let _ = update(&cache_dir(home), room, Utc::now(), None, None, None, probe);
+    let _ = update(
+        &cache_dir(home),
+        room,
+        Utc::now(),
+        None,
+        None,
+        None,
+        read_quota,
+    );
 }
 
 /// A manual refresh: reads the quota now, even under the five point guard, the retry interval or
@@ -388,7 +459,7 @@ pub fn refresh_agy_forced(home: &Path, room: &Path) -> Result<()> {
         None,
         None,
         true,
-        probe,
+        read_quota,
     )
 }
 
@@ -406,7 +477,7 @@ pub(crate) fn record_agy(
         Some(usage),
         refused,
         model,
-        probe,
+        read_quota,
     );
 }
 
@@ -439,7 +510,7 @@ impl Cache {
     fn latest_read_at(&self) -> Option<DateTime<Utc>> {
         self.families
             .values()
-            .filter_map(|family| family.reading.as_ref())
+            .flat_map(|family| family.reading.iter().chain(&family.weekly))
             .chain(self.reading.as_ref())
             .map(|reading| reading.read_at)
             .max()
@@ -520,12 +591,12 @@ impl Cache {
         if !self.families.is_empty() {
             return self.families.values().any(|family| {
                 family.reading.as_ref().is_some_and(|reading| {
-                    reading.resets_at > now && reading.effective_remaining() < MIN_PROBE_HEADROOM
+                    reading.is_live(now) && reading.effective_remaining() < MIN_PROBE_HEADROOM
                 })
             });
         }
         self.reading.as_ref().is_some_and(|reading| {
-            reading.resets_at > now && reading.effective_remaining() < MIN_PROBE_HEADROOM
+            reading.is_live(now) && reading.effective_remaining() < MIN_PROBE_HEADROOM
         })
     }
 
@@ -534,12 +605,7 @@ impl Cache {
             return true;
         }
         let expired_or_stale = |reading: &Observation| {
-            let interval = if five_hour(reading.read_at, reading.resets_at) {
-                FIVE_HOUR_READ_INTERVAL
-            } else {
-                READ_INTERVAL
-            };
-            reading.resets_at <= now || now - reading.read_at >= interval
+            !reading.is_live(now) || now - reading.read_at >= reading.read_interval()
         };
         if !self.families.is_empty() {
             let mut has_reading = false;
@@ -638,13 +704,30 @@ fn update_inner(
                 if force && state.refusal.as_ref().is_some_and(|r| r.read_at <= now) {
                     state.refusal = None;
                 }
-                let single_family = readings.len() == 1;
-                let mut updated = BTreeMap::new();
+                // `/usage` reports a 5 h and a weekly window per family. Keep the tighter reading
+                // of each kind; the 5 h one is the family's main reading.
+                let mut grouped: BTreeMap<String, Vec<Observation>> = BTreeMap::new();
                 for entry in readings {
-                    let mut family = state.families.remove(&entry.family).unwrap_or_default();
-                    if let Some(&(calls, input, output, extra_input)) =
-                        claim.families.get(&entry.family)
-                    {
+                    grouped.entry(entry.family).or_default().push(Observation {
+                        remaining: entry.remaining,
+                        resets_at: entry.resets_at,
+                        read_at: now,
+                        kind: entry.kind,
+                    });
+                }
+                let single_family = grouped.len() == 1;
+                let mut updated = BTreeMap::new();
+                for (name, observations) in grouped {
+                    let tightest = |five: bool| {
+                        observations
+                            .iter()
+                            .filter(|observation| observation.is_five_hour() == five)
+                            .min_by(|a, b| a.remaining.total_cmp(&b.remaining))
+                            .cloned()
+                    };
+                    let (five, weekly) = (tightest(true), tightest(false));
+                    let mut family = state.families.remove(&name).unwrap_or_default();
+                    if let Some(&(calls, input, output, extra_input)) = claim.families.get(&name) {
                         family.subtract_usage(calls, input, output, extra_input);
                     }
                     if single_family && (state.calls > 0 || state.input > 0 || state.output > 0) {
@@ -662,12 +745,11 @@ fn update_inner(
                     if force && family.refusal.as_ref().is_some_and(|r| r.read_at <= now) {
                         family.refusal = None;
                     }
-                    family.reading = Some(Observation {
-                        remaining: entry.remaining,
-                        resets_at: entry.resets_at,
-                        read_at: now,
-                    });
-                    updated.insert(entry.family, family);
+                    (family.reading, family.weekly) = match five {
+                        Some(five) => (Some(five), weekly),
+                        None => (weekly, None),
+                    };
+                    updated.insert(name, family);
                 }
                 state.families = updated;
             }
@@ -675,6 +757,74 @@ fn update_inner(
         })?;
     }
     Ok(())
+}
+
+/// Read the quota: `agy -p "/usage"` first (no model call, both windows), the `swarm models`
+/// probe when `/usage` fails or prints nothing parseable.
+fn read_quota() -> Result<Vec<FamilyReading>> {
+    read_with(usage, probe)
+}
+
+fn read_with(
+    usage: impl FnOnce() -> Result<Vec<FamilyReading>>,
+    fallback: impl FnOnce() -> Result<Vec<FamilyReading>>,
+) -> Result<Vec<FamilyReading>> {
+    usage().or_else(|_| fallback())
+}
+
+fn usage() -> Result<Vec<FamilyReading>> {
+    let mut cmd = Command::new("agy");
+    cmd.current_dir(std::env::temp_dir()).args(["-p", "/usage"]);
+    let output = capture(cmd, Duration::from_secs(30))?;
+    if !output.status.success() {
+        return Err(io::Error::other("agy /usage failed").into());
+    }
+    parse_usage(&output.stdout).context("agy /usage printed no quota lines")
+}
+
+/// The pool name's first word is its family: `Gemini Models` -> `Gemini`, `Claude and GPT
+/// models` -> `Claude`.
+fn pool_family(pool: &str) -> Option<String> {
+    model_family(pool.split_whitespace().next()?)
+}
+
+/// Parse the tab-separated lines of `/usage`: pool, window, remaining percent, reset time.
+/// Lines that do not fit (status text, other windows) are skipped; `None` when nothing fits.
+/// A reset of 1970-01-01 means the pool was never used and has no reset scheduled.
+fn parse_usage(bytes: &[u8]) -> Option<Vec<FamilyReading>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let readings: Vec<_> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').map(str::trim);
+            let (pool, window, remaining, reset) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            let window = window.to_ascii_lowercase();
+            let kind = if window.starts_with("weekly") {
+                Kind::Weekly
+            } else if window.starts_with("five hour") || window.starts_with("5 hour") {
+                Kind::FiveHour
+            } else {
+                return None;
+            };
+            let remaining: f64 = remaining.trim_end_matches('%').trim().parse().ok()?;
+            if !(0.0..=100.0).contains(&remaining) {
+                return None;
+            }
+            let resets_at = DateTime::parse_from_rfc3339(reset).ok()?.to_utc();
+            Some(FamilyReading {
+                family: pool_family(pool)?,
+                kind: Some(kind),
+                remaining,
+                resets_at: (resets_at.timestamp() > 0).then_some(resets_at),
+            })
+        })
+        .collect();
+    (!readings.is_empty()).then_some(readings)
 }
 
 fn probe() -> Result<Vec<FamilyReading>> {
@@ -735,8 +885,9 @@ fn parse_families(bytes: &[u8]) -> Option<Vec<FamilyReading>> {
                 .into_iter()
                 .map(|(family, (remaining, resets_at))| FamilyReading {
                     family,
+                    kind: None,
                     remaining,
-                    resets_at,
+                    resets_at: Some(resets_at),
                 })
                 .collect()
         })
@@ -752,7 +903,7 @@ fn parse(bytes: &[u8]) -> Option<(f64, DateTime<Utc>)> {
                 .total_cmp(&b.remaining)
                 .then(b.resets_at.cmp(&a.resets_at))
         })
-        .map(|reading| (reading.remaining, reading.resets_at))
+        .and_then(|reading| Some((reading.remaining, reading.resets_at?)))
 }
 
 #[cfg(test)]
@@ -762,12 +913,14 @@ mod tests {
 
     const SAMPLE: &[u8] = include_bytes!("../../tests/fixtures/agy-quota.json");
     const PAID: &[u8] = include_bytes!("../../tests/fixtures/agy-quota-paid.json");
+    const USAGE: &[u8] = include_bytes!("../../tests/fixtures/agy-usage-paid.txt");
 
     fn single(remaining: f64, resets_at: DateTime<Utc>) -> Vec<FamilyReading> {
         vec![FamilyReading {
             family: "Gemini".into(),
+            kind: None,
             remaining,
-            resets_at,
+            resets_at: Some(resets_at),
         }]
     }
 
@@ -787,13 +940,13 @@ mod tests {
         assert_eq!(families[0].family, "Claude");
         assert_eq!(families[0].remaining, 100.0);
         assert_eq!(
-            families[0].resets_at.to_rfc3339(),
+            families[0].resets_at.unwrap().to_rfc3339(),
             "2026-12-06T08:05:52+00:00"
         );
         assert_eq!(families[1].family, "Gemini");
         assert_eq!(families[1].remaining, 99.0);
         assert_eq!(
-            families[1].resets_at.to_rfc3339(),
+            families[1].resets_at.unwrap().to_rfc3339(),
             "2026-12-06T08:04:08+00:00"
         );
 
@@ -919,7 +1072,7 @@ mod tests {
         assert_eq!(quota.windows[1].used, Reading::Exact(3.0));
 
         // A 429 on Gemini marks only Gemini as Limited; Claude stays usable.
-        let gemini_reset = families[1].resets_at;
+        let gemini_reset = families[1].resets_at.unwrap();
         let refused_at = later + TimeDelta::minutes(1);
         let err = update(
             &cache,
@@ -961,7 +1114,7 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|entry| FamilyReading {
-                resets_at: paid_reset,
+                resets_at: Some(paid_reset),
                 ..entry
             })
             .collect();
@@ -1164,6 +1317,223 @@ mod tests {
         let after = read_agy_cached(&cache, dir.path(), reset);
         assert_eq!(after.windows[0].used, Reading::Unknown);
         assert!(after.windows[0].resets_at.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_paid_usage_output_into_both_windows_per_family() {
+        let readings = parse_usage(USAGE).unwrap();
+        assert_eq!(readings.len(), 4);
+        let find = |family: &str, kind| {
+            readings
+                .iter()
+                .find(|reading| reading.family == family && reading.kind == Some(kind))
+                .unwrap()
+        };
+        let weekly = find("Gemini", Kind::Weekly);
+        assert_eq!(weekly.remaining, 95.0);
+        assert_eq!(
+            weekly.resets_at.unwrap().to_rfc3339(),
+            "2026-12-13T03:04:08+00:00"
+        );
+        let five = find("Gemini", Kind::FiveHour);
+        assert_eq!(five.remaining, 86.0);
+        assert_eq!(
+            five.resets_at.unwrap().to_rfc3339(),
+            "2026-12-06T08:04:08+00:00"
+        );
+        // The Claude and GPT pool is the Claude family.
+        assert_eq!(find("Claude", Kind::Weekly).remaining, 100.0);
+        assert_eq!(find("Claude", Kind::FiveHour).remaining, 100.0);
+    }
+
+    #[test]
+    fn parses_free_and_plus_usage_with_a_weekly_line_only() {
+        let text = b"Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-08T20:07:57Z\n";
+        let readings = parse_usage(text).unwrap();
+        assert_eq!(
+            readings,
+            vec![FamilyReading {
+                family: "Gemini".into(),
+                kind: Some(Kind::Weekly),
+                remaining: 94.0,
+                resets_at: Some("2026-12-08T20:07:57Z".parse().unwrap()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_usage_reset_in_1970_means_never_used() {
+        let readings = parse_usage(USAGE).unwrap();
+        let claude: Vec<_> = readings
+            .iter()
+            .filter(|reading| reading.family == "Claude")
+            .collect();
+        assert_eq!(claude.len(), 2);
+        assert!(claude.iter().all(|reading| reading.resets_at.is_none()));
+        assert!(
+            readings
+                .iter()
+                .filter(|reading| reading.family == "Gemini")
+                .all(|reading| reading.resets_at.is_some())
+        );
+    }
+
+    #[test]
+    fn garbage_usage_output_is_not_a_reading_and_falls_back_to_the_probe() -> Result<()> {
+        for garbage in [
+            b"".as_slice(),
+            b"Error: not logged in\n",
+            b"Gemini Models\tSomething Else\t95%\t2026-12-13T03:04:08Z\n",
+            b"Gemini Models\tWeekly Limit Remaining\tmany\t2026-12-13T03:04:08Z\n",
+            b"Gemini Models\tWeekly Limit Remaining\t150%\t2026-12-13T03:04:08Z\n",
+            b"Gemini Models\tWeekly Limit Remaining\t95%\tsoon\n",
+            b"Gemini Models\tWeekly Limit Remaining\t95%\n",
+            &[0xff, 0xfe, b'\t'],
+        ] {
+            assert!(parse_usage(garbage).is_none(), "{garbage:?}");
+        }
+        // A status line before the table does not hide it.
+        let noisy = [b"Loading...\n".as_slice(), USAGE].concat();
+        assert_eq!(parse_usage(&noisy).unwrap().len(), 4);
+
+        let probe_readings = parse_families(PAID).unwrap();
+        let probed = Cell::new(0);
+        let fallback = || {
+            probed.set(probed.get() + 1);
+            Ok(probe_readings.clone())
+        };
+        let read = read_with(
+            || parse_usage(b"garbage").context("agy /usage printed no quota lines"),
+            fallback,
+        )?;
+        assert_eq!(probed.get(), 1);
+        assert_eq!(read, probe_readings);
+        // A usable /usage reply never reaches the probe.
+        let read = read_with(
+            || parse_usage(USAGE).context("no lines"),
+            || panic!("the probe costs quota and must not run"),
+        )?;
+        assert_eq!(read.len(), 4);
+        // A failing /usage command falls back too.
+        let read = read_with(|| anyhow::bail!("agy /usage failed"), fallback)?;
+        assert_eq!(probed.get(), 2);
+        assert_eq!(read, probe_readings);
+        Ok(())
+    }
+
+    #[test]
+    fn usage_gives_a_paid_plan_both_windows_per_family() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
+        let readings = parse_usage(USAGE).unwrap();
+        update(&cache, room, start, None, None, None, || {
+            Ok(readings.clone())
+        })?;
+        let quota = read_agy_cached(&cache, room, start);
+        let names: Vec<_> = quota.windows.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["5 h Claude", "Weekly Claude", "5 h Gemini", "Weekly Gemini"]
+        );
+        // Remaining becomes used. The 5 h window of a used pool keeps the 2 point margin:
+        // 86% remaining -> 84% effective -> 16% used. A never-used pool has no reset and
+        // reads 0% used; the weekly window has no margin.
+        assert_eq!(quota.windows[0].used, Reading::Exact(0.0));
+        assert_eq!(quota.windows[0].resets_at, None);
+        assert_eq!(quota.windows[1].used, Reading::Exact(0.0));
+        assert_eq!(quota.windows[1].resets_at, None);
+        assert_eq!(quota.windows[2].used, Reading::Exact(16.0));
+        assert_eq!(
+            quota.windows[2].resets_at,
+            Some("2026-12-06T08:04:08Z".parse()?)
+        );
+        assert_eq!(quota.windows[3].used, Reading::Exact(5.0));
+        assert_eq!(
+            quota.windows[3].resets_at,
+            Some("2026-12-13T03:04:08Z".parse()?)
+        );
+        assert_eq!(quota.plan.as_deref(), Some("AI Pro or Ultra"));
+        assert_eq!(quota.error, None);
+
+        // Both windows of a family follow the call's model.
+        let gemini = quota.for_model(Some("gemini-4-carbon-high"));
+        assert_eq!(gemini.windows.len(), 2);
+        assert_eq!(gemini.windows[0].name, "5 h Gemini");
+        assert_eq!(gemini.windows[1].name, "Weekly Gemini");
+
+        // After the 5 h reset only that window goes unknown; the weekly one stays.
+        let after = read_agy_cached(&cache, room, "2026-12-06T08:05:00Z".parse()?);
+        assert_eq!(after.windows[2].used, Reading::Unknown);
+        assert_eq!(after.windows[3].used, Reading::Exact(5.0));
+        // The unused pool never expires, but it is read again after the hour.
+        assert_eq!(after.windows[0].used, Reading::Exact(0.0));
+        let probes = Cell::new(0);
+        let read = || {
+            probes.set(probes.get() + 1);
+            Ok(readings.clone())
+        };
+        update(
+            &cache,
+            room,
+            start + TimeDelta::minutes(59),
+            None,
+            None,
+            None,
+            read,
+        )?;
+        assert_eq!(probes.get(), 0);
+        update(
+            &cache,
+            room,
+            start + TimeDelta::hours(1),
+            None,
+            None,
+            None,
+            read,
+        )?;
+        assert_eq!(probes.get(), 1);
+
+        // A weekly 429 limits the weekly window of that family only.
+        let refused_at = start + TimeDelta::hours(1) + TimeDelta::minutes(1);
+        let weekly_reset: DateTime<Utc> = "2026-12-13T03:04:08Z".parse()?;
+        let _ = update(
+            &cache,
+            room,
+            refused_at,
+            Some(Usage::default()),
+            Some(Some(weekly_reset)),
+            Some("gemini-4-carbon-high"),
+            || anyhow::bail!("fake probe refusal"),
+        );
+        let quota = read_agy_cached(&cache, room, refused_at);
+        assert_eq!(quota.windows[2].name, "5 h Gemini");
+        assert_eq!(quota.windows[2].used, Reading::Estimate(17.0));
+        assert_eq!(quota.windows[3].name, "Weekly Gemini");
+        assert_eq!(quota.windows[3].used, Reading::Limited);
+        assert_eq!(quota.windows[1].used, Reading::Exact(0.0));
+        Ok(())
+    }
+
+    #[test]
+    fn usage_on_a_weekly_only_plan_keeps_the_single_weekly_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
+        let readings =
+            parse_usage(b"Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-08T20:07:57Z\n")
+                .unwrap();
+        update(&cache, room, start, None, None, None, || {
+            Ok(readings.clone())
+        })?;
+        let quota = read_agy_cached(&cache, room, start);
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.windows[0].name, "Weekly");
+        assert_eq!(quota.windows[0].used, Reading::Exact(6.0));
+        assert_eq!(quota.plan, None);
         Ok(())
     }
 }
