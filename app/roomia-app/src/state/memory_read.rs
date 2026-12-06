@@ -8,8 +8,8 @@ use std::{
 
 use chrono::Utc;
 use roomia_core::{
-    room::{self, Room},
-    vault::Vault,
+    room::Room,
+    vault::{NoteActor, Vault},
 };
 
 use super::memory::{MemoryNote, Snapshot};
@@ -79,10 +79,8 @@ pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result
     if !vault.exists() {
         return Err("The room vault no longer exists.".into());
     }
-    let file = vault.root().join(rel);
-    room::atomic_write(&file, content.as_bytes()).map_err(|error| format!("{error:#}"))?;
     vault
-        .commit("user", "Update user note")
+        .save_user_note(NoteActor::User, relative, content)
         .map_err(|error| format!("{error:#}"))
 }
 
