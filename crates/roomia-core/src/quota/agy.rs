@@ -423,16 +423,17 @@ mod tests {
         let start: DateTime<Utc> = "2026-12-03T10:00:00Z".parse()?;
         let reset = parse(SAMPLE).unwrap().1;
         update(&cache, room, start, None, None, || Ok((4.0, reset)))?;
-        update(&cache, room, start, None, Some(Some(reset)), || {
+        let refused = start + TimeDelta::seconds(30);
+        update(&cache, room, refused, None, Some(Some(reset)), || {
             anyhow::bail!("the guard must keep this probe from running")
         })?;
         assert_eq!(
-            read_agy_cached(&cache, room, start).windows[0].used,
+            read_agy_cached(&cache, room, refused).windows[0].used,
             Reading::Limited
         );
         let now = start + TimeDelta::minutes(1);
-        let (paid, paid_reset) =
-            parse(include_bytes!("../../tests/fixtures/agy-quota-paid.json")).unwrap();
+        let (paid, _) = parse(include_bytes!("../../tests/fixtures/agy-quota-paid.json")).unwrap();
+        let paid_reset = now + TimeDelta::hours(5);
         update_inner(&cache, room, now, None, None, true, || {
             Ok((paid, paid_reset))
         })?;
