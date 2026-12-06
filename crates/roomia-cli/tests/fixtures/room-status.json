@@ -199,7 +199,7 @@
           "account": "cursor",
           "agent": "cursor",
           "agents": ["cursor"],
-          "error": "Cursor shows no balance; quota unknown",
+          "error": "Cursor quota not read yet; quota unknown",
           "plan": null,
           "windows": [
             {
@@ -222,7 +222,7 @@
           "account": "devin",
           "agent": "devin",
           "agents": ["devin"],
-          "error": "Devin shows no balance; quota unknown",
+          "error": "Devin quota not read yet; quota unknown",
           "plan": null,
           "windows": [
             {
@@ -476,7 +476,7 @@
           "account": "cursor",
           "agent": "cursor",
           "agents": ["cursor"],
-          "error": "Cursor shows no balance; quota unknown",
+          "error": "Cursor quota not read yet; quota unknown",
           "plan": null,
           "windows": [
             {
@@ -499,7 +499,7 @@
           "account": "devin",
           "agent": "devin",
           "agents": ["devin"],
-          "error": "Devin shows no balance; quota unknown",
+          "error": "Devin quota not read yet; quota unknown",
           "plan": null,
           "windows": [
             {

@@ -19,7 +19,7 @@ toml = "1.2"
 toml_edit = "0.25"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "term"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -68,7 +68,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 
 [cursor]
 # Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
-# Cursor shows no balance, so its quota is unknown; the free plan's limits are unknown too.
+# Quota comes from `agent usage` (read by `roomia quota`); until it is read, it is unknown.
 # model = "auto"       # an id from `agent --list-models`
 # role = "junior"      # roles that restrict the shell (intern) are refused
 # default_role = "junior"
@@ -84,7 +84,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 
 [devin]
 # Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
-# Devin shows no balance, so its quota is unknown; the free plan's limits are unknown too.
+# Quota comes from devin's `/usage` screen (read by `roomia quota`); until it is read, it is unknown.
 # model = "adaptive"    # a family slug, alias or model UID from `devin models`
 # role = "junior"       # roles that restrict the shell (intern) are refused
 # default_role = "junior"
