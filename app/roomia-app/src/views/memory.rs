@@ -20,7 +20,7 @@ use super::{
     RoomiaApp,
     widgets::{button, hsla, note as note_message, pill, tip},
 };
-use crate::state::line_input::edit_chars;
+use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::{
         graph_sim::Vec2,
@@ -509,9 +509,10 @@ impl RoomiaApp {
             .child(
                 button(&theme, "memory-cancel-edit", "Close", false).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.memory.editor = None;
                         this.memory_input = super::MemoryInput::None;
-                        this.memory.error = None;
+                        if let Some(relative) = this.memory.close_editor() {
+                            this.discard_new_note(relative, cx);
+                        }
                         cx.notify();
                     },
                 )),
@@ -882,15 +883,16 @@ impl RoomiaApp {
     }
 
     fn memory_input_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let typed = typed(
+            keystroke.key_char.as_deref(),
+            keystroke.modifiers.control,
+            keystroke.modifiers.platform,
+        );
         match self.memory_input {
             super::MemoryInput::Search => {
                 let mut chars: Vec<char> = self.memory.search.chars().collect();
-                edit_chars(
-                    &mut chars,
-                    &mut self.memory_cursor,
-                    &event.keystroke.key,
-                    event.keystroke.key_char.as_deref(),
-                );
+                edit_chars(&mut chars, &mut self.memory_cursor, &keystroke.key, typed);
                 self.memory.search = chars.into_iter().collect();
                 self.memory_scroll = gpui::UniformListScrollHandle::new();
                 cx.notify();
@@ -900,17 +902,37 @@ impl RoomiaApp {
                     return;
                 };
                 let mut chars: Vec<char> = editor.text.chars().collect();
-                edit_chars(
-                    &mut chars,
-                    &mut self.memory_cursor,
-                    &event.keystroke.key,
-                    event.keystroke.key_char.as_deref(),
-                );
+                edit_chars(&mut chars, &mut self.memory_cursor, &keystroke.key, typed);
                 editor.text = chars.into_iter().collect();
                 cx.notify();
             }
             super::MemoryInput::None => {}
         }
+    }
+
+    /// Removes the empty file "New note" made for a note closed without saving, then reads the
+    /// vault again so it leaves the tree.
+    fn discard_new_note(&mut self, relative: String, cx: &mut Context<Self>) {
+        let Some(room) = self.shell.selected().map(ToOwned::to_owned) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { crate::state::memory_read::discard_empty_note(&room, &relative) },
+                )
+                .await;
+            let _ = this.update(cx, |app, cx| match result {
+                Ok(true) => app.read_memory(cx),
+                Ok(false) => {}
+                Err(error) => {
+                    app.memory.error = Some(error);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn create_memory_note(&mut self, cx: &mut Context<Self>) {

@@ -32,7 +32,7 @@ use super::{
 use crate::{
     state::{
         dropdown::{Dropdown, SettingCard, TopCard},
-        line_input::{LineInput, Outcome},
+        line_input::{self, LineInput, Outcome},
         settings::{SettingsSource, ms},
         settings_view::{
             self, APPEARANCE, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
@@ -1860,12 +1860,22 @@ impl SettingsWindow {
         if key.as_str() != target.key() {
             return;
         }
-        match input.key(&event.keystroke.key, event.keystroke.key_char.as_deref()) {
+        let keystroke = &event.keystroke;
+        let typed = line_input::typed(
+            keystroke.key_char.as_deref(),
+            keystroke.modifiers.control,
+            keystroke.modifiers.platform,
+        );
+        match input.key(&keystroke.key, typed) {
             Outcome::Edited => {}
             Outcome::Cancel => self.view.editing = None,
             Outcome::Submit => {
-                let text = input.text();
-                self.view.editing = None;
+                let Some(text) = self.view.submit() else {
+                    // Another save is running; the text stays in the open input for a retry.
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                };
                 if target.key() == SAVE_AS {
                     let name = text.trim().to_owned();
                     if !name.is_empty() {
@@ -2059,15 +2069,7 @@ impl SettingsWindow {
                             SettingsFile::load(&path).map_err(|error| format!("{error:#}")),
                         ),
                         _ => {
-                            let loaded = match std::fs::read_to_string(&path) {
-                                Err(_) => Loaded::Default,
-                                Ok(text) => match Theme::parse(&text) {
-                                    Ok(theme) => Loaded::File(Box::new(theme)),
-                                    Err(error) => {
-                                        Loaded::Error(format!("{}: {error}", path.display()))
-                                    }
-                                },
-                            };
+                            let loaded = Loaded::read(&path);
                             Reread::Appearance(TomlFile::load(&path).ok(), loaded)
                         }
                     }

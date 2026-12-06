@@ -1,8 +1,15 @@
 //! Text editing by key name, shared by the Memory editor (many lines) and the Settings view's
 //! single-line inputs.
 
+/// The text a key types: its `key_char`, or nothing while Ctrl or the platform key is held, so a
+/// shortcut such as Ctrl+C does not type a letter.
+pub fn typed(key_char: Option<&str>, control: bool, platform: bool) -> Option<&str> {
+    if control || platform { None } else { key_char }
+}
+
 /// Applies one key to `chars` at `cursor`. `typed` is the character the key produced with its
-/// modifiers (`key_char`), used for printable keys so Shift gives capitals and symbols.
+/// modifiers (`key_char`, see [`typed`]); a key that typed nothing (a shortcut, a dead key)
+/// inserts nothing, rather than its key name.
 pub fn edit_chars(chars: &mut Vec<char>, cursor: &mut usize, key: &str, typed: Option<&str>) {
     *cursor = (*cursor).min(chars.len());
     match key {
@@ -30,8 +37,10 @@ pub fn edit_chars(chars: &mut Vec<char>, cursor: &mut usize, key: &str, typed: O
         "enter" => insert_char(chars, cursor, '\n'),
         "tab" => insert_char(chars, cursor, '\t'),
         "space" => insert_char(chars, cursor, ' '),
-        key => {
-            let text = typed.unwrap_or(key);
+        _ => {
+            let Some(text) = typed else {
+                return;
+            };
             let mut letters = text.chars();
             if let (Some(character), None) = (letters.next(), letters.next())
                 && !character.is_control()
@@ -140,5 +149,19 @@ mod tests {
         assert_eq!(cursor, 3);
         edit_chars(&mut chars, &mut cursor, "enter", None);
         assert_eq!(chars.iter().collect::<String>(), "ab\n\ncd");
+    }
+
+    #[test]
+    fn shortcuts_and_dead_keys_type_nothing() {
+        let mut input = LineInput::new("ab");
+        // Ctrl+C: GPUI may still report `key_char` "c"; the held Ctrl drops it.
+        input.key("c", typed(Some("c"), true, false));
+        input.key("a", typed(Some("a"), false, true));
+        // A dead key or a shortcut with no `key_char` must not type its key name.
+        input.key("c", None);
+        input.key("[", typed(None, true, false));
+        assert_eq!(input.text(), "ab");
+        input.key("c", typed(Some("ç"), false, false));
+        assert_eq!(input.text(), "abç");
     }
 }

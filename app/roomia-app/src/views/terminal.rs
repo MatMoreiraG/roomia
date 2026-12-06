@@ -859,11 +859,12 @@ impl RoomiaApp {
         self.leaders.get(room).map(LeaderPane::live)
     }
 
-    /// Focus the selected room's terminal, if it has one.
+    /// Focus the selected room's terminal, if it has one and the Leader tab shows it.
     pub(super) fn focus_selected_terminal(&self, window: &mut Window, cx: &mut App) {
         if let Some(pane) = self
             .shell
             .selected()
+            .filter(|_| self.shown_tab().on_show().focus_terminal)
             .and_then(|room| self.leaders.get(room))
         {
             pane.view.read(cx).focus_handle(cx).focus(window, cx);
