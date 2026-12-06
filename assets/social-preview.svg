@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <rect width="1280" height="640" fill="#161719"/>
+  <g transform="translate(300 192)">
+    <rect width="256" height="256" rx="80" fill="#3446f0"/>
+    <rect x="80" y="80" width="96" height="96" rx="32" fill="#c3caff"/>
+  </g>
+  <text x="620" y="352" font-family="sans-serif" font-weight="600" font-size="132" fill="#e8eaf0">roomia</text>
+</svg>
