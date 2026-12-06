@@ -27,7 +27,8 @@
 //!
 //! Part 2:
 //! - [`setup`]: the install questionnaire's files: `profiles/NAME.toml` and
-//!   `[profile] default = "NAME"` in `config.toml`, which [`default_name`] reads.
+//!   `profile.default` in `settings.json`, which [`default_name`] reads (with `config.toml` as a
+//!   fallback).
 //! - [`leader`]: a leader change to a marked setting, written to the room file and logged (what,
 //!   when, why, by whom) in the room's `profile-changes.jsonl`; a fixed setting is refused.
 //! - [`custom`]: compares the room files with [`Profile::render`]. Differences in fixed settings
@@ -52,6 +53,7 @@ use crate::{
     roles,
     room::Room,
     route::{self, Settings, valid_agent_name},
+    settings::{self, SettingsFile},
 };
 
 /// The profile roomia ships; it gives the settings a room had before profiles existed.
@@ -141,22 +143,34 @@ pub fn read(name: &str) -> Result<(Source, String)> {
     }
 }
 
-/// The user's default profile: `[profile] default` in the user `config.toml`, else
-/// [`STANDARD`]. The install questionnaire ([`setup`]) sets it.
+/// The user's default profile: `profile.default` in `settings.json`, falling back to
+/// `[profile] default` in `config.toml`, else [`STANDARD`]. The install questionnaire
+/// ([`setup`]) sets it.
 pub fn default_name() -> Result<String> {
     Ok(configured_default()?.unwrap_or_else(|| STANDARD.into()))
 }
 
-/// The user `config.toml`, which holds `[profile] default`.
+/// The user `config.toml`, kept as a fallback for `[profile] default`.
 pub fn config_file() -> Option<PathBuf> {
     config_root().map(|root| root.join("config.toml"))
 }
 
-/// `[profile] default` in the user `config.toml`, when it is set.
+/// `profile.default` in `settings.json`, falling back to `[profile] default` in `config.toml`,
+/// when set.
 pub fn configured_default() -> Result<Option<String>> {
-    let Some(path) = config_file() else {
+    let Some(dir) = config_root() else {
         return Ok(None);
     };
+    configured_default_in(&dir)
+}
+
+pub(crate) fn configured_default_in(dir: &Path) -> Result<Option<String>> {
+    let settings_path = dir.join(settings::FILE_NAME);
+    let file = SettingsFile::load(&settings_path)?;
+    if file.explicit("profile.default").is_some() {
+        return Ok(Some(file.settings().profile.default.clone()));
+    }
+    let path = dir.join("config.toml");
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -799,5 +813,56 @@ model = "sonnet"
         for bad in ["", "-x", "_x", "A", "a/b", "a.b", "..", &"x".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn configured_default_reads_settings_json_before_config_toml() -> Result<()> {
+        // Only settings.json.
+        let json_only = tempfile::tempdir()?;
+        fs::write(
+            json_only.path().join("settings.json"),
+            r#"{"profile": {"default": "from-json"}}"#,
+        )?;
+        assert_eq!(
+            configured_default_in(json_only.path())?.as_deref(),
+            Some("from-json")
+        );
+
+        // Only config.toml.
+        let toml_only = tempfile::tempdir()?;
+        fs::write(
+            toml_only.path().join("config.toml"),
+            "[profile]\ndefault = \"from-toml\"\n",
+        )?;
+        assert_eq!(
+            configured_default_in(toml_only.path())?.as_deref(),
+            Some("from-toml")
+        );
+
+        // Both present with a conflict: settings.json wins.
+        let both = tempfile::tempdir()?;
+        fs::write(
+            both.path().join("config.toml"),
+            "[profile]\ndefault = \"from-toml\"\n",
+        )?;
+        fs::write(
+            both.path().join("settings.json"),
+            r#"{"profile": {"default": "from-json"}}"#,
+        )?;
+        assert_eq!(
+            configured_default_in(both.path())?.as_deref(),
+            Some("from-json")
+        );
+
+        // settings.json without profile.default falls back to config.toml.
+        fs::write(
+            both.path().join("settings.json"),
+            r#"{"poll": {"room_ms": 500}}"#,
+        )?;
+        assert_eq!(
+            configured_default_in(both.path())?.as_deref(),
+            Some("from-toml")
+        );
+        Ok(())
     }
 }
