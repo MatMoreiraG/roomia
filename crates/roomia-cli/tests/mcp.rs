@@ -19,6 +19,10 @@ fn request(id: u32, method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
 }
 
+const OUTSIDE_REASON: &str = "Standalone fixture work.";
+
+const OUTSIDE_CALL: [&str; 3] = ["call", "--plan=none", "--reason=Standalone fixture work."];
+
 fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
 }
@@ -250,7 +254,14 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let mcp = |name, args| -> Result<Value> {
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
-    let mut args = json!({"agent":"codex", "task":"Review the patch", "model":"other-model"});
+    let plan = data(&mcp(
+        "plan",
+        json!({"goal":"Review the patch","paths":["a","b","c","d"],"max_tasks":4}),
+    )?);
+    let mut args = json!({
+        "agent":"codex", "task":"Review the patch", "model":"other-model",
+        "plan":{"id":plan["id"],"task":1},
+    });
     for agent in ["codex", "auto"] {
         args["agent"] = agent.into();
         let refusal = mcp("call_agent", args.clone())?;
@@ -278,8 +289,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 
     args.as_object_mut().unwrap().remove("reason");
     args["model"] = "default-model".into();
+    args["plan"]["task"] = 2.into();
     data(&mcp("call_agent", args.clone())?);
     args["model"] = "other-model".into();
+    args["plan"]["task"] = 3.into();
     fs::write(
         room.path().join("room.toml"),
         "[leader]\nrequire_model_reason = false\n",
@@ -288,6 +301,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
 
     fs::write(room.path().join("room.toml"), "")?;
     fs::write(&routing, models)?;
+    args["plan"]["task"] = 4.into();
     let reply = data(&mcp("call_agent", args)?);
     let warning = reply["model_hint"].as_str().unwrap();
     assert!(
@@ -329,7 +343,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     let call = |task, background| {
         mcp(
             "call_agent",
-            json!({"agent":"codex", "task":task, "background":background, "timeout":"8s"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex", "task":task, "background":background, "timeout":"8s"}),
         )
     };
     let selector = |id: &Value| json!({"id": format!("id {}", id.as_str().unwrap())});
@@ -450,7 +464,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     let call = |agent: &str, task: &str| {
         tool_data(
             "call_agent",
-            json!({"agent":agent, "task":task, "background":true, "timeout":"10s"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent, "task":task, "background":true, "timeout":"10s"}),
         )
     };
     let release = |task: &str| fs::write(room.path().join(format!("release-{task}")), "");
@@ -702,6 +716,8 @@ fn scripted_conversation() -> Result<()> {
         .iter()
         .find(|tool| tool["name"] == "call_agent")
         .unwrap();
+    assert_eq!(call["inputSchema"]["required"], json!(["task", "plan"]));
+    assert_eq!(call["inputSchema"]["then"]["required"], json!(["reason"]));
     assert!(
         call["inputSchema"]["properties"]
             .get("override_quota_prediction")
@@ -776,7 +792,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     let call = tool(
         1,
         "call_agent",
-        json!({"agent":"codex","task":"First line\nDetails","model":"fixture","effort":"xhigh"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"First line\nDetails","model":"fixture","effort":"xhigh"}),
     );
     let calls = transcript(
         &room,
@@ -924,20 +940,26 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         Ok(transcript(&room, dir.path(), &[tool(1, name, args)], false)?.remove(0))
     };
     let call = |args| mcp("call_agent", args);
-    let first = data(&call(json!({"agent":"codex","task":"First task"}))?);
+    let first = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"First task"}),
+    )?);
     assert_eq!(first["session_id"], "thread-1");
     let id = first["id"].as_str().unwrap();
-    let second = data(&call(json!({"agent":"codex","task":"Second task"}))?);
+    let second = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Second task"}),
+    )?);
     assert_eq!(second["session_id"], "thread-2");
     let second_id = second["id"].as_str().unwrap();
     let prefix = (1..=id.len())
         .map(|len| &id[..len])
         .find(|prefix| !second_id.starts_with(prefix))
         .unwrap();
-    let wrong = call(json!({"agent":"claude","task":"Wrong agent","continue":prefix}))?;
+    let wrong = call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"Wrong agent","continue":prefix}),
+    )?;
     assert!(content(&wrong).contains("belongs to codex, expected claude"));
     let third = data(&call(
-        json!({"agent":"codex","task":"Latest","continue":true}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Latest","continue":true}),
     )?);
     assert_eq!(third["session_id"], "thread-2");
     assert_eq!(third["input_tokens"], 250);
@@ -966,7 +988,9 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         config_path,
         format!("{original}\n[calls]\nmax_context = 120\n"),
     )?;
-    let fourth = data(&call(json!({"task":"Use the old job","continue":id}))?);
+    let fourth = data(&call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Use the old job","continue":id}),
+    )?);
     assert_eq!(fourth["session_id"], "thread-3");
     let prompt = fs::read_to_string(workspace.join(".fixture-prompt"))?;
     assert!(
@@ -981,7 +1005,15 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         "[codex]\non_max_context = 'compact'\n",
     )?;
     assert_eq!(
-        cli(&["call", "codex", "Compact old job", "--continue", id])?,
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "Compact old job",
+            "--continue",
+            id
+        ])?,
         "Reply from thread-1\n"
     );
     assert!(
@@ -1057,9 +1089,13 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
             &transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?[0],
         ))
     };
-    let first = call(json!({"agent":"claude","task":"Claude first task"}))?;
+    let first = call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"Claude first task"}),
+    )?;
     let id = first["id"].as_str().unwrap();
-    let second = call(json!({"agent":"claude","task":"Fallback","continue":id}))?;
+    let second = call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"Fallback","continue":id}),
+    )?;
     assert_eq!(second["session_id"], "claude-fresh");
     let args = fs::read_to_string(room.path().join("args"))?;
     assert!(args.contains("Previous task\nClaude first task"));
@@ -1072,7 +1108,9 @@ echo '{"type":"result","result":"Claude reply","usage":{"input_tokens":120001,"o
             .contains("compaction is unavailable")
     );
     fs::write(room.path().join("supported"), "")?;
-    let third = call(json!({"agent":"claude","task":"Compact","continue":id}))?;
+    let third = call(
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"Compact","continue":id}),
+    )?;
     assert_eq!(third["session_id"], "claude-original");
     assert_eq!(third["input_tokens"], 120001);
     let args = fs::read_to_string(room.path().join("args"))?;
@@ -1119,7 +1157,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"R
             tool(
                 4,
                 "call_agent",
-                json!({"agent":"auto","kind":"review","task":"Format files","role":"junior"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","kind":"review","task":"Format files","role":"junior"}),
             ),
         ],
         false,
@@ -1230,13 +1268,13 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
             tool(
                 3,
                 "call_agent",
-                json!({"agent":"opencode","task":"Format files"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"Format files"}),
             ),
             tool(
                 4,
                 "call_agent",
-                json!({"agent":"opencode","task":"Format files","model":"example/paid",
-                       "session_hours": 3, "reason": "Junior formatting; my 5h is busy\nUse the paid model for this comparison."}),
+                json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
+                       "session_hours": 3, "reason": "This standalone formatting comparison needs the paid model."}),
             ),
         ],
         false,
@@ -1266,7 +1304,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let decision = &data(&status[0])["decision"];
     assert_eq!(
         decision["reason"],
-        "Junior formatting; my 5h is busy\nUse the paid model for this comparison."
+        "This standalone formatting comparison needs the paid model."
     );
     assert_eq!(decision["session_hours"], 3.0);
     assert!(decision["at"].is_string() && decision["windows"].is_array());
@@ -1320,11 +1358,15 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         &room,
         dir.path(),
         &[
-            tool(1, "call_agent", json!({"task":"Format files"})),
+            tool(
+                1,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files"}),
+            ),
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit",
+                json!({"plan":"none","agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit",
                        "reason":"Exercise the same explicit model on both attempts."}),
             ),
         ],
@@ -1372,7 +1414,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     let preview = String::from_utf8(preview.stdout)?;
     assert!(preview.starts_with("codex: senior task"));
     assert!(preview.contains("codex (model example/codex,"));
-    let turn = cli(&["call", "auto", "Design a cache"])?;
+    let turn = cli(&[
+        "call",
+        "--plan=none",
+        "--reason=Standalone fixture work.",
+        "auto",
+        "Design a cache",
+    ])?;
     assert!(
         turn.status.success(),
         "{}",
@@ -1380,9 +1428,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     );
     assert_eq!(String::from_utf8(turn.stdout)?.trim(), "Done");
     assert!(
-        cli(&["call", "codex", "Format files", "--model", "example/cli"])?
-            .status
-            .success()
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "Format files",
+            "--model",
+            "example/cli"
+        ])?
+        .status
+        .success()
     );
     assert!(fs::read_to_string(room.path().join("codex-args"))?.contains("-m\nexample/cli\n"));
 
@@ -1390,7 +1446,17 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
-    assert!(cli(&["call", "codex", "Format files"])?.status.success());
+    assert!(
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "Format files"
+        ])?
+        .status
+        .success()
+    );
     let costs = costs()?;
     assert_eq!(costs.len(), 5);
     assert_eq!(costs[0]["model"], "example/codex");
@@ -1410,7 +1476,11 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     let response = transcript(
         &room,
         dir.path(),
-        &[tool(1, "call_agent", json!({"task":"Format the board"}))],
+        &[tool(
+            1,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format the board"}),
+        )],
         false,
     )?;
     assert_eq!(response[0]["result"]["isError"], true);
@@ -1447,12 +1517,12 @@ fn call_agent_reply_warns_for_intern_cap_but_not_senior() -> Result<()> {
             tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex-intern","task":long_task,"background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-intern","task":long_task,"background":true}),
             ),
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"codex-senior","task":"summarize source files","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-senior","task":"summarize source files","background":true}),
             ),
         ],
         false,
@@ -1555,6 +1625,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let queued = data(&mcp(
         "call_agent",
         json!({
+            "plan":"none","reason":OUTSIDE_REASON,
             "agent":"codex", "task":"wait-for-release", "background":false, "timeout":"1m", "effort":"high", "estimate":90.0,
         }),
     )?);
@@ -1713,6 +1784,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     )?;
     let output = cli(&[
         "call",
+        "--plan=none",
+        "--reason=Standalone fixture work.",
         "codex",
         "timeout-me",
         "--timeout",
@@ -1750,26 +1823,53 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     )?;
     let notice = "Your previous request was cancelled before it finished; ignore it unless this message repeats it.";
     let last_prompt = room.path().join("last-prompt");
-    assert!(cli(&["call", "codex", "after timeout"])?.status.success());
+    assert!(
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "after timeout"
+        ])?
+        .status
+        .success()
+    );
     assert_eq!(fs::read_to_string(&last_prompt)?, "after timeout");
     assert!(
-        cli(&["call", "codex", "resume timeout", "--continue", timed_id])?
-            .status
-            .success()
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "resume timeout",
+            "--continue",
+            timed_id
+        ])?
+        .status
+        .success()
     );
     assert_eq!(
         fs::read_to_string(&last_prompt)?,
         format!("{notice}\nresume timeout")
     );
     assert!(
-        cli(&["call", "codex", "second after timeout", "--continue"])?
-            .status
-            .success()
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "second after timeout",
+            "--continue"
+        ])?
+        .status
+        .success()
     );
     assert_eq!(fs::read_to_string(&last_prompt)?, "second after timeout");
 
     let output = cli(&[
         "call",
+        "--plan=none",
+        "--reason=Standalone fixture work.",
         "codex",
         "cancel-me",
         "--background",
@@ -1792,7 +1892,15 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         Err(fs::TryLockError::WouldBlock)
     ));
     // Fresh calls of one agent run side by side; a continuing one waits for the running call.
-    let output = cli(&["call", "codex", "queue-me", "--background", "--continue"])?;
+    let output = cli(&[
+        "call",
+        "--plan=none",
+        "--reason=Standalone fixture work.",
+        "codex",
+        "queue-me",
+        "--background",
+        "--continue",
+    ])?;
     assert!(output.status.success());
     let queued: Value = serde_json::from_slice(&output.stdout)?;
     let queued_id = format!("id {}", queued["id"].as_str().unwrap());
@@ -1843,15 +1951,32 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     );
 
     assert!(
-        cli(&["call", "codex", "after cancellation", "--continue"])?
-            .status
-            .success()
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "after cancellation",
+            "--continue"
+        ])?
+        .status
+        .success()
     );
     assert_eq!(
         fs::read_to_string(&last_prompt)?,
         format!("{notice}\nafter cancellation")
     );
-    assert!(cli(&["call", "codex", "ordinary call"])?.status.success());
+    assert!(
+        cli(&[
+            "call",
+            "--plan=none",
+            "--reason=Standalone fixture work.",
+            "codex",
+            "ordinary call"
+        ])?
+        .status
+        .success()
+    );
     assert_eq!(fs::read_to_string(last_prompt)?, "ordinary call");
     assert!(!room.path().join("queued-started").exists());
     Ok(())
@@ -2568,7 +2693,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         tool(
             1,
             "call_agent",
-            json!({"agent":"codex","task":"slow","timeout":"4s"})
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"slow","timeout":"4s"})
         )
     )?;
     let started = std::time::Instant::now();
@@ -2619,7 +2744,11 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
         Ok(transcript(
             &room,
             dir.path(),
-            &[tool(1, "call_agent", json!({"task":"Format files"}))],
+            &[tool(
+                1,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"task":"Format files"}),
+            )],
             false,
         )?
         .remove(0))
@@ -2843,7 +2972,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     }
 
     fn call(&self, args: &[&str]) -> Result<Value> {
-        let output = self.command().arg("call").args(args).output()?;
+        let output = self.command().args(OUTSIDE_CALL).args(args).output()?;
         anyhow::ensure!(
             output.status.success(),
             "{}",
@@ -3088,7 +3217,7 @@ fn isolated_merge_conflict_keeps_the_losing_branch_and_both_versions() -> Result
             &[tool(
                 1,
                 "call_agent",
-                json!({"agent":"chair-b", "task":"conflict", "worktree":true, "background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"chair-b", "task":"conflict", "worktree":true, "background":true}),
             )],
             false,
         )?[0],
@@ -3190,7 +3319,8 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
 
     let first = fixture
         .command()
-        .args(["call", "chair-a", "dirty"])
+        .args(OUTSIDE_CALL)
+        .args(["chair-a", "dirty"])
         .output()?;
     let stderr = String::from_utf8_lossy(&first.stderr);
     assert!(first.status.success(), "{stderr}");
@@ -3216,7 +3346,8 @@ fn writing_jobs_use_their_own_checkout_by_default_after_a_disk_estimate() -> Res
     // Once per room.
     let second = fixture
         .command()
-        .args(["call", "chair-a", "ordinary"])
+        .args(OUTSIDE_CALL)
+        .args(["chair-a", "ordinary"])
         .output()?;
     let stderr = String::from_utf8_lossy(&second.stderr);
     assert!(second.status.success(), "{stderr}");
@@ -3249,7 +3380,12 @@ fn the_first_mcp_writing_call_returns_the_disk_estimate_before_its_checkout() ->
         )?;
         Ok(data(&reply[0]))
     };
-    let call = |task: &str| mcp("call_agent", json!({"agent": "chair-a", "task": task}));
+    let call = |task: &str| {
+        mcp(
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent": "chair-a", "task": task}),
+        )
+    };
     // The estimate moves the first call to the background, so the leader reads it while the
     // job starts and can cancel it.
     let first = call("dirty")?;
@@ -3283,7 +3419,8 @@ fn the_default_falls_back_quietly_outside_git() -> Result<()> {
     fs::rename(project.join(".git"), fixture.root.path().join("git-backup"))?;
     let output = fixture
         .command()
-        .args(["call", "chair-a", "ordinary"])
+        .args(OUTSIDE_CALL)
+        .args(["chair-a", "ordinary"])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -3305,7 +3442,8 @@ fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() ->
     let project = fixture.room.workspace();
     let output = fixture
         .command()
-        .args(["call", "chair-a", "ordinary"])
+        .args(OUTSIDE_CALL)
+        .args(["chair-a", "ordinary"])
         .output()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -3383,6 +3521,7 @@ fn explicit_read_only_senior_calls_keep_shell_access_and_block_writes() -> Resul
             1,
             "call_agent",
             json!({
+                "plan":"none","reason":OUTSIDE_REASON,
                 "agent": "chair-b",
                 "task": "verify-read-only in MCP",
                 "role": "senior",
@@ -3735,7 +3874,8 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
     let fixture = WorktreeFixture::new(true, "off")?;
     let output = fixture
         .command()
-        .args(["call", "chair-a", "protected", "--role", "junior"])
+        .args(OUTSIDE_CALL)
+        .args(["chair-a", "protected", "--role", "junior"])
         .output()?;
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr)?;
@@ -3885,7 +4025,7 @@ fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
             &[tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
             )],
             false,
         )?[0],
@@ -3900,12 +4040,12 @@ fn read_only_jobs_run_while_a_writer_holds_the_workspace() -> Result<()> {
             tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex-intern","task":"read","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-intern","task":"read","background":true}),
             ),
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"codex-reader","task":"read","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-reader","task":"read","background":true}),
             ),
         ],
         false,
@@ -3932,7 +4072,7 @@ fn start_workspace_job(room: &Room, root: &Path, agent: &str, task: &str) -> Res
         &[tool(
             1,
             "call_agent",
-            json!({"agent":agent,"task":task,"timeout":"10s","background":true}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":agent,"task":task,"timeout":"10s","background":true}),
         )],
         false,
     )?;
@@ -4035,7 +4175,7 @@ fn a_local_call_on_an_unavailable_machine_is_refused_without_a_failed_job() -> R
     fs::set_permissions(&control, fs::Permissions::from_mode(0o700))?;
     for background in [false, true] {
         let mut call = cli(&room, root);
-        call.args(["call", "local", "summarise"]);
+        call.args(OUTSIDE_CALL).args(["local", "summarise"]);
         if background {
             call.arg("--background");
         }
@@ -4089,7 +4229,8 @@ esac
         .arg("--room")
         .arg(room.path())
         .env("PATH", std::env::join_paths([root, room.path()])?)
-        .args(["call", "local", "write deliverable", "--background"])
+        .args(OUTSIDE_CALL)
+        .args(["local", "write deliverable", "--background"])
         .output()?;
     assert!(
         background.status.success(),
@@ -4167,7 +4308,7 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
             &[tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"hold-workspace","timeout":"10s","background":true}),
             )],
             false,
         )?[0],
@@ -4181,7 +4322,7 @@ fn waiting_jobs_show_the_workspace_holder_and_start_timing_on_acquisition() -> R
             &[tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex-waiter","task":"wait-workspace","estimate":0.025,"background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-waiter","task":"wait-workspace","estimate":0.025,"background":true}),
             )],
             false,
         )?[0],
@@ -4305,7 +4446,7 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
         tool(
             1,
             "call_agent",
-            json!({"agent":"codex","task":"first","timeout":"8s"})
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"first","timeout":"8s"})
         )
     )?;
     wait_for_file(&work.join("first-started"))?;
@@ -4317,12 +4458,12 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
             tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex","task":"second","timeout":"4s"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"second","timeout":"4s"}),
             ),
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"opencode","task":"wait","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"wait","background":true}),
             ),
         ],
         false,
@@ -4340,7 +4481,7 @@ printf '%s\n' '{"type":"text","sessionID":"exclusive","part":{"text":"done"}}'
             tool(
                 3,
                 "call_agent",
-                json!({"agent":"opencode","task":"run after release","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","task":"run after release","background":true}),
             ),
         ],
         false,
@@ -4455,7 +4596,8 @@ exit 4
     )?;
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
     let start = cli(&room, home)
-        .args(["call", "codex2", "second", "--background"])
+        .args(OUTSIDE_CALL)
+        .args(["codex2", "second", "--background"])
         .output()?;
     assert!(
         start.status.success(),
@@ -4467,7 +4609,8 @@ exit 4
     assert_eq!(background["account"], "codex2");
     let id = background["id"].as_str().unwrap();
     let result = cli(&room, home)
-        .args(["call", "codex3", "third"])
+        .args(OUTSIDE_CALL)
+        .args(["codex3", "third"])
         .output()?;
     assert!(
         result.status.success(),
@@ -4504,12 +4647,14 @@ exit 4
     assert!(!room.path().join(".codex.lock").exists());
     assert!(fs::read_to_string(home.join("codex2/args"))?.contains("-m\nsecond-model\n"));
     let mismatch = cli(&room, home)
-        .args(["call", "codex3", "wrong instance", "--continue", id])
+        .args(OUTSIDE_CALL)
+        .args(["codex3", "wrong instance", "--continue", id])
         .output()?;
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("belongs to codex2"));
     let resumed = cli(&room, home)
-        .args(["call", "auto", "same instance", "--continue", id])
+        .args(OUTSIDE_CALL)
+        .args(["auto", "same instance", "--continue", id])
         .output()?;
     assert!(
         resumed.status.success(),
@@ -4595,7 +4740,16 @@ fi
                 .env("CLAUDE_CODE_OAUTH_TOKEN", "inherited");
             command
         };
-        for args in [["login", instance, "--yes"], ["call", instance, "say ok"]] {
+        for args in [
+            &["login", instance, "--yes"][..],
+            &[
+                "call",
+                "--plan=none",
+                "--reason=Standalone fixture work.",
+                instance,
+                "say ok",
+            ][..],
+        ] {
             let output = command().args(args).output()?;
             assert!(
                 output.status.success(),
@@ -4670,7 +4824,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"p
     let call = tool(
         1,
         "call_agent",
-        json!({"agent":"auto","task":"Format files"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"Format files"}),
     );
     let responses = transcript(
         &room,
@@ -4682,7 +4836,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"p
             tool(
                 4,
                 "call_agent",
-                json!({"agent":"claude9","task":"Format files"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude9","task":"Format files"}),
             ),
             tool(5, "agent_manual", json!({"agent":"codex"})),
         ],
@@ -4774,7 +4928,8 @@ fn account_setup_registers_only_the_current_room_until_linked() -> Result<()> {
     assert!(text.starts_with("# Keep this comment."));
     assert!(text.contains("[codex3]") && text.contains("label = \"Work\""));
     let output = cli(&second, home)
-        .args(["call", "codex3", "unlinked"])
+        .args(OUTSIDE_CALL)
+        .args(["codex3", "unlinked"])
         .output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("account link codex3"));
@@ -4850,12 +5005,12 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"codex","tier":"junior","task":"read"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","tier":"junior","task":"read"}),
             ),
             tool(
                 3,
                 "call_agent",
-                json!({"agent":"opencode","role":"senior","task":"review"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode","role":"senior","task":"review"}),
             ),
         ],
         false,
@@ -4912,7 +5067,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         room.path().to_str().unwrap()
     );
     let call = cli(&room, dir.path())
-        .args(["call", "codex", "review", "--role", "junior"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "review", "--role", "junior"])
         .output()?;
     assert!(
         call.status.success(),
@@ -5000,7 +5156,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     send(&tool(
         2,
         "call_agent",
-        json!({"agent":"claude","role":"senior","task":"locked"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","role":"senior","task":"locked"}),
     ))?;
     let locked = response(&mut output)?;
     assert!(content(&locked).contains("role is locked"));
@@ -5014,7 +5170,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     send(&tool(
         4,
         "call_agent",
-        json!({"agent":"codex","role":"senior","task":"approve"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"senior","task":"approve"}),
     ))?;
     send(&accept(
         &response(&mut output)?,
@@ -5026,7 +5182,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     send(&tool(
         5,
         "call_agent",
-        json!({"agent":"codex","role":"senior","task":"reuse"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"senior","task":"reuse"}),
     ))?;
     assert_eq!(data(&response(&mut output)?)["role"], "senior");
     fs::write(
@@ -5036,7 +5192,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
     send(&tool(
         6,
         "call_agent",
-        json!({"agent":"codex","role":"senior","task":"new lock"}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"senior","task":"new lock"}),
     ))?;
     let locked = response(&mut output)?;
     assert!(content(&locked).contains("role is locked"));
@@ -5111,7 +5267,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":14,"output_token
         tool(
             1,
             "call_agent",
-            json!({"agent":"codex","role":role,"task":"fixture"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":role,"task":"fixture"}),
         )
     };
     let pending = transcript(&room, dir.path(), &[request("senior")], false)?;
@@ -5223,7 +5379,8 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
     stats(900)?;
 
     let output = cli(&room, home)
-        .args(["call", "auto", "format this"])
+        .args(OUTSIDE_CALL)
+        .args(["auto", "format this"])
         .output()?;
     assert!(
         output.status.success(),
@@ -5278,7 +5435,8 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
         .to_string(),
     )?;
     let output = cli(&room, home)
-        .args(["call", "auto", "format partial task"])
+        .args(OUTSIDE_CALL)
+        .args(["auto", "format partial task"])
         .output()?;
     assert!(!output.status.success());
     let limit = jobs.status(None)?["jobs"][0].clone();
@@ -5308,7 +5466,7 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fallback"}' '{"type":"item.
         &[tool(
             1,
             "call_agent",
-            json!({"agent":"auto", "task":"format this"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto", "task":"format this"}),
         )],
         false,
     )?;
@@ -5343,7 +5501,8 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
     fs::set_permissions(opencode, fs::Permissions::from_mode(0o700))?;
 
     let output = cli(&room, home)
-        .args(["call", "opencode", "format this"])
+        .args(OUTSIDE_CALL)
+        .args(["opencode", "format this"])
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
@@ -5359,7 +5518,8 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
 
     // A CLI call also refuses a known limit before creating a job.
     let output = cli(&room, home)
-        .args(["call", "opencode", "review this"])
+        .args(OUTSIDE_CALL)
+        .args(["opencode", "review this"])
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
@@ -5378,7 +5538,7 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
         &[tool(
             1,
             "call_agent",
-            json!({"agent":"opencode", "task":"review this"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"opencode", "task":"review this"}),
         )],
         false,
     )?;
@@ -5573,7 +5733,8 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
     }
     let output = cli(&room, home)
-        .args(["call", "codex", "review this"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "review this"])
         .output()?;
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr)?;
@@ -5585,12 +5746,12 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
             tool(
                 1,
                 "call_agent",
-                json!({"agent":"codex-review","task":"review this","role":"senior","background":true}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex-review","task":"review this","role":"senior","background":true}),
             ),
             tool(
                 2,
                 "call_agent",
-                json!({"agent":"auto","task":"review the architecture"}),
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"review the architecture"}),
             ),
         ],
         false,
@@ -5600,7 +5761,8 @@ printf '%s\n' '{"type":"result","session_id":"claude-session","result":"fallback
     assert_eq!(data(&responses[1])["account"], "claude");
     assert!(!home.join("codex-was-run").exists());
     let output = cli(&room, home)
-        .args(["call", "auto", "review the architecture"])
+        .args(OUTSIDE_CALL)
+        .args(["auto", "review the architecture"])
         .output()?;
     assert!(
         output.status.success(),
@@ -5635,7 +5797,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     let call = tool(
         1,
         "call_agent",
-        json!({"agent":"codex","task":"big job","background":true}),
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"big job","background":true}),
     );
     let responses = transcript(&room, home, &[call], false)?;
     let job = data(&responses[0]);
@@ -5648,7 +5810,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     assert!(result.get("warnings").is_none(), "{result}");
     // A failed one names the threshold next to the failure.
     let output = cli(&room, home)
-        .args(["call", "codex", "broken job"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "broken job"])
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
@@ -5663,7 +5826,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
         "[roles.senior]\nhard_max_tokens = 400000\n",
     )?;
     let output = cli(&room, home)
-        .args(["call", "codex", "big job"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "big job"])
         .output()?;
     assert!(!output.status.success());
     assert!(String::from_utf8(output.stderr)?.contains("hard token cap exceeded: 401000 > 400000"));
@@ -5695,7 +5859,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
         "[roles.senior]\nhard_max_tokens = 400000\n",
     )?;
     let output = cli(&room, home)
-        .args(["call", "codex", "big job"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "big job"])
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
@@ -5707,7 +5872,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     assert!(stderr.contains("deliverables/report.md"), "{stderr}");
 
     let output = cli(&room, home)
-        .args(["call", "codex", "silent", "--timeout", "300ms"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "silent", "--timeout", "300ms"])
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
@@ -5717,7 +5883,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
 
     // A CLI that dies on the provider's 429 halfway also leaves its work reported.
     let output = cli(&room, home)
-        .args(["call", "codex", "limited"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "limited"])
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
@@ -5872,7 +6039,8 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     for used in [0.62, 0.68, 0.84] {
         next_reading(used)?;
         let output = cli(&room, dir.path())
-            .args(["call", "claude", "warm up"])
+            .args(OUTSIDE_CALL)
+            .args(["claude", "warm up"])
             .output()?;
         assert!(
             output.status.success(),
@@ -5897,7 +6065,8 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     // The three samples are 4, 6, and 16 points. At 84%, the forecast reaches cap.
     fs::write(&budgets, "claude 100 100\n")?;
     let output = cli(&room, dir.path())
-        .args(["call", "claude", "would reach cap"])
+        .args(OUTSIDE_CALL)
+        .args(["claude", "would reach cap"])
         .output()?;
     let error = String::from_utf8(output.stderr)?;
     assert!(
@@ -5906,7 +6075,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     );
     assert!(error.contains("6.0–16.0 points"), "{error}");
 
-    let request = json!({"agent":"claude", "task":"would reach cap", "background":false});
+    let request = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude", "task":"would reach cap", "background":false});
     let replies = transcript(&room, dir.path(), &[tool(1, "call_agent", request)], false)?;
     let error = content(&replies[0]);
     assert_eq!(replies[0]["result"]["isError"], true, "{error}");
@@ -5920,12 +6089,8 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
 
     next_reading(0.85)?;
     let output = cli(&room, dir.path())
-        .args([
-            "call",
-            "claude",
-            "override forecast",
-            "--override-quota-prediction",
-        ])
+        .args(OUTSIDE_CALL)
+        .args(["claude", "override forecast", "--override-quota-prediction"])
         .output()?;
     assert!(
         output.status.success(),
@@ -5949,7 +6114,8 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     )?;
     // The added sample moved the median while the upper end still predicts crossing cap.
     let result = cli(&room, dir.path())
-        .args(["call", "auto", "Review the architecture"])
+        .args(OUTSIDE_CALL)
+        .args(["auto", "Review the architecture"])
         .output()?;
     assert!(
         result.status.success(),
@@ -5973,7 +6139,8 @@ fn background_calls_below_cap_need_no_terminal() -> Result<()> {
     fs::write(&budgets, "codex 50 70 50 70\n")?;
 
     let output = cli(&room, home)
-        .args(["call", "codex", "below cap", "--background"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "below cap", "--background"])
         .output()?;
     assert!(
         output.status.success(),
@@ -5989,7 +6156,8 @@ fn background_calls_below_cap_need_no_terminal() -> Result<()> {
 
     write_codex_quota(home, 70)?;
     let blocked = cli(&room, home)
-        .args(["call", "codex", "at cap", "--override-quota-prediction"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "at cap", "--override-quota-prediction"])
         .output()?;
     assert!(!blocked.status.success());
     assert!(String::from_utf8(blocked.stderr)?.contains("cap reached"));
@@ -6038,7 +6206,8 @@ fn auto_skips_accounts_at_cap_or_with_bad_limits() -> Result<()> {
 
     fs::write(&budgets, "codex 50 70 50 70\n")?;
     let ready = cli(&room, home)
-        .args(["call", "auto", "Review the architecture"])
+        .args(OUTSIDE_CALL)
+        .args(["auto", "Review the architecture"])
         .output()?;
     assert!(
         ready.status.success(),
@@ -6049,7 +6218,8 @@ fn auto_skips_accounts_at_cap_or_with_bad_limits() -> Result<()> {
     for row in ["codex 70 50", "codex 70 101"] {
         fs::write(&budgets, format!("{row}\n"))?;
         let result = cli(&room, home)
-            .args(["call", "auto", "Review the architecture"])
+            .args(OUTSIDE_CALL)
+            .args(["auto", "Review the architecture"])
             .output()?;
         assert!(
             result.status.success(),
@@ -6067,6 +6237,7 @@ fn auto_skips_accounts_at_cap_or_with_bad_limits() -> Result<()> {
                 1,
                 "call_agent",
                 json!({
+                    "plan":"none","reason":OUTSIDE_REASON,
                     "agent":"auto", "task":"Review the architecture", "background":false
                 }),
             )],
@@ -6102,7 +6273,8 @@ fn auto_skips_accounts_at_cap_or_with_bad_limits() -> Result<()> {
         assert!(fs::read_to_string(done.path())?.contains("claude reply"));
     }
     let blocked = cli(&room, home)
-        .args(["call", "codex", "Malformed limits"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "Malformed limits"])
         .output()?;
     assert!(!blocked.status.success());
     let error = String::from_utf8(blocked.stderr)?;
@@ -6125,7 +6297,8 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
     fs::write(&budgets, "# kept\nclaude 70 60\ncodex 70 50 # cap\n")?;
     let call = |room: &Room| {
         cli(room, home)
-            .args(["call", "codex", "test limits"])
+            .args(OUTSIDE_CALL)
+            .args(["codex", "test limits"])
             .output()
     };
 
@@ -6196,7 +6369,8 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
         fs::write(&path, text)?;
         let blocked = cli(&room, home)
             .env("TZ", "America/New_York")
-            .args(["call", "codex", "test limits"])
+            .args(OUTSIDE_CALL)
+            .args(["codex", "test limits"])
             .output()?;
         assert!(!blocked.status.success());
         let error = String::from_utf8(blocked.stderr)?;
@@ -6343,13 +6517,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"c
     )?;
     let output = cli(&room, home)
         .env("XDG_CONFIG_HOME", &xdg)
-        .args([
-            "call",
-            "codex",
-            "verify config protection",
-            "--role",
-            "senior",
-        ])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "verify config protection", "--role", "senior"])
         .output()?;
     assert!(
         output.status.success(),
@@ -6381,13 +6550,8 @@ printf '%s\n' '{"type":"thread.started","thread_id":"fixture"}'
 "#,
     )?;
     let child = cli(&room, home)
-        .args([
-            "call",
-            "codex",
-            "Wait for a quota update",
-            "--timeout",
-            "50s",
-        ])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "Wait for a quota update", "--timeout", "50s"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -6480,7 +6644,8 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
     )?;
     fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
     let output = cli(&room, home)
-        .args(["call", "codex", "small fix", "--estimate", "30"])
+        .args(OUTSIDE_CALL)
+        .args(["codex", "small fix", "--estimate", "30"])
         .output()?;
     let stderr = String::from_utf8(output.stderr)?;
     assert!(output.status.success(), "{stderr}");
@@ -6498,7 +6663,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         &[tool(
             1,
             "call_agent",
-            json!({"agent": "codex", "task": "small fix", "estimate": 30, "background": false}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent": "codex", "task": "small fix", "estimate": 30, "background": false}),
         )],
         false,
     )?;
@@ -6532,7 +6697,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":10,"output_token
         &[tool(
             2,
             "call_agent",
-            json!({"agent":"auto","task":"Format files","tier":"junior","estimate":30,"background":false}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"auto","task":"Format files","tier":"junior","estimate":30,"background":false}),
         )],
         false,
     )?;
@@ -6578,7 +6743,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         tool(
             id,
             "call_agent",
-            json!({"agent": "codex", "task": task, "background": false}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent": "codex", "task": task, "background": false}),
         )
     };
     let responses = transcript(
@@ -6818,32 +6983,32 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
         tool(
             1,
             "call_agent",
-            json!({"agent":"codex","task":"review","model":"typo"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"typo"}),
         ),
         tool(
             2,
             "call_agent",
-            json!({"agent":"codex","task":"review","model":"fixture-a","effort":"low"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"fixture-a","effort":"low"}),
         ),
         tool(
             3,
             "call_agent",
-            json!({"agent":"codex","task":"review","model":"fixture-b","effort":"not-a-level"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","model":"fixture-b","effort":"not-a-level"}),
         ),
         tool(
             4,
             "call_agent",
-            json!({"agent":"codex","task":"review","role":"intern"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","role":"intern"}),
         ),
         tool(
             5,
             "call_agent",
-            json!({"agent":"codex","task":"review","role":"senior"}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"review","role":"senior"}),
         ),
         tool(
             6,
             "call_agent",
-            json!({"agent":"claude","task":"review","model":"typo","allow_unknown_model":true}),
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"claude","task":"review","model":"typo","allow_unknown_model":true}),
         ),
         tool(7, "agent_manual", json!({"agent":"codex"})),
     ];
@@ -6866,8 +7031,8 @@ fn call_validates_the_selected_agent_before_creating_a_job() -> Result<()> {
     assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
 
     let output = cli(&room, home)
+        .args(OUTSIDE_CALL)
         .args([
-            "call",
             "codex",
             "review",
             "--model",
@@ -6906,6 +7071,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
             id,
             "call_agent",
             json!({
+                "plan":"none","reason":OUTSIDE_REASON,
                 "agent":"codex","task":"review","model":"new-model","background":true,
                 "allow_unknown_model":override_cache
             }),
@@ -7084,6 +7250,116 @@ fn wait_until_settled(room: &Room, id: &str) -> Result<Value> {
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+}
+
+#[test]
+fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> {
+    let fixture = WorktreeFixture::new(false, "off")?;
+    let room = &fixture.room;
+    let invoke = |name, args| -> Result<Value> {
+        Ok(transcript(room, fixture.root.path(), &[tool(1, name, args)], false)?.remove(0))
+    };
+    let proposal = data(&invoke(
+        "plan",
+        json!({"goal":"Update the workspace","paths":["retained","ordinary"],"max_tasks":2}),
+    )?);
+    let plan = proposal["id"].as_str().context("missing plan id")?;
+    let call = |args| invoke("call_agent", args);
+    for args in [
+        json!({"agent":"chair-a","task":"hold-agent"}),
+        json!({"agent":"chair-a","task":"hold-agent","plan":"none"}),
+        json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"one\ntwo"}),
+    ] {
+        let reply = call(args)?;
+        assert_eq!(reply["result"]["isError"], true);
+        let message = content(&reply);
+        for hint in ["PLAN_ID", "none", "reason", "plan_dispatch"] {
+            assert!(message.contains(hint), "{message}");
+        }
+    }
+
+    for (args, hint) in [
+        (&["call", "chair-a", "hold-agent"][..], "PLAN_ID:TASK"),
+        (
+            &["call", "chair-a", "hold-agent", "--plan", "none"][..],
+            "--reason",
+        ),
+    ] {
+        let output = fixture.command().args(args).output()?;
+        assert!(!output.status.success());
+        let message = String::from_utf8(output.stderr)?;
+        assert!(
+            message.contains(hint) && message.contains("plan_dispatch"),
+            "{message}"
+        );
+    }
+    let invalid = call(json!({
+        "agent":"chair-a","task":"hold-agent","plan":{"id":plan,"task":9}
+    }))?;
+    assert_eq!(invalid["result"]["isError"], true);
+    assert!(content(&invalid).contains("has no task 9"));
+    let jobs = roomia_core::jobs::Jobs::new(room);
+    assert!(jobs.overview()?.is_empty());
+
+    let reason = "Triage a separate report while the plan is open.";
+    let outside = data(&call(json!({
+        "agent":"chair-b","task":"triage","plan":"none","reason":reason
+    }))?);
+    let outside_id = outside["id"].as_str().context("missing outside job id")?;
+    assert_eq!(
+        jobs.status(Some(&format!("id {outside_id}")))?["outside_plan_reason"],
+        reason
+    );
+    let status = data(&invoke("room_status", json!({"compact":true}))?);
+    assert_eq!(status["outside_plan_reasons"][outside_id], reason);
+    let output = fixture.command().args(["status", "--json"]).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(status["room"]["outside_plan_reasons"][outside_id], reason);
+
+    let request = json!({
+        "agent":"chair-a","task":"hold-agent","background":true,"plan":{"id":plan,"task":1}
+    });
+    let linked = data(&call(request.clone())?);
+    let id = linked["id"].as_str().context("missing linked job id")?;
+    wait_for_file(&fixture.root.path().join("chair-a/holding"))?;
+    let plan_status = data(&invoke("plan", json!({"id":plan}))?);
+    assert_eq!(plan_status["tasks"][0]["job"], id);
+    assert_eq!(plan_status["tasks"][0]["state"], "running");
+    let status = jobs.status(Some(&format!("id {id}")))?;
+    assert_eq!(status["plan_id"], plan);
+    assert_eq!(status["plan_task"], 1);
+    let duplicate = call(request)?;
+    assert_eq!(duplicate["result"]["isError"], true);
+    assert!(content(&duplicate).contains("already has job"));
+    fixture.release("chair-a")?;
+    assert_eq!(wait_until_settled(room, id)?["status"], "done");
+
+    let reference = format!("{plan}:2");
+    let output = fixture
+        .command()
+        .args(["call", "chair-b", "ordinary", "--plan", &reference])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let saved = roomia_core::plan::Plan::load(room.path(), plan)?;
+    assert_eq!(saved.tasks[0].job.as_deref(), Some(id));
+    let cli_id = saved.tasks[1]
+        .job
+        .as_deref()
+        .context("missing CLI job link")?;
+    let status = jobs.status(Some(&format!("id {cli_id}")))?;
+    assert_eq!(status["plan_id"], plan);
+    assert_eq!(status["plan_task"], 2);
+    assert_eq!(status["status"], "done");
+    Ok(())
 }
 
 #[test]
@@ -7279,7 +7555,12 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     )?;
     trust_fixture(&room, root.path())?;
     write_fixture_script(&root.path().join("agent"), FAKE_CURSOR)?;
-    let call = |args: &[&str]| cli(&room, root.path()).arg("call").args(args).output();
+    let call = |args: &[&str]| {
+        cli(&room, root.path())
+            .args(OUTSIDE_CALL)
+            .args(args)
+            .output()
+    };
     let stderr =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
 
@@ -7389,7 +7670,8 @@ fn a_writing_cursor_call_works_in_the_job_checkout() -> Result<()> {
     write_fixture_script(&home.join("agent"), FAKE_CURSOR)?;
     let output = fixture
         .command()
-        .args(["call", "cursor", "Write the file"])
+        .args(OUTSIDE_CALL)
+        .args(["cursor", "Write the file"])
         .output()?;
     assert!(
         output.status.success(),
@@ -7505,7 +7787,12 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     )?;
     trust_fixture(&room, root.path())?;
     write_fixture_script(&root.path().join("devin"), FAKE_DEVIN)?;
-    let call = |args: &[&str]| cli(&room, root.path()).arg("call").args(args).output();
+    let call = |args: &[&str]| {
+        cli(&room, root.path())
+            .args(OUTSIDE_CALL)
+            .args(args)
+            .output()
+    };
     let stderr =
         |output: &std::process::Output| String::from_utf8_lossy(&output.stderr).into_owned();
 
@@ -7613,7 +7900,8 @@ fn a_writing_devin_call_works_in_the_job_checkout() -> Result<()> {
     write_fixture_script(&home.join("devin"), FAKE_DEVIN)?;
     let output = fixture
         .command()
-        .args(["call", "devin", "Write the file"])
+        .args(OUTSIDE_CALL)
+        .args(["devin", "Write the file"])
         .output()?;
     assert!(
         output.status.success(),

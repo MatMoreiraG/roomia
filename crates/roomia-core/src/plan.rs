@@ -387,6 +387,14 @@ pub struct Task {
     pub error: Option<String>,
 }
 
+/// A saved plan and the task number used by plan dispatch.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRef {
+    pub id: String,
+    pub task: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub id: String,
@@ -558,7 +566,7 @@ impl Plan {
         serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
     }
 
-    /// Serialize dispatches of plans in this room, so a task never starts twice.
+    /// Serialize updates to saved plans within the room.
     pub fn lock(room: &Path) -> Result<File> {
         fs::create_dir_all(room.join(DIR))?;
         let file = OpenOptions::new()

@@ -45,6 +45,10 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 
 `roomia route` and `roomia call auto` choose by task tier. Weights in `routing.toml` set the order and quota headroom breaks ties. An agent at or near a known limit is not picked. For OpenCode, agy and Devin, a reply that says the agent hit its usage limit counts as a limit and not as a failure, so an automatic call moves to the next one. Cursor does not do this yet.
 
+Every `roomia call` and MCP `call_agent` specifies plan membership. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Plan card and Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
+
+For standalone work, use `--plan none --reason "Investigate a separate report"` or send `"plan": "none", "reason": "Investigate a separate report"` in MCP. Give a one-line reason. Room status shows these reasons under `outside_plan_reasons`, keyed by job ID, even while a plan has open tasks.
+
 ## What else it does
 
 - Isolated copies. In a Git workspace, a writing job gets its own worktree by default. Before the first one roomia shows how much disk a checkout takes. Set `worktrees = false` under `[workspace]` in `room.toml`, or pass `--worktree=false` for one call, to share the checkout instead. Without worktrees, calls lock the shared checkout.
@@ -72,7 +76,8 @@ target/release/roomia --room ./room quota
 ```
 
 ```bash
-target/release/roomia --room ./room call auto "write unit tests for parse_header in src/header.rs"
+target/release/roomia --room ./room call auto "write unit tests for parse_header in src/header.rs" \
+  --plan none --reason "Standalone test coverage request"
 ```
 
 ```bash
@@ -141,7 +146,7 @@ What enforces this, and how strongly:
 
 ## More than one account
 
-If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Then `roomia call claude2 "task"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
+If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Then `roomia call claude2 "task" --plan none --reason "Standalone request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
 By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements.
 

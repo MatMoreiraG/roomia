@@ -25,7 +25,7 @@ pub fn status_fields(view: &RoomView, compact: bool, now: DateTime<Utc>) -> Map<
         Ok(queue) => json!(queue),
         Err(error) => json!({"error": error}),
     };
-    Map::from_iter([
+    let mut fields = Map::from_iter([
         ("workspace".into(), json!(view.workspace)),
         ("installed_agents".into(), json!(view.installed_agents)),
         ("sessions".into(), json!(view.sessions)),
@@ -36,7 +36,14 @@ pub fn status_fields(view: &RoomView, compact: bool, now: DateTime<Utc>) -> Map<
         ("quotas".into(), json!(quotas_json(&view.quotas, now))),
         ("local".into(), json!(view.local)),
         ("worker".into(), json!(view.worker)),
-    ])
+    ]);
+    if !view.outside_plan_reasons.is_empty() {
+        fields.insert(
+            "outside_plan_reasons".into(),
+            json!(view.outside_plan_reasons),
+        );
+    }
+    fields
 }
 
 pub fn job_entry(job: &JobView) -> Value {

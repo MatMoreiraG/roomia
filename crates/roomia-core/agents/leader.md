@@ -6,7 +6,9 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - Check cost and route before choosing an agent. A token costs the same on every provider, so weigh delegating against doing the work yourself.
 ## Before each call
 - Read agent_manual for the agent you are about to call, every time. The card includes promoted notes.
-- Check quota just before the call, not earlier. Give the call a reason that says what you will do meanwhile.
+- Pass `plan: {"id":"PLAN_ID","task":1}` to call_agent for a plan task, or use plan_dispatch to start ready tasks with their saved prompts.
+- For standalone work, pass `plan: "none"` and give a one-line `reason` explaining why the job is outside a plan. Room status shows the reason.
+- Check quota just before the call, not earlier. For a linked call, give a reason that says what you will do meanwhile.
 - Always pass model, effort, estimate and reason. Name the files and lines to read, and ask for the test counts (passed, failed, ignored).
 - Do not ask an agent to attack the sandbox. An offensive request may be blocked and rewording does not help. Ask for the defensive form: a review of the sandbox code and regression tests for escapes.
 - Never read, copy or ask for any CLI's stored credentials.

@@ -199,8 +199,54 @@ pub struct Options {
     pub decision: Option<Value>,
     pub continuation: Option<Continue>,
     pub role: Option<String>,
-    pub plan_id: Option<String>,
+    pub plan: Option<PlanMembership>,
     pub paths: Vec<String>,
+}
+
+pub enum PlanMembership {
+    Task(roomia_core::plan::TaskRef),
+    Outside(String),
+}
+
+impl PlanMembership {
+    const MCP_HELP: &str = r#"Set plan to {"id":"PLAN_ID","task":1}, or "none" with a one-line reason. Use plan_dispatch to start ready tasks from a plan."#;
+    const CLI_HELP: &str = "Pass --plan PLAN_ID:TASK, or --plan none with a one-line --reason. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
+
+    pub fn from_mcp(plan: &Value, reason: Option<&str>) -> Result<Self> {
+        if plan.as_str() == Some("none") {
+            return Self::outside(reason, Self::MCP_HELP);
+        }
+        let link: roomia_core::plan::TaskRef = serde_json::from_value(plan.clone())
+            .map_err(|_| anyhow::anyhow!("Plan membership is required. {}", Self::MCP_HELP))?;
+        ensure!(link.task > 0, "plan task must be a positive task number");
+        Ok(Self::Task(link))
+    }
+
+    pub fn from_cli(plan: Option<&str>, reason: Option<&str>) -> Result<Self> {
+        if plan == Some("none") {
+            return Self::outside(reason, Self::CLI_HELP);
+        }
+        let (id, task) = plan
+            .and_then(|plan| plan.split_once(':'))
+            .and_then(|(id, task)| Some((id, task.parse::<usize>().ok()?)))
+            .filter(|(id, task)| !id.is_empty() && *task > 0)
+            .with_context(|| format!("Plan membership is required. {}", Self::CLI_HELP))?;
+        Ok(Self::Task(roomia_core::plan::TaskRef {
+            id: id.to_owned(),
+            task,
+        }))
+    }
+
+    fn outside(reason: Option<&str>, help: &str) -> Result<Self> {
+        let reason = reason
+            .filter(|reason| !reason.contains(['\r', '\n']))
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .with_context(|| {
+                format!("An outside-plan call needs one line explaining why. {help}")
+            })?;
+        Ok(Self::Outside(reason.to_owned()))
+    }
 }
 
 struct Attempt {
@@ -642,10 +688,14 @@ pub fn call(
         )
         .collect::<Vec<_>>()
         .join(" ");
+    let (plan_task, outside_plan_reason) = match options.plan {
+        Some(PlanMembership::Task(link)) => (Some(link), None),
+        Some(PlanMembership::Outside(reason)) => (None, Some(reason)),
+        None => (None, None),
+    };
     let submission = Submission {
-        plan_id: options
-            .plan_id
-            .filter(|_| roomia_core::vault::Vault::at(room.path(), &room.workspace()).exists()),
+        plan_task,
+        outside_plan_reason,
         paths: options.paths,
         max_unread: options.mcp.then_some(policy.leader.max_unread),
         decision: options.decision,
