@@ -10,6 +10,10 @@ Status: early. The core works on Linux. The desktop app is being built and is no
 
 Tested on: Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, Cursor, Devin, Gemini) and other distributions should work, but they have had much less use, so expect rough edges and please report them. macOS and Windows are not supported yet.
 
+## Install
+
+See [INSTALL.md](INSTALL.md) for requirements, building the CLI and the app, and a first run.
+
 ## Why
 
 Faster, because the work runs in parallel. Four jobs at once by default, each on the window of its own subscription. Tests go to one agent, docs to another, a review to a third, and the leader keeps working while they run.
