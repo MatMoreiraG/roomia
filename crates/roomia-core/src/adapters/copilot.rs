@@ -115,7 +115,10 @@ impl Adapter for Copilot {
     }
 
     fn quota(&self, room: &Room) -> Quota {
-        quota(room)
+        let settings = Settings::load(room.path())
+            .map(|settings| settings.copilot().clone())
+            .unwrap_or_default();
+        ledger::read(&settings, &self.0.home, Utc::now())
     }
 }
 
@@ -468,5 +471,60 @@ mod tests {
                 .to_string()
                 .contains("Copilot reported")
         );
+    }
+
+    #[test]
+    fn quota_uses_configured_home() -> Result<()> {
+        const CHILD: &str = "ROOMIA_COPILOT_HOME_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapters::copilot::tests::quota_uses_configured_home",
+                ])
+                .env(CHILD, "1")
+                .env_remove("XDG_CACHE_HOME")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return Ok(());
+        }
+        let home = tempfile::tempdir()?;
+        let room_dir = tempfile::tempdir()?;
+        let room = Room::init(room_dir.path())?;
+        let cache_dir = home.path().join(".cache/roomia");
+        fs::create_dir_all(&cache_dir)?;
+        let now = Utc::now().to_rfc3339();
+        fs::write(
+            cache_dir.join("copilot-quota.json"),
+            serde_json::json!({
+                "attempted_at": now,
+                "read_at": now,
+                "snapshot": {
+                    "sku": "pro",
+                    "entitlement": 1500.0,
+                    "remaining": 1200.0,
+                    "unlimited": false,
+                    "overage_permitted": false,
+                    "overage_count": 0.0,
+                    "reset": null,
+                    "verified": true
+                },
+                "unverified": null
+            })
+            .to_string(),
+        )?;
+        let config = Config {
+            home: home.path().to_path_buf(),
+            ..Config::default()
+        };
+        let quota = Copilot(config).quota(&room);
+        assert_eq!(quota.plan.as_deref(), Some("pro"));
+        assert_eq!(quota.windows[0].used, crate::quota::Reading::Exact(20.0));
+        Ok(())
     }
 }
