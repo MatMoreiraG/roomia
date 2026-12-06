@@ -11,34 +11,20 @@ use gpui::{
 };
 
 use super::{
-    RoomiaApp, Tab, marquee,
+    RoomiaApp, marquee,
     widgets::{Icon, card, card_head, hsla, icon, note, pill, strip_card, tint_dot, wrapped_tip},
 };
 use crate::{
     state::{
         Details,
-        dropdown::TopCard,
+        dropdown::{MenuRow, TopCard, merge_rows, plan_rows},
         jobs::{duration, state_colors},
         leader_status::{LeaderStatus, Level, Usage},
-        merge::QueueState,
-        plans::{TaskState, plan_line},
+        plans::plan_line,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
 };
-
-/// One line of a top card's dropdown.
-struct MenuRow {
-    color: Color,
-    /// The task number or the job id, before the title.
-    lead: String,
-    title: String,
-    who: String,
-    label: &'static str,
-    note: Option<String>,
-    /// A failed task: the row is tinted and its note uses the bad colour.
-    alert: bool,
-}
 
 impl RoomiaApp {
     pub(super) fn leader_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -112,6 +98,280 @@ impl RoomiaApp {
                     .child(self.pane(cx)),
             )
             .child(bottom)
+    }
+
+    /// A top card: one line, and its dropdown under it while open.
+    fn top_card(&self, which: TopCard, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let details = match self.shell.details() {
+            Some(Details::Ready(details)) => Some(&**details),
+            _ => None,
+        };
+        let (name, id) = match which {
+            TopCard::Plan => ("Plan", "top-card-plan"),
+            TopCard::MergeQueue => ("Merge queue", "top-card-merge"),
+        };
+        let mut failed = 0;
+        let (line, line_color, has_items) = match (which, details) {
+            (_, None) => (String::new(), c.muted, false),
+            (TopCard::Plan, Some(details)) => match &details.plan {
+                Err(error) => (format!("unreadable: {error}"), c.bad, false),
+                Ok(plan) => {
+                    failed = plan.as_ref().map_or(0, |plan| plan.failed());
+                    let has_items = plan.as_ref().is_some_and(|plan| !plan.tasks.is_empty());
+                    (plan_line(plan.as_ref()), c.muted, has_items)
+                }
+            },
+            (TopCard::MergeQueue, Some(details)) => {
+                let merge = &details.merge;
+                let color = if merge.error.is_some() {
+                    c.bad
+                } else {
+                    c.muted
+                };
+                (merge.line(), color, merge.has_items())
+            }
+        };
+        let open = self.dropdown.open() == Some(which);
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(line_color))
+                    .child(line),
+            )
+            .when(failed > 0, |el| {
+                el.child(pill(
+                    &theme,
+                    format!("{failed} failed"),
+                    c.bad,
+                    c.bad.alpha(theme.opacity.pill_soft),
+                ))
+            })
+            .when(has_items, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(if open { "▴" } else { "▾" }),
+                )
+            });
+        let card = strip_card(&theme, c.neutral, content)
+            .id(id)
+            .when(has_items, |el| el.cursor_pointer())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_dropdown(which, has_items, window, cx)
+            }));
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .child(card)
+            .when_some(details.filter(|_| open), |el, details| {
+                el.child(deferred(self.top_menu(which, details)).with_priority(1))
+            })
+            .into_any_element()
+    }
+
+    fn toggle_dropdown(
+        &mut self,
+        which: TopCard,
+        has_items: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dropdown.toggle(which, has_items);
+        if self.dropdown.open().is_some() {
+            // Escape reaches the dropdown, not the terminal under it.
+            self.menu_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.dropdown.close() {
+            self.focus_pending = true;
+            cx.notify();
+        }
+    }
+
+    /// While a dropdown is open: an invisible layer over the window that closes it on a click
+    /// outside the list or on Escape. The list itself is drawn above it.
+    pub(super) fn menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.dropdown.open()?;
+        Some(
+            div()
+                .id("top-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .track_focus(&self.menu_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_dropdown(cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_dropdown(cx)),
+                )
+                .occlude()
+                .into_any_element(),
+        )
+    }
+
+    /// The open dropdown, under its card and as wide as it.
+    fn top_menu(&self, which: TopCard, details: &RoomDetails) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let (head, rows, foot) = match which {
+            TopCard::Plan => match &details.plan {
+                Ok(Some(plan)) => {
+                    let mut head = format!("{} · {} done", plan.title, plan.progress());
+                    if plan.failed() > 0 {
+                        head.push_str(&format!(" · {} failed", plan.failed()));
+                    }
+                    (head, plan_rows(plan, &theme), None)
+                }
+                _ => (plan_line(None), Vec::new(), None),
+            },
+            TopCard::MergeQueue => (
+                details.merge.line(),
+                merge_rows(&details.merge, &theme),
+                details.merge.other_rooms_line(),
+            ),
+        };
+        let caption = |text: String| {
+            div()
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
+        let style = &theme.card;
+        div()
+            .id("top-menu")
+            .absolute()
+            .top(gpui::relative(1.))
+            .left_0()
+            .right_0()
+            .mt(px(s.tiny))
+            .max_h(px(s.top_menu_max_height))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.card))
+            .border(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
+                    .blur_radius(px(style.shadow_blur)),
+            ])
+            .occlude()
+            .child(caption(head))
+            .children(
+                rows.iter()
+                    .enumerate()
+                    .map(|(index, row)| self.menu_row(index, row)),
+            )
+            .when_some(foot, |el, foot| el.child(caption(foot)))
+            .into_any_element()
+    }
+
+    /// A task or queue entry: dot, number or id, title, who, state, and a note line when there
+    /// is one. A failed task is tinted with the bad colour.
+    fn menu_row(&self, index: usize, row: &MenuRow) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let ellipsis = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
+        div()
+            .flex()
+            .flex_col()
+            .px(px(s.pad))
+            .pb(px(s.tiny))
+            .when(index > 0, |el| {
+                el.border_t_1().border_color(hsla(c.line_soft))
+            })
+            .when(row.alert, |el| {
+                el.bg(hsla(c.bad.alpha(theme.opacity.pill_soft)))
+            })
+            .child(
+                div()
+                    .h(px(s.row_height))
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .text_size(px(s.text_label))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(s.status_dot))
+                            .rounded_full()
+                            .bg(hsla(row.color)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font(self.fonts.mono.clone())
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.faint))
+                            .child(row.lead.clone()),
+                    )
+                    .child(ellipsis().flex_1().min_w_0().child(row.title.clone()))
+                    .child(
+                        ellipsis()
+                            .flex_none()
+                            .w(px(s.top_menu_who_width))
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(c.muted))
+                            .child(row.who.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(s.top_menu_state_width))
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(row.color))
+                            .when(row.alert, |el| el.font_weight(FontWeight::BOLD))
+                            .child(row.label),
+                    ),
+            )
+            .when_some(row.note.clone(), |el, note| {
+                el.child(
+                    ellipsis()
+                        .pl(px(s.status_dot + s.pad_small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(if row.alert { c.bad } else { c.faint }))
+                        .child(note),
+                )
+            })
     }
 
     fn pane_tint(&self) -> Color {
