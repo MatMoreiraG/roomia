@@ -34,6 +34,7 @@ use crate::{
 };
 
 /// What a background save gives back.
+#[allow(clippy::large_enum_variant)]
 enum Saved {
     General(Result<SettingsFile, SaveError>),
     Appearance(Result<TomlFile, SaveError>),
@@ -1059,6 +1060,7 @@ impl Render for SettingsWindow {
 }
 
 /// A file read again on Reload.
+#[allow(clippy::large_enum_variant)]
 enum Reread {
     General(Result<SettingsFile, String>),
     Appearance(Option<TomlFile>, Loaded),

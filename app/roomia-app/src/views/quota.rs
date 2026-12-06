@@ -300,8 +300,9 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let color = match reading.level {
             QuotaLevel::Good => c.good,
-            QuotaLevel::NearCap => c.warn,
-            QuotaLevel::AtCap => c.bad,
+            QuotaLevel::Yellow => c.quota_yellow,
+            QuotaLevel::Orange => c.quota_orange,
+            QuotaLevel::AtCap => c.quota_red,
         };
         let age = reading.age.as_ref().map(|age| format!("Read {age}"));
         let tooltip = [

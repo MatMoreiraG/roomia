@@ -238,6 +238,10 @@ pub struct Colors {
     pub good: Color,
     pub bad: Color,
     pub warn: Color,
+    /// Quota bars: yellow from 50%, orange from 80%, red from 95%.
+    pub quota_yellow: Color,
+    pub quota_orange: Color,
+    pub quota_red: Color,
     pub leader_status_red: Color,
     /// Solid colour under each card's tinted wash.
     pub card_base: Color,
@@ -558,6 +562,9 @@ impl Default for Colors {
             good: Color::rgb(0x3cc46b),
             bad: Color::rgb(0xec835a),
             warn: Color::rgb(0xe0a84a),
+            quota_yellow: Color::rgb(0xe8cf4a),
+            quota_orange: Color::rgb(0xf0903c),
+            quota_red: Color::rgb(0xe5484d),
             leader_status_red: Color::rgb(0xf07178),
             card_base: Color::rgb(0x17181a),
             canvas_dot: Color::rgba(0xf3f3f1, 0.055),
