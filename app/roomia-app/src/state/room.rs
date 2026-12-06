@@ -382,7 +382,7 @@ impl QuotaWindow {
                 Some(high),
                 format!("~{:.0}–{:.0}%", low.floor(), high.ceil()),
             ),
-            Reading::Limited => (Some(100.0), "limited".to_owned()),
+            Reading::Limited => (Some(100.0), "100%".to_owned()),
             Reading::Unknown => (None, "—".to_owned()),
         };
         let cap = limit.map(|limit| limit.cap);
@@ -1006,7 +1006,7 @@ mod tests {
                 "~61%",
                 QuotaLevel::Good,
             ),
-            (Reading::Limited, Some(100.0), "limited", QuotaLevel::AtCap),
+            (Reading::Limited, Some(100.0), "100%", QuotaLevel::AtCap),
             (Reading::Unknown, None, "—", QuotaLevel::Good),
             (
                 Reading::Exact(112.0),
@@ -1399,7 +1399,7 @@ mod tests {
         };
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].used_percent, Some(100.0));
-        assert_eq!(windows[0].label, "limited");
+        assert_eq!(windows[0].label, "100%");
         assert_eq!(windows[0].level, QuotaLevel::AtCap);
     }
 
