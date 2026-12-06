@@ -1,0 +1,846 @@
+use tempfile::TempDir;
+
+use super::{
+    index::{Cached, VaultIndex},
+    note::{Frontmatter, wikilinks},
+    stale::{WINDOW_LINES, needle_window, threshold},
+    *,
+};
+
+/// A project folder with a room at `.roomia` and its vault, under /var/tmp.
+struct Fixture {
+    _dir: TempDir,
+    workspace: PathBuf,
+    room: PathBuf,
+    vault: Vault,
+}
+
+impl Fixture {
+    /// A git project with `src/lib.rs` committed.
+    fn git() -> Self {
+        let fixture = Self::plain();
+        fixture.git_ok(&["init", "--quiet", "--initial-branch=main"]);
+        fixture.write(".gitignore", ".roomia/\n");
+        fixture.commit_all("Start");
+        fixture
+    }
+
+    /// A project without git, with `src/lib.rs`.
+    fn plain() -> Self {
+        let base = Path::new("/var/tmp");
+        let dir = tempfile::Builder::new()
+            .prefix("roomia-vault-")
+            .tempdir_in(if base.is_dir() {
+                base.to_owned()
+            } else {
+                std::env::temp_dir()
+            })
+            .expect("temporary folder");
+        let workspace = dir.path().canonicalize().expect("canonical folder");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room).expect("room folder");
+        let vault = Vault::init(&room, &workspace).expect("vault init");
+        let fixture = Self {
+            _dir: dir,
+            workspace,
+            room,
+            vault,
+        };
+        fixture.write("src/lib.rs", &source());
+        fixture
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.workspace.join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        fs::write(path, text).expect("write");
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.workspace.join(rel)).expect("read")
+    }
+
+    fn write_note(&self, rel: &str, text: &str) {
+        let path = self.vault.root().join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+        fs::write(path, text).expect("write note");
+    }
+
+    fn git_ok(&self, args: &[&str]) -> String {
+        let out = crate::test_git(&self.workspace)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        text(&out.stdout)
+    }
+
+    fn commit_all(&self, message: &str) -> String {
+        self.git_ok(&["add", "--all"]);
+        self.git_ok(&["commit", "--quiet", "-m", message]);
+        self.git_ok(&["rev-parse", "HEAD"])
+    }
+
+    /// The state `roomia vault notes QUERY` gives the note, if it lists it.
+    fn state(&self, query: &str, note: &str) -> Option<Staleness> {
+        self.vault
+            .notes(query)
+            .expect("list notes")
+            .into_iter()
+            .find(|found| found.path == note)
+            .map(|found| found.state)
+    }
+
+    fn listed(&self, query: &str) -> Vec<String> {
+        self.vault
+            .notes(query)
+            .expect("list notes")
+            .into_iter()
+            .map(|found| found.path)
+            .collect()
+    }
+
+    fn index(&self) -> VaultIndex {
+        serde_json::from_slice(&fs::read(self.room.join("vault-index.json")).expect("index"))
+            .expect("index json")
+    }
+}
+
+/// Two small functions, then filler: 309 lines.
+fn source() -> String {
+    let mut text = String::from(
+        "fn alpha() {\n    let a = 1;\n    let b = 2;\n}\n\nfn beta() {\n    let c = 3;\n}\n\n",
+    );
+    for line in 0..300 {
+        let _ = writeln!(text, "// filler {line}");
+    }
+    text
+}
+
+/// `source()` with the first `count` filler lines edited.
+fn edit_filler(text: &str, count: usize) -> String {
+    let mut out = text.to_owned();
+    for line in 0..count {
+        out = out.replacen(
+            &format!("// filler {line}\n"),
+            &format!("// edited {line}\n"),
+            1,
+        );
+    }
+    out
+}
+
+/// An agent note anchored at `paths`, checked at `checked`.
+fn agent_note(kind: &str, paths: &str, checked: &str) -> String {
+    format!(
+        "---\ntype: {kind}\nsummary: A {kind} about {paths}\npaths: [{paths}]\nstatus: active\n\
+         writer: codex\ncreated: 2026-12-01\nchecked: {checked}\n---\nBody.\n"
+    )
+}
+
+#[test]
+fn notes_parse_and_render_round_trip() {
+    let text = "---\n\
+        type: trap   # agent\n\
+        summary: \"Merge: never hold the lock\"\n\
+        paths: [crates/roomia-core/src/jobs.rs#fn reap_children, app/, \"odd, name.rs\"]\n\
+        keys:\n  - merge-queue\n  - 'lock'\n\
+        scope: room\n\
+        kind: bug\n\
+        supersedes: old-slug\n\
+        status: active\n\
+        writer: codex\n\
+        job: ab12c\n\
+        created: 2026-12-05\n\
+        checked: 27d5bb0\n\
+        custom: kept\n\
+        ---\n\
+        See [[knowledge/other|the other]] and [[decisions/rule#Why]].\n";
+    let note = Note::parse(text);
+    assert_eq!(note.note_type(), Some("trap"));
+    assert_eq!(note.summary(), Some("Merge: never hold the lock"));
+    assert_eq!(
+        note.paths(),
+        [
+            "crates/roomia-core/src/jobs.rs#fn reap_children",
+            "app/",
+            "odd, name.rs"
+        ]
+    );
+    assert_eq!(note.keys(), ["merge-queue", "lock"]);
+    assert_eq!(note.scope(), Some("room"));
+    assert_eq!(note.issue_kind(), Some("bug"));
+    assert_eq!(note.supersedes(), Some("old-slug"));
+    assert_eq!(note.status(), Some("active"));
+    assert_eq!(note.writer(), Some("codex"));
+    assert_eq!(note.job(), Some("ab12c"));
+    assert_eq!(note.created(), Some("2026-12-05"));
+    assert_eq!(note.checked(), Some("27d5bb0"));
+    assert_eq!(note.field("custom"), Some("kept"));
+    assert!(!note.belongs_to_user());
+    assert_eq!(note.links(), ["knowledge/other", "decisions/rule"]);
+
+    let rendered = note.render();
+    assert!(rendered.contains("summary: \"Merge: never hold the lock\"\n"));
+    assert!(rendered.contains("\"odd, name.rs\""));
+    let again = Note::parse(&rendered);
+    assert_eq!(again, note);
+    assert_eq!(again.render(), rendered);
+}
+
+#[test]
+fn files_without_frontmatter_are_the_users() {
+    let text = "lembrar: tela meio feia\n---\nnot a fence\n";
+    let note = Note::parse(text);
+    assert!(note.frontmatter.is_none());
+    assert!(note.belongs_to_user());
+    assert_eq!(note.render(), text);
+    let unclosed = Note::parse("---\ntype: how\nno closing fence\n");
+    assert!(unclosed.frontmatter.is_none());
+    let no_writer = Note::parse("---\ntype: how\nsummary: x\n---\n");
+    assert!(no_writer.belongs_to_user());
+}
+
+#[test]
+fn frontmatter_values_that_need_quotes_survive() {
+    let mut front = Frontmatter::default();
+    for (key, value) in [
+        ("a", "has: colon"),
+        ("b", "- dash"),
+        ("c", "ends with:"),
+        ("d", "with # hash"),
+        ("e", "line\nbreak"),
+        ("f", "quote \" and \\ slash"),
+        ("g", "file.rs#needle"),
+    ] {
+        front.set(key, Value::Text(value.to_owned()));
+    }
+    front.set(
+        "list",
+        Value::List(vec!["a, b".into(), "[x]".into(), "plain".into()]),
+    );
+    let parsed = Frontmatter::parse(&front.render());
+    assert_eq!(parsed, front);
+    assert!(front.render().contains("g: file.rs#needle\n"));
+}
+
+#[test]
+fn wikilinks_skip_code_blocks_and_repeats() {
+    let text = "[[a]] [[b|B]] [[a]]\n```\n[[code]]\n```\n[[c#h]] [[ ]] [[open";
+    assert_eq!(wikilinks(text), ["a", "b", "c"]);
+}
+
+#[test]
+fn init_lays_out_the_vault_with_its_own_git() {
+    let fixture = Fixture::plain();
+    let root = fixture.vault.root();
+    for folder in FOLDERS {
+        assert!(root.join(folder).is_dir(), "{folder}");
+    }
+    assert!(root.join(".git").is_dir());
+    let index = Note::parse(&fs::read_to_string(root.join("index.md")).expect("index.md"));
+    assert_eq!(index.writer(), Some(CODE_WRITER));
+    let author = output(
+        fixture
+            .vault
+            .vault_git()
+            .args(["log", "-1", "--format=%an %ae"]),
+    )
+    .map(|out| text(&out));
+    assert_eq!(author.as_deref(), Some("roomia roomia@roomia.invalid"));
+    // A second run keeps what is there and makes no new commit.
+    fs::write(
+        root.join("index.md"),
+        "---\nwriter: roomia\n---\nChanged.\n",
+    )
+    .expect("write");
+    fixture.vault.commit(CODE_WRITER, "Change").expect("commit");
+    let head = fixture.vault.head();
+    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
+    assert_eq!(fixture.vault.head(), head);
+    assert!(
+        fs::read_to_string(root.join("index.md"))
+            .expect("index.md")
+            .contains("Changed.")
+    );
+    // Drafts stay out of the vault's history.
+    fs::create_dir_all(root.join(".drafts/ab12c")).expect("drafts");
+    fs::write(root.join(".drafts/ab12c/note.md"), "draft").expect("draft");
+    fixture
+        .vault
+        .commit(CODE_WRITER, "Nothing")
+        .expect("commit");
+    assert_eq!(fixture.vault.head(), head);
+}
+
+#[test]
+fn slugs_take_six_words() {
+    assert_eq!(
+        slug("Reap must skip processes holding a jobs/*.run lock"),
+        "reap-must-skip-processes-holding-a"
+    );
+    assert_eq!(
+        slug("Merge queue keeps no readable log"),
+        "merge-queue-keeps-no-readable-log"
+    );
+    assert_eq!(slug("Tela de memória: ação"), "tela-de-memoria-acao");
+    assert_eq!(slug("  --!!  "), "note");
+}
+
+#[test]
+fn filing_stamps_the_note_and_never_takes_a_name() {
+    let fixture = Fixture::git();
+    let draft = Note::parse(
+        "---\ntype: trap\nsummary: Never hold the workspace lock across merge\n\
+         paths: [src/lib.rs#fn alpha]\nwriter: forged\n---\nThe worker deadlocks.\n",
+    );
+    let stamp = Stamp {
+        writer: "codex",
+        job: Some("ab12c"),
+        created: "2026-12-05",
+        checked: Some("abc123"),
+    };
+    // A file the user put at the slug's name is left alone.
+    let user_text = "my own text\n";
+    fixture.write_note(
+        "knowledge/never-hold-the-workspace-lock-across.md",
+        user_text,
+    );
+    let first = fixture.vault.file(&draft, &stamp).expect("file");
+    let second = fixture.vault.file(&draft, &stamp).expect("file again");
+    assert_eq!(first, "knowledge/never-hold-the-workspace-lock-across-2.md");
+    assert_eq!(
+        second,
+        "knowledge/never-hold-the-workspace-lock-across-3.md"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            fixture
+                .vault
+                .root()
+                .join("knowledge/never-hold-the-workspace-lock-across.md")
+        )
+        .expect("user file"),
+        user_text
+    );
+    let filed = Note::parse(&fs::read_to_string(fixture.vault.root().join(&first)).expect("filed"));
+    assert_eq!(filed.writer(), Some("codex"));
+    assert_eq!(filed.job(), Some("ab12c"));
+    assert_eq!(filed.created(), Some("2026-12-05"));
+    assert_eq!(filed.checked(), Some("abc123"));
+    assert_eq!(filed.status(), Some("active"));
+    assert_eq!(filed.body, "The worker deadlocks.\n");
+
+    let decision = Note::parse("---\ntype: decision\nsummary: Use one vault\n---\n");
+    let path = fixture
+        .vault
+        .file(&decision, &stamp)
+        .expect("file decision");
+    assert_eq!(path, "decisions/use-one-vault.md");
+    let filed = Note::parse(&fs::read_to_string(fixture.vault.root().join(&path)).expect("read"));
+    assert_eq!(filed.status(), Some("proposed"));
+    let issue = Note::parse("---\ntype: issue\nkind: bug\nsummary: Queue loses jobs\n---\n");
+    assert_eq!(
+        fixture.vault.file(&issue, &stamp).expect("file issue"),
+        "open/queue-loses-jobs.md"
+    );
+
+    for bad in [
+        "---\nsummary: no type\n---\n",
+        "---\ntype: gossip\nsummary: x\n---\n",
+        "---\ntype: how\n---\n",
+        "---\ntype: how\nsummary: x\nkeys: [a, b, c, d]\n---\n",
+    ] {
+        assert!(
+            fixture.vault.file(&Note::parse(bad), &stamp).is_err(),
+            "{bad}"
+        );
+    }
+    let long = format!("---\ntype: how\nsummary: {}\n---\n", "x".repeat(121));
+    assert!(fixture.vault.file(&Note::parse(&long), &stamp).is_err());
+}
+
+#[test]
+fn code_never_writes_into_a_note_without_writer() {
+    let fixture = Fixture::git();
+    let user_plain = "lembrar: ver depois\n";
+    let user_front = "---\ntype: how\nsummary: mine\nstatus: active\n---\nMine.\n";
+    fixture.write_note("user/ideias.md", user_plain);
+    fixture.write_note("knowledge/mine.md", user_front);
+    for (path, before) in [
+        ("user/ideias.md", user_plain),
+        ("knowledge/mine.md", user_front),
+    ] {
+        let error = fixture
+            .vault
+            .set_field(path, "status", "outdated")
+            .expect_err("refused");
+        assert!(error.to_string().contains("belongs to the user"), "{error}");
+        assert_eq!(
+            fs::read_to_string(fixture.vault.root().join(path)).expect("read"),
+            before
+        );
+    }
+    fixture.write_note(
+        "knowledge/agent.md",
+        &agent_note("trap", "src/lib.rs", "abc1"),
+    );
+    fixture
+        .vault
+        .set_field("knowledge/agent.md", "status", "outdated")
+        .expect("status");
+    fixture
+        .vault
+        .set_field("knowledge/agent.md", "checked", "def2")
+        .expect("checked");
+    let note = Note::parse(
+        &fs::read_to_string(fixture.vault.root().join("knowledge/agent.md")).expect("read"),
+    );
+    assert_eq!(note.status(), Some("outdated"));
+    assert_eq!(note.checked(), Some("def2"));
+    assert_eq!(note.summary(), Some("A trap about src/lib.rs"));
+    assert!(
+        fixture
+            .vault
+            .set_field("knowledge/agent.md", "summary", "rewritten")
+            .is_err()
+    );
+    assert!(fixture.vault.set_field("../x.md", "status", "x").is_err());
+}
+
+#[test]
+fn needle_windows_follow_indentation_and_prose() {
+    let code = [
+        "impl Thing {",
+        "    fn reap(&self) {",
+        "        let a = 1;",
+        "",
+        "        let b = 2;",
+        "    }",
+        "    fn other(&self) {}",
+        "}",
+    ];
+    assert_eq!(needle_window(&code, "fn reap", false), Some(1..5));
+    assert_eq!(needle_window(&code, "impl Thing", false), Some(0..7));
+    assert_eq!(needle_window(&code, "fn other", false), Some(6..7));
+    assert_eq!(needle_window(&code, "missing", false), None);
+
+    let long: Vec<String> = std::iter::once("fn big() {".to_owned())
+        .chain((0..100).map(|i| format!("    line {i}")))
+        .chain(std::iter::once("}".to_owned()))
+        .collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    assert_eq!(needle_window(&long, "fn big", false), Some(0..WINDOW_LINES));
+
+    let prose = [
+        "# Title",
+        "Intro line.",
+        "## Setup",
+        "Step one.",
+        "",
+        "Step two.",
+        "### Detail",
+        "More.",
+        "## Next",
+        "A paragraph",
+        "goes on.",
+        "",
+        "Another.",
+    ];
+    assert_eq!(needle_window(&prose, "## Setup", true), Some(2..8));
+    assert_eq!(needle_window(&prose, "A paragraph", true), Some(9..11));
+}
+
+#[test]
+fn thresholds_are_twenty_lines_or_a_tenth() {
+    assert_eq!(threshold(0), 20);
+    assert_eq!(threshold(200), 20);
+    assert_eq!(threshold(309), 31);
+    assert_eq!(threshold(1000), 100);
+}
+
+#[test]
+fn a_note_checked_at_head_is_fresh() {
+    let fixture = Fixture::git();
+    // Changes before `checked` (the note's own job) never flag it.
+    fixture.write("src/lib.rs", &edit_filler(&source(), 100));
+    let head = fixture.commit_all("Job lands");
+    fixture.write_note(
+        "knowledge/file.md",
+        &agent_note("trap", "src/lib.rs", &head),
+    );
+    fixture.write_note(
+        "knowledge/needle.md",
+        &agent_note("trap", "src/lib.rs#fn alpha", &head),
+    );
+    fixture.write_note("knowledge/folder.md", &agent_note("trap", "src/", &head));
+    for note in [
+        "knowledge/file.md",
+        "knowledge/needle.md",
+        "knowledge/folder.md",
+    ] {
+        assert_eq!(
+            fixture.state("src/lib.rs", note),
+            Some(Staleness::Fresh),
+            "{note}"
+        );
+    }
+}
+
+#[test]
+fn file_anchors_drift_below_the_threshold() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    fixture.write_note(
+        "knowledge/file.md",
+        &agent_note("trap", "src/lib.rs", &head),
+    );
+    let note = "knowledge/file.md";
+    // 309 lines: the threshold is 31 changed lines. An edited line counts once.
+    fixture.write("src/lib.rs", &edit_filler(&source(), 30));
+    assert_eq!(fixture.state("src/lib.rs", note), Some(Staleness::Drift));
+    fixture.write("src/lib.rs", &edit_filler(&source(), 31));
+    assert_eq!(
+        fixture.state("src/lib.rs", note),
+        Some(Staleness::MaybeOutdated)
+    );
+    // Committed changes count the same as uncommitted ones.
+    fixture.write("src/lib.rs", &edit_filler(&source(), 5));
+    fixture.commit_all("Small edit");
+    assert_eq!(fixture.state("src/lib.rs", note), Some(Staleness::Drift));
+    // The drift flag is not worth showing outside the app.
+    assert!(!Staleness::Drift.is_stale());
+    assert!(Staleness::MaybeOutdated.is_stale());
+}
+
+#[test]
+fn needle_anchors_flag_only_their_window() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let note = "knowledge/needle.md";
+    fixture.write_note(note, &agent_note("trap", "src/lib.rs#fn alpha", &head));
+    // Edits outside the window, however large, leave it fresh.
+    let outside = edit_filler(&source(), 200).replace("let c = 3;", "let c = 4;");
+    fixture.write("src/lib.rs", &outside);
+    assert_eq!(fixture.state("src/lib.rs", note), Some(Staleness::Fresh));
+    // One edited line inside the window is enough.
+    fixture.write("src/lib.rs", &source().replace("let b = 2;", "let b = 5;"));
+    assert_eq!(
+        fixture.state("src/lib.rs", note),
+        Some(Staleness::MaybeOutdated)
+    );
+    // The needle gone, or the file gone, loses the anchor.
+    fixture.write("src/lib.rs", &source().replace("fn alpha", "fn gamma"));
+    assert_eq!(
+        fixture.state("src/lib.rs", note),
+        Some(Staleness::AnchorLost)
+    );
+    fs::remove_file(fixture.workspace.join("src/lib.rs")).expect("remove");
+    assert_eq!(
+        fixture.state("src/lib.rs", note),
+        Some(Staleness::AnchorLost)
+    );
+}
+
+#[test]
+fn folder_anchors_cover_everything_under_them() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let note = "knowledge/folder.md";
+    fixture.write_note(note, &agent_note("how", "src/", &head));
+    // Listed for any file under the folder, and for the folder or the workspace.
+    assert_eq!(fixture.listed("src/deep/new.rs"), [note]);
+    assert_eq!(fixture.listed("src"), [note]);
+    assert_eq!(fixture.listed(""), [note]);
+    assert!(fixture.listed("app/x.rs").is_empty());
+    assert!(fixture.listed("srcx/lib.rs").is_empty());
+    // A new file counts whole: 3 lines is drift, 40 is past the threshold.
+    fixture.write("src/small.rs", "a\nb\nc\n");
+    assert_eq!(fixture.state("src/lib.rs", note), Some(Staleness::Drift));
+    fixture.write("src/big.rs", &"x\n".repeat(40));
+    assert_eq!(
+        fixture.state("src/lib.rs", note),
+        Some(Staleness::MaybeOutdated)
+    );
+    fs::remove_dir_all(fixture.workspace.join("src")).expect("remove");
+    assert_eq!(fixture.state("src", note), Some(Staleness::AnchorLost));
+}
+
+#[test]
+fn renamed_anchors_are_followed() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let note = "knowledge/needle.md";
+    fixture.write_note(note, &agent_note("trap", "src/lib.rs#fn alpha", &head));
+    fixture.git_ok(&["mv", "src/lib.rs", "src/core.rs"]);
+    fixture.commit_all("Rename");
+    assert_eq!(fixture.state("src/core.rs", note), Some(Staleness::Fresh));
+    assert_eq!(fixture.listed("src/lib.rs"), [note]);
+    let index = fixture.index();
+    let anchor = &index.notes[note].anchors[0];
+    assert_eq!(anchor.current.as_deref(), Some("src/core.rs"));
+    // An edit in the window at the new place still counts.
+    fixture.write(
+        "src/core.rs",
+        &fixture
+            .read("src/core.rs")
+            .replace("let a = 1;", "let a = 9;"),
+    );
+    assert_eq!(
+        fixture.state("src/core.rs", note),
+        Some(Staleness::MaybeOutdated)
+    );
+}
+
+#[test]
+fn notes_without_a_checked_commit_are_unknown() {
+    let fixture = Fixture::git();
+    fixture.write_note(
+        "user/anchored.md",
+        "---\npaths: [src/lib.rs]\n---\nMy note about lib.\n",
+    );
+    assert_eq!(
+        fixture.state("src/lib.rs", "user/anchored.md"),
+        Some(Staleness::Unknown)
+    );
+}
+
+#[test]
+fn projects_without_git_compare_with_hashes() {
+    let fixture = Fixture::plain();
+    // A note roomia did not file has no baseline.
+    fixture.write_note(
+        "knowledge/by-hand.md",
+        &agent_note("trap", "src/lib.rs", "abc1"),
+    );
+    assert_eq!(
+        fixture.state("src/lib.rs", "knowledge/by-hand.md"),
+        Some(Staleness::Unknown)
+    );
+    let stamp = Stamp {
+        writer: "codex",
+        job: None,
+        created: "2026-12-05",
+        checked: None,
+    };
+    let needle = fixture
+        .vault
+        .file(
+            &Note::parse(
+                "---\ntype: trap\nsummary: Alpha sets b\npaths: [src/lib.rs#fn alpha]\n---\n",
+            ),
+            &stamp,
+        )
+        .expect("file needle note");
+    let whole = fixture
+        .vault
+        .file(
+            &Note::parse("---\ntype: how\nsummary: Lib layout\npaths: [src/lib.rs]\n---\n"),
+            &stamp,
+        )
+        .expect("file whole note");
+    assert_eq!(fixture.state("src/lib.rs", &needle), Some(Staleness::Fresh));
+    assert_eq!(fixture.state("src/lib.rs", &whole), Some(Staleness::Fresh));
+
+    fixture.write("src/lib.rs", &source().replace("let c = 3;", "let c = 4;"));
+    assert_eq!(fixture.state("src/lib.rs", &needle), Some(Staleness::Fresh));
+    assert_eq!(fixture.state("src/lib.rs", &whole), Some(Staleness::Drift));
+
+    fixture.write("src/lib.rs", &source().replace("let b = 2;", "let b = 5;"));
+    assert_eq!(
+        fixture.state("src/lib.rs", &needle),
+        Some(Staleness::MaybeOutdated)
+    );
+    fixture.write(
+        "src/lib.rs",
+        &format!("{}{}", source(), "// more\n".repeat(40)),
+    );
+    assert_eq!(
+        fixture.state("src/lib.rs", &whole),
+        Some(Staleness::MaybeOutdated)
+    );
+    fs::remove_file(fixture.workspace.join("src/lib.rs")).expect("remove");
+    assert_eq!(
+        fixture.state("src/lib.rs", &whole),
+        Some(Staleness::AnchorLost)
+    );
+    // No git, no cache.
+    assert!(fixture.index().cache.key.is_none());
+}
+
+#[test]
+fn listing_skips_retired_notes_and_ranks_by_type() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let with = |kind: &str, paths: &str, status: &str, extra: &str| {
+        format!(
+            "---\ntype: {kind}\nsummary: s\npaths: [{paths}]\n{extra}status: {status}\n\
+             writer: codex\ncreated: 2026-12-01\nchecked: {head}\n---\n"
+        )
+    };
+    let notes = [
+        (
+            "knowledge/how.md",
+            with("how", "src/lib.rs", "active", "supersedes: old\n"),
+        ),
+        ("knowledge/old.md", with("how", "src/lib.rs", "active", "")),
+        (
+            "open/issue.md",
+            with("issue", "src/lib.rs", "open", "kind: bug\n"),
+        ),
+        (
+            "decisions/decision.md",
+            with("decision", "src/lib.rs", "accepted", ""),
+        ),
+        (
+            "knowledge/trap-folder.md",
+            with("trap", "src/", "active", ""),
+        ),
+        (
+            "knowledge/trap.md",
+            with("trap", "src/lib.rs", "active", ""),
+        ),
+        (
+            "decisions/scoped.md",
+            with("rule", "src/", "accepted", "scope: room\n"),
+        ),
+        (
+            "knowledge/wrong.md",
+            with("trap", "src/lib.rs", "wrong", ""),
+        ),
+        (
+            "knowledge/outdated.md",
+            with("trap", "src/lib.rs", "outdated", ""),
+        ),
+        (
+            "knowledge/superseded.md",
+            with("trap", "src/lib.rs", "superseded", ""),
+        ),
+        (
+            "decisions/proposed.md",
+            with("decision", "src/lib.rs", "proposed", ""),
+        ),
+        (
+            "decisions/rejected.md",
+            with("decision", "src/lib.rs", "rejected", ""),
+        ),
+        ("open/done.md", with("issue", "src/lib.rs", "done", "")),
+        (
+            "open/dropped.md",
+            with("issue", "src/lib.rs", "dropped", ""),
+        ),
+        ("log/2026-12-05.md", with("job", "src/lib.rs", "merged", "")),
+        ("knowledge/elsewhere.md", with("trap", "app/", "active", "")),
+        ("user/plain.md", "no paths here\n".to_owned()),
+        (
+            "user/anchored.md",
+            "---\npaths: [src/lib.rs]\n---\nMine.\n".to_owned(),
+        ),
+    ];
+    for (path, text) in &notes {
+        fixture.write_note(path, text);
+    }
+    assert_eq!(
+        fixture.listed("src/lib.rs"),
+        [
+            "decisions/scoped.md",
+            "knowledge/trap.md",
+            "knowledge/trap-folder.md",
+            "decisions/decision.md",
+            "open/issue.md",
+            "knowledge/how.md",
+            "user/anchored.md",
+        ]
+    );
+    // Fresh before stale within a type.
+    fixture.write_note(
+        "knowledge/trap.md",
+        &with("trap", "src/lib.rs#fn alpha", "active", ""),
+    );
+    fixture.write_note(
+        "knowledge/trap-2.md",
+        &with("trap", "src/lib.rs#fn beta", "active", ""),
+    );
+    fixture.write("src/lib.rs", &source().replace("let a = 1;", "let a = 9;"));
+    let found = fixture.vault.notes("src/lib.rs").expect("notes");
+    let traps: Vec<(&str, Staleness)> = found
+        .iter()
+        .filter(|found| found.kind() == "trap")
+        .map(|found| (found.path.as_str(), found.state))
+        .collect();
+    assert_eq!(
+        traps,
+        [
+            ("knowledge/trap-2.md", Staleness::Fresh),
+            ("knowledge/trap.md", Staleness::MaybeOutdated),
+            // One edited line under the folder.
+            ("knowledge/trap-folder.md", Staleness::Drift),
+        ]
+    );
+    let user = found
+        .iter()
+        .find(|found| found.path == "user/anchored.md")
+        .expect("user note");
+    assert_eq!(user.kind(), "note");
+    assert_eq!(user.summary(), "Mine.");
+}
+
+#[test]
+fn the_index_keeps_writers_and_caches_by_head_and_changes() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let note = "knowledge/file.md";
+    fixture.write_note(note, &agent_note("trap", "src/lib.rs", &head));
+    fixture
+        .vault
+        .commit("codex", "File a note")
+        .expect("commit");
+    assert_eq!(fixture.state("src/lib.rs", note), Some(Staleness::Fresh));
+    let index = fixture.index();
+    let entry = &index.notes[note];
+    assert_eq!(entry.last_writer.as_deref(), Some("codex"));
+    assert_eq!(entry.writer.as_deref(), Some("codex"));
+    assert_eq!(entry.checked.as_deref(), Some(head.as_str()));
+    let key = index.cache.key.clone().expect("cache key");
+    assert!(key.starts_with(&format!("{head}:")), "{key}");
+
+    // While HEAD and the uncommitted changes stay the same, the cached state is used.
+    let mut planted = fixture.index();
+    planted.cache.states.insert(
+        note.to_owned(),
+        Cached {
+            anchors: planted.notes[note].anchors_key(),
+            state: Staleness::AnchorLost,
+        },
+    );
+    fs::write(
+        fixture.room.join("vault-index.json"),
+        serde_json::to_vec(&planted).expect("json"),
+    )
+    .expect("write index");
+    assert_eq!(
+        fixture.state("src/lib.rs", note),
+        Some(Staleness::AnchorLost)
+    );
+    // Any edit in the project changes the key and the state is computed again.
+    fixture.write("src/other.rs", "fn other() {}\n");
+    assert_eq!(fixture.state("src/lib.rs", note), Some(Staleness::Fresh));
+    assert_ne!(fixture.index().cache.key, Some(key));
+
+    // Notes that disappear leave the index.
+    fs::remove_file(fixture.vault.root().join(note)).expect("remove");
+    assert!(fixture.listed("src/lib.rs").is_empty());
+    assert!(fixture.index().notes.is_empty());
+}
