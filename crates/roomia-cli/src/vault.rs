@@ -1,12 +1,85 @@
-//! `roomia vault`: the room's notes about the project.
+//! `roomia vault` and `roomia note`: the room's notes about the project.
 
 use std::{
+    env,
     fmt::Write as _,
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Result, bail};
-use roomia_core::{room::Room, vault::Vault};
+use anyhow::{Context, Result, bail, ensure};
+use roomia_core::{
+    leaders,
+    room::Room,
+    vault::{Vault, note::NoteType},
+};
+
+pub fn new_note(
+    room: &Room,
+    cwd: &Path,
+    kind: &str,
+    summary: &str,
+    paths: Vec<String>,
+) -> Result<Option<PathBuf>> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    let job = env::var("ROOMIA_JOB").ok();
+    if job.is_some() {
+        ensure!(
+            env::var_os("ROOMIA_JOB_ROOM").as_deref().map(Path::new) == Some(room.path()),
+            "a job can write drafts only in its own room"
+        );
+    }
+    if !vault.exists() {
+        return Ok(None);
+    }
+    if job.is_some() {
+        ensure!(
+            env::var_os("ROOMIA_JOB_DRAFT").is_some(),
+            "this call has no writable draft"
+        );
+    } else {
+        crate::human_command()?;
+    }
+    let kind = NoteType::parse(kind).with_context(|| format!("unknown note type {kind}"))?;
+    let paths = if paths.is_empty() {
+        None
+    } else {
+        Some(
+            paths
+                .into_iter()
+                .map(|anchor| {
+                    let (path, needle) = anchor
+                        .split_once('#')
+                        .map_or((anchor.as_str(), None), |(path, needle)| {
+                            (path, Some(needle))
+                        });
+                    let mut relative = workspace_relative(&workspace, cwd, Path::new(path))?;
+                    if path.ends_with('/') && !relative.is_empty() {
+                        relative.push('/');
+                    }
+                    if let Some(needle) = needle {
+                        relative.push('#');
+                        relative.push_str(needle);
+                    }
+                    Ok(relative)
+                })
+                .collect::<Result<_>>()?,
+        )
+    };
+    let writer = env::var(leaders::RUN_VAR).ok().and_then(|run| {
+        leaders::all_in(&leaders::directory().ok()?)
+            .into_iter()
+            .find(|found| found.record.room == room.path() && found.record.run == run)
+            .map(|found| found.record.account)
+    });
+    vault.new_note(
+        job.as_deref(),
+        writer.as_deref().unwrap_or("leader"),
+        kind,
+        summary,
+        paths,
+    )
+}
 
 /// The lines `roomia vault notes PATH` prints: the vault folder, then one line per active note
 /// anchored at PATH, best first, with a flag when its code may have changed.

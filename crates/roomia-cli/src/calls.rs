@@ -201,6 +201,7 @@ pub struct Options {
     pub decision: Option<Value>,
     pub continuation: Option<Continue>,
     pub role: Option<String>,
+    pub plan_id: Option<String>,
 }
 
 struct Attempt {
@@ -657,6 +658,9 @@ pub fn call(
         .collect::<Vec<_>>()
         .join(" ");
     let submission = Submission {
+        plan_id: options
+            .plan_id
+            .filter(|_| roomia_core::vault::Vault::at(room.path(), &room.workspace()).exists()),
         max_unread: options.mcp.then_some(policy.leader.max_unread),
         decision: options.decision,
     };

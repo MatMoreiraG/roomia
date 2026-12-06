@@ -35,6 +35,7 @@ impl Agy {
         if let Some(dir) = room.notes_dir() {
             cmd.arg("--add-dir").arg(dir);
         }
+        adapter::add_draft_dir(&mut cmd, room, role);
         if let Some(id) = session {
             cmd.args(["--conversation", id]);
         }

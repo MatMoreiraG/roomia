@@ -336,6 +336,13 @@ fn room_state(workspace: &Path, relative: &Path) -> bool {
         .take_while(|path| !path.as_os_str().is_empty())
         .any(|path| {
             let name = path.file_name().unwrap_or_default().as_bytes();
+            if matches!(name, b"vault" | b"vault-index.json")
+                && let Some(room) = path.parent().map(|dir| workspace.join(dir))
+                && room.join("sessions.json").is_file()
+                && room.join("vault/.git").exists()
+            {
+                return true;
+            }
             let internal = matches!(
                 name,
                 b"jobs" | b"costs.log" | b"sessions.json" | b"minutes.md"

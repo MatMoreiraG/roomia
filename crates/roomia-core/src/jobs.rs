@@ -14,7 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -33,6 +33,7 @@ use crate::{
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
     statusline::medians,
+    vault::{ChangedPath, JobNote, Vault, changed_paths},
     view::{JobView, Options},
 };
 
@@ -172,6 +173,10 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault: Option<JobVault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
     /// Set when the job ran past its limit: see `Jobs::note_overrun`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +201,15 @@ pub(crate) struct Job {
     merge_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct JobVault {
+    base: Option<String>,
+    checkout: bool,
+    changes: Vec<ChangedPath>,
+    checked: Option<String>,
+    logged_at: Option<DateTime<FixedOffset>>,
 }
 
 impl Job {
@@ -241,6 +255,8 @@ impl Job {
             birth: process_birth(pid),
             handoff: false,
             plan: None,
+            plan_id: None,
+            vault: None,
             result: None,
             overrun: None,
             decision: None,
@@ -621,6 +637,7 @@ pub(crate) struct JobSnapshot {
 
 #[derive(Default)]
 pub struct Submission {
+    pub plan_id: Option<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
 }
@@ -931,6 +948,125 @@ impl Jobs {
             }
         }
         self.append_facts(job, finished, context, facts);
+    }
+
+    pub(crate) fn prepare_vault(
+        &self,
+        id: &str,
+        vault: &Vault,
+        checkout_base: Option<&str>,
+        draft: bool,
+    ) -> Result<Option<PathBuf>> {
+        if !vault.exists() {
+            return Ok(None);
+        }
+        let base = checkout_base
+            .map(str::to_owned)
+            .or_else(|| vault.project_head());
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        job.vault = Some(JobVault {
+            base,
+            checkout: checkout_base.is_some(),
+            changes: Vec::new(),
+            checked: None,
+            logged_at: None,
+        });
+        self.save(&job)?;
+        draft.then(|| vault.prepare_draft(id)).transpose()
+    }
+
+    pub(crate) fn record_vault_changes(
+        &self,
+        id: &str,
+        vault: &Vault,
+        workspace: &Path,
+        report: &crate::workspace::Report,
+    ) -> Result<()> {
+        if !vault.exists() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if let Some(run) = &mut job.vault {
+            let mut paths = report.blame.clone().unwrap_or_default();
+            paths.extend(report.commit_blame.iter().cloned());
+            run.changes = changed_paths(workspace, run.base.as_deref(), None, &paths);
+            run.checked = (!run.checkout).then(|| vault.project_head()).flatten();
+            self.save(&job)?;
+        }
+        Ok(())
+    }
+
+    fn note_vault_completion(&self, job: &mut Job) {
+        if let Err(error) = self.record_vault_completion(job) {
+            eprintln!(
+                "Warning: could not update the vault for job {}: {error:#}",
+                job.id
+            );
+        }
+    }
+
+    fn record_vault_completion(&self, job: &mut Job) -> Result<()> {
+        let (Some(run), Some(finished)) = (&mut job.vault, job.finished) else {
+            return Ok(());
+        };
+        let room = Room::open(self.0.parent().context("missing room")?)?;
+        let workspace = room.workspace();
+        let vault = Vault::at(room.path(), &workspace);
+        if !vault.exists() {
+            return Ok(());
+        }
+        let first_record = run.logged_at.is_none();
+        let at = *run
+            .logged_at
+            .get_or_insert_with(|| finished.with_timezone(&Local).fixed_offset());
+        if first_record {
+            self.save(job)?;
+        }
+        let run = job.vault.as_ref().context("missing vault record")?;
+        let landed = job.merge.as_ref().filter(|merge| {
+            matches!(
+                merge["state"].as_str(),
+                Some("accepted" | "accepted_unverified")
+            )
+        });
+        let merge_commit = landed.and_then(|merge| merge["to"].as_str());
+        let changes = landed
+            .and_then(|merge| Some((merge["from"].as_str()?, merge["to"].as_str()?)))
+            .filter(|(base, end)| base != end)
+            .map(|(base, end)| {
+                changed_paths(&workspace, Some(base), Some(end), &Default::default())
+            })
+            .filter(|paths| !paths.is_empty());
+        let checked = if run.checkout {
+            merge_commit.or(run.base.as_deref())
+        } else {
+            run.checked.as_deref().or(run.base.as_deref())
+        };
+        let reply = fs::read_to_string(self.path(&job.id, "md")?).unwrap_or_default();
+        let status = serde_json::to_value(job.status)?;
+        vault.record_job(&JobNote {
+            id: &job.id,
+            agent: &job.agent,
+            account: job.account.as_deref().unwrap_or(&job.agent),
+            model: job.model.as_deref(),
+            effort: job.effort.map(Effort::name),
+            role: job.role.as_deref(),
+            status: if landed.is_some() {
+                "merged"
+            } else {
+                status.as_str().unwrap_or_default()
+            },
+            seconds: (finished - job.started).num_seconds().max(0),
+            plan: job.plan_id.as_deref(),
+            merge_commit,
+            at,
+            reply: reply.lines().next().unwrap_or_default(),
+            changes: changes.as_deref().unwrap_or(&run.changes),
+            checked,
+            ingest: !run.checkout || landed.is_some() || job.dismissed.is_some(),
+        })
     }
 
     fn append_facts(&self, job: &Job, time: DateTime<Utc>, context: JobContext, facts: Vec<&str>) {
@@ -1249,6 +1385,8 @@ impl Jobs {
             birth: None,
             handoff: true,
             plan: None,
+            plan_id: None,
+            vault: None,
             result: None,
             overrun: None,
             decision: None,
@@ -1375,6 +1513,7 @@ impl Jobs {
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
         job.plan = Some(plan);
+        job.plan_id = submission.plan_id;
         job.decision = submission.decision;
         let ready = confirmation
             .as_mut()
@@ -1489,6 +1628,7 @@ impl Jobs {
                     .map_err(|error| self.discard_start(&id, error))?;
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
+            job.plan_id = submission.plan_id;
             job.decision = submission.decision;
             self.save(&job)
                 .and_then(|()| self.schedule(capacity, &settings))
@@ -1514,7 +1654,9 @@ impl Jobs {
         }
         if job.stopping {
             job.stopping = false;
-            return self.save(&job);
+            self.save(&job)?;
+            self.note_vault_completion(&mut job);
+            return Ok(());
         }
         let was_merging = job.status == Status::Merging;
         if !(job.status.seated() || job.status == Status::Queued || was_merging) {
@@ -1611,6 +1753,7 @@ impl Jobs {
         self.note_overrun(&mut job);
         self.save(&job)?;
         self.note_completion_facts(&job, stop);
+        self.note_vault_completion(&mut job);
         recorded
     }
 
@@ -2021,6 +2164,7 @@ impl Jobs {
     fn refresh_at(&self, job: &mut Job, now: DateTime<Utc>) -> Result<()> {
         if project(job, &self.0, now) {
             self.save(job)?;
+            self.note_vault_completion(job);
             job.stale = false;
         }
         Ok(())
@@ -2693,6 +2837,9 @@ impl Jobs {
             self.note_overrun(&mut job);
         }
         self.save(&job)?;
+        if !job.stopping {
+            self.note_vault_completion(&mut job);
+        }
         drop(lock);
         Ok(json!({
             "id": job.id,
@@ -2816,6 +2963,7 @@ impl Jobs {
         self.save(&job)?;
         if finished_here {
             self.note_completion_facts(&job, None);
+            self.note_vault_completion(&mut job);
         }
         Ok(())
     }
@@ -2828,6 +2976,7 @@ impl Jobs {
             self.complete_merge(&mut job, ok, error);
             self.save(&job)?;
             self.note_completion_facts(&job, None);
+            self.note_vault_completion(&mut job);
         }
         Ok(())
     }
@@ -2849,6 +2998,9 @@ impl Jobs {
         ensure!(!job.status.pending(), "{} is still running", job.label());
         job.dismissed.get_or_insert_with(Utc::now);
         self.save(&job)?;
+        if !job.stopping && job.vault.is_some() {
+            self.note_vault_completion(&mut job);
+        }
         drop(lock);
         Ok(json!({"ok": true}))
     }

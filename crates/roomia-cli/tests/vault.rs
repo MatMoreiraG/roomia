@@ -1,10 +1,13 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
     process::{Command, Output},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use roomia_core::{TestStateHome, jobs::Jobs, room::Room, vault::note::Note};
+use serde_json::Value;
 
 /// A git project with `src/lib.rs` and a room at `.roomia`, under /var/tmp.
 struct Project {
@@ -14,14 +17,9 @@ struct Project {
 
 impl Project {
     fn new() -> Result<Self> {
-        let base = Path::new("/var/tmp");
         let dir = tempfile::Builder::new()
             .prefix("roomia-vault-cli-")
-            .tempdir_in(if base.is_dir() {
-                base.to_owned()
-            } else {
-                std::env::temp_dir()
-            })?;
+            .tempdir_in("/var/tmp")?;
         let project = Self {
             dir,
             head: String::new(),
@@ -44,7 +42,11 @@ impl Project {
     }
 
     fn path(&self) -> PathBuf {
-        self.dir.path().canonicalize().expect("canonical folder")
+        self.dir
+            .path()
+            .canonicalize()
+            .expect("canonical folder")
+            .join("project")
     }
 
     fn git(&self, args: &[&str]) -> Result<String> {
@@ -71,11 +73,18 @@ impl Project {
     /// Runs `roomia --room ROOM ARGS` from `cwd` inside the project, with its own home.
     fn roomia(&self, cwd: &str, args: &[&str]) -> Result<Output> {
         let path = self.path();
-        let home = path.join(".roomia/home");
+        let home = self.dir.path().join("home");
         fs::create_dir_all(&home)?;
         Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
             .current_dir(path.join(cwd))
+            .env_clear()
             .env("HOME", &home)
+            .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
+            .env("TMPDIR", self.dir.path())
+            .env("TZ", "UTC")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("TEST_ROOMIA", env!("CARGO_BIN_EXE_roomia"))
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
@@ -105,6 +114,88 @@ impl Project {
             ),
         )?;
         Ok(())
+    }
+
+    fn start_agent(&self, draft: &str, options: &[&str]) -> Result<Value> {
+        let home = self.dir.path().join("home");
+        fs::create_dir_all(home.join("vault-chair"))?;
+        fs::write(
+            self.path().join(".roomia/routing.toml"),
+            "[vault-chair]\nadapter = 'codex'\nconfig_dir = '~/vault-chair'\nrole = 'junior'\n\
+             sandbox = 'off'\nmodel = 'fixture-model'\n",
+        )?;
+        let fake = home.join("codex");
+        fs::write(
+            &fake,
+            r#"#!/bin/sh
+set -eu
+for arg do prompt=$arg; done
+draft=$(printf '%s\n' "$prompt" | sed -n 's/^Draft: \(.*\) (fill only if you learned something; empty is normal)$/\1/p')
+case "$prompt" in
+    *no-vault*) test -z "$draft" ;;
+    *) test "$draft" = "$ROOMIA_JOB_ROOM/vault/.drafts/$ROOMIA_JOB/note.md"
+       grep -Fx 'paths: auto' "$draft" >/dev/null
+       grep -Fx '<!-- Only what the next agent cannot see in the code. Empty is fine. -->' "$draft" >/dev/null ;;
+esac
+case "$prompt" in
+    *filled-draft*)
+        "$TEST_ROOMIA" note new trap 'Keep alpha in its function' >/dev/null
+        printf '%s\n' 'Callers depend on this function.' >> "$draft" ;;
+esac
+printf 'fn alpha() {\n    let a = 2;\n}\n' > src/lib.rs
+printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"First reply line.\nSecond reply line."}}'
+"#,
+        )?;
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+        self.stdout(".", &["trust"])?;
+        let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];
+        args.extend_from_slice(options);
+        let stdout = self.stdout(".", &args)?;
+        assert!(stdout.contains("First reply line."), "{stdout}");
+        for entry in fs::read_dir(self.path().join(".roomia/jobs"))? {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+            {
+                let job: Value = serde_json::from_slice(&fs::read(path)?)?;
+                if job["task"] == draft {
+                    return Ok(job);
+                }
+            }
+        }
+        anyhow::bail!("missing job record for {draft}");
+    }
+
+    fn vault(&self) -> PathBuf {
+        self.path().join(".roomia/vault")
+    }
+
+    fn job_log(&self, job: &Value) -> Result<String> {
+        let at = job["vault"]["logged_at"]
+            .as_str()
+            .context("missing vault date")?;
+        let id = job["id"].as_str().context("missing job id")?;
+        Ok(fs::read_to_string(
+            self.vault().join(format!("log/jobs/{}/{id}.md", &at[..7])),
+        )?)
+    }
+
+    fn authors(&self) -> Result<Vec<String>> {
+        let out = Command::new("git")
+            .current_dir(self.vault())
+            .args(["log", "--format=%an"])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
     }
 }
 
@@ -159,5 +250,197 @@ fn vault_notes_lists_ranked_notes_with_their_flags() -> Result<()> {
     let outside = project.roomia(".", &["vault", "notes", "/etc"])?;
     assert!(!outside.status.success());
     assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the workspace"));
+    Ok(())
+}
+
+#[test]
+fn a_filled_job_draft_is_filed_at_landing_in_one_account_commit() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let job = project.start_agent("filled-draft", &[])?;
+    assert_eq!(job["status"], "done");
+    let id = job["id"].as_str().context("missing job id")?;
+    let account = job["account"].as_str().context("missing account")?;
+    let landed = project.git(&["rev-parse", "HEAD"])?;
+    assert_ne!(landed, project.head);
+    let note = Note::parse(&fs::read_to_string(
+        project
+            .vault()
+            .join("knowledge/keep-alpha-in-its-function.md"),
+    )?);
+    assert_eq!(note.job(), Some(id));
+    assert_eq!(note.writer(), Some(account));
+    assert_eq!(note.checked(), Some(landed.as_str()));
+    assert_eq!(
+        note.created(),
+        job["vault"]["logged_at"].as_str().map(|at| &at[..10])
+    );
+    assert_eq!(note.status(), Some("active"));
+    assert_eq!(note.paths(), ["src/lib.rs#fn alpha() {"]);
+    assert!(note.body.contains("Callers depend on this function."));
+    assert!(!project.vault().join(".drafts").join(id).exists());
+    assert!(
+        project
+            .job_log(&job)?
+            .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
+    );
+    assert_eq!(project.authors()?, [account, "roomia", "roomia"]);
+    Ok(())
+}
+
+#[test]
+fn an_empty_draft_is_deleted_and_only_the_job_facts_are_committed() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let job = project.start_agent("empty-draft", &[])?;
+    let id = job["id"].as_str().context("missing job id")?;
+    assert!(!project.vault().join(".drafts").join(id).exists());
+    assert_eq!(fs::read_dir(project.vault().join("knowledge"))?.count(), 0);
+    assert!(!project.job_log(&job)?.contains("Notes:"));
+    assert_eq!(project.authors()?, ["roomia", "roomia"]);
+    Ok(())
+}
+
+#[test]
+fn the_job_note_and_daily_log_record_the_landed_job() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let job = project.start_agent("empty-draft", &[])?;
+    let id = job["id"].as_str().context("missing job id")?;
+    let at = job["vault"]["logged_at"]
+        .as_str()
+        .context("missing vault date")?;
+    let entry = Note::parse(&project.job_log(&job)?);
+    assert_eq!(entry.note_type(), Some("job"));
+    assert_eq!(entry.writer(), Some("roomia"));
+    assert_eq!(entry.field("agent"), Some("vault-chair"));
+    assert_eq!(entry.field("model"), Some("fixture-model"));
+    assert_eq!(entry.field("role"), Some("junior"));
+    assert_eq!(entry.field("effort"), Some("high"));
+    assert_eq!(entry.status(), Some("merged"));
+    assert!(
+        entry
+            .field("seconds")
+            .context("missing seconds")?
+            .parse::<u64>()
+            .is_ok()
+    );
+    assert!(
+        entry
+            .frontmatter
+            .as_ref()
+            .context("missing frontmatter")?
+            .get("plan")
+            .is_some()
+    );
+    assert_eq!(entry.field("merge_commit"), job["merge"]["to"].as_str());
+    assert_eq!(entry.paths(), ["src/lib.rs"]);
+    assert_eq!(entry.body, "Reply: First reply line.\n");
+    assert_eq!(
+        fs::read_to_string(project.vault().join(format!("log/{}.md", &at[..10])))?,
+        format!(
+            "- {} {id} vault-chair: merged, First reply line.\n",
+            &at[11..16]
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_room_without_a_vault_leaves_note_writes_and_jobs_alone() -> Result<()> {
+    let project = Project::new()?;
+    assert_eq!(
+        project.stdout(".", &["note", "new", "how", "No vault yet"])?,
+        ""
+    );
+    let job = project.start_agent("no-vault", &[])?;
+    assert_eq!(job["status"], "done");
+    assert!(!project.vault().exists());
+    Ok(())
+}
+
+#[test]
+fn a_leader_can_file_a_note_directly() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    project.stdout(
+        "src",
+        &[
+            "note",
+            "new",
+            "decision",
+            "Use alpha",
+            "--paths",
+            "lib.rs#fn alpha",
+        ],
+    )?;
+    let note = Note::parse(&fs::read_to_string(
+        project.vault().join("decisions/use-alpha.md"),
+    )?);
+    assert_eq!(note.checked(), Some(project.head.as_str()));
+    assert_eq!(note.paths(), ["src/lib.rs#fn alpha"]);
+    assert_eq!(note.writer(), Some("leader"));
+    assert_eq!(note.job(), None);
+    assert_eq!(project.authors()?, ["leader", "roomia"]);
+    Ok(())
+}
+
+#[test]
+fn a_job_in_the_shared_checkout_files_its_draft_when_it_ends() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    let job = project.start_agent("filled-draft", &["--worktree=false"])?;
+    assert_eq!(job["status"], "done");
+    assert!(job["merge"].is_null());
+    let note = Note::parse(&fs::read_to_string(
+        project
+            .vault()
+            .join("knowledge/keep-alpha-in-its-function.md"),
+    )?);
+    assert_eq!(note.checked(), Some(project.head.as_str()));
+    assert_eq!(note.paths(), ["src/lib.rs#fn alpha() {"]);
+    assert!(
+        project
+            .job_log(&job)?
+            .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "leader's unsaved changes\n",
+    )?;
+    let job = project.start_agent("filled-draft", &[])?;
+    assert_eq!(job["status"], "blocked");
+    let id = job["id"].as_str().context("missing job id")?;
+    let draft = project.vault().join(".drafts").join(id).join("note.md");
+    let filed = project
+        .vault()
+        .join("knowledge/keep-alpha-in-its-function.md");
+    assert!(draft.is_file());
+    assert!(!filed.exists());
+    assert!(project.job_log(&job)?.contains("status: blocked"));
+
+    let _state = TestStateHome::set(project.dir.path().join("home/state"));
+    let room = Room::open(project.path().join(".roomia"))?;
+    let jobs = Jobs::new(&room);
+    jobs.dismiss(&format!("id {id}"))?;
+    assert!(!draft.exists());
+    let note = Note::parse(&fs::read_to_string(filed)?);
+    assert_eq!(note.checked(), Some(project.head.as_str()));
+    assert!(
+        project
+            .job_log(&job)?
+            .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
+    );
+    let authors = project.authors()?;
+    assert_eq!(authors, ["vault-chair", "roomia", "roomia"]);
+    jobs.dismiss(&format!("id {id}"))?;
+    assert_eq!(project.authors()?, authors);
     Ok(())
 }

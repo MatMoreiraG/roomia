@@ -227,6 +227,11 @@ enum Action {
         #[command(subcommand)]
         action: VaultAction,
     },
+    /// Write a note about the project.
+    Note {
+        #[command(subcommand)]
+        action: NoteAction,
+    },
     #[cfg(target_os = "linux")]
     Worker {
         #[arg(long)]
@@ -446,6 +451,20 @@ enum VaultAction {
         /// A file or folder, relative to the current folder inside the workspace, else to the
         /// workspace.
         path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NoteAction {
+    /// Write a note to the vault, or fill the current job's draft.
+    New {
+        /// One of how, trap, decision, rule or issue.
+        #[arg(value_name = "TYPE")]
+        kind: String,
+        summary: String,
+        /// Workspace paths, optionally followed by #needle.
+        #[arg(long, num_args = 1.., value_name = "PATH")]
+        paths: Vec<String>,
     },
 }
 
@@ -794,6 +813,9 @@ fn main() -> Result<()> {
     let cli = parse_cli();
     let cwd = env::current_dir()?;
     let init = matches!(cli.command, Action::Init { .. });
+    let job_room = matches!(cli.command, Action::Note { .. })
+        .then(|| env::var_os("ROOMIA_JOB_ROOM").map(PathBuf::from))
+        .flatten();
     let located = if init && cli.room.is_some() {
         cli.room.clone().unwrap_or_default()
     } else if init {
@@ -805,7 +827,7 @@ fn main() -> Result<()> {
             PathBuf::from("./.roomia")
         }
     } else {
-        Room::locate(cli.room.as_deref(), &cwd)
+        Room::locate(cli.room.as_deref().or(job_room.as_deref()), &cwd)
     };
     let room_path = located.as_path();
     let explicit_room = cli.room.is_some().then_some(room_path);
@@ -1002,6 +1024,7 @@ fn run(
                 );
                 room
             };
+            roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
             if temporary {
                 roomia_core::registry::mark_temporary(&room)?;
             }
@@ -1497,6 +1520,20 @@ fn run(
                     println!("Vault ready at {}", vault.root().display());
                 }
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
+            }
+        }
+        Action::Note { action } => {
+            let room = Room::open(room_path)?;
+            match action {
+                NoteAction::New {
+                    kind,
+                    summary,
+                    paths,
+                } => {
+                    if let Some(path) = vault::new_note(&room, &cwd, &kind, &summary, paths)? {
+                        println!("{}", path.display());
+                    }
+                }
             }
         }
         #[cfg(target_os = "linux")]
