@@ -19,7 +19,9 @@ mod cursor;
 mod devin;
 pub(crate) mod limits;
 
-pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
+pub use limits::{
+    Budgets, BudgetsFile, Limit, LimitReached, Limits, Period, config_root, set_budget,
+};
 mod opencode;
 
 pub use opencode::{FreeAllowance, free_allowance, read_opencode, read_opencode_cached};
