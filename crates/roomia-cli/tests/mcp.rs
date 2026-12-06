@@ -6561,10 +6561,14 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&changed.stderr)
     );
+    assert!(!budgets.exists());
     assert_eq!(
-        fs::read_to_string(&budgets)?,
-        "# kept\nclaude 70 60\ncodex 70 75 # cap\n"
+        fs::read_to_string(home.join(".config/roomia/budgets.bak"))?,
+        "# kept\nclaude 70 60\ncodex 70 50 # cap\n"
     );
+    let toml_text = fs::read_to_string(home.join(".config/roomia/budgets.toml"))?;
+    assert!(toml_text.contains("[claude]"), "{toml_text}");
+    assert!(toml_text.contains("[codex]"), "{toml_text}");
     assert!(call(&other)?.status.success());
     Ok(())
 }
@@ -6595,6 +6599,105 @@ fn limits_only_lists_rows_as_active_when_they_match_an_account() -> Result<()> {
     assert!(output.status.success());
     let output = String::from_utf8(output.stdout)?;
     assert!(output.contains("agy weekly cap 70 [general]\n"), "{output}");
+    Ok(())
+}
+
+#[test]
+fn limits_cli_migrates_legacy_keeps_unknown_keys_and_refuses_bad_ask() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let outside = tempfile::tempdir()?;
+    let config = home.join(".config/roomia");
+    fs::create_dir_all(&config)?;
+    let legacy = config.join("budgets");
+    let toml_path = config.join("budgets.toml");
+    let bak_path = config.join("budgets.bak");
+    let original = "# kept\nclaude 70 60\ncodex 80 50\n";
+    fs::write(&legacy, original)?;
+
+    // Reads legacy fallback.
+    let output = roomia_command(home)
+        .current_dir(outside.path())
+        .arg("limits")
+        .output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains("claude weekly cap 70 [general] · 5 h cap 60 [general]"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("codex weekly cap 80 [general] · 5 h cap 50 [general]"),
+        "{stdout}"
+    );
+
+    // First write migrates budgets -> budgets.toml and keeps budgets.bak.
+    let changed = terminal_output(roomia_command(home).current_dir(outside.path()).args([
+        "limits",
+        "set",
+        "codex",
+        "--five-hour",
+        "65",
+        "--weekly",
+        "85",
+    ]))?;
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(&bak_path)?, original);
+
+    // TOML wins even if an old budgets file reappears, and unknown keys survive writes.
+    fs::write(&legacy, "claude 10 10\n")?;
+    fs::write(
+        &toml_path,
+        "# header\n[claude]\nfive_hour_ask = 40\nfive_hour_cap = 60\nweekly_cap = 70\n\
+         note = \"keep\"\n\n[codex]\nfive_hour_cap = 65\nweekly_cap = 85\n",
+    )?;
+    let changed = terminal_output(roomia_command(home).current_dir(outside.path()).args([
+        "limits",
+        "set",
+        "claude",
+        "--five-hour",
+        "75",
+        "--weekly",
+        "90",
+    ]))?;
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    let after = fs::read_to_string(&toml_path)?;
+    assert!(after.contains("# header"), "{after}");
+    assert!(after.contains("note = \"keep\""), "{after}");
+    assert!(after.contains("five_hour_ask = 40"), "{after}");
+
+    // Setting cap <= existing ask is refused without writing.
+    let refused = terminal_output(roomia_command(home).current_dir(outside.path()).args([
+        "limits",
+        "set",
+        "claude",
+        "--five-hour",
+        "40",
+        "--weekly",
+        "90",
+    ]))?;
+    assert!(!refused.status.success());
+    assert_eq!(fs::read_to_string(&toml_path)?, after);
+
+    // Invalid ask >= cap in budgets.toml is refused by `roomia limits`.
+    fs::write(
+        &toml_path,
+        "[claude]\nfive_hour_ask = 60\nfive_hour_cap = 60\n",
+    )?;
+    let bad = roomia_command(home)
+        .current_dir(outside.path())
+        .arg("limits")
+        .output()?;
+    assert!(!bad.status.success());
     Ok(())
 }
 
