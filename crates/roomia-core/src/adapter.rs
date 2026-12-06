@@ -313,7 +313,7 @@ const AUTH_VARS: &[(&str, &[&str])] = &[
 /// a session of another account (its `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points elsewhere), the
 /// child must not inherit that directory nor the session's sign-in variables.
 /// Estimated minutes from which a job must leave a report in its vault draft.
-const LONG_JOB_MINUTES: f64 = 20.0;
+const LONG_JOB_MINUTES: f64 = 10.0;
 
 fn primary_env(cmd: &mut Command, adapter: &str, session: Option<PathBuf>) {
     let Some(variable) = quota::dir_variable(adapter) else {
