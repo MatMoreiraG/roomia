@@ -100,6 +100,19 @@ impl TomlFile {
         self.save(document, check)
     }
 
+    /// [`Self::edit`] for a caller that already holds the lock of the file's folder
+    /// ([`super::lock_parent`] or its own), which a second lock in the same process would wait
+    /// on forever.
+    pub(crate) fn edit_locked(
+        &mut self,
+        apply: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+        check: impl Fn(&str) -> Result<(), String>,
+    ) -> Result<(), SaveError> {
+        let mut document = self.document.clone();
+        apply(&mut document).map_err(SaveError::Invalid)?;
+        self.save_locked(document, check)
+    }
+
     /// Removes a dotted key so the reader's default applies, and saves, when `check` accepts
     /// the new text.
     pub fn unset(
@@ -120,6 +133,16 @@ impl TomlFile {
     }
 
     fn save(
+        &mut self,
+        document: DocumentMut,
+        check: impl Fn(&str) -> Result<(), String>,
+    ) -> Result<(), SaveError> {
+        // Held from the changed-on-disk check to the rename, so another writer cannot slip in.
+        let _lock = super::lock_parent(&self.path)?;
+        self.save_locked(document, check)
+    }
+
+    fn save_locked(
         &mut self,
         document: DocumentMut,
         check: impl Fn(&str) -> Result<(), String>,
@@ -212,5 +235,37 @@ mod tests {
         let mut file = TomlFile::load(&path).unwrap();
         file.set("name", "other".into(), accept).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "name = \"other\"\n");
+    }
+
+    /// W8: the changed-on-disk check and the write run under the folder lock, so a write
+    /// waits for another writer holding it instead of racing it; settings.json likewise.
+    #[test]
+    fn saves_wait_for_the_folder_lock() {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let theme = dir.path().join("theme.toml");
+        let settings = dir.path().join(crate::settings::FILE_NAME);
+        let held = crate::settings::lock_parent(&theme).unwrap();
+        let (done, finished) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let mut file = TomlFile::load(&theme).unwrap();
+            let toml = file.set("name", "other".into(), accept);
+            let mut json = crate::settings::SettingsFile::load(&settings).unwrap();
+            let json = json.set("profile.default", serde_json::json!("mine"));
+            let _ = done.send(());
+            (toml, json)
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_millis(300)).is_err(),
+            "saved while another writer held the folder lock"
+        );
+        assert!(!dir.path().join("theme.toml").exists());
+        drop(held);
+        finished.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (toml, json) = writer.join().unwrap();
+        assert_eq!(toml, Ok(()));
+        assert_ne!(json, Err(SaveError::ChangedOnDisk));
+        assert!(dir.path().join("theme.toml").exists());
     }
 }

@@ -42,6 +42,19 @@ pub fn path() -> Option<PathBuf> {
     config_root().map(|root| root.join(FILE_NAME))
 }
 
+/// The roomia config folder for readers handed a home folder: [`config_root`] (which follows
+/// `XDG_CONFIG_HOME`) when `home` is the user's `HOME`, else `home/.config/roomia` (a home given
+/// by a test or a caller on purpose).
+pub fn config_dir_for(home: &Path) -> PathBuf {
+    let real_home = std::env::var_os("HOME").map(PathBuf::from);
+    if real_home.as_deref() == Some(home)
+        && let Some(root) = config_root()
+    {
+        return root;
+    }
+    home.join(".config/roomia")
+}
+
 /// Every general setting, with its default when the file does not set it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -920,6 +933,8 @@ impl SettingsFile {
 
     fn save(&mut self, root: Map<String, Value>) -> Result<(), SaveError> {
         let (settings, unknown) = check(&root).map_err(SaveError::Invalid)?;
+        // Held from the check to the rename, so another writer cannot slip in between.
+        let _lock = lock_parent(&self.path)?;
         let disk = self
             .disk()
             .map_err(|error| SaveError::Io(format!("{error:#}")))?;
@@ -940,9 +955,6 @@ impl SettingsFile {
         let io = |error: anyhow::Error| {
             SaveError::Io(format!("writing {}: {error:#}", self.path.display()))
         };
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|error| io(error.into()))?;
-        }
         atomic_write(&self.path, text.as_bytes()).map_err(io)?;
         self.root = root;
         self.settings = settings;
@@ -950,6 +962,20 @@ impl SettingsFile {
         self.read = Some(text.into_bytes());
         Ok(())
     }
+}
+
+/// Creates the folder holding `path` and locks it, so the changed-on-disk check and the write
+/// of a settings file happen as one step for every roomia writer. Released when dropped.
+pub(crate) fn lock_parent(path: &Path) -> Result<fs::File, SaveError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let io = |error: io::Error| SaveError::Io(format!("locking {}: {error}", parent.display()));
+    fs::create_dir_all(parent).map_err(io)?;
+    let lock = fs::File::open(parent).map_err(io)?;
+    lock.lock().map_err(io)?;
+    Ok(lock)
 }
 
 fn parse_text(bytes: &[u8]) -> Result<Map<String, Value>> {

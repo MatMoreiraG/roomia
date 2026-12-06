@@ -824,6 +824,9 @@ fn edit_routing(
     let lock = fs::File::open(room.path())?;
     lock.lock()?;
     let _lock = crate::state::UnlockOnDrop(lock);
+    // The profile writers (leader changes, the Settings window, reset) hold this lock while
+    // they edit room.toml and routing.toml; take it too so no update is lost.
+    let _room_files = crate::profile::leader::lock_log(room.path())?;
     let mut document = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
     let changed = edit(&mut document)?;
     if changed {
