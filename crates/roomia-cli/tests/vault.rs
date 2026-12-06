@@ -166,7 +166,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
                 "--plan",
                 "none",
                 "--reason",
-                "Standalone vault fixture work.",
+                "standalone: vault fixture work.",
             ]);
         }
         args.extend_from_slice(options);

@@ -7,7 +7,8 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 ## Before each call
 - Read agent_manual for the agent you are about to call, every time. The card includes promoted notes.
 - Pass `plan: {"id":"PLAN_ID","task":1}` to call_agent for a plan task, or use plan_dispatch to start ready tasks with their saved prompts.
-- For standalone work, pass `plan: "none"` and give a one-line `reason` explaining why the job is outside a plan. Room status shows the reason.
+- For standalone work, pass `plan: "none"` and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Room status shows the reason.
+- `kind: review` forces read-only, which blocks writing a report into the room, so a review that writes a report should not pass `kind`.
 - Check quota just before the call, not earlier. For a linked call, give a reason that says what you will do meanwhile.
 - Always pass model, effort, estimate and reason. Name the files and lines to read, and ask for the test counts (passed, failed, ignored).
 - Do not ask an agent to attack the sandbox. An offensive request may be blocked and rewording does not help. Ask for the defensive form: a review of the sandbox code and regression tests for escapes.

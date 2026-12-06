@@ -198,7 +198,8 @@ enum Action {
         /// Required. Use PLAN_ID:TASK or none. See roomia plan dispatch for ready tasks.
         #[arg(long, value_name = "PLAN_ID:TASK|none")]
         plan: Option<String>,
-        /// Explain the delegation or model. With --plan none, give one line explaining why the job is outside a plan.
+        /// Explain the delegation or model. With --plan none, start with `standalone: <why>`,
+        /// `follow-up: <job id>` or `outside this goal: <goal name>`.
         #[arg(long)]
         reason: Option<String>,
     },
@@ -1135,7 +1136,7 @@ fn run(
                         room.as_ref().map(|room| (room, label.as_deref())),
                     )?;
                     println!(
-                        "done. Use it with: roomia call {name} \"task\" --plan none --reason \"Standalone task\""
+                        "done. Use it with: roomia call {name} \"task\" --plan none --reason \"standalone: Standalone task\""
                     );
                 }
                 AccountAction::List { json } => account::list(json)?,
