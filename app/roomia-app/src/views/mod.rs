@@ -5,6 +5,7 @@ mod close_jobs;
 mod existing;
 mod jobs;
 mod marquee;
+mod memory;
 mod quota;
 mod sidebar;
 mod terminal;
@@ -18,13 +19,13 @@ use std::{
 };
 
 use gpui::{
-    Context, FontWeight, IntoElement, ParentElement, Render, SharedString, Styled, Subscription,
-    Task, UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
+    Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, div, prelude::*, px,
 };
 
 use crate::{
     state::{
-        Details, Shell, dropdown::Dropdown, job_read, jobs::JobsTab, leader,
+        Details, Shell, dropdown::Dropdown, job_read, jobs::JobsTab, leader, memory::MemoryTab,
         quota_refresh::Refresh, read,
     },
     theme::{Loaded, Theme, ThemeSource},
@@ -42,23 +43,22 @@ const THEME_EVERY: Duration = Duration::from_secs(1);
 /// How often the job history is read again while the Jobs tab is shown. Each read parses every
 /// job record of the room (hundreds), so it runs only on that tab and on a slower beat.
 const JOBS_EVERY: Duration = Duration::from_secs(2);
+const MEMORY_EVERY: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Leader,
     Jobs,
-    Board,
     Memory,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::Leader, Tab::Jobs, Tab::Board, Tab::Memory];
+    const ALL: [Tab; 3] = [Tab::Leader, Tab::Jobs, Tab::Memory];
 
     fn label(self) -> &'static str {
         match self {
             Tab::Leader => "Leader",
             Tab::Jobs => "Jobs",
-            Tab::Board => "Board",
             Tab::Memory => "Memory",
         }
     }
@@ -67,7 +67,6 @@ impl Tab {
         match self {
             Tab::Leader => Icon::Chat,
             Tab::Jobs => Icon::Jobs,
-            Tab::Board => Icon::Board,
             Tab::Memory => Icon::Memory,
         }
     }
@@ -113,6 +112,16 @@ pub struct RoomiaApp {
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
+    /// The Memory tab: notes, search, graph and user-note editor.
+    memory: MemoryTab,
+    memory_scroll: UniformListScrollHandle,
+    memory_read_revision: u64,
+    memory_read: Option<Task<()>>,
+    memory_search_focus: gpui::FocusHandle,
+    memory_editor_focus: gpui::FocusHandle,
+    memory_editor_focus_pending: bool,
+    memory_input: MemoryInput,
+    memory_cursor: usize,
     /// The Plan or Merge queue dropdown that is open, if any.
     dropdown: Dropdown,
     /// Takes the keys while a dropdown is open, so Escape closes it.
@@ -139,6 +148,13 @@ pub struct RoomiaApp {
     _quit: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemoryInput {
+    None,
+    Search,
+    Editor,
+}
+
 impl RoomiaApp {
     pub fn new(
         theme: Theme,
@@ -152,6 +168,7 @@ impl RoomiaApp {
             Self::watch_rooms(cx),
             Self::watch_selected_room(cx),
             Self::watch_jobs(cx),
+            Self::watch_memory(cx),
             Self::watch_theme(source, cx),
         ];
         if let Some(delay) = options.exit_after {
@@ -199,6 +216,15 @@ impl RoomiaApp {
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
+            memory: MemoryTab::default(),
+            memory_scroll: UniformListScrollHandle::new(),
+            memory_read_revision: 0,
+            memory_read: None,
+            memory_search_focus: cx.focus_handle(),
+            memory_editor_focus: cx.focus_handle(),
+            memory_editor_focus_pending: false,
+            memory_input: MemoryInput::None,
+            memory_cursor: 0,
             dropdown: Dropdown::default(),
             menu_focus: cx.focus_handle(),
             quota_refresh: Refresh::default(),
@@ -322,6 +348,65 @@ impl RoomiaApp {
         })
     }
 
+    fn watch_memory(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(MEMORY_EVERY).await;
+                let Ok((selected, include_logs)) = this.read_with(cx, |app, _| {
+                    (
+                        (app.tab == Tab::Memory)
+                            .then(|| app.shell.selected().map(Path::to_owned))
+                            .flatten(),
+                        app.memory.show_logs,
+                    )
+                }) else {
+                    break;
+                };
+                if let Some(path) = selected {
+                    Self::read_memory_for_room(this.clone(), path, include_logs, cx).await;
+                }
+            }
+        })
+    }
+
+    fn read_memory(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.shell.selected().map(Path::to_owned) else {
+            return;
+        };
+        let include_logs = self.memory.show_logs;
+        self.memory_read_revision += 1;
+        self.memory_read = Some(cx.spawn(async move |this, cx| {
+            Self::read_memory_for_room(this, path, include_logs, cx).await;
+        }));
+    }
+
+    async fn read_memory_for_room(
+        this: gpui::WeakEntity<Self>,
+        path: PathBuf,
+        include_logs: bool,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let Ok(revision) = this.update(cx, |app, _| {
+            app.memory.show_room(&path);
+            app.memory_read_revision
+        }) else {
+            return;
+        };
+        let read_path = path.clone();
+        let result = cx
+            .background_executor()
+            .spawn(async move { crate::state::memory_read::read(&read_path, include_logs) })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            if app.memory_read_revision == revision
+                && app.shell.selected() == Some(path.as_path())
+                && app.memory.set_snapshot(&path, result)
+            {
+                cx.notify();
+            }
+        });
+    }
+
     /// Reads the selected room's job history now (the Jobs tab opened, a cancel finished).
     fn read_jobs(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.shell.selected().map(Path::to_owned) else {
@@ -436,7 +521,10 @@ impl RoomiaApp {
         self.tab = Tab::Leader;
         self.dropdown.close();
         self.focus_pending = true;
+        self.memory_input = MemoryInput::None;
+        self.memory_editor_focus_pending = false;
         self.jobs_scroll = UniformListScrollHandle::new();
+        self.memory.show_room(&path);
         self.read_selected_room(cx);
         cx.notify();
     }
@@ -594,6 +682,11 @@ impl RoomiaApp {
                         if tab == Tab::Jobs {
                             this.read_jobs(cx);
                         }
+                        if tab == Tab::Memory {
+                            this.read_memory(cx);
+                        } else {
+                            this.memory_input = MemoryInput::None;
+                        }
                         cx.notify();
                     }))
             }))
@@ -631,33 +724,6 @@ impl RoomiaApp {
             .hover(|style| style.bg(hsla(theme.colors.hover)))
             .child(icon(glyph, theme.sizes.icon, theme.colors.faint))
     }
-
-    fn later_tab(&self) -> impl IntoElement {
-        let theme = &self.theme;
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(theme.backdrop(theme.colors.base)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(theme.sizes.small))
-                    .text_color(hsla(theme.colors.faint))
-                    .child(
-                        div()
-                            .text_size(px(theme.sizes.text_title))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla(theme.colors.text))
-                            .child(self.tab.label()),
-                    )
-                    .child("Comes in a later step."),
-            )
-    }
 }
 
 fn relative_width(fraction: f32) -> gpui::DefiniteLength {
@@ -679,6 +745,10 @@ impl Render for RoomiaApp {
             self.focus_pending = false;
             self.focus_selected_terminal(window, cx);
         }
+        if self.memory_editor_focus_pending {
+            self.memory_editor_focus_pending = false;
+            self.memory_editor_focus.focus(window, cx);
+        }
         let theme = self.theme.clone();
         let main = div()
             .flex_1()
@@ -690,7 +760,7 @@ impl Render for RoomiaApp {
             .child(match self.tab {
                 Tab::Leader => self.leader_view(cx).into_any_element(),
                 Tab::Jobs => self.jobs_view(cx).into_any_element(),
-                _ => self.later_tab().into_any_element(),
+                Tab::Memory => self.memory_view(cx).into_any_element(),
             });
         div()
             .relative()
