@@ -170,6 +170,27 @@ pub fn refresh_accounts(
     named: bool,
     force: bool,
 ) -> Vec<String> {
+    refresh_accounts_with(path, settings, instances, named, force, |adapter| {
+        let home = Config::default().home;
+        match adapter {
+            Agent::Agy => quota::refresh_agy_forced(&home, path),
+            Agent::Cursor => quota::refresh_cursor_forced(&home),
+            _ => quota::refresh_devin_forced(&home, workspace),
+        }
+    })
+}
+
+/// [`refresh_accounts`] with `forced` as the manual refresh of agy, Cursor and Devin. Those read
+/// the one login of the user's home whatever the instance, so each runs once however many room
+/// instances use it.
+fn refresh_accounts_with(
+    path: &Path,
+    settings: &Settings,
+    instances: &[Instance],
+    named: bool,
+    force: bool,
+    forced: impl Fn(Agent) -> Result<()>,
+) -> Vec<String> {
     let budgets = Budgets::load(Some(path));
     let now = Utc::now();
     let quota = |i: &Instance| i.quota(path, settings, &budgets);
@@ -178,26 +199,30 @@ pub fn refresh_accounts(
         .flat_map(|adapter| stale_accounts(adapter, instances, quota, now, force))
         .collect();
     let mut lines = Vec::new();
+    let mut home_logins = Vec::new();
     for instance in instances {
         let name = instance.account_name();
-        if instance.adapter() == Agent::Agy {
+        let adapter = instance.adapter();
+        if matches!(adapter, Agent::Agy | Agent::Cursor | Agent::Devin) {
+            if home_logins.contains(&adapter) {
+                if force || named {
+                    lines.push(format!("{name}: shares an account refreshed above"));
+                }
+                continue;
+            }
+            home_logins.push(adapter);
+        }
+        if adapter == Agent::Agy {
             if force {
-                lines.push(
-                    match quota::refresh_agy_forced(&Config::default().home, path) {
-                        Ok(()) => format!("{name}: refreshed"),
-                        Err(error) => format!("{name}: not refreshed: {error:#}"),
-                    },
-                );
+                lines.push(match forced(adapter) {
+                    Ok(()) => format!("{name}: refreshed"),
+                    Err(error) => format!("{name}: not refreshed: {error:#}"),
+                });
             }
             continue;
-        } else if matches!(instance.adapter(), Agent::Cursor | Agent::Devin) {
+        } else if matches!(adapter, Agent::Cursor | Agent::Devin) {
             // `refresh_quotas` already read it if it was past its interval; `--force` reads now.
-            let home = Config::default().home;
-            let result = match (force, instance.adapter()) {
-                (true, Agent::Cursor) => Some(quota::refresh_cursor_forced(&home)),
-                (true, _) => Some(quota::refresh_devin_forced(&home, workspace)),
-                (false, _) => None,
-            };
+            let result = force.then(|| forced(adapter));
             match result {
                 Some(Ok(())) => lines.push(format!("{name}: refreshed")),
                 Some(Err(error)) => lines.push(format!("{name}: not refreshed: {error:#}")),
@@ -297,6 +322,37 @@ mod tests {
                 );
                 let names: Vec<_> = forced.iter().map(|i| i.name()).collect();
                 assert_eq!(names, ["claude1", "claude2", "claude3"]);
+            },
+        );
+    }
+
+    #[test]
+    fn a_forced_refresh_runs_each_home_login_once() {
+        crate::with_test_home(
+            "instances::tests::a_forced_refresh_runs_each_home_login_once",
+            |home| {
+                let settings = Settings::parse_at(
+                    "[cursor2]\nadapter = 'cursor'\n[devin2]\nadapter = 'devin'\n",
+                    home,
+                )
+                .unwrap();
+                let all = ["cursor", "cursor2", "devin", "devin2"]
+                    .map(|name| Instance::resolve_at(home, &settings, name).unwrap());
+                let runs = std::cell::RefCell::new(Vec::new());
+                let lines = refresh_accounts_with(home, &settings, &all, true, true, |adapter| {
+                    runs.borrow_mut().push(adapter);
+                    Ok(())
+                });
+                assert_eq!(*runs.borrow(), [Agent::Cursor, Agent::Devin]);
+                assert_eq!(
+                    lines,
+                    [
+                        "cursor: refreshed",
+                        "cursor: shares an account refreshed above",
+                        "devin: refreshed",
+                        "devin: shares an account refreshed above",
+                    ]
+                );
             },
         );
     }
