@@ -2,8 +2,10 @@
 //! do not touch the same paths, estimate each one and pick an agent for it, with no model call.
 //!
 //! The plan is advisory. It is saved under `<room>/plans/` so the leader can dispatch it later,
-//! ask for another one, or ignore it and call agents by hand; nothing else in Roomia reads it, so
-//! a missing, failed or poor plan never blocks a call.
+//! ask for another one, or ignore it and call agents by hand. A call that does not name a plan
+//! task never reads it, so a missing, failed or poor plan never blocks such a call. A call that
+//! names one (`plan_task`) is checked against it: it is refused when that task already has a job
+//! or an earlier task it depends on has not landed. The vault also reads a job's plan paths.
 //!
 //! Splitting: each listed path is a piece; identical pieces are one. While there are more pieces
 //! than `max_tasks`, the two groups whose folders share the deepest common folder are merged.
