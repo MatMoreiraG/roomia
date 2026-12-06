@@ -319,24 +319,7 @@ impl RoomiaApp {
                                 .child(hint),
                         )
                     });
-                let count = match (lead, row.running) {
-                    (Some(true), true) => Some(format!("leader · {} working", row.working)),
-                    (Some(true), false) => Some("leader".to_owned()),
-                    (Some(false), _) => Some("leader exited".to_owned()),
-                    (None, true) if row.live_jobs == 0 => Some("leader elsewhere".to_owned()),
-                    (None, true) if row.leaders > 0 => {
-                        Some(format!("leader elsewhere · {} working", row.working))
-                    }
-                    (None, true) => Some(format!("{} working", row.working)),
-                    (None, false) => None,
-                };
-                let count = if count.is_some() {
-                    count
-                } else if !row.exists {
-                    Some("missing".to_owned())
-                } else {
-                    None
-                };
+                let count = row.note(lead);
                 let mark_height = s.row_height * 0.43;
                 let element = div()
                     .id(ElementId::NamedInteger("room".into(), ix as u64))

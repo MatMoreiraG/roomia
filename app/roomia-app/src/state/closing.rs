@@ -58,11 +58,27 @@ pub fn to_cancel(histories: &[(PathBuf, Vec<JobRow>)]) -> Vec<(PathBuf, String)>
         .collect()
 }
 
-fn histories(rooms: &[PathBuf]) -> Vec<(PathBuf, Vec<JobRow>)> {
-    rooms
-        .iter()
-        .filter_map(|room| Some((room.clone(), job_read::history(room).ok()?)))
-        .collect()
+/// Each room's history from `read`. A room that fails to read is reported, and keeps its rows
+/// from `previous` so a passing read error does not end the wait early.
+fn histories(
+    rooms: &[PathBuf],
+    previous: &[(PathBuf, Vec<JobRow>)],
+    read: impl Fn(&Path) -> Result<Vec<JobRow>, String>,
+) -> (Vec<(PathBuf, Vec<JobRow>)>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut problems = Vec::new();
+    for room in rooms {
+        match read(room) {
+            Ok(rows) => found.push((room.clone(), rows)),
+            Err(error) => {
+                problems.push(format!("{}: could not read jobs: {error}", room.display()));
+                if let Some((_, rows)) = previous.iter().find(|(known, _)| known == room) {
+                    found.push((room.clone(), rows.clone()));
+                }
+            }
+        }
+    }
+    (found, problems)
 }
 
 /// Cancels every running, waiting or queued job of `rooms` with `roomia job cancel` (each in its
@@ -76,7 +92,8 @@ pub fn cancel_all(
     cancel_timeout: Duration,
 ) -> Vec<String> {
     let deadline = Instant::now() + wait;
-    let jobs = to_cancel(&histories(rooms));
+    let (mut known, mut problems) = histories(rooms, &[], job_read::history);
+    let jobs = to_cancel(&known);
     let (sender, receiver) = mpsc::channel();
     for (room, id) in &jobs {
         let (sender, roomia, room, id) = (sender.clone(), roomia.clone(), room.clone(), id.clone());
@@ -86,7 +103,6 @@ pub fn cancel_all(
         });
     }
     drop(sender);
-    let mut problems = Vec::new();
     for _ in &jobs {
         let left = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(left) {
@@ -99,11 +115,18 @@ pub fn cancel_all(
         }
     }
     loop {
-        let left = to_cancel(&histories(rooms));
+        let (read, failed) = histories(rooms, &known, job_read::history);
+        known = read;
+        let left = to_cancel(&known);
         if left.is_empty() {
             return problems;
         }
         if Instant::now() >= deadline {
+            for problem in failed {
+                if !problems.contains(&problem) {
+                    problems.push(problem);
+                }
+            }
             let ids: Vec<_> = left.into_iter().map(|(_, id)| id).collect();
             problems.push(format!("still running at close: {}", ids.join(", ")));
             return problems;
@@ -227,5 +250,32 @@ mod tests {
             ]
         );
         assert!(to_cancel(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_room_that_fails_to_read_is_reported_and_keeps_its_last_rows() {
+        let row = |id: &str, status| JobRow::from_view(&job(id, status));
+        let rooms = [PathBuf::from("/r/a"), PathBuf::from("/r/b")];
+        let read = |room: &Path| {
+            if room == Path::new("/r/b") {
+                Err("locked".to_owned())
+            } else {
+                Ok(vec![row("run", Status::Running)])
+            }
+        };
+        let (found, problems) = histories(&rooms, &[], read);
+        assert_eq!(found.len(), 1);
+        assert_eq!(problems, ["/r/b: could not read jobs: locked"]);
+
+        // While waiting, a failed read keeps the room's last rows instead of reading as done.
+        let previous = [(PathBuf::from("/r/b"), vec![row("wait", Status::Waiting)])];
+        let (found, _) = histories(&rooms, &previous, read);
+        assert_eq!(
+            to_cancel(&found),
+            [
+                (PathBuf::from("/r/a"), "run".to_owned()),
+                (PathBuf::from("/r/b"), "wait".to_owned()),
+            ]
+        );
     }
 }

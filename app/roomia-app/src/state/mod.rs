@@ -239,6 +239,7 @@ mod tests {
         let mut room = details("/a");
         let row = QuotaRow {
             account: "work".into(),
+            program: "copilot".into(),
             status: room::QuotaStatus::Error("Quota cache unavailable".into()),
         };
         room.quotas.push(row.clone());

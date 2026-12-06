@@ -97,6 +97,28 @@ impl RoomList {
     }
 }
 
+impl RoomRow {
+    /// The sidebar's note for the row. `lead` is this window's leader for the room: `Some(true)`
+    /// running, `Some(false)` exited, `None` no terminal here. The registry lists this window's
+    /// own leader too, so `running` alone does not mean there is work.
+    pub fn note(&self, lead: Option<bool>) -> Option<String> {
+        let working = (self.live_jobs > 0).then(|| format!("{} working", self.working));
+        let note = match (lead, working) {
+            (Some(true), None) => Some("leader".to_owned()),
+            (Some(true), Some(working)) => Some(format!("leader · {working}")),
+            (Some(false), None) => Some("leader exited".to_owned()),
+            (Some(false), Some(working)) => Some(format!("leader exited · {working}")),
+            (None, _) if !self.running => None,
+            (None, None) => Some("leader elsewhere".to_owned()),
+            (None, Some(working)) if self.leaders > 0 => {
+                Some(format!("leader elsewhere · {working}"))
+            }
+            (None, working) => working,
+        };
+        note.or_else(|| (!self.exists).then(|| "missing".to_owned()))
+    }
+}
+
 fn row(entry: &RoomEntry) -> RoomRow {
     // A room without a workspace setting is its own workspace, so core names it `.roomia` or
     // `room`; the project folder around it says more.
@@ -218,6 +240,48 @@ mod tests {
         assert!(list.rows[0].running);
         assert_eq!((list.rows[0].leaders, list.rows[0].live_jobs), (1, 0));
         assert_eq!(list.summary(), "1 of 2 running");
+    }
+
+    #[test]
+    fn the_note_says_leader_alone_when_nothing_works() {
+        let leader = roomia_core::view::RunningLeader {
+            account: "work".into(),
+            program: "claude".into(),
+            pid: 1,
+            session: None,
+            started: Utc.with_ymd_and_hms(2026, 12, 1, 1, 0, 0).unwrap(),
+            verified: true,
+        };
+        // The registry lists this window's own leader, so the room reads as running.
+        let mut idle = entry("/w/solo/.roomia", Some("solo"), 0, 0, 1);
+        idle.leaders.push(leader.clone());
+        let mut busy = entry("/w/busy/.roomia", Some("busy"), 2, 1, 1);
+        busy.leaders.push(leader);
+        let jobs_only = entry("/w/jobs/.roomia", Some("jobs"), 1, 1, 1);
+        let list = RoomList::build(&[idle, busy, jobs_only], false);
+        let row = |name: &str| list.rows.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(row("solo").note(Some(true)).as_deref(), Some("leader"));
+        assert_eq!(
+            row("busy").note(Some(true)).as_deref(),
+            Some("leader · 1 working")
+        );
+        // Jobs outlive an exited leader, and still show.
+        assert_eq!(
+            row("busy").note(Some(false)).as_deref(),
+            Some("leader exited · 1 working")
+        );
+        assert_eq!(
+            row("solo").note(Some(false)).as_deref(),
+            Some("leader exited")
+        );
+        assert_eq!(row("solo").note(None).as_deref(), Some("leader elsewhere"));
+        assert_eq!(
+            row("busy").note(None).as_deref(),
+            Some("leader elsewhere · 1 working")
+        );
+        assert_eq!(row("jobs").note(None).as_deref(), Some("1 working"));
+        let gone = RoomList::build(&[entry("/gone/.roomia", None, 0, 0, 1)], true);
+        assert_eq!(gone.rows[0].note(None).as_deref(), Some("missing"));
     }
 
     #[test]
