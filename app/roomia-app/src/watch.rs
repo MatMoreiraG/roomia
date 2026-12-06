@@ -8,7 +8,7 @@ use std::{
     time::SystemTime,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct FileWatch {
     path: Option<PathBuf>,
     /// The stamp at the last check: `None` before the first, `Some(None)` for no file.

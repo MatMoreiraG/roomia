@@ -3,28 +3,34 @@
 //!
 //! One page is one file. General lists `roomia_core::settings::FIELDS` (settings.json); Appearance
 //! lists [`APPEARANCE`] (the theme file); Room lists `roomia_core::profile::fields` for the
-//! selected room's room.toml, compared with the room's profile ([`RoomPage`]). Misc comes with a
-//! later step of the plan.
+//! selected room's room.toml, compared with the room's profile ([`RoomPage`]). Misc has one
+//! sub-tab per file.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow, ensure};
 use roomia_core::{
-    accounts::account_dir,
+    accounts::{self, account_dir},
+    instances,
+    names::Names,
     profile::{
         self, Profile,
         custom::{self, Seen},
         fields::{self, FieldKind, FieldOrigin, RoomField, RoomFieldValue},
         leader,
     },
-    settings::{self, Applies, Kind, Settings},
+    quota::{self, Budgets, BudgetsFile, Period},
+    route,
+    settings::{self, Applies, Kind, SaveError, Settings},
+    trust,
 };
 
 use super::line_input::LineInput;
-use crate::theme::Theme;
+use crate::{theme::Theme, watch::FileWatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -363,6 +369,7 @@ pub enum Status {
     },
     /// The same for a Room page change: room.toml or routing.toml changed on disk.
     RoomConflict(RoomAction),
+    MiscConflict(MiscAction),
     Problem(String),
     Reloaded,
 }
@@ -371,7 +378,7 @@ pub enum Status {
 pub struct SettingsView {
     pub page: Page,
     /// The row whose text input is open, and its text.
-    pub editing: Option<(&'static str, LineInput)>,
+    pub editing: Option<(String, LineInput)>,
     pub status: Option<Status>,
     /// A save or reload is running.
     pub busy: bool,
@@ -615,9 +622,776 @@ impl RoomAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MiscTab {
+    #[default]
+    Budgets,
+    Routing,
+    Accounts,
+    Trust,
+}
+
+impl MiscTab {
+    pub const ALL: [Self; 4] = [Self::Budgets, Self::Routing, Self::Accounts, Self::Trust];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Budgets => "Budgets",
+            Self::Routing => "Routing",
+            Self::Accounts => "Accounts",
+            Self::Trust => "Trust",
+        }
+    }
+
+    fn path(self, room: Option<&Path>) -> anyhow::Result<Option<PathBuf>> {
+        Ok(match self {
+            Self::Budgets => Some(
+                quota::config_root()
+                    .context("HOME or XDG_CONFIG_HOME is required")?
+                    .join("budgets.toml"),
+            ),
+            Self::Routing => room.map(|room| room.join("routing.toml")),
+            Self::Accounts => Some(accounts::store()?),
+            Self::Trust => Some(trust::path()?),
+        })
+    }
+}
+
+const BUDGET_FIELDS: &[Row] = &[
+    row(
+        "five_hour_ask",
+        "5 h ask",
+        RowKind::Whole,
+        "Ask before reaching this usage.",
+    ),
+    row(
+        "five_hour_cap",
+        "5 h cap",
+        RowKind::Whole,
+        "Stop at this usage.",
+    ),
+    row(
+        "weekly_ask",
+        "Weekly ask",
+        RowKind::Whole,
+        "Ask before reaching this usage.",
+    ),
+    row(
+        "weekly_cap",
+        "Weekly cap",
+        RowKind::Whole,
+        "Stop at this usage.",
+    ),
+];
+
+const ROUTING_FIELDS: &[Row] = &[
+    row(
+        "tiers",
+        "Tiers",
+        RowKind::List,
+        "Junior and senior routing tiers.",
+    ),
+    row(
+        "enabled",
+        "Enabled",
+        RowKind::Toggle,
+        "Include this agent in auto routing.",
+    ),
+    row(
+        "weight",
+        "Weight",
+        RowKind::Whole,
+        "Higher weights rank first.",
+    ),
+    row("model", "Model", RowKind::Text, "Default model for calls."),
+    row(
+        "sandbox",
+        "Sandbox",
+        RowKind::Choice(&["required", "best-effort", "off"]),
+        "",
+    ),
+    row(
+        "limits.five_hour",
+        "5 h routing cap",
+        RowKind::Whole,
+        "Usage percentage.",
+    ),
+    row(
+        "limits.weekly",
+        "Weekly routing cap",
+        RowKind::Whole,
+        "Usage percentage.",
+    ),
+    row(
+        "plan",
+        "Plan",
+        RowKind::Choice(&[
+            "auto",
+            "free",
+            "pro",
+            "pro+",
+            "max",
+            "business",
+            "enterprise",
+            "custom",
+        ]),
+        "",
+    ),
+    row(
+        "monthly_cap",
+        "Monthly cap",
+        RowKind::Decimal,
+        "Monthly AI credits.",
+    ),
+    row(
+        "pace_credits",
+        "Credit pace",
+        RowKind::Decimal,
+        "AI credits per day.",
+    ),
+    row(
+        "overage",
+        "Overage",
+        RowKind::Toggle,
+        "Continue counting usage past 100%.",
+    ),
+    row(
+        "backend",
+        "Backend",
+        RowKind::Choice(&["llamacpp", "lmstudio"]),
+        "",
+    ),
+    row(
+        "routes",
+        "Routes",
+        RowKind::List,
+        "Kinds of work sent to this agent.",
+    ),
+    row(
+        "models",
+        "Allowed models",
+        RowKind::Text,
+        "TOML list of model names.",
+    ),
+    row(
+        "args",
+        "Extra arguments",
+        RowKind::Text,
+        "TOML list of CLI arguments.",
+    ),
+    row("effort", "Effort", RowKind::Text, ""),
+    row("chairs", "Chairs", RowKind::Whole, ""),
+    row("role", "Role", RowKind::Text, ""),
+    row("default_role", "Default role", RowKind::Text, ""),
+    row("max_role", "Maximum role", RowKind::Text, ""),
+    row("lock_role", "Lock role", RowKind::Toggle, ""),
+    row("roles", "Allowed roles", RowKind::List, ""),
+    row(
+        "workspace",
+        "Workspace lock",
+        RowKind::Choice(&["exclusive", "shared"]),
+        "",
+    ),
+    row("timeout", "Idle timeout", RowKind::Text, ""),
+    row("hard_timeout", "Hard timeout", RowKind::Text, ""),
+    row(
+        "mode",
+        "Call mode",
+        RowKind::Choice(&["sync", "background", "auto"]),
+        "",
+    ),
+    row("session", "Session", RowKind::Text, ""),
+    row("max_context", "Maximum context", RowKind::Whole, ""),
+    row("on_max_context", "At maximum context", RowKind::Text, ""),
+    row(
+        "notes",
+        "Notes mode",
+        RowKind::Choice(&["pointer", "brief", "none"]),
+        "",
+    ),
+    row("reply_lines", "Reply lines", RowKind::Whole, ""),
+    row("icon", "Status line icon", RowKind::Text, ""),
+    row("label", "Label", RowKind::Text, ""),
+    row("adapter", "Adapter", RowKind::Text, ""),
+    row("config_dir", "Account directory", RowKind::Text, ""),
+];
+
+fn routing_fields(adapter: &str) -> impl Iterator<Item = Row> + '_ {
+    ROUTING_FIELDS
+        .iter()
+        .copied()
+        .filter(move |field| match field.key {
+            "plan" | "monthly_cap" | "pace_credits" | "overage" => adapter == "copilot",
+            "backend" => adapter == "local",
+            "limits.five_hour" => Period::FiveHour.supported(adapter),
+            "limits.weekly" => Period::Weekly.supported(adapter),
+            _ => true,
+        })
+}
+
+fn budget_field(key: &str) -> Option<(Period, bool)> {
+    let (period, suffix) = key.rsplit_once('_')?;
+    let period = Period::parse(period).ok()?;
+    match suffix {
+        "ask" => Some((period, true)),
+        "cap" => Some((period, false)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MiscSource {
+    pub tab: MiscTab,
+    pub room: Option<PathBuf>,
+}
+
+pub struct MiscRead {
+    pub path: Option<PathBuf>,
+    pub data: Result<MiscData, String>,
+    watches: Vec<FileWatch>,
+    read_at: Instant,
+}
+
+impl MiscRead {
+    pub fn changed(&self, tab: MiscTab) -> bool {
+        // Active temporary overrides can expire without an edit to the room file.
+        (tab == MiscTab::Budgets && self.read_at.elapsed() >= Duration::from_secs(30))
+            || self
+                .watches
+                .iter()
+                .cloned()
+                .any(|mut watch| watch.changed())
+    }
+}
+
+pub enum MiscData {
+    Editable(MiscEditable),
+    Entries(Vec<(String, String)>),
+}
+
+pub struct MiscEditable {
+    pub groups: Vec<MiscGroup>,
+    file: MiscFile,
+}
+
+enum MiscFile {
+    Budgets(Box<BudgetsFile>),
+    Routing { room: PathBuf, seen: Seen },
+}
+
+pub struct MiscGroup {
+    pub name: String,
+    pub note: Option<String>,
+    pub rows: Vec<MiscRow>,
+}
+
+pub struct MiscRow {
+    pub field: Row,
+    pub key: String,
+    pub value: String,
+    pub marker: Option<&'static str>,
+    pub note: Option<String>,
+    pub editable: bool,
+}
+
+impl MiscSource {
+    pub fn read(&self) -> MiscRead {
+        let room = self.room.as_deref().map(room_folder);
+        let path = self.tab.path(room.as_deref());
+        let mut watches = Vec::new();
+        let mut watch = |path| {
+            let mut file = FileWatch::new(Some(path));
+            file.changed();
+            watches.push(file);
+        };
+        if let Ok(Some(path)) = &path {
+            watch(path.clone());
+            if self.tab == MiscTab::Budgets {
+                watch(path.with_file_name("budgets"));
+                if let Ok(path) = trust::path() {
+                    watch(path);
+                }
+            }
+        }
+        if matches!(self.tab, MiscTab::Budgets | MiscTab::Routing) {
+            if let Ok(path) = accounts::store() {
+                watch(path);
+            }
+            if let Some(room) = &room {
+                watch(room.join("room.toml"));
+                if self.tab == MiscTab::Budgets {
+                    watch(room.join("routing.toml"));
+                } else if let (Ok(dir), Ok(text)) = (
+                    profile::dir(),
+                    std::fs::read_to_string(room.join("room.toml")),
+                ) && let Ok(Some(name)) = profile::room_profile(&text)
+                {
+                    watch(dir.join(format!("{name}.toml")));
+                }
+            }
+        }
+        let read = (|| {
+            let path = path.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+            match self.tab {
+                MiscTab::Budgets => read_budgets(
+                    path.as_deref().context("No budget file path.")?,
+                    room.as_deref(),
+                )
+                .map(MiscData::Editable),
+                MiscTab::Routing => read_routing(
+                    room.as_deref()
+                        .context("No room selected in the main window.")?,
+                )
+                .map(MiscData::Editable),
+                MiscTab::Accounts => read_accounts().map(MiscData::Entries),
+                MiscTab::Trust => Ok(MiscData::Entries(
+                    trust::entries()?
+                        .into_iter()
+                        .map(|path| (path.display().to_string(), String::new()))
+                        .collect(),
+                )),
+            }
+        })();
+        MiscRead {
+            path: path.ok().flatten(),
+            data: read.map_err(|error| format!("{error:#}")),
+            watches,
+            read_at: Instant::now(),
+        }
+    }
+}
+
+fn read_accounts() -> anyhow::Result<Vec<(String, String)>> {
+    let names = Names::load();
+    Ok(accounts::raw()?
+        .into_iter()
+        .filter_map(|(name, value)| accounts::decode(name, &value))
+        .map(|account| {
+            let name = names.show(&account.name);
+            let label = if name == account.name {
+                account.name.clone()
+            } else {
+                format!("{name} ({})", account.name)
+            };
+            let detail = format!(
+                "{} · {} · {}",
+                account.service,
+                account.auth,
+                account.dir.display()
+            );
+            (label, detail)
+        })
+        .collect())
+}
+
+fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable> {
+    let file = BudgetsFile::load(path)?;
+    let budgets = Budgets::load(room);
+    let routing = room.map(route::Settings::load).transpose();
+    let mut accounts = BTreeMap::new();
+    if let (Some(room), Ok(Some(settings))) = (room, &routing) {
+        for instance in instances::quota_instances_or_skip(room, settings, &mut Vec::new()) {
+            accounts
+                .entry(instance.account_name().to_owned())
+                .or_insert_with(|| {
+                    (
+                        instance.adapter().name().to_owned(),
+                        instance.dir().map(Path::to_owned),
+                    )
+                });
+        }
+    }
+    for account in accounts::all() {
+        accounts
+            .entry(account.name)
+            .or_insert((account.service, Some(account.dir)));
+    }
+    for adapter in ["claude", "codex", "agy"] {
+        let dir = quota::primary_dir(adapter);
+        let name = dir
+            .as_deref()
+            .and_then(|dir| instances::registered_name(adapter, dir))
+            .unwrap_or_else(|| adapter.to_owned());
+        accounts
+            .entry(name)
+            .or_insert_with(|| (adapter.to_owned(), dir));
+    }
+    for name in file.budgets().accounts().chain(budgets.accounts()) {
+        accounts.entry(name.to_owned()).or_default();
+    }
+    let groups = accounts
+        .into_iter()
+        .map(|(name, (adapter, dir))| {
+            let limits = match (room, &routing) {
+                (Some(room), Ok(Some(settings))) => {
+                    Some(settings.account_limits(room, &adapter, &name, dir.as_deref(), &budgets))
+                }
+                _ => None,
+            };
+            let note = budgets
+                .error(&name)
+                .or_else(|| budgets.warning(&name))
+                .map(str::to_owned);
+            let rows = BUDGET_FIELDS
+                .iter()
+                .copied()
+                .map(|mut field| {
+                    field.unit = "%";
+                    let key = format!("{name}.{}", field.key);
+                    let value =
+                        file.configured(&name, field.key)
+                            .map_or_else(String::new, |value| {
+                                value
+                                    .as_integer()
+                                    .map_or_else(|| value.to_string(), |value| value.to_string())
+                            });
+                    let hint = budget_field(field.key).and_then(|(period, ask)| {
+                        if ask {
+                            return None;
+                        }
+                        let cap = budgets.room_override(&name, period)?;
+                        let applied = limits.as_ref().and_then(|limits| limits.for_period(period));
+                        Some(match applied {
+                            Some(limit) => {
+                                format!("Room override: {cap}% · Effective cap: {}%", limit.cap)
+                            }
+                            None => format!("Room override: {cap}% · Effective cap unavailable"),
+                        })
+                    });
+                    MiscRow {
+                        field,
+                        key,
+                        value,
+                        marker: None,
+                        note: hint,
+                        editable: true,
+                    }
+                })
+                .collect();
+            MiscGroup { name, note, rows }
+        })
+        .collect();
+    Ok(MiscEditable {
+        file: MiscFile::Budgets(Box::new(file)),
+        groups,
+    })
+}
+
+fn read_routing(room: &Path) -> anyhow::Result<MiscEditable> {
+    let seen = Seen::read(room)?;
+    let table: toml::Table = toml::from_str(seen.routing_text()).context("reading routing.toml")?;
+    let settings = route::Settings::parse_at(seen.routing_text(), room)?;
+    let profile = profile::room_profile(seen.room_text())?
+        .map(|name| Profile::load(&name))
+        .transpose()?;
+    let difference = profile
+        .as_ref()
+        .map(|profile| custom::compare(room, profile, account_dir))
+        .transpose()?;
+    let mut agents: BTreeSet<_> = settings.agents().map(str::to_owned).collect();
+    let mut markers = BTreeMap::new();
+    if let Some(difference) = difference {
+        for (changes, marker) in [
+            (difference.custom, "(custom)"),
+            (difference.leader, "(leader)"),
+        ] {
+            for setting in changes {
+                if setting
+                    .path
+                    .first()
+                    .is_some_and(|section| section == "routing")
+                {
+                    agents.insert(setting.path[1].clone());
+                    markers.insert(setting.name(), marker);
+                }
+            }
+        }
+    }
+    let groups = agents
+        .into_iter()
+        .map(|name| {
+            let adapter = settings.adapter(&name);
+            let fields = table.get(&name).and_then(toml::Value::as_table);
+            let rows = routing_fields(adapter.unwrap_or(&name))
+                .map(|field| {
+                    let key = format!("routing.{name}.{}", field.key);
+                    let marker = markers.get(&key).copied();
+                    let raw = fields.and_then(|fields| match field.key.split_once('.') {
+                        Some((parent, child)) => fields.get(parent)?.get(child),
+                        None => fields.get(field.key),
+                    });
+                    let value = match (field.key, raw) {
+                        ("adapter", _) => adapter.unwrap_or_default().to_owned(),
+                        ("config_dir", _) => settings
+                            .config_dir(&name)
+                            .map_or_else(String::new, |dir| dir.display().to_string()),
+                        ("models" | "args", Some(raw)) => raw.to_string(),
+                        ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
+                        (_, Some(raw)) => room_value(Some(raw)),
+                        ("tiers", None) => {
+                            settings
+                                .ranking(&name)
+                                .map_or_else(String::new, |(tiers, _, _)| {
+                                    tiers
+                                        .iter()
+                                        .map(|tier| tier.name())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                        }
+                        ("enabled", None) => settings
+                            .ranking(&name)
+                            .is_some_and(|(_, enabled, _)| enabled)
+                            .to_string(),
+                        ("weight", None) => settings
+                            .ranking(&name)
+                            .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
+                        _ => String::new(),
+                    };
+                    MiscRow {
+                        field,
+                        key,
+                        marker,
+                        value,
+                        note: None,
+                        editable: adapter.is_some()
+                            && !matches!(field.key, "adapter" | "config_dir"),
+                    }
+                })
+                .filter(|row| adapter.is_some() || row.marker.is_some())
+                .collect();
+            MiscGroup {
+                name,
+                note: None,
+                rows,
+            }
+        })
+        .collect();
+    Ok(MiscEditable {
+        file: MiscFile::Routing {
+            room: room.to_owned(),
+            seen,
+        },
+        groups,
+    })
+}
+
+/// A single row edit. An empty optional value removes the override.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MiscAction {
+    pub key: String,
+    pub value: Option<toml::Value>,
+}
+
+impl MiscAction {
+    pub fn from_text(tab: MiscTab, key: &str, row: Row, text: &str) -> anyhow::Result<Self> {
+        let text = text.trim();
+        let value = match (tab, row.key, text.is_empty()) {
+            (_, _, true) if row.kind != RowKind::List => None,
+            (MiscTab::Routing, "args" | "models", _) => {
+                let value = leader::value_from_text(text);
+                ensure!(
+                    value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(toml::Value::is_str)),
+                    "Enter a TOML array of strings, for example [\"first\", \"second\"]."
+                );
+                Some(value)
+            }
+            _ if row.kind == RowKind::Whole => Some(toml::Value::Integer(
+                text.parse().context("Enter a whole number.")?,
+            )),
+            _ => Some(
+                Value::parse(row.kind, text)
+                    .map_err(|error| anyhow!(error))?
+                    .to_toml_value(),
+            ),
+        };
+        Ok(Self {
+            key: key.to_owned(),
+            value,
+        })
+    }
+
+    pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
+        match &page.file {
+            MiscFile::Budgets(file) => {
+                let mut file = if keep_mine {
+                    BudgetsFile::load(file.path())?
+                } else {
+                    (**file).clone()
+                };
+                self.save_budget(&mut file)
+            }
+            MiscFile::Routing { room, seen } => {
+                let fresh;
+                let seen = if keep_mine {
+                    fresh = Seen::read(room)?;
+                    &fresh
+                } else {
+                    seen
+                };
+                if let Some(value) = &self.value {
+                    custom::set_one(room, &self.key, value.clone(), seen, custom::BY_APP)?;
+                } else {
+                    custom::unset_routing(room, &self.key, seen, custom::BY_APP)?;
+                }
+                if let Some(profile) = leader::room_profile_of(room)? {
+                    let difference = custom::compare(room, &profile, account_dir)?;
+                    custom::record(room, &difference)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn save_budget(&self, file: &mut BudgetsFile) -> anyhow::Result<()> {
+        if file.changed_on_disk()? {
+            return Err(SaveError::ChangedOnDisk.into());
+        }
+        let (account, field) = self.key.split_once('.').context("Missing budget field.")?;
+        let (period, editing_ask) = budget_field(field).context("Unknown budget field.")?;
+        let percent = |suffix, editing| {
+            let key = format!("{}_{suffix}", period.key());
+            let integer = if editing {
+                self.value.as_ref().map(toml::Value::as_integer)
+            } else {
+                file.configured(account, &key)
+                    .map(toml_edit::Value::as_integer)
+            };
+            integer.map(|value| budget_percent(&key, value)).transpose()
+        };
+        let ask = percent("ask", editing_ask)?;
+        let cap = percent("cap", !editing_ask)?;
+        file.set_window(account, period, ask, cap)?;
+        Ok(())
+    }
+}
+
+fn budget_percent(key: &str, value: Option<i64>) -> anyhow::Result<u8> {
+    value
+        .and_then(|value| u8::try_from(value).ok())
+        .with_context(|| format!("{key} must be an integer from 1 to 100"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn misc_field_lists_cover_budget_windows_and_applicable_routing_options() {
+        assert_eq!(
+            BUDGET_FIELDS.iter().map(|row| row.key).collect::<Vec<_>>(),
+            ["five_hour_ask", "five_hour_cap", "weekly_ask", "weekly_cap"]
+        );
+        assert_eq!(
+            budget_field("five_hour_ask"),
+            Some((Period::FiveHour, true))
+        );
+        assert_eq!(budget_field("weekly_cap"), Some((Period::Weekly, false)));
+        assert_eq!(budget_field("weekly_other"), None);
+
+        let keys = |adapter| {
+            routing_fields(adapter)
+                .map(|row| row.key)
+                .collect::<BTreeSet<_>>()
+        };
+        let codex = keys("codex");
+        assert_eq!(codex.len(), routing_fields("codex").count());
+        assert!(codex.contains("limits.five_hour") && codex.contains("sandbox"));
+        assert!(!codex.contains("plan"));
+        assert!(keys("copilot").contains("plan"));
+        assert!(keys("local").contains("backend"));
+        assert!(!keys("agy").contains("limits.five_hour"));
+    }
+
+    #[test]
+    fn misc_row_input_preserves_signed_weights_and_literal_arguments() -> anyhow::Result<()> {
+        let field = |key| {
+            ROUTING_FIELDS
+                .iter()
+                .find(|row| row.key == key)
+                .copied()
+                .unwrap()
+        };
+        let routing = |key, text| MiscAction::from_text(MiscTab::Routing, key, field(key), text);
+        assert_eq!(
+            routing("weight", "-3")?.value,
+            Some(toml::Value::Integer(-3))
+        );
+        assert!(routing("weight", "9223372036854775808").is_err());
+        assert!(routing("args", "[1]").is_err());
+        let args = routing("args", r#"["a,b", "two words"]"#)?.value.unwrap();
+        assert_eq!(
+            args.as_array()
+                .unwrap()
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .collect::<Vec<_>>(),
+            ["a,b", "two words"]
+        );
+        assert_eq!(routing("model", "")?.value, None);
+        assert!(budget_percent("weekly_cap", Some(-1)).is_err());
+        assert!(budget_percent("weekly_cap", Some(256)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn budget_edits_validate_against_the_other_value_in_the_window() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        let mut file = BudgetsFile::load(&path)?;
+        let cap = |value| MiscAction {
+            key: "codex.weekly_cap".into(),
+            value: Some(toml::Value::Integer(value)),
+        };
+        let ask = |value| MiscAction {
+            key: "codex.weekly_ask".into(),
+            value: Some(toml::Value::Integer(value)),
+        };
+        assert!(
+            ask(1)
+                .save_budget(&mut file)
+                .unwrap_err()
+                .to_string()
+                .contains("requires")
+        );
+        cap(70).save_budget(&mut file)?;
+        let error = ask(70).save_budget(&mut file).unwrap_err();
+        assert!(format!("{error:#}").contains("must be less than"));
+        ask(69).save_budget(&mut file)?;
+        assert!(cap(101).save_budget(&mut file).is_err());
+        assert_eq!(file.budgets().ask("codex", Period::Weekly), Some(69));
+        assert_eq!(file.budgets().cap("codex", Period::Weekly), Some(70));
+        Ok(())
+    }
+
+    #[test]
+    fn routing_marks_profile_differences_and_refuses_a_stale_edit() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = Profile::load(profile::STANDARD)?;
+        let rendered = profile.render(dir.path(), |_| Ok(None))?;
+        std::fs::write(dir.path().join("room.toml"), rendered.room)?;
+        std::fs::write(dir.path().join("routing.toml"), rendered.routing)?;
+        let action = MiscAction {
+            key: "routing.codex.weight".into(),
+            value: Some(toml::Value::Integer(13)),
+        };
+        let page = read_routing(dir.path())?;
+        action.run(&page, false)?;
+        let error = action.run(&page, false).unwrap_err();
+        assert!(custom::changed_on_disk(&error), "{error:#}");
+        let fresh = read_routing(dir.path())?;
+        let row = fresh
+            .groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.key == action.key)
+            .unwrap();
+        assert_eq!(row.marker, Some("(custom)"));
+        assert_eq!(row.value, "13");
+        Ok(())
+    }
 
     #[test]
     fn general_rows_follow_core_fields() {
@@ -702,7 +1476,7 @@ mod tests {
     #[test]
     fn changing_page_drops_the_edit_and_the_status() {
         let mut view = SettingsView::new();
-        view.editing = Some(("poll.room_ms", LineInput::new("1")));
+        view.editing = Some(("poll.room_ms".into(), LineInput::new("1")));
         view.status = Some(Status::Saved("x"));
         view.switch_to = Some("mine".into());
         view.show(Page::General);

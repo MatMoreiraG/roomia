@@ -14,7 +14,13 @@ pub enum TopCard {
     Plan,
     MergeQueue,
     SwitchLeader,
-    Setting(&'static str),
+    Setting(SettingCard),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingCard {
+    Fixed(&'static str),
+    Row(usize),
 }
 
 #[derive(Debug, Default)]
@@ -124,13 +130,12 @@ mod tests {
         assert_eq!(dropdown.open(), None);
         // A setting's list is one more dropdown: it closes a card's and the other way round.
         dropdown.toggle(TopCard::Plan, true);
-        dropdown.toggle(TopCard::Setting("startup.tab"), true);
-        assert_eq!(dropdown.open(), Some(TopCard::Setting("startup.tab")));
-        dropdown.toggle(TopCard::Setting("layout.sidebar_side"), true);
-        assert_eq!(
-            dropdown.open(),
-            Some(TopCard::Setting("layout.sidebar_side"))
-        );
+        let startup = TopCard::Setting(SettingCard::Fixed("startup.tab"));
+        let sidebar = TopCard::Setting(SettingCard::Fixed("layout.sidebar_side"));
+        dropdown.toggle(startup, true);
+        assert_eq!(dropdown.open(), Some(startup));
+        dropdown.toggle(sidebar, true);
+        assert_eq!(dropdown.open(), Some(sidebar));
     }
 
     #[test]

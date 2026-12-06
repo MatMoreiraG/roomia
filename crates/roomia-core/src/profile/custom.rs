@@ -411,6 +411,11 @@ impl Seen {
         &self.room
     }
 
+    /// The routing.toml text as read.
+    pub fn routing_text(&self) -> &str {
+        &self.routing
+    }
+
     /// Refuses with [`SaveError::ChangedOnDisk`] when a room file changed since the read.
     pub fn check(&self, room: &Path) -> Result<()> {
         if *self != Self::read(room)? {
@@ -436,6 +441,26 @@ pub fn set_one(
     by: &str,
 ) -> Result<Change> {
     ensure!(!value.is_table(), "{setting} takes one value, not a table");
+    edit_one(room, setting, Some(value), seen, by)
+}
+
+/// Removes one routing override so the routing reader's default applies.
+pub fn unset_routing(room: &Path, setting: &str, seen: &Seen, by: &str) -> Result<Change> {
+    let (file, keys) = target(setting)?;
+    ensure!(
+        file == RoomFile::Routing && !matches!(keys[1].as_str(), "adapter" | "config_dir"),
+        "{setting} is not a routing override"
+    );
+    edit_one(room, setting, None, seen, by)
+}
+
+fn edit_one(
+    room: &Path,
+    setting: &str,
+    value: Option<toml::Value>,
+    seen: &Seen,
+    by: &str,
+) -> Result<Change> {
     let (file, keys) = target(setting)?;
     let mut log = lock_log(room)?;
     seen.check(room)?;
@@ -448,7 +473,11 @@ pub fn set_one(
         RoomFile::Routing => None,
     };
     let from = lookup(&current, &keys).cloned().or(legacy);
-    set_item(&mut document, &keys, edit_item(&value)?)?;
+    if let Some(value) = &value {
+        set_item(&mut document, &keys, edit_item(value)?)?;
+    } else {
+        remove_item(&mut document, &keys);
+    }
     let updated = document.to_string();
     check_file(file, &updated, room)?;
     if updated != text {
@@ -459,7 +488,7 @@ pub fn set_one(
         profile: room_profile(&seen.room)?.unwrap_or_default(),
         setting: setting.to_owned(),
         from: json(from.as_ref()),
-        to: json(Some(&value)),
+        to: json(value.as_ref()),
         reason: "set in Settings".into(),
         by: by.to_owned(),
     };
@@ -914,6 +943,32 @@ mod tests {
         }
         assert_eq!(Seen::read(dir.path())?, before);
         assert!(leader::history(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn routing_cap_edits_validate_and_preserve_the_other_window() -> Result<()> {
+        let (dir, _) = room(PROFILE)?;
+        let room = dir.path();
+        let key = "routing.codex.limits.weekly";
+        let seen = Seen::read(room)?;
+        assert!(set_one(room, key, toml::Value::Integer(101), &seen, BY_APP).is_err());
+        set_one(room, key, toml::Value::Integer(80), &seen, BY_APP)?;
+        let error = unset_routing(room, key, &seen, BY_APP).unwrap_err();
+        assert!(changed_on_disk(&error));
+        let seen = Seen::read(room)?;
+        set_one(
+            room,
+            "routing.codex.limits.five_hour",
+            toml::Value::Integer(70),
+            &seen,
+            BY_APP,
+        )?;
+        let seen = Seen::read(room)?;
+        unset_routing(room, key, &seen, BY_APP)?;
+        let after = Seen::read(room)?;
+        assert!(after.routing_text().contains("five_hour = 70"));
+        assert!(!after.routing_text().contains("weekly = 80"));
         Ok(())
     }
 
