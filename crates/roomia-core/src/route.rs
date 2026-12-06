@@ -1039,7 +1039,13 @@ pub fn route(
                 weight: strength.weight,
                 headroom_per_day: headroom,
                 five_hour,
-                free: matches!(quota.plan.as_deref(), Some("free" | "local")),
+                // The same rule as the briefing: OpenCode is free only on a `-free` model, and
+                // Copilot's free plan still has a monthly credit cap.
+                free: crate::posture::is_free(
+                    &strength.adapter,
+                    quota.plan.as_deref(),
+                    settings.model(&quota.agent),
+                ),
                 pace_credits_per_day: pace,
                 preferred,
                 demoted: pace.is_some() && !preferred,
@@ -1271,6 +1277,15 @@ effort = "max"
                 None,
             ),
         ];
+        // OpenCode reports `plan = "free"` for any model; only a `-free` model is free.
+        let paid = route("Format files", None, None, &quotas, &settings, now, || true)?;
+        let opencode = paid.ranked.iter().find(|c| c.agent == "opencode").unwrap();
+        assert!(!opencode.free);
+        assert!(!paid.reason.contains("unlimited"), "{}", paid.reason);
+        let settings = Settings::parse(
+            "[agy]\nweight = 2\n[claude]\nweight = 10\ntiers = ['junior', 'senior']\n\
+             [opencode]\nmodel = 'opencode/deepseek-v4.1-flash-free'",
+        )?;
         let decision = route("Format files", None, None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "opencode");
         assert!(decision.reason.contains("free"));
@@ -1443,6 +1458,8 @@ effort = "max"
                 .contains("pace 12.0 credits/day is above 10.0")
         );
         assert_eq!(decision.ranked[0].pace_credits_per_day, Some(12.0));
+        // Copilot Free has a monthly credit cap, so it is never "free, unlimited".
+        assert!(!decision.ranked[0].free);
         // A small task keeps the surplus, and so does a pace at or below the threshold.
         assert_eq!(ranking(rich, "Format the board")?, ["opencode", "copilot"]);
         let poor = copilot_quota(200.0, 100.0, Reading::Exact(50.0), now);

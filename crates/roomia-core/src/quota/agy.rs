@@ -38,6 +38,7 @@ const MIN_PROBE_HEADROOM: f64 = 5.0;
 /// family readings so caps and routing stay conservative.
 pub const SAFETY_MARGIN: f64 = 2.0;
 const PROMPT: &str = "Use your swarm tool with action \"models\". Reply with ONLY the raw JSON it returned, nothing else, minified on one line, keeping only the quotas object.";
+pub const NO_READING: &str = "No current agy quota reading";
 pub const LIMITED_MESSAGE: &str =
     "Try gemini_handoff. Gemini chat has a separate limit from the agy CLI.";
 
@@ -62,11 +63,15 @@ struct FamilyReading {
 /// Derive a model's pool family from its name prefix (for example `claude-opus-5-5-high` ->
 /// `Claude`, `gemini-4-carbon-high` -> `Gemini`). Unknown prefixes keep their own family name
 /// rather than being collapsed into another pool. Display names such as `Claude Sonnet 5.5 (High)`
-/// (which agy takes with the effort in the name) map to the same family as the id form.
+/// (which agy takes with the effort in the name) map to the same family as the id form. GPT models
+/// share the Claude pool (`/usage` names it `Claude and GPT models`), so they map to `Claude`.
 pub(crate) fn model_family(model: &str) -> Option<String> {
     let prefix = model.trim().split(['-', '_', '/', ' ']).next()?.trim();
     if prefix.is_empty() {
         return None;
+    }
+    if prefix.eq_ignore_ascii_case("gpt") {
+        return Some("Claude".to_owned());
     }
     let mut chars = prefix.chars();
     let first = chars.next()?;
@@ -363,7 +368,7 @@ impl Cache {
                 let error = if windows.iter().any(|w| w.used == Reading::Limited) {
                     Some(LIMITED_MESSAGE)
                 } else if windows.iter().all(|w| w.used == Reading::Unknown) {
-                    Some("No current agy quota reading")
+                    Some(NO_READING)
                 } else {
                     None
                 };
@@ -403,7 +408,7 @@ impl Cache {
             is_five.then(|| "AI Pro or Ultra".to_owned()),
             match used {
                 Reading::Limited => Some(LIMITED_MESSAGE),
-                Reading::Unknown => Some("No current agy quota reading"),
+                Reading::Unknown => Some(NO_READING),
                 _ => None,
             },
         )
@@ -433,12 +438,22 @@ pub fn read_agy(home: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
 }
 
 fn read_agy_cached(cache: &Path, room: &Path, now: DateTime<Utc>) -> Quota {
-    let state = read_json::<Cache>(&cache.join(CACHE)).unwrap_or_default();
-    state.status(legacy_refusal(cache, room), now)
+    let path = cache.join(CACHE);
+    match read_json::<Cache>(&path) {
+        Ok(state) => state.status(legacy_refusal(cache, room), now),
+        Err(error) => {
+            let mut quota = Cache::default().status(legacy_refusal(cache, room), now);
+            quota.error = Some(format!(
+                "Cannot read agy quota cache {}: {error:#}",
+                path.display()
+            ));
+            quota
+        }
+    }
 }
 
-pub fn refresh_agy(home: &Path, room: &Path) {
-    let _ = update(
+pub fn refresh_agy(home: &Path, room: &Path) -> Result<()> {
+    update(
         &cache_dir(home),
         room,
         Utc::now(),
@@ -446,7 +461,7 @@ pub fn refresh_agy(home: &Path, room: &Path) {
         None,
         None,
         read_quota,
-    );
+    )
 }
 
 /// A manual refresh: reads the quota now, even under the five point guard, the retry interval or
@@ -470,8 +485,8 @@ pub(crate) fn record_agy(
     usage: Usage,
     refused: Option<Option<DateTime<Utc>>>,
     model: Option<&str>,
-) {
-    let _ = update(
+) -> Result<()> {
+    update(
         &cache_dir(home),
         room,
         Utc::now(),
@@ -479,7 +494,7 @@ pub(crate) fn record_agy(
         refused,
         model,
         read_quota,
-    );
+    )
 }
 
 fn update(
@@ -489,12 +504,15 @@ fn update(
     usage: Option<Usage>,
     refused: Option<Option<DateTime<Utc>>>,
     model: Option<&str>,
-    read: impl FnOnce() -> Result<Vec<FamilyReading>>,
+    read: impl FnOnce(bool) -> Result<Vec<FamilyReading>>,
 ) -> Result<()> {
     update_inner(cache, room, now, usage, refused, model, false, read)
 }
 
 struct Claim {
+    /// False while a live family reading is under five points: the paid probe is skipped then,
+    /// but the free `/usage` read still runs for every family.
+    probe_allowed: bool,
     calls: u64,
     input: u64,
     output: u64,
@@ -633,7 +651,7 @@ fn update_inner(
     refused: Option<Option<DateTime<Utc>>>,
     model: Option<&str>,
     force: bool,
-    read: impl FnOnce() -> Result<Vec<FamilyReading>>,
+    read: impl FnOnce(bool) -> Result<Vec<FamilyReading>>,
 ) -> Result<()> {
     let path = cache.join(CACHE);
     let legacy = legacy_refusal(cache, room);
@@ -652,9 +670,7 @@ fn update_inner(
         let new_refusal = refused
             .map(|reset| state.record_refusal(reset, model, now))
             .unwrap_or(false);
-        if !force && state.below_probe_headroom(now) {
-            return Ok(None);
-        }
+        let probe_allowed = force || !state.below_probe_headroom(now);
         let due = force || state.is_due(now);
         let recent_attempt = state
             .last_attempt
@@ -684,6 +700,7 @@ fn update_inner(
             })
             .collect();
         Ok(Some(Claim {
+            probe_allowed,
             calls: state.calls,
             input: state.input,
             output: state.output,
@@ -692,7 +709,7 @@ fn update_inner(
         }))
     })?;
     if let Some(claim) = claim {
-        let readings = read()?;
+        let readings = read(claim.probe_allowed)?;
         edit_json(&path, |state: &mut Cache| {
             if state.last_attempt == Some(now) {
                 state.reading = None;
@@ -752,6 +769,19 @@ fn update_inner(
                     };
                     updated.insert(name, family);
                 }
+                // A family the reading does not name keeps its refusal and the usage recorded
+                // since, so a 429 is not lost in the read it starts. Its old readings go: they
+                // would turn stale and make every later call read again.
+                for (name, mut family) in std::mem::take(&mut state.families) {
+                    family.reading = None;
+                    family.weekly = None;
+                    if force && family.refusal.as_ref().is_some_and(|r| r.read_at <= now) {
+                        family.refusal = None;
+                    }
+                    if family.refusal.is_some() || family.calls > 0 {
+                        updated.insert(name, family);
+                    }
+                }
                 state.families = updated;
             }
             Ok(())
@@ -762,8 +792,13 @@ fn update_inner(
 
 /// Read the quota: `agy -p "/usage"` first (no model call, both windows), the `swarm models`
 /// probe when `/usage` fails or prints nothing parseable.
-fn read_quota() -> Result<Vec<FamilyReading>> {
-    read_with(usage, probe)
+/// The probe is skipped when `probe_allowed` is false (a family is under five points).
+fn read_quota(probe_allowed: bool) -> Result<Vec<FamilyReading>> {
+    if probe_allowed {
+        read_with(usage, probe)
+    } else {
+        usage().context("agy /usage failed and the probe is skipped under five points")
+    }
 }
 
 fn read_with(
@@ -989,7 +1024,7 @@ mod tests {
         let cache = room.join("cache");
         let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
         let probes = Cell::new(0);
-        let read = || {
+        let read = |_| {
             probes.set(probes.get() + 1);
             Ok(families.clone())
         };
@@ -1045,7 +1080,7 @@ mod tests {
         let free = tempfile::tempdir()?;
         let cache = free.path().join("cache");
         let week = parse_families(SAMPLE).unwrap();
-        update(&cache, free.path(), start, None, None, None, || {
+        update(&cache, free.path(), start, None, None, None, |_| {
             Ok(week.clone())
         })?;
         let quota = read_agy_cached(&cache, free.path(), start);
@@ -1063,7 +1098,7 @@ mod tests {
         let cache = room.join("cache");
         let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
         let families = parse_families(PAID).unwrap();
-        update(&cache, room, start, None, None, None, || {
+        update(&cache, room, start, None, None, None, |_| {
             Ok(families.clone())
         })?;
 
@@ -1080,7 +1115,7 @@ mod tests {
             Some(call),
             None,
             Some("claude-opus-5-5-high"),
-            || panic!("probe should not run"),
+            |_| panic!("probe should not run"),
         )?;
         let quota = read_agy_cached(&cache, room, later);
         assert_eq!(quota.windows[0].name, "5 h Claude");
@@ -1098,7 +1133,7 @@ mod tests {
             Some(Usage::default()),
             Some(Some(gemini_reset)),
             Some("gemini-4-carbon-high"),
-            || anyhow::bail!("fake probe refusal"),
+            |_| anyhow::bail!("fake probe refusal"),
         );
         assert!(err.is_err());
         let quota = read_agy_cached(&cache, room, refused_at);
@@ -1114,13 +1149,24 @@ mod tests {
         let cache = room.join("cache");
         let start: DateTime<Utc> = "2026-12-03T10:00:00Z".parse()?;
         let reset = parse(SAMPLE).unwrap().1;
-        update(&cache, room, start, None, None, None, || {
+        update(&cache, room, start, None, None, None, |_| {
             Ok(single(4.0, reset))
         })?;
         let refused = start + TimeDelta::seconds(30);
-        update(&cache, room, refused, None, Some(Some(reset)), None, || {
-            anyhow::bail!("the guard must keep this probe from running")
-        })?;
+        // The refusal starts a read, but under five points only the free `/usage` read runs.
+        let read = update(
+            &cache,
+            room,
+            refused,
+            None,
+            Some(Some(reset)),
+            None,
+            |probe| {
+                assert!(!probe, "the guard must keep the probe from running");
+                anyhow::bail!("agy /usage failed")
+            },
+        );
+        assert!(read.is_err());
         assert_eq!(
             read_agy_cached(&cache, room, refused).windows[0].used,
             Reading::Limited
@@ -1135,7 +1181,7 @@ mod tests {
                 ..entry
             })
             .collect();
-        update_inner(&cache, room, now, None, None, None, true, || {
+        update_inner(&cache, room, now, None, None, None, true, |_| {
             Ok(paid_families.clone())
         })?;
         let quota = read_agy_cached(&cache, room, now);
@@ -1155,7 +1201,7 @@ mod tests {
         let start: DateTime<Utc> = "2026-12-01T17:20:00Z".parse()?;
         let reset = parse(SAMPLE).unwrap().1;
         let probes = Cell::new(0);
-        let read = || {
+        let read = |_| {
             probes.set(probes.get() + 1);
             Ok(parse_families(SAMPLE).unwrap())
         };
@@ -1210,7 +1256,7 @@ mod tests {
             Some(Usage::default()),
             Some(Some(reset)),
             None,
-            || anyhow::bail!("fake probe refusal"),
+            |_| anyhow::bail!("fake probe refusal"),
         );
         assert!(forced.is_err());
         let limited = read_agy_cached(&cache, room, refused);
@@ -1227,13 +1273,21 @@ mod tests {
         let cache = room.join("cache");
         let start: DateTime<Utc> = "2026-12-03T10:00:00Z".parse()?;
         let reset = parse(SAMPLE).unwrap().1;
-        update(&cache, room, start, None, None, None, || {
+        update(&cache, room, start, None, None, None, |_| {
             Ok(single(4.99, reset))
         })?;
 
         let now = start + READ_INTERVAL;
-        let no_probe = || panic!("a live reading under five points must prevent the probe");
-        update(&cache, room, now, None, None, None, no_probe)?;
+        let reads = Cell::new(0);
+        let no_probe = |probe: bool| -> Result<Vec<FamilyReading>> {
+            assert!(
+                !probe,
+                "a live reading under five points must prevent the probe"
+            );
+            reads.set(reads.get() + 1);
+            anyhow::bail!("agy /usage failed")
+        };
+        assert!(update(&cache, room, now, None, None, None, no_probe).is_err());
         for _ in 0..8 {
             update(
                 &cache,
@@ -1246,22 +1300,120 @@ mod tests {
             )?;
         }
         update(&cache, room, now, None, Some(Some(reset)), None, no_probe)?;
+        // The retry interval keeps the failed read from repeating.
+        assert_eq!(reads.get(), 1);
         let limited = read_agy_cached(&cache, room, now);
         assert_eq!(limited.windows[0].used, Reading::Limited);
         assert_eq!(limited.error.as_deref(), Some(LIMITED_MESSAGE));
 
         let next_reset = reset + TimeDelta::days(7);
-        update(&cache, room, reset, None, None, None, || {
+        update(&cache, room, reset, None, None, None, |probe| {
+            assert!(probe);
             Ok(single(5.0, next_reset))
         })?;
         let later = reset + READ_INTERVAL;
-        update(&cache, room, later, None, None, None, || {
+        update(&cache, room, later, None, None, None, |_| {
             Ok(single(4.0, next_reset))
         })?;
         assert_eq!(
             read_agy_cached(&cache, room, later).windows[0].used,
             Reading::Exact(96.0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn one_family_under_five_points_still_reads_usage_for_every_family() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
+        let five = |family: &str, remaining| FamilyReading {
+            family: family.into(),
+            kind: Some(Kind::FiveHour),
+            remaining,
+            resets_at: Some(start + TimeDelta::hours(4)),
+        };
+        update(&cache, room, start, None, None, None, |_| {
+            Ok(vec![five("Claude", 90.0), five("Gemini", 3.0)])
+        })?;
+        let later = start + FIVE_HOUR_READ_INTERVAL;
+        let probe_allowed = Cell::new(None);
+        update(&cache, room, later, None, None, None, |probe| {
+            probe_allowed.set(Some(probe));
+            Ok(vec![five("Claude", 80.0), five("Gemini", 3.0)])
+        })?;
+        assert_eq!(probe_allowed.get(), Some(false));
+        let quota = read_agy_cached(&cache, room, later);
+        assert_eq!(quota.windows[0].name, "5 h Claude");
+        assert_eq!(quota.windows[0].read_at, Some(later));
+        assert_eq!(quota.windows[0].used, Reading::Exact(22.0));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_on_a_family_the_reading_omits_survives_the_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
+        let readings = parse_usage(USAGE).unwrap();
+        update(&cache, room, start, None, None, None, |_| {
+            Ok(readings.clone())
+        })?;
+        // GPT models draw from the Claude pool, so their 429 limits that pool.
+        assert_eq!(model_family("gpt-6-luna").as_deref(), Some("Claude"));
+        let refused_at = start + TimeDelta::minutes(5);
+        let reset = start + TimeDelta::hours(3);
+        let read = update(
+            &cache,
+            room,
+            refused_at,
+            Some(Usage::default()),
+            Some(Some(reset)),
+            Some("gpt-6-luna"),
+            |_| anyhow::bail!("agy /usage failed"),
+        );
+        assert!(read.is_err());
+        let quota = read_agy_cached(&cache, room, refused_at);
+        assert_eq!(quota.windows[0].name, "5 h Claude");
+        assert_eq!(
+            quota.for_model(Some("gpt-6-luna")).error.as_deref(),
+            Some(LIMITED_MESSAGE)
+        );
+
+        // A reading that leaves out a family keeps that family's refusal.
+        let later = refused_at + RETRY_INTERVAL;
+        let read = Cell::new(false);
+        update(
+            &cache,
+            room,
+            later,
+            Some(Usage::default()),
+            Some(Some(reset)),
+            Some("mystery-pro"),
+            |_| {
+                read.set(true);
+                Ok(readings.clone())
+            },
+        )?;
+        assert!(read.get(), "the refusal must start a read");
+        let quota = read_agy_cached(&cache, room, later);
+        let mystery = quota.for_model(Some("mystery-pro"));
+        assert!(mystery.windows.iter().all(|w| w.name.contains("Mystery")));
+        assert_eq!(mystery.windows[0].used, Reading::Limited);
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_cache_names_the_cause() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join("cache");
+        fs::create_dir(&cache)?;
+        fs::write(cache.join(CACHE), "{not json")?;
+        let quota = read_agy_cached(&cache, dir.path(), Utc::now());
+        let error = quota.error.unwrap();
+        assert!(error.starts_with("Cannot read agy quota cache"), "{error}");
         Ok(())
     }
 
@@ -1289,7 +1441,7 @@ mod tests {
         );
 
         let stale = start + READ_INTERVAL;
-        update(&cache, room, stale, None, None, None, || {
+        update(&cache, room, stale, None, None, None, |_| {
             // This record arrives after the probe claim. The retry interval keeps it from
             // launching a second probe. Token totals are from agy job 8fzq0.
             update(
@@ -1303,7 +1455,7 @@ mod tests {
                 }),
                 None,
                 None,
-                || panic!("a probe is already in flight"),
+                |_| panic!("a probe is already in flight"),
             )?;
             Ok(single(90.0, reset))
         })?;
@@ -1446,7 +1598,7 @@ mod tests {
         let cache = room.join("cache");
         let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
         let readings = parse_usage(USAGE).unwrap();
-        update(&cache, room, start, None, None, None, || {
+        update(&cache, room, start, None, None, None, |_| {
             Ok(readings.clone())
         })?;
         let quota = read_agy_cached(&cache, room, start);
@@ -1488,7 +1640,7 @@ mod tests {
         // The unused pool never expires, but it is read again after the hour.
         assert_eq!(after.windows[0].used, Reading::Exact(0.0));
         let probes = Cell::new(0);
-        let read = || {
+        let read = |_| {
             probes.set(probes.get() + 1);
             Ok(readings.clone())
         };
@@ -1523,7 +1675,7 @@ mod tests {
             Some(Usage::default()),
             Some(Some(weekly_reset)),
             Some("gemini-4-carbon-high"),
-            || anyhow::bail!("fake probe refusal"),
+            |_| anyhow::bail!("fake probe refusal"),
         );
         let quota = read_agy_cached(&cache, room, refused_at);
         assert_eq!(quota.windows[2].name, "5 h Gemini");
@@ -1543,7 +1695,7 @@ mod tests {
         let readings =
             parse_usage(b"Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-08T20:07:57Z\n")
                 .unwrap();
-        update(&cache, room, start, None, None, None, || {
+        update(&cache, room, start, None, None, None, |_| {
             Ok(readings.clone())
         })?;
         let quota = read_agy_cached(&cache, room, start);

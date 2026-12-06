@@ -207,13 +207,28 @@ impl Default for Rules {
     }
 }
 
+/// The roomia config folder for `home`: `$XDG_CONFIG_HOME/roomia` when it is set and not empty
+/// (as in `quota::config_root`), else `home/.config/roomia`.
+fn config_dir(home: &Path, xdg: Option<PathBuf>) -> PathBuf {
+    xdg.filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| home.join(".config"))
+        .join("roomia")
+}
+
 impl Rules {
     /// `posture` from `settings.json` (falling back to `config.toml`), then from the room (the
     /// room wins per field).
+    /// The user files are read from `$XDG_CONFIG_HOME/roomia`, else `HOME/.config/roomia`, like
+    /// every other roomia config reader.
     pub fn load(home: Option<&Path>, room: &Path) -> Self {
+        let dir = home
+            .map(|home| config_dir(home, std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)));
+        Self::load_from(dir.as_deref(), room)
+    }
+
+    fn load_from(dir: Option<&Path>, room: &Path) -> Self {
         let mut rules = Self::default();
-        if let Some(home) = home {
-            let dir = home.join(".config/roomia");
+        if let Some(dir) = dir {
             if let Ok(text) = fs::read_to_string(dir.join("config.toml")) {
                 rules.apply(&text);
             }
@@ -241,7 +256,12 @@ impl Rules {
 
     fn apply_table(&mut self, mut table: toml::Table) {
         if let Ok(Some(mode)) = field::<String>(&mut table, "mode") {
-            self.mode = Mode::ALL.into_iter().find(|known| known.name() == mode);
+            // `auto` clears a forced mode; an unknown name (a typo) keeps the one already set.
+            if mode == "auto" {
+                self.mode = None;
+            } else if let Some(known) = Mode::ALL.into_iter().find(|known| known.name() == mode) {
+                self.mode = Some(known);
+            }
         }
         if let Ok(Some(leader)) = field::<String>(&mut table, "leader") {
             self.leader = Some(leader).filter(|name| !name.is_empty());
@@ -945,8 +965,26 @@ mod tests {
         );
         assert_eq!(posture.mode, Mode::Conserve);
         assert!(posture.reason.contains("computed balanced"));
+        // A typo keeps the mode already forced; `auto` clears it.
+        rules.apply("[posture]\nmode = \"conserv\"\n");
+        assert_eq!(rules.mode, Some(Mode::Conserve));
         rules.apply("[posture]\nmode = \"auto\"\n");
         assert_eq!(rules.mode, None);
+
+        // The user files follow XDG_CONFIG_HOME, like every other config reader.
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            config_dir(home, Some("/xdg".into())),
+            Path::new("/xdg/roomia")
+        );
+        assert_eq!(
+            config_dir(home, Some(PathBuf::new())),
+            Path::new("/home/someone/.config/roomia")
+        );
+        assert_eq!(
+            config_dir(home, None),
+            Path::new("/home/someone/.config/roomia")
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -957,7 +995,7 @@ mod tests {
         )
         .unwrap();
         fs::write(home.join("room.toml"), "[posture]\ntight_used = 75\n").unwrap();
-        let rules = Rules::load(Some(home), home);
+        let rules = Rules::load_from(Some(&config_dir(home, None)), home);
         assert_eq!((rules.tight_used, rules.avoid_used), (75.0, 85.0));
     }
 
@@ -973,7 +1011,7 @@ mod tests {
             r#"{"posture": {"mode": "spend", "tight_used": 62.5, "leader": "claude2", "balanced": "From JSON."}}"#,
         )
         .unwrap();
-        let rules = Rules::load(Some(json_only.path()), room.path());
+        let rules = Rules::load_from(Some(&config_dir(json_only.path(), None)), room.path());
         assert_eq!(rules.mode, Some(Mode::Spend));
         assert_eq!(rules.tight_used, 62.5);
         assert_eq!(rules.leader.as_deref(), Some("claude2"));
@@ -988,7 +1026,7 @@ mod tests {
             "[posture]\nmode = \"conserve\"\ntight_used = 70\navoid_used = 85\n",
         )
         .unwrap();
-        let rules = Rules::load(Some(toml_only.path()), room.path());
+        let rules = Rules::load_from(Some(&config_dir(toml_only.path(), None)), room.path());
         assert_eq!(rules.mode, Some(Mode::Conserve));
         assert_eq!((rules.tight_used, rules.avoid_used), (70.0, 85.0));
 
@@ -1006,7 +1044,7 @@ mod tests {
             r#"{"posture": {"mode": "balanced", "tight_used": 65}}"#,
         )
         .unwrap();
-        let rules = Rules::load(Some(both.path()), room.path());
+        let rules = Rules::load_from(Some(&config_dir(both.path(), None)), room.path());
         assert_eq!(rules.mode, Some(Mode::Balanced));
         assert_eq!(rules.tight_used, 65.0);
         assert_eq!(rules.avoid_used, 85.0);
@@ -1018,7 +1056,7 @@ mod tests {
             "[posture]\ntight_used = 55\n",
         )
         .unwrap();
-        let rules = Rules::load(Some(both.path()), room.path());
+        let rules = Rules::load_from(Some(&config_dir(both.path(), None)), room.path());
         assert_eq!(rules.tight_used, 55.0);
         assert_eq!(rules.mode, Some(Mode::Balanced));
         assert_eq!(rules.avoid_used, 85.0);

@@ -6968,7 +6968,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     )?;
     let job = data(&responses[1])["id"].as_str().unwrap().to_owned();
     let log = room.path().join("agents/codex.lessons.log");
-    assert!(fs::read_to_string(&log)?.contains("Input tokens far from the room median."));
+    assert!(fs::read_to_string(&log)?.contains("Input tokens far from this agent's median."));
     let responses = transcript(
         &room,
         home,
@@ -7008,7 +7008,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
     let groups = reviewed["groups"].as_array().unwrap();
     let outlier = groups
         .iter()
-        .find(|group| group["text"] == "Input tokens far from the room median.")
+        .find(|group| group["text"] == "Input tokens far from this agent's median.")
         .unwrap();
     assert_eq!(outlier["occurrences"], 1);
     assert_eq!(outlier["entries"][0]["job"], job);
@@ -7103,11 +7103,19 @@ fn lessons_commands_group_review_rotate_and_promote() -> Result<()> {
             && exact.contains("## Your notes")
             && exact.contains("## Room notes")
     );
+    // The log is full at 3/3, so that review archived it.
+    assert!(
+        exact.contains("Archived to agents/codex.lessons.log.old"),
+        "{exact}"
+    );
     let active = room.path().join("agents/codex.lessons.log");
     let archived = room.path().join("agents/codex.lessons.log.old");
-    assert!(!archived.exists());
-    fs::write(&archived, "previous archive")?;
+    assert_eq!(fs::read_to_string(&active)?, "# Roomia lessons v1\n");
+    assert_eq!(fs::read_to_string(&archived)?.lines().count(), 4);
     add("codex", "Fourth lesson.")?;
+    assert!(!review()?.contains("Archived to"));
+    add("codex", "Fifth lesson.")?;
+    add("codex", "Sixth lesson.")?;
     let reviewed = review()?;
     assert!(
         reviewed.contains("Fourth lesson.")
@@ -7115,9 +7123,10 @@ fn lessons_commands_group_review_rotate_and_promote() -> Result<()> {
         "{reviewed}"
     );
     assert_eq!(fs::read_to_string(&active)?, "# Roomia lessons v1\n");
+    // The second rotation is appended after the first, not written over it.
     let archived_text = fs::read_to_string(&archived)?;
-    assert_eq!(archived_text.lines().count(), 5, "{archived_text}");
-    assert!(archived_text.contains(phrase) && !archived_text.contains("previous archive"));
+    assert_eq!(archived_text.lines().count(), 7, "{archived_text}");
+    assert!(archived_text.contains(phrase) && archived_text.contains("Sixth lesson."));
     assert!(review()?.contains("codex lessons (0/3 lines)"));
     Ok(())
 }
