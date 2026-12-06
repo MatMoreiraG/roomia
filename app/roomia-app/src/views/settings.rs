@@ -2079,3 +2079,16 @@ const SAVE_AS_ROW: Row = Row {
 const SWITCH_HELP: &str = "Keep: the room's settings stay as they are, and those that differ \
                            from the new profile show as custom. Apply: every setting takes the \
                            new profile's value.";
+
+/// A faint one-line note where a page has nothing to show yet.
+fn later(theme: &Theme, text: &'static str) -> AnyElement {
+    div()
+        .flex_1()
+        .px(px(theme.sizes.pad + theme.sizes.small))
+        .py(px(theme.sizes.pad))
+        .bg(hsla(theme.backdrop(theme.colors.base)))
+        .text_size(px(theme.sizes.text_label))
+        .text_color(hsla(theme.colors.faint))
+        .child(text)
+        .into_any_element()
+}
