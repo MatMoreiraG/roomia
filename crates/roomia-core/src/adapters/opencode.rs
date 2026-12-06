@@ -266,17 +266,45 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
     let home = home
         .canonicalize()
         .context("could not resolve OpenCode home")?;
+    let real_home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|path| path.canonicalize().ok());
+    let use_xdg = real_home.as_deref() == Some(home.as_path());
+    state_dirs_with(&home, |var| {
+        use_xdg
+            .then(|| env::var_os(var).map(PathBuf::from))
+            .flatten()
+    })
+}
+
+fn state_dirs_with(
+    home: &Path,
+    mut xdg_var: impl FnMut(&str) -> Option<PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
-    for relative in [
-        ".local/share/opencode",
-        ".cache/opencode",
-        ".local/state/opencode",
-        ".config/opencode",
+    for (var, relative, optional) in [
+        ("XDG_DATA_HOME", ".local/share/opencode", false),
+        ("XDG_CACHE_HOME", ".cache/opencode", false),
+        ("XDG_STATE_HOME", ".local/state/opencode", false),
+        ("XDG_CONFIG_HOME", ".config/opencode", true),
     ] {
-        let path = home.join(relative);
+        let custom = xdg_var(var).filter(|path| path.is_absolute());
+        let (base, tail) = if let Some(base) = custom {
+            if !base.try_exists()? {
+                if optional {
+                    continue;
+                }
+                fs::create_dir_all(&base)?;
+            }
+            let base = base.canonicalize()?;
+            (base, Path::new("opencode"))
+        } else {
+            (home.to_path_buf(), Path::new(relative))
+        };
+        let path = base.join(tail);
         // Check each component before creating directories so an alias cannot widen the bind.
-        let mut component_path = home.clone();
-        for component in Path::new(relative).components() {
+        let mut component_path = base;
+        for component in tail.components() {
             component_path.push(component);
             match fs::symlink_metadata(&component_path) {
                 Ok(metadata) => ensure!(
@@ -285,7 +313,7 @@ fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
                     component_path.display()
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if relative == ".config/opencode" {
+                    if optional {
                         break;
                     }
                     fs::create_dir_all(&component_path)?;
@@ -673,5 +701,35 @@ mod tests {
             error.contains("Model unavailable: opencode/nope"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn state_dirs_follow_custom_xdg_paths() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let xdg = tempfile::tempdir()?;
+        let data = xdg.path().join("data");
+        let cache = xdg.path().join("cache");
+        let state = xdg.path().join("state");
+        let config = xdg.path().join("config");
+        fs::create_dir_all(config.join("opencode"))?;
+        let home_canon = home.path().canonicalize()?;
+        let dirs = state_dirs_with(&home_canon, |var| match var {
+            "XDG_DATA_HOME" => Some(data.clone()),
+            "XDG_CACHE_HOME" => Some(cache.clone()),
+            "XDG_STATE_HOME" => Some(state.clone()),
+            "XDG_CONFIG_HOME" => Some(config.clone()),
+            _ => None,
+        })?;
+        let xdg_canon = xdg.path().canonicalize()?;
+        assert_eq!(
+            dirs,
+            vec![
+                xdg_canon.join("data/opencode"),
+                xdg_canon.join("cache/opencode"),
+                xdg_canon.join("state/opencode"),
+                xdg_canon.join("config/opencode"),
+            ]
+        );
+        Ok(())
     }
 }
