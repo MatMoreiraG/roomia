@@ -5593,6 +5593,40 @@ printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
 }
 
 #[test]
+fn agy_quota_reads_both_windows_from_usage_and_never_runs_the_model_probe() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    let agy = home.join("agy");
+    let five = (Utc::now() + Duration::hours(3)).to_rfc3339();
+    let week = (Utc::now() + Duration::days(5)).to_rfc3339();
+    fs::write(
+        home.join("agy-usage"),
+        format!(
+            "Gemini Models\tWeekly Limit Remaining\t95%\t{week}\nGemini Models\tFive Hour Limit Remaining\t86%\t{five}\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n"
+        ),
+    )?;
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+test "$#" -eq 2 && test "$1" = -p && test "$2" = /usage || exit 11
+printf 'usage\n' >> "$HOME/agy-calls"
+while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
+"#,
+    )?;
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+
+    let output = cli(&room, home).args(["quota", "agy"]).output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("5 h Claude 100% (read "), "{stdout}");
+    assert!(stdout.contains("Weekly Claude 100% (read "), "{stdout}");
+    assert!(stdout.contains("5 h Gemini 84% (read "), "{stdout}");
+    assert!(stdout.contains("Weekly Gemini 95% (read "), "{stdout}");
+    Ok(())
+}
+
+#[test]
 fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -> Result<()> {
     let dir = fixture_dir()?;
     let home = dir.path();
@@ -5613,6 +5647,7 @@ fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -
     fs::write(
         &agy,
         r#"#!/bin/sh
+test "$2" = /usage && exit 1
 printf 'probe\n' >> "$HOME/agy-probes"
 IFS= read -r payload < "$HOME/agy-payload" || exit 13
 printf '%s\n' "$payload"
