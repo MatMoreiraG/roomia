@@ -351,6 +351,12 @@ impl Instance {
         ))
     }
 
+    fn free_allowance(&self, now: DateTime<Utc>) -> quota::FreeAllowance {
+        let mut config = Config::default();
+        self.configure(&mut config);
+        quota::free_allowance(&config, now)
+    }
+
     pub fn quota_key(&self) -> (&'static str, Option<PathBuf>) {
         let adapter = self.adapter.name();
         (adapter, quota::account_dir(adapter, self.dir.as_deref()))
@@ -603,6 +609,8 @@ pub struct AccountQuota {
     pub adapter: Agent,
     pub quota: Quota,
     pub agents: Vec<String>,
+    /// OpenCode only: what the free plan allows now. Filled by the room view; `None` elsewhere.
+    pub free_allowance: Option<quota::FreeAllowance>,
 }
 
 pub fn quota_instances(
@@ -657,9 +665,19 @@ pub(crate) fn quotas_at(
     now: DateTime<Utc>,
 ) -> Vec<AccountQuota> {
     let budgets = Budgets::load(Some(path));
-    group_quotas(instances, |instance| {
+    let mut groups = group_quotas(instances, |instance| {
         instance.quota_at(path, settings, &budgets, mode, now)
-    })
+    });
+    for group in &mut groups {
+        if group.adapter == Agent::Opencode
+            && let Some(instance) = instances
+                .iter()
+                .find(|instance| group.agents.first() == Some(&instance.name))
+        {
+            group.free_allowance = Some(instance.free_allowance(now));
+        }
+    }
+    groups
 }
 
 fn group_quotas(
@@ -675,6 +693,7 @@ fn group_quotas(
                 adapter: instance.adapter(),
                 quota: read_quota(instance),
                 agents: Vec::new(),
+                free_allowance: None,
             });
             groups.len() - 1
         });
