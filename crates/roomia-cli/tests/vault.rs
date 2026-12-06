@@ -349,6 +349,8 @@ fn the_job_note_and_daily_log_record_the_landed_job() -> Result<()> {
 #[test]
 fn a_room_without_a_vault_leaves_note_writes_and_jobs_alone() -> Result<()> {
     let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    fs::remove_dir_all(project.vault())?;
     assert_eq!(
         project.stdout(".", &["note", "new", "how", "No vault yet"])?,
         ""

@@ -181,7 +181,7 @@ impl Vault {
         if staged.success() && self.head().is_some() {
             return Ok(());
         }
-        run(&mut self.commit_command(author, message).arg("--allow-empty"))
+        run(self.commit_command(author, message).arg("--allow-empty"))
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {

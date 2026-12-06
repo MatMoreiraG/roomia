@@ -1024,7 +1024,12 @@ fn run(
                 );
                 room
             };
-            roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
+            // The vault needs git; a room without it still works, so a failure is only reported.
+            if let Err(error) = roomia_core::vault::Vault::init(room.path(), &room.workspace()) {
+                eprintln!(
+                    "could not create the room vault: {error:#}; run `roomia vault init` later"
+                );
+            }
             if temporary {
                 roomia_core::registry::mark_temporary(&room)?;
             }
