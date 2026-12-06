@@ -23,7 +23,7 @@ pub(crate) use opencode::{opencode_limited, record_opencode_limit};
 pub use opencode::{read_opencode, read_opencode_cached};
 
 pub(crate) use agy::record_agy;
-pub use agy::{read_agy, refresh_agy};
+pub use agy::{read_agy, refresh_agy, refresh_agy_forced};
 
 #[cfg(test)]
 pub(crate) use claude::read_claude_cached;
@@ -118,7 +118,7 @@ impl Quota {
                 continue;
             };
             let max_age = if self.agent == "agy" {
-                agy::READ_INTERVAL
+                agy::read_interval(&window.name)
             } else {
                 STALE_READING
             };

@@ -25,6 +25,9 @@ pub use cost::{CostRange, Fit, Thinking, estimate_call_cost, fits};
 
 const CACHE: &str = "agy-quota.json";
 pub(super) const READ_INTERVAL: TimeDelta = TimeDelta::hours(6);
+// Paid plans (AI Pro and Ultra) have a rolling 5 h window instead of the free weekly one.
+const FIVE_HOUR_READ_INTERVAL: TimeDelta = TimeDelta::hours(1);
+const FIVE_HOUR_WINDOW: TimeDelta = TimeDelta::hours(6);
 const RETRY_INTERVAL: TimeDelta = TimeDelta::minutes(10);
 const CALLS_PER_READ: u64 = 8;
 // The low-effort probe itself spends about one weekly point.
@@ -32,6 +35,25 @@ const MIN_PROBE_HEADROOM: f64 = 5.0;
 const PROMPT: &str = "Use your swarm tool with action \"models\". Reply with ONLY the raw JSON it returned, nothing else, minified on one line, keeping only the quotas object.";
 pub const LIMITED_MESSAGE: &str =
     "Try gemini_handoff. Gemini chat has a separate limit from the agy CLI.";
+
+/// The window kind is read from how far away the reset is: a reset within hours is the 5 h window
+/// of a paid plan, a reset days away is the weekly window of the free plan (and AI Plus).
+fn five_hour(read_at: DateTime<Utc>, resets_at: DateTime<Utc>) -> bool {
+    resets_at - read_at <= FIVE_HOUR_WINDOW
+}
+
+fn window_name(five_hour: bool) -> &'static str {
+    if five_hour { "5 h" } else { "Weekly" }
+}
+
+/// How long a reading of this kind stays fresh; `quota.rs` uses it for the stale-reading check.
+pub(super) fn read_interval(window: &str) -> TimeDelta {
+    if window == "5 h" {
+        FIVE_HOUR_READ_INTERVAL
+    } else {
+        READ_INTERVAL
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Observation {
@@ -100,16 +122,20 @@ impl Cache {
                 reading.map(|reading| reading.read_at),
             )
         };
+        let paid = match (read_at, resets_at) {
+            (Some(read_at), Some(resets_at)) => five_hour(read_at, resets_at),
+            _ => false,
+        };
         quota(
             "agy",
             vec![Window {
-                name: "Weekly".into(),
+                name: window_name(paid).into(),
                 used,
                 resets_at,
                 read_at,
                 credits: None,
             }],
-            None,
+            paid.then(|| "AI Pro or Ultra".to_owned()),
             match used {
                 Reading::Limited => Some(LIMITED_MESSAGE),
                 Reading::Unknown => Some("No current agy quota reading"),
@@ -150,6 +176,12 @@ pub fn refresh_agy(home: &Path, room: &Path) {
     let _ = update(&cache_dir(home), room, Utc::now(), None, None, probe);
 }
 
+/// A manual refresh: reads the quota now, even under the five point guard, the retry interval or
+/// an old refusal. Used after a plan change, when the cached reading no longer describes the plan.
+pub fn refresh_agy_forced(home: &Path, room: &Path) -> Result<()> {
+    update_inner(&cache_dir(home), room, Utc::now(), None, None, true, probe)
+}
+
 pub(crate) fn record_agy(
     home: &Path,
     room: &Path,
@@ -172,6 +204,18 @@ fn update(
     now: DateTime<Utc>,
     usage: Option<Usage>,
     refused: Option<Option<DateTime<Utc>>>,
+    read: impl FnOnce() -> Result<(f64, DateTime<Utc>)>,
+) -> Result<()> {
+    update_inner(cache, room, now, usage, refused, false, read)
+}
+
+fn update_inner(
+    cache: &Path,
+    room: &Path,
+    now: DateTime<Utc>,
+    usage: Option<Usage>,
+    refused: Option<Option<DateTime<Utc>>>,
+    force: bool,
     read: impl FnOnce() -> Result<(f64, DateTime<Utc>)>,
 ) -> Result<()> {
     let path = cache.join(CACHE);
@@ -216,14 +260,19 @@ fn update(
                 resets_at: reset,
             });
         }
-        if state.reading.as_ref().is_some_and(|reading| {
-            reading.resets_at > now && reading.remaining < MIN_PROBE_HEADROOM
-        }) {
+        if !force
+            && state.reading.as_ref().is_some_and(|reading| {
+                reading.resets_at > now && reading.remaining < MIN_PROBE_HEADROOM
+            })
+        {
             return Ok(None);
         }
-        let due = state.reading.as_ref().is_none_or(|reading| {
-            reading.resets_at <= now || now - reading.read_at >= READ_INTERVAL
-        }) || state.calls >= CALLS_PER_READ;
+        let due = force
+            || state.reading.as_ref().is_none_or(|reading| {
+                let name = window_name(five_hour(reading.read_at, reading.resets_at));
+                reading.resets_at <= now || now - reading.read_at >= read_interval(name)
+            })
+            || state.calls >= CALLS_PER_READ;
         let recent_attempt = state
             .last_attempt
             .is_some_and(|attempt| now - attempt < RETRY_INTERVAL);
@@ -233,7 +282,7 @@ fn update(
                 .as_ref()
                 .is_none_or(|reading| attempt > reading.read_at)
         });
-        if (!new_refusal && !due) || (recent_attempt && attempted_since_reading) {
+        if (!new_refusal && !due) || (!force && recent_attempt && attempted_since_reading) {
             return Ok(None);
         }
         state.last_attempt = Some(now);
@@ -320,6 +369,77 @@ mod tests {
         assert_eq!(remaining, 94.0);
         assert_eq!(reset.to_rfc3339(), "2026-12-08T20:07:57+00:00");
         assert!(parse(br#"{"quotas":{"bad":{"quota_remaining":101,"quota_resets":0}}}"#).is_none());
+    }
+
+    #[test]
+    fn a_paid_plan_reports_its_five_hour_window_and_refreshes_hourly() -> Result<()> {
+        let paid = include_bytes!("../../tests/fixtures/agy-quota-paid.json");
+        let (remaining, reset) = parse(paid).unwrap();
+        assert_eq!(remaining, 99.0);
+        assert_eq!(reset.to_rfc3339(), "2026-12-06T08:04:08+00:00");
+
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-06T03:05:00Z".parse()?;
+        let probes = Cell::new(0);
+        let read = || {
+            probes.set(probes.get() + 1);
+            Ok((remaining, reset))
+        };
+        update(&cache, room, start, None, None, read)?;
+        let quota = read_agy_cached(&cache, room, start);
+        assert_eq!(quota.windows[0].name, "5 h");
+        assert_eq!(quota.windows[0].used, Reading::Exact(1.0));
+        assert_eq!(quota.plan.as_deref(), Some("AI Pro or Ultra"));
+        update(
+            &cache,
+            room,
+            start + TimeDelta::minutes(59),
+            None,
+            None,
+            read,
+        )?;
+        assert_eq!(probes.get(), 1);
+        update(&cache, room, start + TimeDelta::hours(1), None, None, read)?;
+        assert_eq!(probes.get(), 2);
+
+        // The free plan keeps its weekly name and its six hour interval.
+        let free = tempfile::tempdir()?;
+        let cache = free.path().join("cache");
+        let (_, week) = parse(SAMPLE).unwrap();
+        update(&cache, free.path(), start, None, None, || Ok((94.0, week)))?;
+        let quota = read_agy_cached(&cache, free.path(), start);
+        assert_eq!(quota.windows[0].name, "Weekly");
+        assert_eq!(quota.plan, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_forced_refresh_reads_the_quota_under_the_five_point_guard() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let cache = room.join("cache");
+        let start: DateTime<Utc> = "2026-12-03T10:00:00Z".parse()?;
+        let reset = parse(SAMPLE).unwrap().1;
+        update(&cache, room, start, None, None, || Ok((4.0, reset)))?;
+        update(&cache, room, start, None, Some(Some(reset)), || {
+            anyhow::bail!("the guard must keep this probe from running")
+        })?;
+        assert_eq!(
+            read_agy_cached(&cache, room, start).windows[0].used,
+            Reading::Limited
+        );
+        let now = start + TimeDelta::minutes(1);
+        let (paid, paid_reset) =
+            parse(include_bytes!("../../tests/fixtures/agy-quota-paid.json")).unwrap();
+        update_inner(&cache, room, now, None, None, true, || {
+            Ok((paid, paid_reset))
+        })?;
+        let quota = read_agy_cached(&cache, room, now);
+        assert_eq!(quota.windows[0].used, Reading::Exact(1.0));
+        assert_eq!(quota.windows[0].name, "5 h");
+        Ok(())
     }
 
     #[test]
