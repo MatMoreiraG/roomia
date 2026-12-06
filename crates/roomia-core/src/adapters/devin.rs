@@ -7,7 +7,8 @@
 //! safe commands a junior or senior role needs. `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
-//! shows no balance, so the quota is unknown; a "quota exhausted"/"usage limit" failure is a
+//! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
+//! "quota exhausted"/"usage limit" failure is a
 //! [`QuotaRefused`] so routing can skip the agent. The login stays in the user's Devin account:
 //! roomia only runs the CLI, never reads its credentials.
 
@@ -111,7 +112,7 @@ impl Adapter for Devin {
     }
 
     fn quota(&self, _room: &Room) -> Quota {
-        quota()
+        crate::quota::read_devin(&self.0.home, Utc::now())
     }
 }
 
@@ -289,8 +290,9 @@ impl std::fmt::Display for QuotaRefused {
 
 impl std::error::Error for QuotaRefused {}
 
-/// Devin shows no balance or reset, so the reading is always unknown. With no plan, routing
-/// treats it as paid with no reading: last on a weight tie.
+/// The quota before any reading (or after one that failed): unknown. With no plan, routing
+/// treats it as paid with no reading: last on a weight tie. `quota::read_devin` returns this
+/// until the `/usage` screen has been read.
 pub fn quota() -> Quota {
     Quota {
         agent: "devin".into(),
@@ -303,7 +305,7 @@ pub fn quota() -> Quota {
         }],
         limits: Default::default(),
         plan: None,
-        error: Some("Devin shows no balance; quota unknown".into()),
+        error: Some("Devin quota not read yet; quota unknown".into()),
     }
 }
 

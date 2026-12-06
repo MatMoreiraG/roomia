@@ -1,0 +1,9 @@
+[2J[H[38;5;245m╭────────────────────────────────────────────────────────────────╮[0m
+[1mFree plan[0m, use [36m/upgrade[0m to access better models · [32m93% remaining[0m (reset…
+[38;5;245m╰────────────────────────────────────────────────────────────────╯[0m
+[?25l[1m❯[0m /usage[K
+[1mUsage[0m
+│ Daily   [32m█[90m░░░░░░░░░░░░░░░░░░░[0m  6% used · resets in 3h 48m [K
+│ Weekly  [32m█[90m░░░░░░░░░░░░░░░░░░░[0m  7% used · resets in 3h 48m [K
+No usage yet in this session.
+[?25h
