@@ -21,6 +21,7 @@ use crate::{
     state::{
         Details, agent_icon,
         dropdown::{MenuRow, TopCard, merge_rows, plan_rows},
+        icon_style,
         jobs::{duration, state_colors},
         leader_status::{LeaderStatus, Level, Usage},
         plans::plan_line,
@@ -62,13 +63,25 @@ impl RoomiaApp {
         .absolute()
         .size_full();
 
-        let top = div()
-            .h(px(s.top_strip_height()))
-            .flex_none()
-            .flex()
-            .gap(px(s.gap))
-            .child(self.top_card(TopCard::MergeQueue, cx))
-            .child(self.top_card(TopCard::Plan, cx));
+        // `layout.top_cards`: order and which are shown (`switch_leader` is the pane-head menu).
+        let cards: Vec<TopCard> = theme
+            .layout
+            .top_cards
+            .iter()
+            .filter_map(|name| match name.as_str() {
+                "plan" => Some(TopCard::Plan),
+                "merge_queue" => Some(TopCard::MergeQueue),
+                _ => None,
+            })
+            .collect();
+        let top = (!cards.is_empty()).then(|| {
+            div()
+                .h(px(s.top_strip_height()))
+                .flex_none()
+                .flex()
+                .gap(px(s.gap))
+                .children(cards.into_iter().map(|card| self.top_card(card, cx)))
+        });
         let (chairs, row_height) = self.chairs_card();
         let bottom = chairs
             .flex_none()
@@ -86,7 +99,7 @@ impl RoomiaApp {
             .pb(px(s.gap + s.tiny))
             .bg(hsla(theme.backdrop(theme.colors.base)))
             .child(grid)
-            .child(top)
+            .children(top)
             .child(
                 div()
                     .relative()
@@ -115,7 +128,7 @@ impl RoomiaApp {
         let (name, id) = match which {
             TopCard::Plan => ("Plan", "top-card-plan"),
             TopCard::MergeQueue => ("Merge queue", "top-card-merge"),
-            TopCard::SwitchLeader => ("Switch leader", "switch-leader-card"),
+            TopCard::SwitchLeader | TopCard::Setting(_) => ("Switch leader", "switch-leader-card"),
         };
         let mut failed = 0;
         let (line, line_color, has_items) = match (which, details) {
@@ -137,7 +150,9 @@ impl RoomiaApp {
                 };
                 (merge.line(), color, merge.has_items())
             }
-            (TopCard::SwitchLeader, Some(details)) => (details.name.clone(), c.muted, false),
+            (TopCard::SwitchLeader | TopCard::Setting(_), Some(details)) => {
+                (details.name.clone(), c.muted, false)
+            }
         };
         let open = self.dropdown.open() == Some(which);
         let content = div()
@@ -198,7 +213,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn toggle_dropdown(
+    pub(super) fn toggle_dropdown(
         &mut self,
         which: TopCard,
         has_items: bool,
@@ -213,7 +228,7 @@ impl RoomiaApp {
         cx.notify();
     }
 
-    fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_dropdown(&mut self, cx: &mut Context<Self>) {
         if self.dropdown.close() {
             self.focus_pending = true;
             cx.notify();
@@ -265,7 +280,9 @@ impl RoomiaApp {
                 merge_rows(&details.merge, &theme),
                 details.merge.other_rooms_line(),
             ),
-            TopCard::SwitchLeader => ("Switch leader".to_owned(), Vec::new(), None),
+            TopCard::SwitchLeader | TopCard::Setting(_) => {
+                ("Switch leader".to_owned(), Vec::new(), None)
+            }
         };
         let caption = |text: String| {
             div()
@@ -456,7 +473,7 @@ impl RoomiaApp {
                 _ => "".into(),
             });
         let leader_control = terminal
-            .filter(|pane| pane.live())
+            .filter(|pane| pane.live() && self.theme.layout.shows_card("switch_leader"))
             .and_then(|_| {
                 ready
                     .filter(|details| details.existing.is_empty() && details.lead_choices.len() > 1)
@@ -722,10 +739,7 @@ impl RoomiaApp {
                         .items_center()
                         .gap(px(s.pad_small))
                         .child(draw_agent_icon(
-                            agent_icon::agent_icon(
-                                &choice.account,
-                                agent_icon::default_style(&choice.account),
-                            ),
+                            icon_style::icon(&theme, &choice.account, &choice.program),
                             s.icon_small,
                             theme.tint(&choice.program),
                         ))
@@ -1042,6 +1056,10 @@ impl RoomiaApp {
             chair.job.as_ref().map(|job| job.state),
             theme,
         );
+        // The colour comes from the chair's state; the glyph follows the theme's icon style.
+        let glyph = chair.job.as_ref().map_or(glyph, |job| {
+            icon_style::icon(theme, &job.agent, &job.program)
+        });
         let base = div()
             .flex_none()
             .flex()
@@ -1185,8 +1203,10 @@ impl RoomiaApp {
                                     self.fonts.ui.clone(),
                                     s.chair_tooltip_width,
                                 ))
-                                .when(finished, |el| el.text_ellipsis().child(job_text.clone()))
-                                .when(!finished, |el| {
+                                .when(finished || !theme.motion.chair_marquee, |el| {
+                                    el.text_ellipsis().child(job_text.clone())
+                                })
+                                .when(!finished && theme.motion.chair_marquee, |el| {
                                     el.child(marquee::line(job_text.into(), theme, frame_requested))
                                 }),
                         ),

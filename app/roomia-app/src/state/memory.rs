@@ -10,16 +10,6 @@ use roomia_core::vault::{Listed, note::Note, stale::Staleness};
 use crate::theme::Color;
 
 const FOLDERS: [&str; 5] = ["knowledge", "decisions", "open", "log", "user"];
-const WRITER_PALETTE: [Color; 8] = [
-    Color::rgb(0x0072b2),
-    Color::rgb(0xe69f00),
-    Color::rgb(0x009e73),
-    Color::rgb(0xd55e00),
-    Color::rgb(0xcc79a7),
-    Color::rgb(0x56b4e9),
-    Color::rgb(0x882255),
-    Color::rgb(0x44aa99),
-];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryNote {
@@ -369,7 +359,8 @@ pub fn graph_folders() -> Vec<GraphFolder> {
         .collect()
 }
 
-pub fn writer_color(writer: Option<&str>) -> Color {
+/// `palette` is the theme's `colors.writers`, never empty.
+pub fn writer_color(writer: Option<&str>, palette: &[Color]) -> Color {
     match writer {
         None | Some("user") => Color::rgb(0xb7bac2),
         Some("roomia") => Color::rgb(0x777d88),
@@ -377,7 +368,10 @@ pub fn writer_color(writer: Option<&str>) -> Color {
             let hash = writer.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
                 (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
             });
-            WRITER_PALETTE[hash as usize % WRITER_PALETTE.len()]
+            palette
+                .get(hash as usize % palette.len().max(1))
+                .copied()
+                .unwrap_or(Color::rgb(0xb7bac2))
         }
     }
 }
@@ -466,9 +460,14 @@ mod tests {
         ];
         assert_eq!(graph_layout(&notes), graph_layout(&notes));
         assert_eq!(graph_edges(&notes), [(0, 1)]);
-        assert_eq!(writer_color(Some("roomia")), writer_color(Some("roomia")));
-        assert_ne!(writer_color(Some("user")), writer_color(Some("roomia")));
-        assert_ne!(writer_color(Some("one")), writer_color(Some("two")));
+        let palette = crate::theme::Theme::default().colors.writers;
+        let color = |writer| writer_color(Some(writer), &palette);
+        assert_eq!(color("roomia"), color("roomia"));
+        assert_ne!(color("user"), color("roomia"));
+        assert_ne!(color("one"), color("two"));
+        // A theme's own colours are used.
+        let mine = [crate::theme::Color::rgb(0x010203)];
+        assert_eq!(writer_color(Some("one"), &mine), mine[0]);
     }
 
     #[test]

@@ -16,9 +16,6 @@ use roomia_core::{
 use super::{plans::PlanSummary, room::JobState};
 use crate::theme::{Color, Theme};
 
-/// How long a failed cancel stays visible in the panel.
-pub const CANCEL_ERROR_FOR: std::time::Duration = std::time::Duration::from_secs(8);
-
 /// One line of the history list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct JobRow {
@@ -390,12 +387,19 @@ impl JobsTab {
         Some(id.to_owned())
     }
 
-    pub fn finish_cancel(&mut self, id: &str, result: Result<(), String>, now: Instant) {
+    /// A failure stays visible for `visible_for` (`jobs.cancel_error_visible_s`).
+    pub fn finish_cancel(
+        &mut self,
+        id: &str,
+        result: Result<(), String>,
+        now: Instant,
+        visible_for: std::time::Duration,
+    ) {
         if self.cancelling.as_deref() == Some(id) {
             self.cancelling = None;
         }
         if let Err(message) = result {
-            self.cancel_error = Some((id.to_owned(), message, now + CANCEL_ERROR_FOR));
+            self.cancel_error = Some((id.to_owned(), message, now + visible_for));
         }
     }
 
@@ -645,11 +649,12 @@ mod tests {
 
     #[test]
     fn one_cancel_at_a_time_and_its_error_expires() {
+        const CANCEL_ERROR_FOR: std::time::Duration = std::time::Duration::from_secs(8);
         let now = Instant::now();
         let mut tab = JobsTab::default();
         assert_eq!(tab.start_cancel("a1").as_deref(), Some("a1"));
         assert_eq!(tab.start_cancel("a2"), None);
-        tab.finish_cancel("a1", Err("no longer running".into()), now);
+        tab.finish_cancel("a1", Err("no longer running".into()), now, CANCEL_ERROR_FOR);
         assert_eq!(tab.cancelling, None);
         assert_eq!(tab.cancel_error("a1", now), Some("no longer running"));
         assert_eq!(tab.cancel_error("a2", now), None);

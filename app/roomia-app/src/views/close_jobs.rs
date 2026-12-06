@@ -11,12 +11,16 @@ use super::{
     terminal::Closing,
     widgets::{button, hsla},
 };
-use crate::state::{Details, closing};
+use crate::state::{Details, closing, settings::secs};
 
 impl RoomiaApp {
     /// When any room the app knows has running, waiting or queued jobs, show the dialog and
     /// return true; the window stays open until the user picks.
     pub(super) fn ask_about_jobs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // `close.confirm_running = false`: close without asking; the jobs keep running.
+        if !self.settings.close.confirm_running {
+            return false;
+        }
         let selected = match (self.shell.selected(), self.shell.details()) {
             (Some(room), Some(Details::Ready(details))) => Some((room, details.as_ref())),
             _ => None,
@@ -50,10 +54,12 @@ impl RoomiaApp {
         cx.notify();
         let rooms = std::mem::take(&mut self.close_rooms);
         let roomia = self.roomia.clone();
+        let wait = secs(self.settings.close.cancel_wait_s);
+        let cancel_timeout = secs(self.settings.jobs.cancel_timeout_s);
         cx.spawn_in(window, async move |this, cx| {
             let problems = cx
                 .background_executor()
-                .spawn(async move { closing::cancel_all(roomia, &rooms, closing::CANCEL_WAIT) })
+                .spawn(async move { closing::cancel_all(roomia, &rooms, wait, cancel_timeout) })
                 .await;
             for problem in problems {
                 eprintln!("cancelling jobs at close: {problem}");

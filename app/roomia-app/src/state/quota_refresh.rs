@@ -8,9 +8,6 @@ use std::{
 
 use roomia_core::adapter::capture;
 
-const TIMEOUT: Duration = Duration::from_secs(60);
-pub const ERROR_VISIBLE_FOR: Duration = Duration::from_secs(6);
-
 #[derive(Default)]
 pub enum Refresh {
     #[default]
@@ -33,12 +30,13 @@ impl Refresh {
         Some(room.to_owned())
     }
 
-    pub fn finish(&mut self, result: Result<(), String>, now: Instant) {
+    /// A failure stays visible for `visible_for` (`quota.error_visible_s`).
+    pub fn finish(&mut self, result: Result<(), String>, now: Instant, visible_for: Duration) {
         *self = match result {
             Ok(()) => Self::Idle,
             Err(message) => Self::Failed {
                 message,
-                until: now + ERROR_VISIBLE_FOR,
+                until: now + visible_for,
             },
         };
     }
@@ -59,11 +57,12 @@ fn command(binary: &Path, room: &Path) -> Command {
     command
 }
 
-/// Blocks until the child exits or times out. The view calls this on a background thread.
-pub fn run(binary: Result<PathBuf, String>, room: &Path) -> Result<(), String> {
+/// Blocks until the child exits or `timeout` (`quota.refresh_timeout_s`) runs out. The view calls
+/// this on a background thread.
+pub fn run(binary: Result<PathBuf, String>, room: &Path, timeout: Duration) -> Result<(), String> {
     let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
-    let output = capture(command(&binary, room), TIMEOUT).map_err(|error| format!("{error:#}"))?;
+    let output = capture(command(&binary, room), timeout).map_err(|error| format!("{error:#}"))?;
     output
         .ensure_success("roomia")
         .map_err(|error| error.to_string())?;
@@ -83,6 +82,8 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
+
+    const ERROR_VISIBLE_FOR: Duration = Duration::from_secs(6);
 
     #[test]
     fn builds_an_explicit_command_and_passes_the_room_as_one_argument() {
@@ -115,7 +116,7 @@ mod tests {
         assert!(refresh.is_running());
         assert_eq!(refresh.start(Some(next)), None);
 
-        refresh.finish(Ok(()), now);
+        refresh.finish(Ok(()), now, ERROR_VISIBLE_FOR);
         assert!(!refresh.is_running());
         assert_eq!(refresh.error(now), None);
         assert_eq!(refresh.start(Some(next)).as_deref(), Some(next));
@@ -127,7 +128,7 @@ mod tests {
         let mut refresh = Refresh::default();
         let room = Path::new("/room");
         assert!(refresh.start(Some(room)).is_some());
-        refresh.finish(Err("roomia was not found".into()), now);
+        refresh.finish(Err("roomia was not found".into()), now, ERROR_VISIBLE_FOR);
         assert!(!refresh.is_running());
         assert_eq!(refresh.error(now), Some("roomia was not found"));
         assert_eq!(refresh.error(now + ERROR_VISIBLE_FOR), None);

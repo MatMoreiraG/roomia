@@ -13,6 +13,7 @@ use super::{
     RoomiaApp,
     widgets::{button, hsla, note as note_message, pill, tip},
 };
+use crate::state::line_input::edit_chars;
 use crate::{
     state::memory::{
         self, Folder, MemoryNote, is_faded, is_thick_border, resolve_link, writer_color,
@@ -598,7 +599,7 @@ impl RoomiaApp {
         .size_full();
         let nodes = positions.iter().filter_map(|point| {
             let note = notes.get(point.note)?;
-            let color = writer_color(note.note.writer()).fade(if is_faded(note) {
+            let color = writer_color(note.note.writer(), &c.writers).fade(if is_faded(note) {
                 theme.opacity.missing
             } else {
                 1.0
@@ -683,7 +684,7 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
             .children(writers.into_iter().map(|writer| {
-                let color = writer_color(Some(&writer));
+                let color = writer_color(Some(&writer), &c.writers);
                 div()
                     .flex()
                     .items_center()
@@ -716,7 +717,12 @@ impl RoomiaApp {
         match self.memory_input {
             super::MemoryInput::Search => {
                 let mut chars: Vec<char> = self.memory.search.chars().collect();
-                edit_chars(&mut chars, &mut self.memory_cursor, &event.keystroke.key);
+                edit_chars(
+                    &mut chars,
+                    &mut self.memory_cursor,
+                    &event.keystroke.key,
+                    event.keystroke.key_char.as_deref(),
+                );
                 self.memory.search = chars.into_iter().collect();
                 self.memory_scroll = gpui::UniformListScrollHandle::new();
                 cx.notify();
@@ -726,7 +732,12 @@ impl RoomiaApp {
                     return;
                 };
                 let mut chars: Vec<char> = editor.text.chars().collect();
-                edit_chars(&mut chars, &mut self.memory_cursor, &event.keystroke.key);
+                edit_chars(
+                    &mut chars,
+                    &mut self.memory_cursor,
+                    &event.keystroke.key,
+                    event.keystroke.key_char.as_deref(),
+                );
                 editor.text = chars.into_iter().collect();
                 cx.notify();
             }
@@ -1067,43 +1078,6 @@ fn staleness_color(state: Staleness, theme: &crate::theme::Theme) -> Color {
         Staleness::Unknown => theme.colors.faint,
         Staleness::MaybeOutdated | Staleness::AnchorLost => theme.colors.warn,
     }
-}
-
-fn edit_chars(chars: &mut Vec<char>, cursor: &mut usize, key: &str) {
-    *cursor = (*cursor).min(chars.len());
-    match key {
-        "backspace" if *cursor > 0 => {
-            chars.remove(*cursor - 1);
-            *cursor -= 1;
-        }
-        "delete" if *cursor < chars.len() => {
-            chars.remove(*cursor);
-        }
-        "left" => *cursor = cursor.saturating_sub(1),
-        "right" => *cursor = (*cursor + 1).min(chars.len()),
-        "home" => {
-            *cursor = chars[..*cursor]
-                .iter()
-                .rposition(|character| *character == '\n')
-                .map_or(0, |position| position + 1)
-        }
-        "end" => {
-            *cursor += chars[*cursor..]
-                .iter()
-                .position(|character| *character == '\n')
-                .unwrap_or(chars.len() - *cursor);
-        }
-        "enter" => insert_char(chars, cursor, '\n'),
-        "tab" => insert_char(chars, cursor, '\t'),
-        "space" => insert_char(chars, cursor, ' '),
-        key if key.chars().count() == 1 => insert_char(chars, cursor, key.chars().next().unwrap()),
-        _ => {}
-    }
-}
-
-fn insert_char(chars: &mut Vec<char>, cursor: &mut usize, character: char) {
-    chars.insert(*cursor, character);
-    *cursor += 1;
 }
 
 fn encode_uri_path(path: &Path) -> String {

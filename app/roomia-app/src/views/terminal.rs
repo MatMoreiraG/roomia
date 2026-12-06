@@ -4,7 +4,7 @@
 //! drawing it, its program keeps running and its grid keeps filling. Closing the window with a
 //! running leader asks first, then ends every process the leaders started (`state::leader`).
 
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
@@ -26,12 +26,10 @@ use crate::{
         leader::{self, Launch, StartChoice, StatusRecord},
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
+        settings::ms,
     },
     theme::{Color, Theme},
 };
-
-/// How long the quit fallback waits for leaders before it kills them.
-const QUIT_GRACE: Duration = Duration::from_millis(500);
 
 /// A room's leader terminal.
 pub struct LeaderPane {
@@ -326,10 +324,11 @@ impl RoomiaApp {
         self.closing = Closing::Ending;
         cx.notify();
         let leaders = self.live_leaders();
+        let grace = ms(self.settings.leader.end_grace_ms);
         cx.spawn_in(window, async move |this, cx| {
             let left = cx
                 .background_executor()
-                .spawn(async move { leader::end_all(&leaders) })
+                .spawn(async move { leader::end_all(&leaders, grace) })
                 .await;
             if !left.is_empty() {
                 eprintln!("leader processes still running after the close: {left:?}");
@@ -343,11 +342,11 @@ impl RoomiaApp {
     }
 
     /// Last resort when the app quits another way (`--exit-after-ms`, a platform quit): end the
-    /// leaders that still run, with a short grace.
+    /// leaders that still run, with a short grace (`terminal.quit_grace_ms`).
     pub(super) fn end_leaders_now(&mut self) {
         let leaders = self.live_leaders();
         if !leaders.is_empty() {
-            let left = roomia_term::reap::end(&leaders, QUIT_GRACE);
+            let left = roomia_term::reap::end(&leaders, ms(self.settings.terminal.quit_grace_ms));
             if !left.is_empty() {
                 eprintln!("leader processes still running at quit: {left:?}");
             }
@@ -698,6 +697,7 @@ impl RoomiaApp {
         if let Some(pane) = self
             .shell
             .selected()
+            .filter(|_| self.settings_view.is_none())
             .and_then(|room| self.leaders.get(room))
         {
             pane.view.read(cx).focus_handle(cx).focus(window, cx);

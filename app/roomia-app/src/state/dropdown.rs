@@ -7,11 +7,14 @@ use super::{
 };
 use crate::theme::{Color, Theme};
 
+/// A dropdown: one of the Leader tab's cards, or a setting's choices in the Settings view (by
+/// its key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopCard {
     Plan,
     MergeQueue,
     SwitchLeader,
+    Setting(&'static str),
 }
 
 #[derive(Debug, Default)]
@@ -119,6 +122,15 @@ mod tests {
         dropdown.toggle(TopCard::Plan, true);
         assert!(dropdown.close());
         assert_eq!(dropdown.open(), None);
+        // A setting's list is one more dropdown: it closes a card's and the other way round.
+        dropdown.toggle(TopCard::Plan, true);
+        dropdown.toggle(TopCard::Setting("startup.tab"), true);
+        assert_eq!(dropdown.open(), Some(TopCard::Setting("startup.tab")));
+        dropdown.toggle(TopCard::Setting("layout.sidebar_side"), true);
+        assert_eq!(
+            dropdown.open(),
+            Some(TopCard::Setting("layout.sidebar_side"))
+        );
     }
 
     #[test]
