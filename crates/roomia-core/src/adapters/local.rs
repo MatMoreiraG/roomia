@@ -75,7 +75,8 @@ impl Local {
     pub fn status(&self, room: &Room) -> Result<LocalStatus> {
         let ready = self.available(room);
         let busy = busy(room)?;
-        let server_online = busy.slots_processing.is_some() || healthy().unwrap_or(false);
+        let server_online =
+            busy.slots_processing.is_some() || healthy(self.0.local_server).unwrap_or(false);
         Ok(LocalStatus {
             ready,
             server_online,
@@ -207,7 +208,7 @@ impl Adapter for Local {
             |limits| {
                 let began = Instant::now();
                 self.check_power(room)?;
-                if !healthy().unwrap_or(false)
+                if !healthy(self.0.local_server).unwrap_or(false)
                     && !self.ctl(room, "start", limits.remaining(began.elapsed())?)?
                 {
                     self.check_power(room)?;
@@ -258,9 +259,8 @@ pub fn quota() -> Quota {
     }
 }
 
-fn healthy() -> std::io::Result<bool> {
+fn healthy(addr: SocketAddr) -> std::io::Result<bool> {
     let timeout = Duration::from_secs(1);
-    let addr = SocketAddr::from(SERVER);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -273,7 +273,7 @@ fn healthy() -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{fs, net::TcpListener, os::unix::fs::PermissionsExt};
 
     use super::*;
 
@@ -380,8 +380,13 @@ mod tests {
         )?;
         // `/bin/sh start` fails with exit 1.
         fs::write(workspace.join("start"), "exit 1\n")?;
+        // A free port keeps a real local server on 8085 from hiding the start failure.
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let local_server = listener.local_addr()?;
+        drop(listener);
         let local = Local(Config {
             local_ctl: "/bin/sh".into(),
+            local_server,
             ..Config::default()
         });
         let log_path = dir.path().join("job.log");

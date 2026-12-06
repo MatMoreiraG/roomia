@@ -5,6 +5,7 @@ use std::{
     ffi::OsStr,
     fs::{self, OpenOptions},
     io::Read,
+    net::SocketAddr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{self, Child, Command, ExitStatus, Stdio},
@@ -261,6 +262,8 @@ pub struct Config {
     pub timeout: Duration,
     pub hard_timeout: Duration,
     pub local_ctl: PathBuf,
+    /// Address of the local llama.cpp-compatible server the `local` adapter probes.
+    pub local_server: SocketAddr,
     pub sessions: SessionOptions,
     pub prompt: PromptOptions,
     /// Environment set only on the child process (account instances).
@@ -289,6 +292,7 @@ impl Default for Config {
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "llm-local".into()),
+            local_server: SocketAddr::from(([127, 0, 0, 1], 8085)),
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             sessions: SessionOptions::default(),
