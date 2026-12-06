@@ -1,6 +1,12 @@
-<p align="center"><img src="assets/icon.png" alt="roomia" width="96"></p>
-
-# roomia
+<table>
+  <tr>
+    <td><img src="assets/icon.png" alt="roomia" width="96"></td>
+    <td>
+      <h1>roomia</h1>
+      <b>Room of AI Coding Agents</b>
+    </td>
+  </tr>
+</table>
 
 Run all your AI coding CLIs on one project at the same time. You talk to a single leader, and it hands the work to the others.
 
