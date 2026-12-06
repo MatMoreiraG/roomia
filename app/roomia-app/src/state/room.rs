@@ -211,7 +211,6 @@ pub struct QuotaWindow {
     pub reset: Option<String>,
     pub credits: Option<String>,
     pub age: Option<String>,
-    pub stale: bool,
     pub cap: Option<u8>,
     pub level: QuotaLevel,
 }
@@ -333,7 +332,6 @@ impl QuotaWindow {
                 .credits
                 .map(|credits| format!("{:.1}/{:.0} credits", credits.used, credits.cap)),
             age: window.short_age(now.to_utc()),
-            stale: window.display_stale(now.to_utc()),
             cap,
             level,
         }
@@ -835,18 +833,12 @@ mod tests {
     }
 
     #[test]
-    fn quota_stale_tag_uses_the_core_cutoff() {
-        use roomia_core::quota::DISPLAY_STALE;
-
+    fn a_quota_window_shows_how_old_its_reading_is() {
         let now = Utc::now();
         let mut window = quota_window(Reading::Exact(42.0));
-        assert!(!QuotaWindow::from_window(&window, None, &now, 5.0).stale);
-        window.read_at = Some(now - DISPLAY_STALE);
+        window.read_at = Some(now - TimeDelta::minutes(1));
         let view = QuotaWindow::from_window(&window, None, &now, 5.0);
-        assert!(!view.stale);
         assert_eq!(view.age.as_deref(), Some("1m ago"));
-        window.read_at = Some(now - DISPLAY_STALE - TimeDelta::seconds(1));
-        assert!(QuotaWindow::from_window(&window, None, &now, 5.0).stale);
     }
 
     #[test]

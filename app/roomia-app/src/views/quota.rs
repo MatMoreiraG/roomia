@@ -286,9 +286,6 @@ impl RoomiaApp {
                         .child(reset.strip_prefix("resets ").unwrap_or(reset).to_owned()),
                 )
             })
-            .when(reading.stale, |el| {
-                el.child(div().flex_none().text_color(hsla(c.warn)).child("stale"))
-            })
     }
 }
 
