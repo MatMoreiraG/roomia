@@ -25,6 +25,10 @@ pub(crate) struct ChangedPath {
 }
 
 impl ChangedPath {
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+
     fn anchor(&self) -> String {
         match &self.needle {
             Some(needle) => format!("{}#{needle}", self.path),
@@ -78,6 +82,7 @@ impl Vault {
         kind: NoteType,
         summary: &str,
         paths: Option<Vec<String>>,
+        scope: Option<&str>,
     ) -> Result<Option<PathBuf>> {
         if !self.exists() {
             return Ok(None);
@@ -86,6 +91,18 @@ impl Vault {
         front.set("type", Value::Text(kind.name().into()));
         ensure!(!summary.trim().is_empty(), "the summary is empty");
         front.set("summary", Value::Text(summary.trim().into()));
+        if let Some(scope) = scope {
+            ensure!(job.is_none(), "a job cannot set a rule scope");
+            ensure!(kind == NoteType::Rule, "only rules take a scope");
+            ensure!(scope == "room", "unknown scope {scope}");
+            ensure!(
+                self.active_room_rules_count()? < super::retrieve::MAX_ROOM_RULES,
+                "cannot add another room rule: {} standing rules already exist (retire or supersede one first)",
+                super::retrieve::MAX_ROOM_RULES
+            );
+            front.set("scope", Value::Text(scope.into()));
+            front.set("status", Value::Text("accepted".into()));
+        }
         if let Some(paths) = paths {
             front.set("paths", Value::List(paths));
         } else if job.is_some() {
@@ -130,6 +147,20 @@ impl Vault {
     pub(crate) fn project_head(&self) -> Option<String> {
         output(project_git(&self.workspace).args(["rev-parse", "--verify", "HEAD"]))
             .map(|out| text(&out))
+    }
+
+    pub(crate) fn draft_is_filled(&self, id: &str) -> Result<Option<bool>> {
+        let draft = self.draft(id)?;
+        let Some(raw) = read_optional(&draft)? else {
+            return Ok(None);
+        };
+        let mut note = Note::parse(&raw);
+        note.body = note.body.replacen(DRAFT_HINT, "", 1);
+        Ok(Some(
+            note.summary()
+                .is_some_and(|summary| !summary.trim().is_empty())
+                || !note.body.trim().is_empty(),
+        ))
     }
 
     pub(crate) fn record_job(&self, job: &JobNote<'_>) -> Result<()> {

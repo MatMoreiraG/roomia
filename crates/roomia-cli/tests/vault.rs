@@ -446,3 +446,47 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
     assert_eq!(project.authors()?, authors);
     Ok(())
 }
+
+#[test]
+fn rule_cap_pointers_miss_metric_and_stats() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    for n in 1..=3 {
+        project.stdout(
+            ".",
+            &[
+                "note",
+                "new",
+                "rule",
+                &format!("Standing rule {n}"),
+                "--scope",
+                "room",
+            ],
+        )?;
+    }
+    let fourth = project.roomia(
+        ".",
+        &["note", "new", "rule", "Standing rule 4", "--scope", "room"],
+    )?;
+    assert!(!fourth.status.success());
+    let stderr = String::from_utf8_lossy(&fourth.stderr);
+    assert!(stderr.contains("3 standing rules"), "{stderr}");
+
+    // Anchor a trap to src/lib.rs, then run a job whose task does NOT name src/lib.rs.
+    project.note("lib-trap.md", "trap", "Keep alpha pure", "src/lib.rs")?;
+    // start_agent modifies src/lib.rs, so lib-trap.md is a miss for this job!
+    let _job = project.start_agent("unrelated-task", &["--worktree=false"])?;
+
+    let metrics = fs::read_to_string(project.path().join(".roomia/vault-metrics.jsonl"))?;
+    let line = metrics.lines().next().context("missing metric line")?;
+    let record: Value = serde_json::from_str(line)?;
+    assert_eq!(record["lines"], 3);
+    assert_eq!(record["misses"], 1);
+    assert_eq!(record["draft_filled"], false);
+
+    let stats = project.stdout(".", &["vault", "stats"])?;
+    assert!(stats.contains("Vault metrics (1 jobs):"), "{stats}");
+    assert!(stats.contains("Misses: 1 across 1/1 jobs"), "{stats}");
+    assert!(stats.contains("misses above 10%"), "{stats}");
+    Ok(())
+}

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
     leaders,
     room::Room,
-    vault::{Vault, note::NoteType},
+    vault::{Vault, metrics, note::NoteType},
 };
 
 pub fn new_note(
@@ -19,6 +19,7 @@ pub fn new_note(
     kind: &str,
     summary: &str,
     paths: Vec<String>,
+    scope: Option<&str>,
 ) -> Result<Option<PathBuf>> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
@@ -78,7 +79,18 @@ pub fn new_note(
         kind,
         summary,
         paths,
+        scope,
     )
+}
+
+/// The lines `roomia vault stats` prints: totals and threshold checks from `vault-metrics.jsonl`.
+pub fn stats(room: &Room) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok("This room has no vault yet; `roomia vault init` creates it.\n".to_owned());
+    }
+    let summary = metrics::load_stats(room.path())?;
+    Ok(metrics::format_stats(&summary))
 }
 
 /// The lines `roomia vault notes PATH` prints: the vault folder, then one line per active note

@@ -214,6 +214,7 @@ pub fn dispatch(
                 tier,
                 kind: plan.kind.clone(),
                 plan_id: Some(plan.id.clone()),
+                paths: task.paths.clone(),
                 mcp: request.mcp,
                 ..Default::default()
             },

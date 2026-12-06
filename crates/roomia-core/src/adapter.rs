@@ -906,6 +906,7 @@ fn run_call(
     } else {
         None
     };
+    let task = prompt;
     let run_room = isolated_room.as_ref().unwrap_or(room);
     let mut prompt = workspace_prompt(
         run_room,
@@ -1006,16 +1007,28 @@ fn run_call(
     let project = room.workspace();
     let vault = Vault::at(room.path(), &project);
     let mut prompt = prompt;
-    if let Some(draft) = jobs.prepare_vault(
+    if let Some(prepared) = jobs.prepare_vault(
         &job,
         &vault,
+        task,
         worktree.map(Worktree::base),
         scope != roles::EditScope::ReadOnly,
     )? {
-        prompt.to_mut().push_str(&format!(
-            "\n\nDraft: {} (fill only if you learned something; empty is normal)",
-            draft.display()
-        ));
+        if !prepared.pointers.block.is_empty() {
+            prompt.to_mut().push_str("\n\n");
+            prompt.to_mut().push_str(&prepared.pointers.block);
+        }
+        if let Some(draft) = prepared.draft {
+            let sep = if prepared.pointers.block.is_empty() {
+                "\n\n"
+            } else {
+                "\n"
+            };
+            prompt.to_mut().push_str(&format!(
+                "{sep}Draft: {} (fill only if you learned something; empty is normal)",
+                draft.display()
+            ));
+        }
     }
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();

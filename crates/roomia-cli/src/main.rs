@@ -452,6 +452,8 @@ enum VaultAction {
         /// workspace.
         path: PathBuf,
     },
+    /// Show vault pointer and draft metrics and whether any threshold is crossed.
+    Stats,
 }
 
 #[derive(Subcommand)]
@@ -465,6 +467,9 @@ enum NoteAction {
         /// Workspace paths, optionally followed by #needle.
         #[arg(long, num_args = 1.., value_name = "PATH")]
         paths: Vec<String>,
+        /// Rule scope (for example `room`).
+        #[arg(long)]
+        scope: Option<String>,
     },
 }
 
@@ -1525,6 +1530,7 @@ fn run(
                     println!("Vault ready at {}", vault.root().display());
                 }
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
+                VaultAction::Stats => print!("{}", vault::stats(&room)?),
             }
         }
         Action::Note { action } => {
@@ -1534,8 +1540,11 @@ fn run(
                     kind,
                     summary,
                     paths,
+                    scope,
                 } => {
-                    if let Some(path) = vault::new_note(&room, &cwd, &kind, &summary, paths)? {
+                    if let Some(path) =
+                        vault::new_note(&room, &cwd, &kind, &summary, paths, scope.as_deref())?
+                    {
                         println!("{}", path.display());
                     }
                 }
