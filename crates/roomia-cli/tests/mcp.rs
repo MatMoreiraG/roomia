@@ -2975,7 +2975,9 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         let output = self.command().args(OUTSIDE_CALL).args(args).output()?;
         anyhow::ensure!(
             output.status.success(),
-            "{}",
+            "roomia call {args:?} exited with {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
         if args.contains(&"--background") {
