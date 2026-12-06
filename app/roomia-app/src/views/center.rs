@@ -1298,7 +1298,7 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(s.tiny))
+            .gap(px(s.leader_status_gap * 0.6))
             .child("ctx")
             .child(
                 div()
@@ -1328,7 +1328,7 @@ fn leader_status(theme: &Theme, status: Option<&LeaderStatus>) -> Div {
         .flex()
         .items_center()
         .min_w_0()
-        .gap(px(s.icon_gap))
+        .gap(px(s.leader_status_gap))
         .whitespace_nowrap()
         .text_color(hsla(c.text));
     for (index, part) in parts.into_iter().flatten().enumerate() {
