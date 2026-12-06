@@ -23,7 +23,10 @@ use gpui::{
 };
 
 use crate::{
-    state::{Details, Shell, job_read, jobs::JobsTab, leader, quota_refresh::Refresh, read},
+    state::{
+        Details, Shell, dropdown::Dropdown, job_read, jobs::JobsTab, leader,
+        quota_refresh::Refresh, read,
+    },
     theme::{Loaded, Theme, ThemeSource},
 };
 use terminal::{Closing, LeaderPane};
@@ -110,6 +113,10 @@ pub struct RoomiaApp {
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
+    /// The Plan or Merge queue dropdown that is open, if any.
+    dropdown: Dropdown,
+    /// Takes the keys while a dropdown is open, so Escape closes it.
+    menu_focus: gpui::FocusHandle,
     quota_refresh: Refresh,
     quota_refresh_task: Option<Task<()>>,
     home: Option<PathBuf>,
@@ -192,6 +199,8 @@ impl RoomiaApp {
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
+            dropdown: Dropdown::default(),
+            menu_focus: cx.focus_handle(),
             quota_refresh: Refresh::default(),
             quota_refresh_task: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
@@ -337,7 +346,7 @@ impl RoomiaApp {
         let read_path = path.clone();
         let rows = cx
             .background_executor()
-            .spawn(async move { job_read::history(&read_path) })
+            .spawn(async move { job_read::history_with_plans(&read_path) })
             .await;
         let _ = this.update(cx, |app, cx| {
             if app.jobs_read_revision != revision || app.shell.selected() != Some(path.as_path()) {
@@ -425,6 +434,7 @@ impl RoomiaApp {
             return;
         }
         self.tab = Tab::Leader;
+        self.dropdown.close();
         self.focus_pending = true;
         self.jobs_scroll = UniformListScrollHandle::new();
         self.read_selected_room(cx);
@@ -580,6 +590,7 @@ impl RoomiaApp {
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
+                        this.dropdown.close();
                         if tab == Tab::Jobs {
                             this.read_jobs(cx);
                         }
@@ -691,6 +702,7 @@ impl Render for RoomiaApp {
             .text_color(hsla(theme.colors.text))
             .child(self.sidebar(cx))
             .child(main)
+            .children(self.menu_backdrop(cx))
             .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))
     }

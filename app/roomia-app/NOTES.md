@@ -30,6 +30,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/state/quota_refresh.rs` | no | manual quota command and button state |
 | `src/state/jobs.rs` | no | Jobs tab: history rows, durations, result colours, side panel and its detail cache |
 | `src/state/job_read.rs` | no | job history and one job's detail through core, final reply, `roomia job cancel` |
+| `src/state/plans.rs` | no | saved plans joined with their jobs: task states, progress, the Plan card's line |
+| `src/state/merge.rs` | no | the Merge queue card's entries and one-line summary from the room snapshot |
+| `src/state/dropdown.rs` | no | which top card's dropdown is open and the rows each one lists |
 | `src/state/closing.rs` | no | closing with running jobs: rooms to ask about, jobs to cancel, the cancel and wait |
 | `src/state/leader.rs` | no | Start choices, finding `roomia`, the leader's launch, ending its processes |
 | `src/state/leader_status.rs` | no | the model, effort, context and five-hour usage from one status report |
@@ -41,7 +44,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
 | `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list, Quota and Memory |
 | `src/views/quota.rs` | yes | scrollable account quota card |
-| `src/views/center.rs` | yes | canvas, top placeholders, leader pane and full-width Chairs card |
+| `src/views/center.rs` | yes | canvas, Plan and Merge queue cards with their dropdowns, leader pane and full-width Chairs card |
 | `src/views/jobs.rs` | yes | Jobs tab: virtualised history list and the job side panel |
 | `src/views/widgets.rs` | yes | colour conversion, fonts, icons, tinted card, pills, tooltip |
 
@@ -155,6 +158,25 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 - The card head adds `N unread` when the selected room's snapshot has unread results. The count
   uses the snapshot's one-day window. The card height follows one row of tiles.
 
+## Plan and Merge queue cards
+
+- Two one-line cards sit above the leader region, both filled by the selected room's
+  one-second read. **Plan** shows the newest saved plan (`plans/ID.json`, read through core's
+  `view::saved_plans`) as `title · done/total`, with a `N failed` pill when a task failed, or
+  `No plan`. **Merge queue** shows `merging TITLE · N waiting · N parked`, or `empty`; a head
+  that belongs to another room reads `merging a job of another room`.
+- A click on a card with something to list opens a dropdown under it, drawn above the rest of
+  the window; one is open at a time. A click outside it, Escape, another tab or another room
+  closes it, and the keyboard goes back to the leader terminal. The Plan list is the plan's
+  checklist in task order: number, paths, who ran it (job account and model, else the plan's
+  proposal, else `auto`) and state (`done`, `running`, `queued`, `failed`). A failed task is
+  tinted in the bad colour with its reason on a second line. The Merge queue list shows this
+  room's queued jobs (the one being merged first) and parked merges with their reason, then how
+  many entries belong to other rooms. Sizes are `sizes.top_*` in the theme.
+- A task's state comes from its job record: running also covers waiting, handoff and merging;
+  failed covers failed, timeout, limit hit, blocked and a job record that is gone; a task not yet
+  dispatched is queued, with the last dispatch error as its note.
+
 ## Jobs tab
 
 - History of every job of the selected room, newest first (by start time), from core's
@@ -179,6 +201,11 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   room and id as separate arguments, then reads the history again. The app never edits job
   files. Failures show in the panel for a few seconds. Core only cancels background jobs once they
   hold a chair; a foreground one comes back as that error.
+- Grouped by plan: each plan with jobs in the history gets a header row (title, `done/total`,
+  failed count in the bad colour) above its jobs, and jobs of no plan sit under `No plan`. Groups
+  come in the order of their newest job; inside a group jobs stay newest first. A room with no
+  plan jobs keeps the plain list. Headers are row-high, so the list stays a `uniform_list`; the
+  plans are read with the history, every 2 s while the tab is open.
 - Held back: the leader–agent transcript. Raw logs differ per agent; Open log is the way in.
 
 ## Theme
@@ -227,7 +254,6 @@ setting and animation time. Views take all of them from it. The defaults are V5'
 - Leaders started without `roomia lead` (a plain agent CLI with roomia in its MCP config) are
   not recorded, so not seen.
 - Leaders do not outlive the app (plan Phase 10).
-- Merge queue and board are shown as labelled "later step" cards. Board and Memory
-  tabs say "Comes in a later step". No drag and drop, no pane tiling, no layout switch.
+- Board and Memory tabs say "Comes in a later step". No drag and drop, no pane tiling, no layout switch.
 - Importing terminal or VS Code colour themes.
 - Screenshot tests at 1440×900 and 1100×800 (not taken: screen capture is not used here).

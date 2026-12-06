@@ -54,7 +54,7 @@ pub fn history_with_plans(path: &Path) -> Result<History, String> {
     let plans = view::saved_plans(&room)
         .unwrap_or_default()
         .iter()
-        .map(|plan| PlanSummary::build(plan, &job))
+        .map(|plan| PlanSummary::build(plan, job))
         .collect();
     Ok(History {
         rows: jobs.iter().map(JobRow::from_view).collect(),

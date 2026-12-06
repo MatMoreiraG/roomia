@@ -16,9 +16,10 @@ use super::{
 use crate::state::{
     job_read,
     jobs::{
-        Dot, JobDetail, Loaded, against_estimate, cancellable, duration, local_time, quota_line,
-        result_label,
+        Dot, Entry, JobDetail, Loaded, against_estimate, cancellable, duration, local_time,
+        quota_line, result_label,
     },
+    plans::plan_line,
 };
 
 impl RoomiaApp {
@@ -38,6 +39,7 @@ impl RoomiaApp {
         };
         let rows = self.jobs.rows();
         let count = self.jobs.row_list().len();
+        let lines = self.jobs.entries().len();
         let body = match (self.shell.selected(), rows) {
             (None, _) => message("Select a room to see its jobs.".into(), c.faint),
             (Some(_), None) => message("Reading jobs...".into(), c.faint),
@@ -47,7 +49,7 @@ impl RoomiaApp {
             }
             _ => uniform_list(
                 "jobs",
-                count,
+                lines,
                 cx.processor(|this, range: Range<usize>, _window: &mut Window, cx| {
                     this.job_rows(range, cx)
                 }),
@@ -69,7 +71,18 @@ impl RoomiaApp {
             .pb(px(s.small))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
-            .child("History, newest first")
+            .child(
+                if self
+                    .jobs
+                    .entries()
+                    .first()
+                    .is_some_and(|line| matches!(line, Entry::Group(_)))
+                {
+                    "History by plan, newest first"
+                } else {
+                    "History, newest first"
+                },
+            )
             .child(div().flex_1())
             .when(count > 0, |el| {
                 el.child(if count == 1 {
@@ -103,9 +116,18 @@ impl RoomiaApp {
         let now = Utc::now();
         let open = self.jobs.open().map(ToOwned::to_owned);
         let rows = self.jobs.row_list();
+        let entries = self.jobs.entries();
         range
-            .filter_map(|ix| rows.get(ix).map(|row| (ix, row)))
-            .map(|(ix, row)| {
+            .filter_map(|line| entries.get(line).map(|entry| (line, *entry)))
+            .filter_map(|(line, entry)| match entry {
+                Entry::Group(plan) => Some(Err((line, plan))),
+                Entry::Job(ix) => rows.get(ix).map(|row| Ok((ix, row))),
+            })
+            .map(|item| {
+                let (ix, row) = match item {
+                    Ok(job) => job,
+                    Err((line, plan)) => return self.plan_header(line, plan),
+                };
                 let selected = open.as_deref() == Some(row.id.as_str());
                 let id = row.id.clone();
                 let small = |text: String, width: f32| {
@@ -169,6 +191,55 @@ impl RoomiaApp {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// A group's header row: the plan's title and progress (failed tasks in the bad colour), or
+    /// "No plan". As tall as a job row, so the list stays uniform.
+    fn plan_header(&self, line: usize, plan: Option<usize>) -> AnyElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let plan = plan.and_then(|index| self.jobs.plans().get(index));
+        let failed = plan.map_or(0, |plan| plan.failed());
+        div()
+            .id(ElementId::NamedInteger("job-group".into(), line as u64))
+            .h(px(s.row_height))
+            .flex()
+            .items_end()
+            .gap(px(s.pad_small))
+            .px(px(s.pad_small))
+            .pb(px(s.tiny))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .whitespace_nowrap()
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.muted))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(plan.map_or_else(|| plan_line(None), |plan| plan.title.clone())),
+            )
+            .when_some(plan, |el, plan| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .font(self.fonts.mono.clone())
+                        .text_color(hsla(c.faint))
+                        .child(plan.progress()),
+                )
+            })
+            .when(failed > 0, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .text_color(hsla(c.bad))
+                        .child(format!("{failed} failed")),
+                )
+            })
+            .into_any_element()
     }
 
     fn job_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {

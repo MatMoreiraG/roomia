@@ -27,6 +27,7 @@ impl RoomiaApp {
         }
         self.close_rooms = rooms;
         self.closing = Closing::AskingJobs;
+        self.dropdown.close();
         // Escape reaches the dialog, not a terminal under it.
         self.close_focus.focus(window, cx);
         cx.notify();

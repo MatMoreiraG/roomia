@@ -109,10 +109,7 @@ impl PlanSummary {
             .tasks
             .iter()
             .map(|task| {
-                let proposed = task
-                    .dispatched_agent
-                    .clone()
-                    .or_else(|| task.agent.clone());
+                let proposed = task.dispatched_agent.clone().or_else(|| task.agent.clone());
                 let (state, agent, model, note) = match task.job.as_deref().map(&job) {
                     None => (
                         TaskState::Queued,
@@ -173,7 +170,9 @@ impl PlanSummary {
 
     /// This job is one of the plan's tasks.
     pub fn has_job(&self, id: &str) -> bool {
-        self.tasks.iter().any(|task| task.job.as_deref() == Some(id))
+        self.tasks
+            .iter()
+            .any(|task| task.job.as_deref() == Some(id))
     }
 }
 

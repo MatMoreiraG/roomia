@@ -130,7 +130,9 @@ impl MergeSummary {
     /// Entries waiting for their turn, this room's and the others'.
     pub fn waiting(&self) -> usize {
         let here = self.count(|state| *state == QueueState::Waiting);
-        let others = self.other_rooms.saturating_sub(usize::from(self.testing_elsewhere));
+        let others = self
+            .other_rooms
+            .saturating_sub(usize::from(self.testing_elsewhere));
         here + others
     }
 
@@ -141,6 +143,20 @@ impl MergeSummary {
     /// Whether the dropdown has anything to list.
     pub fn has_items(&self) -> bool {
         !self.entries.is_empty() || self.other_rooms > 0
+    }
+
+    /// The dropdown's closing line about entries that belong to other rooms, when there are any.
+    pub fn other_rooms_line(&self) -> Option<String> {
+        let what = match self.other_rooms {
+            0 => return None,
+            1 => "1 entry of another room".to_owned(),
+            n => format!("{n} entries of other rooms"),
+        };
+        Some(if self.testing_elsewhere {
+            format!("{what}, one being merged")
+        } else {
+            what
+        })
     }
 
     /// The card's closed line: `merging Fix the panel · 2 waiting · 1 parked`, or `empty`.
@@ -245,6 +261,7 @@ mod tests {
         let summary = MergeSummary::build(&Ok(queue(0, None, &[])), Path::new("/r"), &[]);
         assert_eq!(summary.line(), "empty");
         assert!(!summary.has_items());
+        assert_eq!(summary.other_rooms_line(), None);
         let failed = MergeSummary::build(&Err("no state\nfolder".into()), Path::new("/r"), &[]);
         assert_eq!(failed.line(), "unreadable: no state");
         assert!(!failed.has_items());
@@ -293,6 +310,10 @@ mod tests {
         assert_eq!(summary.other_rooms, 1);
         assert_eq!(summary.waiting(), 2);
         assert_eq!(summary.line(), "merging Task a · 2 waiting · 2 parked");
+        assert_eq!(
+            summary.other_rooms_line().as_deref(),
+            Some("1 entry of another room")
+        );
         assert!(summary.has_items());
     }
 
@@ -307,6 +328,10 @@ mod tests {
         assert!(summary.testing_elsewhere);
         assert_eq!(summary.waiting(), 1);
         assert_eq!(summary.line(), "merging a job of another room · 1 waiting");
+        assert_eq!(
+            summary.other_rooms_line().as_deref(),
+            Some("1 entry of another room, one being merged")
+        );
         assert_eq!(reason(&json!({"reason": "branch moved"})), "branch moved");
         assert_eq!(reason(&json!(3)), "3");
     }
