@@ -675,7 +675,7 @@ impl Policy {
                 rules.allowed_roles.join(", "),
                 trust::notice(room)
             );
-            self.approve_elevation(room, agent, name, ask)?;
+            self.approve_elevation(room, agent, name, &rules, ask)?;
         }
         let mut capabilities = self.capabilities(name)?.clone();
         if agent != adapter {
@@ -695,6 +695,7 @@ impl Policy {
         room: &Room,
         agent: &str,
         role: &str,
+        rules: &AgentRoles,
         ask: impl FnOnce(&str) -> Result<Option<bool>>,
     ) -> Result<()> {
         let workspace = room.workspace().canonicalize()?;
@@ -746,7 +747,24 @@ impl Policy {
         }
         match answer {
             Some(true) => Ok(()),
-            Some(false) => bail!("role approval declined for {agent} ({role})"),
+            Some(false) => {
+                let allowed = if rules.allowed_roles.is_empty() {
+                    "none".into()
+                } else {
+                    rules.allowed_roles.join(", ")
+                };
+                let approval = if rules.approval_roles.iter().any(|name| name == role) {
+                    format!(
+                        " Approval for {role} is given in the call's approval prompt or with `roomia approve-role {id}`;"
+                    )
+                } else {
+                    String::new()
+                };
+                bail!(
+                    "role approval declined for {agent} ({role}): allowed roles {allowed}; max role {}. Use one of those.{approval} this call is refused (no one can approve it from a session).",
+                    rules.max_role
+                )
+            }
             None => bail!("needs approval: run roomia approve-role {id}"),
         }
     }
@@ -845,6 +863,34 @@ mod weighted_tests {
                 policy.resolve(&room, "codex", "codex", &assignment, None, |_| Ok(None))?;
             assert_eq!(resolved.name, "intern");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn declined_role_approval_lists_allowed_roles_max_role_and_refusal() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = crate::room::Room::init(dir.path())?;
+        let mut policy = super::Policy::load(&room)?;
+        policy.trusted = true;
+        let error = policy
+            .resolve(
+                &room,
+                "opencode",
+                "opencode",
+                &super::Assignment::default(),
+                Some("senior"),
+                |_| Ok(Some(false)),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "role approval declined for opencode (senior): allowed roles intern, junior; max role junior."
+            ),
+            "{error}"
+        );
+        assert!(error.contains("roomia approve-role"), "{error}");
+        assert!(error.contains("this call is refused"), "{error}");
         Ok(())
     }
 }
