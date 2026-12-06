@@ -354,6 +354,15 @@ pub struct QuotaBlock {
     pub status: QuotaStatus,
 }
 
+/// `claude2` shown as `Claude2`: only the first letter changes, the rest stays as it is.
+pub fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Splits `5 h Gemini` into (`5 h`, `Gemini`) and `Weekly Claude` into (`Weekly`, `Claude`).
 /// Any other name has no family and is returned as it is.
 fn split_family(name: &str) -> (&str, Option<&str>) {
@@ -934,6 +943,14 @@ mod tests {
             let view = QuotaWindow::from_window(&window, None, &now, 5.0);
             assert_eq!(view.reset.as_deref(), Some(label));
         }
+    }
+
+    #[test]
+    fn capitalize_changes_only_the_first_letter() {
+        assert_eq!(capitalize("claude2"), "Claude2");
+        assert_eq!(capitalize("5 h"), "5 h");
+        assert_eq!(capitalize("weekly"), "Weekly");
+        assert_eq!(capitalize(""), "");
     }
 
     #[test]

@@ -12,7 +12,8 @@ use crate::{
     state::{
         quota_refresh,
         room::{
-            QuotaBlock, QuotaLevel, QuotaProgram, QuotaStatus, QuotaWindow, clock, group_quotas,
+            QuotaBlock, QuotaLevel, QuotaProgram, QuotaStatus, QuotaWindow, capitalize, clock,
+            group_quotas,
         },
         settings::secs,
     },
@@ -187,11 +188,11 @@ impl RoomiaApp {
                     .text_ellipsis()
                     .font_weight(FontWeight::SEMIBOLD)
                     .tooltip(tip(
-                        program.name.clone().into(),
+                        capitalize(&program.name).into(),
                         theme.clone(),
                         self.fonts.ui.clone(),
                     ))
-                    .child(program.name.clone()),
+                    .child(capitalize(&program.name)),
             )
             .child(
                 div()
@@ -257,11 +258,11 @@ impl RoomiaApp {
                             .overflow_hidden()
                             .text_ellipsis()
                             .tooltip(tip(
-                                block.title.clone().into(),
+                                capitalize(&block.title).into(),
                                 theme.clone(),
                                 self.fonts.ui.clone(),
                             ))
-                            .child(block.title.clone()),
+                            .child(capitalize(&block.title)),
                     )
                     .when_some(credits, |el, credits| {
                         el.child(
@@ -311,7 +312,7 @@ impl RoomiaApp {
                     .min_w_0()
                     .overflow_hidden()
                     .text_ellipsis()
-                    .child(reading.name.clone()),
+                    .child(capitalize(&reading.name)),
             )
             .child(quota_bar(theme, reading, color))
             .child(
