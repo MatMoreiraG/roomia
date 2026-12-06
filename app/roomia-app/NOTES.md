@@ -208,6 +208,19 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   plans are read with the history, every 2 s while the tab is open.
 - Held back: the leader–agent transcript. Raw logs differ per agent; Open log is the way in.
 
+## Memory tab
+
+- The vault tree lists notes in `knowledge/`, `decisions/`, `open/`, `log/` and `user/`; log notes
+  stay hidden until requested. Reads use core's note parser, vault index and staleness calculation
+  on the background executor. Search covers paths, summaries and note bodies. The selected note
+  shows its frontmatter fields as chips, readable text with clickable `[[wikilinks]]`, backlinks
+  and staleness. The graph is a static folder-grouped layout with writer colours, a legend, link
+  edges and visual flags for retired or stale notes and traps or rules.
+- **New note** creates an unstructured text file in `user/`, opens its editor and saves it to the
+  vault repository as `user`. Agent notes are never editable. Obsidian opens the selected room's
+  vault when its command is installed; otherwise the button explains why it is disabled. Mark,
+  comment and copy actions are intentionally disabled pending the `roomia note` commands.
+
 ## Theme
 
 One `Theme` object holds every colour, font family list, size, radius, opacity, transparency
@@ -254,6 +267,6 @@ setting and animation time. Views take all of them from it. The defaults are V5'
 - Leaders started without `roomia lead` (a plain agent CLI with roomia in its MCP config) are
   not recorded, so not seen.
 - Leaders do not outlive the app (plan Phase 10).
-- Board and Memory tabs say "Comes in a later step". No drag and drop, no pane tiling, no layout switch.
+- No drag and drop, no pane tiling, no layout switch.
 - Importing terminal or VS Code colour themes.
 - Screenshot tests at 1440×900 and 1100×800 (not taken: screen capture is not used here).

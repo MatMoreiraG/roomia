@@ -67,7 +67,6 @@ pub enum Icon {
     Side,
     Chat,
     Jobs,
-    Board,
     Memory,
     Folder,
     Close,
@@ -115,16 +114,6 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
             poly(&mut p, &[(2.5, 4.), (11.5, 4.)]);
             poly(&mut p, &[(2.5, 7.), (11.5, 7.)]);
             poly(&mut p, &[(2.5, 10.), (8.5, 10.)]);
-        }
-        Icon::Board => {
-            poly(
-                &mut p,
-                &[(2., 2.5), (6., 2.5), (6., 11.5), (2., 11.5), (2., 2.5)],
-            );
-            poly(
-                &mut p,
-                &[(8., 2.5), (12., 2.5), (12., 8.5), (8., 8.5), (8., 2.5)],
-            );
         }
         Icon::Memory => {
             poly(&mut p, &[(5.5, 4.6), (8.5, 4.8)]);
