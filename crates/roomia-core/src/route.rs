@@ -188,6 +188,7 @@ pub enum LocalBackend {
 }
 
 pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.";
+pub const NO_AGENTS_INSTALLED: &str = "No agent is installed; no eligible installed agent CLI was found. Roomia looked for these agent CLIs: claude, codex, agy, opencode, copilot, cursor, devin. See the README for installation instructions.";
 
 #[derive(Clone, Debug, PartialEq)]
 struct Strength {
@@ -1052,6 +1053,9 @@ pub fn route(
             .then_with(|| a.preference.cmp(&b.preference))
     });
     let Some(chosen) = ranked.first() else {
+        if quotas.is_empty() {
+            bail!("{NO_AGENTS_INSTALLED}");
+        }
         if let Some(error) = limited.into_iter().next() {
             return Err(error);
         }
@@ -1112,6 +1116,21 @@ pub fn route(
 mod tests {
     use super::*;
     use crate::{quota::Window, room::Room};
+
+    #[test]
+    fn no_installed_agents_are_reported_with_installation_guidance() {
+        let error = route(
+            "task",
+            None,
+            None,
+            &[],
+            &Settings::default(),
+            Utc::now(),
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), NO_AGENTS_INSTALLED);
+    }
 
     #[test]
     fn workspace_role_defaults_and_agent_overrides() -> Result<()> {

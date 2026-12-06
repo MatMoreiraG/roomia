@@ -5,6 +5,26 @@ use roomia_core::{TestStateHome, jobs::Jobs, lessons, room::Room};
 use serde_json::{Value, json};
 
 #[test]
+fn cli_version_has_prototype_label_and_short_hash_when_available() -> Result<()> {
+    let binary = env!("CARGO_BIN_EXE_roomia");
+    let long = Command::new(binary).arg("--version").output()?;
+    let short = Command::new(binary).arg("-V").output()?;
+    ensure!(long.status.success() && short.status.success());
+    assert_eq!(long.stdout, short.stdout);
+    let version = String::from_utf8(long.stdout)?;
+    let version = version.trim();
+    let suffix = version
+        .strip_prefix("roomia V2p.4.12 (prototype)")
+        .expect("the CLI prints the requested version");
+    if !suffix.is_empty() {
+        assert_eq!(suffix.split_whitespace().count(), 1);
+        assert!(suffix.trim().len() >= 7);
+        assert!(suffix.trim().bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+    Ok(())
+}
+
+#[test]
 fn status_json_reads_the_room_and_registry_without_consuming_notices() -> Result<()> {
     let root = tempfile::tempdir()?;
     let project = root.path().join("project");

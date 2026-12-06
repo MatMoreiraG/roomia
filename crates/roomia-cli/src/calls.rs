@@ -460,6 +460,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     } else {
         vec![Instance::resolve(room, &settings, name)?]
     };
+    anyhow::ensure!(
+        !agents.is_empty(),
+        "{}",
+        roomia_core::route::NO_AGENTS_INSTALLED
+    );
     // An explicit call is checked the same way from the CLI and from MCP.
     let checked = !auto;
     let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);

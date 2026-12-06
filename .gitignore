@@ -44,6 +44,7 @@ codex-out*.txt
 !/deliverables/vault-slice-4-report.md
 !/deliverables/app-memory-tab-report.md
 !/deliverables/quota-cap-report.md
+!/deliverables/first-contact-report.md
 
 # python caches
 __pycache__/

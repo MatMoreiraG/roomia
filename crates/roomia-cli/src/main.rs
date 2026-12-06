@@ -46,7 +46,11 @@ mod vault;
 use instances::InstanceLogin;
 
 #[derive(Parser)]
-#[command(about = "Run AI agents in a shared room")]
+#[command(
+    name = "roomia",
+    about = "Run AI agents in a shared room",
+    version = env!("ROOMIA_CLI_VERSION")
+)]
 struct Cli {
     #[arg(long, global = true)]
     room: Option<PathBuf>,
