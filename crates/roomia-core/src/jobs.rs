@@ -27,6 +27,7 @@ use crate::{
     lessons::{self, Entry, JobContext},
     merge_queue::{MergeOutcome, MergeState, PendingMerge},
     names::Names,
+    plan::{Plan, TaskRef},
     registry,
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
@@ -173,6 +174,10 @@ pub(crate) struct Job {
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_task: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outside_plan_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +236,10 @@ pub(crate) struct PreparedVault {
 }
 
 impl Job {
+    pub(crate) fn outside_plan_reason(&self) -> Option<(&str, &str)> {
+        Some((&self.id, self.outside_plan_reason.as_deref()?))
+    }
+
     fn merge_landed(&self) -> bool {
         self.merge.as_ref().is_some_and(|merge| {
             serde_json::from_value::<MergeState>(merge["state"].clone())
@@ -274,6 +283,8 @@ impl Job {
             handoff: false,
             plan: None,
             plan_id: None,
+            plan_task: None,
+            outside_plan_reason: None,
             paths: Vec::new(),
             vault: None,
             result: None,
@@ -656,10 +667,29 @@ pub(crate) struct JobSnapshot {
 
 #[derive(Default)]
 pub struct Submission {
-    pub plan_id: Option<String>,
+    pub plan_task: Option<TaskRef>,
+    pub outside_plan_reason: Option<String>,
     pub paths: Vec<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
+}
+
+struct PlanLink {
+    _lock: File,
+    plan: Plan,
+    task_index: usize,
+}
+
+impl PlanLink {
+    fn save(mut self, room: &Path, job: &Job) -> Result<()> {
+        let task = &mut self.plan.tasks[self.task_index];
+        task.job = Some(job.id.clone());
+        task.dispatched_agent =
+            (task.agent.as_deref() != Some(job.agent.as_str())).then(|| job.agent.clone());
+        task.error = None;
+        self.plan.save(room)?;
+        Ok(())
+    }
 }
 
 impl Jobs {
@@ -1586,6 +1616,8 @@ impl Jobs {
             handoff: true,
             plan: None,
             plan_id: None,
+            plan_task: None,
+            outside_plan_reason: None,
             paths: Vec::new(),
             vault: None,
             result: None,
@@ -1599,15 +1631,6 @@ impl Jobs {
             merge_retried: false,
         })?;
         Ok(instruction)
-    }
-
-    /// Keep the leader's delegate-or-do note with job `id` (see `Job::decision`).
-    pub fn record_decision(&self, id: &str, decision: Value) -> Result<()> {
-        let _lock = self.lock()?;
-        let id = self.resolve(id)?;
-        let mut job = self.read(&id)?;
-        job.decision = Some(decision);
-        self.save(&job)
     }
 
     pub fn quota_history(&self) -> Result<crate::action_cost::QuotaHistory> {
@@ -1653,6 +1676,75 @@ impl Jobs {
         self.save(&job)
     }
 
+    // Take the plan lock under the jobs lock and hold both through job creation.
+    fn plan_link(&self, room: &Path, link: &TaskRef) -> Result<PlanLink> {
+        let lock = Plan::lock(room)?;
+        let plan = Plan::load(room, &link.id)?;
+        let task_index = plan
+            .tasks
+            .iter()
+            .position(|task| task.n == link.task)
+            .with_context(|| format!("plan {} has no task {}", link.id, link.task))?;
+        let task = &plan.tasks[task_index];
+        if let Some(job) = &task.job {
+            bail!("plan {} task {} already has job {job}", link.id, link.task);
+        }
+        let now = Utc::now();
+        for n in &task.after {
+            let landed = plan
+                .tasks
+                .iter()
+                .find(|task| task.n == *n)
+                .and_then(|task| task.job.as_deref())
+                .and_then(|id| self.projected(id, now).ok())
+                .is_some_and(|job| {
+                    job.status == Status::Done && (job.merge.is_none() || job.merge_landed())
+                });
+            ensure!(
+                landed,
+                "plan {} task {} is waiting for task {n} to land",
+                link.id,
+                link.task
+            );
+        }
+        Ok(PlanLink {
+            _lock: lock,
+            plan,
+            task_index,
+        })
+    }
+
+    fn apply_submission(job: &mut Job, submission: Submission, link: Option<&PlanLink>) {
+        job.paths = submission.paths;
+        job.decision = submission.decision;
+        job.outside_plan_reason = submission.outside_plan_reason;
+        if let Some(link) = link {
+            let task = &link.plan.tasks[link.task_index];
+            job.plan_id = Some(link.plan.id.clone());
+            job.plan_task = Some(task.n);
+            if job.paths.is_empty() {
+                job.paths.clone_from(&task.paths);
+            }
+        }
+    }
+
+    fn seat_submission(
+        &self,
+        room: &Path,
+        job: &Job,
+        capacity: usize,
+        settings: &Settings,
+        link: Option<PlanLink>,
+    ) -> Result<Job> {
+        self.save(job)?;
+        self.schedule(capacity, settings)?;
+        let job = self.read(&job.id)?;
+        if let Some(link) = link {
+            link.save(room, &job)?;
+        }
+        Ok(job)
+    }
+
     pub fn start(
         &self,
         room: &Room,
@@ -1680,6 +1772,11 @@ impl Jobs {
             .context("cannot find an executable roomia job runner")?;
         let _lock = self.lock()?;
         self.check_unread(submission.max_unread)?;
+        let link = submission
+            .plan_task
+            .as_ref()
+            .map(|link| self.plan_link(room.path(), link))
+            .transpose()?;
         let (id, log) = self.reserve_id(job_seed())?;
         let mut command = Command::new(runner);
         command
@@ -1701,23 +1798,20 @@ impl Jobs {
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
         job.plan = Some(plan);
-        job.plan_id = submission.plan_id;
-        job.paths = submission.paths;
-        job.decision = submission.decision;
-        if let Err(error) = self
-            .save(&job)
-            .and_then(|()| self.schedule(capacity, &settings))
-        {
-            // The child cannot enter its adapter while this room's jobs lock is held.
-            // Reap it before unlinking so it cannot recreate the runner lock during startup.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(self.discard_start(&job.id, error));
-        }
+        Self::apply_submission(&mut job, submission, link.as_ref());
+        let job = match self.seat_submission(room.path(), &job, capacity, &settings, link) {
+            Ok(job) => job,
+            Err(error) => {
+                // The child cannot enter its adapter while this room's jobs lock is held.
+                // Reap it before unlinking so it cannot recreate the runner lock during startup.
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(self.discard_start(&job.id, error));
+            }
+        };
         thread::spawn(move || {
             let _ = child.wait();
         });
-        let job = self.read(&job.id)?;
         Ok(
             json!({"id": job.id, "chair": job.chair, "label": job.label(), "status": job.status, "agent": job.agent, "account": job.account, "role": job.role, "model": job.model, "effort": job.effort, "estimate": job.estimate}),
         )
@@ -1788,6 +1882,11 @@ impl Jobs {
         let (id, log) = {
             let _lock = self.lock()?;
             self.check_unread(submission.max_unread)?;
+            let link = submission
+                .plan_task
+                .as_ref()
+                .map(|link| self.plan_link(room, link))
+                .transpose()?;
             let (id, log) = self.reserve_id(job_seed())?;
             #[cfg(target_os = "linux")]
             {
@@ -1797,11 +1896,8 @@ impl Jobs {
                     .map_err(|error| self.discard_start(&id, error))?;
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
-            job.plan_id = submission.plan_id;
-            job.paths = submission.paths;
-            job.decision = submission.decision;
-            self.save(&job)
-                .and_then(|()| self.schedule(capacity, &settings))
+            Self::apply_submission(&mut job, submission, link.as_ref());
+            self.seat_submission(room, &job, capacity, &settings, link)
                 .map_err(|error| self.discard_start(&id, error))?;
             (id, log)
         };
@@ -3222,6 +3318,8 @@ impl Jobs {
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
             "limit": (job.status == Status::Running).then(|| self.limit_info(job)).flatten(),
             "overrun": job.overrun, "decision": job.decision,
+            "plan_id": job.plan_id, "plan_task": job.plan_task,
+            "outside_plan_reason": job.outside_plan_reason,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         }))

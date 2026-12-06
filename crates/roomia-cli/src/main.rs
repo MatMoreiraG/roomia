@@ -188,7 +188,10 @@ enum Action {
         /// Hours the leader expects its session to go on; kept with the job.
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
-        /// One line: why delegate here rather than do it yourself; kept with the job.
+        /// Required. Use PLAN_ID:TASK or none. See roomia plan dispatch for ready tasks.
+        #[arg(long, value_name = "PLAN_ID:TASK|none")]
+        plan: Option<String>,
+        /// Explain the delegation or model. With --plan none, give one line explaining why the job is outside a plan.
         #[arg(long)]
         reason: Option<String>,
     },
@@ -890,6 +893,9 @@ fn run(
                     "{} ({}/{} chairs busy)",
                     view.project, view.chairs.busy, view.chairs.total
                 );
+                for (id, reason) in view.outside_plan_reasons {
+                    println!("Job {id} is outside a plan. {reason}");
+                }
             }
         }
         Action::Rooms {
@@ -1090,7 +1096,9 @@ fn run(
                         no_login,
                         room.as_ref().map(|room| (room, label.as_deref())),
                     )?;
-                    println!("done. Use it with: roomia call {name} \"task\"");
+                    println!(
+                        "done. Use it with: roomia call {name} \"task\" --plan none --reason \"Standalone task\""
+                    );
                 }
                 AccountAction::List { json } => account::list(json)?,
                 AccountAction::Login { name } => account::login(&name)?,
@@ -1274,9 +1282,11 @@ fn run(
             background,
             continuation,
             session_hours,
+            plan,
             reason,
         } => {
             can_delegate()?;
+            let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
             let room = Room::open(room_path)?;
             let permissions = agent_roles(&room)?;
             if let Some(notice) = permissions["trust_notice"].as_str() {
@@ -1318,16 +1328,12 @@ fn run(
                     timeout,
                     background: background.then_some(true),
                     continuation,
+                    plan: Some(plan),
+                    decision,
                     ..Default::default()
                 },
                 |_| Ok(None),
             )?;
-            if let Some(decision) = decision
-                && let Some(id) = result["id"].as_str()
-                && let Err(error) = Jobs::new(&room).record_decision(id, decision)
-            {
-                eprintln!("Warning: could not keep the reason with {id}: {error}");
-            }
             if let Some(text) = result["text"].as_str() {
                 if let Some(role) = result["role"].as_str() {
                     eprintln!("Role: {role}");

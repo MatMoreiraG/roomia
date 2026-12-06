@@ -570,22 +570,39 @@ fn tools(room: &Room) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": properties, "required": required}
         })
     };
+    let plan = json!({
+        "description": "Plan and task number from plan, or none with a one-line reason.",
+        "oneOf": [
+            {"type": "object", "properties": {
+                "id": {"type": "string", "minLength": 1},
+                "task": {"type": "integer", "minimum": 1}
+            }, "required": ["id", "task"], "additionalProperties": false},
+            {"type": "string", "enum": ["none"]}
+        ]
+    });
+    let call_reason = json!({"type": "string", "description": "With plan none, give one line explaining why the job is outside a plan. For a linked call, explain the delegation or model choice when needed. Kept with the job."});
+    let mut call = tool(
+        "call_agent",
+        "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
+        json!({"agent": call_agent, "task": string, "plan": plan, "role": string, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}}),
+        &["task", "plan"],
+    );
+    call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
+    call["inputSchema"]["then"] = json!({
+        "required": ["reason"],
+        "properties": {"reason": {"pattern": r"^[^\r\n]*\S[^\r\n]*$"}}
+    });
     vec![
         tool(
             "room_status",
-            "Read room state. Use compact for active jobs, unread finishes, the merge queue, quotas, and paths to the board and minutes.",
+            "Read room state. Use compact for active jobs, unread finishes, outside-plan reasons, the merge queue, quotas, and paths to the board and minutes.",
             json!({"n": {"type": "integer", "minimum": 0, "default": DEFAULT_MINUTES}, "compact": {"type": "boolean", "default": false}}),
             &[],
         ),
-        tool(
-            "call_agent",
-            "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Use gemini_handoff if the user prefers to run Gemini themselves.",
-            json!({"agent": call_agent, "task": string, "role": string, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": reason, "paths": {"type": "array", "items": string}}),
-            &["task"],
-        ),
+        call,
         tool(
             "agent_manual",
-            "Read the agent manual index or one agent's card.",
+            "Read the agent manual index or a card. Use agent leader for the leader's dispatch rules.",
             json!({"agent": string}),
             &[],
         ),
@@ -658,7 +675,7 @@ fn tools(room: &Room) -> Vec<Value> {
         ),
         tool(
             "plan",
-            "Propose a split of a goal over files or folders into tasks that touch different paths, with an agent and estimate each (no model call, nothing dispatched; advisory, so ask again or call agents by hand). With id instead, show where that plan's tasks stand.",
+            "Propose a split of a goal over files or folders into tasks that touch different paths, with an agent and estimate each (no model call, nothing dispatched; advisory, so ask again or link a direct call to a task). With id instead, show where that plan's tasks stand.",
             json!({"goal": string, "paths": {"type": "array", "items": string, "minItems": 1, "maxItems": roomia_core::plan::MAX_PATHS}, "tier": tier, "kind": kind, "max_tasks": {"type": "integer", "minimum": 1, "maximum": roomia_core::plan::MAX_TASKS, "description": "Default: the room's chairs."}, "id": string}),
             &[],
         ),
@@ -783,6 +800,7 @@ fn call_tool(
         }
         "call_agent" => {
             can_delegate()?;
+            let plan = calls::PlanMembership::from_mcp(&args["plan"], args["reason"].as_str())?;
             let model = args
                 .get("model")
                 .map(|_| string("model").map(str::to_owned))
@@ -915,7 +933,7 @@ fn call_tool(
                     mcp: true,
                     decision,
                     continuation,
-                    plan_id: None,
+                    plan: Some(plan),
                     paths,
                 },
                 |question| Ok(connection.ask(question, write)),

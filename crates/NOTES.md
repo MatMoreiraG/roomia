@@ -30,8 +30,8 @@ Run from the repo root. Set `CARGO_TARGET_DIR=crates/roomia-core/target` to keep
 cargo run -- init
 cargo run -- quota
 cargo run -- route "Review the architecture" --tier senior
-cargo run -- call auto "Format the board"
-cargo run -- call codex "Review the board" --model MODEL --timeout 600
+cargo run -- call auto "Format the board" --plan none --reason "Board housekeeping"
+cargo run -- call codex "Review the board" --model MODEL --timeout 600 --plan none --reason "Standalone review"
 cargo run -- open codex
 ```
 
@@ -207,7 +207,7 @@ Each instance starts with its adapter's defaults. It has its own model, effort, 
 tiers, icon, session lock and session history. Extra arguments follow workspace trust. Called instances
 cannot delegate. Job records and cost entries include the instance name and, for named instances, the
 account name. Continue a job with the same instance or use
-`roomia call auto "follow-up" --continue JOB` to select it.
+`roomia call auto "follow-up" --continue JOB --plan none --reason "Standalone follow-up"` to select it.
 
 Without `config_dir`, an instance shares the adapter's default login. An isolated instance uses an
 existing directory. Paths may be absolute, relative to the room, or start with `~/`. Roomia resolves
@@ -368,7 +368,7 @@ set the external diff helper to `/bin/false`. [Claude Code permissions](https://
 `delegate` controls Roomia delegation, with additional native subagent controls where supported.
 `room_writes` covers the board, minutes and backlog. Roomia itself still records jobs.
 
-Use `roomia call AGENT TASK --read-only` or pass `read_only: true` to MCP `call_agent` to
+Use `roomia call AGENT TASK --read-only --plan none --reason "Standalone review"` or pass `read_only: true` to MCP `call_agent` to
 review with the selected role's shell permissions. Calls with `kind: "review"` also use this
 mode. The Linux sandbox mounts the workspace and room read-only, including deliverables and
 Git metadata, and the call runs in the current checkout. If the sandbox is unavailable, the
@@ -462,9 +462,13 @@ The prompt is the goal, the task's paths, the paths other tasks of its stage hol
 report rather than edit outside its part. The plan is saved as `<room>/plans/ID.json` (with the
 prompts); MCP replies with the text, the file and the tasks without prompts.
 
-The plan is advisory: nothing else reads it, so the leader can propose again or call agents by
-hand with a prompt from the file. Only an empty goal or no usable path is an error; no eligible
-agent leaves the task on `auto`. `roomia plan dispatch ID [--task N] [--agent N=AGENT]` and MCP
+A proposal leaves tasks on `auto` when no agent is eligible. The leader can propose again or
+dispatch a task directly by passing `--plan ID:TASK` to `roomia call` or
+`"plan": {"id": "ID", "task": N}` to MCP `call_agent`. Direct calls update the saved plan and
+write its ID to the job record and vault job note. A task can start once its prerequisites have
+landed and it has no associated job. For work outside a plan, pass `--plan none` or
+`"plan": "none"` with a one-line reason. Room status lists those reasons by job ID under
+`outside_plan_reasons`. `roomia plan dispatch ID [--task N] [--agent N=AGENT]` and MCP
 `plan_dispatch {id, tasks?, agents?}` start each ready task (not started, every earlier overlapping
 task landed) as an ordinary background call with `worktree = true`, so it runs in its own checkout
 and lands through the merge queue; quota, role, trust and `[leader] max_unread` apply per call. A
@@ -633,7 +637,7 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
   errors use an `owed:` footer. `roomia jobs` shows the same line, including a field with `--json`.
 - `route {task, tier?, kind?, session_hours?, reason?}` returns the pick, reason and ranking.
 - `plan {goal, paths, ...}` proposes a split of a goal into tasks, `plan {id}` reads its state and `plan_dispatch {id, tasks?, agents?}` starts the ready tasks ([Goal plans](#goal-plans)).
-- `call_agent {task, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?, session_hours?, reason?}` returns a chair, job ID, session ID and usage, or a background job's chair, ID and state. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
+- `call_agent {task, plan, agent?, tier?, role?, model?, effort?, timeout?, estimate?, background?, continue?, session_hours?, reason?}` returns a chair, job ID, session ID and usage, or a background job's chair, ID and state. `estimate` is in minutes. Omit agent or use `"auto"` for routing. Named calls refuse either window at 95% exact or a range starting at 95%.
 - `[leader]` in `room.toml` sets two rules for `call_agent`. With `require_model_reason = true` (the default), add a `reason` of one or two lines to choose a model other than the selected agent's `model` in `routing.toml`. If the agent has no configured model, the call gives a hint to set one. `max_unread = 0` (the default) blocks new calls while any finished job in compact `room_status` is unread. A higher value allows that many unread jobs, including failures. The limit counts all qualifying finishes, even past the 10 shown in compact status. Read the results with `job_result`, `job_wait` or the CLI result commands, or clear them with `job_dismiss`.
 - `cost {since?, by?}` shows recorded usage and roles by job or agent.
 - `backlog_approve {file}` presents the selected queued files and verify commands for human approval. Use `"all"` to select the current queue.
@@ -761,7 +765,7 @@ rejoins the queue.
 
 To cap an agent over all rooms, add a `[chairs]` table to `~/.config/roomia/config.toml`, such as `codex = 3` and `local = 1`. The number is the most jobs of that agent running at once, summed over every room. Each room finds occupied seats in the room registry (`$XDG_STATE_HOME/roomia/rooms/`) and checks the live process and current job record for each seat. Both initial seating and a fallback that claims a capped agent hold the user-wide lock `rooms/.chairs.lock` through publication. A job waits queued while the cap is full. A cancelled background call keeps its room and global seat until the runner has reaped the adapter and recorded completion or the runner is detected dead. Zero and non-integer caps are ignored.
 
-On Linux, use `roomia call codex "Review the board" --background` or pass `background: true` to MCP
+On Linux, use `roomia call codex "Review the board" --background --plan none --reason "Standalone review"` or pass `background: true` to MCP
 `call_agent`. The runner survives MCP server exit and the reply gives the chair when seated or
 `"chair": null` while queued. Cancel a standing job by ID to remove it from the queue. If cancellation
 wins before a seated runner loads its plan, the runner releases the chair as soon as it reads the

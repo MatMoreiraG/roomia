@@ -65,6 +65,9 @@ pub struct RoomView {
     pub chairs: Chairs,
     pub profile: Option<Result<ProfileView, String>>,
     pub jobs: Vec<JobView>,
+    /// Reasons on visible or unread jobs that were explicitly called outside a plan.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub outside_plan_reasons: BTreeMap<String, String>,
     /// The most recently finished job of each chair number (by finish time), for readers that
     /// keep a result in its chair until another job takes it. Not part of the JSON output.
     #[serde(skip)]
@@ -299,6 +302,12 @@ impl RoomView {
         };
         let busy = jobs.iter().filter(|job| job.has_seat()).count();
         let project = project_name(&workspace);
+        let outside_plan_reasons = jobs
+            .iter()
+            .chain(&unread)
+            .filter_map(|job| job.outside_plan_reason())
+            .map(|(id, reason)| (id.to_owned(), reason.to_owned()))
+            .collect();
         Ok(Self {
             room: path.to_owned(),
             workspace,
@@ -308,6 +317,7 @@ impl RoomView {
             sessions,
             chairs: Chairs { total: seats, busy },
             profile,
+            outside_plan_reasons,
             jobs: jobs
                 .into_iter()
                 .map(|job| records.view_job(room, job, &names, options))

@@ -161,6 +161,14 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
         self.stdout(".", &["trust"])?;
         let mut args = vec!["call", "vault-chair", draft, "--effort", "high"];
+        if !options.contains(&"--plan") {
+            args.extend_from_slice(&[
+                "--plan",
+                "none",
+                "--reason",
+                "Standalone vault fixture work.",
+            ]);
+        }
         args.extend_from_slice(options);
         let stdout = self.stdout(".", &args)?;
         assert!(stdout.contains("First reply line."), "{stdout}");
@@ -268,7 +276,23 @@ fn vault_notes_lists_ranked_notes_with_their_flags() -> Result<()> {
 fn a_filled_job_draft_is_filed_at_landing_in_one_account_commit() -> Result<()> {
     let project = Project::new()?;
     project.stdout(".", &["init"])?;
-    let job = project.start_agent("filled-draft", &[])?;
+    project.stdout(".", &["plan", "propose", "Update alpha", "src/lib.rs"])?;
+    let room = Room::open(project.path().join(".roomia"))?;
+    let plans = roomia_core::view::saved_plans(&room)?;
+    assert_eq!(plans.len(), 1);
+    let plan = &plans[0].id;
+    let reference = format!("{plan}:1");
+    let job = project.start_agent("filled-draft", &["--plan", &reference])?;
+    assert_eq!(job["plan_id"], plan.as_str());
+    assert_eq!(job["plan_task"], 1);
+    let job_note = Note::parse(&project.job_log(&job)?);
+    assert_eq!(
+        job_note
+            .frontmatter
+            .as_ref()
+            .and_then(|front| front.text("plan")),
+        Some(plan.as_str())
+    );
     assert_eq!(job["status"], "done");
     let id = job["id"].as_str().context("missing job id")?;
     let account = job["account"].as_str().context("missing account")?;

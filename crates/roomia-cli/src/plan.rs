@@ -1,7 +1,6 @@
 //! `roomia plan` and MCP `plan` / `plan_dispatch`: propose a split of a goal over files and
 //! folders (`roomia_core::plan`), then dispatch the approved tasks as background jobs in their
-//! own checkouts, which land through the merge queue. Nothing here gates `call`: a plan that
-//! fails or is ignored leaves ordinary dispatching as it was.
+//! own checkouts, which land through the merge queue.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +10,7 @@ use roomia_core::{
     call_policy::RoomPolicy,
     jobs::{Jobs, statusline_jobs},
     names::Names,
-    plan::{self, Inputs, MAX_TASKS, Plan, Ranked, State},
+    plan::{self, Inputs, MAX_TASKS, Plan, Ranked, State, TaskRef},
     room::Room,
     route::{Settings, Tier},
 };
@@ -178,8 +177,7 @@ pub fn dispatch(
     request: Dispatch,
     ask: impl Fn(&str) -> Result<Option<bool>>,
 ) -> Result<Value> {
-    let _lock = Plan::lock(room.path())?;
-    let mut plan = Plan::load(room.path(), id)?;
+    let plan = Plan::load(room.path(), id)?;
     let count = plan.tasks.len();
     let selected: Option<BTreeSet<usize>> = request.tasks.map(|tasks| tasks.into_iter().collect());
     for n in selected.iter().flatten().chain(request.agents.keys()) {
@@ -193,7 +191,8 @@ pub fn dispatch(
     let tier = plan.tier.as_deref().map(str::parse::<Tier>).transpose()?;
     let mut started = Vec::new();
     let mut refused = Vec::new();
-    for (task, state) in plan.tasks.iter_mut().zip(&states) {
+    let mut dispatch_errors = Vec::new();
+    for (task, state) in plan.tasks.iter().zip(&states) {
         if *state != State::Proposed || selected.as_ref().is_some_and(|set| !set.contains(&task.n))
         {
             continue;
@@ -213,8 +212,10 @@ pub fn dispatch(
                 worktree: Some(true),
                 tier,
                 kind: plan.kind.clone(),
-                plan_id: Some(plan.id.clone()),
-                paths: task.paths.clone(),
+                plan: Some(calls::PlanMembership::Task(TaskRef {
+                    id: plan.id.clone(),
+                    task: task.n,
+                })),
                 mcp: request.mcp,
                 ..Default::default()
             },
@@ -222,12 +223,7 @@ pub fn dispatch(
         );
         match result {
             Ok(result) => {
-                let job = result["id"].as_str().map(str::to_owned);
-                let used = result["agent"].as_str().map(str::to_owned);
-                task.dispatched_agent = used.filter(|used| Some(used) != task.agent.as_ref());
-                task.error = None;
-                task.job = job.clone();
-                let mut line = json!({"n": task.n, "job": job, "agent": result["agent"], "chair": result["chair"]});
+                let mut line = json!({"n": task.n, "job": result["id"], "agent": result["agent"], "chair": result["chair"]});
                 if let Some(warning) = result["warning"].as_str() {
                     line["warning"] = warning.into();
                 }
@@ -235,18 +231,38 @@ pub fn dispatch(
             }
             Err(error) => {
                 let error: String = format!("{error:#}").chars().take(600).collect();
-                task.error = Some(error.clone());
+                dispatch_errors.push((task.n, error.clone()));
                 refused.push(json!({"n": task.n, "agent": agent, "error": error}));
             }
         }
     }
-    plan.save(room.path())?;
+    let plan = if refused.is_empty() {
+        Plan::load(room.path(), id)?
+    } else {
+        let _lock = Plan::lock(room.path())?;
+        let mut plan = Plan::load(room.path(), id)?;
+        let mut changed = false;
+        for (n, error) in &dispatch_errors {
+            if let Some(task) = plan
+                .tasks
+                .iter_mut()
+                .find(|task| task.n == *n && task.job.is_none())
+            {
+                task.error = Some(error.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            plan.save(room.path())?;
+        }
+        plan
+    };
     let mut reply = status(room, &plan)?;
     reply["started"] = started.into();
     if !refused.is_empty() {
         reply["refused"] = refused.into();
         reply["hint"] = "Refused tasks stay ready: fix the cause and dispatch again, name another \
-            agent for them, or call an agent by hand with the task's prompt from the plan file."
+            agent for them, or link a direct call to the plan task."
             .into();
     }
     Ok(reply)
