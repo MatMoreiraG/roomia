@@ -61,6 +61,7 @@ pub fn watch_paths(room: &Room) -> WatchSet {
                 "names.json",
                 "settings.json",
                 "config.toml",
+                "budgets.toml",
                 "budgets",
             ]
             .into_iter()

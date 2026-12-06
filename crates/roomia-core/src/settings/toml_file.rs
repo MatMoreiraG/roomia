@@ -62,6 +62,11 @@ impl TomlFile {
         self.read.as_deref().unwrap_or_default()
     }
 
+    /// Whether the file on disk differs from what was read.
+    pub fn changed_on_disk(&self) -> Result<bool> {
+        Ok(read_disk(&self.path)? != self.read)
+    }
+
     /// The value the file gives a dotted key (`layout.sidebar_open`), `None` when it is not set.
     pub fn get(&self, key: &str) -> Option<&Item> {
         let mut item = self.document.as_item();
@@ -84,6 +89,17 @@ impl TomlFile {
         self.save(document, check)
     }
 
+    /// Applies `apply` to a copy of the document and saves, when `check` accepts the new text.
+    pub fn edit(
+        &mut self,
+        apply: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+        check: impl Fn(&str) -> Result<(), String>,
+    ) -> Result<(), SaveError> {
+        let mut document = self.document.clone();
+        apply(&mut document).map_err(SaveError::Invalid)?;
+        self.save(document, check)
+    }
+
     /// Removes a dotted key so the reader's default applies, and saves, when `check` accepts
     /// the new text.
     pub fn unset(
@@ -99,6 +115,10 @@ impl TomlFile {
         self.save(document, check)
     }
 
+    pub(crate) fn set_initial_document(&mut self, document: DocumentMut) {
+        self.document = document;
+    }
+
     fn save(
         &mut self,
         document: DocumentMut,
@@ -106,16 +126,7 @@ impl TomlFile {
     ) -> Result<(), SaveError> {
         let text = document.to_string();
         check(&text).map_err(SaveError::Invalid)?;
-        let disk = match fs::read_to_string(&self.path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(SaveError::Io(format!(
-                    "reading {}: {error}",
-                    self.path.display()
-                )));
-            }
-        };
+        let disk = read_disk(&self.path).map_err(|error| SaveError::Io(format!("{error:#}")))?;
         if disk != self.read {
             return Err(SaveError::ChangedOnDisk);
         }
@@ -127,6 +138,14 @@ impl TomlFile {
         self.document = document;
         self.read = Some(text);
         Ok(())
+    }
+}
+
+fn read_disk(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
 }
 

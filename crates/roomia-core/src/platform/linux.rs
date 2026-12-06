@@ -322,12 +322,14 @@ fn sandbox_command(
                 "provider state overlaps Roomia configuration: {}",
                 root.display()
             );
-            match root.join("budgets").canonicalize() {
-                Ok(path) => {
-                    budgets.insert(path);
+            for name in ["budgets.toml", "budgets"] {
+                match root.join(name).canonicalize() {
+                    Ok(path) => {
+                        budgets.insert(path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
             }
             config.insert(root);
         }
