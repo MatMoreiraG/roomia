@@ -56,9 +56,15 @@ pub fn watch_paths(room: &Room) -> WatchSet {
     }
     if let Some(config) = quota::config_root() {
         paths.files.extend(
-            ["accounts.json", "names.json", "config.toml", "budgets"]
-                .into_iter()
-                .map(|name| config.join(name)),
+            [
+                "accounts.json",
+                "names.json",
+                "settings.json",
+                "config.toml",
+                "budgets",
+            ]
+            .into_iter()
+            .map(|name| config.join(name)),
         );
         paths.dirs.push(config.join("profiles"));
     }
