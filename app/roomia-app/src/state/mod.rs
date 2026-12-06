@@ -8,6 +8,8 @@ pub mod job_read;
 pub mod jobs;
 pub mod leader;
 pub mod leader_status;
+pub mod memory;
+pub mod memory_read;
 pub mod merge;
 pub mod plans;
 pub mod quota_refresh;
