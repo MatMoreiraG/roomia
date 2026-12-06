@@ -19,9 +19,9 @@ fn request(id: u32, method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
 }
 
-const OUTSIDE_REASON: &str = "Standalone fixture work.";
+const OUTSIDE_REASON: &str = "standalone: fixture work.";
 
-const OUTSIDE_CALL: [&str; 3] = ["call", "--plan=none", "--reason=Standalone fixture work."];
+const OUTSIDE_CALL: [&str; 3] = ["call", "--plan=none", "--reason=standalone: fixture work."];
 
 fn tool(id: u32, name: &str, arguments: Value) -> Value {
     request(id, "tools/call", json!({"name":name,"arguments":arguments}))
@@ -1008,7 +1008,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":%s,"cached_input_tokens
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "Compact old job",
             "--continue",
@@ -1274,7 +1274,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
                 4,
                 "call_agent",
                 json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
-                       "session_hours": 3, "reason": "This standalone formatting comparison needs the paid model."}),
+                       "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model."}),
             ),
         ],
         false,
@@ -1304,7 +1304,7 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     let decision = &data(&status[0])["decision"];
     assert_eq!(
         decision["reason"],
-        "This standalone formatting comparison needs the paid model."
+        "standalone: This formatting comparison needs the paid model."
     );
     assert_eq!(decision["session_hours"], 3.0);
     assert!(decision["at"].is_string() && decision["windows"].is_array());
@@ -1367,7 +1367,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
                 2,
                 "call_agent",
                 json!({"plan":"none","agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit",
-                       "reason":"Exercise the same explicit model on both attempts."}),
+                       "reason":"standalone: Exercise the same explicit model on both attempts."}),
             ),
         ],
         false,
@@ -1417,7 +1417,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     let turn = cli(&[
         "call",
         "--plan=none",
-        "--reason=Standalone fixture work.",
+        "--reason=standalone: fixture work.",
         "auto",
         "Design a cache",
     ])?;
@@ -1431,7 +1431,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "Format files",
             "--model",
@@ -1450,7 +1450,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "Format files"
         ])?
@@ -1785,7 +1785,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let output = cli(&[
         "call",
         "--plan=none",
-        "--reason=Standalone fixture work.",
+        "--reason=standalone: fixture work.",
         "codex",
         "timeout-me",
         "--timeout",
@@ -1827,7 +1827,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "after timeout"
         ])?
@@ -1839,7 +1839,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "resume timeout",
             "--continue",
@@ -1856,7 +1856,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "second after timeout",
             "--continue"
@@ -1869,7 +1869,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let output = cli(&[
         "call",
         "--plan=none",
-        "--reason=Standalone fixture work.",
+        "--reason=standalone: fixture work.",
         "codex",
         "cancel-me",
         "--background",
@@ -1895,7 +1895,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let output = cli(&[
         "call",
         "--plan=none",
-        "--reason=Standalone fixture work.",
+        "--reason=standalone: fixture work.",
         "codex",
         "queue-me",
         "--background",
@@ -1954,7 +1954,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "after cancellation",
             "--continue"
@@ -1970,7 +1970,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         cli(&[
             "call",
             "--plan=none",
-            "--reason=Standalone fixture work.",
+            "--reason=standalone: fixture work.",
             "codex",
             "ordinary call"
         ])?
@@ -4745,7 +4745,7 @@ fi
             &[
                 "call",
                 "--plan=none",
-                "--reason=Standalone fixture work.",
+                "--reason=standalone: fixture work.",
                 instance,
                 "say ok",
             ][..],
@@ -7518,16 +7518,40 @@ fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> 
     )?);
     let plan = proposal["id"].as_str().context("missing plan id")?;
     let call = |args| invoke("call_agent", args);
-    for args in [
-        json!({"agent":"chair-a","task":"hold-agent"}),
-        json!({"agent":"chair-a","task":"hold-agent","plan":"none"}),
-        json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"one\ntwo"}),
+    for (args, outside) in [
+        (json!({"agent":"chair-a","task":"hold-agent"}), false),
+        (
+            json!({"agent":"chair-a","task":"hold-agent","plan":"none"}),
+            true,
+        ),
+        (
+            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"one\ntwo"}),
+            true,
+        ),
+        (
+            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"Refactor the parser"}),
+            true,
+        ),
+        (
+            json!({"agent":"chair-a","task":"hold-agent","plan":"none","reason":"standalone:"}),
+            true,
+        ),
     ] {
         let reply = call(args)?;
         assert_eq!(reply["result"]["isError"], true);
         let message = content(&reply);
         for hint in ["PLAN_ID", "none", "reason", "plan_dispatch"] {
             assert!(message.contains(hint), "{message}");
+        }
+        if outside {
+            for hint in [
+                "standalone:",
+                "follow-up:",
+                "outside this goal:",
+                "linked calls",
+            ] {
+                assert!(message.contains(hint), "{message}");
+            }
         }
     }
 
@@ -7554,7 +7578,7 @@ fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> 
     let jobs = roomia_core::jobs::Jobs::new(room);
     assert!(jobs.overview()?.is_empty());
 
-    let reason = "Triage a separate report while the plan is open.";
+    let reason = "outside this goal: Triage a separate report while the plan is open.";
     let outside = data(&call(json!({
         "agent":"chair-b","task":"triage","plan":"none","reason":reason
     }))?);

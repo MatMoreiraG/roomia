@@ -17,6 +17,27 @@ pub const DEFAULT_PROGRESS_CHARS: usize = 400;
 /// Writing jobs run in their own Git checkout unless the room turns it off (issue 72).
 pub const DEFAULT_WORKTREES: bool = true;
 
+/// The only prefixes a plan-none call may use to say why it is outside a plan.
+pub const OUTSIDE_PLAN_PREFIXES: [&str; 3] = ["standalone:", "follow-up:", "outside this goal:"];
+
+/// Check a plan-none reason: a known prefix (case-insensitive) followed by text. Batches of jobs
+/// that share a goal belong in a plan, not in several outside calls with job-description reasons.
+pub fn validate_outside_plan_reason(reason: &str) -> Result<&str> {
+    let reason = reason.trim();
+    let prefix = OUTSIDE_PLAN_PREFIXES.iter().find(|prefix| {
+        reason
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    });
+    ensure!(
+        prefix.is_some_and(|prefix| !reason[prefix.len()..].trim().is_empty()),
+        "An outside-plan reason must start with `standalone: <why>`, `follow-up: <job id>` or \
+         `outside this goal: <goal name>` and say something after the prefix. Several jobs \
+         sharing one goal belong in `plan` with linked calls."
+    );
+    Ok(reason)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Notes {
@@ -596,6 +617,37 @@ pub(crate) fn sandbox_settings(root: &mut toml::Table) -> Result<(SandboxHome, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_plan_reasons_need_a_known_prefix_and_text() -> Result<()> {
+        for reason in [
+            "standalone: refactor the parser",
+            "Follow-up: job 123",
+            "OUTSIDE THIS GOAL: launch checklist",
+        ] {
+            assert_eq!(validate_outside_plan_reason(reason)?, reason);
+        }
+        for reason in [
+            "refactor the parser",
+            "standalone:",
+            "follow-up:   ",
+            "outside this goal:",
+            "standalone",
+            "",
+        ] {
+            let message = format!("{:#}", validate_outside_plan_reason(reason).unwrap_err());
+            for hint in [
+                "standalone:",
+                "follow-up:",
+                "outside this goal:",
+                "`plan`",
+                "linked calls",
+            ] {
+                assert!(message.contains(hint), "{message}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn parses_notes_and_sandbox_settings_as_toml() -> Result<()> {

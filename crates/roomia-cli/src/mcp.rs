@@ -582,7 +582,7 @@ fn tools(room: &Room) -> Vec<Value> {
         })
     };
     let plan = json!({
-        "description": "Plan and task number from plan, or none with a one-line reason.",
+        "description": "Plan and task number from plan, or none with a reason that starts with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`.",
         "oneOf": [
             {"type": "object", "properties": {
                 "id": {"type": "string", "minLength": 1},
@@ -591,7 +591,7 @@ fn tools(room: &Room) -> Vec<Value> {
             {"type": "string", "enum": ["none"]}
         ]
     });
-    let call_reason = json!({"type": "string", "description": "With plan none, give one line explaining why the job is outside a plan. For a linked call, explain the delegation or model choice when needed. Kept with the job."});
+    let call_reason = json!({"type": "string", "description": "With plan none, start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Several jobs sharing one goal belong in `plan` with linked calls. For a linked call, explain the delegation or model choice when needed. Kept with the job."});
     let mut call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",

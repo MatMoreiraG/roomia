@@ -209,8 +209,8 @@ pub enum PlanMembership {
 }
 
 impl PlanMembership {
-    const MCP_HELP: &str = r#"Set plan to {"id":"PLAN_ID","task":1}, or "none" with a one-line reason. Use plan_dispatch to start ready tasks from a plan."#;
-    const CLI_HELP: &str = "Pass --plan PLAN_ID:TASK, or --plan none with a one-line --reason. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
+    const MCP_HELP: &str = r#"Set plan to {"id":"PLAN_ID","task":1}, or "none" with a reason starting `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Use plan_dispatch to start ready tasks from a plan."#;
+    const CLI_HELP: &str = "Pass --plan PLAN_ID:TASK, or --plan none with a --reason starting `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Use plan_dispatch (roomia plan dispatch) to start ready tasks from a plan.";
 
     pub fn from_mcp(plan: &Value, reason: Option<&str>) -> Result<Self> {
         if plan.as_str() == Some("none") {
@@ -241,10 +241,9 @@ impl PlanMembership {
         let reason = reason
             .filter(|reason| !reason.contains(['\r', '\n']))
             .map(str::trim)
-            .filter(|reason| !reason.is_empty())
-            .with_context(|| {
-                format!("An outside-plan call needs one line explaining why. {help}")
-            })?;
+            .unwrap_or_default();
+        let reason = roomia_core::call_policy::validate_outside_plan_reason(reason)
+            .with_context(|| format!("An outside-plan call needs one line. {help}"))?;
         Ok(Self::Outside(reason.to_owned()))
     }
 }
