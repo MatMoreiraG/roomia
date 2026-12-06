@@ -2,9 +2,10 @@
 //!
 //! A room made from a profile keeps the rendered settings in room.toml and routing.toml, which
 //! stay the files every reader uses. [`compare`] renders the profile again and compares setting
-//! by setting, leaving out only `profile` (the room's link to its profile). `workspace.path`
-//! (and the legacy top-level `workspace`) are compared by their resolved paths so an older room
-//! whose absolute path matches the project directory shows no `(custom)`. A difference in a
+//! by setting, leaving out what the room owns: `profile` (the room's link to its profile),
+//! `[tests]`, `[limits]`, the workspace path (also the legacy top-level `workspace`),
+//! `[posture] leader`, an agent's `config_dir` and `limits`, and a linked account's `adapter` and
+//! `label`. [`reset`] and [`apply`] leave those as they are. A difference in a
 //! setting the profile marks 'leader may change' keeps the room on its profile; any other makes
 //! it 'profile X (custom)'. [`record`] keeps those differences, and only those, in the room's
 //! [`FILE`], which names the profile it differs from; it is removed once the room matches again.
@@ -20,9 +21,9 @@
 //! "Save as profile".
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -125,9 +126,37 @@ impl Difference {
     }
 }
 
-/// Settings the comparison leaves out: only the profile link itself (`profile` or `[profile]`).
-fn owned_by_room(path: &[String]) -> bool {
-    matches!(path.first().map(String::as_str), Some("profile"))
+/// Settings the comparison leaves out because the room owns them: the profile link (`profile`
+/// or `[profile]`), `[tests]`, `[limits]` (room quota overrides), the workspace path,
+/// `[posture] leader`, an agent's `config_dir` and legacy `limits`, and the `adapter` and `label`
+/// of an agent table that has a `config_dir` (a linked account, written by `roomia account
+/// link`). `linked` names those agents. A reset or apply never rewrites these.
+fn owned_by_room(path: &[String], linked: &BTreeSet<String>) -> bool {
+    let keys: Vec<&str> = path.iter().map(String::as_str).collect();
+    match keys.as_slice() {
+        ["profile", ..]
+        | ["tests", ..]
+        | ["limits", ..]
+        | ["workspace", "path"]
+        | ["posture", "leader"]
+        | ["routing", _, "config_dir"]
+        | ["routing", _, "limits", ..] => true,
+        ["routing", agent, "adapter" | "label"] => linked.contains(*agent),
+        _ => false,
+    }
+}
+
+/// The agents whose table in `settings` has a `config_dir`.
+fn linked_agents(settings: &BTreeMap<Vec<String>, toml::Value>) -> BTreeSet<String> {
+    settings
+        .keys()
+        .filter_map(|path| match path.as_slice() {
+            [routing, agent, key] if routing == "routing" && key == "config_dir" => {
+                Some(agent.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn flatten(
@@ -168,16 +197,7 @@ fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Val
         &mut vec!["routing".to_owned()],
         &mut out,
     );
-    out.retain(|path, _| !owned_by_room(path));
     Ok(out)
-}
-
-fn resolved_workspace(room: &Path, value: Option<&str>, fallback: &Path) -> PathBuf {
-    let path = match value {
-        Some(raw) => crate::room::resolve_workspace(room, Path::new(raw)),
-        None => fallback.to_path_buf(),
-    };
-    fs::canonicalize(&path).unwrap_or(path)
 }
 
 /// Compares the room files at `room` with `profile`. `account` looks up the accounts the profile
@@ -193,6 +213,10 @@ pub fn compare(
         &read_file(room, RoomFile::Room)?,
         &read_file(room, RoomFile::Routing)?,
     )?;
+    let mut linked = linked_agents(&expected);
+    linked.extend(linked_agents(&actual));
+    expected.retain(|path, _| !owned_by_room(path, &linked));
+    actual.retain(|path, _| !owned_by_room(path, &linked));
     let mut difference = Difference {
         profile: profile.name.clone(),
         custom: Vec::new(),
@@ -205,33 +229,6 @@ pub fn compare(
             difference.custom.push(setting);
         }
     };
-
-    // Compare `workspace.path` by resolved path so an absolute path equal to the project matches
-    // the profile's default `"."`.
-    let ws_key = workspace_key();
-    let expected_ws = expected.remove(&ws_key);
-    let actual_ws = actual.remove(&ws_key);
-    if expected_ws.is_some() || actual_ws.is_some() {
-        let room_canon = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
-        let base = crate::room::workspace_base(&room_canon);
-        let expected_str = expected_ws.as_ref().and_then(toml::Value::as_str);
-        let actual_str = actual_ws.as_ref().and_then(toml::Value::as_str);
-        let same = if (expected_ws.is_none() || expected_str.is_some())
-            && (actual_ws.is_none() || actual_str.is_some())
-        {
-            resolved_workspace(&room_canon, expected_str, &base)
-                == resolved_workspace(&room_canon, actual_str, &room_canon)
-        } else {
-            expected_ws == actual_ws
-        };
-        if !same {
-            add(Setting {
-                path: ws_key,
-                profile: Some(expected_ws.unwrap_or_else(|| toml::Value::String(".".into()))),
-                room: actual_ws,
-            });
-        }
-    }
 
     for (path, value) in actual {
         let profile = expected.remove(&path);
@@ -709,35 +706,69 @@ mod tests {
         Ok(())
     }
 
+    /// Room-owned settings (tests, room quota overrides, the workspace path, the leader posture,
+    /// a linked account) never make a room custom, and reset or apply keep them.
     #[test]
-    fn tests_limits_posture_and_workspace_elsewhere_make_a_room_custom() -> Result<()> {
+    fn room_owned_settings_are_not_custom_and_reset_keeps_them() -> Result<()> {
         let (dir, profile) = room(PROFILE)?;
+        let elsewhere = tempfile::tempdir()?;
         let path = dir.path().join("room.toml");
         let text = fs::read_to_string(&path)?;
         fs::write(
             &path,
             format!(
                 "{text}\n[tests]\ncommand = \"cargo test\"\n[limits.claude]\nweekly_cap = 50\n\
-                 [posture]\nleader = \"claude2\"\n"
+                 five_hour_cap = 60\n[posture]\nleader = \"claude2\"\n"
             ),
         )?;
+        let workspace = format!("path = {:?}", elsewhere.path());
         edit(
             &path,
             "\n[room]\nchairs",
-            "\n[workspace]\npath = \"/elsewhere\"\n[room]\nchairs",
+            &format!("\n[workspace]\n{workspace}\n[room]\nchairs"),
         )?;
+        let routing = dir.path().join("routing.toml");
+        let linked = tempfile::tempdir()?;
+        let routing_text = fs::read_to_string(&routing)?;
+        fs::write(
+            &routing,
+            format!(
+                "{routing_text}\n[claude2]\nadapter = \"claude\"\nconfig_dir = {:?}\n\
+                 label = \"Work\"\n\n[codex.limits]\nweekly = 80\n",
+                linked.path()
+            ),
+        )?;
+        // One fixed change so reset has something to do.
+        edit(&path, "timeout = \"5m\"", "timeout = \"9m\"")?;
         let difference = compare(dir.path(), &profile, no_accounts)?;
-        assert!(difference.is_custom(), "{difference:?}");
         let names: Vec<String> = difference.custom.iter().map(Setting::name).collect();
-        assert_eq!(
-            names,
-            [
-                "limits.claude.weekly_cap",
-                "posture.leader",
-                "tests.command",
-                "workspace.path",
-            ]
-        );
+        assert_eq!(names, ["calls.timeout"], "{difference:?}");
+
+        let before_room = fs::read_to_string(&path)?;
+        let restored = reset(dir.path(), &profile, no_accounts, "user")?;
+        assert_eq!(restored.len(), 1, "{restored:?}");
+        let after_room = fs::read_to_string(&path)?;
+        let after_routing = fs::read_to_string(&routing)?;
+        assert_eq!(after_room, before_room.replace("\"9m\"", "\"5m\""));
+        for kept in [
+            workspace.as_str(),
+            "weekly_cap = 50",
+            "leader = \"claude2\"",
+            "command = \"cargo test\"",
+        ] {
+            assert!(after_room.contains(kept), "{kept} lost: {after_room}");
+        }
+        for kept in ["[claude2]", "config_dir", "label = \"Work\"", "weekly = 80"] {
+            assert!(after_routing.contains(kept), "{kept} lost: {after_routing}");
+        }
+
+        let seen = Seen::read(dir.path())?;
+        let restored = apply(dir.path(), &profile, no_accounts, &seen, BY_APP)?;
+        assert!(restored.is_empty(), "{restored:?}");
+        assert_eq!(fs::read_to_string(&routing)?, after_routing);
+        let applied = fs::read_to_string(&path)?;
+        assert!(applied.contains(&workspace), "{applied}");
+        assert!(applied.contains("weekly_cap = 50"), "{applied}");
         Ok(())
     }
 
@@ -771,22 +802,17 @@ mod tests {
         let difference = compare(&room_dir, &profile, no_accounts)?;
         assert!(!difference.is_custom(), "{difference:?}");
 
-        // Legacy top-level `workspace` pointing elsewhere shows `(custom)` and resets to `"."`.
+        // A workspace elsewhere is the room's own: not custom, and reset leaves it.
+        let other_line = format!("workspace = {:?}\n", other.canonicalize()?);
         fs::write(
             room_dir.join("room.toml"),
-            format!("workspace = {:?}\n{}", other.canonicalize()?, rendered.room),
+            format!("{other_line}{}", rendered.room),
         )?;
         let difference = compare(&room_dir, &profile, no_accounts)?;
-        assert!(difference.is_custom());
-        assert_eq!(difference.custom.len(), 1);
-        assert_eq!(difference.custom[0].name(), "workspace.path");
-        assert_eq!(
-            difference.custom[0].profile,
-            Some(toml::Value::String(".".into()))
-        );
+        assert!(!difference.is_custom(), "{difference:?}");
         reset(&room_dir, &profile, no_accounts, "user")?;
-        let after = compare(&room_dir, &profile, no_accounts)?;
-        assert!(!after.is_custom(), "{after:?}");
+        let after = fs::read_to_string(room_dir.join("room.toml"))?;
+        assert!(after.starts_with(&other_line), "{after}");
         Ok(())
     }
 

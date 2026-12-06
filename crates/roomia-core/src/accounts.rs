@@ -43,7 +43,11 @@ pub fn store() -> Result<PathBuf> {
 }
 
 pub fn raw() -> Result<Map<String, Value>> {
-    match fs::read_to_string(store()?) {
+    raw_in(&store()?)
+}
+
+fn raw_in(path: &Path) -> Result<Map<String, Value>> {
+    match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str(&text).context("accounts.json is not valid JSON")? {
             Value::Object(map) => Ok(map),
             _ => bail!("accounts.json must be an object"),
@@ -53,12 +57,32 @@ pub fn raw() -> Result<Map<String, Value>> {
     }
 }
 
+/// Every registered account. A corrupt or unreadable accounts.json gives none, with a warning
+/// on stderr (once per run) naming the file, so a broken registry is never silent; [`find`]
+/// returns the error itself.
 pub fn all() -> Vec<Account> {
-    raw()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|(name, value)| decode(name, &value))
-        .collect()
+    let path = match store() {
+        Ok(path) => path,
+        Err(_) => return Vec::new(),
+    };
+    all_in(&path)
+}
+
+fn all_in(path: &Path) -> Vec<Account> {
+    match raw_in(path) {
+        Ok(map) => map
+            .into_iter()
+            .filter_map(|(name, value)| decode(name, &value))
+            .collect(),
+        Err(error) => {
+            crate::room::warn_corrupt(
+                path,
+                None,
+                &format!("{error:#}; every registered account is left out until it is fixed"),
+            );
+            Vec::new()
+        }
+    }
 }
 
 pub fn decode(name: String, value: &Value) -> Option<Account> {
@@ -171,4 +195,27 @@ pub fn account_dir(agent: &str) -> Result<Option<AccountDir>> {
             service: account.service,
             dir: account.dir,
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// W7: a corrupt registry is an error for `raw_in` and a warned, empty list for `all_in`,
+    /// while a valid one still lists its accounts.
+    #[test]
+    fn a_corrupt_registry_is_reported_not_read_as_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("accounts.json");
+        assert!(all_in(&path).is_empty());
+        fs::write(&path, "{ not json")?;
+        let error = raw_in(&path).err().context("corrupt file must fail")?;
+        assert!(format!("{error:#}").contains("not valid JSON"), "{error:#}");
+        assert!(all_in(&path).is_empty());
+        fs::write(&path, r#"{"claude2": {"service": "claude", "dir": "/x"}}"#)?;
+        let accounts = all_in(&path);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].name, "claude2");
+        Ok(())
+    }
 }
