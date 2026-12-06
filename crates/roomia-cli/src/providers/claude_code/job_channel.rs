@@ -8,8 +8,9 @@
 
 use std::{
     collections::HashSet,
+    env,
     ffi::OsStr,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
@@ -128,8 +129,14 @@ fn register(base: &Command, server: &McpServer) -> Result<(), String> {
     args.as_array_mut()
         .expect("MCP arguments")
         .push(json!(FLAG));
+    let mut channel_env = server.env.clone();
+    if env::var_os("ROOMIA_APP").is_some()
+        && let Ok(path) = env::var("ROOMIA_APP_RECORD")
+    {
+        channel_env["ROOMIA_APP_RECORD"] = json!(path);
+    }
     let config = json!({
-        "type": "stdio", "command": server.exe, "args": args, "env": server.env,
+        "type": "stdio", "command": server.exe, "args": args, "env": channel_env,
     });
     claude_mcp(
         base,
@@ -247,6 +254,9 @@ pub(crate) fn watch(
     started: DateTime<Utc>,
     write: &impl Fn(Option<Value>),
 ) {
+    let _channel = env::var_os("ROOMIA_APP_RECORD")
+        .map(PathBuf::from)
+        .and_then(|path| leader_switch::hold_channel(&path).ok());
     let jobs = Jobs::new(room);
     let mut notified = HashSet::new();
     let mut notified_switches = HashSet::new();
@@ -256,13 +266,7 @@ pub(crate) fn watch(
         if let Some(request) = leader_switch::pending(room)
             && notified_switches.insert(request.id)
         {
-            let content = format!(
-                "Leader switch requested: {} will take over. Before the handoff: read every \
-                 finished job result you have not read and dismiss each finished job (job_dismiss). \
-                 Then write the handoff to deliverables/handoff-leader.md (open work, rules, \
-                 messages, quota, files), and call handoff_done. Do not start new jobs.",
-                request.to
-            );
+            let content = leader_switch::handoff_instruction(&request.to);
             write(Some(json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/claude/channel",

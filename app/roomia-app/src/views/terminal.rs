@@ -4,13 +4,17 @@
 //! drawing it, its program keeps running and its grid keeps filling. Closing the window with a
 //! running leader asks first, then ends every process the leaders started (`state::leader`).
 
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
     SharedString, Styled, Subscription, Window, div, prelude::*, px,
 };
-use roomia_core::leaders::{LastSession, TakeOver};
+use roomia_core::{
+    leader_switch,
+    leaders::{LastSession, TakeOver},
+    room::Room,
+};
 use roomia_term::{
     Exit,
     element::{CellMetrics, TerminalConfig, TerminalEvent, TerminalView, terminal_font},
@@ -18,12 +22,12 @@ use roomia_term::{
 };
 
 use super::{
-    RoomiaApp,
+    RoomiaApp, Tab,
     widgets::{button, hsla, tint_dot},
 };
 use crate::{
     state::{
-        leader::{self, Launch, StartChoice, StatusRecord},
+        leader::{self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching},
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
         settings::ms,
@@ -123,42 +127,174 @@ impl RoomiaApp {
         self.leaders.values().filter(|pane| pane.live()).count()
     }
 
-    /// Start `choice` as the leader of the room `details` describes. Runs only from a click.
-    pub(super) fn start_leader(
+    /// Start `choice` as the leader of this room.
+    fn start_leader(
         &mut self,
-        details: &RoomDetails,
+        room: &Path,
+        workspace: &Path,
         choice: &StartChoice,
+        args: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let roomia = match &self.roomia {
             Ok(path) => path.clone(),
             Err(error) => {
-                self.start_error = Some((details.room.clone(), error.clone()));
+                self.start_error = Some((room.to_owned(), error.clone()));
                 cx.notify();
                 return;
             }
         };
         let launch = Launch {
             roomia,
-            room: details.room.clone(),
-            workspace: details.workspace.clone(),
+            room: room.to_owned(),
+            workspace: workspace.to_owned(),
             account: choice.account.clone(),
-            args: Vec::new(),
+            args,
         };
         self.launch(launch, choice.program.clone(), window, cx);
     }
 
-    /// Start another account through the same command path as the Start control.
+    /// Ask the current leader to prepare a handoff while its terminal stays open.
     pub(super) fn switch_leader(
         &mut self,
         details: &RoomDetails,
         choice: &StartChoice,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_dropdown(cx);
+        let path = &details.room;
+        let Some(pane) = self.leaders.get(path).filter(|pane| pane.live()) else {
+            return;
+        };
+        if self.switching.contains_key(path) || pane.launch.account == choice.account {
+            return;
+        }
+        let id = match Room::open(path)
+            .and_then(|room| leader_switch::request(&room, &choice.account))
+        {
+            Ok(id) => id,
+            Err(error) => {
+                self.start_error = Some((
+                    path.clone(),
+                    format!("Could not request a handoff: {error:#}"),
+                ));
+                cx.notify();
+                return;
+            }
+        };
+        self.start_error = None;
+        self.switching.insert(
+            path.clone(),
+            Switching::requested(choice.clone(), id, Instant::now()),
+        );
+        if pane.program != "claude"
+            || !pane
+                .status_record
+                .as_ref()
+                .is_some_and(|record| leader_switch::channel_active(&record.path))
+        {
+            let instruction = leader_switch::handoff_instruction(&choice.account);
+            pane.view.update(cx, |view, cx| {
+                view.paste(Some(instruction), cx);
+                view.session().send(b"\r");
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn advance_switch(
+        &mut self,
+        room: &Path,
+        event: SwitchEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dropdown.close();
-        self.start_leader(details, choice, window, cx);
+        if self.closing != Closing::Open {
+            return;
+        }
+        let Some(switch) = self.switching.get_mut(room) else {
+            return;
+        };
+        let next = switch.transition(event);
+        if next == switch.phase {
+            return;
+        }
+        match next {
+            SwitchPhase::Cancelled => {
+                let id = switch.id.clone();
+                self.start_error = None;
+                if self.clear_handoff_request(room, &id) {
+                    self.switching.remove(room);
+                }
+            }
+            SwitchPhase::Ending => {
+                switch.phase = next;
+                self.finish_switch(room, window, cx);
+            }
+            _ => switch.phase = next,
+        }
+        cx.notify();
+    }
+
+    fn clear_handoff_request(&mut self, room: &Path, id: &str) -> bool {
+        if let Err(error) =
+            Room::open(room).and_then(|room| leader_switch::cancel_if_current(&room, id))
+        {
+            let message = format!("Could not clear the handoff request: {error:#}");
+            if let Some((path, previous)) = &mut self.start_error
+                && path == room
+            {
+                previous.push_str(&format!(" {message}"));
+            } else {
+                self.start_error = Some((room.to_owned(), message));
+            }
+            return false;
+        }
+        true
+    }
+
+    fn finish_switch(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pane) = self.leaders.get(room) else {
+            return;
+        };
+        let workspace = pane.launch.workspace.clone();
+        let pid = pane.live().then_some(pane.pid);
+        let path = room.to_owned();
+        let grace = ms(self.settings.leader.end_grace_ms);
+        cx.spawn_in(window, async move |this, cx| {
+            let end_path = path.clone();
+            let ended = cx
+                .background_executor()
+                .spawn(async move {
+                    match pid {
+                        Some(Some(pid)) => leader::end_for_switch(&end_path, pid, grace),
+                        Some(None) => Err("The leader's terminal process is unknown.".to_owned()),
+                        None => Ok(()),
+                    }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if matches!(this.closing, Closing::Ending | Closing::CancellingJobs) {
+                    return;
+                }
+                if let Err(error) = ended {
+                    if let Some(switch) = this.switching.get_mut(&path) {
+                        switch.phase = SwitchPhase::Failed;
+                    }
+                    this.start_error = Some((path, format!("Could not end the leader: {error}")));
+                    cx.notify();
+                    return;
+                }
+                if let Some(switch) = this.switching.remove(&path) {
+                    let args = leader::handoff_args(&switch.to.program);
+                    this.start_leader(&path, &workspace, &switch.to, args, window, cx);
+                    this.clear_handoff_request(&path, &switch.id);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Start an exited leader again with the same account and folders. Runs only from a click.
@@ -168,6 +304,9 @@ impl RoomiaApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.switching.contains_key(room) {
+            return;
+        }
         if let Some(pane) = self.leaders.get(room).filter(|pane| !pane.live()) {
             let (launch, program) = (pane.launch.clone(), pane.program.clone());
             self.launch(launch, program, window, cx);
@@ -207,7 +346,9 @@ impl RoomiaApp {
                 cx.notify();
             }
         });
-        view.read(cx).focus_handle(cx).focus(window, cx);
+        if self.shell.selected() == Some(room.as_path()) && self.shown_tab() == Tab::Leader {
+            view.read(cx).focus_handle(cx).focus(window, cx);
+        }
         // A restart replaces the exited pane; dropping it reaps its program.
         self.leaders.insert(
             room,
@@ -244,6 +385,7 @@ impl RoomiaApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.shell.selected() != Some(room.as_path())
                     || this.leader_state(&room) == Some(true)
+                    || this.switching.contains_key(&room)
                     || this.closing != Closing::Open
                 {
                     return;
@@ -283,7 +425,9 @@ impl RoomiaApp {
 
     /// Drop an exited leader's pane, so the room shows its Start control again.
     pub(super) fn close_leader(&mut self, room: &Path, cx: &mut Context<Self>) {
-        if self.leaders.get(room).is_some_and(|pane| !pane.live()) {
+        if !self.switching.contains_key(room)
+            && self.leaders.get(room).is_some_and(|pane| !pane.live())
+        {
             self.leaders.remove(room);
             cx.notify();
         }
@@ -402,23 +546,30 @@ impl RoomiaApp {
                             el.child(div().text_color(hsla(c.bad)).child(error))
                         }),
                 )
-                .when_some(last_session, |el, saved| {
-                    el.child(self.resume_last_button(saved, cx))
-                })
-                .child(
-                    button(
-                        theme,
-                        "leader-restart",
-                        "Start again",
-                        last_session.is_none(),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.restart_leader(&restart_room, window, cx)
-                    })),
+                .when_some(
+                    last_session.filter(|_| !self.switching.contains_key(room)),
+                    |el, saved| el.child(self.resume_last_button(saved, cx)),
                 )
-                .child(button(theme, "leader-close", "Close", false).on_click(
-                    cx.listener(move |this, _, _, cx| this.close_leader(&close_room, cx)),
-                ))
+                .when(!self.switching.contains_key(room), |el| {
+                    el.child(
+                        button(
+                            theme,
+                            "leader-restart",
+                            "Start again",
+                            last_session.is_none(),
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.restart_leader(&restart_room, window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        button(theme, "leader-close", "Close", false).on_click(
+                            cx.listener(move |this, _, _, cx| this.close_leader(&close_room, cx)),
+                        ),
+                    )
+                })
         });
         Some(
             div()
@@ -438,6 +589,15 @@ impl RoomiaApp {
                         .bg(hsla(theme.terminal.background))
                         .child(pane.view.clone()),
                 )
+                .when_some(restart_error.filter(|_| pane.live()), |el, error| {
+                    el.child(
+                        div()
+                            .px(px(s.pad))
+                            .text_size(px(s.text_label))
+                            .text_color(hsla(c.bad))
+                            .child(error),
+                    )
+                })
                 .children(exit_bar)
                 .into_any_element(),
         )
@@ -545,7 +705,14 @@ impl RoomiaApp {
                             .child(tint_dot(&theme, theme.tint(&choice.program), true))
                             .on_click(cx.listener(
                                 move |this, _, window, cx| {
-                                    this.start_leader(&details, &choice, window, cx)
+                                    this.start_leader(
+                                        &details.room,
+                                        &details.workspace,
+                                        &choice,
+                                        Vec::new(),
+                                        window,
+                                        cx,
+                                    )
                                 },
                             ))
                         })),

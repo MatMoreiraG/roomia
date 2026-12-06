@@ -2,7 +2,7 @@
 //! region holds the selected room's pane: its leader terminal when the user started one here,
 //! else the room's real state next to the Start control (`terminal.rs`).
 
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
@@ -13,8 +13,8 @@ use gpui::{
 use super::{
     RoomiaApp, marquee,
     widgets::{
-        Icon, agent_icon as draw_agent_icon, card, card_head, hsla, icon, note, pill, strip_card,
-        tint_dot, wrapped_tip,
+        Icon, agent_icon as draw_agent_icon, button, card, card_head, hsla, icon, note, pill,
+        strip_card, tint_dot, wrapped_tip,
     },
 };
 use crate::{
@@ -23,6 +23,7 @@ use crate::{
         dropdown::{MenuRow, TopCard, merge_rows, plan_rows},
         icon_style,
         jobs::{duration, state_colors},
+        leader::{SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
         plans::plan_line,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
@@ -472,14 +473,25 @@ impl RoomiaApp {
                 Some(Leader::Problem(_)) if !elsewhere => "leader setting unreadable".into(),
                 _ => "".into(),
             });
-        let leader_control = terminal
-            .filter(|pane| pane.live() && self.theme.layout.shows_card("switch_leader"))
-            .and_then(|_| {
-                ready
-                    .filter(|details| details.existing.is_empty() && details.lead_choices.len() > 1)
-                    .and_then(|details| {
-                        active_account
-                            .map(|current| self.leader_switch_control(details, current, cx))
+        let leader_control = self
+            .switching
+            .get(selected)
+            .zip(terminal)
+            .map(|(switch, pane)| {
+                self.switching_control(selected, &pane.launch.account, switch.phase, cx)
+            })
+            .or_else(|| {
+                terminal
+                    .filter(|pane| pane.live() && self.theme.layout.shows_card("switch_leader"))
+                    .and_then(|_| {
+                        ready
+                            .filter(|details| {
+                                details.existing.is_empty() && details.lead_choices.len() > 1
+                            })
+                            .and_then(|details| {
+                                active_account
+                                    .map(|current| self.leader_switch_control(details, current, cx))
+                            })
                     })
             })
             .unwrap_or_else(|| {
@@ -563,8 +575,9 @@ impl RoomiaApp {
         let mut show_terminal = true;
         if let Some(Details::Ready(details)) = details {
             last_session = details.last_session.as_ref();
-            show_terminal =
-                self.leader_state(selected) == Some(true) || details.existing.is_empty();
+            show_terminal = self.switching.contains_key(selected)
+                || self.leader_state(selected) == Some(true)
+                || details.existing.is_empty();
         }
         let terminal_body = show_terminal
             .then(|| self.terminal_body(selected, last_session, cx))
@@ -631,6 +644,46 @@ impl RoomiaApp {
             .child(head.relative())
             .child(body)
             .into_any_element()
+    }
+
+    fn switching_control(
+        &self,
+        room: &Path,
+        current: &str,
+        phase: SwitchPhase,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = &self.theme;
+        let text = match phase {
+            SwitchPhase::TimedOut => "No handoff yet".to_owned(),
+            SwitchPhase::Ending => "Switching leader...".to_owned(),
+            SwitchPhase::Failed => "Could not switch leader".to_owned(),
+            _ => format!("Waiting for {current}'s handoff..."),
+        };
+        let cancel_room = room.to_owned();
+        let switch_room = room.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme.sizes.pad_small))
+            .text_color(hsla(theme.colors.muted))
+            .child(text)
+            .when(phase != SwitchPhase::Ending, |el| {
+                el.child(
+                    button(theme, "handoff-cancel", "Cancel", false).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.advance_switch(&cancel_room, SwitchEvent::Cancel, window, cx);
+                        },
+                    )),
+                )
+                .child(
+                    button(theme, "handoff-switch-now", "Switch now", false).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.advance_switch(&switch_room, SwitchEvent::SwitchNow, window, cx);
+                        },
+                    )),
+                )
+            })
     }
 
     fn leader_switch_control(
@@ -771,8 +824,8 @@ impl RoomiaApp {
             if !is_current {
                 let choice = choice.clone();
                 let details = details.clone();
-                row = row.on_click(cx.listener(move |this, _, window, cx| {
-                    this.switch_leader(&details, &choice, window, cx);
+                row = row.on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_leader(&details, &choice, cx);
                 }));
             }
             menu = menu.child(row);
