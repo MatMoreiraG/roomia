@@ -65,7 +65,10 @@ mod tests {
         plan("20261203-100000-0002", "2026-12-03T10:00:00Z").save(room.path())?;
         fs::write(room_path.join("plans/broken.json"), "{")?;
         fs::write(room_path.join("plans/notes.txt"), "not a plan")?;
-        let ids: Vec<String> = saved_plans(&room)?.into_iter().map(|plan| plan.id).collect();
+        let ids: Vec<String> = saved_plans(&room)?
+            .into_iter()
+            .map(|plan| plan.id)
+            .collect();
         assert_eq!(ids, ["20261203-100000-0002", "20261201-100000-0001"]);
         Ok(())
     }
