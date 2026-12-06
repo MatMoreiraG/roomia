@@ -582,7 +582,7 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
     let original = fs::read_to_string(&path)?;
     let set = fixture.roomia(&["profile", "set", "room.chairs", "5", "--reason", "more"])?;
     assert!(set.status.success(), "{}", stderr(&set));
-    // The user changes fixed settings by hand (including [tests], now a profile setting).
+    // The user changes a fixed setting by hand and adds [tests], which the room owns.
     let text = fs::read_to_string(&path)?.replace("timeout = \"5m\"", "timeout = \"20m\"");
     fs::write(&path, format!("{text}\n[tests]\ncommand = \"true\"\n"))?;
 
@@ -595,15 +595,18 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
         "{shown}"
     );
     assert!(
-        shown.contains("tests.command: \"true\" here, (not set) in the profile"),
-        "{shown}"
+        !shown.contains("tests.command"),
+        "[tests] belongs to the room: {shown}"
     );
     assert!(shown.contains("room.chairs: 5 here"), "{shown}");
     let file = fs::read_to_string(room.join("profile-custom.toml"))?;
     assert!(file.contains("profile = \"marked\""), "{file}");
     assert!(file.contains("[calls]\ntimeout = \"20m\""), "{file}");
     assert!(!file.contains("chairs"), "only fixed differences: {file}");
-    assert!(file.contains("[tests]\ncommand = \"true\""), "{file}");
+    assert!(
+        !file.contains("tests"),
+        "[tests] is not a difference: {file}"
+    );
 
     let reset = fixture.roomia(&["profile", "reset"])?;
     assert!(reset.status.success(), "{}", stderr(&reset));
@@ -611,8 +614,8 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
     assert!(!room.join("profile-custom.toml").exists());
     let after = fs::read_to_string(&path)?;
     assert!(
-        !after.contains("command = \"true\""),
-        "reset removes custom [tests]: {after}"
+        after.contains("command = \"true\""),
+        "reset keeps the room's [tests]: {after}"
     );
     assert!(after.contains("[profile]\nname = \"marked\""), "{after}");
     assert_eq!(roomia_core::call_policy::RoomPolicy::load(&room)?.chairs, 2);
@@ -628,7 +631,7 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
         MARKED
     );
     let log = fs::read_to_string(room.join("profile-changes.jsonl"))?;
-    assert_eq!(log.lines().count(), 4, "{log}");
+    assert_eq!(log.lines().count(), 3, "{log}");
     assert!(log.contains("back to profile marked"), "{log}");
     Ok(())
 }
