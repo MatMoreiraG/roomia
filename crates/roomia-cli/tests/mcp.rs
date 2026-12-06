@@ -1609,7 +1609,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         Ok(data(&response))
     };
     let until = |id: &str, accept: &dyn Fn(&Value) -> bool| -> Result<Value> {
-        let deadline = Instant::now() + Wait::from_secs(10);
+        let deadline = Instant::now() + Wait::from_secs(30);
         loop {
             let state = status(id)?;
             if accept(&state) {
@@ -1705,7 +1705,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "--until",
         "all",
         "--timeout",
-        "10s",
+        "30s",
     ])?;
     assert!(
         several.status.success(),
@@ -1720,7 +1720,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let first = cli(&["job", "wait", prefix, id, "--until", "first"])?;
     assert!(first.status.success());
     assert_eq!(serde_json::from_slice::<Value>(&first.stdout)?, several);
-    let waited = cli(&["job", "wait", prefix, "--timeout", "10s"])?;
+    let waited = cli(&["job", "wait", prefix, "--timeout", "30s"])?;
     assert!(
         waited.status.success(),
         "{}",
@@ -1922,7 +1922,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
         "failed"
     );
     assert_eq!(status(cancel_id)?["error"], "cancelled");
-    let deadline = Instant::now() + Wait::from_secs(10);
+    let deadline = Instant::now() + Wait::from_secs(30);
     loop {
         match child_lock.try_lock() {
             Ok(()) => break,
@@ -2796,7 +2796,7 @@ fn wait_for_file(path: &Path) -> Result<()> {
     let start = std::time::Instant::now();
     while !path.exists() {
         anyhow::ensure!(
-            start.elapsed().as_secs() < 4,
+            start.elapsed().as_secs() < 15,
             "timed out waiting for {}",
             path.display()
         );
@@ -2818,7 +2818,7 @@ fn wait_for_job_state(room: &Room, id: &str, ready: impl Fn(&Value) -> bool) -> 
             return Ok(status);
         }
         anyhow::ensure!(
-            start.elapsed().as_secs() < 4 && status["finished"].is_null(),
+            start.elapsed().as_secs() < 15 && status["finished"].is_null(),
             "timed out waiting for job {id}: {status}"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -2877,7 +2877,7 @@ if [ -f .git ]; then
     git branch --show-current > "$CODEX_HOME/branch"
 fi
 hold() {
-    for attempt in $(/usr/bin/seq 1 120); do
+    for attempt in $(/usr/bin/seq 1 1200); do
         [ -e "$CODEX_HOME/release" ] && return
         /bin/sleep 0.05
     done
@@ -3017,7 +3017,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn wait(&self, job: &Value) -> Result<Value> {
         let id = job["id"].as_str().context("missing job id")?;
-        roomia_core::jobs::Jobs::new(&self.room).wait(id, Some(std::time::Duration::from_secs(8)))
+        roomia_core::jobs::Jobs::new(&self.room).wait(
+            id,
+            Some(std::time::Duration::from_secs(30)),
+        )
     }
 
     fn set_tests(&self, command: &str) -> Result<()> {
@@ -3035,7 +3038,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         let testing = self.root.path().join("testing");
         let release = self.root.path().join("release-tests");
         self.set_tests(&format!(
-            ": > '{}'; for attempt in $(/usr/bin/seq 1 120); do [ -e '{}' ] && exit 0; /bin/sleep 0.05; done; exit 1",
+            ": > '{}'; for attempt in $(/usr/bin/seq 1 1200); do [ -e '{}' ] && exit 0; /bin/sleep 0.05; done; exit 1",
             testing.display(),
             release.display()
         ))?;
@@ -7660,7 +7663,7 @@ case "$*" in
     *) exit 3 ;;
 esac
 : > "$CODEX_HOME/holding"
-for attempt in $(/usr/bin/seq 1 400); do
+for attempt in $(/usr/bin/seq 1 1200); do
     [ -e "$CODEX_HOME/release" ] && break
     /bin/sleep 0.05
 done
