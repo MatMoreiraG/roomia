@@ -467,8 +467,9 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   (`[a, b]` or `- item` lists, `#` comments); unknown keys survive a read and write. Fields:
   type, summary (≤120 characters), paths, keys (≤3), scope, kind, supersedes, status, writer,
   job, created, checked. `[[target|alias]]` and `[[target#heading]]` links are read outside code
-  blocks. **A file without `writer` is the user's**: `Vault::set_field` changes only `status` or
-  `checked`, and refuses those files.
+  blocks. **A file without `writer` is the user's**. Commands that change an authored note leave
+  the other frontmatter and prose intact. They can change `status` or `checked` and add stamped
+  lines under `## Comments`.
 - **Filing** (`Vault::file`): folder by type, the code fields stamped (a `writer` in the draft is
   replaced), status defaulting to `active`, `proposed` or `open`. The name is the summary's first
   six words in lowercase (accents dropped); a taken name, even a user's file, gets `-2`, `-3`...
@@ -485,6 +486,24 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `file#needle`. Without explicit paths, drafts use the job's changed files and the first
   available Git hunk heading for each file. Vault logging, filing and index updates share a
   lock. Job and filing commits include only the files that operation writes.
+- **Note changes** (`vault/write.rs`). Use a slug or a vault-relative note path. `roomia note
+  comment SLUG "text"` adds a comment. `roomia note ok SLUG` is the explicit revalidation step.
+  It records the project commit, or refreshes the anchor baseline in a project without Git.
+  Jobs queue both commands in `.drafts/<id>/changes.json`. They take effect at landing, or at
+  job end in a shared checkout, under the job account. A job can replace an owned note through
+  the same outbox and can supersede a note by filing a new one with `supersedes`.
+  `roomia note mark SLUG wrong|outdated [--reason TEXT]` is available to the leader and user.
+  `roomia note status SLUG STATUS` uses the active leader's account and accepts `accepted` or
+  `rejected` for decisions and rules, and `done` or `dropped` for issues. Outside a job or a
+  registered leader session, comments and marks are authored as `user`. The core also provides
+  user saves, copies with `copied_from`, and deletes into `.trash/`.
+- **Vault audit** (`vault/audit.rs`). The job boundary and note save paths run `git status`
+  inside the vault under its lock. The committed note determines ownership, so removing a
+  `writer` field in a dirty edit does not change who owns it. The audit preserves edited text as
+  `user/<slug>-copy.md` if the room had no running jobs, or in `<room>/vault-quarantine/` with a
+  `vault_edit_quarantined` metric naming the running jobs. It restores the authored note's
+  worktree and index entries from the vault's `HEAD`. User-owned notes stay as they are. Job stats
+  count only job metric records.
 - **Index** (`<room>/vault-index.json`, `vault/index.rs`): per note its anchors (with where a
   rename took them), writer, last writer (author of the last vault commit touching it), `checked`,
   a digest of the file and, without git, the anchors' baselines; plus a staleness cache. Every
@@ -525,7 +544,7 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   whole-word `keys` filling remaining slots under 5) are injected before the `Draft:` line;
   read-only calls get pointers without `Draft:`. Rooms without a vault are untouched.
 - **Standing-rule cap:** `roomia note new rule "..." --scope room` sets `status: accepted` and
-  refuses a 4th active room-scoped rule; `Vault::file` enforces the same cap of 3.
+  refuses a 4th active room-scoped rule. Note status changes also enforce the cap of 3.
 - **Metrics and stats** (`vault/metrics.rs`): each completed job appends one JSON line to
   `<room>/vault-metrics.jsonl` (pointer lines, tokens, stale count/share, `shown`, `misses` for
   active notes anchored to changed files that were not shown, `draft_filled`, and `struggle` for

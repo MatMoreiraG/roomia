@@ -16,14 +16,17 @@
 //! A note without `writer` belongs to the user: code reads it and never writes into it. Notes
 //! code files are named by a slug of their summary and never renamed afterwards.
 
+mod audit;
 pub mod index;
 mod job;
 pub mod metrics;
 pub mod note;
 pub mod retrieve;
 pub mod stale;
+mod write;
 
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
+pub use write::{NoteActor, NoteChange};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -35,7 +38,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::{room::atomic_write, state::UnlockOnDrop};
@@ -69,9 +72,6 @@ const RETIRED: [&str; 7] = [
     "done",
     "dropped",
 ];
-/// Frontmatter fields code may change in a note it did not write.
-const CODE_FIELDS: [&str; 2] = ["status", "checked"];
-
 const INDEX_NOTE: &str = "---\nwriter: roomia\n---\n# Vault\n\nRoomia keeps this page up to date. \
                           Notes live in knowledge/, decisions/ and open/; your own go in user/.\n";
 const GITIGNORE: &str = ".drafts/\n";
@@ -164,12 +164,16 @@ impl Vault {
             fs::create_dir_all(vault.root.join(folder))
                 .with_context(|| format!("could not create the vault folder {folder}"))?;
         }
+        let has_head = vault.exists() && vault.head().is_some();
+        if has_head {
+            vault.audit_locked(None, None)?;
+        }
         write_new(&vault.root.join("index.md"), INDEX_NOTE)?;
         write_new(&vault.root.join(".gitignore"), GITIGNORE)?;
         if !vault.root.join(".git").exists() {
             vault.git(&["init", "--quiet", "--initial-branch=main"])?;
         }
-        if vault.head().is_none() {
+        if !has_head {
             vault.commit(CODE_WRITER, "Start the vault")?;
         }
         Ok(vault)
@@ -177,7 +181,7 @@ impl Vault {
 
     /// Stages everything in the vault and commits it authored as `author`. Does nothing when
     /// there is nothing to commit.
-    pub fn commit(&self, author: &str, message: &str) -> Result<()> {
+    fn commit(&self, author: &str, message: &str) -> Result<()> {
         self.git(&["add", "--all", "--", "."])?;
         let staged = self
             .vault_git()
@@ -228,7 +232,7 @@ impl Vault {
     /// Files a note by its type under a slug of its summary (`-2`, `-3`... when the name is
     /// taken) and stamps the code fields. Returns its path inside the vault. Nothing is
     /// committed: the caller commits once for everything it filed.
-    pub fn file(&self, note: &Note, stamp: &Stamp) -> Result<String> {
+    fn file(&self, note: &Note, stamp: &Stamp) -> Result<String> {
         let (kind, summary) = filing_fields(note)?;
         let mut front = note.frontmatter.clone().unwrap_or_default();
         ensure!(!stamp.writer.trim().is_empty(), "the writer is empty");
@@ -259,51 +263,18 @@ impl Vault {
         }
         let folder = self.root.join(kind.folder());
         fs::create_dir_all(&folder)?;
-        let base = slug(summary);
-        let mut number = 1;
-        let name = loop {
-            let name = match number {
-                1 => format!("{base}.md"),
-                n => format!("{base}-{n}.md"),
-            };
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(folder.join(&name))
-            {
-                Ok(mut file) => {
-                    file.write_all(filed.render().as_bytes())?;
-                    break name;
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
-                Err(error) => return Err(error.into()),
-            }
-        };
+        ensure!(
+            fs::symlink_metadata(&folder)?.is_dir(),
+            "invalid vault folder {}",
+            folder.display()
+        );
+        let name = write::write_numbered(&folder, &slug(summary), filed.render().as_bytes())?;
         let path = format!("{}/{name}", kind.folder());
         if let Err(error) = self.take_baseline(&path, &filed) {
             let _ = fs::remove_file(self.root.join(&path));
             return Err(error);
         }
         Ok(path)
-    }
-
-    /// Changes a code field (`status` or `checked`) of a note. Refused for the user's notes,
-    /// which code never writes into.
-    pub fn set_field(&self, path: &str, key: &str, value: &str) -> Result<()> {
-        ensure!(
-            CODE_FIELDS.contains(&key),
-            "code changes only {} in a note",
-            CODE_FIELDS.join(" and ")
-        );
-        let file = self.note_file(path)?;
-        let mut note = Note::parse(&fs::read_to_string(&file)?);
-        if note.belongs_to_user() {
-            bail!("{path} has no writer, so it belongs to the user and roomia does not change it");
-        }
-        if let Some(front) = &mut note.frontmatter {
-            front.set(key, Value::Text(value.to_owned()));
-        }
-        atomic_write(&file, note.render().as_bytes())
     }
 
     /// The active notes anchored at `path` (relative to the workspace; a folder or `.` covers
@@ -430,6 +401,7 @@ impl Vault {
             }
         }
         index.notes.insert(path.to_owned(), entry);
+        index.cache.states.remove(path);
         self.save_index(&index)
     }
 
@@ -472,14 +444,6 @@ impl Vault {
         atomic_write(&self.index_path, &bytes)
     }
 
-    /// The file of a note given by its path inside the vault.
-    fn note_file(&self, path: &str) -> Result<PathBuf> {
-        let rel = index::normalize(path)
-            .filter(|rel| !rel.is_empty())
-            .with_context(|| format!("{path} is not a path inside the vault"))?;
-        Ok(self.root.join(rel))
-    }
-
     fn head(&self) -> Option<String> {
         output(
             self.vault_git()
@@ -498,6 +462,7 @@ impl Vault {
         command
             .current_dir(&self.root)
             .stdin(Stdio::null())
+            .arg("--literal-pathspecs")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -579,7 +544,7 @@ fn is_active(note: &Note) -> bool {
 fn superseded_stems(notes: &BTreeMap<String, Note>) -> BTreeSet<String> {
     notes
         .values()
-        .filter(|note| is_active(note))
+        .filter(|note| !note.belongs_to_user() && is_active(note))
         .filter_map(|note| note.supersedes().map(str::to_owned))
         .collect()
 }

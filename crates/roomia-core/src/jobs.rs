@@ -882,6 +882,35 @@ impl Jobs {
             .map(|ids| ids.iter().filter_map(|id| self.scanned(id)).collect())
     }
 
+    /// Reads job records without taking the jobs lock, since a vault save may already hold it.
+    pub(crate) fn vault_running(room: &Path, excluding: Option<&str>) -> Result<Vec<String>> {
+        let jobs = Self(room.join("jobs"));
+        let mut running: Vec<_> = jobs
+            .records()?
+            .into_iter()
+            .filter(|job| {
+                Some(job.id.as_str()) != excluding
+                    && (job.status == Status::Running || job.stopping)
+                    && runner_alive(&jobs.0, &job.id, job.pid, job.birth)
+            })
+            .map(|job| job.id)
+            .collect();
+        running.sort();
+        Ok(running)
+    }
+
+    /// The account authorized to write this running job's vault draft.
+    pub fn vault_draft_writer(&self, id: &str) -> Result<String> {
+        let job = self.read(id)?;
+        ensure!(
+            job.status == Status::Running
+                && job.vault.as_ref().is_some_and(|run| run.had_draft)
+                && runner_alive(&self.0, &job.id, job.pid, job.birth),
+            "this call has no writable draft"
+        );
+        Ok(job.account.unwrap_or(job.agent))
+    }
+
     pub fn lesson_job(&self, agent: &str, id: Option<&str>) -> Result<Option<JobContext>> {
         let job = if let Some(id) = id {
             let job = self.read(&self.resolve_id(id)?)?;
@@ -987,6 +1016,7 @@ impl Jobs {
             .or_else(|| vault.project_head());
         let (candidates, pointers) = {
             let _lock = self.lock()?;
+            vault.audit_before_job(id)?;
             let job = self.read(id)?;
             let mut candidates = job.paths.clone();
             if let Some(plan_id) = job.plan_id.as_deref() {
@@ -1105,6 +1135,9 @@ impl Jobs {
             return Ok(());
         }
         let first_record = run.logged_at.is_none();
+        if first_record {
+            vault.audit_after_job(&job.id)?;
+        }
         let at = *run
             .logged_at
             .get_or_insert_with(|| finished.with_timezone(&Local).fixed_offset());

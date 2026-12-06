@@ -471,6 +471,19 @@ enum NoteAction {
         #[arg(long)]
         scope: Option<String>,
     },
+    /// Add a stamped comment to a note.
+    Comment { slug: String, text: String },
+    /// Confirm that a note still holds at the current project commit.
+    Ok { slug: String },
+    /// Mark a note wrong or outdated.
+    Mark {
+        slug: String,
+        status: String,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Accept or reject a decision or rule, or close an issue (leader only).
+    Status { slug: String, status: String },
 }
 
 fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
@@ -1534,6 +1547,8 @@ fn run(
             }
         }
         Action::Note { action } => {
+            use roomia_core::vault::NoteChange;
+
             let room = Room::open(room_path)?;
             match action {
                 NoteAction::New {
@@ -1547,6 +1562,20 @@ fn run(
                     {
                         println!("{}", path.display());
                     }
+                }
+                NoteAction::Comment { slug, text } => {
+                    vault::change_note(&room, &slug, NoteChange::Comment(text))?;
+                }
+                NoteAction::Ok { slug } => vault::change_note(&room, &slug, NoteChange::Ok)?,
+                NoteAction::Mark {
+                    slug,
+                    status,
+                    reason,
+                } => {
+                    vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
+                }
+                NoteAction::Status { slug, status } => {
+                    vault::change_note(&room, &slug, NoteChange::Status(status))?;
                 }
             }
         }
