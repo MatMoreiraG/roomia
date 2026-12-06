@@ -79,7 +79,8 @@ impl PendingMerge {
     /// `roomia merge retry`). Sealing a sealed worktree only repeats the tamper checks.
     pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
         let worktree = Worktree::load(room, id)?;
-        let head = worktree.seal(id)?;
+        let paths = Jobs::new(room).declared_paths(id);
+        let head = worktree.seal(id, &paths)?;
         Ok(Self::new(worktree, head))
     }
 }
@@ -1332,7 +1333,7 @@ mod tests {
         fn pending(&self, id: &str, file: &str, content: &str) -> Result<PendingMerge> {
             let worktree = Worktree::create(&self.room, id)?;
             commit(&worktree.path, file, content)?;
-            let head = worktree.seal(id)?;
+            let head = worktree.seal(id, &[])?;
             Ok(PendingMerge::new(worktree, head))
         }
 
@@ -1458,7 +1459,7 @@ mod tests {
             fs::create_dir_all(path.parent().expect("file in a folder"))?;
             fs::write(path, "fixture\n")?;
         }
-        let head = worktree.seal(id)?;
+        let head = worktree.seal(id, &[])?;
         Ok(PendingMerge::new(worktree, head))
     }
 
@@ -1997,7 +1998,7 @@ echo built > build-output
         let worktree = Worktree::create(&fx.room, "a")?;
         fs::create_dir(worktree.path.join("checks"))?;
         commit(&worktree.path, "checks/candidate", "job change\n")?;
-        let head = worktree.seal("a")?;
+        let head = worktree.seal("a", &[])?;
 
         let outcome = fx.process("a", PendingMerge::new(worktree, head));
 

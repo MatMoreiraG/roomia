@@ -107,6 +107,11 @@ impl Area {
         }
     }
 
+    /// The declared path's components below the workspace root; empty means all of it.
+    pub(crate) fn parts(&self) -> &[String] {
+        &self.0
+    }
+
     fn on_disk(&self, workspace: &Path) -> PathBuf {
         self.0
             .iter()

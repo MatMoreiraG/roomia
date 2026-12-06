@@ -1294,7 +1294,8 @@ fn run_call(
     jobs::take_log_error()?;
     if let Some(worktree) = worktree {
         let mut turn = result?;
-        let mut head = worktree.seal(&job).context(WorktreeSealFailed)?;
+        let paths = jobs.declared_paths(&job);
+        let mut head = worktree.seal(&job, &paths).context(WorktreeSealFailed)?;
         if policy.check.enabled
             && let Some(started) = worktree_before.as_ref()
         {
@@ -1435,7 +1436,11 @@ fn check_gate(
                 (state.0.session_id.clone(), state.0.session_totals)
             };
             let next = fix_round(call, run, &session, totals, prompt)?;
-            let head = call.worktree.seal(call.job).context(WorktreeSealFailed)?;
+            let paths = call.jobs.declared_paths(call.job);
+            let head = call
+                .worktree
+                .seal(call.job, &paths)
+                .context(WorktreeSealFailed)?;
             let tokens = next
                 .usage
                 .input_tokens
