@@ -213,7 +213,7 @@ impl Rules {
     pub fn load(home: Option<&Path>, room: &Path) -> Self {
         let mut rules = Self::default();
         if let Some(home) = home {
-            let dir = home.join(".config/roomia");
+            let dir = settings::config_dir_for(home);
             if let Ok(text) = fs::read_to_string(dir.join("config.toml")) {
                 rules.apply(&text);
             }

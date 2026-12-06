@@ -107,12 +107,26 @@ impl Vault {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn pending_changes(
         &self,
         writer: &str,
         job: &str,
         checked: Option<&str>,
     ) -> Result<BTreeMap<String, PendingNote>> {
+        Ok(self.pending_and_skipped(writer, job, checked)?.0)
+    }
+
+    /// The job's queued note changes that still apply, and one line per change that no longer
+    /// does (the note was edited or its status changed since), so the landing can record what
+    /// was dropped instead of losing it with the queue.
+    pub(super) fn pending_and_skipped(
+        &self,
+        writer: &str,
+        job: &str,
+        checked: Option<&str>,
+    ) -> Result<(BTreeMap<String, PendingNote>, Vec<String>)> {
+        let mut skipped = Vec::new();
         let mut pending = BTreeMap::new();
         for change in self.read_changes(&self.change_draft(job)?)? {
             let actor = NoteActor::Agent { writer, job };
@@ -131,10 +145,11 @@ impl Vault {
                     "Warning: skipped vault change to {} from job {job}: {error:#}",
                     change.path
                 );
+                skipped.push(format!("{}: {error:#}", change.path));
             }
         }
         pending.retain(|_, note| note.before != note.after);
-        Ok(pending)
+        Ok((pending, skipped))
     }
 
     fn pending_note(&self, path: &str) -> Result<PendingNote> {
