@@ -20,6 +20,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     adapter::capture,
     jobs::Jobs,
+    leader_switch,
     room::Room,
     view::{self, Mode, Options},
 };
@@ -248,9 +249,26 @@ pub(crate) fn watch(
 ) {
     let jobs = Jobs::new(room);
     let mut notified = HashSet::new();
+    let mut notified_switches = HashSet::new();
     let mut first_scan = true;
     let mut deadline = None;
     while !closed.load(Ordering::Relaxed) {
+        if let Some(request) = leader_switch::pending(room)
+            && notified_switches.insert(request.id)
+        {
+            let content = format!(
+                "Leader switch requested: {} will take over. Before the handoff: read every \
+                 finished job result you have not read and dismiss each finished job (job_dismiss). \
+                 Then write the handoff to deliverables/handoff-leader.md (open work, rules, \
+                 messages, quota, files), and call handoff_done. Do not start new jobs.",
+                request.to
+            );
+            write(Some(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": {"content": content},
+            })));
+        }
         let unread = view::unread_jobs(
             room,
             &Options {

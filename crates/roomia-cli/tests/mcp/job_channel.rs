@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use roomia_core::{jobs::Jobs, room::atomic_write};
+use roomia_core::{jobs::Jobs, leader_switch, room::atomic_write};
 
 use super::*;
 
@@ -120,6 +120,98 @@ fn record(room: &Room, id: &str, status: &str, extra: Value) -> Result<PathBuf> 
     let path = dir.join(format!("{id}.json"));
     atomic_write(&path, &serde_json::to_vec(&job)?)?;
     Ok(path)
+}
+
+fn switch_command(room: &Room, fixture: &Path, args: &[&str]) -> Result<String> {
+    let output = cli(room, fixture)
+        .arg("leader-switch")
+        .args(args)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+#[test]
+fn sends_one_handoff_notice_for_each_leader_switch_request() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let mut client = Client::start(&room, dir.path(), &["--claude-channel"], false)?;
+    client.initialize("claude-code")?;
+    client.initialized()?;
+    let mut ids = Vec::new();
+    for account in ["account-one", "account-two"] {
+        let id = switch_command(&room, dir.path(), &["request", account])?;
+        assert!(!id.is_empty());
+        let notice = client.receive()?;
+        assert_eq!(
+            notice,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/claude/channel",
+                "params": {"content": format!(
+                    "Leader switch requested: {account} will take over. Before the handoff: read every \
+                     finished job result you have not read and dismiss each finished job (job_dismiss). \
+                     Then write the handoff to deliverables/handoff-leader.md (open work, rules, \
+                     messages, quota, files), and call handoff_done. Do not start new jobs."
+                )},
+            })
+        );
+        client.expect_quiet();
+        let status: Value = serde_json::from_str(&switch_command(&room, dir.path(), &["status"])?)?;
+        assert_eq!(status["id"], id.as_str());
+        assert_eq!(status["to"], account);
+        assert_eq!(status["ready"], false);
+        ids.push(id);
+    }
+    assert_ne!(ids[0], ids[1]);
+    switch_command(&room, dir.path(), &["cancel"])?;
+    assert_eq!(switch_command(&room, dir.path(), &["status"])?, "null");
+    client.close()
+}
+
+#[test]
+fn handoff_done_requires_a_request_and_refuses_unread_finishes_until_dismissed() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let mut client = Client::start(&room, dir.path(), &[], false)?;
+    client.initialize("claude-code")?;
+    client.initialized()?;
+
+    client.send(tool(3, "handoff_done", json!({})))?;
+    let response = client.receive()?;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("No pending leader switch request")
+    );
+
+    let id = leader_switch::request(&room, "account")?;
+    record(&room, "unread-finish", "done", json!({}))?;
+    client.send(tool(4, "handoff_done", json!({})))?;
+    let response = client.receive()?;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(
+        response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Finished jobs are unread (unread-finish)")
+    );
+    assert!(!leader_switch::ready(&room, &id));
+
+    client.send(tool(5, "job_dismiss", json!({"id": "unread-finish"})))?;
+    let response = client.receive()?;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    client.send(tool(6, "handoff_done", json!({})))?;
+    let response = client.receive()?;
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    assert!(leader_switch::ready(&room, &id));
+    client.close()
 }
 
 #[test]

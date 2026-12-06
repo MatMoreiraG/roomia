@@ -14,6 +14,7 @@ use roomia_core::{
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
     jobs::Jobs,
+    leader_switch,
     quota::Budgets,
     roles,
     room::Room,
@@ -73,6 +74,12 @@ enum Action {
     Handoff {
         #[command(subcommand)]
         command: HandoffAction,
+    },
+    /// Request, inspect, or cancel a leader switch.
+    #[command(hide = true)]
+    LeaderSwitch {
+        #[command(subcommand)]
+        action: LeaderSwitchAction,
     },
     /// Show room jobs in a status line.
     Statusline {
@@ -546,6 +553,13 @@ enum HandoffAction {
 }
 
 #[derive(Subcommand)]
+enum LeaderSwitchAction {
+    Request { account: String },
+    Status,
+    Cancel,
+}
+
+#[derive(Subcommand)]
 enum BacklogAction {
     List,
     Approve {
@@ -925,6 +939,30 @@ fn run(
         } => {
             can_delegate()?;
             println!("{}", handoff::gemini(&Room::open(room_path)?, &task)?);
+        }
+        Action::LeaderSwitch { action } => {
+            let room = Room::open(room_path)?;
+            match action {
+                LeaderSwitchAction::Request { account } => {
+                    human_command()?;
+                    println!("{}", leader_switch::request(&room, &account)?);
+                }
+                LeaderSwitchAction::Status => {
+                    let status = leader_switch::pending(&room).map(|request| {
+                        serde_json::json!({
+                            "id": request.id,
+                            "to": request.to,
+                            "requested_at": request.requested_at,
+                            "ready": leader_switch::ready(&room, &request.id),
+                        })
+                    });
+                    println!("{}", serde_json::to_string(&status)?);
+                }
+                LeaderSwitchAction::Cancel => {
+                    human_command()?;
+                    leader_switch::cancel(&room)?;
+                }
+            }
         }
         Action::Statusline {
             standalone,
