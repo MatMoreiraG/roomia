@@ -623,7 +623,10 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
             }
         })
         .filter_map(|mut job: JobSummary| {
-            job.role = job.role.filter(|role| crate::roles::valid_name(role));
+            job.role = job
+                .role
+                .filter(|role| crate::roles::valid_name(role))
+                .map(|role| crate::roles::current_name(&role).to_owned());
             let valid = !job.id.is_empty()
                 && job
                     .id
@@ -4381,19 +4384,19 @@ mod tests {
             [crate::estimates::MAX_FACTOR]
         );
         for n in 0..3 {
-            finished_job(&jobs, &format!("fast{n}"), Some("intern"), None, 10, true)?;
+            finished_job(&jobs, &format!("fast{n}"), Some("viewer"), None, 10, true)?;
         }
-        let late = finished_job(&jobs, "late1", Some("intern"), None, 30, true)?;
+        let late = finished_job(&jobs, "late1", Some("viewer"), None, 30, true)?;
         assert_eq!(late.overrun.context("overrun")?["kind"], "estimate");
-        // The same agent as a senior has no history, so reading jobs do not set its limit.
-        let senior = finished_job(&jobs, "senior1", Some("senior"), None, 30, true)?;
-        assert!(senior.overrun.is_none());
+        // The same agent as an operator has no history, so viewer jobs do not set its limit.
+        let operator = finished_job(&jobs, "operator1", Some("operator"), None, 30, true)?;
+        assert!(operator.overrun.is_none());
         let table = Estimates::load(room.path());
         // Two ordinary finishes (ratio 1) and the late one (ratio ~3).
-        let ratios = &table.series("codex", Some("intern")).unwrap().median;
+        let ratios = &table.series("codex", Some("viewer")).unwrap().median;
         assert_eq!(ratios.len(), 3);
         assert!((ratios[2] - 3.0).abs() < 0.2);
-        assert!(table.series("codex", Some("senior")).is_none());
+        assert!(table.series("codex", Some("operator")).is_none());
         Ok(())
     }
 

@@ -114,18 +114,19 @@ fn small_cap_note(role: &str, cap: u64, long_task: bool) -> Option<String> {
     (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
         if long_task {
             format!(
-                "Long task (>1500 characters): role {role} stops at {cap} weighted tokens; a large review may not fit, use junior or senior or split it."
+                "Long task (>1500 characters): role {role} stops at {cap} weighted tokens; a large review may not fit, use contributor or operator, or split it."
             )
         } else {
             format!(
-                "Role {role} stops at {cap} weighted tokens; a large review may not fit, use junior or senior or split it."
+                "Role {role} stops at {cap} weighted tokens; a large review may not fit, use contributor or operator, or split it."
             )
         }
     })
 }
 
-/// A review only reads code and writes a report. A leader once sent one as senior, hit the
-/// approval gate, and relaunched it as intern; point at the lighter role before that happens.
+/// A review only reads code and writes a report. A leader once sent one as senior (now
+/// operator), hit the approval gate, and relaunched it as intern (now viewer); point at the
+/// lighter role before that happens.
 fn review_role_note(
     settings: &Settings,
     policy: &roles::Policy,
@@ -278,6 +279,7 @@ impl Attempt {
             "estimate": self.config.estimate,
             "override_quota_prediction": self.config.override_quota_prediction,
             "quota_approved": self.config.quota_approved,
+            "role_approved": self.config.role_approved,
             "worktree": self.config.worktree,
             "read_only": self.config.read_only,
             "timeout_secs": self.config.timeout.as_secs(),
@@ -326,6 +328,7 @@ impl Attempt {
                 estimate: value["estimate"].as_f64(),
                 override_quota_prediction: value["override_quota_prediction"] == true,
                 quota_approved: value["quota_approved"] == true,
+                role_approved: value["role_approved"] == true,
                 worktree: value["worktree"].as_bool(),
                 read_only: value["read_only"] == true,
                 timeout: Duration::new(seconds, nanos as u32),
@@ -408,13 +411,7 @@ pub fn config(
     (config, mode)
 }
 
-pub fn call(
-    room: &Room,
-    name: &str,
-    task: &str,
-    mut options: Options,
-    ask: impl Fn(&str) -> Result<Option<bool>>,
-) -> Result<Value> {
+pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result<Value> {
     let settings = Settings::load(room.path())?;
     // The user may call an account by the name it chose; history and settings use the id.
     let names = roomia_core::names::Names::load();
@@ -509,17 +506,21 @@ pub fn call(
                 config.model.as_deref(),
                 options.allow_unknown_model,
             )?;
-            // A fallback must already qualify for the requested role. Ask only for the primary.
-            let request = |message: &str| if index == 0 { ask(message) } else { Ok(None) };
-            let role = settings.authorize_role(
-                room,
+            let grant = settings.authorize_role(
                 &roles,
                 instance.name(),
                 instance.adapter().name(),
                 options.role.as_deref(),
-                request,
             )?;
-            let cap = roles.capabilities(&role)?;
+            // A fallback must already qualify for the requested role. Ask only for the primary.
+            ensure!(
+                index == 0 || grant.above.is_none(),
+                "{}: role {} is above its highest role",
+                instance.name(),
+                grant.role
+            );
+            let role = grant.role.name();
+            let cap = roles.of(grant.role);
             if let Some(requested) = options
                 .effort
                 .as_deref()
@@ -528,16 +529,16 @@ pub fn call(
                 config.effort = Some(choices.effort(
                     instance.name(),
                     config.model.as_deref(),
-                    &role,
+                    role,
                     cap.max_effort,
                     requested,
                 )?);
             }
-            config.apply_role(&role, cap)?;
-            Ok(model_warning)
+            config.apply_role(role, cap)?;
+            Ok((model_warning, grant))
         };
-        let model_warning = match prepare() {
-            Ok(warning) => warning,
+        let (model_warning, grant) = match prepare() {
+            Ok(prepared) => prepared,
             Err(error) if index == 0 => {
                 let note = options.role.as_deref().and_then(|role| {
                     review_role_note(
@@ -605,6 +606,11 @@ pub fn call(
                         }
                     }),
             );
+        }
+        // Asked last, so the user is not asked about a call that something else refuses.
+        if let Some(ceiling) = grant.above {
+            approve_role(room, instance, grant.role, ceiling, task, &options)?;
+            config.role_approved = true;
         }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
@@ -798,6 +804,7 @@ fn approve_at_ask(
             account: instance.account_name(),
             detail: ask.details.clone(),
             percent: ask.percent,
+            role: None,
             task,
         },
     )?;
@@ -813,6 +820,51 @@ fn approve_at_ask(
     match call_approval::refusal(&request, state) {
         Some(refused) => Err(refused.into()),
         None => Ok(true),
+    }
+}
+
+/// A role above the agent's highest role starts only after the user approved it in the app
+/// (#98): the leader's call files a request and waits up to 60 s, as at a quota ask level. A
+/// denial or no answer refuses the call; roomia never tries another role or agent in its place.
+fn approve_role(
+    room: &Room,
+    instance: &Instance,
+    role: roles::Role,
+    ceiling: roles::Role,
+    task: &str,
+    options: &Options,
+) -> Result<()> {
+    let detail = format!("above {}'s highest role, {ceiling}", instance.name());
+    ensure!(
+        options.interactive,
+        "{}: role {role} is {detail}. Not started: approval is asked in the Roomia app only while \
+         a leader's call waits for it.",
+        instance.name()
+    );
+    let request = call_approval::file(
+        room.path(),
+        call_approval::New {
+            kind: call_approval::Kind::Role,
+            agent: instance.name(),
+            account: instance.account_name(),
+            detail,
+            percent: None,
+            role: Some(role.name()),
+            task,
+        },
+    )?;
+    if !options.mcp {
+        eprintln!(
+            "{} asks for role {role}, above its highest role {ceiling}. Waiting up to {} s for \
+             approval in the Roomia app.",
+            instance.name(),
+            call_approval::WAIT.num_seconds()
+        );
+    }
+    let state = call_approval::wait(room.path(), &request)?;
+    match call_approval::refusal(&request, state) {
+        Some(refused) => Err(refused.into()),
+        None => Ok(()),
     }
 }
 
@@ -1105,13 +1157,17 @@ mod tests {
         assert!(is_review_work("Look over the diff", Some("review")));
         assert!(!is_review_work("Review the bug and fix it", None));
         assert!(!is_review_work("Add a flag to the CLI", None));
-        let allowed = || [("intern", Deliverables), ("junior", Workspace)].into_iter();
-        let note = lighter_role_note("senior", Workspace, allowed()).unwrap();
-        assert!(note.contains("role senior can edit"));
-        assert!(note.contains("call it as intern"));
-        assert_eq!(lighter_role_note("intern", Deliverables, allowed()), None);
+        let allowed = || [("viewer", Deliverables), ("contributor", Workspace)].into_iter();
+        let note = lighter_role_note("operator", Workspace, allowed()).unwrap();
+        assert!(note.contains("role operator can edit"));
+        assert!(note.contains("call it as viewer"));
+        assert_eq!(lighter_role_note("viewer", Deliverables, allowed()), None);
         assert_eq!(
-            lighter_role_note("senior", Workspace, [("junior", Workspace)].into_iter()),
+            lighter_role_note(
+                "operator",
+                Workspace,
+                [("contributor", Workspace)].into_iter()
+            ),
             None
         );
     }
@@ -1216,47 +1272,54 @@ mod tests {
         use roomia_core::roles::EditScope::{Deliverables, ReadOnly, Workspace};
         let outside = "Review it and write to docs/review.md when done.";
         assert!(
-            outside_deliverables("intern", Deliverables, outside)
+            outside_deliverables("viewer", Deliverables, outside)
                 .unwrap()
                 .contains("docs/review.md")
         );
         assert!(
-            outside_deliverables("intern", ReadOnly, outside)
+            outside_deliverables("viewer", ReadOnly, outside)
                 .unwrap()
                 .contains("read-only")
         );
         assert!(
-            outside_deliverables("senior", ReadOnly, "Write to `.roomia/deliverables/a.md`.")
-                .unwrap()
-                .contains("read-only")
+            outside_deliverables(
+                "operator",
+                ReadOnly,
+                "Write to `.roomia/deliverables/a.md`."
+            )
+            .unwrap()
+            .contains("read-only")
         );
-        assert_eq!(outside_deliverables("junior", Workspace, outside), None);
+        assert_eq!(
+            outside_deliverables("contributor", Workspace, outside),
+            None
+        );
         assert_eq!(
             outside_deliverables(
-                "intern",
+                "viewer",
                 Deliverables,
                 "Write to `.roomia/deliverables/a.md`."
             ),
             None
         );
         assert_eq!(
-            outside_deliverables("intern", Deliverables, "Read crates/a.rs."),
+            outside_deliverables("viewer", Deliverables, "Read crates/a.rs."),
             None
         );
     }
 
     #[test]
     fn only_small_role_caps_are_announced_before_the_call() {
-        let note = small_cap_note("intern", 120_000, false).unwrap();
-        assert!(note.contains("intern") && note.contains("120000"));
+        let note = small_cap_note("viewer", 120_000, false).unwrap();
+        assert!(note.contains("viewer") && note.contains("120000"));
         assert_eq!(
-            small_cap_note("intern", 120_000, true)
+            small_cap_note("viewer", 120_000, true)
                 .unwrap()
                 .lines()
                 .count(),
             1
         );
-        assert_eq!(small_cap_note("senior", 3_000_000, false), None);
+        assert_eq!(small_cap_note("operator", 3_000_000, false), None);
     }
 
     #[test]
@@ -1276,7 +1339,7 @@ mod tests {
         assert_eq!(agent.effort, Some(Effort::Medium));
         let choices = Choices::load(&Instance::resolve(&room, &settings, "codex")?, &settings);
         let mut config = agent;
-        config.effort = Some(choices.effort("codex", None, "senior", Effort::Max, "max")?);
+        config.effort = Some(choices.effort("codex", None, "operator", Effort::Max, "max")?);
         let attempt = Attempt {
             account_dir: None,
             agent: Agent::Codex,

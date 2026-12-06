@@ -10,8 +10,9 @@
 //! deadline reads as expired even when nobody wrote that, so a request left by a call that crashed
 //! is harmless: no one waits on it, the app no longer shows it and a late answer does not land.
 //!
-//! `kind` says what is asked. Only the quota ask level files requests today; a role above the
-//! agent's ceiling (#98) is meant to reuse the same files, dialog and wait.
+//! `kind` says what is asked: a call past the quota ask level, or a call that asks for a role
+//! above the agent's highest one (#98). Both use the same files, dialog and wait. A kind written
+//! by a newer roomia reads as [`Kind::Other`], so an older app still shows and answers it.
 
 use std::{
     fs::{self, File},
@@ -42,6 +43,8 @@ const TASK_CHARS: usize = 200;
 pub enum Kind {
     /// The call takes an account past its quota ask level.
     QuotaAsk,
+    /// The call asks for a role above the agent's highest role.
+    Role,
     /// A kind this build does not know, written by a newer roomia.
     #[serde(other)]
     Other,
@@ -74,6 +77,8 @@ pub struct New<'a> {
     pub detail: String,
     /// The usage that triggered the request, when the kind has one.
     pub percent: Option<f32>,
+    /// The role the call asks for, for [`Kind::Role`].
+    pub role: Option<&'a str>,
     pub task: &'a str,
 }
 
@@ -86,6 +91,8 @@ pub struct Request {
     pub detail: String,
     #[serde(default)]
     pub percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// The task's first line, shortened.
     #[serde(default)]
     pub task: String,
@@ -108,6 +115,7 @@ impl Request {
             account: new.account.to_owned(),
             detail: new.detail,
             percent: new.percent,
+            role: new.role.map(str::to_owned),
             task: first_line(new.task),
             created: now,
             expires: now + WAIT,
@@ -180,16 +188,28 @@ pub fn refusal(request: &Request, state: State) -> Option<Refused> {
             WAIT.num_seconds()
         ),
     };
-    let why = match request.kind {
-        Kind::QuotaAsk => format!(
-            "it would use account {} past its quota ask level ({})",
-            request.account, request.detail
+    let (why, instead) = match request.kind {
+        Kind::QuotaAsk => (
+            format!(
+                "it would use account {} past its quota ask level ({})",
+                request.account, request.detail
+            ),
+            "Choose another agent or account.",
         ),
-        Kind::Other => request.detail.clone(),
+        // Roomia never picks another role or agent by itself: the leader decides.
+        Kind::Role => (
+            format!(
+                "it asked for role {} ({})",
+                request.role.as_deref().unwrap_or("unknown"),
+                request.detail
+            ),
+            "Choose a role within the agent's highest role, or another agent.",
+        ),
+        Kind::Other => (request.detail.clone(), "Choose another agent or account."),
     };
     Some(Refused(format!(
         "Call to {} refused and not started: {outcome}; {why}. Do not repeat the same call. \
-         Choose another agent or account.",
+         {instead}",
         request.agent
     )))
 }
@@ -353,8 +373,41 @@ mod tests {
             account: "claude2",
             detail: "reached: 5 h 72% (ask 70, cap 85)".into(),
             percent: Some(72.0),
+            role: None,
             task: "Fix the parser\nmore lines",
         }
+    }
+
+    fn role_request() -> New<'static> {
+        New {
+            kind: Kind::Role,
+            agent: "opencode",
+            account: "opencode",
+            detail: "above opencode's highest role, contributor".into(),
+            percent: None,
+            role: Some("operator"),
+            task: "Run the tests",
+        }
+    }
+
+    #[test]
+    fn a_role_request_says_which_role_and_never_suggests_one_by_itself() -> Result<()> {
+        let request = Request::new(role_request(), Utc::now());
+        let value = serde_json::to_value(&request)?;
+        assert_eq!(value["kind"], "role");
+        assert_eq!(value["role"], "operator");
+        let read: Request = serde_json::from_value(value)?;
+        assert_eq!(read.kind, Kind::Role);
+        let denied = refusal(&request, State::Denied).unwrap().to_string();
+        assert!(denied.contains("DENIED"), "{denied}");
+        assert!(denied.contains("role operator"), "{denied}");
+        assert!(denied.contains("Do not repeat the same call"), "{denied}");
+        let silent = refusal(&request, State::Expired).unwrap().to_string();
+        assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
+        // A quota request leaves the role out of the file.
+        let quota = serde_json::to_value(Request::new(new(), Utc::now()))?;
+        assert!(quota.get("role").is_none());
+        Ok(())
     }
 
     fn time(text: &str) -> DateTime<Utc> {

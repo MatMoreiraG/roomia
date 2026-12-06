@@ -359,13 +359,29 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let mut role = crate::roles::Policy::load(&room)?.resolve(
+        let mut policy = crate::roles::Policy::load(&room)?;
+        policy.operator = true;
+        // Copilot's highest role is contributor, which has no shell.
+        let contributor = policy.resolve(
             &room,
             "copilot",
             "copilot",
             &Default::default(),
             None,
-            |_| Ok(None),
+            false,
+        )?;
+        assert_eq!(contributor.name, "contributor");
+        let cmd = headless_cmd(&config, &room, None, "prompt", &contributor);
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.windows(2).any(|pair| pair == ["--deny-tool", "shell"]));
+        // Operator, approved by the user for this call, keeps it.
+        let mut role = policy.resolve(
+            &room,
+            "copilot",
+            "copilot",
+            &Default::default(),
+            Some("operator"),
+            true,
         )?;
         let cmd = headless_cmd(&config, &room, Some("session-1"), "prompt", &role);
         let args: Vec<_> = cmd.get_args().collect();

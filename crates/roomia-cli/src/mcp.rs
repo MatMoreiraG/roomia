@@ -568,6 +568,7 @@ fn tools(room: &Room) -> Vec<Value> {
     names.insert(0, "auto".into());
     let call_agent = json!({"type": "string", "enum": names, "default": "auto"});
     let tier = json!({"type": "string", "enum": ["junior", "senior"]});
+    let role = json!({"type": "string", "enum": ["viewer", "contributor", "operator"], "description": "viewer reads and writes its own report; contributor also edits its own copy, without a shell; operator also builds and tests. Omit it for the agent's default. Above the agent's highest role (room_status max_role) the call waits up to 60 s for the user's approval in the Roomia app; a denial or no answer refuses it, so do not repeat it. A disabled role is refused outright."});
     let string = json!({"type": "string"});
     let kind = json!({"type": "string", "description": "Kind of work such as review or explain; auto routing uses only agents that list it in routes."});
     let job = json!({"type": ["string", "integer"], "description": "Chair number such as 3, finished chair such as 3F or 3X, or a job ID."});
@@ -595,7 +596,7 @@ fn tools(room: &Room) -> Vec<Value> {
     let mut call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
-        json!({"agent": call_agent, "task": string, "plan": plan, "role": string, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}}),
+        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}}),
         &["task", "plan"],
     );
     call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
@@ -882,12 +883,7 @@ fn call_tool(
                 let policy = roles::Policy::load(room)?;
                 let settings = Settings::load(room.path())?;
                 let instance = instances::Instance::resolve(room, &settings, name)?;
-                settings.validate_call_role(
-                    &policy,
-                    instance.name(),
-                    instance.adapter().name(),
-                    role,
-                )?;
+                settings.validate_call_role(&policy, instance.name(), role)?;
             }
             let (ask, reason) = ask()?;
             if reason.is_none()
@@ -954,7 +950,6 @@ fn call_tool(
                     plan: Some(plan),
                     paths,
                 },
-                |question| Ok(connection.ask(question, write)),
             );
             let result = result.map(|mut result| {
                 let names = Names::load();
@@ -1247,7 +1242,6 @@ fn call_tool(
                     agents,
                     mcp: true,
                 },
-                |question| Ok(connection.ask(question, write)),
             )
         }
         "agent_lesson" => lesson_log::add(

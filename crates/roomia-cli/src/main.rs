@@ -152,8 +152,6 @@ enum Action {
     },
     /// Remove a workspace from the trust list.
     Untrust { path: Option<PathBuf> },
-    /// Approve a pending role request.
-    ApproveRole { id: String },
     /// Show or set quota caps for delegated calls.
     Limits {
         #[command(subcommand)]
@@ -822,6 +820,9 @@ fn agent_roles(room: &Room) -> Result<serde_json::Value> {
         "trusted": roles.trusted,
         "trust_notice": (!roles.trusted).then(|| trust::notice(room)),
         "ignored_settings": settings.ignored_settings(&policy, &roles),
+        "operator_enabled": roles.operator,
+        // [roles.NAME] tables from before #98: roles are fixed in code now.
+        "obsolete_settings": roles.obsolete,
     }))
 }
 
@@ -1280,10 +1281,6 @@ fn run(
                 trust::set(&trust_path(path, explicit_room)?, false)?.display()
             );
         }
-        Action::ApproveRole { id } => {
-            human_command()?;
-            println!("{}", roles::approve(explicit_room, &id)?);
-        }
         Action::Limits {
             action:
                 Some(LimitsAction::Set {
@@ -1387,7 +1384,6 @@ fn run(
                     interactive: true,
                     ..Default::default()
                 },
-                |_| Ok(None),
             )?;
             if let Some(text) = result["text"].as_str() {
                 if let Some(role) = result["role"].as_str() {
@@ -1590,7 +1586,6 @@ fn run(
                             agents: agents.into_iter().collect(),
                             mcp: false,
                         },
-                        |_| Ok(None),
                     )?;
                     plan::print_status(&reply);
                 }

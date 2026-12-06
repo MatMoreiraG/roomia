@@ -4,7 +4,7 @@
 //! --process-model in-process --export FILE` in the call's workdir and reads the reply from
 //! stdout. A read-only call uses `normal`, which auto-approves only read-only tools (a write is
 //! rejected in print mode); a writing call uses `smart`, which also auto-approves the edits and
-//! safe commands a junior or senior role needs. `--process-model in-process` keeps the agent loop
+//! safe commands an operator needs. `--process-model in-process` keeps the agent loop
 //! inside roomia's role sandbox instead of the shared background daemon. The reply's session id
 //! and token totals come from the `--export` file the CLI writes next to its own state. Devin
 //! quota comes from `quota::read_devin` (its `/usage` screen, read on a pseudo-terminal); a
@@ -130,8 +130,8 @@ fn finish_call(
 fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
-        "devin: the {} role restricts the shell, which the Devin CLI cannot enforce in a \
-         headless call; use a role with shell = [\"*\"] (junior or senior)",
+        "devin: the {} role has no shell, and the Devin CLI cannot turn its shell off in a \
+         headless call; only the operator role can run it",
         role.name
     );
     Ok(())
@@ -475,10 +475,12 @@ mod tests {
     use super::*;
     use crate::roles::{Assignment, Policy};
 
+    /// A devin role as a call gets it, with the operator role switched on whatever the
+    /// platform's default.
     fn role(room: &Room, name: Option<&str>) -> Result<Resolved> {
-        Policy::load(room)?.resolve(room, "devin", "devin", &Assignment::default(), name, |_| {
-            Ok(None)
-        })
+        let mut policy = Policy::load(room)?;
+        policy.operator = true;
+        policy.resolve(room, "devin", "devin", &Assignment::default(), name, false)
     }
 
     fn args(cmd: &Command) -> Vec<String> {
@@ -497,7 +499,7 @@ mod tests {
             args: vec!["--fixture".into()],
             ..Config::default()
         };
-        let mut role = role(&room, Some("junior"))?;
+        let mut role = role(&room, Some("operator"))?;
         let export = export_path(&home);
         let cmd = headless_cmd(&config, &room, Some("chat-1"), "prompt", &role, &export);
         assert_eq!(
@@ -549,11 +551,17 @@ mod tests {
     fn roles_without_a_free_shell_are_refused() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        assert!(ensure_role(&role(&room, Some("junior"))?).is_ok());
-        let error = ensure_role(&role(&room, Some("intern"))?)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("intern role restricts the shell"), "{error}");
+        assert!(ensure_role(&role(&room, Some("operator"))?).is_ok());
+        assert_eq!(role(&room, None)?.name, "operator");
+        for name in ["viewer", "contributor"] {
+            let error = ensure_role(&role(&room, Some(name))?)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("{name} role has no shell")),
+                "{error}"
+            );
+        }
         Ok(())
     }
 

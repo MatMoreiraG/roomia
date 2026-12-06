@@ -721,8 +721,8 @@ agents = ["claude", "claude2", "opencode"]
 chairs = 2
 [workspace]
 worktrees = false
-[roles.senior]
-max_time = "30m"
+[roles]
+operator = false
 [routing.claude]
 model = "opus"
 weight = 5
@@ -741,6 +741,7 @@ model = "sonnet"
         let policy = RoomPolicy::parse(&rendered.room)?;
         assert_eq!(policy.chairs, 2);
         assert_eq!(policy.worktrees, Some(false));
+        assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.operator);
         assert_eq!(room_profile(&rendered.room)?.as_deref(), Some("test"));
         let settings = Settings::parse_at(&rendered.routing, dir.path())?;
         assert_eq!(settings.model("claude"), Some("opus"));
@@ -848,7 +849,7 @@ weekly_cap = 80
             ("[routing.nope]\nadapter = \"nope\"\n", "unknown adapter"),
             ("[sandbox]\nhome = \"open\"\n", "home"),
             ("[lessons]\nmax_lines = 0\n", "max_lines"),
-            ("[roles.senior]\nmax_effort = \"huge\"\n", "effort"),
+            ("[roles]\noperator = \"yes\"\n", "roles.operator"),
             ("agents = []\n", "at least one"),
             ("agents = [\"codex\", \"codex\"]\n", "twice"),
             (
@@ -869,8 +870,8 @@ weekly_cap = 80
                 "never offered",
             ),
             (
-                "leader_may_change = [\"roles.senior.can\"]\n[roles.senior]\ncan = [\"edit\"]\n",
-                "commit or push",
+                "leader_may_change = [\"roles.operator\"]\n[roles]\noperator = true\n",
+                "user's trust choices",
             ),
             (
                 "leader_may_change = [\"limits.claude.weekly_cap\"]\n[limits.claude]\nweekly_cap = 50\n",

@@ -1,20 +1,40 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+//! Called-agent roles (#98). Three roles, fixed in code, lowest first:
+//!
+//! - `viewer` reads the workspace and writes its own report under `deliverables/`; no edits
+//!   elsewhere, no shell.
+//! - `contributor` is a viewer that also edits files in its own disposable copy; no shell, so it
+//!   runs no tests (the check gate and the merge queue do).
+//! - `operator` is a contributor with a shell: it builds and tests inside its copy.
+//!
+//! No called role commits, pushes or lands: roomia commits the job's diff, the merge queue tests
+//! and lands it, and the leader reviews. The leader is not one of these roles and keeps the
+//! user's own CLI permissions.
+//!
+//! Each agent has one setting, its highest role (`role` in routing.toml, the ceiling). A call may
+//! ask for a role above it: the leader's call waits while the user approves or denies it in the
+//! app ([`crate::call_approval`]), and nothing else answers. A denial or no answer refuses the
+//! call; roomia never picks another role or agent in its place. In a folder that is not trusted,
+//! routing.toml cannot raise an agent's ceiling above its built-in one, but the user can still
+//! approve one call above it.
+//!
+//! `[roles] operator` in room.toml switches the operator role on or off for every agent. It is on
+//! by default where roomia has a real sandbox (Linux) and off elsewhere. Only the user changes
+//! it (the leader never can, see `profile::leader`). Off, a call that asks for operator is refused
+//! outright, with no approval asked.
+//!
+//! Files from before #98 still load: `intern`, `junior` and `senior` read as viewer, contributor
+//! and operator, the old `default_role`, `max_role` and `roles` keys give the ceiling, and old
+//! `[roles.NAME]` tables are ignored. The names map by what each role was trusted with, never
+//! upward: an intern only wrote reports (viewer), a junior edited the workspace (contributor; it
+//! also had a shell, which contributors no longer get because the check gate runs the tests), and
+//! a senior also committed (operator, without the commit: roomia commits the job's diff now).
 
-use anyhow::{Context, Result, bail, ensure};
+use std::{collections::BTreeSet, fmt, fs, io, str::FromStr, time::Duration};
+
+use anyhow::{Context, Error, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
-use crate::{
-    adapter::Effort,
-    call_policy::{field, known_fields, parse_duration},
-    room::Room,
-    state, trust,
-};
+use crate::{adapter::Effort, call_policy::field, room::Room, trust};
 
 mod audit;
 pub(crate) use audit::{Audit, Protection, git_hooks};
@@ -25,8 +45,8 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # chairs = 4
 # [workspace]
 # path = "."  # relative to the folder holding .roomia, or an absolute path
-# default_junior = "exclusive"
-# default_senior = "shared"
+# default_junior = "exclusive"  # lock for viewer and contributor jobs when worktrees are off
+# default_senior = "shared"  # lock for operator jobs when worktrees are off
 # worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
 # [merge]
 # on_conflict = "ask_leader"  # ask_leader | same_agent | resolver
@@ -82,68 +102,17 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # hide = []
 # [protect]
 # paths = [".env*", "**/.env*"]
+# [roles]
+# operator = true  # on by default on Linux, where a real sandbox exists; off elsewhere
 #
-# leader is implicit and cannot be assigned to a called agent.
-# Set enabled = false to remove a preset. New roles start with intern permissions.
-# [roles.senior]
-# enabled = true
-# rank = 2
-# can = ["edit", "commit"]
-# edit_scope = "workspace"
-# shell = ["*"]
-# dependencies = true
-# protected_paths = []
-# network = true
-# delegate = false
-# room_writes = true
-# session_continue = true
-# chairs = false
-# max_time = "60m"
-# max_effort = "max"
-# max_tokens = 300000  # warning threshold shown when a job fails, in new input + output + a tenth of cache reads
-# hard_max_tokens = 3000000
-# [roles.junior]
-# enabled = true
-# rank = 1
-# can = ["edit"]
-# edit_scope = "workspace"
-# shell = ["*"]
-# dependencies = true
-# protected_paths = []
-# network = true
-# delegate = false
-# room_writes = true
-# session_continue = true
-# chairs = false
-# max_time = "60m"
-# max_effort = "max"
-# max_tokens = 300000
-# [roles.intern]
-# enabled = true
-# rank = 0
-# can = ["edit"]
-# edit_scope = "deliverables"
-# shell = ["git --no-pager show --no-ext-diff --no-textconv", "git --no-pager diff --no-ext-diff --no-textconv", "git --no-pager log --no-ext-diff --no-textconv", "git --no-pager status"]
-# dependencies = false
-# protected_paths = []
-# network = true
-# delegate = false
-# room_writes = false
-# session_continue = false
-# chairs = false
-# max_time = "15m"
-# max_effort = "medium"
-# max_tokens = 120000
+# Called roles are fixed in code: viewer reads and writes its own report, contributor also edits
+# its own copy of the workspace, operator also gets a shell to build and test. No called role
+# commits, pushes or lands. Set each agent's highest role with role in routing.toml.
 "#;
 
-/// The intern's Git policy uses literal commands. Each adapter must enforce the allowlist
-/// or disable its shell tool.
-const READ_ONLY_GIT: [&str; 4] = [
-    "git --no-pager show --no-ext-diff --no-textconv",
-    "git --no-pager diff --no-ext-diff --no-textconv",
-    "git --no-pager log --no-ext-diff --no-textconv",
-    "git --no-pager status",
-];
+/// Whether called agents may get the operator role when room.toml does not say (#98): on where
+/// roomia has a real sandbox (bubblewrap on Linux), off elsewhere.
+pub const OPERATOR_DEFAULT: bool = cfg!(target_os = "linux");
 
 pub(crate) const CARGO_VERIFICATION_COMMANDS: [&str; 4] =
     ["cargo test", "cargo build", "cargo clippy", "cargo fmt"];
@@ -162,6 +131,80 @@ pub enum EditScope {
     ReadOnly,
     Deliverables,
     Workspace,
+}
+
+/// A called agent's role, lowest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Contributor,
+    Operator,
+}
+
+impl Role {
+    pub const ALL: [Self; 3] = [Self::Viewer, Self::Contributor, Self::Operator];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Contributor => "contributor",
+            Self::Operator => "operator",
+        }
+    }
+
+    /// What the role may do. The same for every room and agent.
+    fn capabilities(self) -> Capabilities {
+        let viewer = self == Self::Viewer;
+        Capabilities {
+            rank: self as u32,
+            can: [Action::Edit].into(),
+            edit_scope: if viewer {
+                EditScope::Deliverables
+            } else {
+                EditScope::Workspace
+            },
+            shell: if self == Self::Operator {
+                vec!["*".into()]
+            } else {
+                Vec::new()
+            },
+            dependencies: !viewer,
+            protected_paths: Vec::new(),
+            network: true,
+            delegate: false,
+            room_writes: !viewer,
+            session_continue: !viewer,
+            chairs: false,
+            max_time: Duration::from_secs(if viewer { 900 } else { 3600 }),
+            max_effort: if viewer { Effort::Medium } else { Effort::Max },
+            max_tokens: if viewer { 120_000 } else { 300_000 },
+            hard_max_tokens: (!viewer).then_some(3_000_000),
+        }
+    }
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for Role {
+    type Err = Error;
+
+    /// A role by name. The names before #98 still read: an intern is a viewer, a junior a
+    /// contributor and a senior an operator.
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "viewer" | "intern" => Ok(Self::Viewer),
+            "contributor" | "junior" => Ok(Self::Contributor),
+            "operator" | "senior" => Ok(Self::Operator),
+            _ => bail!(
+                "unknown called role {name:?}; the roles are viewer, contributor and operator"
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -184,42 +227,6 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    fn preset(rank: u32) -> Self {
-        Self {
-            rank,
-            can: if rank == 2 {
-                [Action::Edit, Action::Commit].into()
-            } else {
-                [Action::Edit].into()
-            },
-            edit_scope: if rank == 0 {
-                EditScope::Deliverables
-            } else {
-                EditScope::Workspace
-            },
-            shell: if rank == 0 {
-                READ_ONLY_GIT.iter().map(|item| item.to_string()).collect()
-            } else {
-                vec!["*".into()]
-            },
-            dependencies: rank != 0,
-            protected_paths: vec![],
-            network: true,
-            delegate: false,
-            room_writes: rank != 0,
-            session_continue: rank != 0,
-            chairs: false,
-            max_time: Duration::from_secs(if rank == 0 { 900 } else { 3600 }),
-            max_effort: if rank == 0 {
-                Effort::Medium
-            } else {
-                Effort::Max
-            },
-            max_tokens: if rank == 0 { 120_000 } else { 300_000 },
-            hard_max_tokens: (rank >= 1).then_some(3_000_000),
-        }
-    }
-
     pub fn scope(&self) -> EditScope {
         if self.can.contains(&Action::Edit) {
             self.edit_scope
@@ -242,155 +249,108 @@ impl Capabilities {
     fn token_cap(&self) -> u64 {
         self.hard_max_tokens.unwrap_or(self.max_tokens)
     }
-
-    fn within(&self, ceiling: &Self) -> bool {
-        self.rank <= ceiling.rank
-            && self.can.is_subset(&ceiling.can)
-            && self.edit_scope <= ceiling.edit_scope
-            && (ceiling.shell.iter().any(|item| item == "*")
-                || self.shell.iter().all(|item| ceiling.shell.contains(item)))
-            && self.dependencies <= ceiling.dependencies
-            && self.network <= ceiling.network
-            && self.delegate <= ceiling.delegate
-            && self.room_writes <= ceiling.room_writes
-            && self.session_continue <= ceiling.session_continue
-            && self.chairs <= ceiling.chairs
-            && ceiling
-                .protected_paths
-                .iter()
-                .all(|item| self.protected_paths.contains(item))
-            && self.max_time <= ceiling.max_time
-            && self.max_effort <= ceiling.max_effort
-            && self.token_cap() <= ceiling.token_cap()
-    }
-
-    fn apply(
-        &mut self,
-        mut table: toml::Table,
-        name: &str,
-        trusted: bool,
-        ignored: &mut Vec<String>,
-    ) -> Result<bool> {
-        let enabled = field(&mut table, "enabled")?.unwrap_or(true);
-        macro_rules! apply {
-            ($key:ident, $narrower:expr) => {
-                if let Some(value) = field(&mut table, stringify!($key))? {
-                    if trusted || ($narrower)(&value, &self.$key) {
-                        self.$key = value;
-                    } else {
-                        ignored.push(format!("roles.{name}.{}", stringify!($key)));
-                    }
-                }
-            };
-        }
-        let less = |new: &bool, old: &bool| new <= old;
-        apply!(rank, |new, old| new == old);
-        apply!(can, |new: &BTreeSet<Action>, old| new.is_subset(old));
-        apply!(edit_scope, |new, old| new <= old);
-        apply!(shell, |new: &Vec<String>, old: &Vec<String>| old
-            .iter()
-            .any(|item| item == "*")
-            || new.iter().all(|item| old.contains(item)));
-        apply!(dependencies, less);
-        apply!(protected_paths, |new: &Vec<String>, old: &Vec<String>| old
-            .iter()
-            .all(|item| new.contains(item)));
-        apply!(network, less);
-        apply!(delegate, less);
-        apply!(room_writes, less);
-        apply!(session_continue, less);
-        apply!(chairs, less);
-        if let Some(cap) = field::<u64>(&mut table, "hard_max_tokens")? {
-            if trusted || cap <= self.token_cap() {
-                self.hard_max_tokens = Some(cap);
-            } else {
-                ignored.push(format!("roles.{name}.hard_max_tokens"));
-            }
-        }
-        apply!(max_tokens, |new, old| new <= old);
-        apply!(max_effort, |new, old| new <= old);
-        if let Some(limit) = field::<String>(&mut table, "max_time")? {
-            let limit = parse_duration(&limit)?;
-            if trusted || limit <= self.max_time {
-                self.max_time = limit;
-            } else {
-                ignored.push(format!("roles.{name}.max_time"));
-            }
-        }
-        known_fields(&table, &format!("roles.{name}"))?;
-        Ok(enabled)
-    }
 }
 
+/// An agent's role setting in routing.toml: its highest role.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Assignment {
-    role: Option<String>,
-    default_role: Option<String>,
-    max_role: Option<String>,
-    lock_role: bool,
-    roles: Option<Vec<String>>,
+    ceiling: Option<Role>,
+    /// The key that set it, for the notice of a folder that is not trusted.
+    key: &'static str,
 }
 
 impl Assignment {
+    /// Reads `role`, and the keys older files used instead. Before #98 `roles` locked an agent to
+    /// a list, and `role = "auto"` let a call pick up to `max_role` (else `default_role`). The
+    /// highest role each of those allowed without asking is the ceiling now. `lock_role` is read
+    /// and dropped: a role above the ceiling is always the user's call, in the app.
     pub(crate) fn take(table: &mut toml::Table) -> Result<Self> {
-        Ok(Self {
-            role: field(table, "role")?,
-            default_role: field(table, "default_role")?,
-            max_role: field(table, "max_role")?,
-            lock_role: field(table, "lock_role")?.unwrap_or_default(),
-            roles: field(table, "roles")?,
-        })
+        let role: Option<String> = field(table, "role")?;
+        let default_role: Option<String> = field(table, "default_role")?;
+        let max_role: Option<String> = field(table, "max_role")?;
+        let _: Option<bool> = field(table, "lock_role")?;
+        let listed: Option<Vec<String>> = field(table, "roles")?;
+        let parse = |key: &'static str, name: &str| -> Result<Self> {
+            Ok(Self {
+                ceiling: Some(
+                    name.parse::<Role>()
+                        .with_context(|| format!("invalid {key}"))?,
+                ),
+                key,
+            })
+        };
+        if let Some(listed) = listed {
+            // Custom roles are gone; names other than the three (or their old names) are skipped.
+            return Ok(Self {
+                ceiling: Some(
+                    listed
+                        .iter()
+                        .filter_map(|name| name.parse::<Role>().ok())
+                        .max()
+                        .unwrap_or(Role::Viewer),
+                ),
+                key: "roles",
+            });
+        }
+        match role.as_deref() {
+            Some("auto") => match (max_role, default_role) {
+                (Some(name), _) => parse("max_role", &name),
+                (None, Some(name)) => parse("default_role", &name),
+                (None, None) => Ok(Self::default()),
+            },
+            Some(name) => parse("role", name),
+            None => Ok(Self::default()),
+        }
     }
 
+    /// In a folder that is not trusted, a ceiling above the agent's built-in one is ignored.
     pub(crate) fn ignored(&self, agent: &str, adapter: &str, out: &mut Vec<String>) {
-        for (key, set) in [
-            (
-                "role",
-                self.role
-                    .as_deref()
-                    .is_some_and(|role| role != default_role(adapter)),
-            ),
-            (
-                "default_role",
-                self.default_role
-                    .as_deref()
-                    .is_some_and(|role| role != default_role(adapter)),
-            ),
-            (
-                "max_role",
-                self.max_role
-                    .as_deref()
-                    .is_some_and(|role| role != default_role(adapter)),
-            ),
-        ] {
-            if set {
-                out.push(format!("{agent}.{key}"));
-            }
+        if self
+            .ceiling
+            .is_some_and(|ceiling| ceiling > default_role(adapter))
+        {
+            out.push(format!("{agent}.{}", self.key));
         }
     }
 }
 
-pub(crate) fn default_role(agent: &str) -> &'static str {
-    match agent {
-        "codex" | "claude" | "agy" => "senior",
-        "opencode" | "copilot" | "cursor" | "devin" => "junior",
-        _ => "intern",
+/// The highest role an agent gets without asking when routing.toml does not set one. Cursor and
+/// Devin cannot turn their shell off in a headless call, so they need operator to run at all.
+pub(crate) fn default_role(adapter: &str) -> Role {
+    match adapter {
+        "codex" | "claude" | "agy" | "cursor" | "devin" => Role::Operator,
+        "opencode" | "copilot" => Role::Contributor,
+        _ => Role::Viewer,
     }
 }
 
 pub struct Policy {
     pub trusted: bool,
-    roles: BTreeMap<String, Capabilities>,
+    /// Whether called agents may get the operator role at all (`[roles] operator`).
+    pub operator: bool,
+    capabilities: [Capabilities; 3],
     protected: Vec<String>,
     pub ignored: Vec<String>,
+    /// Settings from before #98 that no longer do anything, such as `[roles.senior]` tables.
+    pub obsolete: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Resolved {
     pub name: String,
+    pub role: Role,
     pub trusted: bool,
     pub capabilities: Capabilities,
     pub protection: Protection,
+}
+
+/// The role a call gets, and whether the user must approve it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub role: Role,
+    /// The agent's highest role, when the call asks for more: the user approves the call in the
+    /// app before it starts.
+    pub above: Option<Role>,
 }
 
 /// Tokens counted against the role caps: new input plus output, with cache reads at a tenth.
@@ -404,8 +364,10 @@ pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
 }
 
 impl Resolved {
+    /// Claude asks before running cargo even with an open shell; an operator that edits the
+    /// workspace builds and tests without asking.
     pub(crate) fn preapproves_cargo(&self) -> bool {
-        self.name == "senior"
+        self.role == Role::Operator
             && self.capabilities.scope() == EditScope::Workspace
             && self.capabilities.unrestricted_shell()
     }
@@ -444,12 +406,17 @@ impl Resolved {
 
 #[derive(Serialize)]
 pub struct AgentRoles {
-    pub role: String,
-    pub default_role: String,
+    /// The highest role a call gets without asking.
     pub max_role: String,
-    pub locked: bool,
+    /// The role of a call that names none: the highest role, or contributor while operator is
+    /// turned off.
+    pub default_role: String,
+    /// Roles a call gets without asking, lowest first.
     pub allowed_roles: Vec<String>,
+    /// Roles a call may ask for; each waits for the user's approval in the app.
     pub approval_roles: Vec<String>,
+    /// Roles turned off in this room for every agent.
+    pub disabled_roles: Vec<String>,
     pub can: BTreeSet<Action>,
 }
 
@@ -467,23 +434,22 @@ impl Policy {
     /// The role policy of a parsed room.toml (or a profile's room settings).
     pub(crate) fn from_table(mut root: toml::Table, trusted: bool) -> Result<Self> {
         let mut ignored = Vec::new();
-        let mut roles: BTreeMap<_, _> = ["intern", "junior", "senior"]
-            .into_iter()
-            .enumerate()
-            .map(|(rank, name)| (name.to_owned(), Capabilities::preset(rank as u32)))
-            .collect();
-        let overrides: toml::Table = field(&mut root, "roles")?.unwrap_or_default();
-        for (name, table) in overrides {
-            ensure!(valid_name(&name), "invalid called role {name:?}");
-            if !trusted && !roles.contains_key(&name) {
-                ignored.push(format!("roles.{name}"));
+        let mut obsolete = Vec::new();
+        let mut operator = OPERATOR_DEFAULT;
+        let roles: toml::Table = field(&mut root, "roles")?.unwrap_or_default();
+        for (key, value) in roles {
+            if key != "operator" {
+                obsolete.push(format!("roles.{key}"));
                 continue;
             }
-            let rule = roles
-                .entry(name.clone())
-                .or_insert_with(|| Capabilities::preset(0));
-            if !rule.apply(table.try_into()?, &name, trusted, &mut ignored)? {
-                roles.remove(&name);
+            let on = value
+                .as_bool()
+                .context("roles.operator must be true or false")?;
+            // A folder that is not trusted may turn operator off, never on.
+            if trusted || !on {
+                operator = on;
+            } else if !operator {
+                ignored.push("roles.operator".into());
             }
         }
         let mut protect = field(&mut root, "protect")?.unwrap_or_default();
@@ -498,7 +464,7 @@ impl Policy {
                 protected.extend(paths);
             }
         }
-        known_fields(&protect, "protect")?;
+        crate::call_policy::known_fields(&protect, "protect")?;
         if !trusted {
             if root.contains_key("limits") {
                 ignored.push("limits".into());
@@ -510,148 +476,102 @@ impl Policy {
         }
         Ok(Self {
             trusted,
-            roles,
+            operator,
+            capabilities: Role::ALL.map(Role::capabilities),
             protected,
             ignored,
+            obsolete,
         })
     }
 
+    /// What a role may do, by name (old names included).
     pub fn capabilities(&self, name: &str) -> Result<&Capabilities> {
-        self.roles.get(name).with_context(|| {
-            format!(
-                "unknown or disabled called role {name:?}; enabled roles: {}",
-                self.roles.keys().cloned().collect::<Vec<_>>().join(", ")
-            )
-        })
+        Ok(self.of(name.parse()?))
     }
 
-    pub(crate) fn agent(&self, agent: &str, assignment: &Assignment) -> Result<AgentRoles> {
-        let fallback = default_role(agent);
-        let locked = assignment.lock_role || assignment.roles.is_some();
-        let requested_default = if assignment.role.as_deref() == Some("auto") {
-            assignment.default_role.as_deref()
+    pub fn of(&self, role: Role) -> &Capabilities {
+        &self.capabilities[role as usize]
+    }
+
+    pub fn enabled(&self, role: Role) -> bool {
+        role != Role::Operator || self.operator
+    }
+
+    fn ceiling(&self, adapter: &str, assignment: &Assignment) -> Role {
+        let built_in = default_role(adapter);
+        match assignment.ceiling {
+            Some(ceiling) if self.trusted || ceiling <= built_in => ceiling,
+            _ => built_in,
+        }
+    }
+
+    fn default_for(&self, ceiling: Role) -> Role {
+        if self.enabled(ceiling) {
+            ceiling
         } else {
-            assignment.role.as_deref()
-        };
-        let configured = if self.trusted {
-            assignment.role.as_deref().unwrap_or(fallback)
-        } else if locked {
-            requested_default
-                .filter(|name| {
-                    self.roles
-                        .get(*name)
-                        .zip(self.roles.get(fallback))
-                        .is_some_and(|(requested, fallback)| requested.within(fallback))
-                })
-                .unwrap_or(fallback)
-        } else {
-            fallback
-        };
-        let automatic = configured == "auto";
-        let default = if automatic {
-            assignment.default_role.as_deref().unwrap_or(fallback)
-        } else {
-            configured
-        };
-        let max = if automatic && !locked {
-            assignment.max_role.as_deref().unwrap_or(default)
-        } else {
-            default
-        };
-        let default_capabilities = self.capabilities(default)?;
-        let max_capabilities = self.capabilities(max)?;
-        ensure!(
-            default_capabilities.within(max_capabilities),
-            "{agent}.max_role is below its default role"
-        );
-        let mut allowed = if let Some(roles) = &assignment.roles {
-            if self.trusted {
-                for role in roles {
-                    self.capabilities(role)?;
-                }
-            }
-            roles
-                .iter()
-                .filter(|role| {
-                    self.roles.get(*role).is_some_and(|capabilities| {
-                        self.trusted || capabilities.within(default_capabilities)
-                    })
-                })
-                .cloned()
+            Role::Contributor.min(ceiling)
+        }
+    }
+
+    pub(crate) fn agent(&self, adapter: &str, assignment: &Assignment) -> Result<AgentRoles> {
+        let ceiling = self.ceiling(adapter, assignment);
+        let default = self.default_for(ceiling);
+        let names = |keep: &dyn Fn(Role) -> bool| -> Vec<String> {
+            Role::ALL
+                .into_iter()
+                .filter(|role| keep(*role))
+                .map(|role| role.name().to_owned())
                 .collect()
-        } else if locked {
-            vec![default.into()]
-        } else {
-            self.roles
-                .iter()
-                .filter(|(name, capabilities)| {
-                    **name == max || **name == default || capabilities.within(max_capabilities)
-                })
-                .map(|(name, _)| name.clone())
-                .collect()
-        };
-        allowed.sort_by_key(|name| self.roles[name].rank);
-        allowed.dedup();
-        let (role, default, max, default_capabilities) = if assignment.roles.is_some()
-            && !allowed.iter().any(|role| role == default)
-            && let Some(best) = allowed.last()
-        {
-            let caps = self.capabilities(best)?;
-            let role = if automatic { configured } else { best.as_str() };
-            (role, best.as_str(), best.as_str(), caps)
-        } else {
-            (configured, default, max, default_capabilities)
-        };
-        let approval_roles = if self.trusted && !locked {
-            self.roles
-                .keys()
-                .filter(|name| !allowed.contains(name))
-                .cloned()
-                .collect()
-        } else {
-            Vec::new()
         };
         Ok(AgentRoles {
-            role: role.into(),
-            default_role: default.into(),
-            max_role: max.into(),
-            locked,
-            allowed_roles: allowed,
-            approval_roles,
-            can: default_capabilities.can.clone(),
+            max_role: ceiling.name().into(),
+            default_role: default.name().into(),
+            allowed_roles: names(&|role| role <= ceiling && self.enabled(role)),
+            approval_roles: names(&|role| role > ceiling && self.enabled(role)),
+            disabled_roles: names(&|role| !self.enabled(role)),
+            can: self.of(default).can.clone(),
         })
     }
 
-    pub(crate) fn call_rules(
+    /// Checks a role a call asks for by name: it exists and is not turned off. A role that is
+    /// off is refused outright; no approval turns it on.
+    pub(crate) fn requested(&self, agent: &str, name: &str) -> Result<Role> {
+        let role: Role = name
+            .parse()
+            .map_err(|error| anyhow::anyhow!("{agent}: {error}"))?;
+        ensure!(
+            self.enabled(role),
+            "Call to {agent} refused and not started: this role is disabled. Role {role} is \
+             switched off for every called agent in this room, and only the user can switch it \
+             on (Operator role, on the Room tab of the Roomia app's Settings). No approval was \
+             asked. Do not repeat the call with role {role}."
+        );
+        Ok(role)
+    }
+
+    /// The role a call gets: the one it asks for, else the agent's default. A role above the
+    /// agent's highest one comes back with `above` set: the call starts only once the user
+    /// approved it in the app.
+    pub(crate) fn grant(
         &self,
         agent: &str,
         adapter: &str,
         assignment: &Assignment,
         requested: Option<&str>,
-    ) -> Result<AgentRoles> {
-        let rules = self.agent(adapter, assignment)?;
-        if let Some(name) = requested {
-            let allowed = || {
-                if rules.allowed_roles.is_empty() {
-                    "none".into()
-                } else {
-                    rules.allowed_roles.join(", ")
-                }
-            };
-            ensure!(
-                self.roles.contains_key(name),
-                "{agent}: unknown or disabled called role {name:?} (allowed: {})",
-                allowed()
-            );
-            ensure!(
-                !rules.locked || rules.allowed_roles.iter().any(|role| role == name),
-                "{agent} role is locked; {name:?} is disallowed (allowed: {})",
-                allowed()
-            );
-        }
-        Ok(rules)
+    ) -> Result<Grant> {
+        let ceiling = self.ceiling(adapter, assignment);
+        let role = match requested {
+            Some(name) => self.requested(agent, name)?,
+            None => self.default_for(ceiling),
+        };
+        Ok(Grant {
+            role,
+            above: (role > ceiling).then_some(ceiling),
+        })
     }
 
+    /// The role a call runs with. `approved` says the user approved, in the app, a role above
+    /// the agent's highest one for this call.
     pub(crate) fn resolve(
         &self,
         room: &Room,
@@ -659,118 +579,41 @@ impl Policy {
         adapter: &str,
         assignment: &Assignment,
         requested: Option<&str>,
-        ask: impl FnOnce(&str) -> Result<Option<bool>>,
+        approved: bool,
     ) -> Result<Resolved> {
-        let rules = self.call_rules(agent, adapter, assignment, requested)?;
-        let name = requested.unwrap_or(&rules.default_role);
-        if !rules.allowed_roles.iter().any(|role| role == name) {
+        let grant = self.grant(agent, adapter, assignment, requested)?;
+        if let Some(ceiling) = grant.above {
             ensure!(
-                !rules.locked,
-                "{agent} role is locked (allowed: {})",
-                rules.allowed_roles.join(", ")
+                approved,
+                "{agent}: role {} is above its highest role, {ceiling}, and the user did not \
+                 approve it in the Roomia app; this call is refused",
+                grant.role
             );
-            self.capabilities(name)?;
-            ensure!(
-                self.trusted,
-                "{agent}: role {name:?} exceeds the untrusted default (allowed: {}). {}",
-                rules.allowed_roles.join(", "),
-                trust::notice(room)
-            );
-            self.approve_elevation(room, agent, name, &rules, ask)?;
         }
-        let mut capabilities = self.capabilities(name)?.clone();
+        let mut capabilities = self.of(grant.role).clone();
         if agent != adapter {
             capabilities.delegate = false;
         }
         let protection = Protection::new(room, &self.protected, &capabilities)?;
         Ok(Resolved {
-            name: name.into(),
+            name: grant.role.name().into(),
+            role: grant.role,
             trusted: self.trusted,
             capabilities,
             protection,
         })
     }
-
-    fn approve_elevation(
-        &self,
-        room: &Room,
-        agent: &str,
-        role: &str,
-        rules: &AgentRoles,
-        ask: impl FnOnce(&str) -> Result<Option<bool>>,
-    ) -> Result<()> {
-        let workspace = room.workspace().canonicalize()?;
-        let id = state::digest(&serde_json::to_vec(&(
-            &workspace,
-            room.path(),
-            agent,
-            role,
-        ))?);
-        let path = approval_path(&id)?;
-        state::external(path.parent().expect("approval directory"), room)?;
-        let decision = Decision {
-            room: room.path().into(),
-            workspace,
-            agent: agent.into(),
-            role: role.into(),
-            answer: None,
-        };
-        let record = |answer| {
-            state::edit_json(&path, |current: &mut Option<Decision>| {
-                let current = current.get_or_insert_with(|| decision.clone());
-                current.answer = current.answer.or(answer);
-                Ok(current.answer)
-            })
-        };
-        let mut answer =
-            state::read_json::<Option<Decision>>(&path)?.and_then(|decision| decision.answer);
-        if answer.is_none() {
-            let lock = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path.with_extension("lock"))?;
-            lock.lock()?;
-            let _guard = state::UnlockOnDrop(lock);
-            answer = record(None)?;
-            if answer.is_none() {
-                let caps = self.capabilities(role)?;
-                let actions = serde_json::to_string(&caps.can)?;
-                let question = format!(
-                    "Allow {agent} to use the {role} role in {} above its configured ceiling? Git and edit actions: {actions}. The answer is saved for this agent and role.",
-                    decision.workspace.display()
-                );
-                if let Some(response) = ask(&question)? {
-                    answer = record(Some(response))?;
-                }
-            }
-        }
-        match answer {
-            Some(true) => Ok(()),
-            Some(false) => {
-                let allowed = if rules.allowed_roles.is_empty() {
-                    "none".into()
-                } else {
-                    rules.allowed_roles.join(", ")
-                };
-                let approval = if rules.approval_roles.iter().any(|name| name == role) {
-                    format!(
-                        " Approval for {role} is given in the call's approval prompt or with `roomia approve-role {id}`;"
-                    )
-                } else {
-                    String::new()
-                };
-                bail!(
-                    "role approval declined for {agent} ({role}): allowed roles {allowed}; max role {}. Use one of those.{approval} this call is refused (no one can approve it from a session).",
-                    rules.max_role
-                )
-            }
-            None => bail!("needs approval: run roomia approve-role {id}"),
-        }
-    }
 }
 
+/// The name a role has now. Job records keep the name a job ran with, so history read back (the
+/// status line, duration estimates, cost totals) counts an old `senior` job as `operator`. Other
+/// names stay.
+pub fn current_name(name: &str) -> &str {
+    name.parse::<Role>().map_or(name, |role| role.name())
+}
+
+/// Names a role may have in a job record: the three roles, and older or custom names from before
+/// #98.
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
@@ -778,45 +621,6 @@ pub(crate) fn valid_name(name: &str) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
         && !matches!(name, "auto" | "leader")
-}
-
-#[derive(Clone, Deserialize, Serialize)]
-struct Decision {
-    room: PathBuf,
-    workspace: PathBuf,
-    agent: String,
-    role: String,
-    answer: Option<bool>,
-}
-
-fn approval_path(id: &str) -> Result<PathBuf> {
-    ensure!(
-        id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "invalid role approval ID"
-    );
-    Ok(state::directory("approved")?.join(format!("role-{id}.json")))
-}
-
-pub fn approve(room_path: Option<&Path>, id: &str) -> Result<Value> {
-    let path = approval_path(id)?;
-    let decision =
-        state::read_json::<Option<Decision>>(&path)?.context("unknown role approval ID")?;
-    let room = Room::open(room_path.unwrap_or(&decision.room))?;
-    ensure!(
-        room.path() == decision.room && room.workspace().canonicalize()? == decision.workspace,
-        "role approval belongs to a different room or workspace"
-    );
-    state::external(path.parent().expect("approval directory"), &room)?;
-    ensure!(trust::is_trusted(&room)?, "{}", trust::notice(&room));
-    state::edit_json(&path, |current: &mut Option<Decision>| {
-        let decision = current.as_mut().context("unknown role approval ID")?;
-        ensure!(
-            decision.answer != Some(false),
-            "role approval was already declined by the user"
-        );
-        decision.answer = Some(true);
-        Ok(json!({"agent": decision.agent, "role": decision.role, "approved": true}))
-    })
 }
 
 #[cfg(test)]
@@ -843,55 +647,224 @@ mod weighted_tests {
         };
         assert_eq!(weighted_tokens(usage), 6);
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn policy(trusted: bool, operator: bool) -> Policy {
+        let mut policy = Policy::from_table(toml::Table::new(), trusted).unwrap();
+        policy.operator = operator;
+        policy
+    }
+
+    fn assignment(text: &str) -> Result<Assignment> {
+        Assignment::take(&mut toml::from_str(text)?)
+    }
 
     #[test]
-    fn roles_lock_without_explicit_role_defaults_within_allowed_roles() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let room = crate::room::Room::init(dir.path())?;
-        let assignment = super::Assignment {
-            roles: Some(vec!["intern".into()]),
-            ..Default::default()
-        };
-        for trusted in [true, false] {
-            let mut policy = super::Policy::load(&room)?;
-            policy.trusted = trusted;
-            let rules = policy.agent("codex", &assignment)?;
-            assert_eq!(rules.default_role, "intern");
-            assert_eq!(rules.max_role, "intern");
-            assert_eq!(rules.allowed_roles, vec!["intern"]);
-            assert!(rules.locked);
-            let resolved =
-                policy.resolve(&room, "codex", "codex", &assignment, None, |_| Ok(None))?;
-            assert_eq!(resolved.name, "intern");
+    fn roles_are_fixed_and_no_role_commits_or_pushes() {
+        let policy = policy(true, true);
+        let viewer = policy.of(Role::Viewer);
+        assert_eq!(viewer.scope(), EditScope::Deliverables);
+        assert!(viewer.shell.is_empty() && !viewer.room_writes && !viewer.session_continue);
+        let contributor = policy.of(Role::Contributor);
+        assert_eq!(contributor.scope(), EditScope::Workspace);
+        assert!(contributor.shell.is_empty() && !contributor.unrestricted_shell());
+        let operator = policy.of(Role::Operator);
+        assert_eq!(operator.scope(), EditScope::Workspace);
+        assert!(operator.unrestricted_shell());
+        for role in Role::ALL {
+            let can = &policy.of(role).can;
+            assert!(!can.contains(&Action::Commit) && !can.contains(&Action::Push));
         }
+    }
+
+    #[test]
+    fn old_role_names_and_keys_still_load() -> Result<()> {
+        assert_eq!("intern".parse::<Role>()?, Role::Viewer);
+        assert_eq!("junior".parse::<Role>()?, Role::Contributor);
+        assert_eq!("senior".parse::<Role>()?, Role::Operator);
+        assert!("reader".parse::<Role>().is_err());
+        assert_eq!(
+            assignment("role = 'junior'")?.ceiling,
+            Some(Role::Contributor)
+        );
+        assert_eq!(
+            assignment("role = 'auto'\ndefault_role = 'intern'\nmax_role = 'senior'")?.ceiling,
+            Some(Role::Operator)
+        );
+        assert_eq!(
+            assignment("role = 'auto'\ndefault_role = 'junior'")?.ceiling,
+            Some(Role::Contributor)
+        );
+        assert_eq!(
+            assignment("roles = ['intern', 'junior', 'reader']\nlock_role = true")?.ceiling,
+            Some(Role::Contributor)
+        );
+        assert_eq!(
+            assignment("roles = ['reader']")?.ceiling,
+            Some(Role::Viewer)
+        );
+        assert!(assignment("role = 'reader'").is_err());
+        let old = Policy::from_table(
+            toml::from_str("[roles.senior]\ncan = ['edit', 'commit']\n[roles.reader]\n")?,
+            true,
+        )?;
+        let mut obsolete = old.obsolete.clone();
+        obsolete.sort();
+        assert_eq!(obsolete, ["roles.reader", "roles.senior"]);
+        assert!(!old.of(Role::Operator).can.contains(&Action::Commit));
         Ok(())
     }
 
     #[test]
-    fn declined_role_approval_lists_allowed_roles_max_role_and_refusal() -> anyhow::Result<()> {
+    fn the_operator_switch_defaults_by_platform_and_an_untrusted_folder_only_turns_it_off()
+    -> Result<()> {
+        let table = |text: &str| toml::from_str::<toml::Table>(text);
+        assert_eq!(
+            Policy::from_table(table("")?, true)?.operator,
+            OPERATOR_DEFAULT
+        );
+        assert!(!Policy::from_table(table("[roles]\noperator = false")?, false)?.operator);
+        assert!(Policy::from_table(table("[roles]\noperator = true")?, true)?.operator);
+        let untrusted = Policy::from_table(table("[roles]\noperator = true")?, false)?;
+        assert_eq!(untrusted.operator, OPERATOR_DEFAULT);
+        assert_eq!(
+            untrusted.ignored.contains(&"roles.operator".to_owned()),
+            !OPERATOR_DEFAULT
+        );
+        assert!(Policy::from_table(table("[roles]\noperator = 'yes'")?, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_disabled_operator_is_refused_outright_and_calls_without_a_role_get_contributor()
+    -> Result<()> {
+        let policy = policy(true, false);
+        let none = Assignment::default();
+        let error = policy
+            .grant("codex", "codex", &none, Some("operator"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("this role is disabled"), "{error}");
+        assert!(error.contains("No approval was asked"), "{error}");
+        // The old name of the same role is refused the same way, and so is an agent whose
+        // ceiling is below operator: nothing is filed for the app.
+        assert!(
+            policy
+                .grant("codex", "codex", &none, Some("senior"))
+                .is_err()
+        );
+        assert!(
+            policy
+                .grant("opencode", "opencode", &none, Some("operator"))
+                .is_err()
+        );
+        assert_eq!(
+            policy.grant("codex", "codex", &none, None)?,
+            Grant {
+                role: Role::Contributor,
+                above: None
+            }
+        );
+        let rules = policy.agent("codex", &none)?;
+        assert_eq!(rules.max_role, "operator");
+        assert_eq!(rules.default_role, "contributor");
+        assert_eq!(rules.allowed_roles, ["viewer", "contributor"]);
+        assert!(rules.approval_roles.is_empty());
+        assert_eq!(rules.disabled_roles, ["operator"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_role_above_the_ceiling_asks_for_approval_and_runs_only_once_approved() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let room = crate::room::Room::init(dir.path())?;
-        let mut policy = super::Policy::load(&room)?;
-        policy.trusted = true;
+        let room = Room::init(dir.path())?;
+        let policy = policy(true, true);
+        let none = Assignment::default();
+        assert_eq!(
+            policy.grant("opencode", "opencode", &none, Some("operator"))?,
+            Grant {
+                role: Role::Operator,
+                above: Some(Role::Contributor)
+            }
+        );
+        // An agent whose ceiling is operator gets it without asking.
+        assert_eq!(
+            policy.grant("codex", "codex", &none, Some("operator"))?,
+            Grant {
+                role: Role::Operator,
+                above: None
+            }
+        );
         let error = policy
             .resolve(
                 &room,
                 "opencode",
                 "opencode",
-                &super::Assignment::default(),
-                Some("senior"),
-                |_| Ok(Some(false)),
+                &none,
+                Some("operator"),
+                false,
             )
             .unwrap_err()
             .to_string();
-        assert!(
-            error.starts_with(
-                "role approval declined for opencode (senior): allowed roles intern, junior; max role junior."
-            ),
-            "{error}"
+        assert!(error.contains("did not approve"), "{error}");
+        let resolved =
+            policy.resolve(&room, "opencode", "opencode", &none, Some("operator"), true)?;
+        assert_eq!(resolved.role, Role::Operator);
+        assert_eq!(resolved.name, "operator");
+        // Within the ceiling nothing is asked.
+        let within = policy.resolve(&room, "opencode", "opencode", &none, Some("viewer"), false)?;
+        assert_eq!(within.role, Role::Viewer);
+        assert_eq!(
+            policy.agent("opencode", &none)?.approval_roles,
+            ["operator"]
         );
-        assert!(error.contains("roomia approve-role"), "{error}");
-        assert!(error.contains("this call is refused"), "{error}");
         Ok(())
+    }
+
+    #[test]
+    fn an_untrusted_folder_keeps_built_in_ceilings_but_the_user_may_still_approve() -> Result<()> {
+        let policy = policy(false, true);
+        let raised = assignment("role = 'operator'")?;
+        assert_eq!(policy.agent("opencode", &raised)?.max_role, "contributor");
+        let mut ignored = Vec::new();
+        raised.ignored("opencode", "opencode", &mut ignored);
+        assert_eq!(ignored, ["opencode.role"]);
+        let lowered = assignment("role = 'viewer'")?;
+        assert_eq!(policy.agent("codex", &lowered)?.max_role, "viewer");
+        // routing.toml cannot raise the ceiling here, so the call goes to the app like any other
+        // call above it.
+        assert_eq!(
+            policy.grant("opencode", "opencode", &raised, Some("operator"))?,
+            Grant {
+                role: Role::Operator,
+                above: Some(Role::Contributor)
+            }
+        );
+        assert_eq!(
+            policy.agent("opencode", &raised)?.approval_roles,
+            ["operator"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn built_in_ceilings_follow_what_each_cli_can_enforce() {
+        // Cursor and Devin cannot run without a shell, so their built-in ceiling is operator.
+        for (adapter, ceiling) in [
+            ("codex", Role::Operator),
+            ("claude", Role::Operator),
+            ("agy", Role::Operator),
+            ("cursor", Role::Operator),
+            ("devin", Role::Operator),
+            ("opencode", Role::Contributor),
+            ("copilot", Role::Contributor),
+            ("local", Role::Viewer),
+        ] {
+            assert_eq!(default_role(adapter), ceiling, "{adapter}");
+        }
     }
 }

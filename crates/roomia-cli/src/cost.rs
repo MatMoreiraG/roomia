@@ -34,7 +34,8 @@ impl Totals {
     fn add(&mut self, entry: &CostEntry) {
         self.agents.insert(entry.agent.clone());
         if let Some(role) = &entry.role {
-            self.roles.insert(role.clone());
+            self.roles
+                .insert(roomia_core::roles::current_name(role).to_owned());
         }
         self.read = self.read.saturating_add(entry.input_tokens);
         self.cached = self.cached.saturating_add(entry.cached_tokens);

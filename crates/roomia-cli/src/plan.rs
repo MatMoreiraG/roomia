@@ -171,12 +171,7 @@ pub struct Dispatch {
 /// task landed. Each starts as an ordinary background call in its own checkout; one refused
 /// call is reported and the others still start. Run again after earlier tasks land to start
 /// the ones waiting on them; tasks already started are left alone.
-pub fn dispatch(
-    room: &Room,
-    id: &str,
-    request: Dispatch,
-    ask: impl Fn(&str) -> Result<Option<bool>>,
-) -> Result<Value> {
+pub fn dispatch(room: &Room, id: &str, request: Dispatch) -> Result<Value> {
     let plan = Plan::load(room.path(), id)?;
     let count = plan.tasks.len();
     let selected: Option<BTreeSet<usize>> = request.tasks.map(|tasks| tasks.into_iter().collect());
@@ -221,7 +216,6 @@ pub fn dispatch(
                 interactive: true,
                 ..Default::default()
             },
-            &ask,
         );
         match result {
             Ok(result) => {
