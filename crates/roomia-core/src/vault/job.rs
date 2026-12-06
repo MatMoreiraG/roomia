@@ -18,6 +18,26 @@ use crate::{jobs, workspace_diff::Paths};
 
 const DRAFT_HINT: &str = "<!-- Only what the next agent cannot see in the code. Empty is fine. -->";
 
+/// The lines a job's log gets for queued note changes that no longer applied at landing.
+fn skipped_record(skipped: &[String]) -> String {
+    let mut text = String::from("Vault changes not applied:\n");
+    for line in skipped {
+        text.push_str("- ");
+        text.push_str(&line.replace('\n', " "));
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_changes_are_recorded_one_per_line() {
+    assert_eq!(
+        skipped_record(&["knowledge/a.md: this note\nbelongs to the user".into()]),
+        "Vault changes not applied:\n- knowledge/a.md: this note belongs to the user\n"
+    );
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct ChangedPath {
     path: String,
@@ -217,18 +237,26 @@ impl Vault {
     ) -> Result<()> {
         let draft = self.draft(job.id)?;
         let queue = self.change_draft(job.id)?;
-        let pending = self.pending_changes(job.account, job.id, job.checked)?;
+        let (pending, skipped) = self.pending_and_skipped(job.account, job.id, job.checked)?;
         let filed = match read_optional(&draft)? {
             Some(raw) if !linked => self.file_draft(job, date, &raw)?,
             _ => None,
         };
-        let linked_entry = filed.as_ref().map(|filed| {
+        let mut linked_entry = filed.as_ref().map(|filed| {
             let target = filed.trim_end_matches(".md");
             format!("{entry}Notes: [[{target}]]\n")
         });
+        // Queued note changes that no longer apply are kept in the job's log, not just printed.
+        if !skipped.is_empty() {
+            let base = linked_entry.take().unwrap_or_else(|| entry.to_owned());
+            linked_entry = Some(format!("{base}{}", skipped_record(&skipped)));
+        }
         let mut paths: Vec<_> = pending.keys().map(String::as_str).collect();
         if let Some(filed) = filed.as_deref() {
-            paths.extend([filed, log]);
+            paths.push(filed);
+        }
+        if linked_entry.is_some() {
+            paths.push(log);
         }
         if !paths.is_empty() {
             let saved = (|| {
@@ -248,8 +276,10 @@ impl Vault {
                 for (path, note) in &pending {
                     atomic_write(&self.root.join(path), note.before.as_bytes())?;
                 }
-                if let Some(filed) = &filed {
+                if linked_entry.is_some() {
                     atomic_write(&self.root.join(log), entry.as_bytes())?;
+                }
+                if let Some(filed) = &filed {
                     self.remove_uncommitted_note(filed);
                 }
                 return Err(error);

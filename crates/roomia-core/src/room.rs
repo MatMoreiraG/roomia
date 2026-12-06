@@ -62,19 +62,11 @@ impl Room {
     }
 
     pub fn init_with_workspace(path: impl AsRef<Path>, workspace: Option<&Path>) -> Result<Self> {
-        let routing = crate::route::DEFAULT_CONFIG.replacen(
-            "[opencode]\n",
-            &format!(
-                "[opencode]\nmodel = \"{}\"\n",
-                crate::adapters::opencode::DEFAULT_FREE_MODEL
-            ),
-            1,
-        );
         Self::init_files(
             path.as_ref(),
             workspace,
             crate::roles::ROOM_DEFAULTS,
-            &routing,
+            &default_routing(),
         )
     }
 
@@ -217,8 +209,9 @@ impl Room {
         let lock = File::open(&self.path)?;
         lock.lock()?;
         let _guard = crate::state::UnlockOnDrop(lock);
+        let routing = default_routing();
         for (name, default) in [
-            ("routing.toml", crate::route::DEFAULT_CONFIG),
+            ("routing.toml", routing.as_str()),
             ("room.toml", crate::roles::ROOM_DEFAULTS),
         ] {
             let path = self.path.join(name);
@@ -392,6 +385,19 @@ impl Room {
     }
 }
 
+/// The routing.toml of a new room (and of one whose routing.toml went missing): the commented
+/// defaults with OpenCode on its free model, so OpenCode never falls to a paid default.
+pub(crate) fn default_routing() -> String {
+    crate::route::DEFAULT_CONFIG.replacen(
+        "[opencode]\n",
+        &format!(
+            "[opencode]\nmodel = \"{}\"\n",
+            crate::adapters::opencode::DEFAULT_FREE_MODEL
+        ),
+        1,
+    )
+}
+
 /// The folder that relative `workspace.path` entries are resolved from: the project folder
 /// holding `.roomia`, or the room folder itself for rooms not named `.roomia`.
 pub fn workspace_base(room: &Path) -> PathBuf {
@@ -413,7 +419,8 @@ pub fn resolve_workspace(room: &Path, value: &Path) -> PathBuf {
 
 /// Expresses `workspace` relative to [`workspace_base`] for `room` (e.g. `"."` for the project
 /// folder holding `.roomia`, or `"../project"` for a sibling). Falls back to `workspace` when
-/// the paths share no common prefix.
+/// the paths share no folder (the root alone does not count, so a workspace on another mount
+/// stays absolute).
 pub fn relative_workspace(room: &Path, workspace: &Path) -> PathBuf {
     let base = workspace_base(room);
     let from: Vec<_> = base.components().collect();
@@ -423,7 +430,10 @@ pub fn relative_workspace(room: &Path, workspace: &Path) -> PathBuf {
         .zip(&to)
         .take_while(|(left, right)| left == right)
         .count();
-    if common == 0 {
+    if !from[..common]
+        .iter()
+        .any(|component| matches!(component, Component::Normal(_)))
+    {
         return workspace.to_path_buf();
     }
     let mut result = PathBuf::new();
@@ -552,6 +562,41 @@ mod tests {
     }
 
     use super::*;
+
+    /// W4: a routing.toml recreated by ensure_routing_config keeps OpenCode on its free model.
+    #[test]
+    fn recreated_routing_keeps_the_free_opencode_model() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let made = fs::read_to_string(dir.path().join("routing.toml"))?;
+        let model = format!(
+            "model = \"{}\"",
+            crate::adapters::opencode::DEFAULT_FREE_MODEL
+        );
+        assert!(made.contains(&model), "{made}");
+        fs::remove_file(dir.path().join("routing.toml"))?;
+        let path = room.ensure_routing_config()?;
+        assert_eq!(fs::read_to_string(path)?, made);
+        Ok(())
+    }
+
+    /// W10: only the root in common keeps the workspace absolute.
+    #[test]
+    fn relative_workspace_keeps_another_mount_absolute() {
+        let room = Path::new("/home/u/p/.roomia");
+        assert_eq!(
+            relative_workspace(room, Path::new("/mnt/x")),
+            PathBuf::from("/mnt/x")
+        );
+        assert_eq!(
+            relative_workspace(room, Path::new("/home/u/q")),
+            PathBuf::from("../q")
+        );
+        assert_eq!(
+            relative_workspace(room, Path::new("/home/u/p")),
+            PathBuf::from(".")
+        );
+    }
 
     #[test]
     fn reads_room_workspace_or_defaults_to_room() -> Result<()> {

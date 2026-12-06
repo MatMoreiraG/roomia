@@ -330,9 +330,16 @@ const ON_FINISH: &str = "\nOn your next interaction, report unread finishes toge
 /// A leader that calls the account it runs on pays about what doing the work costs and then
 /// waits, so the call must say why: a stronger model, work in parallel with its own, or reading
 /// that would fill its context.
-fn require_reason_for_own_account(own_agents: &[String], called: &str) -> Result<()> {
+/// `called` may be the name the user chose for the account; `own_agents` are ids.
+fn require_reason_for_own_account(
+    own_agents: &[String],
+    settings: &Settings,
+    names: &Names,
+    called: &str,
+) -> Result<()> {
+    let id = instances::id(settings, names, called);
     ensure!(
-        !own_agents.iter().any(|agent| agent == called),
+        !own_agents.iter().any(|agent| agent == id),
         "{called} is the account you run on. Add a reason: a stronger model is needed, the work runs in parallel with yours, or it would fill your context with reading you do not need."
     );
     Ok(())
@@ -892,7 +899,8 @@ fn call_tool(
                     .leader()
                     .map(|leader| leader.agents.as_slice())
                     .unwrap_or_default();
-                require_reason_for_own_account(own, name)?;
+                let settings = Settings::load(room.path())?;
+                require_reason_for_own_account(own, &settings, &Names::load(), name)?;
             }
             let trusted = connection.ensure_trust(room, write)?;
             let estimate_inputs = if matches!(
@@ -1450,10 +1458,29 @@ mod tests {
     #[test]
     fn calling_the_leaders_own_account_needs_a_reason() {
         let own = vec!["claude2".to_owned()];
-        let error = super::require_reason_for_own_account(&own, "claude2").unwrap_err();
+        let settings = Settings::default();
+        let names = Names::default();
+        let check = |own: &[String], called| {
+            super::require_reason_for_own_account(own, &settings, &names, called)
+        };
+        let error = check(&own, "claude2").unwrap_err();
         assert!(error.to_string().contains("Add a reason"));
-        assert!(super::require_reason_for_own_account(&own, "copilot").is_ok());
-        assert!(super::require_reason_for_own_account(&[], "claude2").is_ok());
+        assert!(check(&own, "copilot").is_ok());
+        assert!(check(&[], "claude2").is_ok());
+    }
+
+    #[test]
+    fn calling_the_leaders_own_account_by_its_chosen_name_needs_a_reason() {
+        let own = vec!["claude2".to_owned()];
+        let names = Names::from_pairs([("claude2", "work")]);
+        let error =
+            super::require_reason_for_own_account(&own, &Settings::default(), &names, "work")
+                .unwrap_err();
+        assert!(error.to_string().contains("Add a reason"));
+        // A room instance by that name wins over the account name, as in `call`.
+        let settings =
+            Settings::parse_at("[work]\nadapter = 'codex'\n", std::path::Path::new(".")).unwrap();
+        assert!(super::require_reason_for_own_account(&own, &settings, &names, "work").is_ok());
     }
 
     use super::*;

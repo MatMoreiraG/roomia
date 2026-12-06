@@ -318,22 +318,53 @@ fn parse_caps_table(table: toml::Table) -> BTreeMap<String, usize> {
         .collect()
 }
 
-/// The caps in `~/.config/roomia/settings.json` (falling back to `config.toml`); none when
-/// neither file sets them. When both define an agent, `settings.json` wins.
-pub fn user_caps(home: Option<&Path>) -> BTreeMap<String, usize> {
-    let Some(home) = home else {
+/// The caps in `settings.json` in the roomia config folder `config` (falling back to
+/// `config.toml` there); none when neither file sets them. When both define an agent,
+/// `settings.json` wins. Callers pass [`crate::quota::config_root`], which follows
+/// `XDG_CONFIG_HOME`. A `settings.json` that fails its checks elsewhere (one bad key) still gives
+/// its `chairs` caps, with a warning, so a typo never lifts a cap.
+pub fn user_caps(config: Option<&Path>) -> BTreeMap<String, usize> {
+    let Some(dir) = config else {
         return BTreeMap::new();
     };
-    let dir = home.join(".config/roomia");
     let mut caps = fs::read_to_string(dir.join("config.toml"))
         .map(|text| parse_caps(&text))
         .unwrap_or_default();
-    if let Ok(file) = crate::settings::SettingsFile::load(&dir.join(crate::settings::FILE_NAME))
-        && let Some(table) = file.section_toml("chairs")
-    {
-        caps.extend(parse_caps_table(table));
+    let path = dir.join(crate::settings::FILE_NAME);
+    match crate::settings::SettingsFile::load(&path) {
+        Ok(file) => {
+            if let Some(table) = file.section_toml("chairs") {
+                caps.extend(parse_caps_table(table));
+            }
+        }
+        Err(error) => {
+            if let Ok(text) = fs::read_to_string(&path) {
+                eprintln!(
+                    "roomia: {} is not valid ({error:#}); using only its chairs caps",
+                    path.display()
+                );
+                caps.extend(chairs_from_json(&text));
+            }
+        }
     }
     caps
+}
+
+/// The positive integer caps of the `chairs` object of a settings.json text.
+fn chairs_from_json(text: &str) -> BTreeMap<String, usize> {
+    let Ok(serde_json::Value::Object(mut root)) = serde_json::from_str(text) else {
+        return BTreeMap::new();
+    };
+    let Some(serde_json::Value::Object(chairs)) = root.remove("chairs") else {
+        return BTreeMap::new();
+    };
+    chairs
+        .into_iter()
+        .filter_map(|(agent, cap)| {
+            let cap = usize::try_from(cap.as_i64()?).ok()?;
+            (cap > 0).then_some((agent, cap))
+        })
+        .collect()
 }
 
 /// Rooms other than `own` that still exist and have a live job or a job event within `recent` of
@@ -767,12 +798,7 @@ mod tests {
         assert!(user_caps(None).is_empty());
         let dir = tempfile::tempdir().unwrap();
         assert!(user_caps(Some(dir.path())).is_empty());
-        fs::create_dir_all(dir.path().join(".config/roomia")).unwrap();
-        fs::write(
-            dir.path().join(".config/roomia/config.toml"),
-            "[chairs]\ncodex = 2\n",
-        )
-        .unwrap();
+        fs::write(dir.path().join("config.toml"), "[chairs]\ncodex = 2\n").unwrap();
         assert_eq!(user_caps(Some(dir.path())).get("codex"), Some(&2));
     }
 
@@ -780,36 +806,33 @@ mod tests {
     fn reads_chair_caps_from_settings_json_with_config_toml_fallback() {
         // Only settings.json.
         let json_only = tempfile::tempdir().unwrap();
-        let config = json_only.path().join(".config/roomia");
-        fs::create_dir_all(&config).unwrap();
+        let config = json_only.path();
         fs::write(
             config.join("settings.json"),
             r#"{"chairs": {"codex": 4, "local": 1}}"#,
         )
         .unwrap();
         assert_eq!(
-            user_caps(Some(json_only.path())),
+            user_caps(Some(config)),
             BTreeMap::from([("codex".to_owned(), 4), ("local".to_owned(), 1)])
         );
 
         // Only config.toml.
         let toml_only = tempfile::tempdir().unwrap();
-        let config = toml_only.path().join(".config/roomia");
-        fs::create_dir_all(&config).unwrap();
+        let config = toml_only.path();
         fs::write(
             config.join("config.toml"),
             "[chairs]\ncodex = 2\nclaude = 3\n",
         )
         .unwrap();
         assert_eq!(
-            user_caps(Some(toml_only.path())),
+            user_caps(Some(config)),
             BTreeMap::from([("claude".to_owned(), 3), ("codex".to_owned(), 2)])
         );
 
         // Both present with a conflict: settings.json wins per agent.
         let both = tempfile::tempdir().unwrap();
-        let config = both.path().join(".config/roomia");
-        fs::create_dir_all(&config).unwrap();
+        let config = both.path();
         fs::write(
             config.join("config.toml"),
             "[chairs]\ncodex = 2\nclaude = 3\n",
@@ -821,12 +844,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            user_caps(Some(both.path())),
+            user_caps(Some(config)),
             BTreeMap::from([
                 ("claude".to_owned(), 3),
                 ("codex".to_owned(), 5),
                 ("local".to_owned(), 1),
             ])
         );
+    }
+
+    /// W3: one bad key elsewhere in settings.json does not drop its chair caps.
+    #[test]
+    fn chair_caps_survive_a_bad_key_in_settings_json() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "[chairs]\ncodex = 9\nclaude = 3\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"chairs": {"codex": 2, "local": 0}, "poll": {"room_mss": 5}, "nope": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            user_caps(Some(dir.path())),
+            BTreeMap::from([("claude".to_owned(), 3), ("codex".to_owned(), 2)])
+        );
+        assert_eq!(chairs_from_json("not json"), BTreeMap::new());
+    }
+
+    /// W2: the caller passes the roomia config folder, which follows XDG_CONFIG_HOME, instead
+    /// of `HOME/.config/roomia`.
+    #[test]
+    fn jobs_read_chair_caps_from_the_config_root() {
+        let source = include_str!("jobs.rs");
+        assert!(
+            source.contains("registry::user_caps(crate::quota::config_root().as_deref())"),
+            "jobs.rs must read caps through quota::config_root"
+        );
+        assert!(!source.contains("registry::user_caps(env::var_os(\"HOME\")"));
+    }
+
+    /// W2 in posture.rs and statusline.rs: the user's HOME maps to quota::config_root (XDG),
+    /// any other home to HOME/.config/roomia.
+    #[test]
+    fn config_dir_for_follows_xdg_only_for_the_real_home() {
+        let fake = Path::new("/no/such/home");
+        assert_eq!(
+            crate::settings::config_dir_for(fake),
+            fake.join(".config/roomia")
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(
+                Some(crate::settings::config_dir_for(Path::new(&home))),
+                crate::quota::config_root()
+            );
+        }
     }
 }

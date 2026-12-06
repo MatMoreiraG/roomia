@@ -515,6 +515,7 @@ impl Budgets {
                 "until must be in the future"
             );
             let _lock = directory_lock(room)?;
+            let _room_files = crate::profile::leader::lock_log(room)?;
             let path = room.join("room.toml");
             let mut config = read(&path)?.parse::<toml_edit::DocumentMut>()?;
             let entry = config
@@ -550,6 +551,7 @@ impl Budgets {
 
     pub fn clear_room(room: &Path, account: &str) -> Result<()> {
         let _lock = directory_lock(room)?;
+        let _room_files = crate::profile::leader::lock_log(room)?;
         let path = room.join("room.toml");
         let mut config = read(&path)?.parse::<toml_edit::DocumentMut>()?;
         if let Some(limits) = config.get_mut("limits") {
@@ -747,7 +749,9 @@ impl BudgetsFile {
         {
             return Err(SaveError::ChangedOnDisk);
         }
-        self.toml.edit(apply, |text| check_toml_text(&path, text))?;
+        // The folder lock above is held: a second one from TomlFile would wait on it forever.
+        self.toml
+            .edit_locked(apply, |text| check_toml_text(&path, text))?;
         if let Some((legacy_path, _)) = self.legacy.take() {
             let backup_path = legacy_path.with_file_name(BACKUP_FILE_NAME);
             fs::rename(&legacy_path, &backup_path).map_err(|error| {
@@ -1411,6 +1415,37 @@ mod tests {
             Err(SaveError::ChangedOnDisk)
         );
         assert!(!path.exists());
+        Ok(())
+    }
+
+    /// W5: a room override write waits for the lock the profile writers hold, so a leader
+    /// change and `limits set --room` cannot both read, edit and replace room.toml at once.
+    #[test]
+    fn room_override_writes_wait_for_the_profile_lock() -> Result<()> {
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        fs::write(
+            dir.path().join("room.toml"),
+            "[limits.claude]\nfive_hour_cap = 60\nweekly_cap = 70\n",
+        )?;
+        let held = crate::profile::leader::lock_log(dir.path())?;
+        let room = dir.path().to_owned();
+        let (done, finished) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            let result = Budgets::clear_room(&room, "claude");
+            let _ = done.send(());
+            result
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_millis(300)).is_err(),
+            "room.toml was written while the profile lock was held"
+        );
+        assert!(fs::read_to_string(dir.path().join("room.toml"))?.contains("weekly_cap"));
+        drop(held);
+        finished.recv_timeout(Duration::from_secs(10))?;
+        writer.join().expect("writer thread")?;
+        assert!(!fs::read_to_string(dir.path().join("room.toml"))?.contains("weekly_cap"));
         Ok(())
     }
 }

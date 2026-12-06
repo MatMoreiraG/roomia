@@ -4953,6 +4953,36 @@ fn account_setup_registers_only_the_current_room_until_linked() -> Result<()> {
 }
 
 #[test]
+fn a_renamed_account_links_and_unlinks_by_its_id() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let first = Room::init(home.join("first"))?;
+    let second = Room::init(home.join("second"))?;
+    let run = |room: &Room, args: &[&str]| -> Result<()> {
+        let output = cli(room, home).args(args).output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    run(&first, &["account", "add", "codex", "--yes", "--no-login"])?;
+    run(&first, &["account", "rename", "codex2", "work"])?;
+    run(&second, &["account", "link", "work"])?;
+    let routing = second.path().join("routing.toml");
+    let text = fs::read_to_string(&routing)?;
+    assert!(
+        text.contains("[codex2]") && !text.contains("[work]"),
+        "{text}"
+    );
+    run(&second, &["account", "remove", "work"])?;
+    assert!(!fs::read_to_string(&routing)?.contains("[codex2]"));
+    assert!(home.join(".config/roomia/accounts/codex2").is_dir());
+    Ok(())
+}
+
+#[test]
 fn open_prints_a_workspace_lock_note_separately_from_the_command() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path())?;
