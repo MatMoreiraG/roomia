@@ -49,7 +49,8 @@ const SESSION_OPTIONS: &[&str] = &["--session-id", "-r", "--resume", "--continue
 /// session gets `--session-id` with a new UUID, unless the user's own arguments choose the
 /// session; `--resume ID` resumes; no fork.
 pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<SessionArgs> {
-    let chosen = extra.iter().any(|arg| {
+    // After `--` come positional arguments such as the prompt, not options.
+    let chosen = extra.iter().take_while(|arg| *arg != "--").any(|arg| {
         SESSION_OPTIONS
             .iter()
             .any(|option| arg == option || arg.starts_with(&format!("{option}=")))
@@ -80,4 +81,30 @@ pub(crate) fn session(resume: Option<&Resume>, extra: &[String]) -> Result<Sessi
         id: Some(id),
         ..SessionArgs::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_options_after_double_dash_are_not_options() {
+        let extra = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let fresh = session(None, &extra(&["--", "--continue"])).unwrap();
+        assert_eq!(fresh.args.first().map(String::as_str), Some("--session-id"));
+        let resume = Resume {
+            session: Some("abc".into()),
+            ..Resume::default()
+        };
+        let resumed = session(Some(&resume), &extra(&["--", "--resume=x"])).unwrap();
+        assert_eq!(resumed.args, ["--resume", "abc"]);
+        // Before `--` the user's own option still chooses the session.
+        assert!(
+            session(None, &extra(&["--continue"]))
+                .unwrap()
+                .args
+                .is_empty()
+        );
+        assert!(session(Some(&resume), &extra(&["--continue", "--"])).is_err());
+    }
 }

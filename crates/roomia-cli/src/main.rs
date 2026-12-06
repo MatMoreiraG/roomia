@@ -1143,19 +1143,21 @@ fn run(
                 AccountAction::Remove { name } => {
                     let registered = account::find(&name)?
                         .with_context(|| format!("no account named {name}"))?;
+                    // `name` may be the name the user chose; the room and the registry use the id.
+                    let id = registered.name.as_str();
                     if room_path.join("sessions.json").is_file() {
                         let room = Room::open(room_path)?;
-                        if unlink_instance(&room, &name)? {
+                        if unlink_instance(&room, id)? {
                             println!("unlinked {name} from this room");
                         } else if !registered.scoped {
-                            account::remove(&name)?;
+                            account::remove(id)?;
                         } else {
                             anyhow::bail!("account {name} is not linked to this room");
                         }
                     } else if registered.scoped {
                         anyhow::bail!("open the room to remove its link to {name}");
                     } else {
-                        account::remove(&name)?;
+                        account::remove(id)?;
                     }
                 }
                 AccountAction::Link {
@@ -1921,7 +1923,8 @@ fn print_limits(room: Option<&Room>) -> Result<()> {
 fn link_account(room: &Room, name: &str, label: Option<&str>) -> Result<()> {
     let account = account::find(name)?.with_context(|| format!("no account named {name}"))?;
     let dir = roomia_core::route::resolve_config_dir(room.path(), &account.dir)?;
-    register_instance(room, name, &account.service, &dir, label)
+    // `name` may be the name the user chose; routing.toml keys the instance by the account id.
+    register_instance(room, &account.name, &account.service, &dir, label)
 }
 
 fn interactive_instance(agent: &str, room: &Room) -> Result<(core_instances::Instance, Config)> {

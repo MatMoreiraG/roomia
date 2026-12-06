@@ -258,6 +258,11 @@ struct Attempt {
 }
 
 impl Attempt {
+    /// The name the job records for this attempt: the instance, such as `claude2`.
+    fn instance_name(&self) -> &str {
+        self.config.agent(self.agent.name())
+    }
+
     fn to_json(&self) -> Value {
         json!({
             "agent": self.agent.name(),
@@ -454,8 +459,9 @@ pub fn call(
     // An explicit call is checked the same way from the CLI and from MCP.
     let checked = !auto;
     let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
+    let read_ahead = |instance: &Instance| reads_quota_ahead(instance.adapter());
     let budgets = Budgets::load(Some(room.path()));
-    let primary_quota = (checked || measured(&agents[0]))
+    let primary_quota = (checked || read_ahead(&agents[0]))
         .then(|| agents[0].quota(room.path(), &settings, &budgets));
     let quota_history = agents
         .iter()
@@ -543,7 +549,7 @@ pub fn call(
             }
             Err(_) => continue,
         };
-        let fallback_quota = (index != 0 && measured(instance))
+        let fallback_quota = (index != 0 && read_ahead(instance))
             .then(|| instance.quota(room.path(), &settings, &budgets));
         let quota = if index == 0 {
             primary_quota.as_ref()
@@ -610,7 +616,8 @@ pub fn call(
         });
     }
     let first = attempts.first().context("no agent to call")?;
-    let first_name = first.agent.name();
+    // Jobs record the instance (`claude2`), not the adapter.
+    let first_name = first.instance_name().to_owned();
     // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
     // exists, so it never shows as a failed job. The backlog worker waits for the machine instead.
     if !auto
@@ -737,7 +744,7 @@ pub fn call(
     }
     if background
         && let Ok(value) = result.as_mut()
-        && let Some(note) = busy_agent_note(room, &jobs, first_name, value)
+        && let Some(note) = busy_agent_note(room, &jobs, &first_name, value)
     {
         append_warning(value, note);
     }
@@ -842,6 +849,35 @@ pub fn run_job(room: &Room, id: &str) -> Result<()> {
     })
 }
 
+/// Whether an auto call reads this adapter's quota before it starts, for the same stale-reading
+/// and overrun warnings an explicit call gives. These readers only read local files; Copilot's
+/// and OpenCode's refresh their reading, so auto routing leaves them to the dispatch check.
+fn reads_quota_ahead(adapter: Agent) -> bool {
+    matches!(
+        adapter,
+        Agent::Claude | Agent::Codex | Agent::Agy | Agent::Cursor | Agent::Devin
+    )
+}
+
+/// Record that `agent` failed (`None` for a refusal by roomia's own cap, which may move to another
+/// account) and drop the next attempts on any service that already failed, so the retry that
+/// follows is on another service.
+fn skip_failed_services(
+    failed: &mut Vec<Agent>,
+    agent: Option<Agent>,
+    attempts: &mut std::iter::Peekable<impl Iterator<Item = Attempt>>,
+) {
+    if let Some(agent) = agent
+        && !failed.contains(&agent)
+    {
+        failed.push(agent);
+    }
+    while attempts
+        .next_if(|next| failed.contains(&next.agent))
+        .is_some()
+    {}
+}
+
 fn execute(
     room: &Room,
     task: &str,
@@ -854,7 +890,7 @@ fn execute(
     let first_line = task.lines().next().unwrap_or_default();
     let settings = Settings::load(room.path())?;
     let policy = RoomPolicy::load(room.path())?;
-    let mut primary = None;
+    let mut failed = Vec::new();
     let first = attempts.first().map(|attempt| attempt.agent);
     let mut remaining = attempts
         .iter()
@@ -875,9 +911,6 @@ fn execute(
         ..
     }) = attempts.next()
     {
-        if !policy.account_failover && Some(agent) == primary {
-            continue;
-        }
         let instance = Instance::resolve(room, &settings, config.agent(agent.name()))?;
         let mut current = Config::default();
         instance.configure(&mut current);
@@ -959,15 +992,12 @@ fn execute(
                 }
                 if !reserved {
                     remaining = remaining.saturating_sub(1);
-                    primary.get_or_insert(agent);
-                    if !policy.account_failover {
-                        while attempts
-                            .peek()
-                            .is_some_and(|next| Some(next.agent) == primary)
-                        {
-                            attempts.next();
-                        }
-                    }
+                }
+                // Without failover, no retry moves to another account of any service that
+                // failed. A refusal by roomia's own cap (`LimitReached`) never reached the
+                // provider, so auto may still try another account of it.
+                if !policy.account_failover {
+                    skip_failed_services(&mut failed, (!reserved).then_some(agent), &mut attempts);
                 }
                 if attempts.peek().is_none() || !(limited || reserved || remaining > 0) {
                     if !auto {
@@ -1024,6 +1054,92 @@ mod tests {
             lighter_role_note("senior", Workspace, [("junior", Workspace)].into_iter()),
             None
         );
+    }
+
+    fn attempt(agent: Agent, instance: Option<&str>) -> Attempt {
+        Attempt {
+            agent,
+            config: Config {
+                instance: instance.map(str::to_owned),
+                ..Config::default()
+            },
+            account_dir: None,
+            limit_only: false,
+            model_warning: None,
+        }
+    }
+
+    #[test]
+    fn without_failover_a_retry_never_reaches_another_account_of_a_failed_service() {
+        let mut attempts = [
+            attempt(Agent::Claude, Some("claude2")),
+            attempt(Agent::Codex, None),
+            attempt(Agent::Claude, Some("claude3")),
+            attempt(Agent::Codex, Some("codex2")),
+            attempt(Agent::Agy, None),
+        ]
+        .into_iter()
+        .peekable();
+        let mut failed = Vec::new();
+        let first = attempts.next().unwrap();
+        skip_failed_services(&mut failed, Some(first.agent), &mut attempts);
+        let second = attempts.next().unwrap();
+        assert_eq!(second.agent, Agent::Codex);
+        // The codex fallback fails too: neither claude3 nor codex2 is tried. Before, only the
+        // first failed service was remembered and codex2 ran.
+        skip_failed_services(&mut failed, Some(second.agent), &mut attempts);
+        assert_eq!(
+            attempts.next().map(|attempt| attempt.agent),
+            Some(Agent::Agy)
+        );
+        assert_eq!(failed, [Agent::Claude, Agent::Codex]);
+    }
+
+    #[test]
+    fn a_refusal_by_roomias_cap_may_move_to_another_account_but_not_back() {
+        let mut attempts = [
+            attempt(Agent::Codex, None),
+            attempt(Agent::Claude, None),
+            attempt(Agent::Claude, Some("claude2")),
+            attempt(Agent::Codex, Some("codex2")),
+        ]
+        .into_iter()
+        .peekable();
+        let mut failed = Vec::new();
+        // codex fails at the provider; claude is then refused by roomia's own cap.
+        attempts.next();
+        skip_failed_services(&mut failed, Some(Agent::Codex), &mut attempts);
+        attempts.next();
+        skip_failed_services(&mut failed, None, &mut attempts);
+        let next = attempts.next().unwrap();
+        assert_eq!(next.instance_name(), "claude2");
+        // claude2 fails too: codex2 is still a retry on a failed service.
+        skip_failed_services(&mut failed, Some(Agent::Claude), &mut attempts);
+        assert!(attempts.next().is_none());
+    }
+
+    #[test]
+    fn the_busy_note_looks_for_the_instance_not_the_adapter() {
+        assert_eq!(
+            attempt(Agent::Claude, Some("claude2")).instance_name(),
+            "claude2"
+        );
+        assert_eq!(attempt(Agent::Claude, None).instance_name(), "claude");
+    }
+
+    #[test]
+    fn auto_calls_read_every_local_quota_before_they_start() {
+        for agent in [
+            Agent::Claude,
+            Agent::Codex,
+            Agent::Agy,
+            Agent::Cursor,
+            Agent::Devin,
+        ] {
+            assert!(reads_quota_ahead(agent), "{agent:?}");
+        }
+        assert!(!reads_quota_ahead(Agent::Copilot));
+        assert!(!reads_quota_ahead(Agent::Opencode));
     }
 
     #[test]

@@ -234,6 +234,10 @@ fn batches_only_new_unread_background_finishes_without_reading_them() -> Result<
 
     record(&room, "waiting", "merging", json!({}))?;
     record(&room, "pending", "merging", json!({}))?;
+    // A merging job with no live runner is blocked, so give both a fresh runner lock file.
+    for id in ["waiting", "pending"] {
+        fs::File::create(room.path().join("jobs").join(format!("{id}.run")))?;
+    }
     let mut wait = cli(&room, dir.path())
         .args([
             "job",
