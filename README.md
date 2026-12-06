@@ -36,7 +36,7 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 | --- | --- | --- |
 | Claude Code | `claude -p`, one or several accounts | read from its logs and rate-limit events |
 | Codex | `codex exec`, one or several accounts | read from its logs and rate-limit events |
-| Antigravity (agy) | headless, one account | weekly quota, estimated between readings |
+| Antigravity (agy) | headless, one account | weekly quota on free or Plus, 5-hour per-family pools on paid plans, estimated between readings |
 | Copilot | `copilot -p` | premium credits, or a ledger when it cannot read them |
 | OpenCode | `opencode run`, including its free models | free-tier cooldowns and local stats |
 | Cursor | `agent -p` | none shown, so it stays unknown and ranks last on a tie |

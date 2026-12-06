@@ -125,7 +125,7 @@ fn exact_sample(quota: &Quota, period: Period, captured: DateTime<Utc>) -> Optio
     let window = quota
         .windows
         .iter()
-        .find(|window| window.name == period.label())?;
+        .find(|window| window.period() == Some(period))?;
     if !matches!(window.used, Reading::Exact(_)) {
         return None;
     }
@@ -242,10 +242,12 @@ impl QuotaForecast {
     }
 
     pub(crate) fn for_window(self, window: &str) -> Option<Prediction> {
-        match window {
-            "5 h" => self.five_hour,
-            "Weekly" => self.weekly,
-            _ => None,
+        if window == "5 h" || window.starts_with("5 h ") {
+            self.five_hour
+        } else if window == "Weekly" || window.starts_with("Weekly ") {
+            self.weekly
+        } else {
+            None
         }
     }
 }
@@ -331,6 +333,7 @@ fn share(
     if account.free {
         return "free".into();
     }
+    let scoped = account.quota.for_model(model);
     let predict = |period| {
         setup.quota_history.predict(
             period,
@@ -344,7 +347,7 @@ fn share(
     let five = predict(Period::FiveHour);
     let mut text = match five {
         Some(prediction) => format!("{} points of 5h", prediction.range()),
-        None if account.quota.five_hour().is_some() => "5h cost unmeasured".into(),
+        None if scoped.five_hour().is_some() => "5h cost unmeasured".into(),
         None => "no 5h window to measure".into(),
     };
     let weekly = predict(Period::Weekly);
@@ -354,17 +357,13 @@ fn share(
         text.push_str(&format!(", week {}", percent(prediction.high * ratio)));
     }
     if five.is_some()
-        && let Some((left, _)) = account.quota.five_hour_headroom(now)
+        && let Some((left, _)) = scoped.five_hour_headroom(now)
     {
         text.push_str(&format!(", {left:.1} points left"));
     }
     if weekly.is_some()
-        && let Some(window) = account
-            .quota
-            .windows
-            .iter()
-            .find(|window| window.name == "Weekly")
-        && let Some((left, _)) = account.quota.window_headroom(window, now)
+        && let Some(window) = scoped.windows.iter().find(|window| window.is_weekly())
+        && let Some((left, _)) = scoped.window_headroom(window, now)
     {
         text.push_str(&format!(", {left:.1} points left this week"));
     }
@@ -398,11 +397,13 @@ pub struct Delegate<'a> {
     pub effort: Option<Effort>,
 }
 
-fn short(window: &str) -> &str {
+fn short(window: &str) -> String {
     match window {
-        "5 h" => "5h",
-        "Weekly" => "week",
-        other => other,
+        "5 h" => "5h".into(),
+        "Weekly" => "week".into(),
+        other if other.starts_with("5 h ") => format!("5h {}", &other[4..]),
+        other if other.starts_with("Weekly ") => format!("week {}", &other[7..]),
+        other => other.into(),
     }
 }
 
@@ -481,7 +482,7 @@ fn leader_line(
             Some(rate) => {
                 rates.insert(window.name.clone(), rate);
                 part.push_str(&format!(" {}", per_hour(rate)));
-                let limit = leader.quota.limits.for_window(window);
+                let limit = leader.quota.limit_for(window);
                 let cap = limit.map_or(100.0, |limit| f64::from(limit.cap));
                 let what = if limit.is_some() { "share" } else { "cap" };
                 if f64::from(used) >= cap {

@@ -113,7 +113,13 @@ impl Adapter for Agy {
             },
         );
         if let Some(usage) = usage {
-            record_agy(&self.0.home, room.path(), usage, refused);
+            record_agy(
+                &self.0.home,
+                room.path(),
+                usage,
+                refused,
+                self.0.model.as_deref(),
+            );
         }
         result
     }

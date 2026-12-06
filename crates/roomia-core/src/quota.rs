@@ -55,8 +55,10 @@ pub struct Quota {
 
 impl Quota {
     pub fn with_limits(mut self, limits: Limits) -> Self {
-        self.windows
-            .extend(limits.missing_windows(&self.windows).collect::<Vec<_>>());
+        if self.agent != "agy" || self.windows.is_empty() {
+            self.windows
+                .extend(limits.missing_windows(&self.windows).collect::<Vec<_>>());
+        }
         for diagnostic in limits.error().into_iter().chain(limits.warning()) {
             self.error = Some(match self.error {
                 Some(error) => format!("{error}; {diagnostic}"),
@@ -65,6 +67,68 @@ impl Quota {
         }
         self.limits = limits;
         self
+    }
+
+    pub fn limit_for(&self, window: &Window) -> Option<&Limit> {
+        limit_in(&self.agent, &self.limits, window)
+    }
+
+    /// Narrow multi-family windows (such as `agy`'s `5 h Claude` and `5 h Gemini`) to the pool
+    /// matching `model`. Unknown or omitted models fall back to the tightest (lowest remaining)
+    /// family window.
+    pub fn for_model(&self, model: Option<&str>) -> Self {
+        if self.windows.len() <= 1 || !self.windows.iter().any(|window| window.family().is_some()) {
+            return self.clone();
+        }
+        let selected = model
+            .and_then(agy::model_family)
+            .and_then(|family| {
+                let matched: Vec<_> = self
+                    .windows
+                    .iter()
+                    .filter(|window| {
+                        window
+                            .family()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(&family))
+                    })
+                    .cloned()
+                    .collect();
+                (!matched.is_empty()).then_some(matched)
+            })
+            .unwrap_or_else(|| {
+                self.windows
+                    .iter()
+                    .max_by(|a, b| compare_tightest(a, b))
+                    .cloned()
+                    .into_iter()
+                    .collect()
+            });
+        let mut error = if selected
+            .iter()
+            .any(|window| window.used == Reading::Limited)
+        {
+            Some(agy::LIMITED_MESSAGE.to_owned())
+        } else if selected
+            .iter()
+            .all(|window| window.used == Reading::Unknown)
+        {
+            Some("No current agy quota reading".to_owned())
+        } else {
+            None
+        };
+        for diagnostic in self.limits.error().into_iter().chain(self.limits.warning()) {
+            error = Some(match error {
+                Some(existing) => format!("{existing}; {diagnostic}"),
+                None => diagnostic.to_owned(),
+            });
+        }
+        Self {
+            agent: self.agent.clone(),
+            windows: selected,
+            limits: self.limits.clone(),
+            plan: self.plan.clone(),
+            error,
+        }
     }
 
     pub fn check_limits(&self) -> Result<()> {
@@ -95,7 +159,7 @@ impl Quota {
     ) -> Result<()> {
         self.check_reported_caps(forecast, now)?;
         for window in &self.windows {
-            let Some(limit) = self.limits.for_window(window) else {
+            let Some(limit) = self.limit_for(window) else {
                 continue;
             };
             let max_age = if self.agent == "agy" {
@@ -142,7 +206,7 @@ impl Quota {
         now: DateTime<Utc>,
     ) -> Option<String> {
         self.windows.iter().find_map(|window| {
-            let limit = self.limits.for_window(window)?;
+            let limit = self.limit_for(window)?;
             let used = if window.resets_at.is_some_and(|reset| reset <= now) {
                 Reading::Exact(0.0)
             } else {
@@ -174,7 +238,10 @@ impl Quota {
     }
 
     pub(crate) fn five_hour(&self) -> Option<&Window> {
-        self.windows.iter().find(|window| window.name == "5 h")
+        self.windows
+            .iter()
+            .filter(|window| window.is_five_hour())
+            .max_by(|a, b| compare_tightest(a, b))
     }
 
     pub(crate) fn five_hour_headroom(&self, now: DateTime<Utc>) -> Option<(f64, bool)> {
@@ -189,10 +256,7 @@ impl Quota {
         if window.resets_at.is_some_and(|reset| reset <= now) {
             return None;
         }
-        let limit = self
-            .limits
-            .for_window(window)
-            .filter(|limit| limit.cap < 100);
+        let limit = self.limit_for(window).filter(|limit| limit.cap < 100);
         let cap = limit.map_or(100.0, |limit| f64::from(limit.cap));
         let left = (cap - f64::from(window.used.upper_used()?)).max(0.0);
         Some((left, limit.is_some()))
@@ -229,7 +293,7 @@ impl Quota {
         };
         let mut warnings = Vec::new();
         let reset = window.resets_at.filter(|&reset| reset > now);
-        if self.limits.for_window(window).is_none()
+        if self.limit_for(window).is_none()
             && let Some(read_at) = window.read_at
             && now - read_at >= STALE_READING
             && window.resets_at.is_none_or(|reset| reset > now)
@@ -249,8 +313,7 @@ impl Quota {
             return warnings;
         }
         let cap = self
-            .limits
-            .for_window(window)
+            .limit_for(window)
             .map_or(100.0, |limit| f64::from(limit.cap));
         if let Some(minutes) = estimate
             && let Some(used) = window.used.upper_used()
@@ -291,11 +354,49 @@ impl Quota {
     }
 
     pub fn display(&self, window: &Window, now: DateTime<Utc>) -> String {
-        self.limits.for_window(window).map_or_else(
+        self.limit_for(window).map_or_else(
             || window.label(&self.agent, now),
             |limit| limit.display(window),
         )
     }
+}
+
+pub(crate) fn limit_in<'a>(agent: &str, limits: &'a Limits, window: &Window) -> Option<&'a Limit> {
+    if let Some(limit) = limits.for_window(window) {
+        return Some(limit);
+    }
+    if let Some(period) = window.period()
+        && let Some(limit) = limits
+            .windows
+            .iter()
+            .find_map(|(candidate, limit)| (*candidate == period).then_some(limit))
+    {
+        return Some(limit);
+    }
+    if agent == "agy" && window.is_five_hour() {
+        return limits.windows.iter().find_map(|(candidate, limit)| {
+            (*candidate == limits::Period::Weekly).then_some(limit)
+        });
+    }
+    None
+}
+
+fn compare_tightest(a: &Window, b: &Window) -> std::cmp::Ordering {
+    let rank = |window: &Window| match window.used {
+        Reading::Limited => (2_u8, 100.0_f32),
+        Reading::Exact(u) | Reading::Estimate(u) | Reading::Range(_, u) => (1_u8, u),
+        Reading::Unknown => (0_u8, 0.0_f32),
+    };
+    let (at, au) = rank(a);
+    let (bt, bu) = rank(b);
+    at.cmp(&bt)
+        .then_with(|| au.total_cmp(&bu))
+        .then_with(|| match (a.resets_at, b.resets_at) {
+            (Some(ar), Some(br)) => br.cmp(&ar),
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -356,11 +457,33 @@ pub const GEMINI_HANDOFF_HINT: &str =
     "For text-only work, use gemini_handoff. Gemini chat has a separate quota.";
 
 impl Window {
+    pub fn is_five_hour(&self) -> bool {
+        self.name == "5 h" || self.name.starts_with("5 h ")
+    }
+
+    pub fn is_weekly(&self) -> bool {
+        self.name == "Weekly" || self.name.starts_with("Weekly ")
+    }
+
+    pub(crate) fn period(&self) -> Option<limits::Period> {
+        if self.is_five_hour() {
+            Some(limits::Period::FiveHour)
+        } else if self.is_weekly() {
+            Some(limits::Period::Weekly)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn family(&self) -> Option<&str> {
+        self.name
+            .strip_prefix("5 h ")
+            .or_else(|| self.name.strip_prefix("Weekly "))
+    }
+
     pub fn gemini_chat_hint(&self, is_agy: bool) -> Option<&'static str> {
-        (is_agy
-            && self.name == "Weekly"
-            && self.used.minimum_used().is_some_and(|used| used >= 95.0))
-        .then_some(GEMINI_HANDOFF_HINT)
+        (is_agy && self.is_weekly() && self.used.minimum_used().is_some_and(|used| used >= 95.0))
+            .then_some(GEMINI_HANDOFF_HINT)
     }
 
     /// Compact age such as `2m ago` or `3h ago`; `None` when the reading has no time.
@@ -751,5 +874,60 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("4.0–16.0 points"));
         assert!(warnings[0].contains("6.0 points left under the cap"));
+    }
+
+    #[test]
+    fn agy_caps_and_model_selection_use_the_matching_family_or_lowest() {
+        let now = time("2026-12-06T03:10:00Z");
+        let limits = Limits {
+            windows: vec![(
+                limits::Period::Weekly,
+                Limit::routing(Path::new("/r"), "agy", limits::Period::Weekly, 50),
+            )],
+            ..Limits::default()
+        };
+        let agy = quota(
+            "agy",
+            vec![
+                Window {
+                    name: "5 h Claude".into(),
+                    used: Reading::Exact(2.0),
+                    resets_at: Some(now + chrono::TimeDelta::hours(4)),
+                    read_at: Some(now - chrono::TimeDelta::minutes(5)),
+                    credits: None,
+                },
+                Window {
+                    name: "5 h Gemini".into(),
+                    used: Reading::Exact(60.0),
+                    resets_at: Some(now + chrono::TimeDelta::hours(4)),
+                    read_at: Some(now - chrono::TimeDelta::minutes(5)),
+                    credits: None,
+                },
+            ],
+            Some("AI Pro or Ultra".into()),
+            None,
+        )
+        .with_limits(limits);
+        // Paid agy has 5 h windows only; with_limits must not inject a phantom Weekly window.
+        assert_eq!(agy.windows.len(), 2);
+
+        // Claude model checks 5 h Claude (2% < cap 50) and passes.
+        let claude = agy.for_model(Some("claude-opus-5-5-high"));
+        assert_eq!(claude.windows.len(), 1);
+        assert_eq!(claude.windows[0].name, "5 h Claude");
+        assert!(claude.check_caps(Default::default(), now).is_ok());
+
+        // Gemini model checks 5 h Gemini (60% >= cap 50) and is refused.
+        let gemini = agy.for_model(Some("gemini-4-carbon-high"));
+        assert_eq!(gemini.windows.len(), 1);
+        assert_eq!(gemini.windows[0].name, "5 h Gemini");
+        assert!(gemini.check_caps(Default::default(), now).is_err());
+
+        // Unknown or omitted model picks the lowest-remaining family (5 h Gemini at 60% used).
+        for model in [None, Some("unknown-model-1")] {
+            let fallback = agy.for_model(model);
+            assert_eq!(fallback.windows[0].name, "5 h Gemini");
+            assert!(fallback.check_caps(Default::default(), now).is_err());
+        }
     }
 }

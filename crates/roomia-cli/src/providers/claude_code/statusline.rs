@@ -139,12 +139,7 @@ fn claude_quota(home: &Path, room: &Path, settings: &Settings, now: DateTime<Utc
     let readings = quota
         .windows
         .iter()
-        .filter_map(|window| {
-            quota
-                .limits
-                .for_window(window)
-                .map(|limit| limit.display(window))
-        })
+        .filter_map(|window| quota.limit_for(window).map(|limit| limit.display(window)))
         .chain(diagnostics)
         .collect::<Vec<_>>();
     if readings.is_empty() {

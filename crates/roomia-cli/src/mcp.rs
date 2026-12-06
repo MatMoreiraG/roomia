@@ -1301,7 +1301,7 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
             Reading::Limited => continue,
             Reading::Unknown => continue,
         };
-        if matches!(window.name.as_str(), "5 h" | "Weekly") && used >= 95.0 {
+        if (window.is_five_hour() || window.is_weekly()) && used >= 95.0 {
             let reset = window
                 .resets_at
                 .map_or_else(|| "unknown".into(), |time| time.to_rfc3339());
@@ -1623,5 +1623,28 @@ mod tests {
         );
         quota.windows[0].used = Reading::Unknown;
         assert!(check_quota(&quota).is_ok());
+    }
+
+    #[test]
+    fn check_quota_checks_family_five_hour_windows() {
+        let quota = Quota {
+            agent: "agy".into(),
+            windows: vec![Window {
+                name: "5 h Gemini".into(),
+                used: Reading::Exact(95.0),
+                resets_at: None,
+                read_at: None,
+                credits: None,
+            }],
+            limits: Default::default(),
+            plan: Some("AI Pro or Ultra".into()),
+            error: None,
+        };
+        assert!(
+            check_quota(&quota)
+                .unwrap_err()
+                .to_string()
+                .contains("5 h Gemini quota is")
+        );
     }
 }
