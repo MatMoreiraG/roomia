@@ -454,16 +454,15 @@ tasks without a second dispatch.
 
 ## Room vault
 
-Core only so far (`roomia-core/src/vault.rs` and `vault/`): notes, the vault's git repository,
-`vault-index.json`, staleness and `roomia vault notes`. Job notes, drafts and ingest, prompt
-pointers, metrics and enforcement come later.
+The vault lives in `roomia-core/src/vault.rs` and `vault/`. It holds project notes and job
+history in its own Git repository. `vault-index.json` stores the anchor index and staleness cache.
 
 - **Layout.** `<room>/vault/` holds `index.md`, `knowledge/` (how, trap), `decisions/`
   (decision, rule), `open/` (issue), `log/` (with `jobs/`), `user/`, `.drafts/` (ignored by the
-  vault's git) and `.trash/`. `roomia vault init` (`Vault::init`) creates what is missing and
+  vault's git) and `.trash/`. `roomia init` and `roomia vault init` create what is missing and
   makes the vault its own git repository with a first commit by `roomia`. Its git runs with
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, hooks off and its own author, so the
-  user's git settings change nothing. `roomia init` does not create the vault yet.
+  user's git settings change nothing.
 - **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines
   (`[a, b]` or `- item` lists, `#` comments); unknown keys survive a read and write. Fields:
   type, summary (≤120 characters), paths, keys (≤3), scope, kind, supersedes, status, writer,
@@ -474,6 +473,18 @@ pointers, metrics and enforcement come later.
   replaced), status defaulting to `active`, `proposed` or `open`. The name is the summary's first
   six words in lowercase (accents dropped); a taken name, even a user's file, gets `-2`, `-3`...
   Files are created with `create_new` and never renamed.
+- **Job history and drafts** (`vault/job.rs`): writing calls in rooms with a vault get one
+  prompt line pointing to `.drafts/<id>/note.md`. On completion, Roomia commits the job facts
+  in `log/jobs/YYYY-MM/<id>.md` and adds one line to the local day's log. A merge retry updates
+  the same entry. Landing files a filled draft and links it from the job note in one commit
+  authored by the job's account. The shared checkout files drafts at job end. A retained checkout
+  waits for landing or dismissal, which files with the starting commit. The draft and its hint
+  are discarded when no summary or body was written.
+- **`roomia note new TYPE "summary" [--paths PATH ...]`**: the leader files a stamped note
+  directly. In a writing job it fills that job's draft. The optional paths accept
+  `file#needle`. Without explicit paths, drafts use the job's changed files and the first
+  available Git hunk heading for each file. Vault logging, filing and index updates share a
+  lock. Job and filing commits include only the files that operation writes.
 - **Index** (`<room>/vault-index.json`, `vault/index.rs`): per note its anchors (with where a
   rename took them), writer, last writer (author of the last vault commit touching it), `checked`,
   a digest of the file and, without git, the anchors' baselines; plus a staleness cache. Every
@@ -503,9 +514,9 @@ pointers, metrics and enforcement come later.
   rule, trap, accepted decision or rule, issue, how, the user's notes; then exact anchor before
   folder, fresh or drift before flagged, newest `created`. Lines read
   `- trap knowledge/x.md: summary [maybe outdated]`.
-- Tests: `vault/tests.rs` (temporary git and plain projects under /var/tmp) and
-  `roomia-cli/tests/vault.rs`. Not done: `roomia init` creating the vault; a lock around the
-  index (two readers can race; the last write wins and only non-git baselines could be lost).
+- Tests: `vault/tests.rs` covers Git and plain projects. `roomia-cli/tests/vault.rs` covers
+  lookup, initialization, job facts, draft handling and direct filing with temporary projects
+  under `/var/tmp`.
 
 ## Workspace locks
 

@@ -63,6 +63,7 @@ impl Claude {
             cmd.args(["--resume", id]);
         }
         cmd.args(&self.0.args);
+        adapter::add_draft_dir(&mut cmd, room, role);
         self.0.model_arg(&mut cmd, "--model");
         self.0.effort_arg(&mut cmd);
         if let Some(limit) = session.compact {

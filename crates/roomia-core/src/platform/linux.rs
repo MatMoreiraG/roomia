@@ -396,6 +396,12 @@ fn sandbox_command(
         wrapper.arg("--bind").arg(dir).arg(dir);
     }
     if let Some(role) = policy.role {
+        if let Some(draft) = crate::vault::active_draft(room, role)
+            && let Some(dir) = draft.parent()
+        {
+            valid_mount(dir)?;
+            wrapper.arg("--bind").arg(dir).arg(dir);
+        }
         if role.capabilities.scope() == EditScope::Deliverables {
             for path in role.protection.delivery_dirs() {
                 if !path.try_exists()? {

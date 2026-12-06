@@ -17,14 +17,17 @@
 //! code files are named by a slug of their summary and never renamed afterwards.
 
 pub mod index;
+mod job;
 pub mod note;
 pub mod stale;
+
+pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
     fmt::Write as _,
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -33,7 +36,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
-use crate::room::atomic_write;
+use crate::{room::atomic_write, state::UnlockOnDrop};
 use index::{Anchor, Entry, VaultIndex};
 use note::{MAX_KEYS, Note, NoteType, SUMMARY_CHARS, Value};
 use stale::{Project, Renames, Staleness};
@@ -149,6 +152,8 @@ impl Vault {
     /// system's git configuration.
     pub fn init(room: &Path, workspace: &Path) -> Result<Self> {
         let vault = Self::at(room, workspace);
+        fs::create_dir_all(&vault.root)?;
+        let _lock = vault.lock()?;
         for folder in FOLDERS {
             fs::create_dir_all(vault.root.join(folder))
                 .with_context(|| format!("could not create the vault folder {folder}"))?;
@@ -176,42 +181,50 @@ impl Vault {
         if staged.success() && self.head().is_some() {
             return Ok(());
         }
-        let author_email = format!("{author}@roomia.invalid");
+        run(&mut self.commit_command(author, message).arg("--allow-empty"))
+    }
+
+    fn lock(&self) -> Result<UnlockOnDrop> {
+        let file = File::open(&self.root)?;
+        file.lock().context("could not lock the vault")?;
+        Ok(UnlockOnDrop(file))
+    }
+
+    fn commit_command(&self, author: &str, message: &str) -> Command {
         let mut command = self.vault_git();
         command
             .env("GIT_AUTHOR_NAME", author)
-            .env("GIT_AUTHOR_EMAIL", &author_email)
-            .args([
-                "commit",
-                "--quiet",
-                "--allow-empty",
-                "--no-verify",
-                "-m",
-                message,
-            ]);
-        run(&mut command)
+            .env("GIT_AUTHOR_EMAIL", format!("{author}@roomia.invalid"))
+            .args(["commit", "--quiet", "--no-verify", "-m", message]);
+        command
+    }
+
+    /// Commit only the files written by this operation, even if other edits are staged.
+    fn commit_paths(&self, author: &str, message: &str, paths: &[&str]) -> Result<()> {
+        run(self
+            .vault_git()
+            .args(["add", "--intent-to-add", "--"])
+            .args(paths))?;
+        let changed = self
+            .vault_git()
+            .args(["diff", "--quiet", "HEAD", "--"])
+            .args(paths)
+            .status()?;
+        if changed.success() {
+            return Ok(());
+        }
+        run(self
+            .commit_command(author, message)
+            .args(["--only", "--"])
+            .args(paths))
     }
 
     /// Files a note by its type under a slug of its summary (`-2`, `-3`... when the name is
     /// taken) and stamps the code fields. Returns its path inside the vault. Nothing is
     /// committed: the caller commits once for everything it filed.
     pub fn file(&self, note: &Note, stamp: &Stamp) -> Result<String> {
+        let (kind, summary) = filing_fields(note)?;
         let mut front = note.frontmatter.clone().unwrap_or_default();
-        let kind = note
-            .note_type()
-            .context("the note has no type")
-            .and_then(|name| {
-                NoteType::parse(name).with_context(|| format!("unknown note type {name}"))
-            })?;
-        let summary = note.summary().context("the note has no summary")?;
-        ensure!(
-            summary.chars().count() <= SUMMARY_CHARS,
-            "the summary is longer than {SUMMARY_CHARS} characters"
-        );
-        ensure!(
-            note.keys().len() <= MAX_KEYS,
-            "a note takes at most {MAX_KEYS} keys"
-        );
         ensure!(!stamp.writer.trim().is_empty(), "the writer is empty");
         if front.text("status").is_none() {
             front.set("status", Value::Text(kind.initial_status().to_owned()));
@@ -254,7 +267,10 @@ impl Vault {
             }
         };
         let path = format!("{}/{name}", kind.folder());
-        self.take_baseline(&path, &filed)?;
+        if let Err(error) = self.take_baseline(&path, &filed) {
+            let _ = fs::remove_file(self.root.join(&path));
+            return Err(error);
+        }
         Ok(path)
     }
 
@@ -280,6 +296,7 @@ impl Vault {
     /// The active notes anchored at `path` (relative to the workspace; a folder or `.` covers
     /// everything under it), best first. Updates the index and its staleness cache.
     pub fn notes(&self, path: &str) -> Result<Vec<Found>> {
+        let _lock = self.exists().then(|| self.lock()).transpose()?;
         let query = index::normalize(path.split('#').next().unwrap_or_default().trim())
             .with_context(|| format!("{path} is not a path inside the workspace"))?;
         let project = Project::open(&self.workspace);
@@ -508,6 +525,21 @@ impl Vault {
         remove_git_vars(&mut command);
         command
     }
+}
+
+fn filing_fields(note: &Note) -> Result<(NoteType, &str)> {
+    let name = note.note_type().context("the note has no type")?;
+    let kind = NoteType::parse(name).with_context(|| format!("unknown note type {name}"))?;
+    let summary = note.summary().context("the note has no summary")?;
+    ensure!(
+        summary.chars().count() <= SUMMARY_CHARS,
+        "the summary is longer than {SUMMARY_CHARS} characters"
+    );
+    ensure!(
+        note.keys().len() <= MAX_KEYS,
+        "a note takes at most {MAX_KEYS} keys"
+    );
+    Ok((kind, summary))
 }
 
 /// A file name for a summary: its first [`SLUG_WORDS`] words, lowercase, joined by `-`.

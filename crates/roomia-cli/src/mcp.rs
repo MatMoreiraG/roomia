@@ -907,6 +907,7 @@ fn call_tool(
                     mcp: true,
                     decision,
                     continuation,
+                    plan_id: None,
                 },
                 |question| Ok(connection.ask(question, write)),
             );

@@ -32,6 +32,7 @@ use crate::{
     roles::{self, Audit, Resolved},
     room::{CostEntry, Room, atomic_write},
     route::Settings,
+    vault::Vault,
     workspace::{self, Access, Workspace, Worktree},
 };
 
@@ -1002,6 +1003,20 @@ fn run_call(
         .as_ref()
         .map(|workspace| workspace.start(room, &job))
         .transpose()?;
+    let project = room.workspace();
+    let vault = Vault::at(room.path(), &project);
+    let mut prompt = prompt;
+    if let Some(draft) = jobs.prepare_vault(
+        &job,
+        &vault,
+        worktree.map(Worktree::base),
+        scope != roles::EditScope::ReadOnly,
+    )? {
+        prompt.to_mut().push_str(&format!(
+            "\n\nDraft: {} (fill only if you learned something; empty is normal)",
+            draft.display()
+        ));
+    }
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
     let started_at = SystemTime::now();
@@ -1078,6 +1093,7 @@ fn run_call(
         }
     }
     let report = report?;
+    jobs.record_vault_changes(&job, &vault, &run_room.workspace(), &report)?;
     let mut violation = if let Some(before) = before {
         before.violation(&Audit::capture(&role.protection)?, &role, &report)
     } else {
@@ -1273,6 +1289,14 @@ pub(crate) fn command(agent: &str, workspace: &Path) -> Command {
     cmd
 }
 
+pub(crate) fn add_draft_dir(cmd: &mut Command, room: &Room, role: Option<&Resolved>) {
+    if let Some(draft) = role.and_then(|role| crate::vault::active_draft(room.path(), role))
+        && let Some(dir) = draft.parent()
+    {
+        cmd.arg("--add-dir").arg(dir);
+    }
+}
+
 pub(crate) fn role_command(
     mut cmd: Command,
     agent: &str,
@@ -1293,6 +1317,15 @@ pub(crate) fn role_command(
     );
     hide.extend(config.hidden_account_dirs.iter().cloned());
     config.env_args(&mut cmd, agent);
+    if let Some(id) = jobs::current_id() {
+        cmd.env("ROOMIA_JOB", id)
+            .env("ROOMIA_JOB_ROOM", room.path());
+        if crate::vault::active_draft(room.path(), role).is_some() {
+            cmd.env("ROOMIA_JOB_DRAFT", "1");
+        } else {
+            cmd.env_remove("ROOMIA_JOB_DRAFT");
+        }
+    }
     if !role.trusted {
         mode = SandboxHome::HideSecrets;
     }

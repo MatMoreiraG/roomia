@@ -213,6 +213,7 @@ pub fn dispatch(
                 worktree: Some(true),
                 tier,
                 kind: plan.kind.clone(),
+                plan_id: Some(plan.id.clone()),
                 mcp: request.mcp,
                 ..Default::default()
             },

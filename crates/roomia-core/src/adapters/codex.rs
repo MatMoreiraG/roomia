@@ -88,6 +88,7 @@ impl Codex {
         {
             cmd.arg("--add-dir").arg(dir);
         }
+        adapter::add_draft_dir(&mut cmd, room, role);
         cmd.args(["--skip-git-repo-check", "--json"]);
         for arg in &self.0.args {
             if arg == "--search" {
