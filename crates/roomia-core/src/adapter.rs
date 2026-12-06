@@ -1143,21 +1143,32 @@ fn run_call(
             });
         }
     }
-    let report = report?;
-    jobs.record_vault_changes(&job, &vault, &run_room.workspace(), &report)?;
-    let mut violation = if let Some(before) = before {
-        before.violation(&Audit::capture(&role.protection)?, &role, &report)
+    let (report, report_error) = match report {
+        Ok(report) => (Some(report), None),
+        Err(error) => (None, Some(error)),
+    };
+    if let Some(report) = &report {
+        jobs.record_vault_changes(&job, &vault, &run_room.workspace(), report)?;
+    }
+    let mut violation = if let (Some(before), Some(report)) = (before, &report) {
+        before.violation(&Audit::capture(&role.protection)?, &role, report)
     } else {
         None
     };
-    if let Some(warning) = &report.warning
+    if let Some(warning) = report.as_ref().and_then(|report| report.warning.as_ref())
         && let Err(error) = result
     {
         result = Err(error.context(warning.clone()));
     }
     let left_behind = || {
         writes_workspace
-            .then(|| activity::failure_note(run_room, report.changes.as_deref(), started_at))
+            .then(|| {
+                activity::failure_note(
+                    run_room,
+                    report.as_ref().and_then(|report| report.changes.as_deref()),
+                    started_at,
+                )
+            })
             .flatten()
     };
     // Any failure can leave work on disk: a timeout, a stop at the quota share, or the CLI
@@ -1227,16 +1238,16 @@ fn run_call(
             None => error,
         });
     }
-    if session_id.is_some()
-        || report.changes.is_some()
-        || report.warning.is_some()
-        || violation.is_some()
-    {
+    let (unchanged, changes, warning) = match report {
+        Some(report) => (report.unchanged, report.changes, report.warning),
+        None => (false, None, None),
+    };
+    if session_id.is_some() || changes.is_some() || warning.is_some() || violation.is_some() {
         jobs.record_call(
             &job,
             session_id,
-            report.changes,
-            report.warning.or_else(|| worktree.map(Worktree::recovery)),
+            changes,
+            warning.or_else(|| worktree.map(Worktree::recovery)),
             violation.clone(),
         )?;
     }
@@ -1272,6 +1283,9 @@ fn run_call(
                 session_totals: measurement.totals,
             })?;
         }
+    }
+    if let Some(error) = report_error {
+        return Err(error);
     }
     if let Some(violation) = violation {
         bail!("{violation}");
@@ -1325,7 +1339,7 @@ fn run_call(
                 } else {
                     !cli.succeeded && (!cli.spawned || !cli.replied || refused)
                 };
-            cli.retry_safe = report.unchanged
+            cli.retry_safe = unchanged
                 && failure_note.is_none()
                 && can_retry
                 && !error.is::<crate::share_watch::ShareReached>();
@@ -1475,6 +1489,11 @@ fn fix_round(
         run(call.run_room, call.config, role, &mut session, prompt)
     };
     let seconds = started.elapsed().as_secs_f64();
+    let cancelled = if jobs::cancellable() {
+        jobs::check_cancelled()
+    } else {
+        Ok(())
+    };
     let round = call.worktree.report(&snapshot)?;
     let total = call.worktree.report(call.started)?;
     call.jobs
@@ -1519,9 +1538,11 @@ fn fix_round(
         total.warning.or_else(|| Some(call.worktree.recovery())),
         violation.clone(),
     )?;
-    if result.as_ref().is_err_and(|error| {
-        error.is::<CallTimeout>() || error.is::<crate::share_watch::ShareReached>()
-    }) {
+    if cancelled.is_err()
+        || result.as_ref().is_err_and(|error| {
+            error.is::<CallTimeout>() || error.is::<crate::share_watch::ShareReached>()
+        })
+    {
         mark_interrupted(call.room, call.marker, &id, true)?;
     }
     if result.is_ok() || session.observed.is_some() {
@@ -1549,6 +1570,7 @@ fn fix_round(
     if let Some(violation) = violation {
         bail!("{violation}");
     }
+    cancelled?;
     let turn = result.context("the check fix round failed")?;
     call.jobs.save_reply(call.job, &turn.text)?;
     if let Some(error) = session.bookkeeping_error {
@@ -1813,6 +1835,10 @@ impl ProcessLimits {
         Self { cli: true, ..self }
     }
 
+    pub(crate) fn silent(self) -> Self {
+        Self { log: false, ..self }
+    }
+
     pub(crate) fn remaining(self, elapsed: Duration) -> Result<Self> {
         let spent = self.spent.saturating_add(elapsed);
         if spent >= self.hard {
@@ -2035,7 +2061,10 @@ pub(crate) fn spawn_checked(
     result
 }
 
-fn terminate(child: &mut Child) {
+fn terminate(child: &mut Child) -> bool {
+    if child.try_wait().is_ok_and(|status| status.is_some()) {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         use nix::{
@@ -2046,6 +2075,7 @@ fn terminate(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+    true
 }
 
 #[cfg(test)]
@@ -2311,6 +2341,155 @@ mod tests {
             error.downcast_ref::<CallTimeout>(),
             Some(CallTimeout::Idle(_))
         ));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_skips_reaped_child_and_kills_live_child() -> Result<()> {
+        let mut exited = Command::new("/bin/true").spawn()?;
+        assert!(exited.wait()?.success());
+        assert!(!terminate(&mut exited));
+
+        let mut running = Command::new("/bin/sleep");
+        running.arg("5");
+        let mut child = running.spawn()?;
+        assert!(terminate(&mut child));
+        assert!(!terminate(&mut child));
+        Ok(())
+    }
+
+    fn init_git_repo(dir: &Path) -> Result<()> {
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test"][..],
+            &["config", "user.email", "test@example.com"][..],
+        ] {
+            let status = Command::new("git").args(args).current_dir(dir).status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+        fs::write(dir.join("README.md"), "hello\n")?;
+        for args in [&["add", "README.md"][..], &["commit", "-m", "initial"][..]] {
+            let status = Command::new("git").args(args).current_dir(dir).status()?;
+            anyhow::ensure!(status.success(), "git {args:?} failed");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fix_round_marks_session_interrupted_when_cancelled_mid_round() -> Result<()> {
+        const CHILD: &str = "ROOMIA_FIX_ROUND_CANCEL_TEST_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let output = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "adapter::tests::fix_round_marks_session_interrupted_when_cancelled_mid_round",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "stdout: {stdout}\nstderr: {stderr}"
+            );
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        init_git_repo(temp.path())?;
+        let room = Room::init(temp.path())?;
+        let config = Config::default();
+        let policy = RoomPolicy::load(room.path())?;
+        let role_policy = crate::roles::Policy::load(&room)?;
+        let role =
+            role_policy.resolve(&room, "codex", "codex", &Default::default(), None, |_| {
+                Ok(None)
+            })?;
+        let jobs = Jobs::new(&room);
+        let job_record = jobs.start(&room, "codex", &config, "fix", serde_json::json!({}))?;
+        let job_id = job_record["id"].as_str().expect("job id");
+        let worktree = Worktree::create(&room, job_id)?;
+        let run_room = room.in_worktree(&worktree.path);
+        let started = worktree.snapshot()?;
+        let vault = Vault::at(room.path(), &room.workspace());
+        let marker = room.path().join(".codex.interrupted");
+        let gate = GateCall {
+            adapter: "codex",
+            agent: "codex",
+            room: &room,
+            run_room: &run_room,
+            config: &config,
+            role: &role,
+            policy: &policy,
+            jobs: &jobs,
+            job: job_id,
+            worktree: &worktree,
+            started: &started,
+            vault: &vault,
+            marker: &marker,
+        };
+        let log_file = fs::File::create(temp.path().join("fix.log"))?;
+        let outcome = jobs::with_test_output(job_id, log_file, true, || {
+            fix_round(
+                &gate,
+                &mut |_room, _config, _role, _session, _prompt| {
+                    crate::platform::linux::set_worker_stop(true);
+                    bail!("job cancelled");
+                },
+                "sess-fix-1",
+                None,
+                "fix it",
+            )
+        });
+        assert!(outcome.is_err());
+        assert!(
+            read_interrupted(&marker)?.contains("sess-fix-1"),
+            "cancelled fix round must mark session interrupted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn report_failure_still_records_session_and_cost() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        init_git_repo(temp.path())?;
+        let room = Room::init(temp.path())?;
+        let config = Config {
+            home: temp.path().to_path_buf(),
+            ..Config::default()
+        };
+        let outcome = call(
+            "codex",
+            &room,
+            &config,
+            "do work",
+            |run_room, _, _, _, _| {
+                // Break the worktree's `.git` pointer so `worktree.report(before)` fails.
+                fs::write(
+                    run_room.workspace().join(".git"),
+                    "gitdir: /nonexistent/path\n",
+                )?;
+                turn(
+                    Some("sess-w6"),
+                    Some("done"),
+                    Usage {
+                        input_tokens: 500,
+                        cached_tokens: 100,
+                        output_tokens: 50,
+                    },
+                )
+            },
+        );
+        assert!(outcome.is_err(), "broken worktree report must return Err");
+        assert_eq!(room.session("codex").as_deref(), Some("sess-w6"));
+        let costs = fs::read_to_string(room.path().join("costs.log"))?;
+        assert!(
+            costs.contains("sess-w6"),
+            "costs.log missing session: {costs}"
+        );
+        assert!(costs.contains("500"), "costs.log missing usage: {costs}");
         Ok(())
     }
 }

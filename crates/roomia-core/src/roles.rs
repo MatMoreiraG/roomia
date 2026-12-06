@@ -591,6 +591,16 @@ impl Policy {
         };
         allowed.sort_by_key(|name| self.roles[name].rank);
         allowed.dedup();
+        let (role, default, max, default_capabilities) = if assignment.roles.is_some()
+            && !allowed.iter().any(|role| role == default)
+            && let Some(best) = allowed.last()
+        {
+            let caps = self.capabilities(best)?;
+            let role = if automatic { configured } else { best.as_str() };
+            (role, best.as_str(), best.as_str(), caps)
+        } else {
+            (configured, default, max, default_capabilities)
+        };
         let approval_roles = if self.trusted && !locked {
             self.roles
                 .keys()
@@ -601,7 +611,7 @@ impl Policy {
             Vec::new()
         };
         Ok(AgentRoles {
-            role: configured.into(),
+            role: role.into(),
             default_role: default.into(),
             max_role: max.into(),
             locked,
@@ -813,5 +823,28 @@ mod weighted_tests {
             output_tokens: 1,
         };
         assert_eq!(weighted_tokens(usage), 6);
+    }
+
+    #[test]
+    fn roles_lock_without_explicit_role_defaults_within_allowed_roles() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = crate::room::Room::init(dir.path())?;
+        let assignment = super::Assignment {
+            roles: Some(vec!["intern".into()]),
+            ..Default::default()
+        };
+        for trusted in [true, false] {
+            let mut policy = super::Policy::load(&room)?;
+            policy.trusted = trusted;
+            let rules = policy.agent("codex", &assignment)?;
+            assert_eq!(rules.default_role, "intern");
+            assert_eq!(rules.max_role, "intern");
+            assert_eq!(rules.allowed_roles, vec!["intern"]);
+            assert!(rules.locked);
+            let resolved =
+                policy.resolve(&room, "codex", "codex", &assignment, None, |_| Ok(None))?;
+            assert_eq!(resolved.name, "intern");
+        }
+        Ok(())
     }
 }

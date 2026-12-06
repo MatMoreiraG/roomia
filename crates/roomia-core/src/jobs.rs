@@ -3782,6 +3782,16 @@ fn job_seed() -> u32 {
     RandomState::new().hash_one(Utc::now()) as u32 % ID_SPACE
 }
 
+#[cfg(test)]
+pub(crate) fn with_test_output<T>(
+    id: &str,
+    log: File,
+    cancellable: bool,
+    run: impl FnOnce() -> T,
+) -> T {
+    with_output(id, log, cancellable, run)
+}
+
 fn with_output<T>(id: &str, log: File, cancellable: bool, run: impl FnOnce() -> T) -> T {
     OUTPUT.set(Some(JobOutput {
         id: id.into(),

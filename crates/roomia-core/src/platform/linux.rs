@@ -567,6 +567,11 @@ pub fn worker_stop_requested() -> bool {
     WORKER_STOP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(crate) fn set_worker_stop(stop: bool) {
+    WORKER_STOP.store(stop, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn install_worker_shutdown() -> Result<()> {
     use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, sigaction};
 
