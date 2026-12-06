@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -103,17 +103,26 @@ impl Room {
         room_config: &str,
         routing: &str,
     ) -> Result<Self> {
-        let setting = workspace
-            .map(|dir| -> Result<String> {
+        let resolved_workspace = workspace
+            .map(|dir| -> Result<PathBuf> {
                 let dir = dir.canonicalize().context("could not resolve workspace")?;
                 anyhow::ensure!(dir.is_dir(), "workspace path is not a directory");
-                Ok(dir
+                Ok(dir)
+            })
+            .transpose()?;
+        fs::create_dir_all(path.join("deliverables"))?;
+        let room_canon = path
+            .canonicalize()
+            .context("could not resolve room directory")?;
+        let setting = resolved_workspace
+            .map(|dir| -> Result<String> {
+                let stored = relative_workspace(&room_canon, &dir);
+                Ok(stored
                     .to_str()
                     .context("workspace path must be UTF-8")?
                     .to_owned())
             })
             .transpose()?;
-        fs::create_dir_all(path.join("deliverables"))?;
         let lock = File::open(path)?;
         lock.lock()?;
         for (name, contents) in [
@@ -140,11 +149,16 @@ impl Room {
             };
             if document
                 .get("workspace")
-                .is_some_and(|item| item.is_table_like())
+                .is_some_and(|item| !item.is_table_like())
             {
-                document["workspace"]["path"] = toml_edit::value(setting);
-            } else {
                 document["workspace"] = toml_edit::value(setting);
+            } else {
+                let table = document
+                    .entry("workspace")
+                    .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+                    .as_table_like_mut()
+                    .context("[workspace] must be a table")?;
+                table.insert("path", toml_edit::value(setting));
             }
             atomic_write(&config, document.to_string().as_bytes())?;
         }
@@ -189,7 +203,9 @@ impl Room {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
-        let workspace = workspace.unwrap_or_else(|| path.clone());
+        let workspace = workspace
+            .map(|ws| resolve_workspace(&path, &ws))
+            .unwrap_or_else(|| path.clone());
         Ok(Self {
             path,
             workspace,
@@ -376,6 +392,78 @@ impl Room {
     }
 }
 
+/// The folder that relative `workspace.path` entries are resolved from: the project folder
+/// holding `.roomia`, or the room folder itself for rooms not named `.roomia`.
+pub fn workspace_base(room: &Path) -> PathBuf {
+    if room.file_name().is_some_and(|name| name == ".roomia") {
+        room.parent().unwrap_or(room).to_path_buf()
+    } else {
+        room.to_path_buf()
+    }
+}
+
+/// Resolves a `workspace.path` value (relative or absolute) for `room`.
+/// Absolute paths are kept as written so symlinked workspace names stay intact.
+pub fn resolve_workspace(room: &Path, value: &Path) -> PathBuf {
+    if value.is_absolute() {
+        return value.to_path_buf();
+    }
+    normalize_path(&workspace_base(room).join(value))
+}
+
+/// Expresses `workspace` relative to [`workspace_base`] for `room` (e.g. `"."` for the project
+/// folder holding `.roomia`, or `"../project"` for a sibling). Falls back to `workspace` when
+/// the paths share no common prefix.
+pub fn relative_workspace(room: &Path, workspace: &Path) -> PathBuf {
+    let base = workspace_base(room);
+    let from: Vec<_> = base.components().collect();
+    let to: Vec<_> = workspace.components().collect();
+    let common = from
+        .iter()
+        .zip(&to)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if common == 0 {
+        return workspace.to_path_buf();
+    }
+    let mut result = PathBuf::new();
+    for _ in common..from.len() {
+        result.push("..");
+    }
+    for component in &to[common..] {
+        result.push(component.as_os_str());
+    }
+    if result.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        result
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
+                    out.push(component.as_os_str());
+                }
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 fn parse_workspace(text: &str) -> Result<Option<PathBuf>> {
     use crate::call_policy::field;
 
@@ -386,7 +474,10 @@ fn parse_workspace(text: &str) -> Result<Option<PathBuf>> {
         field::<PathBuf>(&mut root, "workspace")?
     };
     if let Some(path) = &path {
-        anyhow::ensure!(path.is_absolute(), "workspace path must be absolute");
+        anyhow::ensure!(
+            !path.as_os_str().is_empty(),
+            "workspace path must not be empty"
+        );
     }
     Ok(path)
 }
@@ -508,11 +599,48 @@ mod tests {
         )?;
         let room = Room::init_with_workspace(&room_dir, Some(&project))?;
         assert_eq!(room.workspace(), project.canonicalize()?);
-        assert!(fs::read_to_string(path)?.starts_with("# keep this\n"));
+        let text = fs::read_to_string(&path)?;
+        assert!(text.starts_with("# keep this\n"));
+        assert!(text.contains("path = \"../project\""), "{text}");
         assert_eq!(
             crate::call_policy::RoomPolicy::load(room.path())?.default_junior,
             crate::workspace::Access::Shared
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dot_roomia_stores_relative_workspace_and_reads_legacy_absolute() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("project");
+        let sub = project.join("sub");
+        fs::create_dir_all(&sub)?;
+
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        let text = fs::read_to_string(room.path().join("room.toml"))?;
+        assert!(text.contains("[workspace]\npath = \".\""), "{text}");
+        assert_eq!(room.workspace(), project.canonicalize()?);
+
+        // Relative sub-folder under the project resolves against the folder holding .roomia.
+        fs::write(
+            room.path().join("room.toml"),
+            "[workspace]\npath = \"sub\"\n",
+        )?;
+        assert_eq!(Room::open(room.path())?.workspace(), sub.canonicalize()?);
+
+        // Existing room.toml with an absolute path still works.
+        fs::write(
+            room.path().join("room.toml"),
+            format!("workspace = {:?}\n", project.canonicalize()?),
+        )?;
+        assert_eq!(
+            Room::open(room.path())?.workspace(),
+            project.canonicalize()?
+        );
+
+        // Empty workspace path is rejected.
+        fs::write(room.path().join("room.toml"), "[workspace]\npath = \"\"\n")?;
+        assert!(Room::open(room.path()).is_err());
         Ok(())
     }
 

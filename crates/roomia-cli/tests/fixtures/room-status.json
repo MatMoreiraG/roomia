@@ -381,7 +381,7 @@
       "profile": {
         "changed_by_leader": [],
         "custom": true,
-        "differs": ["room.chairs", "routing.review.adapter"],
+        "differs": ["room.chairs", "routing.review.adapter", "workspace.path"],
         "label": "profile fixture (custom)",
         "leader_may_change": [],
         "name": "fixture"
