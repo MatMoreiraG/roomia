@@ -41,8 +41,10 @@ pub struct Limit {
     pub explicit: bool,
 }
 
+/// One series per agent and role. A role recorded under its name from before #98 (`senior`)
+/// counts as the role it became (`operator`).
 pub fn key(agent: &str, role: Option<&str>) -> String {
-    format!("{agent}/{}", role.unwrap_or("-"))
+    format!("{agent}/{}", role.map_or("-", crate::roles::current_name))
 }
 
 /// p80 of the ratios, at least 1 and at most [`MAX_FACTOR`].

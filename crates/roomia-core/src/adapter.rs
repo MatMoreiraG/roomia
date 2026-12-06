@@ -140,7 +140,7 @@ impl Turn {
     pub fn result(&self, agent: &str, config: &Config) -> Value {
         let mut result = json!({
             "agent": config.agent(agent),
-            "role": config.role.as_deref().unwrap_or_else(|| roles::default_role(agent)),
+            "role": config.role.as_deref().unwrap_or_else(|| roles::default_role(agent).name()),
             "model": config.effective_model(agent),
             "effort": config.effort,
             "text": self.text,
@@ -260,6 +260,9 @@ pub struct Config {
     /// The user approved this call at the quota ask level in the app (`call_approval`). Without
     /// it, dispatch does not start a call past an ask level.
     pub quota_approved: bool,
+    /// The user approved this call's role, above the agent's highest role, in the app (#98).
+    /// Without it, dispatch does not start a call above the ceiling.
+    pub role_approved: bool,
     pub worktree: Option<bool>,
     pub timeout: Duration,
     pub hard_timeout: Duration,
@@ -289,6 +292,7 @@ impl Default for Config {
             estimate: None,
             override_quota_prediction: false,
             quota_approved: false,
+            role_approved: false,
             worktree: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
@@ -763,7 +767,7 @@ fn run_call(
         agent,
         adapter,
         config.role.as_deref(),
-        |_| Ok(None),
+        config.role_approved,
     )?;
     let mut config = config.clone();
     if !role_policy.trusted {
@@ -2482,9 +2486,7 @@ mod tests {
         let policy = RoomPolicy::load(room.path())?;
         let role_policy = crate::roles::Policy::load(&room)?;
         let role =
-            role_policy.resolve(&room, "codex", "codex", &Default::default(), None, |_| {
-                Ok(None)
-            })?;
+            role_policy.resolve(&room, "codex", "codex", &Default::default(), None, false)?;
         let jobs = Jobs::new(&room);
         let job_record = jobs.start(&room, "codex", &config, "fix", serde_json::json!({}))?;
         let job_id = job_record["id"].as_str().expect("job id");

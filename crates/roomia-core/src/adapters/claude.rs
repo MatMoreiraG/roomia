@@ -576,10 +576,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn claude_sandbox_binds_its_cache_temp_dir_writable_and_other_agents_do_not() -> Result<()> {
-        use crate::{
-            platform::{HomeMounts, SandboxHome, SandboxPolicy},
-            roles::{Assignment, Policy},
-        };
+        use crate::platform::{HomeMounts, SandboxHome, SandboxPolicy};
         use std::ffi::OsStr;
 
         let fixture = tempfile::tempdir()?;
@@ -588,14 +585,7 @@ mod tests {
         let room = Room::init(fixture.path().join("project"))?;
         let workspace = room.workspace().canonicalize()?;
         let routing = room.path().join("routing.toml");
-        let role = Policy::load(&room)?.resolve(
-            &room,
-            "claude",
-            "claude",
-            &Assignment::default(),
-            Some("senior"),
-            |_| Ok(None),
-        )?;
+        let role = role(&room, "claude", Some("operator"))?;
         let mounts = |dirs: &[PathBuf]| {
             crate::platform::linux::sandbox_command(
                 room.path(),
@@ -645,42 +635,43 @@ mod tests {
         Ok(())
     }
 
+    /// A claude role as a call gets it, with the operator role switched on whatever the
+    /// platform's default.
+    fn role(room: &Room, agent: &str, name: Option<&str>) -> Result<crate::roles::Resolved> {
+        let mut policy = Policy::load(room)?;
+        policy.operator = true;
+        policy.resolve(room, agent, "claude", &Assignment::default(), name, false)
+    }
+
     #[test]
-    fn restricted_roles_do_not_expose_bash() -> Result<()> {
+    fn roles_without_a_shell_do_not_expose_bash() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let role = Policy::load(&room)?.resolve(
-            &room,
-            "claude",
-            "claude",
-            &Assignment::default(),
-            Some("intern"),
-            |_| Ok(None),
-        )?;
-        let cmd =
-            Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
-        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
-        assert!(!args.contains(&"--allowedTools"));
-        assert!(
-            args.windows(2).any(|pair| pair[0] == "--disallowedTools"
-                && pair[1].split(',').any(|tool| tool == "Bash"))
-        );
+        for name in ["viewer", "contributor"] {
+            let role = role(&room, "claude", Some(name))?;
+            let cmd = Claude::default().headless_cmd(
+                &room,
+                &SessionRun::default(),
+                "prompt",
+                Some(&role),
+            );
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            assert!(!args.contains(&"--allowedTools"), "{name}");
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--disallowedTools"
+                    && pair[1].split(',').any(|tool| tool == "Bash")),
+                "{name}"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn workspace_seniors_get_only_the_cargo_verification_allowlist() -> Result<()> {
+    fn workspace_operators_get_only_the_cargo_verification_allowlist() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         for agent in ["claude", "claude2"] {
-            let role = Policy::load(&room)?.resolve(
-                &room,
-                agent,
-                "claude",
-                &Assignment::default(),
-                Some("senior"),
-                |_| Ok(None),
-            )?;
+            let role = role(&room, agent, Some("operator"))?;
             let cmd = Claude::default().headless_cmd(
                 &room,
                 &SessionRun::default(),
@@ -702,17 +693,11 @@ mod tests {
     }
 
     #[test]
-    fn read_only_senior_denies_edit_tools_and_keeps_bash() -> Result<()> {
+    fn read_only_operator_denies_edit_tools_and_keeps_bash() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let mut role = Policy::load(&room)?.resolve(
-            &room,
-            "claude",
-            "claude",
-            &Assignment::default(),
-            None,
-            |_| Ok(None),
-        )?;
+        let mut role = role(&room, "claude", None)?;
+        assert_eq!(role.name, "operator");
         role.capabilities.restrict_to_read_only();
         let cmd =
             Claude::default().headless_cmd(&room, &SessionRun::default(), "prompt", Some(&role));
@@ -737,24 +722,15 @@ mod tests {
     fn cargo_allowlist_respects_role_restrictions() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        for (role_name, settings, shell_disabled) in [
-            ("junior", "", false),
-            ("senior", "can = []", false),
-            ("senior", "edit_scope = \"deliverables\"", false),
-            ("senior", "shell = []", true),
+        for (name, read_only, shell_disabled) in [
+            ("contributor", false, true),
+            ("viewer", false, true),
+            ("operator", true, false),
         ] {
-            std::fs::write(
-                room.path().join("room.toml"),
-                format!("[roles.senior]\n{settings}\n"),
-            )?;
-            let role = Policy::load(&room)?.resolve(
-                &room,
-                "claude",
-                "claude",
-                &Assignment::default(),
-                Some(role_name),
-                |_| Ok(None),
-            )?;
+            let mut role = role(&room, "claude", Some(name))?;
+            if read_only {
+                role.capabilities.restrict_to_read_only();
+            }
             let cmd = Claude::default().headless_cmd(
                 &room,
                 &SessionRun::default(),
@@ -762,12 +738,13 @@ mod tests {
                 Some(&role),
             );
             let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
-            assert!(!args.contains(&"--allowedTools"));
+            assert!(!args.contains(&"--allowedTools"), "{name}");
             assert_eq!(
                 args.windows(2).any(|pair| {
                     pair[0] == "--disallowedTools" && pair[1].split(',').any(|tool| tool == "Bash")
                 }),
-                shell_disabled
+                shell_disabled,
+                "{name}"
             );
         }
         Ok(())

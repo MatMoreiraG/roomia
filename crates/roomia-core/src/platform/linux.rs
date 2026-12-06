@@ -628,8 +628,8 @@ mod tests {
             &policy,
             "codex",
             "codex",
-            Some("senior"),
-            |_| Ok(None),
+            Some("operator"),
+            false,
         )?;
         role.protection.use_worktree(&worktree);
         let wrapper = sandbox_command(
@@ -786,8 +786,8 @@ mod tests {
             &policy,
             "codex",
             "codex",
-            Some("senior"),
-            |_| Ok(None),
+            Some("operator"),
+            false,
         )?;
         let codex = Codex(Config::default());
         let add_dirs = |cmd: &Command| -> Vec<PathBuf> {
@@ -900,27 +900,46 @@ mod tests {
             &policy,
             "codex",
             "codex",
-            Some("senior"),
-            |_| Ok(None),
+            Some("operator"),
+            false,
         )?;
-        assert!(role.capabilities.can.contains(&Action::Commit));
         role.protection.use_worktree(&worktree);
-        let wrapper = sandbox_command(
-            room.path(),
-            &worktree.path,
-            SandboxPolicy {
-                routing: &room.path().join("routing.toml"),
-                role: Some(&role),
-                hooks: None,
-                native: true,
-            },
-            HomeMounts {
-                home: fixture.path(),
-                mode: SandboxHome::Real,
-                hide: &[],
-            },
-            &[],
-        )?;
+        let sandboxed = |role: &roles::Resolved| {
+            sandbox_command(
+                room.path(),
+                &worktree.path,
+                SandboxPolicy {
+                    routing: &room.path().join("routing.toml"),
+                    role: Some(role),
+                    hooks: None,
+                    native: true,
+                },
+                HomeMounts {
+                    home: fixture.path(),
+                    mode: SandboxHome::Real,
+                    hide: &[],
+                },
+                &[],
+            )
+        };
+        let mounts = worktree.mounts();
+        // No called role commits since #98: an operator sees the checkout's Git data read-only,
+        // and roomia commits the job's diff itself.
+        assert!(!role.capabilities.can.contains(&Action::Commit));
+        let operator = sandboxed(&role)?;
+        let operator: Vec<_> = operator.get_args().collect();
+        for dir in &mounts.writable_git {
+            assert!(
+                !operator
+                    .windows(3)
+                    .any(|entry| entry[0] == "--bind" && entry[1] == dir.as_os_str()),
+                "{} is writable",
+                dir.display()
+            );
+        }
+        // The sandbox still handles a role that may commit.
+        role.capabilities.can.insert(Action::Commit);
+        let wrapper = sandboxed(&role)?;
         let args: Vec<_> = wrapper.get_args().collect();
         let mount_position = |kind, path: &Path| {
             args.windows(3)
@@ -934,7 +953,6 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing {kind} {}", path.display()))
         };
-        let mounts = worktree.mounts();
         let room_bind = mount_position("--ro-bind", room.path());
         let shared = mount_position("--ro-bind", &mounts.shared_objects);
         let private = mount_position("--ro-bind", &mounts.common_git);
@@ -1315,8 +1333,8 @@ mod tests {
             &policy,
             "opencode",
             "opencode",
-            Some("intern"),
-            |_| Ok(None),
+            Some("viewer"),
+            false,
         )?;
         let config = Config {
             home: temp.path().to_owned(),
@@ -1339,7 +1357,7 @@ mod tests {
         ]);
         let cmd =
             crate::adapter::role_command(cmd, "opencode", &config, &room, &role, || Ok(vec![]))?;
-        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?.ensure_success("intern role mounts")?;
+        spawn(cmd, Duration::from_secs(5), |_| Ok(()))?.ensure_success("viewer role mounts")?;
         assert_eq!(
             fs::read_to_string(root.join("deliverables/result"))?,
             "allowed"

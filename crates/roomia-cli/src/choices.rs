@@ -167,14 +167,14 @@ mod tests {
             }]),
         };
         let error = choices
-            .effort("codex2", Some("test"), "intern", Effort::Medium, "high")
+            .effort("codex2", Some("test"), "viewer", Effort::Medium, "high")
             .unwrap_err();
         assert!(error.to_string().contains(
-            "codex2: unsupported effort \"high\" for test with role intern (allowed: medium)"
+            "codex2: unsupported effort \"high\" for test with role viewer (allowed: medium)"
         ));
         assert_eq!(
             choices
-                .effort("codex2", Some("test"), "intern", Effort::Medium, "medium")
+                .effort("codex2", Some("test"), "viewer", Effort::Medium, "medium")
                 .unwrap(),
             Effort::Medium
         );

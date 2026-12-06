@@ -79,8 +79,9 @@ const fn integer(min: i64, max: Option<i64>) -> FieldKind {
 }
 
 /// Fixed room settings in the order the Room tab and new-room form show them.
-/// Dynamic tables (`limits.ACCT.*`, `tests.folders.*`, `tests.env.*`, `roles.ROLE.*`) are
-/// returned alongside these by [`for_profile`] and [`for_room`].
+/// Dynamic tables (`limits.ACCT.*`, `tests.folders.*`, `tests.env.*`, and `roles.ROLE.*` tables
+/// left from before #98, which do nothing now) are returned alongside these by [`for_profile`]
+/// and [`for_room`].
 pub const ROOM_FIELDS: &[RoomField] = &[
     RoomField {
         key: "room.chairs",
@@ -112,20 +113,20 @@ pub const ROOM_FIELDS: &[RoomField] = &[
     RoomField {
         key: "workspace.default_junior",
         section: "workspace",
-        label: "Junior workspace lock",
+        label: "Viewer and contributor workspace lock",
         kind: FieldKind::Choice(&["exclusive", "shared"]),
         applies: Applies::Live,
         default: DefaultValue::Text("exclusive"),
-        help: "Workspace lock when worktrees are off for junior roles.",
+        help: "Workspace lock when worktrees are off, for viewer and contributor jobs.",
     },
     RoomField {
         key: "workspace.default_senior",
         section: "workspace",
-        label: "Senior workspace lock",
+        label: "Operator workspace lock",
         kind: FieldKind::Choice(&["exclusive", "shared"]),
         applies: Applies::Live,
         default: DefaultValue::Text("shared"),
-        help: "Workspace lock when worktrees are off for senior roles.",
+        help: "Workspace lock when worktrees are off, for operator jobs.",
     },
     RoomField {
         key: "calls.mode",
@@ -523,7 +524,22 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         default: DefaultValue::StringList(&[".env*", "**/.env*"]),
         help: "Globs audited against edits by called agents.",
     },
+    RoomField {
+        key: OPERATOR,
+        section: "roles",
+        label: "Operator role",
+        kind: FieldKind::Bool,
+        applies: Applies::Live,
+        default: DefaultValue::Bool(crate::roles::OPERATOR_DEFAULT),
+        help: "Let called agents build and test with a shell. Off: a call that asks for it is \
+               refused. On by default only on Linux, where the sandbox is real. Only you can \
+               change it; the leader never can.",
+    },
 ];
+
+/// The operator switch (#98). Its default depends on the platform, so a room that does not set
+/// it reads as the default, and only a value that differs from it is custom.
+pub const OPERATOR: &str = "roles.operator";
 
 /// Looks up one fixed room field by its dotted key.
 pub fn room_field(key: &str) -> Option<&'static RoomField> {

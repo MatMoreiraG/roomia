@@ -483,10 +483,17 @@ mod tests {
         Ok(())
     }
 
+    /// Rank 0 is a viewer, 1 a contributor. No role commits since #98, but the audit still
+    /// handles one that may (`Action::Commit`), so rank 2 is an operator given that permission.
     fn role(room: &Room, rank: u32) -> Result<super::super::Resolved> {
-        let capabilities = Capabilities::preset(rank);
+        let role = super::super::Role::ALL[rank as usize];
+        let mut capabilities = role.capabilities();
+        if rank == 2 {
+            capabilities.can.insert(Action::Commit);
+        }
         Ok(super::super::Resolved {
-            name: if rank == 0 { "intern" } else { "senior" }.into(),
+            name: role.name().into(),
+            role,
             trusted: true,
             protection: Protection::new(room, &["deploy/**".into()], &capabilities)?,
             capabilities,
@@ -529,17 +536,17 @@ mod tests {
     fn an_overlapping_job_is_not_blamed_for_a_peer_or_the_leader() -> Result<()> {
         let (dir, room) = repository()?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let intern = Job::start(&room, &workspace, "intern", 0)?;
-        let senior = Job::start(&room, &workspace, "senior", 2)?;
-        // Only the senior edits, including a protected file and a file outside deliverables.
+        let viewer = Job::start(&room, &workspace, "viewer", 0)?;
+        let operator = Job::start(&room, &workspace, "operator", 2)?;
+        // Only the operator edits, including a protected file and a file outside deliverables.
         fs::write(dir.path().join("deploy/settings"), "after")?;
         fs::write(dir.path().join("lib.rs"), "")?;
         // The leader commits while both run.
         git(dir.path(), &["add", "-A"])?;
         git(dir.path(), &["commit", "-qm", "leader"])?;
-        let blamed = intern.finish()?;
+        let blamed = viewer.finish()?;
         assert!(blamed.is_none(), "{}", blamed.unwrap());
-        assert!(senior.finish()?.is_none());
+        assert!(operator.finish()?.is_none());
         Ok(())
     }
 
@@ -548,7 +555,7 @@ mod tests {
         let (dir, room) = repository()?;
         for (access, name) in [(Access::Shared, "shared"), (Access::Exclusive, "exclusive")] {
             let workspace = Workspace::lock(&room, access)?;
-            let intern = Job::start(&room, &workspace, name, 0)?;
+            let viewer = Job::start(&room, &workspace, name, 0)?;
             fs::write(dir.path().join("deliverables/report.md"), name)?;
             fs::write(dir.path().join("deploy/settings"), name)?;
             git(
@@ -556,7 +563,7 @@ mod tests {
                 &["commit", "-qm", "leader", "--", "deploy/settings"],
             )?;
             git(dir.path(), &["branch", name])?;
-            let blamed = intern.finish()?;
+            let blamed = viewer.finish()?;
             assert!(blamed.is_none(), "{}", blamed.unwrap());
         }
         Ok(())
@@ -567,12 +574,12 @@ mod tests {
         for access in [Access::Shared, Access::Exclusive] {
             let (dir, room) = repository()?;
             let workspace = Workspace::lock(&room, access)?;
-            let intern = Job::start(&room, &workspace, "intern", 0)?;
+            let viewer = Job::start(&room, &workspace, "viewer", 0)?;
             let settings = dir.path().join("deploy/settings");
             fs::write(&settings, "leader's change")?;
             git(dir.path(), &["commit", "-qam", "leader"])?;
-            fs::write(&settings, "intern's uncommitted change")?;
-            let blamed = intern
+            fs::write(&settings, "viewer's uncommitted change")?;
+            let blamed = viewer
                 .finish()?
                 .context("expected a violation for the dirty write")?;
             assert!(blamed.contains("protected path changed"), "{blamed}");
@@ -588,7 +595,7 @@ mod tests {
     fn restoring_pre_call_content_after_a_leader_commit_is_a_protected_write() -> Result<()> {
         let (dir, room) = repository()?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let mut job = Job::start(&room, &workspace, "junior", 1)?;
+        let mut job = Job::start(&room, &workspace, "contributor", 1)?;
         job.role.capabilities.edit_scope = EditScope::Workspace;
         let settings = dir.path().join("deploy/settings");
         fs::write(&settings, "leader's change")?;
@@ -605,14 +612,14 @@ mod tests {
     fn a_sole_writer_is_blamed_for_dirty_edits_after_an_overlapping_commit() -> Result<()> {
         let (dir, room) = repository()?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let viewer = Job::start(&room, &workspace, "viewer", 0)?;
         let peer = Job::start(&room, &workspace, "peer", 2)?;
         let settings = dir.path().join("deploy/settings");
         fs::write(&settings, "leader's change")?;
         git(dir.path(), &["commit", "-qam", "leader"])?;
         assert!(peer.finish()?.is_none());
-        fs::write(&settings, "intern's dirty edit")?;
-        let blamed = intern
+        fs::write(&settings, "viewer's dirty edit")?;
+        let blamed = viewer
             .finish()?
             .context("expected a violation for the dirty write")?;
         assert!(blamed.contains("protected path changed"), "{blamed}");
@@ -624,7 +631,7 @@ mod tests {
         for access in [Access::Shared, Access::Exclusive] {
             let (dir, room) = repository()?;
             let workspace = Workspace::lock(&room, access)?;
-            let mut job = Job::start(&room, &workspace, "restricted-senior", 2)?;
+            let mut job = Job::start(&room, &workspace, "restricted-operator", 2)?;
             job.role.capabilities.edit_scope = EditScope::Deliverables;
             fs::write(dir.path().join("deploy/settings"), "committed change")?;
             fs::write(dir.path().join("lib.rs"), "committed outside deliverables")?;
@@ -649,7 +656,7 @@ mod tests {
     fn restoring_worktree_content_does_not_hide_a_protected_commit() -> Result<()> {
         let (dir, room) = repository()?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        let operator = Job::start(&room, &workspace, "operator", 2)?;
         let settings = dir.path().join("deploy/settings");
         fs::write(&settings, "committed change")?;
         git(dir.path(), &["commit", "-qam", "role commit"])?;
@@ -662,7 +669,7 @@ mod tests {
             dir.path(),
             &["diff", "--quiet", "HEAD", "--", "deploy/settings"],
         )?;
-        let blamed = senior
+        let blamed = operator
             .finish()?
             .context("expected a violation for the role commit")?;
         assert!(blamed.contains("protected path changed"), "{blamed}");
@@ -674,9 +681,9 @@ mod tests {
         let (dir, room) = repository()?;
         fs::write(dir.path().join(".git/info/exclude"), "deliverables/\n")?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let viewer = Job::start(&room, &workspace, "viewer", 0)?;
         fs::write(dir.path().join("deliverables/Cargo.toml"), "[workspace]\n")?;
-        let blamed = intern.finish()?.context("expected a violation")?;
+        let blamed = viewer.finish()?.context("expected a violation")?;
         assert!(blamed.contains("protected path changed") && blamed.contains("Cargo.toml"));
         Ok(())
     }
@@ -686,13 +693,13 @@ mod tests {
         let (dir, room) = repository()?;
         git(dir.path(), &["config", "diff.renames", "true"])?;
         let workspace = Workspace::lock(&room, Access::Exclusive)?;
-        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let viewer = Job::start(&room, &workspace, "viewer", 0)?;
         git(
             dir.path(),
             &["mv", "deploy/settings", "deliverables/settings"],
         )?;
         git(dir.path(), &["commit", "-qm", "rename"])?;
-        let blamed = intern.finish()?;
+        let blamed = viewer.finish()?;
         assert!(blamed.is_none(), "{}", blamed.unwrap());
         Ok(())
     }
@@ -702,11 +709,11 @@ mod tests {
         let (dir, room) = repository()?;
         fs::write(dir.path().join(".git/info/exclude"), "deliverables/\n")?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let intern = Job::start(&room, &workspace, "intern", 0)?;
-        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        let viewer = Job::start(&room, &workspace, "viewer", 0)?;
+        let operator = Job::start(&room, &workspace, "operator", 2)?;
         fs::write(dir.path().join("deliverables/Cargo.toml"), "[workspace]\n")?;
-        assert!(senior.finish()?.is_none());
-        assert!(intern.finish()?.is_none());
+        assert!(operator.finish()?.is_none());
+        assert!(viewer.finish()?.is_none());
         Ok(())
     }
 
@@ -714,14 +721,16 @@ mod tests {
     fn a_write_in_a_read_only_request_is_reported_but_ordinary_edits_are_not() -> Result<()> {
         let (dir, room) = repository()?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let senior = Job::start(&room, &workspace, "senior", 2)?;
+        let operator = Job::start(&room, &workspace, "operator", 2)?;
         fs::write(dir.path().join("lib.rs"), "")?;
-        assert!(senior.finish()?.is_none());
+        assert!(operator.finish()?.is_none());
 
-        let mut senior = Job::start(&room, &workspace, "senior-review", 2)?;
-        senior.role.capabilities.restrict_to_read_only();
+        let mut operator = Job::start(&room, &workspace, "operator-review", 2)?;
+        operator.role.capabilities.restrict_to_read_only();
         fs::write(dir.path().join("lib.rs"), "changed")?;
-        let blamed = senior.finish()?.context("expected a read-only violation")?;
+        let blamed = operator
+            .finish()?
+            .context("expected a read-only violation")?;
         assert!(blamed.contains("outside the role's edit scope") && blamed.contains("lib.rs"));
 
         // A peer writes while the read-only call runs: nothing is attributed to it.
@@ -738,10 +747,10 @@ mod tests {
     fn a_job_that_writes_alone_is_still_blamed() -> Result<()> {
         let (dir, room) = repository()?;
         let workspace = Workspace::lock(&room, Access::Shared)?;
-        let intern = Job::start(&room, &workspace, "intern", 0)?;
+        let viewer = Job::start(&room, &workspace, "viewer", 0)?;
         fs::write(dir.path().join("lib.rs"), "")?;
         fs::write(dir.path().join("deploy/settings"), "after")?;
-        let blamed = intern.finish()?.context("expected a violation")?;
+        let blamed = viewer.finish()?.context("expected a violation")?;
         assert!(blamed.contains("write outside the role's edit scope"));
         assert!(blamed.contains("lib.rs") && blamed.contains("protected path changed"));
         Ok(())

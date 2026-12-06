@@ -24,7 +24,10 @@ use crate::{
 };
 
 pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota headroom breaks weight ties.
-# Supported tiers are "junior" and "senior". Omitted settings use defaults.
+# Supported tiers are "junior" and "senior" (how hard the task is, not a permission).
+# Omitted settings use defaults.
+# role is the highest role a call gets without asking: viewer, contributor or operator.
+# A call that asks for more waits for the user's approval in the Roomia app.
 # Agents inherit calls settings from room.toml unless overridden here.
 # An omitted model or effort uses the provider default unless noted.
 # Set models = ["model-a", "model-b"] in an agent table to restrict its model choices.
@@ -35,11 +38,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # limits caps account usage at the start of a call. Omitted windows have no cap.
 
 [opencode]
-# role = "junior"
-# default_role = "junior"  # when role = "auto"
-# max_role = "junior"
-# lock_role = false
-# roles = ["intern", "junior"]  # optional explicit lock
+# role = "contributor"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
 # tiers = ["junior"]
@@ -49,11 +48,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # sandbox = "required"
 
 [copilot]
-# role = "junior"
-# default_role = "junior"
-# max_role = "junior"
-# lock_role = false
-# roles = ["intern", "junior"]
+# role = "contributor"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
 # tiers = ["junior"]
@@ -70,11 +65,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
 # Quota comes from `agent usage` (read by `roomia quota`); until it is read, it is unknown.
 # model = "auto"       # an id from `agent --list-models`
-# role = "junior"      # roles that restrict the shell (intern) are refused
-# default_role = "junior"
-# max_role = "junior"
-# lock_role = false
-# roles = ["junior"]
+# role = "operator"  # needs operator: the CLI cannot turn its shell off
 # args = []
 # workspace = "exclusive"
 # tiers = ["junior"]
@@ -86,11 +77,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
 # Quota comes from devin's `/usage` screen (read by `roomia quota`); until it is read, it is unknown.
 # model = "adaptive"    # a family slug, alias or model UID from `devin models`
-# role = "junior"       # roles that restrict the shell (intern) are refused
-# default_role = "junior"
-# max_role = "junior"
-# lock_role = false
-# roles = ["junior"]
+# role = "operator"  # needs operator: the CLI cannot turn its shell off
 # args = []
 # workspace = "exclusive"
 # tiers = ["junior"]
@@ -100,11 +87,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 
 [local]
 # chairs = 1
-# roles = ["intern"]  # optional explicit lock
-# role = "intern"
-# default_role = "intern"
-# max_role = "intern"
-# lock_role = false
+# role = "viewer"  # highest role a call gets without asking
 # args = []
 # workspace = "exclusive"
 # backend = "llamacpp"
@@ -114,11 +97,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 
 [codex]
 # limits = { five_hour = 100, weekly = 100 }
-# roles = ["intern", "junior", "senior"]  # optional explicit lock
-# role = "senior"
-# default_role = "senior"
-# max_role = "senior"
-# lock_role = false
+# role = "operator"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -128,11 +107,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 
 [agy]
 # limits = { weekly = 100 }
-# roles = ["intern", "junior", "senior"]  # optional explicit lock
-# role = "senior"
-# default_role = "senior"
-# max_role = "senior"
-# lock_role = false
+# role = "operator"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -142,11 +117,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 
 [claude]
 # limits = { five_hour = 100, weekly = 100 }
-# roles = ["intern", "junior", "senior"]  # optional explicit lock
-# role = "senior"
-# default_role = "senior"
-# max_role = "senior"
-# lock_role = false
+# role = "operator"  # highest role a call gets without asking
 # args = []
 # workspace = "shared"
 # sandbox = "required"
@@ -469,38 +440,36 @@ impl Settings {
         )
     }
 
+    /// The role a call to `agent` gets, and whether the user must approve it in the app first.
+    /// Only the assignment is resolved here; the execution path rechecks the live policy.
     pub fn authorize_role(
         &self,
-        room: &Room,
         policy: &roles::Policy,
         agent: &str,
         adapter: &str,
         requested: Option<&str>,
-        ask: impl FnOnce(&str) -> Result<Option<bool>>,
-    ) -> Result<String> {
-        // Only resolve the assignment here. The execution path rechecks the live policy.
-        Ok(self
-            .resolve_adapter_role(room, policy, agent, adapter, requested, ask)?
-            .name)
+    ) -> Result<roles::Grant> {
+        let default = roles::Assignment::default();
+        policy.grant(
+            agent,
+            adapter,
+            self.0.get(agent).map_or(&default, |entry| &entry.role),
+            requested,
+        )
     }
 
+    /// Checks a role a call names before anything else runs: it exists and is not turned off.
     pub fn validate_call_role(
         &self,
         policy: &roles::Policy,
         agent: &str,
-        adapter: &str,
         requested: &str,
     ) -> Result<()> {
-        let default = roles::Assignment::default();
-        policy.call_rules(
-            agent,
-            adapter,
-            self.0.get(agent).map_or(&default, |entry| &entry.role),
-            Some(requested),
-        )?;
-        Ok(())
+        policy.requested(agent, requested).map(drop)
     }
 
+    /// The role a call runs with. `approved` says the user approved, in the app, a role above
+    /// the agent's highest one for this call.
     pub(crate) fn resolve_adapter_role(
         &self,
         room: &Room,
@@ -508,7 +477,7 @@ impl Settings {
         agent: &str,
         adapter: &str,
         requested: Option<&str>,
-        ask: impl FnOnce(&str) -> Result<Option<bool>>,
+        approved: bool,
     ) -> Result<roles::Resolved> {
         let default = roles::Assignment::default();
         policy.resolve(
@@ -517,7 +486,7 @@ impl Settings {
             adapter,
             self.0.get(agent).map_or(&default, |entry| &entry.role),
             requested,
-            ask,
+            approved,
         )
     }
 
@@ -537,7 +506,7 @@ impl Settings {
             {
                 ignored.push(format!("{agent}.sandbox"));
             }
-            if roles::default_role(&entry.adapter) != "senior"
+            if roles::default_role(&entry.adapter) != roles::Role::Operator
                 && entry.workspace == Some(Access::Shared)
             {
                 ignored.push(format!("{agent}.workspace"));
@@ -557,17 +526,17 @@ impl Settings {
         policy: &roles::Policy,
         role: &roles::Resolved,
     ) -> Access {
-        let senior = role.capabilities.rank >= 2;
+        let operator = role.role == roles::Role::Operator;
         let access = self
             .0
             .get(agent)
             .and_then(|entry| entry.workspace)
-            .unwrap_or(if senior {
+            .unwrap_or(if operator {
                 room.default_senior
             } else {
                 room.default_junior
             });
-        if !policy.trusted && !senior {
+        if !policy.trusted && !operator {
             Access::Exclusive
         } else {
             access
@@ -1639,10 +1608,8 @@ effort = "max"
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let policy = roles::Policy::load(&room)?;
-        assert_eq!(
-            settings.agent_roles("codex", &policy)?.allowed_roles,
-            ["junior", "senior"]
-        );
+        // The old locked list still loads: its highest role is the ceiling.
+        assert_eq!(settings.agent_roles("codex", &policy)?.max_role, "operator");
         Ok(())
     }
 

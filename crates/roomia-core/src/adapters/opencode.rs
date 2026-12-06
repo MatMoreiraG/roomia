@@ -496,37 +496,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restricted_roles_deny_shell_in_both_permission_formats() -> Result<()> {
+    fn roles_without_a_shell_deny_it_in_both_permission_formats() -> Result<()> {
         use crate::roles::{Assignment, Policy};
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let role = Policy::load(&room)?.resolve(
-            &room,
-            "opencode",
-            "opencode",
-            &Assignment::default(),
-            Some("intern"),
-            |_| Ok(None),
-        )?;
-        let content = restricted_config(
-            Some(
-                r#"{"permission":{"bash":"allow"},"permissions":[{"action":"shell","resource":"*","effect":"allow"}]}"#,
-            ),
-            None,
-        );
-        let config: Value = serde_json::from_str(&role_config(&content, &role))?;
-        assert_eq!(config["permission"]["bash"], "deny");
-        assert_eq!(config["shell"], "/bin/false");
-        assert_eq!(
-            config["permissions"]
-                .as_array()
-                .and_then(|rules| rules.last()),
-            Some(&serde_json::json!({"action": "shell", "resource": "*", "effect": "deny"}))
-        );
-        let legacy: Value =
-            serde_json::from_str(&role_config(&restricted_config(None, None), &role))?;
-        assert_eq!(legacy["permission"]["bash"], "deny");
-        assert!(legacy.get("permissions").is_none());
+        for name in ["viewer", "contributor"] {
+            let role = Policy::load(&room)?.resolve(
+                &room,
+                "opencode",
+                "opencode",
+                &Assignment::default(),
+                Some(name),
+                false,
+            )?;
+            let content = restricted_config(
+                Some(
+                    r#"{"permission":{"bash":"allow"},"permissions":[{"action":"shell","resource":"*","effect":"allow"}]}"#,
+                ),
+                None,
+            );
+            let config: Value = serde_json::from_str(&role_config(&content, &role))?;
+            assert_eq!(config["permission"]["bash"], "deny", "{name}");
+            assert_eq!(config["shell"], "/bin/false", "{name}");
+            assert_eq!(
+                config["permissions"]
+                    .as_array()
+                    .and_then(|rules| rules.last()),
+                Some(&serde_json::json!({"action": "shell", "resource": "*", "effect": "deny"}))
+            );
+            let legacy: Value =
+                serde_json::from_str(&role_config(&restricted_config(None, None), &role))?;
+            assert_eq!(legacy["permission"]["bash"], "deny", "{name}");
+            assert!(legacy.get("permissions").is_none());
+        }
         Ok(())
     }
 
@@ -536,13 +538,16 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
-        let mut role = Policy::load(&room)?.resolve(
+        // Operator is above opencode's highest role: the user approved it for this call.
+        let mut policy = Policy::load(&room)?;
+        policy.operator = true;
+        let mut role = policy.resolve(
             &room,
             "opencode",
             "opencode",
             &Assignment::default(),
-            None,
-            |_| Ok(None),
+            Some("operator"),
+            true,
         )?;
         role.capabilities.restrict_to_read_only();
         let content = r#"{"permission":{"edit":"allow","bash":"allow"}}"#;
@@ -564,8 +569,8 @@ mod tests {
             "opencode",
             "opencode",
             &Assignment::default(),
-            Some("intern"),
-            |_| Ok(None),
+            Some("viewer"),
+            false,
         )?;
         for permission in [
             serde_json::json!("allow"),
@@ -687,14 +692,16 @@ mod tests {
             notes: Vec::new(),
             before_work: false,
         })
-        .context("junior role token warning threshold exceeded: 511534 > 300000")
+        .context("contributor role token warning threshold exceeded: 511534 > 300000")
         .context("opencode: no model list available");
         let error = limit_first(error);
         assert!(error.is::<FreeLimit>());
         let text = format!("{error:#}");
         let first = text.lines().next().unwrap();
         assert!(first.starts_with("OpenCode free usage limit reached (limited until "));
-        assert!(text.contains("\nopencode: no model list available\njunior role token warning"));
+        assert!(
+            text.contains("\nopencode: no model list available\ncontributor role token warning")
+        );
         let plain = anyhow::Error::msg("other failure").context("note");
         assert_eq!(format!("{:#}", limit_first(plain)), "note: other failure");
     }

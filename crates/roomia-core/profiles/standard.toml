@@ -7,8 +7,8 @@
 # - Top-level tables take the room.toml keys: [room], [workspace] (with path = "." relative to
 #   the folder holding .roomia), [calls], [mcp], [merge], [tests], [check], [leader], [accounts],
 #   [limits.AGENT] (active only in trusted rooms), [lessons], [statusline], [on_finish],
-#   [posture], [sandbox], [protect] and [roles.NAME]. room.toml in a new room lists every key
-#   with its default.
+#   [posture], [sandbox], [protect] and [roles] (only `operator`: whether called agents may get
+#   the operator role). room.toml in a new room lists every key with its default.
 # - [routing.AGENT] tables take the routing.toml keys of that agent (model, effort, weight,
 #   tiers, routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
 # - Not allowed: `profile` / `[profile]` (belongs in room.toml), an agent's `config_dir`
@@ -23,8 +23,9 @@ description = "roomia's defaults: every installed agent, four chairs, a checkout
 
 # The settings the room's leader may change ('leader may change'); every other one is fixed.
 # Each must have a value in the profile. Leader changes are logged in the room's
-# profile-changes.jsonl. Quota, trust, commit or push permission, [tests], workspace.path and
-# posture.leader are never offered to the leader even when set in a profile.
+# profile-changes.jsonl. Quota, trust (roles.operator included), commit or push permission,
+# [tests], workspace.path and posture.leader are never offered to the leader even when set in a
+# profile.
 # leader_may_change = ["room.chairs"]
 
 [routing.opencode]

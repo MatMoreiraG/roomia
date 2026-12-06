@@ -192,6 +192,16 @@ fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Val
     if let Some(legacy) = out.remove(&vec!["workspace".to_owned()]) {
         out.entry(workspace_key()).or_insert(legacy);
     }
+    // The operator switch defaults by platform, so a value equal to the default counts as unset:
+    // only a value that differs from it makes the room custom, and a reset removes the key
+    // instead of writing this machine's default into room.toml.
+    let operator: Vec<String> = super::fields::OPERATOR
+        .split('.')
+        .map(str::to_owned)
+        .collect();
+    if out.get(&operator) == Some(&toml::Value::Boolean(crate::roles::OPERATOR_DEFAULT)) {
+        out.remove(&operator);
+    }
     flatten(
         &toml::from_str(routing).context("reading routing.toml")?,
         &mut vec!["routing".to_owned()],

@@ -8,10 +8,10 @@
 //! setting as a custom difference. An unmarked setting is fixed and the attempt is refused with
 //! the reason ('room.chairs is fixed by profile X').
 //!
-//! Only reversible settings are offered ([`never_offered`]): quota, folder trust and the
-//! sandbox, commit or push permission (role permissions, an agent's role, its CLI arguments and
-//! the merge rules that land commits), `[tests]`, the workspace path and the leader itself never
-//! are, and a profile that marks one is refused.
+//! Only reversible settings are offered ([`never_offered`]): quota, folder trust, the sandbox and
+//! the operator switch (`roles.operator`), commit or push permission (an agent's role, its CLI
+//! arguments and the merge rules that land commits), `[tests]`, the workspace path and the leader
+//! itself never are, and a profile that marks one is refused.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -32,8 +32,8 @@ pub const LOG: &str = "profile-changes.jsonl";
 pub const MAX_REASON: usize = 300;
 
 const QUOTA: &str = "quota is never offered: spending an account window cannot be undone";
-const TRUST: &str = "folder trust and the sandbox are never offered: they are the user's trust \
-                     choices";
+const TRUST: &str = "folder trust, the sandbox and the operator role are never offered: they are \
+                     the user's trust choices";
 const PERMISSION: &str = "commit or push permission is never offered: what a role or an agent \
                           may do stays fixed by the profile";
 const MERGE: &str = "commit or push permission is never offered: the merge rules decide how \
@@ -68,7 +68,9 @@ pub fn never_offered(setting: &str) -> Option<&'static str> {
         }
         ["routing", _, "config_dir" | "adapter"] => Some(ROOM_OWNED),
         ["sandbox", ..] | ["protect", ..] | ["merge", "sandbox_tests"] => Some(TRUST),
-        ["routing", _, "sandbox"] => Some(TRUST),
+        ["routing", _, "sandbox"] | ["roles", "operator"] => Some(TRUST),
+        // Role tables from before #98 load but do nothing; their budgets stay markable so old
+        // profiles still load.
         ["roles", _, key] if !ROLE_BUDGETS.contains(key) => Some(PERMISSION),
         ["roles", ..] if parts.len() != 3 => Some(PERMISSION),
         [
@@ -404,6 +406,8 @@ mod tests {
             ("protect.paths", "trust"),
             ("merge.sandbox_tests", "trust"),
             ("routing.codex.sandbox", "trust"),
+            ("roles.operator", "trust"),
+            ("routing.codex.role", "commit or push"),
             ("roles.senior.can", "commit or push"),
             ("roles.junior.shell", "commit or push"),
             ("routing.codex.max_role", "commit or push"),
