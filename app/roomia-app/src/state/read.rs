@@ -4,6 +4,7 @@
 //! (`view::local_view`), which only reads the power, lid and temperature state.
 
 use std::{
+    cell::Cell,
     fs::File,
     io::Read,
     path::Path,
@@ -21,10 +22,13 @@ use roomia_core::{
 use super::{
     existing, leader,
     leader_status::LeaderStatus,
-    plans::{JobFacts, PlanSummary},
+    plans::{JobFacts, PlanSummary, TaskState},
     room::RoomDetails,
     settings::RoomRead,
 };
+
+/// A plan with no running or queued task and no activity for this long is no longer current.
+const PLAN_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Read the rooms index and measure how long it took.
 pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Duration) {
@@ -87,13 +91,40 @@ fn latest_plan(room: &Room, now: DateTime<Utc>) -> Result<Option<PlanSummary>, S
     let Some(plan) = plans.first() else {
         return Ok(None);
     };
-    let job = |id: &str| job_facts(room, id, now);
-    Ok(Some(PlanSummary::build(plan, job)))
+    // The plan file's time is the fallback; a job's latest timestamp is newer activity.
+    let activity = Cell::new(plan_file_time(room, &plan.id).unwrap_or(plan.created));
+    let job = |id: &str| {
+        let job = view::job_view(room, id, now).ok()?;
+        let at = job.finished.unwrap_or(job.started);
+        activity.set(activity.get().max(at));
+        Some(JobFacts::of(&job))
+    };
+    let summary = PlanSummary::build(plan, job);
+    if is_stale(&summary, activity.get(), now) {
+        return Ok(None);
+    }
+    Ok(Some(summary))
 }
 
-fn job_facts(room: &Room, id: &str, now: DateTime<Utc>) -> Option<JobFacts> {
-    let job = view::job_view(room, id, now).ok()?;
-    Some(JobFacts::of(&job))
+/// The modification time of a saved plan file, or `None` when it cannot be read.
+fn plan_file_time(room: &Room, id: &str) -> Option<DateTime<Utc>> {
+    let path = room.path().join("plans").join(format!("{id}.json"));
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    Some(modified.into())
+}
+
+/// A plan is stale when no task is running or queued and its last activity is over a day old.
+fn is_stale(plan: &PlanSummary, last_activity: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    let active = plan
+        .tasks
+        .iter()
+        .any(|task| matches!(task.state, TaskState::Running | TaskState::Queued));
+    if active {
+        return false;
+    }
+    now.signed_duration_since(last_activity)
+        .to_std()
+        .is_ok_and(|age| age >= PLAN_STALE_AFTER)
 }
 
 /// Read the same file whose modification time we checked, even if a hook replaces its path.
@@ -111,7 +142,30 @@ pub fn leader_status(path: &Path, started: SystemTime) -> Option<LeaderStatus> {
 mod tests {
     use std::{collections::BTreeMap, fs, path::PathBuf};
 
+    use roomia_core::jobs::Status;
+
     use super::*;
+    use crate::state::plans::tests::{facts, plan, task};
+
+    #[test]
+    fn an_old_quiet_plan_is_stale() {
+        let now = Utc::now();
+        let two_days_ago = now - chrono::Duration::days(2);
+        let quiet = PlanSummary::build(&plan("p1", vec![task(1, Some("j"))]), |_| {
+            Some(facts(Status::Done))
+        });
+        assert!(is_stale(&quiet, two_days_ago, now));
+
+        let running = PlanSummary::build(&plan("p2", vec![task(1, Some("j"))]), |_| {
+            Some(facts(Status::Running))
+        });
+        assert!(!is_stale(&running, two_days_ago, now));
+
+        let queued = PlanSummary::build(&plan("p3", vec![task(1, None)]), |_| None);
+        assert!(!is_stale(&queued, two_days_ago, now));
+
+        assert!(!is_stale(&quiet, now - chrono::Duration::hours(1), now));
+    }
 
     #[test]
     fn leader_status_waits_for_a_record_from_this_run() {
