@@ -312,9 +312,6 @@ const AUTH_VARS: &[(&str, &[&str])] = &[
 /// The built-in `claude` and `codex` always run on the primary login. When roomia was started from
 /// a session of another account (its `CLAUDE_CONFIG_DIR` or `CODEX_HOME` points elsewhere), the
 /// child must not inherit that directory nor the session's sign-in variables.
-/// Estimated minutes from which a job must leave a report in its vault draft.
-const LONG_JOB_MINUTES: f64 = 10.0;
-
 fn primary_env(cmd: &mut Command, adapter: &str, session: Option<PathBuf>) {
     let Some(variable) = quota::dir_variable(adapter) else {
         return;
@@ -1053,10 +1050,7 @@ fn run_call(
                 "\n"
             };
             // A long job always leaves a short report; a short one only notes surprises.
-            let ask = if config
-                .estimate
-                .is_some_and(|minutes| minutes >= LONG_JOB_MINUTES)
-            {
+            let ask = if policy.requires_short_report(config.estimate) {
                 "before you finish, write a short report there in the vault note format: what you \
                  changed and why, traps you hit, what the next agent should know, 3-10 lines; do \
                  not leave it empty on a job this size"

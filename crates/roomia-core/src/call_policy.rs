@@ -395,6 +395,7 @@ pub struct RoomPolicy {
     pub hard_timeout: Duration,
     pub mode: Mode,
     pub sync_limit: Duration,
+    pub report_after_minutes: u64,
     pub max_block: Option<Duration>,
     pub sessions: SessionOptions,
     pub prompt: PromptOptions,
@@ -419,6 +420,7 @@ impl Default for RoomPolicy {
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             mode: Mode::Sync,
             sync_limit: Duration::from_secs(300),
+            report_after_minutes: 10,
             max_block: None,
             sessions: SessionOptions::default(),
             prompt: PromptOptions::default(),
@@ -467,6 +469,8 @@ impl RoomPolicy {
         policy.prompt.notes = opts.notes.unwrap_or_default();
         policy.prompt.reply_lines = opts.reply_lines.unwrap_or(policy.prompt.reply_lines);
         policy.sync_limit = duration(&mut calls, "sync_limit")?.unwrap_or(policy.sync_limit);
+        policy.report_after_minutes =
+            field(&mut calls, "report_after_minutes")?.unwrap_or(policy.report_after_minutes);
         policy.notes_path = field(&mut calls, "notes_path")?;
         if let Some(path) = &policy.notes_path {
             ensure!(
@@ -525,6 +529,10 @@ impl RoomPolicy {
             Mode::Background => true,
             Mode::Auto => hard_timeout > self.sync_limit,
         }
+    }
+
+    pub fn requires_short_report(&self, estimate_minutes: Option<f64>) -> bool {
+        estimate_minutes.is_some_and(|minutes| minutes >= self.report_after_minutes as f64)
     }
 }
 
@@ -690,6 +698,7 @@ hide = [
     #[test]
     fn config_sections_default_when_missing() -> Result<()> {
         let policy = RoomPolicy::parse("")?;
+        assert_eq!(policy.report_after_minutes, 10);
         assert_eq!(policy.merge, MergePolicy::default());
         assert_eq!(policy.tests, TestPolicy::default());
         assert_eq!(policy.merge.on_conflict, OnConflict::AskLeader);
@@ -705,6 +714,16 @@ hide = [
         assert!(policy.tests.env.is_empty());
         assert!(policy.tests.folders.is_empty());
         assert!(policy.worktrees());
+        Ok(())
+    }
+
+    #[test]
+    fn report_after_minutes_changes_the_short_report_threshold() -> Result<()> {
+        let policy = RoomPolicy::parse("[calls]\nreport_after_minutes = 5")?;
+        assert_eq!(policy.report_after_minutes, 5);
+        assert!(!policy.requires_short_report(Some(4.9)));
+        assert!(policy.requires_short_report(Some(5.0)));
+        assert!(!policy.requires_short_report(None));
         Ok(())
     }
 

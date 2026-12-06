@@ -54,6 +54,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # timeout = "10m"
 # hard_timeout = "60m"
 # sync_limit = "5m"
+# report_after_minutes = 10  # estimated jobs at or above this leave a short vault report
 # notes = "pointer"
 # notes_path = "NOTES.md"  # automatic discovery when omitted
 # reply_lines = 5

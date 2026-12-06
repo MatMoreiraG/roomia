@@ -164,6 +164,15 @@ pub const ROOM_FIELDS: &[RoomField] = &[
         help: "In auto mode, calls with a longer hard timeout run in the background.",
     },
     RoomField {
+        key: "calls.report_after_minutes",
+        section: "calls",
+        label: "Report after minutes",
+        kind: integer(0, None),
+        applies: Applies::Live,
+        default: DefaultValue::Integer(10),
+        help: "Estimated minutes at which a job must leave a short vault-draft report.",
+    },
+    RoomField {
         key: "calls.notes",
         section: "calls",
         label: "Notes mode",
@@ -770,7 +779,7 @@ weekly_cap = 70
         let profile = Profile::parse(
             "mine",
             Source::Builtin,
-            "leader_may_change = [\"room.chairs\"]\n[room]\nchairs = 2\n",
+            "leader_may_change = [\"room.chairs\"]\n[room]\nchairs = 2\n[calls]\nreport_after_minutes = 10\n",
         )?;
         let rendered = profile.render(&room_dir, no_accounts)?;
         let project_abs = project.canonicalize()?;
@@ -779,7 +788,10 @@ weekly_cap = 70
             format!(
                 "workspace = {:?}\n{}\n[tests]\ncommand = \"cargo test\"\n[limits.claude]\nweekly_cap = 50\n",
                 project_abs,
-                rendered.room.replace("chairs = 2", "chairs = 5")
+                rendered
+                    .room
+                    .replace("chairs = 2", "chairs = 5")
+                    .replace("report_after_minutes = 10", "report_after_minutes = 5")
             ),
         )?;
         fs::write(room_dir.join("routing.toml"), &rendered.routing)?;
@@ -800,6 +812,12 @@ weekly_cap = 70
         assert!(!chairs.custom);
         assert_eq!(chairs.origin, FieldOrigin::Leader);
         assert!(chairs.leader_may_change);
+
+        let report_after = find("calls.report_after_minutes");
+        assert_eq!(report_after.value, Some(toml::Value::Integer(5)));
+        assert_eq!(report_after.profile_default, Some(toml::Value::Integer(10)));
+        assert!(report_after.custom);
+        assert_eq!(report_after.origin, FieldOrigin::Custom);
 
         // Settings the room owns (tests, room quota limits) are never custom.
         let tests = find("tests.command");
