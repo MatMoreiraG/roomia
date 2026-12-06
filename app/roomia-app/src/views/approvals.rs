@@ -34,7 +34,8 @@ impl RoomiaApp {
                 let alive = this.update(cx, |app, cx| {
                     // A shown request redraws every second for its countdown.
                     let shown = app.approvals.current().is_some();
-                    if app.approvals.set(found) || shown {
+                    let expired = app.approvals.expire(Utc::now());
+                    if app.approvals.set(found) || shown || expired {
                         cx.notify();
                     }
                 });

@@ -432,7 +432,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let room = dir.path().to_owned();
         let request = file(&room, new())?;
-        assert_eq!(pending(&room, Utc::now()), [request.clone()]);
+        assert_eq!(pending(&room, Utc::now()), std::slice::from_ref(&request));
         let answering = {
             let (room, id) = (room.clone(), request.id.clone());
             thread::spawn(move || {

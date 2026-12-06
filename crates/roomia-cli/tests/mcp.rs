@@ -3017,10 +3017,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn wait(&self, job: &Value) -> Result<Value> {
         let id = job["id"].as_str().context("missing job id")?;
-        roomia_core::jobs::Jobs::new(&self.room).wait(
-            id,
-            Some(std::time::Duration::from_secs(30)),
-        )
+        roomia_core::jobs::Jobs::new(&self.room).wait(id, Some(std::time::Duration::from_secs(30)))
     }
 
     fn set_tests(&self, command: &str) -> Result<()> {
