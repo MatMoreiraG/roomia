@@ -276,6 +276,17 @@ enum Action {
         #[command(subcommand)]
         action: TestsAction,
     },
+    /// Run the room's check ([tests] commands for the changed paths) and print a short digest
+    /// of the failures. Exits 1 when it fails and 2 when it could not run.
+    Check {
+        /// Checkout to check; defaults to the room's workspace.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Pick the commands from the paths changed since this revision (default: HEAD and
+        /// untracked files).
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
+    },
     /// List leftover job worktrees and their state.
     Worktrees {
         /// Remove clean, merged worktrees from accepted jobs or jobs with no record.
@@ -728,6 +739,31 @@ fn parse_session_hours(value: &str) -> Result<f64> {
         "session hours must be positive"
     );
     Ok(hours)
+}
+
+/// What `roomia check` prints, and its exit code: 0 passed, 1 failed, 2 did not run.
+fn check_text(run: roomia_core::check::CheckRun) -> (String, i32) {
+    use roomia_core::check::CheckRun;
+    match run {
+        CheckRun::Passed {
+            on_retry: false,
+            commands,
+        } => (
+            format!(
+                "Check passed ({commands} command{}).",
+                if commands == 1 { "" } else { "s" }
+            ),
+            0,
+        ),
+        CheckRun::Passed { on_retry: true, .. } => (
+            "Check passed on the retry: a command failed once and then passed (possibly a flaky \
+             test)."
+                .into(),
+            0,
+        ),
+        CheckRun::Failed { digest } => (format!("Check failed.\n{digest}"), 1),
+        CheckRun::Skipped(reason) => (format!("Check did not run: {reason}"), 2),
+    }
 }
 
 fn trust_path(path: Option<PathBuf>, room_path: Option<&Path>) -> Result<PathBuf> {
@@ -1444,6 +1480,18 @@ fn run(
             "{}",
             roomia_core::test_runner::detect_config(&Room::open(room_path)?, write)?
         ),
+        Action::Check { dir, base } => {
+            let room = Room::open(room_path)?;
+            let (text, code) = check_text(roomia_core::check::run_in(
+                &room,
+                dir.as_deref(),
+                base.as_deref(),
+            )?);
+            println!("{text}");
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Action::Worktrees { clean } => calls::worktrees(&Room::open(room_path)?, clean)?,
         Action::Merge {
             action: MergeAction::Retry { id },

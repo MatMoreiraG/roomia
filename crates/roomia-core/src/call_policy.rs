@@ -317,6 +317,50 @@ impl TestPolicy {
     }
 }
 
+/// `[check]`: the gate that runs the `[tests]` commands in a job's checkout when its agent
+/// finishes (issue 88). The commands come from `[tests]`; this table only holds the switch and
+/// the limits of the fix rounds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckPolicy {
+    /// Off unless room.toml turns it on: the check builds and tests in every job checkout.
+    pub enabled: bool,
+    /// Fix rounds (resumes of the agent's session) after the check fails twice in a row.
+    pub max_resumes: usize,
+    /// Stop when a fix round leaves exactly the same failures.
+    pub stop_without_progress: bool,
+    /// Count fix rounds against the job's token budget (median job tokens of the agent times
+    /// its learned overrun factor).
+    pub token_budget: bool,
+    /// Lines kept per failure in the digest sent to the agent and the leader.
+    pub error_lines: usize,
+}
+
+impl Default for CheckPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_resumes: 2,
+            stop_without_progress: true,
+            token_budget: true,
+            error_lines: 3,
+        }
+    }
+}
+
+impl CheckPolicy {
+    fn take(table: &mut toml::Table) -> Result<Self> {
+        let mut policy = Self::default();
+        policy.enabled = field(table, "enabled")?.unwrap_or(policy.enabled);
+        policy.max_resumes = field(table, "max_resumes")?.unwrap_or(policy.max_resumes);
+        policy.stop_without_progress =
+            field(table, "stop_without_progress")?.unwrap_or(policy.stop_without_progress);
+        policy.token_budget = field(table, "token_budget")?.unwrap_or(policy.token_budget);
+        policy.error_lines = field(table, "error_lines")?.unwrap_or(policy.error_lines);
+        ensure!(policy.error_lines > 0, "error_lines must be positive");
+        Ok(policy)
+    }
+}
+
 fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     ensure!(!value.trim().is_empty(), "{key} must not be empty");
@@ -362,6 +406,7 @@ pub struct RoomPolicy {
     pub worktrees: Option<bool>,
     pub merge: MergePolicy,
     pub tests: TestPolicy,
+    pub check: CheckPolicy,
     pub leader: LeaderPolicy,
 }
 
@@ -384,6 +429,7 @@ impl Default for RoomPolicy {
             worktrees: None,
             merge: MergePolicy::default(),
             tests: TestPolicy::default(),
+            check: CheckPolicy::default(),
             leader: LeaderPolicy::default(),
         }
     }
@@ -448,6 +494,9 @@ impl RoomPolicy {
         let mut tests = field(&mut root, "tests")?.unwrap_or_default();
         policy.tests = TestPolicy::take(&mut tests).context("[tests]")?;
         known_fields(&tests, "tests")?;
+        let mut check = field(&mut root, "check")?.unwrap_or_default();
+        policy.check = CheckPolicy::take(&mut check).context("[check]")?;
+        known_fields(&check, "check")?;
         let mut leader = field(&mut root, "leader")?.unwrap_or_default();
         policy.leader.require_model_reason = field(&mut leader, "require_model_reason")
             .context("[leader]")?
@@ -787,9 +836,35 @@ env = { CARGO_TARGET_DIR = "/var/tmp/target" }
     }
 
     #[test]
+    fn parses_the_check_gate_limits() -> Result<()> {
+        let policy = RoomPolicy::parse("")?;
+        assert_eq!(policy.check, CheckPolicy::default());
+        assert!(!policy.check.enabled);
+        assert_eq!(policy.check.max_resumes, 2);
+        let policy = RoomPolicy::parse(
+            "[check]\nenabled = true\nmax_resumes = 3\nstop_without_progress = false\n\
+             token_budget = false\nerror_lines = 5\n",
+        )?;
+        assert_eq!(
+            policy.check,
+            CheckPolicy {
+                enabled: true,
+                max_resumes: 3,
+                stop_without_progress: false,
+                token_budget: false,
+                error_lines: 5,
+            }
+        );
+        assert!(error("[check]\nunknown = 1").contains("unknown setting check.unknown"));
+        assert!(error("[check]\nerror_lines = 0").contains("error_lines"));
+        Ok(())
+    }
+
+    #[test]
     fn template_parses_when_uncommented() -> Result<()> {
         let policy = RoomPolicy::parse(&uncommented_template())?;
         assert_eq!(policy.merge, MergePolicy::default());
+        assert_eq!(policy.check, CheckPolicy::default());
         assert_eq!(policy.tests.command, "");
         assert_eq!(
             policy.tests.folders.get(Path::new("crates/roomia-core")),

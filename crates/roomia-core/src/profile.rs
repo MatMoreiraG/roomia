@@ -59,12 +59,13 @@ pub const STANDARD: &str = "standard";
 const STANDARD_TEXT: &str = include_str!("../profiles/standard.toml");
 
 /// The room.toml tables a profile may set.
-pub const ROOM_TABLES: [&str; 14] = [
+pub const ROOM_TABLES: [&str; 15] = [
     "room",
     "workspace",
     "calls",
     "mcp",
     "merge",
+    "check",
     "leader",
     "accounts",
     "lessons",

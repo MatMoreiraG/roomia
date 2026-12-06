@@ -103,6 +103,8 @@ pub struct Turn {
     pub(crate) warning: Option<TurnReport>,
     pub(crate) worktree_merge_blocked: bool,
     pub(crate) cost_note: Option<String>,
+    /// How the check gate ended for a job checkout (issue 88).
+    pub(crate) check: Option<crate::check::GateOutcome>,
 }
 
 /// The warning stays displayable for the worker while the turn carries a structured outcome.
@@ -168,9 +170,32 @@ impl Turn {
         if self.worktree_merge_blocked {
             result["worktree_merge_blocked"] = true.into();
         }
+        if let Some(check) = &self.check {
+            result["check"] = check.to_value();
+        }
         result
     }
+
+    /// The check gate passed on the sealed head, so the merge queue may skip a fast-forward.
+    pub(crate) fn check_passed(&self) -> bool {
+        self.check
+            .as_ref()
+            .is_some_and(|check| check.state == crate::check::GateState::Passed)
+    }
 }
+
+/// The check gate stopped the job; the text is the reason and the failure digest. The job ends
+/// `blocked` and keeps its checkout, so `roomia merge retry` can still land it.
+#[derive(Debug)]
+pub(crate) struct CheckBlocked(pub String);
+
+impl std::fmt::Display for CheckBlocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CheckBlocked {}
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -661,7 +686,7 @@ pub(crate) fn call(
     room: &Room,
     config: &Config,
     prompt: &str,
-    run: impl FnOnce(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    run: impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
 ) -> Result<Turn> {
     let mut worktree = None;
     let result = run_call(adapter, room, config, prompt, run, &mut worktree);
@@ -676,7 +701,8 @@ pub(crate) fn call(
             jobs::check_cancelled().with_context(|| worktree.recovery())?;
         }
         jobs.enter_merge(&id).with_context(|| worktree.recovery())?;
-        let outcome = merge_queue::process(room, &jobs, &id, PendingMerge::new(worktree, head));
+        let pending = PendingMerge::new(worktree, head).checked(turn.check_passed());
+        let outcome = merge_queue::process(room, &jobs, &id, pending);
         let landed = outcome.state.landed();
         turn.worktree_merge_blocked = !landed;
         turn.warning = Some(TurnReport {
@@ -693,7 +719,7 @@ fn run_call(
     room: &Room,
     config: &Config,
     prompt: &str,
-    run: impl FnOnce(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    mut run: impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
     worktree: &mut Option<Worktree>,
 ) -> Result<(Turn, Option<String>)> {
     let jobs = Jobs::new(room);
@@ -1244,9 +1270,36 @@ fn run_call(
     }
     jobs::take_log_error()?;
     if let Some(worktree) = worktree {
-        let turn = result?;
-        let head = worktree.seal(&job).context(WorktreeSealFailed)?;
+        let mut turn = result?;
+        let mut head = worktree.seal(&job).context(WorktreeSealFailed)?;
+        if policy.check.enabled
+            && let Some(started) = worktree_before.as_ref()
+        {
+            let gate = GateCall {
+                adapter,
+                agent,
+                room,
+                run_room,
+                config: &config,
+                role: &role,
+                policy: &policy,
+                jobs: &jobs,
+                job: &job,
+                worktree,
+                started,
+                vault: &vault,
+                marker: &marker,
+            };
+            (turn, head) = check_gate(&gate, &mut run, turn, head)?;
+        }
         jobs.save_merge_result(&job, turn.result(adapter, &config))?;
+        if let Some(check) = turn
+            .check
+            .as_ref()
+            .filter(|check| check.state == crate::check::GateState::Blocked)
+        {
+            return Err(CheckBlocked(check.blocked_text()).into());
+        }
         return Ok((turn, Some(head)));
     }
     if let Err(error) = &result {
@@ -1269,6 +1322,230 @@ fn run_call(
     result.map(|turn| (turn, None))
 }
 
+/// What the check gate needs from the call that just finished in a job checkout.
+struct GateCall<'a> {
+    adapter: &'a str,
+    agent: &'a str,
+    room: &'a Room,
+    run_room: &'a Room,
+    config: &'a Config,
+    role: &'a Resolved,
+    policy: &'a RoomPolicy,
+    jobs: &'a Jobs,
+    job: &'a str,
+    worktree: &'a Worktree,
+    /// The checkout before the agent's first round, for the job's total changes.
+    started: &'a crate::workspace_diff::WorkspaceDiff,
+    vault: &'a Vault,
+    marker: &'a Path,
+}
+
+/// Runs the room's check on the sealed head and, while it fails and the limits allow, resumes
+/// the agent's session with the failure digest (issue 88). Returns the last turn, with the
+/// usage of every round, and the head the check ran on last.
+fn check_gate(
+    call: &GateCall<'_>,
+    run: &mut impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    first: Turn,
+    head: String,
+) -> Result<(Turn, String)> {
+    let policy = &call.policy.check;
+    let cannot_resume = crate::check::cannot_resume(
+        call.adapter,
+        &first.session_id,
+        call.role.capabilities.session_continue,
+    );
+    let budget = policy
+        .token_budget
+        .then(|| {
+            crate::check::token_budget(
+                call.room,
+                call.job,
+                call.agent,
+                Some(&call.role.name),
+                call.config.estimate.is_some(),
+            )
+        })
+        .flatten();
+    let limits = crate::check::Limits {
+        max_resumes: policy.max_resumes,
+        stop_without_progress: policy.stop_without_progress,
+        budget,
+    };
+    let tokens = first
+        .usage
+        .input_tokens
+        .saturating_add(first.usage.output_tokens);
+    let state = std::cell::RefCell::new((first, head));
+    let cancelled = || jobs::cancellable() && jobs::check_cancelled().is_err();
+    let outcome = crate::check::gate(
+        &limits,
+        cannot_resume.as_deref(),
+        tokens,
+        || {
+            let head = state.borrow().1.clone();
+            let changed = match call.worktree.sealed_paths(&head) {
+                Ok(changed) => changed,
+                Err(error) => return crate::check::CheckRun::Skipped(format!("{error:#}")),
+            };
+            let run = crate::check::run(
+                call.room,
+                call.policy,
+                &call.worktree.path,
+                &changed,
+                policy.error_lines,
+                cancelled,
+            );
+            // The checkout was sealed before the check, so whatever is dirty now is the
+            // check's own output; it must not be committed with the job.
+            match call.worktree.discard_check_leftovers() {
+                Ok(_) => run,
+                Err(error) => crate::check::CheckRun::Skipped(format!(
+                    "could not clean the checkout after the check: {error:#}"
+                )),
+            }
+        },
+        |prompt| {
+            let (session, totals) = {
+                let state = state.borrow();
+                (state.0.session_id.clone(), state.0.session_totals)
+            };
+            let next = fix_round(call, run, &session, totals, prompt)?;
+            let head = call.worktree.seal(call.job).context(WorktreeSealFailed)?;
+            let tokens = next
+                .usage
+                .input_tokens
+                .saturating_add(next.usage.output_tokens);
+            let mut state = state.borrow_mut();
+            let (previous, _) = &mut *state;
+            let mut usage = previous.usage;
+            usage.add(next.usage);
+            let merged = Turn {
+                usage,
+                seconds: previous.seconds + next.seconds,
+                warning: previous.warning.take(),
+                cost_note: previous.cost_note.take().or(next.cost_note.clone()),
+                ..next
+            };
+            *state = (merged, head);
+            Ok(tokens)
+        },
+    )?;
+    let (mut turn, head) = state.into_inner();
+    turn.check = Some(outcome);
+    Ok((turn, head))
+}
+
+/// One fix round: resumes the agent's session in its checkout with `prompt`, audited and
+/// logged like a call of its own.
+fn fix_round(
+    call: &GateCall<'_>,
+    run: &mut impl FnMut(&Room, &Config, &Resolved, &mut SessionRun, &str) -> Result<Turn>,
+    session_id: &str,
+    totals: Option<Usage>,
+    prompt: &str,
+) -> Result<Turn> {
+    if jobs::cancellable() {
+        jobs::check_cancelled()?;
+    }
+    let role = call.role;
+    let audit = Audit::capture(&role.protection)?;
+    let snapshot = call.worktree.snapshot()?;
+    let mut session = SessionRun {
+        resume: Some(session_id.to_owned()),
+        save_to: Some((Jobs::new(call.room), call.job.to_owned())),
+        ..SessionRun::default()
+    };
+    jobs::update_cli(|cli| *cli = Default::default());
+    let started = Instant::now();
+    let mut result = {
+        let _watch = activity::watch_room(call.run_room);
+        run(call.run_room, call.config, role, &mut session, prompt)
+    };
+    let seconds = started.elapsed().as_secs_f64();
+    let round = call.worktree.report(&snapshot)?;
+    let total = call.worktree.report(call.started)?;
+    call.jobs
+        .record_vault_changes(call.job, call.vault, &call.run_room.workspace(), &total)?;
+    let mut violation = audit.violation(&Audit::capture(&role.protection)?, role, &round);
+    if let Ok(turn) = &mut result {
+        turn.seconds = seconds;
+        if let Some(now) = turn.session_totals {
+            if let Some(measured) = session.measured.filter(|sample| sample.totals == Some(now)) {
+                turn.usage = measured.usage;
+            } else if let Some(before) = totals {
+                turn.usage = now.since(before);
+            }
+        }
+    }
+    let measurement = match &result {
+        Ok(turn) => Some(MeasuredUsage {
+            usage: turn.usage,
+            totals: turn.session_totals,
+            metrics: turn.metrics,
+        }),
+        Err(_) => session.measured,
+    };
+    if let Some(measurement) = &measurement
+        && let Err(error) = role.check_usage(measurement.usage)
+    {
+        violation = Some(match violation {
+            Some(previous) => format!("{previous}\n{error}"),
+            None => error.to_string(),
+        });
+    }
+    let id = result
+        .as_ref()
+        .ok()
+        .map(|turn| turn.session_id.clone())
+        .or_else(|| session.observed.clone())
+        .unwrap_or_else(|| session_id.to_owned());
+    call.jobs.record_call(
+        call.job,
+        Some(&id),
+        total.changes,
+        total.warning.or_else(|| Some(call.worktree.recovery())),
+        violation.clone(),
+    )?;
+    if result.as_ref().is_err_and(|error| {
+        error.is::<CallTimeout>() || error.is::<crate::share_watch::ShareReached>()
+    }) {
+        mark_interrupted(call.room, call.marker, &id, true)?;
+    }
+    if result.is_ok() || session.observed.is_some() {
+        call.room.set_session(call.agent, &id)?;
+    }
+    if let Some(measurement) = measurement {
+        call.room.log_cost(CostEntry {
+            time: Utc::now(),
+            agent: call.agent.into(),
+            account: call.config.account.clone(),
+            role: Some(role.name.clone()),
+            model: call.config.effective_model(call.adapter),
+            effort: call.config.effort,
+            note: Some("check fix round".into()),
+            input_tokens: measurement.usage.input_tokens,
+            cached_tokens: measurement.usage.cached_tokens,
+            output_tokens: measurement.usage.output_tokens,
+            seconds,
+            session: id.clone(),
+            job: Some(call.job.to_owned()),
+            metrics: measurement.metrics,
+            session_totals: measurement.totals,
+        })?;
+    }
+    if let Some(violation) = violation {
+        bail!("{violation}");
+    }
+    let turn = result.context("the check fix round failed")?;
+    call.jobs.save_reply(call.job, &turn.text)?;
+    if let Some(error) = session.bookkeeping_error {
+        return Err(error);
+    }
+    jobs::take_log_error()?;
+    Ok(turn)
+}
+
 pub(crate) fn json_lines(bytes: &[u8]) -> impl Iterator<Item = Value> + '_ {
     bytes
         .split(|byte| *byte == b'\n')
@@ -1289,6 +1566,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         warning: None,
         worktree_merge_blocked: false,
         cost_note: None,
+        check: None,
     })
 }
 
