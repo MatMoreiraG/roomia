@@ -837,4 +837,42 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn dismissed_latest_chair_result_does_not_restore_an_older_card() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs_dir = room_path.join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        fs::write(room_path.join("sessions.json"), "{}")?;
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 1\n"),
+        )?;
+        let room = Room::open(&room_path)?;
+        let now = Utc::now();
+        let at = |minutes| now - TimeDelta::minutes(minutes);
+        let records = [
+            json!({
+                "id": "older", "status": "done", "chair": 1, "agent": "codex",
+                "task": "older", "started": at(30), "finished": at(20), "pid": 0,
+                "seen_at": at(1),
+            }),
+            json!({
+                "id": "dismissed-latest", "status": "failed", "chair": 1, "agent": "codex",
+                "task": "dismissed-latest", "started": at(15), "finished": at(10),
+                "dismissed": at(5), "pid": 0, "seen_at": at(1),
+            }),
+        ];
+        for record in &records {
+            fs::write(
+                jobs_dir.join(format!("{}.json", record["id"].as_str().unwrap())),
+                serde_json::to_vec(record)?,
+            )?;
+        }
+
+        assert!(Jobs::new(&room).snapshot(now)?.chair_results.is_empty());
+        Ok(())
+    }
 }

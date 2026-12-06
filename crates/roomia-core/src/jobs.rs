@@ -2603,7 +2603,7 @@ impl Jobs {
     }
 
     /// The most recently finished job of each chair number, by finish time, from the chair the
-    /// record names. Reading or dismissing a result does not change it; a later job does.
+    /// record names. Dismissing a result clears the card; a later job can show a new one.
     fn chair_results(jobs: &[Job]) -> Vec<Job> {
         let mut latest: BTreeMap<usize, &Job> = BTreeMap::new();
         let key = |job: &Job| (job.finished.unwrap_or(job.started), job.id.clone());
@@ -2614,7 +2614,11 @@ impl Jobs {
                 *entry = job;
             }
         }
-        latest.into_values().cloned().collect()
+        latest
+            .into_values()
+            .filter(|job| job.dismissed.is_none())
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn view_job(
