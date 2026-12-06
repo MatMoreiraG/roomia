@@ -9,8 +9,9 @@ use gpui::{
 
 use super::{
     RoomiaApp,
-    widgets::{Icon, card, card_head, hsla, tip},
+    widgets::{Icon, card, card_head, hsla, icon, tip},
 };
+use crate::theme::Side;
 
 impl RoomiaApp {
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -163,11 +164,21 @@ impl RoomiaApp {
         .m(px(s.pad_small))
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_view = None;
             this.tab = super::Tab::Memory;
             this.read_memory(cx);
             cx.notify();
         }));
 
+        let quota = theme.layout.quota_card.then(|| {
+            self.quota_card(cx)
+                .flex_initial()
+                .h(px(s.quota_card_height))
+                .min_h(px(s.quota_card_min_height.min(s.quota_card_height)))
+                .max_h(gpui::relative(s.quota_max_height_fraction))
+                .mx(px(s.pad_small))
+                .mt(px(s.pad_small))
+        });
         let inner = div()
             .w(px(width))
             .h_full()
@@ -177,18 +188,19 @@ impl RoomiaApp {
             .child(label)
             .child(rows)
             .children(footer)
-            .child(
-                self.quota_card(cx)
-                    .flex_initial()
-                    .h(px(s.quota_card_height))
-                    .min_h(px(s.quota_card_min_height.min(s.quota_card_height)))
-                    .max_h(gpui::relative(s.quota_max_height_fraction))
-                    .mx(px(s.pad_small))
-                    .mt(px(s.pad_small)),
-            )
-            .child(memory);
+            .children(quota)
+            .child(memory)
+            .child(self.settings_entry(cx));
 
         let open = self.sidebar_open;
+        let right = theme.layout.sidebar_side == Side::Right;
+        let border = move |el: gpui::Div| {
+            if right {
+                el.border_l_1()
+            } else {
+                el.border_r_1()
+            }
+        };
         let shell = div()
             .h_full()
             .flex_none()
@@ -199,7 +211,7 @@ impl RoomiaApp {
         if self.sidebar_moves == 0 {
             return shell
                 .w(px(if open { width } else { 0. }))
-                .when(open, |el| el.border_r_1())
+                .when(open, border)
                 .into_any_element();
         }
         shell
@@ -209,11 +221,43 @@ impl RoomiaApp {
                     .with_easing(ease_in_out),
                 move |el, t| {
                     let shown = if open { t } else { 1. - t };
-                    el.w(px(width * shown))
-                        .when(shown > 0., |el| el.border_r_1())
+                    el.w(px(width * shown)).when(shown > 0., border)
                 },
             )
             .into_any_element()
+    }
+
+    /// The sidebar foot: the gear that opens the Settings view.
+    fn settings_entry(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let open = self.settings_view.is_some();
+        div()
+            .id("open-settings")
+            .flex_none()
+            .h(px(s.row_height))
+            .mx(px(s.pad_small))
+            .mb(px(s.pad_small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.icon_gap))
+            .rounded(px(theme.radii.row))
+            .cursor_pointer()
+            .text_size(px(s.text_label))
+            .text_color(hsla(if open { c.text } else { c.faint }))
+            .when(open, |el| el.bg(hsla(c.raised)))
+            .when(!open, |el| {
+                el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+            })
+            .child(icon(
+                Icon::Gear,
+                s.icon,
+                if open { c.text } else { c.faint },
+            ))
+            .child("Settings")
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx)))
     }
 
     fn room_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {

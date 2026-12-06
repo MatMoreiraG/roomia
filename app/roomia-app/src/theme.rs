@@ -11,10 +11,11 @@ use std::{
     collections::BTreeMap,
     env, fmt, fs,
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 use serde::{Deserialize, Serialize};
+
+use crate::watch::FileWatch;
 
 /// An sRGB colour with straight alpha (0.0 to 1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,6 +160,62 @@ pub struct Theme {
     /// Hue of each agent program (`claude`, `codex`...), used for dots, cards and chairs.
     /// Programs not listed use `neutral`.
     pub tints: BTreeMap<String, Color>,
+    pub layout: Layout,
+    /// Which logo each agent's icon shows: `cli` (the CLI tool's) or `ai` (the AI's own). The key
+    /// is an account name (`claude2`) or a program (`claude`); the account wins. An agent not
+    /// listed gets the default of `state::agent_icon`.
+    pub icons: BTreeMap<String, IconStyle>,
+}
+
+pub use crate::state::agent_icon::IconStyle;
+/// The room tabs `layout.tabs` can list.
+pub const TAB_NAMES: [&str; 3] = ["leader", "jobs", "memory"];
+/// The cards above the leader `layout.top_cards` can list.
+pub const TOP_CARD_NAMES: [&str; 3] = ["plan", "merge_queue", "switch_leader"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Where things go and which are shown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Layout {
+    /// The sidebar is open when the app starts, and when this changes.
+    pub sidebar_open: bool,
+    pub sidebar_side: Side,
+    /// The room tabs in order; a tab left out is hidden. At least one.
+    pub tabs: Vec<String>,
+    /// The cards above the leader in order (`switch_leader` is the menu in the pane head); one
+    /// left out is hidden.
+    pub top_cards: Vec<String>,
+    /// The sidebar's quota card.
+    pub quota_card: bool,
+    /// The side of the Jobs tab's detail panel.
+    pub jobs_panel: Side,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        Self {
+            sidebar_open: true,
+            sidebar_side: Side::Left,
+            tabs: names(&TAB_NAMES),
+            top_cards: names(&TOP_CARD_NAMES),
+            quota_card: true,
+            jobs_panel: Side::Right,
+        }
+    }
+}
+
+impl Layout {
+    pub fn shows_card(&self, card: &str) -> bool {
+        self.top_cards.iter().any(|shown| shown == card)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -191,6 +248,8 @@ pub struct Colors {
     /// Drop shadow under cards.
     pub shadow: Color,
     pub neutral: Color,
+    /// The Memory tab's writer colours; each agent writer gets one by a hash of its name.
+    pub writers: Vec<Color>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -354,6 +413,8 @@ pub struct Motion {
     pub select_ms: u64,
     /// Sidebar opening and closing.
     pub sidebar_ms: u64,
+    /// Chair lines that do not fit scroll; off, they are cut with an ellipsis.
+    pub chair_marquee: bool,
     pub chair_marquee_pause_ms: u64,
     pub chair_marquee_pixels_per_sec: f32,
 }
@@ -472,6 +533,8 @@ impl Default for Theme {
             .into_iter()
             .map(|(name, color)| (name.to_owned(), color))
             .collect(),
+            layout: Layout::default(),
+            icons: BTreeMap::new(),
         }
     }
 }
@@ -501,6 +564,16 @@ impl Default for Colors {
             region: Color::rgba(0x121315, 0.35),
             shadow: Color::rgba(0x000000, 0.30),
             neutral: Color::rgb(0x9698a0),
+            writers: vec![
+                Color::rgb(0x0072b2),
+                Color::rgb(0xe69f00),
+                Color::rgb(0x009e73),
+                Color::rgb(0xd55e00),
+                Color::rgb(0xcc79a7),
+                Color::rgb(0x56b4e9),
+                Color::rgb(0x882255),
+                Color::rgb(0x44aa99),
+            ],
         }
     }
 }
@@ -694,6 +767,7 @@ impl Default for Motion {
         Self {
             select_ms: 160,
             sidebar_ms: 180,
+            chair_marquee: true,
             chair_marquee_pause_ms: 700,
             chair_marquee_pixels_per_sec: 38.0,
         }
@@ -723,6 +797,11 @@ impl Theme {
         for (program, color) in Self::default().tints {
             theme.tints.entry(program).or_insert(color);
         }
+        // Names are matched without case, so keep them in one case.
+        theme.icons = std::mem::take(&mut theme.icons)
+            .into_iter()
+            .map(|(agent, style)| (agent.to_ascii_lowercase(), style))
+            .collect();
         Ok(theme)
     }
 
@@ -777,6 +856,15 @@ impl Theme {
         if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
             return Err("fonts.ui and fonts.mono need at least one family".into());
         }
+        if self.colors.writers.is_empty() {
+            return Err("colors.writers needs at least one colour".into());
+        }
+        let layout = &self.layout;
+        names_from(&layout.tabs, &TAB_NAMES, "layout.tabs")?;
+        if layout.tabs.is_empty() {
+            return Err("layout.tabs needs at least one tab".into());
+        }
+        names_from(&layout.top_cards, &TOP_CARD_NAMES, "layout.top_cards")?;
         let term = &self.terminal;
         if term.font.is_empty() {
             return Err("terminal.font needs at least one family".into());
@@ -788,6 +876,19 @@ impl Theme {
             return Err("terminal.line_height must be between 0.8 and 3".into());
         }
         Ok(())
+    }
+
+    /// The icon style `[icons]` gives an agent: by its account name first, then by its program.
+    /// `None` leaves the choice to `state::agent_icon`.
+    pub fn icon_style(&self, account: &str, program: &str) -> Option<IconStyle> {
+        [account, program]
+            .into_iter()
+            .find_map(|name| self.icons.get(&name.to_ascii_lowercase()).copied())
+    }
+
+    /// The room tabs to show, in order.
+    pub fn tabs(&self) -> impl Iterator<Item = &str> {
+        self.layout.tabs.iter().map(String::as_str)
     }
 
     /// Hue for an agent program, `neutral` when the theme has none.
@@ -806,6 +907,22 @@ impl Theme {
             color
         }
     }
+}
+
+/// Each of `list` must be one of `known`, at most once.
+fn names_from(list: &[String], known: &[&str], key: &str) -> Result<(), String> {
+    for (index, name) in list.iter().enumerate() {
+        if !known.contains(&name.as_str()) {
+            return Err(format!(
+                "{key}: {name:?} is not one of {}",
+                known.join(", ")
+            ));
+        }
+        if list[..index].contains(name) {
+            return Err(format!("{key}: {name:?} is listed twice"));
+        }
+    }
+    Ok(())
 }
 
 /// The theme file the app reads: `--theme PATH`, else `theme.toml` in the roomia config folder
@@ -828,34 +945,29 @@ pub enum Loaded {
     Error(String),
 }
 
-/// Watches one theme file by its modification time and size, so a change is picked up without a
-/// restart. Polled from a background task.
+/// The theme file and its watcher (see [`FileWatch`]). Polled from a background task.
 #[derive(Debug)]
 pub struct ThemeSource {
-    path: Option<PathBuf>,
-    seen: Option<Option<(SystemTime, u64)>>,
+    watch: FileWatch,
 }
 
 impl ThemeSource {
     pub fn new(path: Option<PathBuf>) -> Self {
-        Self { path, seen: None }
+        Self {
+            watch: FileWatch::new(path),
+        }
     }
 
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.watch.path()
     }
 
     /// The file's state when it changed since the last call (always on the first call).
     pub fn poll(&mut self) -> Option<Loaded> {
-        let stamp = self.path.as_deref().and_then(|path| {
-            let meta = fs::metadata(path).ok()?;
-            Some((meta.modified().ok()?, meta.len()))
-        });
-        if self.seen == Some(stamp) {
+        if !self.watch.changed() {
             return None;
         }
-        self.seen = Some(stamp);
-        let Some(path) = self.path.as_deref() else {
+        let Some(path) = self.watch.path() else {
             return Some(Loaded::Default);
         };
         Some(match fs::read_to_string(path) {
@@ -910,6 +1022,9 @@ mod tests {
         assert_eq!(back.fonts, theme.fonts);
         assert_eq!(back.tints.len(), theme.tints.len());
         assert_eq!(back.terminal, theme.terminal);
+        assert_eq!(back.layout, theme.layout);
+        assert_eq!(back.icons, theme.icons);
+        assert_eq!(back.colors.writers, theme.colors.writers);
         assert!(!back.transparency.enabled);
     }
 
@@ -954,6 +1069,44 @@ mod tests {
         assert!(Theme::parse("[terminal]\nfont_size = 0\n").is_err());
         assert!(Theme::parse("[terminal]\nline_height = 9\n").is_err());
         assert!(Theme::parse("[terminal]\nansi = [\"#000000\"]\n").is_err());
+    }
+
+    #[test]
+    fn layout_writers_and_icons_round_trip_and_are_checked() {
+        let text = "[layout]\nsidebar_side = \"right\"\ntabs = [\"jobs\", \"leader\"]\n\
+                    top_cards = []\nquota_card = false\n[motion]\nchair_marquee = false\n\
+                    [colors]\nwriters = [\"#010203\"]\n[icons]\nClaude2 = \"ai\"\nclaude = \"cli\"\n";
+        let theme = Theme::parse(text).unwrap();
+        assert_eq!(theme.layout.sidebar_side, Side::Right);
+        assert_eq!(theme.tabs().collect::<Vec<_>>(), ["jobs", "leader"]);
+        assert!(!theme.layout.shows_card("plan"));
+        assert!(!theme.layout.quota_card);
+        assert!(theme.layout.sidebar_open);
+        assert_eq!(theme.layout.jobs_panel, Side::Right);
+        assert!(!theme.motion.chair_marquee);
+        assert_eq!(theme.colors.writers, [Color::rgb(0x010203)]);
+        // The account name wins over the program; names match without case.
+        assert_eq!(theme.icon_style("claude2", "claude"), Some(IconStyle::Ai));
+        assert_eq!(theme.icon_style("claude3", "Claude"), Some(IconStyle::Cli));
+        assert_eq!(theme.icon_style("work", "codex"), None);
+        assert_eq!(Theme::default().icon_style("claude", "claude"), None);
+        let back = Theme::parse(&theme.to_toml()).unwrap();
+        assert_eq!(back.layout, theme.layout);
+        assert_eq!(back.icons, theme.icons);
+        assert_eq!(back.colors.writers, theme.colors.writers);
+        assert_eq!(back.motion, theme.motion);
+        for bad in [
+            "[layout]\nsidebar_side = \"top\"\n",
+            "[layout]\ntabs = []\n",
+            "[layout]\ntabs = [\"leader\", \"leader\"]\n",
+            "[layout]\ntabs = [\"plans\"]\n",
+            "[layout]\ntop_cards = [\"quota\"]\n",
+            "[layout]\nsidebar = true\n",
+            "[colors]\nwriters = []\n",
+            "[icons]\nclaude = \"robot\"\n",
+        ] {
+            assert!(Theme::parse(bad).is_err(), "{bad} should be refused");
+        }
     }
 
     #[test]

@@ -18,8 +18,6 @@ use super::{
     room::{JobState, RoomDetails},
 };
 
-/// How long "Cancel jobs and close" waits for the jobs to stop before closing anyway.
-pub const CANCEL_WAIT: Duration = Duration::from_secs(10);
 /// How often the histories are read again while waiting.
 const POLL_EVERY: Duration = Duration::from_millis(300);
 
@@ -68,12 +66,14 @@ fn histories(rooms: &[PathBuf]) -> Vec<(PathBuf, Vec<JobRow>)> {
 }
 
 /// Cancels every running, waiting or queued job of `rooms` with `roomia job cancel` (each in its
-/// own thread, as the Jobs panel does), then waits until none is left or `wait` runs out.
-/// Returns what went wrong; the caller closes either way.
+/// own thread, as the Jobs panel does, each with `cancel_timeout`), then waits until none is left
+/// or `wait` (`close.cancel_wait_s`) runs out. Returns what went wrong; the caller closes either
+/// way.
 pub fn cancel_all(
     roomia: Result<PathBuf, String>,
     rooms: &[PathBuf],
     wait: Duration,
+    cancel_timeout: Duration,
 ) -> Vec<String> {
     let deadline = Instant::now() + wait;
     let jobs = to_cancel(&histories(rooms));
@@ -81,7 +81,7 @@ pub fn cancel_all(
     for (room, id) in &jobs {
         let (sender, roomia, room, id) = (sender.clone(), roomia.clone(), room.clone(), id.clone());
         thread::spawn(move || {
-            let result = job_read::cancel(roomia, &room, &id);
+            let result = job_read::cancel(roomia, &room, &id, cancel_timeout);
             let _ = sender.send(result.map_err(|error| format!("{id}: {error}")));
         });
     }

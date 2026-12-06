@@ -20,7 +20,9 @@ use crate::state::{
         quota_line, result_label,
     },
     plans::plan_line,
+    settings::secs,
 };
+use crate::theme::Side;
 
 impl RoomiaApp {
     pub(super) fn jobs_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -91,22 +93,24 @@ impl RoomiaApp {
                     format!("{count} jobs")
                 })
             });
+        let list = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(head)
+            .child(body);
+        let panel = self.job_panel(cx);
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(head)
-                    .child(body),
-            )
-            .children(self.job_panel(cx))
+            .map(|el| match theme.layout.jobs_panel {
+                Side::Right => el.child(list).children(panel),
+                Side::Left => el.children(panel).child(list),
+            })
     }
 
     fn job_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -327,7 +331,10 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .bg(hsla(theme.backdrop(c.sidebar)))
-                .border_l_1()
+                .map(|el| match theme.layout.jobs_panel {
+                    Side::Right => el.border_l_1(),
+                    Side::Left => el.border_r_1(),
+                })
                 .border_color(hsla(c.line))
                 .child(head)
                 .child(body)
@@ -488,11 +495,12 @@ impl RoomiaApp {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
+        let reply_bytes = self.settings.jobs.reply_preview_kib.saturating_mul(1024);
         cx.spawn(async move |this, cx| {
             let (read_room, read_id) = (room.clone(), id.clone());
             let detail = cx
                 .background_executor()
-                .spawn(async move { job_read::detail(&read_room, &read_id) })
+                .spawn(async move { job_read::detail(&read_room, &read_id, reply_bytes) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 if app.jobs.set_detail(&room, &id, detail) {
@@ -511,22 +519,23 @@ impl RoomiaApp {
             return;
         };
         let binary = self.roomia.clone();
+        let timeout = secs(self.settings.jobs.cancel_timeout_s);
+        let visible_for = secs(self.settings.jobs.cancel_error_visible_s);
         cx.spawn(async move |this, cx| {
             let read_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { job_read::cancel(binary, &room, &read_id) })
+                .spawn(async move { job_read::cancel(binary, &room, &read_id, timeout) })
                 .await;
             let failed = result.is_err();
             let alive = this.update(cx, |app, cx| {
-                app.jobs.finish_cancel(&id, result, Instant::now());
+                app.jobs
+                    .finish_cancel(&id, result, Instant::now(), visible_for);
                 app.read_jobs(cx);
                 cx.notify();
             });
             if failed && alive.is_ok() {
-                cx.background_executor()
-                    .timer(crate::state::jobs::CANCEL_ERROR_FOR)
-                    .await;
+                cx.background_executor().timer(visible_for).await;
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         })

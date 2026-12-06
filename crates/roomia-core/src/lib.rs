@@ -23,6 +23,7 @@ pub mod registry;
 pub mod roles;
 pub mod room;
 pub mod route;
+pub mod settings;
 pub mod share_watch;
 mod state;
 pub mod statusline;

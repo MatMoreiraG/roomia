@@ -1,12 +1,16 @@
 //! roomia-app: one window with the rooms sidebar and the selected room's view.
 //!
 //! Reads go through roomia-core in process, on background threads, in read-only mode. The app
-//! writes nothing to rooms or the registry. The only process it starts is a room's leader,
-//! `roomia --room ROOM lead ACCOUNT` in a terminal, when the user clicks Start.
+//! writes settings and room files only through roomia-core functions that check the new content
+//! before writing (today `roomia_core::settings` for settings.json); it never writes the registry
+//! or job files. Its own state is one file, the room remembered for `startup.room = "last"`. The
+//! processes it starts are a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
+//! the user clicks Start, and the roomia commands behind Refresh and Cancel.
 
 mod state;
 mod theme;
 mod views;
+mod watch;
 
 use std::{path::PathBuf, process::ExitCode, time::Duration};
 
@@ -14,6 +18,7 @@ use gpui::{
     AppContext, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 
+use state::settings::SettingsSource;
 use theme::{Loaded, Theme, ThemeSource};
 
 const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--roomia FILE] [--exit-after-ms MS]
@@ -134,12 +139,20 @@ fn main() -> ExitCode {
     if let Some(problem) = &problem {
         eprintln!("theme: {problem}; using the default theme");
     }
+    let mut settings_source = SettingsSource::new(roomia_core::settings::path());
+    let settings = settings_source
+        .poll()
+        .unwrap_or_else(|| Err("HOME or XDG_CONFIG_HOME is required to find settings.json".into()));
+    if let Err(problem) = &settings {
+        eprintln!("settings: {problem}; using the default settings");
+    }
     let options = views::Options {
         theme_path: source.path().filter(|_| from_file).map(ToOwned::to_owned),
         room: args.room,
         exit_after: args.exit_after,
         theme_problem: problem,
         roomia: args.roomia,
+        settings,
     };
 
     gpui_platform::application().run(move |cx| {
@@ -164,7 +177,8 @@ fn main() -> ExitCode {
                 ..Default::default()
             },
             move |window, cx| {
-                let app = cx.new(|cx| views::RoomiaApp::new(theme, source, options, cx));
+                let app =
+                    cx.new(|cx| views::RoomiaApp::new(theme, source, settings_source, options, cx));
                 // Closing with running jobs or leaders asks first (see `views::close_jobs` and
                 // `views::terminal`).
                 let weak = app.downgrade();

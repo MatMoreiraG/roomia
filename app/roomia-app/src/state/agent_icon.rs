@@ -25,7 +25,8 @@ pub enum AgentIcon {
 
 /// Which logo an agent shows: the CLI/tool's or the AI's own. The Appearance setting
 /// `icons.AGENT = "cli" | "ai"` maps to this through [`IconStyle::parse`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum IconStyle {
     Cli,
     Ai,

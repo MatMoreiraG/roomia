@@ -23,10 +23,6 @@ use super::{
     plans::{JobFacts, PlanSummary},
 };
 
-/// The most of a final reply the panel reads; longer replies say where the rest is.
-const REPLY_BYTES: u64 = 256 * 1024;
-const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
-
 fn open(path: &Path) -> Result<Room, String> {
     if !path.exists() {
         return Err(format!(
@@ -62,12 +58,14 @@ pub fn history_with_plans(path: &Path) -> Result<History, String> {
     })
 }
 
-/// One job's record, its final reply when there is one, and its raw log's path.
-pub fn detail(path: &Path, id: &str) -> Result<JobDetail, String> {
+/// One job's record, its final reply when there is one, and its raw log's path. At most
+/// `reply_bytes` of the reply are read (`jobs.reply_preview_kib`); a longer one says where the rest
+/// is.
+pub fn detail(path: &Path, id: &str, reply_bytes: u64) -> Result<JobDetail, String> {
     let room = open(path)?;
     let job = view::job_view(&room, id, Utc::now()).map_err(|error| format!("{error:#}"))?;
     let file = |extension| view::job_file(&room, id, extension).map_err(|error| error.to_string());
-    let (reply, reply_cut) = match read_capped(&file("md")?, REPLY_BYTES) {
+    let (reply, reply_cut) = match read_capped(&file("md")?, reply_bytes) {
         Some((text, cut)) => (Some(text), cut),
         None => (None, false),
     };
@@ -101,11 +99,17 @@ fn cancel_command(binary: &Path, room: &Path, id: &str) -> Command {
     command
 }
 
-/// `roomia --room ROOM job cancel ID`. Blocks until the child exits or times out.
-pub fn cancel(binary: Result<PathBuf, String>, room: &Path, id: &str) -> Result<(), String> {
+/// `roomia --room ROOM job cancel ID`. Blocks until the child exits or `timeout`
+/// (`jobs.cancel_timeout_s`) runs out.
+pub fn cancel(
+    binary: Result<PathBuf, String>,
+    room: &Path,
+    id: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
-    let output = capture(cancel_command(&binary, room, id), CANCEL_TIMEOUT)
+    let output = capture(cancel_command(&binary, room, id), timeout)
         .map_err(|error| format!("{error:#}"))?;
     output
         .ensure_success("roomia")
@@ -168,14 +172,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Title new", "Title old"]
         );
-        let old = detail(&room, "old").unwrap();
+        let old = detail(&room, "old", 256 * 1024).unwrap();
         assert_eq!(old.job.full_task, "Title old\nbody");
         assert_eq!(old.reply.as_deref(), Some("Reply text"));
         assert!(!old.reply_cut);
         assert_eq!(old.log, Some(jobs.join("old.log")));
-        let new = detail(&room, "new").unwrap();
+        let new = detail(&room, "new", 256 * 1024).unwrap();
         assert_eq!((new.reply, new.log), (None, None));
-        assert!(detail(&room, "../old").is_err());
+        assert!(detail(&room, "../old", 256 * 1024).is_err());
         assert!(history(&dir.path().join("gone")).is_err());
 
         let read = history_with_plans(&room).unwrap();

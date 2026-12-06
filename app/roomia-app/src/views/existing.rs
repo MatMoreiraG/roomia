@@ -226,10 +226,11 @@ impl RoomiaApp {
         });
         cx.notify();
         let record = other.record.clone();
+        let sample = crate::state::settings::ms(self.settings.poll.activity_ms);
         cx.spawn_in(window, async move |this, cx| {
             let activity = cx
                 .background_executor()
-                .spawn(async move { existing::activity(&record) })
+                .spawn(async move { existing::activity(&record, sample) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(takeover) = &mut this.takeover
