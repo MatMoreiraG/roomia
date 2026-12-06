@@ -1,6 +1,7 @@
 //! App state with no GPUI types: the rooms list, the selection and the selected room's details.
 //! Reads go through `read`, which the views run on background threads.
 
+pub mod agent_icon;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;

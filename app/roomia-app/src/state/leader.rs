@@ -56,6 +56,8 @@ pub struct StartChoice {
     pub account: String,
     /// The program behind it (`claude`, `codex`...), for its hue.
     pub program: String,
+    /// The room's configured model for this account, if it has one.
+    pub model: Option<String>,
     /// The room's own leader (`[posture] leader`).
     pub configured: bool,
 }
@@ -76,6 +78,7 @@ pub fn lead_choices(
             choices.push(StartChoice {
                 account: account.to_owned(),
                 program: program.to_owned(),
+                model: None,
                 configured,
             });
         }

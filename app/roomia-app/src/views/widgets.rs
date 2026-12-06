@@ -10,6 +10,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative, size,
 };
 
+use crate::state::agent_icon::AgentIcon;
 use crate::theme::{Color, Theme};
 
 pub fn hsla(color: Color) -> Hsla {
@@ -158,6 +159,182 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
     }
 }
 
+fn draw_agent_icon(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    icon: AgentIcon,
+    color: Hsla,
+    s: f32,
+) {
+    let o = |x: f32, y: f32| origin + point(px(x * s / 14.), px(y * s / 14.));
+    let width = 1.4 * s / 14.;
+    let mut path = PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        miter_limit: 4.,
+    }));
+    let poly = |path: &mut PathBuilder, points: &[(f32, f32)]| {
+        path.move_to(o(points[0].0, points[0].1));
+        for &(x, y) in &points[1..] {
+            path.line_to(o(x, y));
+        }
+    };
+    match icon {
+        AgentIcon::Claude => poly(
+            &mut path,
+            &[
+                (7., 1.),
+                (8.5, 5.5),
+                (13., 7.),
+                (8.5, 8.5),
+                (7., 13.),
+                (5.5, 8.5),
+                (1., 7.),
+                (5.5, 5.5),
+                (7., 1.),
+            ],
+        ),
+        AgentIcon::Codex => {
+            poly(
+                &mut path,
+                &[
+                    (7., 1.),
+                    (12., 4.),
+                    (12., 10.),
+                    (7., 13.),
+                    (2., 10.),
+                    (2., 4.),
+                    (7., 1.),
+                ],
+            );
+            poly(&mut path, &[(2., 4.), (7., 7.), (12., 4.)]);
+            poly(&mut path, &[(7., 7.), (7., 13.)]);
+        }
+        AgentIcon::Agy => {
+            poly(
+                &mut path,
+                &[
+                    (7., 1.),
+                    (8., 5.5),
+                    (13., 7.),
+                    (8., 8.),
+                    (7., 13.),
+                    (6., 8.),
+                    (1., 7.),
+                    (6., 5.5),
+                    (7., 1.),
+                ],
+            );
+            poly(&mut path, &[(11., 1.), (11., 4.)]);
+            poly(&mut path, &[(9.5, 2.5), (12.5, 2.5)]);
+        }
+        AgentIcon::OpenCode => {
+            poly(
+                &mut path,
+                &[
+                    (7., 1.),
+                    (10.5, 2.),
+                    (12., 5.5),
+                    (12., 8.5),
+                    (10.5, 12.),
+                    (7., 13.),
+                    (3.5, 12.),
+                    (2., 8.5),
+                    (2., 5.5),
+                    (3.5, 2.),
+                    (7., 1.),
+                ],
+            );
+            poly(
+                &mut path,
+                &[
+                    (7., 4.),
+                    (9., 5.),
+                    (9., 9.),
+                    (7., 10.),
+                    (5., 9.),
+                    (5., 5.),
+                    (7., 4.),
+                ],
+            );
+        }
+        AgentIcon::Copilot => {
+            poly(
+                &mut path,
+                &[
+                    (2., 4.),
+                    (4., 2.),
+                    (10., 2.),
+                    (12., 4.),
+                    (12., 10.),
+                    (10., 12.),
+                    (4., 12.),
+                    (2., 10.),
+                    (2., 4.),
+                ],
+            );
+            poly(&mut path, &[(4., 6.), (5., 5.)]);
+            poly(&mut path, &[(9., 5.), (10., 6.)]);
+            poly(&mut path, &[(5., 9.), (9., 9.)]);
+        }
+        AgentIcon::Cursor => poly(
+            &mut path,
+            &[
+                (3., 1.),
+                (11., 8.),
+                (7.5, 8.5),
+                (9., 12.),
+                (7., 13.),
+                (5.5, 9.5),
+                (3., 12.),
+                (3., 1.),
+            ],
+        ),
+        AgentIcon::Devin => {
+            poly(
+                &mut path,
+                &[
+                    (4., 2.),
+                    (7., 2.),
+                    (10., 3.5),
+                    (12., 7.),
+                    (10., 10.5),
+                    (7., 12.),
+                    (4., 12.),
+                    (4., 2.),
+                ],
+            );
+            poly(&mut path, &[(2., 2.), (2., 12.)]);
+        }
+        AgentIcon::Local => {
+            poly(
+                &mut path,
+                &[(2., 2.), (12., 2.), (12., 9.), (2., 9.), (2., 2.)],
+            );
+            poly(&mut path, &[(7., 9.), (7., 12.)]);
+            poly(&mut path, &[(4., 12.), (10., 12.)]);
+        }
+        AgentIcon::Generic => poly(
+            &mut path,
+            &[
+                (7., 1.),
+                (9., 5.),
+                (13., 7.),
+                (9., 9.),
+                (7., 13.),
+                (5., 9.),
+                (1., 7.),
+                (5., 5.),
+                (7., 1.),
+            ],
+        ),
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
 pub fn icon(icon: Icon, size_px: f32, color: Color) -> impl IntoElement {
     let color = hsla(color);
     canvas(
@@ -165,6 +342,25 @@ pub fn icon(icon: Icon, size_px: f32, color: Color) -> impl IntoElement {
         move |bounds, _, window, _| {
             let pad = (f32::from(bounds.size.width) - size_px).max(0.) * 0.5;
             draw_icon(
+                window,
+                bounds.origin + point(px(pad), px(pad)),
+                icon,
+                color,
+                size_px,
+            );
+        },
+    )
+    .size(px(size_px))
+    .flex_none()
+}
+
+pub fn agent_icon(icon: AgentIcon, size_px: f32, color: Color) -> impl IntoElement {
+    let color = hsla(color);
+    canvas(
+        move |_, _, _| (),
+        move |bounds, _, window, _| {
+            let pad = (f32::from(bounds.size.width) - size_px).max(0.) * 0.5;
+            draw_agent_icon(
                 window,
                 bounds.origin + point(px(pad), px(pad)),
                 icon,

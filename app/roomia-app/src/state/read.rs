@@ -63,6 +63,14 @@ pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
         .collect();
     details.lead_choices =
         leader::lead_choices(&details.leader, &view.installed_agents, &registered);
+    let routing = roomia_core::route::Settings::load(&view.room)
+        .map_err(|error| format!("could not read leader model settings: {error:#}"))?;
+    for choice in &mut details.lead_choices {
+        choice.model = routing
+            .model(&choice.account)
+            .or_else(|| routing.model(&choice.program))
+            .map(str::to_owned);
+    }
     if let Ok(dir) = leaders::directory() {
         details.existing = existing::read(&dir, &view.room, &existing::own_processes(own));
         if details.existing.is_empty() {
