@@ -722,7 +722,10 @@ impl RoomiaApp {
                         .items_center()
                         .gap(px(s.pad_small))
                         .child(draw_agent_icon(
-                            agent_icon::agent_icon(&choice.program),
+                            agent_icon::agent_icon(
+                                &choice.account,
+                                agent_icon::default_style(&choice.account),
+                            ),
                             s.icon_small,
                             theme.tint(&choice.program),
                         ))
