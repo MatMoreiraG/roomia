@@ -35,11 +35,10 @@ use crate::{
         quota_refresh::Refresh,
         read,
         settings::{self as app_settings, RoomRead, SettingsSource, ms},
-        settings_view::SettingsView,
     },
     theme::{Loaded, Theme, ThemeSource},
 };
-use roomia_core::settings::{Settings, SettingsFile, TomlFile};
+use roomia_core::settings::{Settings, SettingsFile};
 use terminal::{Closing, LeaderPane};
 use widgets::{Fonts, Icon, hsla, icon};
 
@@ -92,6 +91,7 @@ impl Tab {
 }
 
 /// Where the current theme came from, shown in the tab bar.
+#[derive(Clone)]
 enum ThemeNote {
     Default,
     File(PathBuf),
@@ -124,12 +124,8 @@ pub struct RoomiaApp {
     settings_path: Option<PathBuf>,
     /// `--roomia FILE`, which wins over `roomia_binary`.
     roomia_flag: Option<PathBuf>,
-    /// The Settings view, when open; it takes the place of the room view.
-    settings_view: Option<SettingsView>,
-    /// Takes the keys while a setting's text input is open.
-    settings_input_focus: gpui::FocusHandle,
-    /// The theme file as text, for the Appearance page's saves; `None` when it is not TOML.
-    appearance_file: Option<TomlFile>,
+    /// The Settings window while it is open; the gear focuses it instead of opening another.
+    settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
     fonts: Fonts,
@@ -205,9 +201,6 @@ impl RoomiaApp {
         eprintln!("UI_FONT={}", fonts.ui_family);
         let settings_path = settings_source.path().map(Path::to_owned);
         let theme_path = source.path().map(Path::to_owned);
-        let appearance_file = theme_path
-            .as_deref()
-            .and_then(|path| TomlFile::load(path).ok());
         let sidebar_open = theme.layout.sidebar_open;
         let mut tasks = vec![
             Self::watch_rooms(cx),
@@ -263,9 +256,7 @@ impl RoomiaApp {
             settings_problem,
             settings_path,
             roomia_flag: options.roomia,
-            settings_view: None,
-            settings_input_focus: cx.focus_handle(),
-            appearance_file,
+            settings_window: None,
             theme_path,
             fonts,
             applied_appearance: None,
@@ -419,7 +410,7 @@ impl RoomiaApp {
                 };
                 cx.background_executor().timer(every).await;
                 let Ok(selected) = this.read_with(cx, |app, _| {
-                    (app.shown_tab() == Tab::Jobs && app.settings_view.is_none())
+                    (app.shown_tab() == Tab::Jobs)
                         .then(|| app.shell.selected().map(Path::to_owned))
                         .flatten()
                 }) else {
@@ -441,7 +432,7 @@ impl RoomiaApp {
                 cx.background_executor().timer(every).await;
                 let Ok((selected, include_logs)) = this.read_with(cx, |app, _| {
                     (
-                        (app.shown_tab() == Tab::Memory && app.settings_view.is_none())
+                        (app.shown_tab() == Tab::Memory)
                             .then(|| app.shell.selected().map(Path::to_owned))
                             .flatten(),
                         app.memory.show_logs,
@@ -542,10 +533,7 @@ impl RoomiaApp {
                 let (back, loaded, read) = cx
                     .background_executor()
                     .spawn(async move {
-                        let loaded = theme.poll().map(|loaded| {
-                            let text = theme.path().and_then(|path| TomlFile::load(path).ok());
-                            (loaded, text)
-                        });
+                        let loaded = theme.poll();
                         let read = settings.poll();
                         ((theme, settings), loaded, read)
                     })
@@ -553,8 +541,7 @@ impl RoomiaApp {
                 (theme, settings) = back;
                 let path = theme.path().map(Path::to_owned);
                 let alive = this.update(cx, |app, cx| {
-                    if let Some((loaded, text)) = loaded {
-                        app.appearance_file = text;
+                    if let Some(loaded) = loaded {
                         app.apply_theme(loaded, path, cx);
                         cx.notify();
                     }
@@ -669,11 +656,6 @@ impl RoomiaApp {
     }
 
     fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        // A click on a room shows it, also from the Settings view.
-        if self.settings_view.take().is_some() {
-            self.focus_pending = true;
-            cx.notify();
-        }
         if !self.shell.select(&path) {
             return;
         }
@@ -875,7 +857,6 @@ impl RoomiaApp {
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
-                        this.settings_view = None;
                         this.dropdown.close();
                         if tab == Tab::Jobs {
                             this.read_jobs(cx);
@@ -956,16 +937,18 @@ impl Render for RoomiaApp {
             self.memory_editor_focus.focus(window, cx);
         }
         let theme = self.theme.clone();
-        let main = div().flex_1().min_w_0().min_h_0().flex().flex_col();
-        let main = if self.settings_view.is_some() {
-            main.child(self.settings_page_view(window, cx))
-        } else {
-            main.child(self.tab_bar(cx)).child(match self.shown_tab() {
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.tab_bar(cx))
+            .child(match self.shown_tab() {
                 Tab::Leader => self.leader_view(cx).into_any_element(),
                 Tab::Jobs => self.jobs_view(cx).into_any_element(),
                 Tab::Memory => self.memory_view(cx).into_any_element(),
-            })
-        };
+            });
         let sidebar = self.sidebar(cx);
         let right = theme.layout.sidebar_side == crate::theme::Side::Right;
         div()
