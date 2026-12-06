@@ -7,6 +7,7 @@
 - [Roles and folder trust](#roles-and-folder-trust)
 - [Job checkouts](#job-checkouts)
 - [Goal plans](#goal-plans)
+- [Room vault](#room-vault)
 - [Workspace locks](#workspace-locks)
 - [Room snapshots](#room-snapshots)
 - [MCP](#mcp)
@@ -450,6 +451,61 @@ status, landed, did not land with the reason). A job that finished without a mer
 the shared checkout and counts as landed. Not done: a model call when grouping cannot decide, a
 pushed notice when every task has landed (the leader asks for the status), and starting ordered
 tasks without a second dispatch.
+
+## Room vault
+
+Core only so far (`roomia-core/src/vault.rs` and `vault/`): notes, the vault's git repository,
+`vault-index.json`, staleness and `roomia vault notes`. Job notes, drafts and ingest, prompt
+pointers, metrics and enforcement come later.
+
+- **Layout.** `<room>/vault/` holds `index.md`, `knowledge/` (how, trap), `decisions/`
+  (decision, rule), `open/` (issue), `log/` (with `jobs/`), `user/`, `.drafts/` (ignored by the
+  vault's git) and `.trash/`. `roomia vault init` (`Vault::init`) creates what is missing and
+  makes the vault its own git repository with a first commit by `roomia`. Its git runs with
+  `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, hooks off and its own author, so the
+  user's git settings change nothing. `roomia init` does not create the vault yet.
+- **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines
+  (`[a, b]` or `- item` lists, `#` comments); unknown keys survive a read and write. Fields:
+  type, summary (≤120 characters), paths, keys (≤3), scope, kind, supersedes, status, writer,
+  job, created, checked. `[[target|alias]]` and `[[target#heading]]` links are read outside code
+  blocks. **A file without `writer` is the user's**: `Vault::set_field` changes only `status` or
+  `checked`, and refuses those files.
+- **Filing** (`Vault::file`): folder by type, the code fields stamped (a `writer` in the draft is
+  replaced), status defaulting to `active`, `proposed` or `open`. The name is the summary's first
+  six words in lowercase (accents dropped); a taken name, even a user's file, gets `-2`, `-3`...
+  Files are created with `create_new` and never renamed.
+- **Index** (`<room>/vault-index.json`, `vault/index.rs`): per note its anchors (with where a
+  rename took them), writer, last writer (author of the last vault commit touching it), `checked`,
+  a digest of the file and, without git, the anchors' baselines; plus a staleness cache. Every
+  read brings it up to date with the files; only the baselines cannot be rebuilt.
+- **Staleness** (`vault/stale.rs`), computed on read and cached under the workspace HEAD plus a
+  hash of `git status` and the changed files' contents:
+  - `file#needle`: the window runs from the first line containing the needle to the next
+    non-blank line at the same or lower indentation (in markdown and text files, to the next
+    heading of the same level or the end of the paragraph), at most 60 lines. Window different
+    from the one at `checked` → `maybe outdated`; needle or file gone → `anchor lost`.
+  - `file` or `folder/` (a path that is a folder now counts as one): changed lines since
+    `checked`, committed or not, counted per file as the larger of added and removed, so an
+    edited line counts once; new untracked files under a folder count whole. At least
+    max(20, 10% of the current lines) → `maybe outdated`, fewer → `drift` (not flagged by the CLI).
+  - Renames since `checked` (`git diff -M` against the working tree) are followed; a query by
+    the old or the new path finds the note.
+  - No `checked` commit, or the file or needle did not exist at `checked` → `unknown`.
+  - Without git: `Vault::file` records a SHA-256 and line count per anchor; a note with no
+    baseline (written by hand, or index lost) is `unknown`. A needle window that changed is
+    `maybe outdated`; a file or folder whose line count moved by less than the threshold is
+    `drift`.
+- **`roomia vault notes PATH`**: PATH is relative to the current folder when that is inside the
+  workspace, else to the workspace; an absolute path must be inside it; `.` lists every anchored
+  note. A note matches when an anchor is PATH, sits under it, or is a folder covering it. Left
+  out: statuses wrong, outdated, superseded, rejected, proposed, done, dropped; notes another
+  active note `supersedes` (by file name); `log/`; and notes without paths. Order: room-scoped
+  rule, trap, accepted decision or rule, issue, how, the user's notes; then exact anchor before
+  folder, fresh or drift before flagged, newest `created`. Lines read
+  `- trap knowledge/x.md: summary [maybe outdated]`.
+- Tests: `vault/tests.rs` (temporary git and plain projects under /var/tmp) and
+  `roomia-cli/tests/vault.rs`. Not done: `roomia init` creating the vault; a lock around the
+  index (two readers can race; the last write wins and only non-git baselines could be lost).
 
 ## Workspace locks
 

@@ -5,9 +5,9 @@
 //!   same or lower indentation (in prose, to the end of the paragraph or section), at most
 //!   [`WINDOW_LINES`] lines. A changed window is `maybe outdated`; a needle or file that is gone
 //!   is `anchor lost`.
-//! - `file` or `folder/`: lines added plus removed since `checked`, uncommitted changes and new
-//!   files included. At least max([`MIN_CHANGED_LINES`], 10% of the lines) is `maybe outdated`,
-//!   less is `drift`.
+//! - `file` or `folder/`: lines changed since `checked` (per file the larger of added and
+//!   removed), uncommitted changes and new files included. At least max([`MIN_CHANGED_LINES`],
+//!   10% of the lines) is `maybe outdated`, less is `drift`.
 //! - Renames since `checked` are followed. Without git, the hashes taken when the note was filed
 //!   are the baseline; with none the state is `unknown`.
 
@@ -189,10 +189,6 @@ impl Project {
         self.repo.is_some()
     }
 
-    pub(super) fn head(&self) -> Option<&str> {
-        self.repo.as_ref()?.head.as_deref()
-    }
-
     /// HEAD plus a fingerprint of the uncommitted changes, or `None` without git (no cache).
     pub(super) fn cache_key(&self) -> Option<String> {
         let repo = self.repo.as_ref()?;
@@ -307,8 +303,11 @@ impl Project {
         let bytes = fs::read(&path).ok()?;
         match &anchor.needle {
             Some(needle) => {
-                let window =
-                    window_text(&String::from_utf8_lossy(&bytes), needle, is_prose(&anchor.path))?;
+                let window = window_text(
+                    &String::from_utf8_lossy(&bytes),
+                    needle,
+                    is_prose(&anchor.path),
+                )?;
                 Some(Baseline {
                     hash: hex(&Sha256::digest(window.as_bytes())),
                     lines: window.lines().count(),
@@ -517,7 +516,8 @@ impl Project {
     }
 }
 
-/// Lines added plus removed in `git diff --numstat -z` output; a binary change counts as one.
+/// Changed lines in `git diff --numstat -z` output: per file the larger of lines added and lines
+/// removed, so an edited line counts once. A binary change counts as one.
 fn sum_numstat(out: &[u8]) -> usize {
     let records: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
     let mut total = 0;
@@ -535,7 +535,10 @@ fn sum_numstat(out: &[u8]) -> usize {
             // A rename: its old and new paths are the next two records.
             index += 2;
         }
-        total += added.parse::<usize>().unwrap_or(1) + removed.parse::<usize>().unwrap_or(1);
+        total += added
+            .parse::<usize>()
+            .unwrap_or(1)
+            .max(removed.parse::<usize>().unwrap_or(1));
     }
     total
 }
