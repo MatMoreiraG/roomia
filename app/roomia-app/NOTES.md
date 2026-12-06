@@ -40,7 +40,13 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
 | `src/views/close_jobs.rs` | yes | the running jobs dialog on close and its three choices |
-| `src/theme.rs` | no | `Theme`, colour parsing, the theme file and its watcher |
+| `src/state/settings.rs` | no | settings.json watcher, durations taken from it, the room remembered for `startup.room = "last"` |
+| `src/state/settings_view.rs` | no | Settings view state: pages, the rows of each page, the edit in progress, the save status |
+| `src/state/line_input.rs` | no | single-line text input (cursor, keys) shared by the Settings rows |
+| `src/state/icon_style.rs` | no | the icon an agent shows with its `[icons]` style (stub until the icon audit lands) |
+| `src/watch.rs` | no | `FileWatch`: a file watched by modification time and size (theme and settings) |
+| `src/theme.rs` | no | `Theme`, colour parsing, `[layout]`, the theme file and its watcher |
+| `src/views/settings.rs` | yes | the Settings view: page strip, file header, one row per setting, saves and reloads |
 | `src/views/mod.rs` | yes | `RoomiaApp`: window state, background read loops, tab bar |
 | `src/views/sidebar.rs` | yes | retractable sidebar with the virtualised rooms list, Quota and Memory |
 | `src/views/quota.rs` | yes | scrollable account quota card |
@@ -52,7 +58,9 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 
 - Every read runs on GPUI's background executor; the UI thread only applies the result.
 - The rooms registry is read every 3 s, the selected room every 1 s (and at once on a click),
-  the theme file is checked every 1 s. A result that equals the previous one does not redraw.
+  the theme and settings files are checked every 1 s. These and the other times in this file are
+  the defaults of settings.json (`poll.*`, `quota.*`, `jobs.*`, `close.*`); see Settings below.
+  A result that equals the previous one does not redraw.
 - `RoomsIndex::read` and `RoomView::build` in `Mode::ReadOnly` are core's read-only paths: no
   writes to rooms or the registry, no child processes. A unit test reads a fixture room with a
   dead runner under a private home and compares the room folder and the home before and after.
@@ -244,6 +252,42 @@ setting and animation time. Views take all of them from it. The defaults are V5'
   are added as fallbacks), `font_size` and `line_height` (a multiple of the size). The cell width
   is measured from the font. A change reaches running terminals without a restart: rows are
   shaped again and query replies (OSC 10/11) report the new colours.
+- `[layout]`: `sidebar_open` (at start, and whenever the key changes), `sidebar_side` (`left` or
+  `right`), `tabs` (room tabs in order; one left out is hidden, at least one), `top_cards` (`plan`,
+  `merge_queue`, `switch_leader` in order; one left out is hidden), `quota_card`, `jobs_panel`
+  (`right` or `left`). `motion.chair_marquee = false` cuts long chair lines instead of scrolling.
+- `colors.writers`: the Memory tab's writer colours (at least one).
+- `[icons]`: `AGENT = "cli"` (the CLI tool's logo) or `"ai"` (the AI's own logo). The key is an
+  account name (`claude2`) or a program (`claude`); the account wins. An agent not listed keeps
+  the default of `state/agent_icon.rs`. Until the icon audit lands `agent_icon(agent, style)` the
+  style is read and checked but every style draws today's icon (`state/icon_style.rs`).
+
+## Settings
+
+The gear at the foot of the sidebar opens the Settings view in the centre; the gear or the X
+closes it. One page is one file: General (`settings.json`), Room, Appearance (`theme.toml`) and
+Misc. Room (profile fields with a `(custom)` marker) and Misc (budgets, routing, accounts, trust)
+are placeholders until plan slices 5 to 7.
+
+- **settings.json** lives in the roomia config folder. It is strict JSON with no comments; help
+  text is in the view, from `roomia_core::settings::FIELDS`. A missing key keeps its default, a
+  missing file means every default. Keys this version does not read are listed in the page header
+  and kept on every save. The `config.toml` tables (`profile`, `posture`, `chairs`, `statusline`)
+  are kept as written and not reported; they move here in slice 8.
+- **Saving.** Each control saves one key: core changes that key in the object read from disk,
+  checks the whole result as a read would, and replaces the file atomically. If the file changed
+  on disk since it was read, nothing is written and the header offers Reload or Keep mine (read
+  again, then save the change on top). Reset removes the key so the default applies. The
+  Appearance page does the same on the theme file with `toml_edit`, so comments and key order
+  survive, and checks the new text with `Theme::parse` before writing.
+- **Live.** Both files are watched every `poll.files_ms`; an edit made by hand shows up without a
+  restart. A file that does not parse is reported in the page header and the last good values
+  stay. Only `startup.room` and the window size need a restart; their rows say so.
+- **Controls.** On/off rows are toggles, choices are dropdowns (one open at a time, Escape closes
+  it), numbers and text are a single-line input (Enter saves, Escape cancels).
+- `startup.room = "last"` reopens the room selected when the app closed; the app remembers it in
+  `$XDG_STATE_HOME/roomia/app-last-room` (default `~/.local/state/roomia`). `--room` wins.
+- `quota.near_cap_points` (default 5): a quota bar turns amber that many points below the cap.
 
 ## A leader that already runs elsewhere
 

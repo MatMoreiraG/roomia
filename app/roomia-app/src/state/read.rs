@@ -22,10 +22,8 @@ use super::{
     leader_status::LeaderStatus,
     plans::{JobFacts, PlanSummary},
     room::RoomDetails,
+    settings::RoomRead,
 };
-
-/// Bytes read from the end of each running job's log for its last progress line.
-const PROGRESS_BYTES: usize = 2048;
 
 /// Read the rooms index and measure how long it took.
 pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Duration) {
@@ -38,7 +36,7 @@ pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Durati
 
 /// One room's details from a read-only `RoomView`, with the leaders that run for it outside this
 /// window (`own` are the shells of this window's leader terminals).
-pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
+pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails, String> {
     if !path.exists() {
         return Err(format!(
             "The room folder {} no longer exists.",
@@ -50,10 +48,10 @@ pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
     let options = Options {
         mode: Mode::ReadOnly,
         now,
-        progress_bytes: PROGRESS_BYTES,
+        progress_bytes: settings.progress_bytes,
     };
     let view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
-    let mut details = RoomDetails::from_view(&view, now);
+    let mut details = RoomDetails::from_view(&view, now, settings.near_cap_points);
     details.plan = latest_plan(&room, now);
     // Registered accounts come from the accounts file only; none of their folders is opened.
     let names = Names::load();
@@ -237,7 +235,7 @@ mod tests {
     }
 
     fn room_details_or_panic(path: &Path) -> RoomDetails {
-        match room(path, &[]) {
+        match room(path, &[], RoomRead::default()) {
             Ok(details) => details,
             Err(error) => panic!("{error}"),
         }
@@ -247,7 +245,7 @@ mod tests {
     fn a_missing_folder_is_reported_not_created() {
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone/.roomia");
-        let error = room(&gone, &[]).unwrap_err();
+        let error = room(&gone, &[], RoomRead::default()).unwrap_err();
         assert!(error.contains("no longer exists"), "{error}");
         assert!(!dir.path().join("gone").exists());
     }

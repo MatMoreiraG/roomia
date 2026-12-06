@@ -12,6 +12,7 @@ use crate::{
     state::{
         quota_refresh,
         room::{QuotaLevel, QuotaRow, QuotaStatus, QuotaWindow, clock},
+        settings::secs,
     },
     theme::{Color, Theme},
 };
@@ -132,21 +133,22 @@ impl RoomiaApp {
             return;
         };
         let binary = self.roomia.clone();
+        let timeout = secs(self.settings.quota.refresh_timeout_s);
+        let visible_for = secs(self.settings.quota.error_visible_s);
         self.quota_refresh_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { quota_refresh::run(binary, &room) })
+                .spawn(async move { quota_refresh::run(binary, &room, timeout) })
                 .await;
             let failed = result.is_err();
             let alive = this.update(cx, |app, cx| {
-                app.quota_refresh.finish(result, Instant::now());
+                app.quota_refresh
+                    .finish(result, Instant::now(), visible_for);
                 app.read_selected_room(cx);
                 cx.notify();
             });
             if failed && alive.is_ok() {
-                cx.background_executor()
-                    .timer(quota_refresh::ERROR_VISIBLE_FOR)
-                    .await;
+                cx.background_executor().timer(visible_for).await;
                 let _ = this.update(cx, |_, cx| cx.notify());
             }
         }));
