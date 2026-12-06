@@ -19,7 +19,7 @@ secrets/
 .DS_Store
 
 # Claude Code (config local)
-.claude/settings.local.json
+/.claude/
 
 # overnight run log
 spikes/overnight.log
@@ -54,3 +54,8 @@ __pycache__/
 
 # Leftovers of test runs
 .tmp*/
+
+# Local state and captures
+/feedback.md
+*.raw
+spikes/*/logs/
