@@ -444,7 +444,11 @@ enum PlanAction {
 #[derive(Subcommand)]
 enum VaultAction {
     /// Create the room's vault and its git repository, or add what is missing.
-    Init,
+    Init {
+        /// Do not update the workspace instruction files.
+        #[arg(long = "no-instructions")]
+        no_instructions: bool,
+    },
     /// List the active notes anchored at PATH (a file, or a folder for everything under it),
     /// best first, flagging the ones whose code may have changed.
     Notes {
@@ -1525,9 +1529,8 @@ fn run(
         Action::Vault { action } => {
             let room = Room::open(room_path)?;
             match action {
-                VaultAction::Init => {
-                    let vault = roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
-                    println!("Vault ready at {}", vault.root().display());
+                VaultAction::Init { no_instructions } => {
+                    print!("{}", vault::init(&room, !no_instructions)?);
                 }
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
