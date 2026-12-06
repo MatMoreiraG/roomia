@@ -621,7 +621,7 @@ fn exact(value: Option<f64>) -> Reading {
     })
 }
 
-fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
+pub(crate) fn timestamp(value: &Value) -> Option<DateTime<Utc>> {
     if let Some(text) = value.as_str() {
         return DateTime::parse_from_rfc3339(text)
             .ok()

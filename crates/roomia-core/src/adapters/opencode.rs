@@ -377,18 +377,24 @@ pub struct FreeLimit {
 /// Messages added around a limit error (a token warning, a workspace note) would print before
 /// it. Move them behind the limit so the first words say what is limited and until when.
 pub fn limit_first(error: anyhow::Error) -> anyhow::Error {
-    let Some(limit) = error.downcast_ref::<FreeLimit>() else {
-        return error;
+    let wrapped = || -> Vec<String> {
+        let chain: Vec<String> = error.chain().map(ToString::to_string).collect();
+        chain[..chain.len().saturating_sub(1)].to_vec()
     };
-    let mut notes = limit.notes.clone();
-    let wrapped: Vec<String> = error.chain().map(ToString::to_string).collect();
-    notes.splice(0..0, wrapped[..wrapped.len() - 1].iter().cloned());
-    FreeLimit {
-        until: limit.until,
-        notes,
-        before_work: limit.before_work,
+    if let Some(limit) = error.downcast_ref::<FreeLimit>() {
+        let mut notes = wrapped();
+        notes.extend(limit.notes.iter().cloned());
+        return FreeLimit {
+            until: limit.until,
+            notes,
+            before_work: limit.before_work,
+        }
+        .into();
     }
-    .into()
+    if let Some(limit) = error.downcast_ref::<crate::adapters::claude::QuotaRefused>() {
+        return limit.with_notes(wrapped()).into();
+    }
+    error
 }
 
 impl std::fmt::Display for FreeLimit {
