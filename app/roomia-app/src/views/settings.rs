@@ -12,8 +12,8 @@ use std::{
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, deferred, div, prelude::*, px,
-    size,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, deferred, div,
+    prelude::*, px, size,
 };
 use roomia_core::settings::{SaveError, Settings, SettingsFile, TomlFile};
 
@@ -72,7 +72,10 @@ impl RoomiaApp {
                     title: Some(SharedString::from("Settings")),
                     ..Default::default()
                 }),
-                app_id: Some("roomia".into()),
+                // Floating makes GPUI parent the window to the focused one on Wayland, which is
+                // what makes Hyprland float it. The own app id allows a windowrule as well.
+                kind: WindowKind::Floating,
+                app_id: Some("roomia-settings".into()),
                 ..Default::default()
             },
             move |_, cx| cx.new(|cx| SettingsWindow::new(start, cx)),
