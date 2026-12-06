@@ -43,6 +43,8 @@ use crate::{
     theme::{Loaded, Theme, ThemeSource},
 };
 
+const FILE_PAGE_INSET: f32 = 24.0;
+
 /// What a background save gives back.
 #[allow(clippy::large_enum_variant)]
 enum Saved {
@@ -753,12 +755,7 @@ impl SettingsWindow {
                         index += group.rows.len();
                         continue;
                     }
-                    list = list.child(
-                        div()
-                            .mt(px(s.pad_small))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(group.name.clone()),
-                    );
+                    list = list.child(self.settings_section_header(group.name.clone()));
                     if let Some(note) = &group.note {
                         list = list.child(
                             div()
@@ -987,7 +984,21 @@ impl SettingsWindow {
         .detach();
     }
 
-    /// A page for one file: its header, then a row per setting.
+    fn settings_section_header(&self, label: impl Into<SharedString>) -> gpui::Div {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .py(px(16.0))
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.muted))
+            .child(label.into())
+            .child(div().h(px(1.0)).bg(hsla(c.line_soft)))
+    }
+
+    /// A page for one file: its title and header, then a row per setting.
     fn file_page(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -1004,7 +1015,7 @@ impl SettingsWindow {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(s.pad + s.small))
+            .px(px(FILE_PAGE_INSET))
             .pb(px(s.pad))
             .children(
                 rows.into_iter()
@@ -1017,6 +1028,16 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .bg(hsla(theme.backdrop(c.base)))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(FILE_PAGE_INSET))
+                    .pt(px(s.pad_small))
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child(page.label()),
+            )
             .child(self.file_header(page, cx))
             .child(list)
             .into_any_element()
@@ -1094,13 +1115,20 @@ impl SettingsWindow {
             missing.then(|| "No file yet: the first save creates it.".to_owned())
         });
         let open_path = path.clone();
+        let titled = matches!(page, Page::General | Page::Appearance);
+        let header_pad_y = s.pad_small + s.tiny;
         div()
             .flex_none()
             .flex()
             .flex_col()
             .gap(px(s.small))
-            .px(px(s.pad + s.small))
-            .py(px(s.pad_small + s.tiny))
+            .px(px(if titled {
+                FILE_PAGE_INSET
+            } else {
+                s.pad + s.small
+            }))
+            .pt(px(if titled { 8.0 } else { header_pad_y }))
+            .pb(px(header_pad_y))
             .border_b_1()
             .border_color(hsla(c.line_soft))
             .child(
@@ -1250,6 +1278,7 @@ impl SettingsWindow {
             .min_w_0()
             .flex()
             .flex_col()
+            .gap(px(4.0))
             .child(
                 div()
                     .flex()
@@ -1258,6 +1287,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .text_size(px(s.text_label))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(hsla(c.text))
                             .child(label),
                     )
@@ -1273,7 +1303,7 @@ impl SettingsWindow {
             )
             .child(
                 div()
-                    .text_size(px(s.text_small))
+                    .text_size(px(11.0))
                     .text_color(hsla(c.faint))
                     .font(self.fonts.mono.clone())
                     .child(key),
@@ -1310,24 +1340,18 @@ impl SettingsWindow {
         reset: Option<impl IntoElement>,
         control: AnyElement,
     ) -> AnyElement {
-        let s = &self.theme.sizes;
         let c = &self.theme.colors;
         div()
             .flex()
             .items_center()
-            .gap(px(s.pad))
-            .py(px(s.pad_small))
+            .gap(px(16.0))
+            .py(px(12.0))
             .when(index > 0, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
             .child(text)
             .children(reset)
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(s.top_menu_who_width * 1.6))
-                    .child(control),
-            )
+            .child(div().flex_none().w(px(240.0)).child(control))
             .into_any_element()
     }
 
