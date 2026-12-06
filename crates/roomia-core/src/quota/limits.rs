@@ -77,6 +77,57 @@ fn validate_cap(cap: u8) -> Result<u8> {
 
 type Caps = [u8; 2];
 type Entry = Result<Caps, String>;
+type RoomCaps = [Option<u8>; 2];
+type RoomEntry = Result<RoomCaps, String>;
+type ParsedRoomEntry = (RoomCaps, Option<(String, DateTime<Utc>)>);
+
+fn parse_room_entry(name: &str, value: &toml::Value) -> Result<ParsedRoomEntry> {
+    ensure!(
+        crate::route::valid_agent_name(name),
+        "invalid account name {name:?}"
+    );
+    let value = value.as_table().context("account limits must be a table")?;
+    for key in value.keys() {
+        ensure!(
+            matches!(
+                key.as_str(),
+                "until" | "ask" | "weekly_ask" | "weekly_cap" | "five_hour_ask" | "five_hour_cap"
+            ),
+            "unknown key {key:?}"
+        );
+    }
+    let until = value
+        .get("until")
+        .map(|value| {
+            let text = value.as_str().context("until must be a quoted datetime")?;
+            Ok::<_, anyhow::Error>((text.to_owned(), expiration(text)?))
+        })
+        .transpose()?;
+    let cap = |key| -> Result<Option<u8>> {
+        let Some(raw) = value.get(key) else {
+            return Ok(None);
+        };
+        let number = raw
+            .as_integer()
+            .and_then(|number| u8::try_from(number).ok())
+            .and_then(|number| validate_cap(number).ok())
+            .with_context(|| format!("{key} must be an integer from 1 to 100"))?;
+        Ok(Some(number))
+    };
+    Ok(([cap("weekly_cap")?, cap("five_hour_cap")?], until))
+}
+
+/// Checks `[limits]` in a parsed `room.toml` or profile table.
+pub fn validate_room_limits(root: &toml::Table) -> Result<()> {
+    let Some(limits) = root.get("limits") else {
+        return Ok(());
+    };
+    let limits = limits.as_table().context("limits must be a table")?;
+    for (name, value) in limits {
+        parse_room_entry(name, value).with_context(|| format!("[limits.{name}]"))?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Budgets {
@@ -84,7 +135,7 @@ pub struct Budgets {
     accounts: BTreeMap<String, Entry>,
     error: Option<String>,
     room_path: PathBuf,
-    overrides: BTreeMap<String, (Entry, Option<String>)>,
+    overrides: BTreeMap<String, (RoomEntry, Option<String>)>,
     warnings: BTreeMap<String, String>,
     room_error: Option<String>,
 }
@@ -193,46 +244,10 @@ impl Budgets {
                 );
                 continue;
             }
-            let parse = || -> Result<_> {
-                ensure!(
-                    crate::route::valid_agent_name(name),
-                    "invalid account name {name:?}"
-                );
-                let value = value.as_table().context("account limits must be a table")?;
-                for key in value.keys() {
-                    ensure!(
-                        matches!(
-                            key.as_str(),
-                            "until"
-                                | "ask"
-                                | "weekly_ask"
-                                | "weekly_cap"
-                                | "five_hour_ask"
-                                | "five_hour_cap"
-                        ),
-                        "unknown key {key:?}"
-                    );
-                }
-                let until = value
-                    .get("until")
-                    .map(|value| {
-                        let text = value.as_str().context("until must be a quoted datetime")?;
-                        Ok::<_, anyhow::Error>((text.to_owned(), expiration(text)?))
-                    })
-                    .transpose()?;
-                let cap = |key| {
-                    value
-                        .get(key)
-                        .and_then(toml::Value::as_integer)
-                        .and_then(|number| u8::try_from(number).ok())
-                        .and_then(|number| validate_cap(number).ok())
-                        .with_context(|| format!("{key} must be an integer from 1 to 100"))
-                };
-                Ok(([cap("weekly_cap")?, cap("five_hour_cap")?], until))
-            };
-            match parse() {
+            match parse_room_entry(name, value) {
                 // An expired temporary limit is dropped silently; the user-wide limit applies.
                 Ok((_, Some((_, deadline)))) if deadline <= now => {}
+                Ok(([None, None], _)) => {}
                 Ok((levels, until)) => {
                     self.overrides
                         .insert(name.to_owned(), (Ok(levels), until.map(|(text, _)| text)));
@@ -297,16 +312,24 @@ impl Budgets {
     }
 
     pub(crate) fn limit(&self, account: &str, period: Period) -> Option<Limit> {
-        let (levels, path, until) = if let Some((levels, until)) = self.overrides.get(account) {
-            (levels.as_ref().ok()?, &self.room_path, until.clone())
-        } else {
-            (self.accounts.get(account)?.as_ref().ok()?, &self.path, None)
-        };
+        if let Some((levels, until)) = self.overrides.get(account) {
+            let levels = levels.as_ref().ok()?;
+            if let Some(cap) = levels[period as usize] {
+                return Some(Limit {
+                    cap,
+                    key: format!("{account} {}", period.key()),
+                    path: self.room_path.clone(),
+                    until: until.clone(),
+                    routing_cap: None,
+                });
+            }
+        }
+        let levels = self.accounts.get(account)?.as_ref().ok()?;
         Some(Limit {
             cap: levels[period as usize],
             key: format!("{account} {}", period.key()),
-            path: path.clone(),
-            until,
+            path: self.path.clone(),
+            until: None,
             routing_cap: None,
         })
     }
@@ -656,6 +679,52 @@ mod tests {
         quota.windows[0].used = Reading::Estimate(10.0);
         let error = quota.check_limits().unwrap_err().to_string();
         assert!(error.contains("~10%") && error.contains("agy.limits.weekly"));
+        Ok(())
+    }
+
+    #[test]
+    fn room_limits_from_profile_override_per_window_only_when_trusted() -> Result<()> {
+        let mut budgets = Budgets {
+            path: PathBuf::from("budgets"),
+            room_path: PathBuf::from("room.toml"),
+            ..Budgets::default()
+        };
+        budgets.parse_general(Path::new("budgets"), "claude 80 60\n");
+        let table: toml::Table = toml::from_str(
+            "[limits.claude]\nweekly_cap = 50\n[limits.codex]\nfive_hour_cap = 40\n",
+        )?;
+        validate_room_limits(&table)?;
+
+        // Untrusted room ignores [limits] and warns.
+        let mut untrusted = budgets.clone();
+        untrusted.parse_room(Path::new("room.toml"), &table, Utc::now(), false);
+        assert!(untrusted.warning("claude").is_some());
+        assert_eq!(untrusted.limit("claude", Period::Weekly).unwrap().cap, 80);
+        assert_eq!(untrusted.limit("claude", Period::FiveHour).unwrap().cap, 60);
+        assert!(untrusted.limit("codex", Period::FiveHour).is_none());
+
+        // Trusted room overrides only the windows set in [limits.ACCT], keeping general for others.
+        budgets.parse_room(Path::new("room.toml"), &table, Utc::now(), true);
+        assert!(budgets.warning("claude").is_none());
+        let weekly = budgets.limit("claude", Period::Weekly).unwrap();
+        assert_eq!(weekly.cap, 50);
+        assert!(weekly.is_room_override());
+        let five_hour = budgets.limit("claude", Period::FiveHour).unwrap();
+        assert_eq!(five_hour.cap, 60);
+        assert!(!five_hour.is_room_override());
+        assert_eq!(budgets.limit("codex", Period::FiveHour).unwrap().cap, 40);
+        assert!(budgets.limit("codex", Period::Weekly).is_none());
+
+        for bad in [
+            "limits = 1\n",
+            "[limits.claude]\nweekly_cap = 0\n",
+            "[limits.claude]\nfive_hour_cap = 101\n",
+            "[limits.claude]\nunknown = 1\n",
+            "[limits.claude]\nuntil = \"soon\"\n",
+        ] {
+            let table: toml::Table = toml::from_str(bad)?;
+            assert!(validate_room_limits(&table).is_err(), "{bad}");
+        }
         Ok(())
     }
 

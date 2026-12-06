@@ -480,7 +480,12 @@ impl RoomPolicy {
         policy.progress_chars = field(&mut mcp, "progress_chars")?.unwrap_or(policy.progress_chars);
         known_fields(&mcp, "mcp")?;
         if let Some(toml::Value::Table(mut workspace)) = root.remove("workspace") {
-            let _: Option<PathBuf> = field(&mut workspace, "path")?;
+            if let Some(path) = field::<PathBuf>(&mut workspace, "path")? {
+                ensure!(
+                    !path.as_os_str().is_empty(),
+                    "workspace.path must not be empty"
+                );
+            }
             policy.default_junior =
                 field(&mut workspace, "default_junior")?.unwrap_or(policy.default_junior);
             policy.default_senior =

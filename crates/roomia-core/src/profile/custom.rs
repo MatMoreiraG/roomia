@@ -2,16 +2,21 @@
 //!
 //! A room made from a profile keeps the rendered settings in room.toml and routing.toml, which
 //! stay the files every reader uses. [`compare`] renders the profile again and compares setting
-//! by setting, leaving out what belongs to the room (`[profile]`, `[tests]`, `[limits]`, the
-//! workspace path, `[posture] leader`, an agent's `config_dir` and `limits`). A difference in a
+//! by setting, leaving out only `profile` (the room's link to its profile). `workspace.path`
+//! (and the legacy top-level `workspace`) are compared by their resolved paths so an older room
+//! whose absolute path matches the project directory shows no `(custom)`. A difference in a
 //! setting the profile marks 'leader may change' keeps the room on its profile; any other makes
 //! it 'profile X (custom)'. [`record`] keeps those differences, and only those, in the room's
 //! [`FILE`], which names the profile it differs from; it is removed once the room matches again.
 //! [`reset`] is the way back: it puts the profile's values into the room files, keeping their
-//! comments and every room-owned setting, logs each setting it restored and removes [`FILE`].
-//! The profile file is never rewritten.
+//! comments and the profile link, logs each setting it restored and removes [`FILE`]. The profile
+//! file is never rewritten.
 
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -106,20 +111,9 @@ impl Difference {
     }
 }
 
-/// Settings the comparison leaves out: they belong to the room, not to a profile.
+/// Settings the comparison leaves out: only the profile link itself (`profile` or `[profile]`).
 fn owned_by_room(path: &[String]) -> bool {
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
-    matches!(
-        path.as_slice(),
-        ["profile", ..]
-            | ["tests", ..]
-            | ["limits", ..]
-            | ["workspace"]
-            | ["workspace", "path"]
-            | ["posture", "leader"]
-            | ["routing", _, "config_dir"]
-            | ["routing", _, "limits", ..]
-    )
+    matches!(path.first().map(String::as_str), Some("profile"))
 }
 
 fn flatten(
@@ -139,6 +133,10 @@ fn flatten(
     }
 }
 
+fn workspace_key() -> Vec<String> {
+    vec!["workspace".to_owned(), "path".to_owned()]
+}
+
 /// Every profile setting a room.toml and routing.toml hold, by path.
 fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Value>> {
     let mut out = BTreeMap::new();
@@ -147,6 +145,10 @@ fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Val
         &mut Vec::new(),
         &mut out,
     );
+    // Legacy top-level `workspace = "/path"` is the same setting as `[workspace] path = "/path"`.
+    if let Some(legacy) = out.remove(&vec!["workspace".to_owned()]) {
+        out.entry(workspace_key()).or_insert(legacy);
+    }
     flatten(
         &toml::from_str(routing).context("reading routing.toml")?,
         &mut vec!["routing".to_owned()],
@@ -154,6 +156,14 @@ fn settings(room: &str, routing: &str) -> Result<BTreeMap<Vec<String>, toml::Val
     );
     out.retain(|path, _| !owned_by_room(path));
     Ok(out)
+}
+
+fn resolved_workspace(room: &Path, value: Option<&str>, fallback: &Path) -> PathBuf {
+    let path = match value {
+        Some(raw) => crate::room::resolve_workspace(room, Path::new(raw)),
+        None => fallback.to_path_buf(),
+    };
+    fs::canonicalize(&path).unwrap_or(path)
 }
 
 /// Compares the room files at `room` with `profile`. `account` looks up the accounts the profile
@@ -165,7 +175,7 @@ pub fn compare(
 ) -> Result<Difference> {
     let rendered = profile.render(room, account)?;
     let mut expected = settings(&rendered.room, &rendered.routing)?;
-    let actual = settings(
+    let mut actual = settings(
         &read_file(room, RoomFile::Room)?,
         &read_file(room, RoomFile::Routing)?,
     )?;
@@ -181,6 +191,34 @@ pub fn compare(
             difference.custom.push(setting);
         }
     };
+
+    // Compare `workspace.path` by resolved path so an absolute path equal to the project matches
+    // the profile's default `"."`.
+    let ws_key = workspace_key();
+    let expected_ws = expected.remove(&ws_key);
+    let actual_ws = actual.remove(&ws_key);
+    if expected_ws.is_some() || actual_ws.is_some() {
+        let room_canon = fs::canonicalize(room).unwrap_or_else(|_| room.to_path_buf());
+        let base = crate::room::workspace_base(&room_canon);
+        let expected_str = expected_ws.as_ref().and_then(toml::Value::as_str);
+        let actual_str = actual_ws.as_ref().and_then(toml::Value::as_str);
+        let same = if (expected_ws.is_none() || expected_str.is_some())
+            && (actual_ws.is_none() || actual_str.is_some())
+        {
+            resolved_workspace(&room_canon, expected_str, &base)
+                == resolved_workspace(&room_canon, actual_str, &room_canon)
+        } else {
+            expected_ws == actual_ws
+        };
+        if !same {
+            add(Setting {
+                path: ws_key,
+                profile: Some(expected_ws.unwrap_or_else(|| toml::Value::String(".".into()))),
+                room: actual_ws,
+            });
+        }
+    }
+
     for (path, value) in actual {
         let profile = expected.remove(&path);
         if profile.as_ref() != Some(&value) {
@@ -249,6 +287,14 @@ pub fn reset(
                 (RoomFile::Routing, true) => &setting.path[1..],
                 _ => continue,
             };
+            if file == RoomFile::Room
+                && keys == ["workspace", "path"]
+                && document
+                    .get("workspace")
+                    .is_some_and(|item| !item.is_table_like())
+            {
+                document.remove("workspace");
+            }
             match &setting.profile {
                 Some(value) => set_item(&mut document, keys, edit_item(value)?)?,
                 None => remove_item(&mut document, keys),
@@ -332,23 +378,83 @@ mod tests {
     }
 
     #[test]
-    fn room_owned_settings_do_not_make_a_room_custom() -> Result<()> {
+    fn tests_limits_posture_and_workspace_elsewhere_make_a_room_custom() -> Result<()> {
         let (dir, profile) = room(PROFILE)?;
         let path = dir.path().join("room.toml");
         let text = fs::read_to_string(&path)?;
         fs::write(
             &path,
             format!(
-                "{text}\n[tests]\ncommand = \"cargo test\"\n[limits.claude]\nweekly_cap = 50\n"
+                "{text}\n[tests]\ncommand = \"cargo test\"\n[limits.claude]\nweekly_cap = 50\n\
+                 [posture]\nleader = \"claude2\"\n"
             ),
         )?;
         edit(
             &path,
             "\n[room]\nchairs",
-            "\n[workspace]\npath = \"/x\"\n[room]\nchairs",
+            "\n[workspace]\npath = \"/elsewhere\"\n[room]\nchairs",
         )?;
         let difference = compare(dir.path(), &profile, no_accounts)?;
+        assert!(difference.is_custom(), "{difference:?}");
+        let names: Vec<String> = difference.custom.iter().map(Setting::name).collect();
+        assert_eq!(
+            names,
+            [
+                "limits.claude.weekly_cap",
+                "posture.leader",
+                "tests.command",
+                "workspace.path",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn old_room_with_absolute_workspace_equal_to_project_is_not_custom() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let project = dir.path().join("project");
+        let other = dir.path().join("other");
+        let room_dir = project.join(".roomia");
+        fs::create_dir_all(&room_dir)?;
+        fs::create_dir_all(&other)?;
+        let profile = Profile::load(crate::profile::STANDARD)?;
+        let rendered = profile.render(&room_dir, no_accounts)?;
+        let project_abs = project.canonicalize()?;
+
+        // Legacy top-level `workspace = "/abs/project"`.
+        fs::write(
+            room_dir.join("room.toml"),
+            format!("workspace = {:?}\n{}", project_abs, rendered.room),
+        )?;
+        fs::write(room_dir.join("routing.toml"), &rendered.routing)?;
+        let difference = compare(&room_dir, &profile, no_accounts)?;
         assert!(!difference.is_custom(), "{difference:?}");
+        assert_eq!(difference.label(), "profile standard");
+
+        // Legacy `[workspace] path = "/abs/project"`.
+        fs::write(
+            room_dir.join("room.toml"),
+            format!("{}\n[workspace]\npath = {:?}\n", rendered.room, project_abs),
+        )?;
+        let difference = compare(&room_dir, &profile, no_accounts)?;
+        assert!(!difference.is_custom(), "{difference:?}");
+
+        // Legacy top-level `workspace` pointing elsewhere shows `(custom)` and resets to `"."`.
+        fs::write(
+            room_dir.join("room.toml"),
+            format!("workspace = {:?}\n{}", other.canonicalize()?, rendered.room),
+        )?;
+        let difference = compare(&room_dir, &profile, no_accounts)?;
+        assert!(difference.is_custom());
+        assert_eq!(difference.custom.len(), 1);
+        assert_eq!(difference.custom[0].name(), "workspace.path");
+        assert_eq!(
+            difference.custom[0].profile,
+            Some(toml::Value::String(".".into()))
+        );
+        reset(&room_dir, &profile, no_accounts, "user")?;
+        let after = compare(&room_dir, &profile, no_accounts)?;
+        assert!(!after.is_custom(), "{after:?}");
         Ok(())
     }
 
