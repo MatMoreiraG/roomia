@@ -1738,7 +1738,7 @@ fn run(
                     .iter()
                     .map(|window| {
                         let mut display = quota.display(window, now);
-                        if quota.limits.for_window(window).is_none() {
+                        if quota.limit_for(window).is_none() {
                             display = format!("{} {display}", window.name);
                         }
                         if let Some(age) = window.short_age(now) {

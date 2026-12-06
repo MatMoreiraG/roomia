@@ -5433,6 +5433,82 @@ printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
 }
 
 #[test]
+fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    let agy = home.join("agy");
+    let claude_reset = (Utc::now() + Duration::hours(5)).to_rfc3339();
+    let gemini_reset = (Utc::now() + Duration::hours(4) + Duration::minutes(58)).to_rfc3339();
+    let payload = json!({
+        "quotas": {
+            "claude-opus-5-5-high": {"quota_remaining": "100%", "quota_resets": claude_reset},
+            "claude-sonnet-5-5-medium": {"quota_remaining": "92%", "quota_resets": claude_reset},
+            "gemini-4-carbon-high": {"quota_remaining": "99%", "quota_resets": gemini_reset},
+            "gemini-4-neon-xhigh": {"quota_remaining": "99%", "quota_resets": gemini_reset},
+            "gemini-pro-orchestrator": {"quota_remaining": "99%", "quota_resets": gemini_reset}
+        }
+    });
+    fs::write(home.join("agy-payload"), format!("{payload}\n"))?;
+    fs::write(
+        &agy,
+        r#"#!/bin/sh
+printf 'probe\n' >> "$HOME/agy-probes"
+IFS= read -r payload < "$HOME/agy-payload" || exit 13
+printf '%s\n' "$payload"
+"#,
+    )?;
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
+
+    let output = cli(&room, home).args(["quota", "agy"]).output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("5 h Claude 90% (read "), "{stdout}");
+    assert!(stdout.contains("5 h Gemini 97% (read "), "{stdout}");
+
+    // Within 1 h, a normal quota query uses the cache; --refresh --force forces a second probe.
+    let output = cli(&room, home).args(["quota", "agy"]).output()?;
+    assert!(output.status.success());
+    assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
+
+    let output = cli(&room, home)
+        .args(["quota", "agy", "--refresh", "--force"])
+        .output()?;
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(home.join("agy-probes"))?,
+        "probe\nprobe\n"
+    );
+
+    fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
+    fs::set_permissions(home.join("codex"), fs::Permissions::from_mode(0o700))?;
+
+    // With weekly cap = 5 on agy, Claude (10% used) is refused while Gemini (3% used) is eligible.
+    fs::write(
+        room.path().join("routing.toml"),
+        "[agy]\nweight = 10\nmodel = 'gemini-4-carbon-high'\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
+    )?;
+    let output = cli(&room, home)
+        .args(["route", "--tier", "senior", "review this"])
+        .output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.starts_with("agy:"), "{stdout}");
+
+    fs::write(
+        room.path().join("routing.toml"),
+        "[agy]\nweight = 10\nmodel = 'claude-opus-5-5-high'\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
+    )?;
+    let output = cli(&room, home)
+        .args(["route", "--tier", "senior", "review this"])
+        .output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.starts_with("codex:"), "{stdout}");
+    Ok(())
+}
+
+#[test]
 fn quota_lists_unlinked_accounts_and_shows_both_levels() -> Result<()> {
     let temp = fixture_dir()?;
     let home = temp.path();

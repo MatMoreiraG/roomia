@@ -60,7 +60,7 @@ fn quota_state(quota: &Quota) -> String {
         .windows
         .iter()
         .map(|window| {
-            if let Some(limit) = quota.limits.for_window(window) {
+            if let Some(limit) = quota.limit_for(window) {
                 limit.display(window)
             } else {
                 format!("{} {}", window.name, quota.display(window, Utc::now()))

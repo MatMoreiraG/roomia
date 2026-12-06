@@ -264,9 +264,7 @@ impl QuotaRow {
                 quota
                     .windows
                     .iter()
-                    .map(|window| {
-                        QuotaWindow::from_window(window, quota.limits.for_window(window), now)
-                    })
+                    .map(|window| QuotaWindow::from_window(window, quota.limit_for(window), now))
                     .collect(),
             )
         };

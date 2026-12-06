@@ -43,20 +43,24 @@ pub fn standalone(room: &Path, no_color: bool) -> Result<()> {
                 .windows
                 .iter()
                 .filter_map(|window| {
-                    if quota.limits.for_window(window).is_some() {
+                    if quota.limit_for(window).is_some() {
                         Some(quota.display(window, now))
                     } else if window.used == Reading::Unknown {
                         None
-                    } else {
-                        let label = if leader.adapter().name() == "agy"
-                            && window.used != Reading::Limited
-                        {
-                            "Weekly remaining"
+                    } else if leader.adapter().name() == "agy" && window.used != Reading::Limited {
+                        let label = if window.name == "Weekly" {
+                            "Weekly remaining".to_owned()
                         } else {
-                            &window.name
+                            format!("{} remaining", window.name)
                         };
                         Some(format!(
                             "{label} {}",
+                            window.label(leader.adapter().name(), now)
+                        ))
+                    } else {
+                        Some(format!(
+                            "{} {}",
+                            window.name,
                             window.label(leader.adapter().name(), now)
                         ))
                     }
