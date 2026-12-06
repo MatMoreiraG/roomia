@@ -313,12 +313,15 @@ impl Job {
         self.chair.is_some() && self.status.seated()
     }
 
-    fn unread_since(&self, since: DateTime<Utc>) -> bool {
-        self.background != Some(false)
-            && !self.status.pending()
-            && self.finished.is_some_and(|time| time >= since)
-            && self.seen_at.is_none()
-            && self.dismissed.is_none()
+    fn unread_at(&self, now: DateTime<Utc>) -> bool {
+        is_unread(
+            self.background,
+            self.status,
+            self.finished,
+            self.seen_at,
+            self.dismissed,
+            now,
+        )
     }
 
     fn registry_event(&self) -> registry::Event<'_> {
@@ -434,6 +437,25 @@ pub struct JobSummary {
     pub(crate) merge_started: Option<DateTime<Utc>>,
 }
 
+/// The one rule for an unread result, shared by [`Job`] and [`JobSummary`]: a finished
+/// background job nobody has seen or dismissed, finished within the last day. Older results no
+/// longer count, so the status line, the room view and the `max_unread` gate agree.
+fn is_unread(
+    background: Option<bool>,
+    status: Status,
+    finished: Option<DateTime<Utc>>,
+    seen_at: Option<DateTime<Utc>>,
+    dismissed: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    let since = now - chrono::TimeDelta::days(1);
+    background != Some(false)
+        && !status.pending()
+        && finished.is_some_and(|time| time >= since)
+        && seen_at.is_none()
+        && dismissed.is_none()
+}
+
 fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
     let mut oldest = Vec::with_capacity(OWED_IDS + 1);
     let mut count = 0;
@@ -442,7 +464,7 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
         let Some(finished) = job.finished else {
             continue;
         };
-        if !job.unread_finish() {
+        if !job.unread_at(now) {
             continue;
         }
         let failure = matches!(
@@ -475,11 +497,18 @@ fn owed_line(jobs: &[JobSummary], now: DateTime<Utc>) -> Option<String> {
 
 impl JobSummary {
     pub fn unread_finish(&self) -> bool {
-        self.background != Some(false)
-            && self.seen_at.is_none()
-            && self.dismissed.is_none()
-            && self.finished.is_some()
-            && !self.status.pending()
+        self.unread_at(Utc::now())
+    }
+
+    fn unread_at(&self, now: DateTime<Utc>) -> bool {
+        is_unread(
+            self.background,
+            self.status,
+            self.finished,
+            self.seen_at,
+            self.dismissed,
+            now,
+        )
     }
 
     pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
@@ -619,6 +648,18 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
                 }
                 job.finished = Some(now);
                 job.status = Status::Failed;
+            } else if job.status == Status::Merging
+                && job
+                    .pid
+                    .is_some_and(|pid| !runner_alive(&room.join("jobs"), &job.id, pid, job.birth))
+            {
+                // Same rule as `project`: the merging process died.
+                let now = Utc::now();
+                if let Some(merging) = job.merge_started.take() {
+                    job.started += (now - merging).max(chrono::Duration::zero());
+                }
+                job.finished = Some(now);
+                job.status = Status::Blocked;
             }
             Some(job)
         })
@@ -1173,12 +1214,12 @@ impl Jobs {
         if first_record {
             self.save(job)?;
         }
-        let landed = job.merge.as_ref().filter(|merge| {
-            matches!(
-                merge["state"].as_str(),
-                Some("accepted" | "accepted_unverified")
-            )
-        });
+        // Same rule as everywhere else: `MergeState::landed`, not a list of state names.
+        let landed = if job.merge_landed() {
+            job.merge.as_ref()
+        } else {
+            None
+        };
         let merge_commit = landed.and_then(|merge| merge["to"].as_str());
         let changes = landed
             .and_then(|merge| Some((merge["from"].as_str()?, merge["to"].as_str()?)))
@@ -2580,7 +2621,7 @@ impl Jobs {
             } else {
                 None
             },
-            unread: job.unread_since(options.now - chrono::TimeDelta::days(1)),
+            unread: job.unread_at(options.now),
             quota_attempts: job
                 .quota_attempts
                 .iter()
@@ -2712,8 +2753,7 @@ impl Jobs {
     }
 
     fn unread_jobs(jobs: &[Job], now: DateTime<Utc>) -> Vec<&Job> {
-        let since = now - chrono::TimeDelta::days(1);
-        let mut unread: Vec<_> = jobs.iter().filter(|job| job.unread_since(since)).collect();
+        let mut unread: Vec<_> = jobs.iter().filter(|job| job.unread_at(now)).collect();
         unread.sort_unstable_by_key(|job| (std::cmp::Reverse(job.finished), &job.id));
         unread
     }
@@ -3230,7 +3270,13 @@ impl Jobs {
                 && job.status == Status::Failed
                 && job.error.as_deref() == Some(CANCELLED_ERROR)
                 && job.merge_started.is_some();
-            if (outcome.recovered && job.status == Status::Merging) || cancelled_after_landing {
+            // A status refresh may already have blocked the job when its merging process died;
+            // the queue recovery that finishes the entry later still decides the outcome.
+            let interrupted = job.status == Status::Blocked
+                && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
+            if (outcome.recovered && (job.status == Status::Merging || interrupted))
+                || cancelled_after_landing
+            {
                 self.complete_merge(&mut job, landed, outcome.reason);
                 finished_here = true;
             }
@@ -3369,11 +3415,31 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         }
         changed = true;
     }
+    // The process that merges (the runner, or `roomia merge retry`, which takes over `pid`) died.
+    // Without this the job stays `merging` until another merge happens to recover its queue
+    // entry, and `wait`, plan dispatch and `merge retry` all stall on it.
+    if job.status == Status::Merging && !runner_alive(jobs_dir, &job.id, job.pid, job.birth) {
+        job.status = Status::Blocked;
+        job.error = Some(MERGE_INTERRUPTED_ERROR.into());
+        finish_merge_timing_at(job, now);
+        job.plan = None;
+        job.stale = true;
+        changed = true;
+    }
     changed
 }
 
+/// The error of a merge whose process died; `roomia merge retry` can reopen it, and a queue
+/// recovery that finishes it later still records the outcome.
+pub(crate) const MERGE_INTERRUPTED_ERROR: &str =
+    "merge interrupted: the process merging this job exited; run `roomia merge retry` to land it";
+
 fn finish_merge_timing(job: &mut Job) {
-    job.mark_finished(Utc::now());
+    finish_merge_timing_at(job, Utc::now());
+}
+
+fn finish_merge_timing_at(job: &mut Job, now: DateTime<Utc>) {
+    job.mark_finished(now);
     if let (Some(merging), Some(finished)) = (job.merge_started.take(), job.finished) {
         // Time in the merge queue is neither runtime nor an estimate sample.
         let waited = (finished - merging).max(chrono::Duration::zero());
@@ -3936,7 +4002,8 @@ mod tests {
             (Status::Failed, true, false, Status::Failed, false),
             (Status::Handoff, false, true, Status::Done, true),
             (Status::Handoff, false, false, Status::Handoff, false),
-            (Status::Merging, false, false, Status::Merging, false),
+            // A merge whose process died is blocked, not left merging until another merge comes.
+            (Status::Merging, false, false, Status::Blocked, true),
         ] {
             let temp = tempfile::tempdir()?;
             let jobs = Jobs(temp.path().join("jobs"));
@@ -5406,5 +5473,114 @@ mod tests {
             "timeout"
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_merge_whose_process_died_is_blocked_and_a_later_recovery_still_lands_it() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs(temp.path().join("jobs"));
+        fs::create_dir(&jobs.0)?;
+        let config = Config::default();
+        let now = Utc::now();
+
+        let mut live = Job::running("live1".into(), "claude", &config, "task", process::id());
+        live.status = Status::Merging;
+        live.merge_started = Some(now);
+        jobs.save(&live)?;
+
+        let mut dead = Job::running("dead1".into(), "claude", &config, "task", u32::MAX);
+        dead.status = Status::Merging;
+        dead.background = Some(true);
+        dead.started = now - chrono::TimeDelta::minutes(5);
+        dead.merge_started = Some(now - chrono::TimeDelta::minutes(2));
+        jobs.save(&dead)?;
+
+        let summaries = statusline_jobs(temp.path());
+        let status = |id: &str| summaries.iter().find(|job| job.id == id).map(|job| job.status);
+        assert_eq!(status("live1"), Some(Status::Merging));
+        assert_eq!(status("dead1"), Some(Status::Blocked));
+
+        jobs.reconcile()?;
+        assert_eq!(jobs.read("live1")?.status, Status::Merging);
+        let blocked = jobs.read("dead1")?;
+        assert_eq!(blocked.status, Status::Blocked);
+        assert_eq!(blocked.error.as_deref(), Some(MERGE_INTERRUPTED_ERROR));
+        assert!(blocked.finished.is_some());
+        assert!(blocked.merge_started.is_none());
+        // Time in the merge queue is not runtime.
+        assert!(blocked.started >= now - chrono::TimeDelta::minutes(3));
+
+        // Another queue process recovers the dead entry and lands it.
+        jobs.record_merge("dead1", json!({"state": "accepted", "recovered": true}))?;
+        let landed = jobs.read("dead1")?;
+        assert_eq!(landed.status, Status::Done);
+        assert_eq!(landed.error, None);
+        assert!(landed.merge_landed());
+
+        // A recovered outcome does not reopen a job blocked for another reason.
+        let mut other = Job::running("other1".into(), "claude", &config, "task", u32::MAX);
+        other.status = Status::Blocked;
+        other.error = Some("merge blocked".into());
+        other.finished = Some(now);
+        jobs.save(&other)?;
+        jobs.record_merge("other1", json!({"state": "accepted", "recovered": true}))?;
+        assert_eq!(jobs.read("other1")?.status, Status::Blocked);
+        Ok(())
+    }
+
+    #[test]
+    fn every_unread_count_drops_results_older_than_a_day() -> Result<()> {
+        let config = Config::default();
+        let now = Utc::now();
+        let finished = |id: &str, ago: chrono::TimeDelta| {
+            let mut job = Job::running(id.into(), "claude", &config, "task", u32::MAX);
+            job.status = Status::Done;
+            job.background = Some(true);
+            job.started = now - ago - chrono::TimeDelta::minutes(1);
+            job.finished = Some(now - ago);
+            job
+        };
+        let old = finished("old01", chrono::TimeDelta::days(2));
+        let fresh = finished("new01", chrono::TimeDelta::hours(1));
+        assert!(!old.unread_at(now));
+        assert!(fresh.unread_at(now));
+
+        let summaries = [&old, &fresh]
+            .into_iter()
+            .map(|job| -> Result<JobSummary> {
+                Ok(serde_json::from_value(serde_json::to_value(job)?)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert!(!summaries[0].unread_finish());
+        assert!(summaries[1].unread_finish());
+        let line = owed_line(&summaries, now).context("missing owed line")?;
+        assert!(line.starts_with("1 unread (new01)"), "{line}");
+
+        let records = [old, fresh];
+        let unread = Jobs::unread_jobs(&records, now);
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].id, "new01");
+        Ok(())
+    }
+
+    #[test]
+    fn a_landed_merge_follows_merge_state_landed() {
+        let mut job = Job::running("merge1".into(), "claude", &Config::default(), "", u32::MAX);
+        for state in [
+            MergeState::Accepted,
+            MergeState::AcceptedUnverified,
+            MergeState::Conflict,
+            MergeState::TestsFailed,
+            MergeState::Parked,
+            MergeState::Cancelled,
+            MergeState::NotImplemented,
+            MergeState::Blocked,
+        ] {
+            job.merge = Some(json!({"state": state.as_str(), "from": "a", "to": "b"}));
+            assert_eq!(job.merge_landed(), state.landed(), "{}", state.as_str());
+        }
+        job.merge = None;
+        assert!(!job.merge_landed());
     }
 }

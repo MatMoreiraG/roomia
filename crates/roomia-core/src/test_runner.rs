@@ -123,8 +123,9 @@ impl TestOutcome {
 ///
 /// `folders` are explicit `[tests.folders]` entries and win over `detected` for the same folder.
 /// Only folders that contain a changed path are selected; the longest matching prefix wins for
-/// each changed path. `always` folders are added even when untouched. When no folder matches, the
-/// root `command` is used. When no command exists anywhere, the result is empty.
+/// each changed path. `always` folders are added even when untouched. The root `command` is added
+/// when any changed path matches no folder (or nothing was selected at all), so no change lands
+/// untested. When no command exists anywhere, the result is empty.
 pub fn plan(
     command: &str,
     always: &[PathBuf],
@@ -150,6 +151,8 @@ pub fn plan(
     };
 
     let mut out: Vec<TestCmd> = Vec::new();
+    // A changed path outside every folder is covered only by the root command.
+    let mut uncovered = false;
     for changed in changed {
         let changed = normalize(changed);
         let mut best: Option<(&PathBuf, &String)> = None;
@@ -163,8 +166,9 @@ pub fn plan(
                 best = Some((folder, command));
             }
         }
-        if let Some((folder, command)) = best {
-            push_unique(&mut out, folder.clone(), command.clone());
+        match best {
+            Some((folder, command)) => push_unique(&mut out, folder.clone(), command.clone()),
+            None => uncovered = true,
         }
     }
 
@@ -180,13 +184,10 @@ pub fn plan(
         }
     }
 
-    if out.is_empty()
+    if (out.is_empty() || uncovered)
         && let Some(command) = root_command.filter(|command| !command.trim().is_empty())
     {
-        out.push(TestCmd {
-            folder: PathBuf::new(),
-            command,
-        });
+        push_unique(&mut out, PathBuf::new(), command);
     }
     out
 }
@@ -381,11 +382,15 @@ pub(crate) fn run_cancellable(
         .take_while(|_| !cancelled())
         .map(|cmd| run_one(checkout, cmd, opts, sandbox, &cancelled))
         .collect();
+    // A cancel that skipped commands must not read as a pass for the ones that never ran.
+    let skipped = commands.len() < cmds.len();
 
     let state = if commands.iter().any(|cmd| cmd.state == TestState::TimedOut) {
         TestState::TimedOut
     } else if commands.iter().any(|cmd| cmd.state == TestState::Failed) {
         TestState::Failed
+    } else if skipped {
+        TestState::Unverified
     } else if commands
         .iter()
         .any(|cmd| cmd.state == TestState::PassedOnRetry)
@@ -412,11 +417,19 @@ pub(crate) fn run_cancellable(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let reason = (state == TestState::Unverified).then(|| {
+        format!(
+            "cancelled after {} of {} test commands",
+            commands.len(),
+            cmds.len()
+        )
+    });
+
     TestOutcome {
         state,
         counts,
         excerpt,
-        reason: None,
+        reason,
         commands,
     }
 }
@@ -516,9 +529,7 @@ fn execute(
                 }
                 lines.push_back(text.clone());
             }
-            if failures.is_some() || text.trim_start().starts_with("failures:") {
-                failures.get_or_insert_with(String::new).push_str(&text);
-            }
+            collect_failures(&mut failures, &text);
             Ok(())
         },
         || {
@@ -568,6 +579,21 @@ fn execute(
         timed_out,
         tail,
         failures,
+    }
+}
+
+/// Bytes of cargo's `failures:` block kept per execution. Callers cut the excerpt much shorter;
+/// this only bounds memory when a suite prints a lot after a failure.
+const FAILURES_BYTES: usize = 64 * 1024;
+
+/// Appends `line` to the `failures:` block once it has started, up to [`FAILURES_BYTES`].
+fn collect_failures(failures: &mut Option<String>, line: &str) {
+    if failures.is_none() && !line.trim_start().starts_with("failures:") {
+        return;
+    }
+    let block = failures.get_or_insert_with(String::new);
+    if block.len() + line.len() <= FAILURES_BYTES {
+        block.push_str(line);
     }
 }
 
@@ -671,8 +697,111 @@ mod tests {
                 cmd("crates/a", "cargo test -p a"),
                 cmd("crates/a/sub", "cargo test -p sub"),
                 cmd("docs", "make docs"),
+                cmd("", "cargo test --workspace"),
             ]
         );
+    }
+
+    #[test]
+    fn plan_adds_the_root_command_for_a_path_outside_every_folder() {
+        let folders = folders(&[("crates/a", "cargo test -p a")]);
+        let changed = [PathBuf::from("crates/a/x.rs"), PathBuf::from("other/y.rs")];
+        let planned = plan("cargo test --workspace", &[], &folders, &[], &changed);
+        assert_eq!(
+            planned,
+            vec![
+                cmd("crates/a", "cargo test -p a"),
+                cmd("", "cargo test --workspace"),
+            ]
+        );
+
+        let covered = plan(
+            "cargo test --workspace",
+            &[],
+            &folders,
+            &[],
+            &[PathBuf::from("crates/a/x.rs")],
+        );
+        assert_eq!(covered, vec![cmd("crates/a", "cargo test -p a")]);
+
+        let root_always = plan(
+            "cargo test --workspace",
+            &[PathBuf::new()],
+            &folders,
+            &[],
+            &changed,
+        );
+        assert_eq!(
+            root_always,
+            vec![
+                cmd("crates/a", "cargo test -p a"),
+                cmd("", "cargo test --workspace"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cancel_before_every_command_ran_is_unverified() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = opts(Duration::from_secs(5), false, 40);
+
+        let none_ran = run_cancellable(dir.path(), &[cmd("", "true")], &options, None, || true);
+        assert_eq!(none_ran.state, TestState::Unverified);
+        assert!(none_ran.commands.is_empty());
+        assert!(!none_ran.is_passed());
+        assert!(
+            none_ran
+                .reason
+                .is_some_and(|reason| reason.contains("cancelled"))
+        );
+
+        let all_ran = run_cancellable(
+            dir.path(),
+            &[cmd("", "true"), cmd("", "true")],
+            &options,
+            None,
+            || false,
+        );
+        assert_eq!(all_ran.state, TestState::Passed);
+        assert_eq!(all_ran.reason, None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancel_between_commands_is_unverified() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stop = dir.path().join("stop");
+        let outcome = run_cancellable(
+            dir.path(),
+            &[cmd("", "touch stop"), cmd("", "true")],
+            &opts(Duration::from_secs(5), false, 40),
+            None,
+            || stop.exists(),
+        );
+        assert_eq!(outcome.commands.len(), 1);
+        // The cancel can also land while `touch` is still running, which fails that command.
+        assert!(
+            matches!(outcome.state, TestState::Unverified | TestState::Failed),
+            "state was {:?}",
+            outcome.state
+        );
+        assert!(!outcome.is_passed());
+        Ok(())
+    }
+
+    #[test]
+    fn the_failures_block_is_capped() {
+        let mut failures = None;
+        collect_failures(&mut failures, "before\n");
+        assert_eq!(failures, None);
+        collect_failures(&mut failures, "failures:\n");
+        let line = "x".repeat(1023) + "\n";
+        for _ in 0..1000 {
+            collect_failures(&mut failures, &line);
+        }
+        let block = failures.unwrap_or_default();
+        assert!(block.starts_with("failures:\n"));
+        assert!(block.len() <= FAILURES_BYTES, "kept {} bytes", block.len());
     }
 
     #[test]
