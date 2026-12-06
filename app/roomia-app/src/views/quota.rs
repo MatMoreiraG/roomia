@@ -225,6 +225,22 @@ impl RoomiaApp {
                     .into_any_element(),
                 None,
             ),
+            QuotaStatus::Availability(status) => (
+                div()
+                    .id("quota-availability")
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_color(hsla(if status.available { c.good } else { c.warn }))
+                    .tooltip(tip(
+                        status.text.clone().into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                    ))
+                    .child(status.text.clone())
+                    .into_any_element(),
+                None,
+            ),
             QuotaStatus::Windows(windows) => (
                 div()
                     .flex()

@@ -1,6 +1,7 @@
 //! The app's reads of roomia state. Each one is a plain blocking function: the views run them on
 //! background threads, never on the UI thread. They use core's read-only paths only, so they never
-//! write to a room or the registry and never start processes.
+//! write to a room or the registry. The one process they run is the local model's readiness check
+//! (`view::local_view`), which only reads the power, lid and temperature state.
 
 use std::{
     fs::File,
@@ -50,7 +51,9 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
         now,
         progress_bytes: settings.progress_bytes,
     };
-    let view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
+    let mut view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
+    // A read-only view leaves this empty; the quota card shows the local agent from it.
+    view.local = view::local_view(&room);
     let mut details = RoomDetails::from_view(&view, now, settings.near_cap_points);
     details.plan = latest_plan(&room, now);
     // Registered accounts come from the accounts file only; none of their folders is opened.

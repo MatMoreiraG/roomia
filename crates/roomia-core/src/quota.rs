@@ -22,8 +22,8 @@ pub(crate) mod limits;
 pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
 mod opencode;
 
+pub use opencode::{FreeAllowance, free_allowance, read_opencode, read_opencode_cached};
 pub(crate) use opencode::{opencode_limited, record_opencode_limit};
-pub use opencode::{read_opencode, read_opencode_cached};
 
 pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};
 pub use devin::{read_devin, refresh_devin, refresh_devin_forced};

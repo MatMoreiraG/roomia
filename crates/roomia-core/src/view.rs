@@ -21,7 +21,7 @@ use crate::{
     names::Names,
     posture::Rules,
     profile::{custom, leader},
-    quota::Quota,
+    quota::{FreeAllowance, Quota},
     room::Room,
     route::Settings,
     trust, worker,
@@ -183,6 +183,9 @@ pub struct AccountQuota {
     pub adapter: crate::instances::Agent,
     #[serde(serialize_with = "json::quota_ser")]
     pub quota: Quota,
+    /// OpenCode's free plan right now, for in-process readers; not part of the JSON output.
+    #[serde(skip)]
+    pub free_allowance: Option<FreeAllowance>,
 }
 
 impl AccountQuota {
@@ -196,6 +199,7 @@ impl AccountQuota {
                 .collect(),
             adapter: group.adapter,
             quota: group.quota,
+            free_allowance: group.free_allowance,
         }
     }
 }
@@ -225,6 +229,18 @@ pub struct LocalView {
 pub struct WorkerView {
     pub running: bool,
     pub queued: usize,
+}
+
+impl From<LocalStatus> for LocalView {
+    fn from(status: LocalStatus) -> Self {
+        Self {
+            ready: status.ready,
+            reason: status.reason,
+            busy: status.busy.is_busy(),
+            slots_processing: status.busy.slots_processing,
+            server_online: status.server_online,
+        }
+    }
 }
 
 impl RoomView {
@@ -335,13 +351,7 @@ impl RoomView {
             leader,
             leader_issue,
             account_issues,
-            local: local.map(|status| LocalView {
-                ready: status.ready,
-                reason: status.reason,
-                busy: status.busy.is_busy(),
-                slots_processing: status.busy.slots_processing,
-                server_online: status.server_online,
-            }),
+            local: local.map(LocalView::from),
             worker: worker.map(|status| WorkerView {
                 running: status.running,
                 queued: status.queued,
@@ -445,13 +455,27 @@ pub fn runtime(
     agents: &[Instance],
     mode: Mode,
 ) -> (Option<LocalStatus>, Option<worker::Status>) {
-    let local = (mode == Mode::Refresh
-        && agents
-            .iter()
-            .any(|agent| agent.adapter() == Agent::Local && agent.installed(room)))
-    .then(|| Local::default().status(room).ok())
-    .flatten();
+    let local = (mode == Mode::Refresh)
+        .then(|| local_status(room, agents))
+        .flatten();
     (local, worker::status(room).ok())
+}
+
+fn local_status(room: &Room, agents: &[Instance]) -> Option<LocalStatus> {
+    agents
+        .iter()
+        .any(|agent| agent.adapter() == Agent::Local && agent.installed(room))
+        .then(|| Local::default().status(room).ok())
+        .flatten()
+}
+
+/// The local model's readiness on its own, for a read-only reader that wants it anyway. It asks
+/// the local helper (`ok`, `status`) and the server's `/slots`, so call it off the UI thread.
+/// `None` when the room has no installed local agent.
+pub fn local_view(room: &Room) -> Option<LocalView> {
+    let settings = Settings::load(room.path()).ok()?;
+    let agents = instances::all_or_skip(room, &settings, &mut Vec::new());
+    local_status(room, &agents).map(LocalView::from)
 }
 
 #[cfg(test)]
