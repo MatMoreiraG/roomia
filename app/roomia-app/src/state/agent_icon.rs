@@ -1,6 +1,9 @@
 //! Agent identities and the status colour used by chair icons.
 
-use super::{jobs, room::JobState};
+use super::{
+    jobs,
+    room::{JobState, program_of},
+};
 use crate::theme::{Color, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,18 +17,62 @@ pub enum AgentIcon {
     Devin,
     Local,
     Generic,
+    /// Claude's own starburst (the AI's logo, not the Claude Code tool).
+    ClaudeAi,
+    /// Gemini's own four-point sparkle (the AI's logo, not the Antigravity tool).
+    GeminiAi,
 }
 
-pub fn agent_icon(program: &str) -> AgentIcon {
-    match program.to_ascii_lowercase().as_str() {
-        "claude" => AgentIcon::Claude,
-        "codex" => AgentIcon::Codex,
-        "agy" => AgentIcon::Agy,
-        "opencode" => AgentIcon::OpenCode,
-        "copilot" => AgentIcon::Copilot,
-        "cursor" => AgentIcon::Cursor,
-        "devin" => AgentIcon::Devin,
-        "local" => AgentIcon::Local,
+/// Which logo an agent shows: the CLI/tool's or the AI's own. The Appearance setting
+/// `icons.AGENT = "cli" | "ai"` maps to this through [`IconStyle::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconStyle {
+    Cli,
+    Ai,
+}
+
+// Read by the Appearance settings tab, which is not built yet.
+#[allow(dead_code)]
+impl IconStyle {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "cli" => Some(Self::Cli),
+            "ai" => Some(Self::Ai),
+            _ => None,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Ai => "ai",
+        }
+    }
+}
+
+/// The style an agent shows without a setting: the AI's own logo for Claude, Codex and Gemini,
+/// the tool's logo for the others.
+pub fn default_style(agent: &str) -> IconStyle {
+    match program_of(&agent.to_ascii_lowercase()) {
+        "claude" | "codex" | "agy" | "gemini" => IconStyle::Ai,
+        _ => IconStyle::Cli,
+    }
+}
+
+/// The icon for an agent instance name (`claude2` is Claude, `gemini` is agy) in `style`.
+pub fn agent_icon(agent: &str, style: IconStyle) -> AgentIcon {
+    let agent = agent.to_ascii_lowercase();
+    match (program_of(&agent), style) {
+        ("claude", IconStyle::Ai) => AgentIcon::ClaudeAi,
+        ("agy" | "gemini", IconStyle::Ai) => AgentIcon::GeminiAi,
+        ("claude", IconStyle::Cli) => AgentIcon::Claude,
+        ("codex", _) => AgentIcon::Codex,
+        ("agy" | "gemini", IconStyle::Cli) => AgentIcon::Agy,
+        ("opencode", _) => AgentIcon::OpenCode,
+        ("copilot", _) => AgentIcon::Copilot,
+        ("cursor", _) => AgentIcon::Cursor,
+        ("devin", _) => AgentIcon::Devin,
+        ("local", _) => AgentIcon::Local,
         _ => AgentIcon::Generic,
     }
 }
@@ -43,7 +90,7 @@ pub fn chair_icon(
         Some(state) => jobs::state_colors(theme, state).0,
         None => theme.colors.neutral,
     };
-    (agent_icon(program), color)
+    (agent_icon(program, default_style(program)), color)
 }
 
 #[cfg(test)]
@@ -52,23 +99,49 @@ mod tests {
 
     use super::*;
 
+    const INSTALLED: [&str; 11] = [
+        "claude", "claude2", "claude3", "codex", "agy", "gemini", "opencode", "copilot", "cursor",
+        "devin", "local",
+    ];
+
     #[test]
-    fn maps_each_supported_agent_to_a_distinct_icon() {
-        let mapped = [
-            ("claude", AgentIcon::Claude),
-            ("codex", AgentIcon::Codex),
-            ("agy", AgentIcon::Agy),
-            ("opencode", AgentIcon::OpenCode),
-            ("copilot", AgentIcon::Copilot),
-            ("cursor", AgentIcon::Cursor),
-            ("devin", AgentIcon::Devin),
-            ("local", AgentIcon::Local),
-        ];
-        for (program, expected) in mapped {
-            assert_eq!(agent_icon(program), expected);
+    fn every_installed_agent_has_an_icon_in_both_styles() {
+        for agent in INSTALLED {
+            for style in [IconStyle::Cli, IconStyle::Ai] {
+                assert_ne!(
+                    agent_icon(agent, style),
+                    AgentIcon::Generic,
+                    "{agent} in {style:?}"
+                );
+            }
         }
-        assert_eq!(agent_icon("CLAUDE"), AgentIcon::Claude);
-        assert_eq!(agent_icon("unknown"), AgentIcon::Generic);
+        assert_eq!(agent_icon("unknown", IconStyle::Cli), AgentIcon::Generic);
+    }
+
+    #[test]
+    fn claude_accounts_share_the_claude_logo_not_a_sparkle() {
+        for agent in ["claude", "claude2", "claude3", "CLAUDE"] {
+            assert_eq!(agent_icon(agent, IconStyle::Ai), AgentIcon::ClaudeAi);
+            assert_eq!(agent_icon(agent, IconStyle::Cli), AgentIcon::Claude);
+        }
+    }
+
+    #[test]
+    fn default_style_is_the_ai_logo_for_claude_codex_and_gemini() {
+        for agent in ["claude", "claude2", "codex", "agy", "gemini"] {
+            assert_eq!(default_style(agent), IconStyle::Ai, "{agent}");
+        }
+        for agent in ["opencode", "copilot", "cursor", "devin", "local"] {
+            assert_eq!(default_style(agent), IconStyle::Cli, "{agent}");
+        }
+    }
+
+    #[test]
+    fn icon_style_round_trips_its_settings_key() {
+        for style in [IconStyle::Cli, IconStyle::Ai] {
+            assert_eq!(IconStyle::parse(style.key()), Some(style));
+        }
+        assert_eq!(IconStyle::parse("other"), None);
     }
 
     #[test]
@@ -84,7 +157,7 @@ mod tests {
                 Some(JobState::Finished(Status::Done)),
                 &theme
             ),
-            (AgentIcon::Claude, theme.colors.good)
+            (AgentIcon::ClaudeAi, theme.colors.good)
         );
         assert_eq!(
             chair_icon(
@@ -97,7 +170,7 @@ mod tests {
         assert_eq!(
             chair_icon(Some("agy"), Some(JobState::Working), &theme),
             (
-                AgentIcon::Agy,
+                AgentIcon::GeminiAi,
                 jobs::state_colors(&theme, JobState::Working).0
             )
         );
