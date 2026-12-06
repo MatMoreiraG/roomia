@@ -17,12 +17,14 @@
 //! code files are named by a slug of their summary and never renamed afterwards.
 
 pub mod index;
+pub mod install;
 mod job;
 pub mod metrics;
 pub mod note;
 pub mod retrieve;
 pub mod stale;
 
+pub use install::install_block;
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
 
 use std::{
