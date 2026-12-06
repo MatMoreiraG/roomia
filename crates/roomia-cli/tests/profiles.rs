@@ -301,7 +301,7 @@ fn rooms_without_a_profile_still_start() -> Result<()> {
 fn profile_list_and_show() -> Result<()> {
     let fixture = Fixture::new()?;
     fixture.profile("mine", "description = \"my room\"\n[room]\nchairs = 3\n")?;
-    fixture.profile("broken", "[limits.claude]\nweekly_cap = 50\n")?;
+    fixture.profile("broken", "[limits.claude]\nweekly_cap = 200\n")?;
     fixture.profile("standard", "")?;
     let list = fixture.roomia(&["profile", "list"])?;
     assert!(list.status.success(), "{}", stderr(&list));
@@ -317,7 +317,7 @@ fn profile_list_and_show() -> Result<()> {
     assert!(line("mine").contains("my room"), "{text}");
     assert!(line("mine").contains("mine.toml"), "{text}");
     assert!(line("broken").contains("invalid:"), "{text}");
-    assert!(line("broken").contains("quota is not part"), "{text}");
+    assert!(line("broken").contains("1 to 100"), "{text}");
     assert!(
         text.lines()
             .any(|line| line.contains("standard.toml") && line.contains("another name")),
@@ -337,11 +337,7 @@ fn profile_list_and_show() -> Result<()> {
     let broken = fixture.roomia(&["profile", "show", "broken"])?;
     assert!(!broken.status.success());
     assert!(stdout(&broken).contains("[limits.claude]"));
-    assert!(
-        stderr(&broken).contains("quota is not part"),
-        "{}",
-        stderr(&broken)
-    );
+    assert!(stderr(&broken).contains("1 to 100"), "{}", stderr(&broken));
     Ok(())
 }
 
@@ -586,7 +582,7 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
     let original = fs::read_to_string(&path)?;
     let set = fixture.roomia(&["profile", "set", "room.chairs", "5", "--reason", "more"])?;
     assert!(set.status.success(), "{}", stderr(&set));
-    // The user changes a fixed setting by hand; the project's tests are not a difference.
+    // The user changes fixed settings by hand (including [tests], now a profile setting).
     let text = fs::read_to_string(&path)?.replace("timeout = \"5m\"", "timeout = \"20m\"");
     fs::write(&path, format!("{text}\n[tests]\ncommand = \"true\"\n"))?;
 
@@ -598,12 +594,16 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
         shown.contains("calls.timeout: \"20m\" here, \"5m\" in the profile"),
         "{shown}"
     );
+    assert!(
+        shown.contains("tests.command: \"true\" here, (not set) in the profile"),
+        "{shown}"
+    );
     assert!(shown.contains("room.chairs: 5 here"), "{shown}");
     let file = fs::read_to_string(room.join("profile-custom.toml"))?;
     assert!(file.contains("profile = \"marked\""), "{file}");
     assert!(file.contains("[calls]\ntimeout = \"20m\""), "{file}");
     assert!(!file.contains("chairs"), "only fixed differences: {file}");
-    assert!(!file.contains("tests"), "{file}");
+    assert!(file.contains("[tests]\ncommand = \"true\""), "{file}");
 
     let reset = fixture.roomia(&["profile", "reset"])?;
     assert!(reset.status.success(), "{}", stderr(&reset));
@@ -611,10 +611,12 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
     assert!(!room.join("profile-custom.toml").exists());
     let after = fs::read_to_string(&path)?;
     assert!(
-        after.contains("command = \"true\""),
-        "room settings stay: {after}"
+        !after.contains("command = \"true\""),
+        "reset removes custom [tests]: {after}"
     );
-    assert_eq!(after, format!("{original}\n[tests]\ncommand = \"true\"\n"));
+    assert!(after.contains("[profile]\nname = \"marked\""), "{after}");
+    assert_eq!(roomia_core::call_policy::RoomPolicy::load(&room)?.chairs, 2);
+    let _ = original;
     let diff = fixture.roomia(&["profile", "diff"])?;
     assert!(
         stdout(&diff).contains("matches its profile"),
@@ -626,7 +628,7 @@ fn a_room_that_differs_shows_custom_keeps_the_difference_and_goes_back() -> Resu
         MARKED
     );
     let log = fs::read_to_string(room.join("profile-changes.jsonl"))?;
-    assert_eq!(log.lines().count(), 3, "{log}");
+    assert_eq!(log.lines().count(), 4, "{log}");
     assert!(log.contains("back to profile marked"), "{log}");
     Ok(())
 }

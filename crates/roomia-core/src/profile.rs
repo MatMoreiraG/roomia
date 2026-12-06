@@ -2,28 +2,31 @@
 //!
 //! A profile is one TOML file, `profiles/NAME.toml` under the user's roomia config directory
 //! ([`crate::quota::config_root`], so `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`), plus the
-//! built-in [`STANDARD`] profile shipped in `profiles/standard.toml`. It holds every room setting
-//! except quota, the leader and the project's test commands:
+//! built-in [`STANDARD`] profile shipped in `profiles/standard.toml`. It holds every room setting:
 //!
 //! - `description`: one line for `roomia profile list`.
 //! - `agents = ["claude", "codex"]`: the agents in the room. Each must be installed, or the room
 //!   refuses to start; built-in agents left out are written to routing.toml as disabled. Without
 //!   the list every built-in agent is in and routing skips the missing ones, as before profiles.
-//! - the room.toml tables ([`ROOM_TABLES`]) with the room.toml keys.
+//! - the room.toml tables ([`ROOM_TABLES`]) with the room.toml keys, including `[workspace] path`,
+//!   `[tests]`, `[check]`, `[posture] leader` and `[limits.AGENT]`.
 //! - `[routing.AGENT]`: the routing.toml keys of an agent. A registered account (`claude2`) needs
 //!   no `adapter`; its adapter and directory come from the user's account list at `roomia init`.
 //! - `leader_may_change = ["room.chairs"]`: the 'leader may change' checkbox of each setting
 //!   ([`leader`]). Each named setting must have a value in the profile. Quota, folder trust and
-//!   the sandbox, commit or push permission, `[tests]` and the workspace path are never offered.
+//!   the sandbox, commit or push permission, `[tests]`, the workspace path and `[posture] leader`
+//!   are never offered to the leader even though a profile may set them.
 //!
-//! Quota (`[limits]`, an agent's `limits`), the leader (`[posture] leader`), the workspace path
-//! and an account's `config_dir` are refused with the reason: they belong to the user or the room.
+//! Only `profile` (the room's link to its profile), an account's `config_dir` (derived from
+//! `roomia account`) and legacy `routing.AGENT.limits` (use `[limits.AGENT]`) are refused in a
+//! profile.
 //!
 //! `roomia init [NAME]` renders the profile into the new room's room.toml and routing.toml
-//! ([`Profile::render`]) and records the profile in room.toml as `[profile] name = "NAME"`. The
-//! room files stay the place every reader looks, so nothing else changes; the profile file is
-//! never rewritten. Before a room comes up, [`check`] runs every room configuration reader and
-//! loads the room's profile, and the CLI adds the installed-agent check.
+//! ([`Profile::render`]) and records the profile in room.toml as `[profile] name = "NAME"`
+//! (top-level `profile = "NAME"` is also accepted). The room files stay the place every reader
+//! looks, so nothing else changes; the profile file is never rewritten. Before a room comes up,
+//! [`check`] runs every room configuration reader and loads the room's profile, and the CLI adds
+//! the installed-agent check.
 //!
 //! Part 2:
 //! - [`setup`]: the install questionnaire's files: `profiles/NAME.toml` and
@@ -33,9 +36,11 @@
 //!   when, why, by whom) in the room's `profile-changes.jsonl`; a fixed setting is refused.
 //! - [`custom`]: compares the room files with [`Profile::render`]. Differences in fixed settings
 //!   make the room 'profile X (custom)'; they are kept in the room's `profile-custom.toml`, which
-//!   links to the profile, and `reset` goes back. room.toml keeps only `[profile] name`.
+//!   links to the profile, and `reset` goes back.
+//! - [`fields`]: the Room tab's field list and values compared against the room's profile.
 
 pub mod custom;
+pub mod fields;
 pub mod leader;
 pub mod setup;
 
@@ -61,15 +66,17 @@ pub const STANDARD: &str = "standard";
 const STANDARD_TEXT: &str = include_str!("../profiles/standard.toml");
 
 /// The room.toml tables a profile may set.
-pub const ROOM_TABLES: [&str; 15] = [
+pub const ROOM_TABLES: [&str; 17] = [
     "room",
     "workspace",
     "calls",
     "mcp",
     "merge",
+    "tests",
     "check",
     "leader",
     "accounts",
+    "limits",
     "lessons",
     "statusline",
     "on_finish",
@@ -82,9 +89,8 @@ pub const ROOM_TABLES: [&str; 15] = [
 /// The 'leader may change' checkbox: the settings (`room.chairs`) the leader may change.
 pub const LEADER_MAY_CHANGE: &str = "leader_may_change";
 
-const QUOTA: &str = "quota is not part of a profile: account limits live in the user-wide budgets \
-                     file and a room override is set by the user with `roomia limits set --room`";
-const TESTS: &str = "the test commands belong to the project, not to a profile: set [tests] in the room's room.toml";
+const ROUTING_LIMITS: &str =
+    "legacy routing limits are not part of a profile: set [limits.ACCOUNT] instead";
 const ACCOUNTS: &str = "an account's directory is not part of a profile: name the account (for \
                         example claude2) and roomia takes its directory from `roomia account`";
 
@@ -330,23 +336,12 @@ impl Profile {
             .unwrap_or_default();
         ensure!(
             !root.contains_key("profile"),
-            "[profile] belongs in a room's room.toml, not in a profile"
+            "profile belongs in a room's room.toml, not in a profile"
         );
-        ensure!(!root.contains_key("limits"), "[limits]: {QUOTA}");
-        ensure!(!root.contains_key("tests"), "[tests]: {TESTS}");
-        match root.get("workspace") {
-            Some(toml::Value::Table(table)) => ensure!(
-                !table.contains_key("path"),
-                "workspace.path belongs to the room, not to a profile"
-            ),
-            Some(_) => bail!("the workspace path belongs to the room, not to a profile"),
-            None => {}
-        }
-        if let Some(toml::Value::Table(table)) = root.get("posture") {
+        if let Some(value) = root.get("workspace") {
             ensure!(
-                !table.contains_key("leader"),
-                "posture.leader: the leader is not part of a profile; set it in the room or with \
-                 ROOMIA_LEADER"
+                value.is_table(),
+                "workspace must be a table; use [workspace] path = \"...\""
             );
         }
         let routing: toml::Table = field(&mut root, "routing")
@@ -374,7 +369,7 @@ impl Profile {
             );
             ensure!(
                 !table.contains_key("limits"),
-                "routing.{agent}.limits: {QUOTA}"
+                "routing.{agent}.limits: {ROUTING_LIMITS}"
             );
             ensure!(
                 !table.contains_key("config_dir"),
@@ -414,6 +409,16 @@ impl Profile {
         self.leader_may_change
             .iter()
             .any(|marked| marked == setting)
+    }
+
+    /// The value this profile sets for a dotted room setting (e.g. `"room.chairs"`), if set.
+    pub fn room_value(&self, setting: &str) -> Option<&toml::Value> {
+        let keys: Vec<&str> = setting.split('.').collect();
+        leader::lookup(&self.room, &keys)
+    }
+
+    pub(crate) fn room_table(&self) -> &toml::Table {
+        &self.room
     }
 
     /// The room.toml and routing.toml of a new room at `room`. `account` looks up an agent the
@@ -504,6 +509,12 @@ fn check_room_settings(root: &toml::Table) -> Result<()> {
     roles::Policy::from_table(root.clone(), true)?;
     crate::call_policy::sandbox_settings(&mut root.clone())?;
     crate::lessons::max_lines_in(&text)?;
+    crate::quota::limits::validate_room_limits(root)?;
+    if let Some(toml::Value::Table(posture)) = root.get("posture")
+        && let Some(value) = posture.get("leader")
+    {
+        ensure!(value.is_str(), "invalid posture.leader: expected a string");
+    }
     Ok(())
 }
 
@@ -527,19 +538,26 @@ fn edit_item(value: &toml::Value) -> Result<toml_edit::Item> {
         .context("could not convert a profile value")
 }
 
-/// The profile a room.toml points to with `[profile] name`.
+/// The profile a room.toml points to with `profile = "NAME"` or `[profile] name = "NAME"`.
 pub fn room_profile(text: &str) -> Result<Option<String>> {
     let mut root: toml::Table = toml::from_str(text)?;
-    let Some(mut table) = field::<toml::Table>(&mut root, "profile")? else {
+    let Some(value) = root.remove("profile") else {
         return Ok(None);
     };
-    let name =
-        field::<String>(&mut table, "name")?.context("[profile] needs name = \"PROFILE\"")?;
+    let name = match value {
+        toml::Value::String(name) => name,
+        toml::Value::Table(mut table) => {
+            let name = field::<String>(&mut table, "name")?
+                .context("[profile] needs name = \"PROFILE\"")?;
+            known_fields(&table, "profile")?;
+            name
+        }
+        _ => bail!("profile must be a profile name string or a [profile] table"),
+    };
     ensure!(
         valid_name(&name),
         "invalid profile name {name:?} in [profile]"
     );
-    known_fields(&table, "profile")?;
     Ok(Some(name))
 }
 
@@ -565,22 +583,24 @@ pub fn check(room: &Room) -> Check {
         }
     };
     let config = path.join("room.toml");
-    let text = match fs::read_to_string(&config) {
+    let parsed = match fs::read_to_string(&config) {
         Ok(text) => match toml::from_str::<toml::Table>(&text) {
-            Ok(_) => Some(text),
+            Ok(table) => Some((text, table)),
             Err(error) => {
                 note(Err(error).with_context(|| format!("reading {}", config.display())));
                 None
             }
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(String::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Some((String::new(), toml::Table::new()))
+        }
         Err(error) => {
             note(Err(error).with_context(|| format!("reading {}", config.display())));
             None
         }
     };
     let mut profile = None;
-    if let Some(text) = text {
+    if let Some((text, table)) = parsed {
         let context = || format!("reading {}", config.display());
         note(RoomPolicy::load(path).map(drop));
         note(roles::Policy::load(room).map(drop).with_context(context));
@@ -594,6 +614,7 @@ pub fn check(room: &Room) -> Check {
                 .map(drop)
                 .with_context(context),
         );
+        note(crate::quota::limits::validate_room_limits(&table).with_context(context));
         match room_profile(&text).with_context(context) {
             Ok(Some(name)) => match Profile::load(&name) {
                 Ok(loaded) => profile = Some(loaded),
@@ -726,20 +747,63 @@ model = "sonnet"
     }
 
     #[test]
-    fn refuses_quota_leader_and_unknown_settings_with_reasons() {
+    fn accepts_workspace_path_tests_check_limits_and_posture_leader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = parse(
+            r#"
+[workspace]
+path = "."
+[tests]
+command = "cargo test --workspace"
+[check]
+enabled = true
+max_resumes = 3
+stop_without_progress = false
+token_budget = false
+error_lines = 5
+[posture]
+leader = "claude2"
+[limits.claude]
+five_hour_cap = 60
+weekly_cap = 80
+"#,
+        )?;
+        let rendered = profile.render(dir.path(), no_accounts)?;
+        let policy = RoomPolicy::parse(&rendered.room)?;
+        assert_eq!(policy.tests.command, "cargo test --workspace");
+        assert!(policy.check.enabled);
+        assert_eq!(policy.check.max_resumes, 3);
+        assert!(!policy.check.stop_without_progress);
+        assert!(!policy.check.token_budget);
+        assert_eq!(policy.check.error_lines, 5);
+        assert_eq!(
+            profile.room_value("workspace.path"),
+            Some(&toml::Value::String(".".into()))
+        );
+        assert_eq!(
+            profile.room_value("posture.leader"),
+            Some(&toml::Value::String("claude2".into()))
+        );
+        assert_eq!(
+            profile.room_value("limits.claude.weekly_cap"),
+            Some(&toml::Value::Integer(80))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_invalid_and_disallowed_settings_with_reasons() {
         for (text, reason) in [
-            ("[limits.claude]\nweekly_cap = 50\n", "quota is not part"),
             (
                 "[routing.codex]\nlimits = { weekly = 50 }\n",
-                "quota is not part",
+                "legacy routing limits",
             ),
-            ("[posture]\nleader = \"claude2\"\n", "leader is not part"),
-            (
-                "[tests]\ncommand = \"cargo test\"\n",
-                "test commands belong to the project",
-            ),
-            ("[workspace]\npath = \"/x\"\n", "belongs to the room"),
-            ("workspace = \"/x\"\n", "belongs to the room"),
+            ("workspace = \"/x\"\n", "[workspace] path"),
+            ("[workspace]\npath = \"\"\n", "must not be empty"),
+            ("[limits.claude]\nweekly_cap = 101\n", "1 to 100"),
+            ("[limits.claude]\nunknown = 1\n", "unknown key"),
+            ("[check]\nerror_lines = 0\n", "error_lines"),
+            ("[posture]\nleader = 123\n", "posture.leader"),
             (
                 "[routing.claude2]\nconfig_dir = \"/x\"\n",
                 "account's directory",
@@ -777,10 +841,27 @@ model = "sonnet"
                 "commit or push",
             ),
             (
+                "leader_may_change = [\"limits.claude.weekly_cap\"]\n[limits.claude]\nweekly_cap = 50\n",
+                "quota",
+            ),
+            (
+                "leader_may_change = [\"tests.command\"]\n[tests]\ncommand = \"cargo test\"\n",
+                "never offered",
+            ),
+            (
+                "leader_may_change = [\"workspace.path\"]\n[workspace]\npath = \".\"\n",
+                "never offered",
+            ),
+            (
+                "leader_may_change = [\"posture.leader\"]\n[posture]\nleader = \"claude2\"\n",
+                "never offered",
+            ),
+            (
                 "leader_may_change = [\"room\"]\n[room]\nchairs = 2\n",
                 "is not a setting",
             ),
             ("[profile]\nname = \"x\"\n", "room.toml"),
+            ("profile = \"x\"\n", "room.toml"),
             ("[room\n", "TOML"),
         ] {
             let error = format!("{:#}", parse(text).expect_err(text));
@@ -799,6 +880,12 @@ model = "sonnet"
             room_profile("[profile]\nname = \"mine\"\n")?.as_deref(),
             Some("mine")
         );
+        assert_eq!(
+            room_profile("profile = \"mine\"\n[room]\nchairs = 2\n")?.as_deref(),
+            Some("mine")
+        );
+        assert!(room_profile("profile = \"../x\"\n").is_err());
+        assert!(room_profile("profile = 123\n").is_err());
         assert!(room_profile("[profile]\n").is_err());
         assert!(room_profile("[profile]\nname = \"../x\"\n").is_err());
         assert!(room_profile("[profile]\nname = \"x\"\ncustom = \"d.toml\"\n").is_err());
