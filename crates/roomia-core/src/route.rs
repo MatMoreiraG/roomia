@@ -346,7 +346,6 @@ impl Settings {
                     let limit = match (budgets.limit(account, period), routing) {
                         (Some(mut budget), Some(routing)) if routing.cap < budget.cap => {
                             budget.cap = routing.cap;
-                            budget.ask = budget.ask.filter(|&ask| ask < routing.cap);
                             budget.routing_cap = Some(routing.path);
                             budget
                         }
@@ -950,30 +949,6 @@ pub fn route(
     now: DateTime<Utc>,
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
-    route_for_call(
-        task,
-        tier,
-        kind,
-        quotas,
-        settings,
-        now,
-        local_available,
-        false,
-    )
-}
-
-/// Rank candidates that can start a call with the supplied quota confirmation.
-#[allow(clippy::too_many_arguments)]
-pub fn route_for_call(
-    task: &str,
-    tier: Option<Tier>,
-    kind: Option<&str>,
-    quotas: &[Quota],
-    settings: &Settings,
-    now: DateTime<Utc>,
-    local_available: impl Fn() -> bool,
-    confirmed: bool,
-) -> Result<Decision> {
     if let Some(kind) = kind {
         ensure!(valid_kind(kind), "invalid kind {kind:?}");
     }
@@ -996,7 +971,7 @@ pub fn route_for_call(
             if strength.adapter == "local" && !local_available() {
                 return None;
             }
-            if let Err(error) = quota.check_thresholds(confirmed, Default::default(), now) {
+            if let Err(error) = quota.check_caps(Default::default(), now) {
                 limited.push(error);
                 return None;
             }

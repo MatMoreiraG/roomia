@@ -212,7 +212,6 @@ pub struct QuotaWindow {
     pub credits: Option<String>,
     pub age: Option<String>,
     pub stale: bool,
-    pub ask: Option<u8>,
     pub cap: Option<u8>,
     pub level: QuotaLevel,
 }
@@ -220,11 +219,11 @@ pub struct QuotaWindow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaLevel {
     Good,
-    NearAsk,
+    NearCap,
     AtCap,
 }
 
-const QUOTA_ASK_HEADROOM: f32 = 5.0;
+const QUOTA_CAP_HEADROOM: f32 = 5.0;
 
 impl QuotaRow {
     fn from_accounts(
@@ -301,16 +300,16 @@ impl QuotaWindow {
             Reading::Limited => (Some(100.0), "limited".to_owned()),
             Reading::Unknown => (None, "—".to_owned()),
         };
-        let ask = limit.and_then(|limit| limit.ask);
+        let cap = limit.map(|limit| limit.cap);
         let level = if window.used == Reading::Limited
             || limit.is_some_and(|limit| limit.reached(window.used))
             || limit.is_none() && used_percent.is_some_and(|used| used >= 100.0)
         {
             QuotaLevel::AtCap
-        } else if let (Some(used), Some(ask)) = (used_percent, ask)
-            && used >= f32::from(ask) - QUOTA_ASK_HEADROOM
+        } else if let (Some(used), Some(cap)) = (used_percent, cap)
+            && used >= f32::from(cap) - QUOTA_CAP_HEADROOM
         {
-            QuotaLevel::NearAsk
+            QuotaLevel::NearCap
         } else {
             QuotaLevel::Good
         };
@@ -333,8 +332,7 @@ impl QuotaWindow {
                 .map(|credits| format!("{:.1}/{:.0} credits", credits.used, credits.cap)),
             age: window.short_age(now.to_utc()),
             stale: window.display_stale(now.to_utc()),
-            ask,
-            cap: limit.map(|limit| limit.cap),
+            cap,
             level,
         }
     }
@@ -815,7 +813,7 @@ mod tests {
                 (window.used_percent, window.label.as_str(), window.level),
                 (percent, label, level)
             );
-            assert_eq!((window.ask, window.cap, window.reset), (None, None, None));
+            assert_eq!((window.cap, window.reset), (None, None));
         }
     }
 
@@ -849,10 +847,9 @@ mod tests {
     }
 
     #[test]
-    fn quota_marks_use_window_percentages_and_cap_takes_priority() {
+    fn quota_mark_uses_window_percentages() {
         let now = Utc::now();
         let mut limit = Limit {
-            ask: Some(70),
             cap: 85,
             key: String::new(),
             path: PathBuf::new(),
@@ -860,24 +857,17 @@ mod tests {
             routing_cap: None,
         };
         for (used, level) in [
-            (Reading::Exact(64.0), QuotaLevel::Good),
-            (Reading::Exact(65.0), QuotaLevel::NearAsk),
+            (Reading::Exact(79.0), QuotaLevel::Good),
+            (Reading::Exact(80.0), QuotaLevel::NearCap),
             (Reading::Range(68.0, 85.0), QuotaLevel::AtCap),
             (Reading::Unknown, QuotaLevel::Good),
         ] {
             let view = QuotaWindow::from_window(&quota_window(used), Some(&limit), &now);
-            assert_eq!(
-                (view.ask, view.cap, view.level),
-                (Some(70), Some(85), level)
-            );
+            assert_eq!((view.cap, view.level), (Some(85), level));
         }
-        limit.ask = None;
         limit.cap = 0;
         let view = QuotaWindow::from_window(&quota_window(Reading::Exact(0.0)), Some(&limit), &now);
-        assert_eq!(
-            (view.ask, view.cap, view.level),
-            (None, Some(0), QuotaLevel::AtCap)
-        );
+        assert_eq!((view.cap, view.level), (Some(0), QuotaLevel::AtCap));
     }
 
     fn monthly_account() -> AccountQuota {

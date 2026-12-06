@@ -67,28 +67,16 @@ fn expiration(text: &str) -> Result<DateTime<Utc>> {
         .context("until must be an unambiguous local time")
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Threshold {
-    ask: u8,
-    cap: u8,
+fn validate_cap(cap: u8) -> Result<u8> {
+    ensure!(
+        (1..=100).contains(&cap),
+        "cap must be from 1 to 100 (got {cap})"
+    );
+    Ok(cap)
 }
 
-impl Threshold {
-    pub fn new(ask: u8, cap: u8) -> Result<Self> {
-        ensure!(
-            1 <= ask && ask < cap && cap <= 100,
-            "require 1 <= ask < cap <= 100 (got {ask}, {cap})"
-        );
-        Ok(Self { ask, cap })
-    }
-
-    fn migrated(cap: u8) -> Result<Self> {
-        Self::new(cap.saturating_sub(20).max(1), cap)
-    }
-}
-
-type Levels = [Threshold; 2];
-type Entry = Result<Levels, String>;
+type Caps = [u8; 2];
+type Entry = Result<Caps, String>;
 
 #[derive(Clone, Debug, Default)]
 pub struct Budgets {
@@ -147,22 +135,24 @@ impl Budgets {
                 );
                 continue;
             }
-            let values = fields
-                .map(str::parse::<u8>)
-                .collect::<Result<Vec<_>, _>>()
-                .context("expected integer percentages")
-                .and_then(|values| match values.as_slice() {
-                    [weekly, five_hour] => Ok([
-                        Threshold::migrated(*weekly)?,
-                        Threshold::migrated(*five_hour)?,
-                    ]),
-                    [five_ask, five_cap, weekly_ask, weekly_cap] => Ok([
-                        Threshold::new(*weekly_ask, *weekly_cap).context("weekly")?,
-                        Threshold::new(*five_ask, *five_cap).context("5 h")?,
-                    ]),
-                    _ => bail!("expected account five_ask five_cap weekly_ask weekly_cap"),
-                })
-                .map_err(|error| format!("{location}: {name}: {error:#}"));
+            let columns: Vec<_> = fields.collect();
+            let values = (|| -> Result<_> {
+                // Keep the original order for three-column files. In five-column files,
+                // only the second and fourth percentage columns matter.
+                let (weekly, five_hour) = match columns.as_slice() {
+                    [weekly, five_hour] => (*weekly, *five_hour),
+                    [_, five_hour, _, weekly] => (*weekly, *five_hour),
+                    _ => bail!("expected account weekly_cap five_hour_cap"),
+                };
+                let cap = |text: &str| -> Result<u8> {
+                    validate_cap(text.parse().context("expected integer cap")?)
+                };
+                Ok([
+                    cap(weekly).context("weekly")?,
+                    cap(five_hour).context("5 h")?,
+                ])
+            })()
+            .map_err(|error| format!("{location}: {name}: {error:#}"));
             match self.accounts.entry(name.into()) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(values);
@@ -214,6 +204,7 @@ impl Budgets {
                         matches!(
                             key.as_str(),
                             "until"
+                                | "ask"
                                 | "weekly_ask"
                                 | "weekly_cap"
                                 | "five_hour_ask"
@@ -229,20 +220,15 @@ impl Budgets {
                         Ok::<_, anyhow::Error>((text.to_owned(), expiration(text)?))
                     })
                     .transpose()?;
-                let percent = |key| {
+                let cap = |key| {
                     value
                         .get(key)
                         .and_then(toml::Value::as_integer)
                         .and_then(|number| u8::try_from(number).ok())
+                        .and_then(|number| validate_cap(number).ok())
                         .with_context(|| format!("{key} must be an integer from 1 to 100"))
                 };
-                let levels = [
-                    Threshold::new(percent("weekly_ask")?, percent("weekly_cap")?)
-                        .context("weekly")?,
-                    Threshold::new(percent("five_hour_ask")?, percent("five_hour_cap")?)
-                        .context("5 h")?,
-                ];
-                Ok((levels, until))
+                Ok(([cap("weekly_cap")?, cap("five_hour_cap")?], until))
             };
             match parse() {
                 // An expired temporary limit is dropped silently; the user-wide limit applies.
@@ -316,10 +302,8 @@ impl Budgets {
         } else {
             (self.accounts.get(account)?.as_ref().ok()?, &self.path, None)
         };
-        let Threshold { ask, cap } = levels[period as usize];
         Some(Limit {
-            ask: Some(ask),
-            cap,
+            cap: levels[period as usize],
             key: format!("{account} {}", period.key()),
             path: path.clone(),
             until,
@@ -329,14 +313,16 @@ impl Budgets {
 
     pub fn set(
         account: &str,
-        five_hour: Threshold,
-        weekly: Threshold,
+        five_hour: u8,
+        weekly: u8,
         room: Option<(&Path, Option<&str>)>,
     ) -> Result<()> {
         ensure!(
             crate::route::valid_agent_name(account),
             "invalid account name {account:?}"
         );
+        let five_hour = validate_cap(five_hour).context("5 h")?;
+        let weekly = validate_cap(weekly).context("weekly")?;
         if let Some((room, until)) = room {
             let until = until.map(expiration).transpose()?;
             ensure!(
@@ -355,12 +341,10 @@ impl Budgets {
                 .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
                 .as_table_like_mut()
                 .context("account limits must be a table")?;
-            for (key, number) in [
-                ("five_hour_ask", five_hour.ask),
-                ("five_hour_cap", five_hour.cap),
-                ("weekly_ask", weekly.ask),
-                ("weekly_cap", weekly.cap),
-            ] {
+            for key in ["ask", "five_hour_ask", "weekly_ask"] {
+                entry.remove(key);
+            }
+            for (key, number) in [("five_hour_cap", five_hour), ("weekly_cap", weekly)] {
                 entry.insert(key, toml_edit::value(i64::from(number)));
             }
             if let Some(until) = until {
@@ -378,10 +362,7 @@ impl Budgets {
         let _lock = directory_lock(&root)?;
         let path = root.join("budgets");
         let text = read(&path)?;
-        let mut replacement = Some(format!(
-            "{account} {} {} {} {}",
-            five_hour.ask, five_hour.cap, weekly.ask, weekly.cap
-        ));
+        let mut replacement = Some(format!("{account} {weekly} {five_hour}"));
         let mut updated = String::new();
         for line in text.lines() {
             if fields(line).next() == Some(account) {
@@ -444,7 +425,6 @@ fn fields(text: &str) -> impl Iterator<Item = &str> {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Limit {
-    pub ask: Option<u8>,
     pub cap: u8,
     pub key: String,
     pub path: PathBuf,
@@ -501,9 +481,9 @@ impl Limits {
                 source.push_str(", cap from routing.toml");
             }
             format!(
-                "{} {} [{source}]",
+                "{} cap {} [{source}]",
                 period.label().to_lowercase(),
-                limit.levels()
+                limit.cap
             )
         })
     }
@@ -538,7 +518,6 @@ impl Limits {
 impl Limit {
     pub(crate) fn routing(path: &Path, instance: &str, period: Period, cap: u8) -> Self {
         Self {
-            ask: None,
             cap,
             key: format!("{instance}.limits.{}", period.key()),
             path: path.join("routing.toml"),
@@ -565,36 +544,15 @@ impl Limit {
     }
 
     pub(crate) fn reached_by(&self, reading: Reading, ahead: f32) -> bool {
-        self.cap == 0 || Self::reaches(reading, ahead, self.cap)
-    }
-
-    pub fn ask_reached(&self, reading: Reading) -> bool {
-        self.asks_by(reading, 0.0)
-    }
-
-    pub(crate) fn asks_by(&self, reading: Reading, ahead: f32) -> bool {
-        self.ask
-            .is_some_and(|ask| Self::reaches(reading, ahead, ask))
-    }
-
-    fn reaches(reading: Reading, ahead: f32, threshold: u8) -> bool {
-        let used = match reading {
-            Reading::Range(_, high) => Some(high),
-            _ => reading.minimum_used(),
-        };
-        used.is_some_and(|used| used + ahead >= f32::from(threshold))
+        self.cap == 0
+            || reading
+                .upper_used()
+                .is_some_and(|used| used + ahead >= f32::from(self.cap))
     }
 
     pub fn share_used(&self, reading: Reading) -> Option<f32> {
         let used = reading.minimum_used()?;
         (self.cap > 0).then(|| 100.0 * used / f32::from(self.cap))
-    }
-
-    fn levels(&self) -> String {
-        self.ask.map_or_else(
-            || format!("cap {}", self.cap),
-            |ask| format!("ask {ask}, cap {}", self.cap),
-        )
     }
 
     pub fn display(&self, window: &Window) -> String {
@@ -606,9 +564,9 @@ impl Limit {
             Reading::Unknown => "unknown".into(),
         };
         format!(
-            "{} {reading} ({})",
+            "{} {reading} (cap {})",
             window.name.to_lowercase(),
-            self.levels()
+            self.cap
         )
     }
 }
@@ -630,22 +588,28 @@ mod tests {
     use crate::{quota::quota, route::Settings};
 
     #[test]
-    fn migrates_old_columns_and_rejects_invalid_or_duplicate_rows() {
+    fn reads_legacy_and_cap_only_rows_and_rejects_invalid_caps() {
         let mut budgets = Budgets::default();
         budgets.parse_general(
             Path::new("budgets"),
-            "# comment\nclaude2 70 60 # old\nclaude3 1 2 50 70\n\
-             zero 0 70\ntiny 1 70\nfull 100 100\nbad/name 50 70 50 70\nreversed 70 50 30 70\nlarge 50 101 50 70\n\
-             duplicate 50 70 50 70\nduplicate 40 70 40 70\n",
+            "# comment\nclaude2 70 60 # cap only\nclaude3 ignored 62 999 73\n\
+             zero 0 70\ntiny 1 70\nfull 100 100\nbad/name 70 50\nlarge 50 101\n\
+             duplicate 70 50\nduplicate 70 40\n",
         );
-        let old = budgets.limit("claude2", Period::FiveHour).unwrap();
-        assert_eq!((old.ask, old.cap), (Some(40), 60));
-        let old = budgets.limit("claude2", Period::Weekly).unwrap();
-        assert_eq!((old.ask, old.cap), (Some(50), 70));
-        assert!(budgets.error("claude2").is_none());
-        assert!(budgets.error("claude3").is_none());
-        assert_eq!(budgets.limit("full", Period::Weekly).unwrap().ask, Some(80));
-        for name in ["zero", "tiny", "bad/name", "reversed", "large", "duplicate"] {
+        for (account, five_hour, weekly) in [
+            ("claude2", 60, 70),
+            ("claude3", 62, 73),
+            ("full", 100, 100),
+            ("tiny", 70, 1),
+        ] {
+            assert!(budgets.error(account).is_none());
+            assert_eq!(
+                budgets.limit(account, Period::FiveHour).unwrap().cap,
+                five_hour
+            );
+            assert_eq!(budgets.limit(account, Period::Weekly).unwrap().cap, weekly);
+        }
+        for name in ["zero", "bad/name", "large", "duplicate"] {
             assert!(budgets.error(name).unwrap().contains(name));
         }
     }

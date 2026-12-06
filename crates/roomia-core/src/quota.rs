@@ -16,7 +16,7 @@ mod codex;
 pub mod copilot;
 pub(crate) mod limits;
 
-pub use limits::{Budgets, Limit, LimitReached, Limits, Threshold, config_root};
+pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
 mod opencode;
 
 pub(crate) use opencode::{opencode_limited, record_opencode_limit};
@@ -43,8 +43,6 @@ pub const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// A reading older than this is flagged stale in displays only; routing and warnings keep
 /// using `STALE_READING`.
 pub const DISPLAY_STALE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
-/// The sizing check considers the last ten points of configured 5 h headroom.
-const SMALL_HEADROOM: f64 = 10.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quota {
@@ -70,7 +68,7 @@ impl Quota {
     }
 
     pub fn check_limits(&self) -> Result<()> {
-        self.check_thresholds(false, Default::default(), Utc::now())
+        self.check_caps(Default::default(), Utc::now())
     }
 
     /// Refuse before dispatch when a provider says a window is exhausted, so the work can go to
@@ -90,24 +88,7 @@ impl Quota {
         Ok(())
     }
 
-    pub fn check_thresholds(
-        &self,
-        confirmed: bool,
-        forecast: crate::action_cost::QuotaForecast,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        self.check_caps(forecast, now)?;
-        if !confirmed && let Some(details) = self.crossing(forecast, now, Limit::asks_by) {
-            return Err(LimitReached(format!(
-                "{}: quota ask threshold {details}. Please ask the user; they can rerun the call in their \
-                 terminal with `roomia call --confirm-quota`.",
-                self.agent,
-            )).into());
-        }
-        Ok(())
-    }
-
-    pub(crate) fn check_caps(
+    pub fn check_caps(
         &self,
         forecast: crate::action_cost::QuotaForecast,
         now: DateTime<Utc>,
@@ -149,7 +130,7 @@ impl Quota {
         now: DateTime<Utc>,
     ) -> Result<()> {
         self.limits.validate(&self.agent)?;
-        if let Some(details) = self.crossing(forecast, now, Limit::reached_by) {
+        if let Some(details) = self.crossing(forecast, now) {
             return Err(LimitReached(format!("{}: quota cap {details}.", self.agent)).into());
         }
         Ok(())
@@ -159,7 +140,6 @@ impl Quota {
         &self,
         forecast: crate::action_cost::QuotaForecast,
         now: DateTime<Utc>,
-        crosses: fn(&Limit, Reading, f32) -> bool,
     ) -> Option<String> {
         self.windows.iter().find_map(|window| {
             let limit = self.limits.for_window(window)?;
@@ -169,10 +149,10 @@ impl Quota {
                 window.used
             };
             let prediction = forecast.for_window(&window.name);
-            let status = if crosses(limit, used, 0.0) {
+            let status = if limit.reached(used) {
                 "reached".into()
             } else if let Some(prediction) = prediction
-                && crosses(limit, used, prediction.high as f32)
+                && limit.reached_by(used, prediction.high as f32)
             {
                 format!(
                     "would be reached (recent jobs cost {} points)",
@@ -222,32 +202,18 @@ impl Quota {
         &self,
         prediction: crate::action_cost::Prediction,
         now: DateTime<Utc>,
-    ) -> Option<(String, bool)> {
+    ) -> Option<String> {
         let (left, capped) = self.five_hour_headroom(now)?;
         if prediction.high <= left {
             return None;
         }
         let budget = if capped { "cap" } else { "window" };
-        let message = format!(
+        Some(format!(
             "{}: recent jobs cost {} points of the 5 h window (median to p90). {:.1} points left under the {budget}.",
             self.agent,
             prediction.range(),
             left
-        );
-        Some((message, capped && left <= SMALL_HEADROOM))
-    }
-
-    pub fn check_prediction(
-        &self,
-        prediction: Option<crate::action_cost::Prediction>,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        if let Some((message, true)) =
-            prediction.and_then(|prediction| self.predicted_overrun(prediction, now))
-        {
-            return Err(LimitReached(message).into());
-        }
-        Ok(())
+        ))
     }
 
     /// Warn about stale readings and jobs that may reach the 5 h cap. Use the rough
@@ -277,7 +243,7 @@ impl Quota {
             ));
         }
         if let Some(prediction) = prediction {
-            if let Some((message, _)) = self.predicted_overrun(prediction, now) {
+            if let Some(message) = self.predicted_overrun(prediction, now) {
                 warnings.push(message);
             }
             return warnings;
@@ -773,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn a_measured_overrun_blocks_only_when_the_share_is_tight() {
+    fn a_measured_overrun_warns_with_cap_headroom() {
         use crate::action_cost::Prediction;
         let now = time("2026-12-02T12:00:00Z");
         let prediction = Some(Prediction {
@@ -781,33 +747,9 @@ mod tests {
             high: 16.0,
         });
         let tight = five_hour(Reading::Exact(84.0), 5, 200, Some(90));
-        let error = tight
-            .check_prediction(prediction, now)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("4.0–16.0 points") && error.contains("6.0 points left"),
-            "{error}"
-        );
-        assert_eq!(tight.call_warnings(Some(1.0), prediction, now), [error]);
-        let roomy = five_hour(Reading::Exact(75.0), 5, 200, Some(90));
-        assert!(roomy.check_prediction(prediction, now).is_ok());
-        assert_eq!(roomy.call_warnings(None, prediction, now).len(), 1);
-        let at_reset = five_hour(Reading::Exact(84.0), 5, 0, Some(90));
-        let uncapped = five_hour(Reading::Exact(94.0), 5, 200, Some(100));
-        assert!(at_reset.check_prediction(prediction, now).is_ok());
-        assert!(uncapped.check_prediction(prediction, now).is_ok());
-        assert!(
-            tight
-                .check_prediction(
-                    Some(Prediction {
-                        low: 4.0,
-                        high: 6.0
-                    }),
-                    now
-                )
-                .is_ok()
-        );
-        assert!(tight.check_prediction(None, now).is_ok());
+        let warnings = tight.call_warnings(None, prediction, now);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("4.0–16.0 points"));
+        assert!(warnings[0].contains("6.0 points left under the cap"));
     }
 }

@@ -21,8 +21,7 @@ use roomia_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, providers,
-    route_task_for_call,
+    Agent, choices::Choices, instances::InstanceLogin, mcp::check_quota, providers, route_task,
 };
 
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
@@ -189,7 +188,6 @@ pub struct Options {
     pub effort: Option<String>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
-    pub confirm_quota: bool,
     pub worktree: Option<bool>,
     pub read_only: bool,
     pub timeout: Option<Duration>,
@@ -336,7 +334,6 @@ pub fn config(
         effort: settings.effort(agent),
         estimate: options.estimate,
         override_quota_prediction: options.override_quota_prediction,
-        confirm_quota: options.confirm_quota,
         worktree: options.worktree,
         read_only: options.read_only || options.kind.as_deref() == Some("review"),
         timeout: options.timeout.unwrap_or(timeout),
@@ -391,7 +388,7 @@ pub fn call(
         *id = job.id;
         vec![instance]
     } else if auto {
-        let decision = route_task_for_call(
+        let decision = route_task(
             room,
             task,
             options
@@ -399,7 +396,6 @@ pub fn call(
                 .or_else(|| options.kind.is_none().then_some(tier)),
             options.kind.as_deref(),
             &settings,
-            options.confirm_quota,
         )?;
         decision
             .ranked
@@ -432,7 +428,6 @@ pub fn call(
         .and_then(|note| note["reason"].as_str());
     for (index, instance) in agents.iter().enumerate() {
         let (mut config, mode) = config(instance.name(), &options, &settings, &policy);
-        config.confirm_quota &= index == 0;
         instance.configure(&mut config);
         if check_model
             && reason.is_none()
@@ -519,22 +514,11 @@ pub fn call(
             // Auto can fall back if an attempt is refused. The adapter rechecks at dispatch.
             if index == 0 && checked {
                 let preflight = || -> Result<()> {
-                    quota.check_thresholds(config.confirm_quota, forecast, now)?;
+                    quota
+                        .check_caps(forecast.for_dispatch(config.override_quota_prediction), now)?;
                     quota.check_limited()?;
                     if options.mcp {
                         check_quota(quota)?;
-                    }
-                    if !options.override_quota_prediction {
-                        quota
-                            .check_prediction(forecast.five_hour, now)
-                            .map_err(|error| {
-                                let flag = if options.mcp {
-                                    "override_quota_prediction=true"
-                                } else {
-                                    "--override-quota-prediction"
-                                };
-                                anyhow::anyhow!("{error} To proceed, pass {flag}.")
-                            })?;
                     }
                     Ok(())
                 };
@@ -788,17 +772,12 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
 }
 
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
-    Jobs::new(room).run(id, |task, plan, confirmed| {
+    Jobs::new(room).run(id, |task, plan| {
         let attempts = plan["attempts"]
             .as_array()
             .context("missing job attempts")?
             .iter()
-            .enumerate()
-            .map(|(index, attempt)| {
-                let mut attempt = Attempt::from_json(attempt)?;
-                attempt.config.confirm_quota = index == 0 && confirmed && plan["mcp"] != true;
-                Ok(attempt)
-            })
+            .map(Attempt::from_json)
             .collect::<Result<Vec<_>>>()?;
         execute(
             room,
@@ -870,21 +849,17 @@ fn execute(
         let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
         let available = if mcp && auto && agent != Agent::Opencode {
             let quota = instance.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
-            quota
-                .check_thresholds(config.confirm_quota, Default::default(), Utc::now())
-                .and_then(|()| check_quota(&quota))
+            quota.check_limits().and_then(|()| check_quota(&quota))
         } else if !auto {
             // A queued explicit job can wait while quota fills: recheck before it starts.
             let quota = instance.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
-            quota
-                .check_thresholds(config.confirm_quota, Default::default(), Utc::now())
-                .and_then(|()| {
-                    if mcp {
-                        check_quota(&quota)
-                    } else {
-                        quota.check_limited()
-                    }
-                })
+            quota.check_limits().and_then(|()| {
+                if mcp {
+                    check_quota(&quota)
+                } else {
+                    quota.check_limited()
+                }
+            })
         } else {
             Ok(())
         };

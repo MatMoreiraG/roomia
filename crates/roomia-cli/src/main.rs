@@ -14,10 +14,10 @@ use roomia_core::{
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
     jobs::Jobs,
-    quota::{Budgets, Threshold},
+    quota::Budgets,
     roles,
     room::Room,
-    route::{Decision, Settings, Tier, register_instance, route_for_call, unlink_instance},
+    route::{Decision, Settings, Tier, register_instance, route, unlink_instance},
     trust,
     view::{Mode as ViewMode, Options as ViewOptions, RoomView, RoomsIndex},
     worker,
@@ -147,7 +147,7 @@ enum Action {
     Untrust { path: Option<PathBuf> },
     /// Approve a pending role request.
     ApproveRole { id: String },
-    /// Show or set the ask and cap thresholds for delegated calls.
+    /// Show or set quota caps for delegated calls.
     Limits {
         #[command(subcommand)]
         action: Option<LimitsAction>,
@@ -168,12 +168,9 @@ enum Action {
         effort: Option<String>,
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
-        /// Override the 5 h sizing prediction. Ask and cap still apply.
+        /// Override the 5 h sizing prediction. The cap still applies.
         #[arg(long)]
         override_quota_prediction: bool,
-        /// Confirm an ask threshold from a human terminal. The cap still applies.
-        #[arg(long)]
-        confirm_quota: bool,
         /// Forbid writes to the workspace and room for this call.
         #[arg(long)]
         read_only: bool,
@@ -523,10 +520,10 @@ enum LimitsAction {
     Set {
         #[arg(value_parser = parse_agent_name)]
         account: String,
-        #[arg(long, action = clap::ArgAction::Set, num_args = 2, required = true, value_names = ["ASK", "CAP"])]
-        five_hour: Vec<u8>,
-        #[arg(long, action = clap::ArgAction::Set, num_args = 2, required = true, value_names = ["ASK", "CAP"])]
-        weekly: Vec<u8>,
+        #[arg(long, value_name = "CAP")]
+        five_hour: u8,
+        #[arg(long, value_name = "CAP")]
+        weekly: u8,
         #[arg(long)]
         room: bool,
         #[arg(long, requires = "room", value_name = "DATETIME")]
@@ -654,17 +651,6 @@ fn route_task(
     kind: Option<&str>,
     settings: &Settings,
 ) -> Result<Decision> {
-    route_task_for_call(room, task, tier, kind, settings, false)
-}
-
-fn route_task_for_call(
-    room: &Room,
-    task: &str,
-    tier: Option<Tier>,
-    kind: Option<&str>,
-    settings: &Settings,
-    confirmed: bool,
-) -> Result<Decision> {
     let mut installed: Vec<_> = core_instances::all(room, settings)?
         .into_iter()
         .filter(|instance| instance.installed(room))
@@ -681,16 +667,9 @@ fn route_task_for_call(
             })
         })
         .collect();
-    let decision = route_for_call(
-        task,
-        tier,
-        kind,
-        &quotas,
-        settings,
-        Utc::now(),
-        || Local::default().available(room),
-        confirmed,
-    );
+    let decision = route(task, tier, kind, &quotas, settings, Utc::now(), || {
+        Local::default().available(room)
+    });
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()
@@ -785,26 +764,6 @@ fn human_command() -> Result<()> {
 fn user_terminal() -> Result<fs::File> {
     human_command()?;
     roomia_core::platform::user_terminal()
-}
-
-fn confirm_quota_in_terminal() -> Result<()> {
-    use std::io::{BufRead, Read, Write};
-
-    let mut terminal = user_terminal()?;
-    let mut random = [0_u8; 4];
-    fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let phrase = format!("confirm {:08x}", u32::from_ne_bytes(random));
-    writeln!(
-        terminal,
-        "Type {phrase} to approve crossing the quota ask threshold for this call."
-    )?;
-    let mut answer = String::new();
-    io::BufReader::new(terminal.take(64)).read_line(&mut answer)?;
-    anyhow::ensure!(
-        answer.trim_end() == phrase,
-        "quota confirmation did not match"
-    );
-    Ok(())
 }
 
 fn can_delegate() -> Result<()> {
@@ -1280,8 +1239,6 @@ fn run(
                 }),
         } => {
             user_terminal()?;
-            let five_hour = Threshold::new(five_hour[0], five_hour[1]).context("5 h")?;
-            let weekly = Threshold::new(weekly[0], weekly[1]).context("weekly")?;
             let scope = room.then(|| Room::open(room_path)).transpose()?;
             Budgets::set(
                 &account,
@@ -1311,7 +1268,6 @@ fn run(
             effort,
             estimate,
             override_quota_prediction,
-            confirm_quota,
             read_only,
             worktree,
             timeout,
@@ -1320,9 +1276,6 @@ fn run(
             session_hours,
             reason,
         } => {
-            if confirm_quota {
-                confirm_quota_in_terminal()?;
-            }
             can_delegate()?;
             let room = Room::open(room_path)?;
             let permissions = agent_roles(&room)?;
@@ -1360,7 +1313,6 @@ fn run(
                     effort,
                     estimate: estimate.map(calls::validate_estimate).transpose()?,
                     override_quota_prediction,
-                    confirm_quota,
                     read_only,
                     worktree,
                     timeout,

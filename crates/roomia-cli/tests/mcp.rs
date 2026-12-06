@@ -704,8 +704,8 @@ fn scripted_conversation() -> Result<()> {
         .unwrap();
     assert!(
         call["inputSchema"]["properties"]
-            .get("confirm_quota")
-            .is_none()
+            .get("override_quota_prediction")
+            .is_some()
     );
     let status = data(&response[2]);
     assert_eq!(status["board"], "");
@@ -5488,12 +5488,12 @@ limits = { five_hour = 75 }
             .count(),
         1
     );
-    assert!(text.contains("weekly 52% (ask 30, cap 50)"));
-    assert!(text.contains("5 h 20% (ask 60, cap 75)"));
-    assert!(text.contains("weekly 31% (ask 25, cap 45)"));
+    assert!(text.contains("weekly 52% (cap 50)"));
+    assert!(text.contains("5 h 20% (cap 75)"));
+    assert!(text.contains("weekly 31% (cap 45)"));
     let outside = cli(&room, home).args(["quota", "codex3"]).output()?;
     assert!(outside.status.success());
-    assert!(String::from_utf8(outside.stdout)?.contains("weekly 31% (ask 25, cap 45)"));
+    assert!(String::from_utf8(outside.stdout)?.contains("weekly 31% (cap 45)"));
     let responses = transcript(
         &room,
         home,
@@ -5522,11 +5522,10 @@ limits = { five_hour = 75 }
             second["windows"][1]["display"]
                 .as_str()
                 .unwrap()
-                .contains("weekly 52% (ask 30, cap 50)")
+                .contains("weekly 52% (cap 50)")
         );
         assert_eq!(second["windows"][1]["share_used_percent"], 104.0);
         assert_eq!(second["windows"][0]["limit"]["cap"], 75);
-        assert_eq!(second["windows"][0]["limit"]["ask"], 60);
         assert_eq!(second["windows"][1]["limit_reached"], true);
     }
     assert_eq!(data(&responses[1])["quotas"][0]["account"], "codex3");
@@ -5534,7 +5533,7 @@ limits = { five_hour = 75 }
         data(&responses[3])["quota"]
             .as_str()
             .unwrap()
-            .contains("weekly 52% (ask 30, cap 50)")
+            .contains("weekly 52% (cap 50)")
     );
     Ok(())
 }
@@ -5819,7 +5818,7 @@ fn job_dismiss_says_when_the_mode_is_auto_and_so_it_has_no_effect() -> Result<()
 
 #[cfg(target_os = "linux")]
 #[test]
-fn measured_quota_refuses_predicted_ask_and_cap_crossings() -> Result<()> {
+fn measured_quota_refuses_predicted_cap_crossings() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     trust_fixture(&room, dir.path())?;
@@ -5895,40 +5894,23 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     assert!(observed["before"]["used"].is_number());
     assert!(observed["after"]["used"].is_number());
 
-    // The three samples are 4, 6, and 16 points. At 84%, even a cap of 100 is in reach.
-    fs::write(&budgets, "claude 90 100 90 100\n")?;
-    for flags in [
-        &[][..],
-        &["--override-quota-prediction"][..],
-        &["--confirm-quota", "--override-quota-prediction"][..],
-    ] {
-        let mut command = cli(&room, dir.path());
-        command
-            .args(["call", "claude", "would reach cap"])
-            .args(flags);
-        let output = terminal_output(&mut command)?;
-        let error = String::from_utf8(output.stderr)?;
-        assert!(
-            !output.status.success() && error.contains("cap would be reached"),
-            "{error}"
-        );
-        assert!(error.contains("6.0–16.0 points"), "{error}");
-    }
+    // The three samples are 4, 6, and 16 points. At 84%, the forecast reaches cap.
+    fs::write(&budgets, "claude 100 100\n")?;
+    let output = cli(&room, dir.path())
+        .args(["call", "claude", "would reach cap"])
+        .output()?;
+    let error = String::from_utf8(output.stderr)?;
+    assert!(
+        !output.status.success() && error.contains("cap would be reached"),
+        "{error}"
+    );
+    assert!(error.contains("6.0–16.0 points"), "{error}");
 
-    // Keep the forecast but create more headroom below the cap.
-    claude_readings(0.80)?;
-    let request = json!({
-        "agent":"claude", "task":"would reach ask",
-        "override_quota_prediction":true, "confirm_quota":true
-    });
+    let request = json!({"agent":"claude", "task":"would reach cap", "background":false});
     let replies = transcript(&room, dir.path(), &[tool(1, "call_agent", request)], false)?;
     let error = content(&replies[0]);
     assert_eq!(replies[0]["result"]["isError"], true, "{error}");
-    assert!(error.contains("ask threshold would be reached"), "{error}");
-    assert!(
-        error.contains("ask the user; they can rerun the call in their terminal with `roomia call --confirm-quota`"),
-        "{error}"
-    );
+    assert!(error.contains("cap would be reached"), "{error}");
     assert_eq!(
         fs::read_to_string(room.path().join("runs"))?
             .lines()
@@ -5937,12 +5919,14 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     );
 
     next_reading(0.85)?;
-    let output = terminal_output(cli(&room, dir.path()).args([
-        "call",
-        "claude",
-        "user confirmation",
-        "--confirm-quota",
-    ]))?;
+    let output = cli(&room, dir.path())
+        .args([
+            "call",
+            "claude",
+            "override forecast",
+            "--override-quota-prediction",
+        ])
+        .output()?;
     assert!(
         output.status.success(),
         "{}",
@@ -5954,9 +5938,9 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
             .count(),
         4
     );
-    // With the preferred chair below ask, ranking includes it. Its forecast now
-    // refuses dispatch, so auto can use a different account on the same adapter.
-    fs::write(&budgets, "claude 90 100 90 100\n")?;
+
+    // Ranking still includes the preferred account because its current reading is below cap.
+    // At dispatch the forecast refuses it and auto can try the other account.
     fs::create_dir(dir.path().join("alternate"))?;
     fs::write(
         room.path().join("routing.toml"),
@@ -5975,45 +5959,12 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture"}' "$even
     let jobs = jobs.overview()?;
     assert_eq!(jobs[0]["agent"], "claude-alt");
 
-    // The first candidate still has a predicted cap refusal. Confirmation for it
-    // cannot authorize a different account already at ask, even in a detached job.
-    fs::write(&budgets, "claude 90 100 90 100\ncodex 50 70 50 70\n")?;
-    fs::write(
-        room.path().join("routing.toml"),
-        "[claude]\nweight = 20\nsandbox = 'off'\n[codex]\nsandbox = 'off'\n",
-    )?;
-    write_codex_quota(dir.path(), 50)?;
-    let codex = dir.path().join("codex");
-    fs::write(&codex, "#!/bin/sh\n: > unexpected-fallback\nexit 2\n")?;
-    fs::set_permissions(codex, fs::Permissions::from_mode(0o700))?;
-    let options = ["call", "auto", "Review the architecture", "--confirm-quota"];
-    let refused = terminal_output(cli(&room, dir.path()).args(options))?;
-    assert!(!refused.status.success());
-    assert!(String::from_utf8(refused.stderr)?.contains("codex: quota ask threshold reached"));
-    let submitted = terminal_output(cli(&room, dir.path()).args(options).arg("--background"))?;
-    assert!(
-        submitted.status.success(),
-        "{}",
-        String::from_utf8_lossy(&submitted.stderr)
-    );
-    let id: Value = serde_json::from_slice(&submitted.stdout)?;
-    let result = roomia_core::jobs::Jobs::new(&room)
-        .wait(
-            id["id"].as_str().unwrap(),
-            Some(std::time::Duration::from_secs(10)),
-        )
-        .unwrap_err();
-    assert!(
-        format!("{result:#}").contains("codex: quota ask threshold reached"),
-        "{result:#}"
-    );
-    assert!(!room.path().join("unexpected-fallback").exists());
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn quota_confirmation_rejects_agent_terminals_and_survives_the_background_runner() -> Result<()> {
+fn background_calls_below_cap_need_no_terminal() -> Result<()> {
     let fixture = fixture_dir()?;
     let home = fixture.path();
     let room = Room::init(home.join("room"))?;
@@ -6021,73 +5972,9 @@ fn quota_confirmation_rejects_agent_terminals_and_survives_the_background_runner
     let budgets = home.join(".config/roomia/budgets");
     fs::write(&budgets, "codex 50 70 50 70\n")?;
 
-    let refused = cli(&room, home)
-        .args(["call", "codex", "at ask", "--override-quota-prediction"])
+    let output = cli(&room, home)
+        .args(["call", "codex", "below cap", "--background"])
         .output()?;
-    assert!(!refused.status.success());
-    assert!(String::from_utf8(refused.stderr)?.contains("ask threshold reached"));
-    let nonterminal = cli(&room, home)
-        .args(["call", "codex", "at ask", "--confirm-quota"])
-        .output()?;
-    assert!(!nonterminal.status.success());
-    assert!(String::from_utf8(nonterminal.stderr)?.contains("interactive terminal"));
-    let spoof = format!(
-        "'{}' --room '{}' call codex 'at ask' --confirm-quota",
-        env!("CARGO_BIN_EXE_roomia"),
-        room.path().display()
-    );
-    let script = terminal_output(
-        fixture_command("/bin/sh", home)
-            .env("SHELL", "/bin/sh")
-            .args([
-                "-c",
-                "exec /usr/bin/script \"$@\" </dev/null",
-                "sh",
-                "-qec",
-                &spoof,
-                "/dev/null",
-            ]),
-    )?;
-    assert!(!script.status.success());
-    let denial = String::from_utf8(script.stdout)?;
-    assert!(
-        denial.contains("outside agent and script sessions")
-            || denial.contains("inherited from a user shell"),
-        "{denial}"
-    );
-    for (marker, value) in [
-        ("ROOMIA_ROLE", "senior"),
-        ("ROOMIA_LEADER", "claude"),
-        ("CLAUDECODE", "1"),
-        ("CODEX_THREAD_ID", "fixture-thread"),
-    ] {
-        // The agent shell creates a new controlling session and removes its own marker
-        // from the roomia command's environment. Its ancestry still identifies the shell.
-        let agent = terminal_output(cli(&room, home).env(marker, value).args([
-            "call",
-            "codex",
-            "at ask",
-            "--confirm-quota",
-        ]))?;
-        assert!(!agent.status.success());
-        assert!(String::from_utf8(agent.stderr)?.contains("outside agent"));
-        room.set_session("codex", "fixture")?;
-        let open = terminal_output(
-            cli(&room, home)
-                .env(marker, value)
-                .args(["open", "codex", "--run"]),
-        )?;
-        assert!(!open.status.success());
-        assert!(String::from_utf8(open.stderr)?.contains("outside agent"));
-    }
-
-    let output = terminal_output(cli(&room, home).args([
-        "call",
-        "codex",
-        "at ask",
-        "--confirm-quota",
-        "--background",
-    ]))?;
     assert!(
         output.status.success(),
         "{}",
@@ -6101,13 +5988,9 @@ fn quota_confirmation_rejects_agent_terminals_and_survives_the_background_runner
     assert_eq!(result["text"], "codex reply", "{result}");
 
     write_codex_quota(home, 70)?;
-    let blocked = terminal_output(cli(&room, home).args([
-        "call",
-        "codex",
-        "at cap",
-        "--confirm-quota",
-        "--override-quota-prediction",
-    ]))?;
+    let blocked = cli(&room, home)
+        .args(["call", "codex", "at cap", "--override-quota-prediction"])
+        .output()?;
     assert!(!blocked.status.success());
     assert!(String::from_utf8(blocked.stderr)?.contains("cap reached"));
     let own_session = terminal_output(cli(&room, home).args(["open", "codex", "--run"]))?;
@@ -6119,14 +6002,41 @@ fn quota_confirmation_rejects_agent_terminals_and_survives_the_background_runner
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn auto_skips_accounts_at_ask_cap_or_with_bad_limits() -> Result<()> {
+fn open_rejects_agent_terminals() -> Result<()> {
+    let fixture = fixture_dir()?;
+    let home = fixture.path();
+    let room = Room::init(home.join("room"))?;
+    write_quota_fixture(&room, home, 50)?;
+    room.set_session("codex", "fixture")?;
+    for (marker, value) in [
+        ("ROOMIA_ROLE", "senior"),
+        ("ROOMIA_LEADER", "claude"),
+        ("CLAUDECODE", "1"),
+        ("CODEX_THREAD_ID", "fixture-thread"),
+    ] {
+        // The marker stays in the terminal owner's environment.
+        let open = terminal_output(
+            cli(&room, home)
+                .env(marker, value)
+                .args(["open", "codex", "--run"]),
+        )?;
+        assert!(!open.status.success());
+        assert!(String::from_utf8(open.stderr)?.contains("outside agent"));
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_skips_accounts_at_cap_or_with_bad_limits() -> Result<()> {
     let fixture = fixture_dir()?;
     let home = fixture.path();
     let room = Room::init(home.join("room"))?;
     write_quota_fixture(&room, home, 50)?;
     let budgets = home.join(".config/roomia/budgets");
 
+    fs::write(&budgets, "codex 50 70 50 70\n")?;
     let ready = cli(&room, home)
         .args(["call", "auto", "Review the architecture"])
         .output()?;
@@ -6136,11 +6046,7 @@ fn auto_skips_accounts_at_ask_cap_or_with_bad_limits() -> Result<()> {
         String::from_utf8_lossy(&ready.stderr)
     );
     assert!(String::from_utf8(ready.stdout)?.contains("codex reply"));
-    for row in [
-        "codex 50 70 50 70",
-        "codex 30 50 50 70",
-        "codex 70 50 50 70",
-    ] {
+    for row in ["codex 70 50", "codex 70 101"] {
         fs::write(&budgets, format!("{row}\n"))?;
         let result = cli(&room, home)
             .args(["call", "auto", "Review the architecture"])
@@ -6201,7 +6107,7 @@ fn auto_skips_accounts_at_ask_cap_or_with_bad_limits() -> Result<()> {
     assert!(!blocked.status.success());
     let error = String::from_utf8(blocked.stderr)?;
     assert!(
-        error.contains("budgets:1") && error.contains("ask < cap"),
+        error.contains("budgets:1") && error.contains("cap must be from 1 to 100"),
         "{error}"
     );
     Ok(())
@@ -6225,7 +6131,7 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
 
     let legacy = cli(&room, home).arg("limits").output()?;
     assert!(legacy.status.success());
-    assert!(String::from_utf8(legacy.stdout)?.contains("5 h ask 30, cap 50 [general]"));
+    assert!(String::from_utf8(legacy.stdout)?.contains("5 h cap 50 [general]"));
     assert!(!call(&room)?.status.success());
 
     let until =
@@ -6235,10 +6141,8 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
         "set",
         "codex",
         "--five-hour",
-        "65",
         "75",
         "--weekly",
-        "50",
         "70",
         "--room",
         "--until",
@@ -6259,7 +6163,7 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
     assert!(effective.status.success());
     assert!(
         String::from_utf8(effective.stdout)?
-            .contains(&format!("5 h ask 65, cap 75 [room override until {until}]"))
+            .contains(&format!("5 h cap 75 [room override until {until}]"))
     );
     assert!(call(&room)?.status.success());
     assert!(!call(&other)?.status.success());
@@ -6302,14 +6206,21 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
         );
     }
 
-    fs::write(&path, &config)?;
+    fs::write(
+        &path,
+        format!("{config}\nask = false\nfive_hour_ask = 'ignored'\nweekly_ask = 101\n"),
+    )?;
+    assert!(call(&room)?.status.success());
     let permanent = terminal_output(cli(&room, home).args(&args[..args.len() - 2]))?;
     assert!(
         permanent.status.success(),
         "{}",
         String::from_utf8_lossy(&permanent.stderr)
     );
-    assert!(!fs::read_to_string(&path)?.contains("until ="));
+    let permanent_config = fs::read_to_string(&path)?;
+    for key in ["until", "ask", "five_hour_ask", "weekly_ask"] {
+        assert!(!permanent_config.contains(&format!("{key} =")));
+    }
     for action in ["limits", "briefing"] {
         let output = cli(&room, home).arg(action).output()?;
         assert!(output.status.success());
@@ -6356,10 +6267,8 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
         "set",
         "codex",
         "--five-hour",
-        "65",
         "75",
         "--weekly",
-        "50",
         "70",
     ]))?;
     assert!(
@@ -6369,7 +6278,7 @@ fn room_limits_set_and_expire_without_changing_general_limits() -> Result<()> {
     );
     assert_eq!(
         fs::read_to_string(&budgets)?,
-        "# kept\nclaude 70 60\ncodex 65 75 50 70 # cap\n"
+        "# kept\nclaude 70 60\ncodex 70 75 # cap\n"
     );
     assert!(call(&other)?.status.success());
     Ok(())
@@ -6400,10 +6309,7 @@ fn limits_only_lists_rows_as_active_when_they_match_an_account() -> Result<()> {
         .output()?;
     assert!(output.status.success());
     let output = String::from_utf8(output.stdout)?;
-    assert!(
-        output.contains("agy weekly ask 50, cap 70 [general]\n"),
-        "{output}"
-    );
+    assert!(output.contains("agy weekly cap 70 [general]\n"), "{output}");
     Ok(())
 }
 

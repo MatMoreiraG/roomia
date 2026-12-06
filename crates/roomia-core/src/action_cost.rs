@@ -234,6 +234,13 @@ pub struct QuotaForecast {
 }
 
 impl QuotaForecast {
+    pub fn for_dispatch(mut self, override_five_hour: bool) -> Self {
+        if override_five_hour {
+            self.five_hour = None;
+        }
+        self
+    }
+
     pub(crate) fn for_window(self, window: &str) -> Option<Prediction> {
         match window {
             "5 h" => self.five_hour,

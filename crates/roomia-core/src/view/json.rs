@@ -119,7 +119,6 @@ fn window_json(quota: &Quota, window: &Window) -> Value {
         value["limit"] = json!(limit);
         value["share_used_percent"] = json!(limit.share_used(window.used));
         value["limit_reached"] = limit.reached(window.used).into();
-        value["ask_reached"] = limit.ask_reached(window.used).into();
     }
     value
 }

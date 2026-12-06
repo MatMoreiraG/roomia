@@ -233,7 +233,7 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let color = match reading.level {
             QuotaLevel::Good => c.good,
-            QuotaLevel::NearAsk => c.warn,
+            QuotaLevel::NearCap => c.warn,
             QuotaLevel::AtCap => c.bad,
         };
         let age = reading.age.as_ref().map(|age| format!("Read {age}"));
@@ -300,7 +300,8 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
         .map(|percent| (percent / 100.0).clamp(0.0, 1.0));
     let track_color = hsla(c.line_soft);
     let used_color = hsla(used_color);
-    let marks = [(reading.ask, hsla(c.warn)), (reading.cap, hsla(c.bad))];
+    let cap = reading.cap;
+    let cap_color = hsla(c.bad);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -324,18 +325,16 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
                 ));
             }
             let mark_width = mark_width.min(width);
-            for (percent, color) in marks {
-                if let Some(percent) = percent {
-                    let x = (width * (f32::from(percent) / 100.0) - mark_width / 2.0)
-                        .clamp(px(0.0), width - mark_width);
-                    window.paint_quad(fill(
-                        gpui::Bounds {
-                            origin: bounds.origin + point(x, px(0.0)),
-                            size: size(mark_width, height),
-                        },
-                        color,
-                    ));
-                }
+            if let Some(cap) = cap {
+                let x = (width * (f32::from(cap) / 100.0) - mark_width / 2.0)
+                    .clamp(px(0.0), width - mark_width);
+                window.paint_quad(fill(
+                    gpui::Bounds {
+                        origin: bounds.origin + point(x, px(0.0)),
+                        size: size(mark_width, height),
+                    },
+                    cap_color,
+                ));
             }
         },
     )

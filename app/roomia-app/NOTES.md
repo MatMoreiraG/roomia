@@ -68,8 +68,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   at least two room rows at the default minimum window height.
   Account-wide readings come from the selected room's read-only snapshot. The last readings stay
   visible while another room loads. With no selection or no readings, the card says "No quota yet."
-  Each window gets its own line with usage, local reset time, and ask and cap marks. Credits appear
-  by the account name when available. Bars turn amber within five percentage points of ask and use
+  Each window gets its own line with usage, local reset time, and a cap mark. Credits appear
+  by the account name when available. Bars turn amber within five percentage points of the cap and use
   the bad colour at cap or when limited. Hover over a window for its details and reading age. Core
   flags readings older than one minute as stale. The card hides local accounts and accounts with
   neither windows nor an error. Accounts with readings come first, in core's order. Accounts with

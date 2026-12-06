@@ -257,7 +257,6 @@ pub struct Config {
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
-    pub confirm_quota: bool,
     pub worktree: Option<bool>,
     pub timeout: Duration,
     pub hard_timeout: Duration,
@@ -286,7 +285,6 @@ impl Default for Config {
             effort: None,
             estimate: None,
             override_quota_prediction: false,
-            confirm_quota: false,
             worktree: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
@@ -1003,14 +1001,14 @@ fn run_call(
         .then(|| read_quota(Utc::now()).with_limits(limits.clone()));
     let quota_checked_at = Utc::now();
     if let Some(quota) = &quota {
-        let check = quota.check_thresholds(config.confirm_quota, forecast, quota_checked_at);
+        let check = quota.check_caps(
+            forecast.for_dispatch(config.override_quota_prediction),
+            quota_checked_at,
+        );
         if let Some(warning) = quota.limits.warning() {
             check.with_context(|| format!("Warning: {warning}"))?;
         } else {
             check?;
-        }
-        if !config.override_quota_prediction {
-            quota.check_prediction(forecast.five_hour, quota_checked_at)?;
         }
     }
     let quota_attempt = quota.as_ref().filter(|_| measured).map(|quota| {
