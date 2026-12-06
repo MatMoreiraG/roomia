@@ -555,7 +555,7 @@ impl Window {
                 Reading::Exact(used) => {
                     return format!(
                         "{:.0}% (read {})",
-                        100.0 - used,
+                        used,
                         read.with_timezone(&Local).format("%H:%M")
                     );
                 }
@@ -566,7 +566,7 @@ impl Window {
                     } else {
                         format!("{minutes} min")
                     };
-                    return format!("~{:.0}% (estimated, last read {age} ago)", 100.0 - used);
+                    return format!("~{:.0}% (estimated, last read {age} ago)", used);
                 }
                 _ => {}
             }
