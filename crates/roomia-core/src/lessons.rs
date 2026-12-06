@@ -210,10 +210,18 @@ impl Log {
             "{} has an invalid lesson header",
             path.display()
         );
-        let entries = lines
-            .map(serde_json::from_str)
-            .collect::<Result<_, _>>()
-            .with_context(|| format!("read {}", path.display()))?;
+        // A blank or broken line (a hand edit) is skipped with a warning, so one bad line does
+        // not stop every later lesson from being logged. The line stays in the file.
+        let mut entries = Vec::new();
+        for (index, line) in lines.enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str(line) {
+                Ok(entry) => entries.push(entry),
+                Err(error) => warn_corrupt(path, Some(index + 2), &format!("{error}")),
+            }
+        }
         let notified = header == Some(NOTIFIED_HEADER);
         Ok(Self {
             entries,
@@ -373,8 +381,22 @@ pub fn review(room: &Path, agent: &str, card: &str) -> Result<Review> {
     review
         .groups
         .sort_by_key(|group| std::cmp::Reverse(group.occurrences));
-    if review.lines > max_lines {
-        atomic_write(&dir.archive(agent), log.text.as_bytes())?;
+    // At the limit, the same point at which `take_notices` calls the log full.
+    if review.lines >= max_lines {
+        // Earlier archives are kept: the active entries are appended after them.
+        let archive = dir.archive(agent);
+        let text = match read_regular(&archive)? {
+            Some(mut old) if !old.is_empty() => {
+                if !old.ends_with('\n') {
+                    old.push('\n');
+                }
+                let entries = log.text.split_once('\n').map_or("", |(_, rest)| rest);
+                old.push_str(entries);
+                old
+            }
+            _ => log.text,
+        };
+        atomic_write(&archive, text.as_bytes())?;
         atomic_write(&path, format!("{HEADER}\n").as_bytes())?;
         review.archived = true;
     }
@@ -470,6 +492,53 @@ mod tests {
         assert_eq!(reviewed.lines, 8);
         assert_eq!(reviewed.groups.len(), 8);
         assert!(reviewed.archived);
+        Ok(())
+    }
+
+    fn entry(text: &str) -> Entry {
+        Entry {
+            date: chrono::Local::now().date_naive(),
+            job: None,
+            text: text.into(),
+            automatic: false,
+        }
+    }
+
+    #[test]
+    fn a_bad_line_is_skipped_and_logging_goes_on() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let path = room.path();
+        append(path, "codex", entry("First"))?;
+        let log = path.join("agents/codex.lessons.log");
+        let mut text = fs::read_to_string(&log)?;
+        text.push_str("\nnot json\n");
+        fs::write(&log, text)?;
+        append(path, "codex", entry("Second"))?;
+        let reviewed = review(path, "codex", "")?;
+        assert_eq!(reviewed.lines, 2);
+        assert!(fs::read_to_string(&log)?.contains("not json"));
+        Ok(())
+    }
+
+    #[test]
+    fn review_archives_at_the_notice_limit_and_keeps_older_archives() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let path = room.path();
+        fs::write(path.join("room.toml"), "[lessons]\nmax_lines = 2\n")?;
+        append(path, "codex", entry("One"))?;
+        append(path, "codex", entry("Two"))?;
+        assert_eq!(take_notices(path)?.len(), 1);
+        // The notice said full at 2 of 2, so the review right after it archives.
+        assert!(review(path, "codex", "")?.archived);
+        append(path, "codex", entry("Three"))?;
+        append(path, "codex", entry("Four"))?;
+        assert!(review(path, "codex", "")?.archived);
+        let archive = fs::read_to_string(path.join("agents/codex.lessons.log.old"))?;
+        for text in ["One", "Two", "Three", "Four"] {
+            assert!(archive.contains(text), "{text} missing from {archive}");
+        }
+        let archived = Log::read(&path.join("agents/codex.lessons.log.old"))?;
+        assert_eq!(archived.entries.len(), 4);
         Ok(())
     }
 }

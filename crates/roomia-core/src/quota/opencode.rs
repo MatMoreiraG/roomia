@@ -52,11 +52,23 @@ fn path(config: &Config) -> PathBuf {
     )
 }
 
-pub(crate) fn opencode_limited(config: &Config, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    read_json::<Cache>(&path(config))
-        .ok()?
-        .limited_until
-        .filter(|until| *until > now)
+/// When the free credits come back, if a limit is in force. An unreadable cache is an error, not
+/// "not limited": the call is refused until the cache can be read, like `free_allowance` reports.
+pub(crate) fn opencode_limited(
+    config: &Config,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<DateTime<Utc>>> {
+    limited_in(&path(config), now)
+}
+
+fn limited_in(path: &Path, now: DateTime<Utc>) -> anyhow::Result<Option<DateTime<Utc>>> {
+    match allowance_in(path, now) {
+        FreeAllowance::Open => Ok(None),
+        FreeAllowance::Until(until) => Ok(Some(until)),
+        FreeAllowance::Unreadable(reason) => {
+            anyhow::bail!("{reason} ({}); fix or remove it", path.display())
+        }
+    }
 }
 
 /// What the free plan allows right now. The provider gives no number, so only the time it said
@@ -358,6 +370,11 @@ mod tests {
             allowance_in(&path, now),
             FreeAllowance::Unreadable(_)
         ));
+        // The dispatch check fails closed on the same unreadable cache.
+        assert!(limited_in(&path, now).is_err());
+        std::fs::write(&path, serde_json::to_vec(&stored_sample()).unwrap()).unwrap();
+        assert_eq!(limited_in(&path, before).unwrap(), Some(now));
+        assert_eq!(limited_in(&path, now).unwrap(), None);
     }
 
     #[test]

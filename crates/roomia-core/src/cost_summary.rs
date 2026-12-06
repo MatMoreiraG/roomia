@@ -45,9 +45,18 @@ pub struct MedianComparison {
 impl MedianComparison {
     pub(crate) fn outliers(&self) -> impl Iterator<Item = &'static str> {
         [
-            (self.input_ratio, "Input tokens far from the room median."),
-            (self.output_ratio, "Output tokens far from the room median."),
-            (self.time_ratio, "Adapter time far from the room median."),
+            (
+                self.input_ratio,
+                "Input tokens far from this agent's median.",
+            ),
+            (
+                self.output_ratio,
+                "Output tokens far from this agent's median.",
+            ),
+            (
+                self.time_ratio,
+                "Adapter time far from this agent's median.",
+            ),
         ]
         .into_iter()
         .filter_map(|(ratio, text)| {
@@ -235,6 +244,14 @@ mod tests {
         assert_eq!(median.input_ratio, Some(3.0));
         assert_eq!(median.output_ratio, Some(2.0));
         assert_eq!(median.outliers().count(), 3);
+        // The median is the agent's own (codex jobs are left out), and the text says so.
+        assert!(
+            median
+                .outliers()
+                .all(|text| text.ends_with("far from this agent's median.")),
+            "{:?}",
+            median.outliers().collect::<Vec<_>>()
+        );
         assert!(
             line.starts_with("Cost: 600k input (300k cached), 6k output, 6m 10s."),
             "{line}"

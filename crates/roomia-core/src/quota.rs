@@ -120,11 +120,23 @@ impl Quota {
             .iter()
             .all(|window| window.used == Reading::Unknown)
         {
-            Some("No current agy quota reading".to_owned())
+            Some(agy::NO_READING.to_owned())
         } else {
             None
         };
-        for diagnostic in self.limits.error().into_iter().chain(self.limits.warning()) {
+        // The window status and the limit diagnostics are worked out again for the selected
+        // windows; any other part of the error (a reader error) is kept.
+        let recomputed = [agy::LIMITED_MESSAGE, agy::NO_READING]
+            .into_iter()
+            .chain(self.limits.error())
+            .chain(self.limits.warning())
+            .collect::<Vec<_>>();
+        let kept = self
+            .error
+            .iter()
+            .flat_map(|error| error.split("; "))
+            .filter(|part| !recomputed.contains(part));
+        for diagnostic in kept.chain(self.limits.error()).chain(self.limits.warning()) {
             error = Some(match error {
                 Some(existing) => format!("{existing}; {diagnostic}"),
                 None => diagnostic.to_owned(),
@@ -937,5 +949,17 @@ mod tests {
             assert_eq!(fallback.windows[0].name, "5 h Gemini");
             assert!(fallback.check_caps(Default::default(), now).is_err());
         }
+
+        // A reader error survives the narrowing; the window status is worked out again.
+        let mut broken = agy.clone();
+        broken.windows[1].used = Reading::Limited;
+        broken.error = Some(format!("cache unreadable; {}", agy::LIMITED_MESSAGE));
+        let claude = broken.for_model(Some("claude-opus-5-5-high"));
+        assert_eq!(claude.error.as_deref(), Some("cache unreadable"));
+        let gemini = broken.for_model(Some("gemini-4-carbon-high"));
+        assert_eq!(
+            gemini.error,
+            Some(format!("{}; cache unreadable", agy::LIMITED_MESSAGE))
+        );
     }
 }

@@ -133,6 +133,25 @@ fn parse_toml_entry(name: &str, value: &toml::Value) -> Result<Caps> {
     let table = value
         .as_table()
         .context("account budgets must be a table")?;
+    // Other keys (notes) are kept, but one that looks like a misspelled budget key, such as
+    // `weekly_cop`, would leave the account with no cap and no warning, so it is an error.
+    for key in table.keys() {
+        let known = matches!(
+            key.as_str(),
+            "ask" | "weekly_ask" | "weekly_cap" | "five_hour_ask" | "five_hour_cap"
+        );
+        let lower = key.to_ascii_lowercase();
+        let budget_like = ["weekly", "five", "5"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            || ["cap", "ask"]
+                .iter()
+                .any(|word| lower == *word || lower.ends_with(&format!("_{word}")));
+        ensure!(
+            known || !budget_like,
+            "unknown key {key:?}: expected weekly_cap, five_hour_cap, weekly_ask or five_hour_ask"
+        );
+    }
     let weekly = validate_window_budget(
         parse_toml_pct(table, "weekly_ask")?,
         parse_toml_pct(table, "weekly_cap")?,
@@ -1219,6 +1238,9 @@ mod tests {
             ),
             ("claude = 60\n", "claude"),
             ("[\"bad/name\"]\nfive_hour_cap = 60\n", "bad/name"),
+            // A typo in a key is an error, not an account with no cap.
+            ("[claude]\nweekly_cop = 50\n", "claude"),
+            ("[claude]\nweekly_cap = 80\nfive_hour_cop = 50\n", "claude"),
         ] {
             let mut budgets = Budgets::default();
             budgets.parse_toml(Path::new("budgets.toml"), text);

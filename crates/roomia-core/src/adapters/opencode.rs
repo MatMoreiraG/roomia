@@ -60,7 +60,7 @@ pub(super) fn call(
         prompt,
         |room, config, role, session, prompt| {
             if agent == "opencode"
-                && let Some(until) = opencode_limited(config, Utc::now())
+                && let Some(until) = opencode_limited(config, Utc::now())?
             {
                 return Err(FreeLimit {
                     until: Some(until),

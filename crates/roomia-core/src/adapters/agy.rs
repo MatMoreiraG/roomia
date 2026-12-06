@@ -112,14 +112,16 @@ impl Adapter for Agy {
                 parsed.expect("successful status")
             },
         );
-        if let Some(usage) = usage {
-            record_agy(
+        if let Some(usage) = usage
+            && let Err(error) = record_agy(
                 &self.0.home,
                 room.path(),
                 usage,
                 refused,
                 self.0.model.as_deref(),
-            );
+            )
+        {
+            eprintln!("warning: agy quota not recorded or refreshed: {error:#}");
         }
         result
     }

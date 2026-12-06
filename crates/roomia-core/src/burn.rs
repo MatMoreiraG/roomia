@@ -80,7 +80,20 @@ pub fn load(path: &Path) -> Vec<Sample> {
 }
 
 /// Append the windows of `quota` read after the newest sample already kept for them.
+/// The status line and the MCP server both record, so the read, append and trim run under a lock
+/// on the readings folder; otherwise a sample is appended twice or a trim drops another's append.
 pub fn record(path: &Path, quota: &Quota) -> anyhow::Result<()> {
+    if !quota.windows.iter().any(|window| sample(window).is_some()) {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let lock = fs::File::open(parent)?;
+    lock.lock()?;
+    let _guard = crate::state::UnlockOnDrop(lock);
     let old = load(path);
     let new: Vec<_> = quota
         .windows
@@ -94,9 +107,6 @@ pub fn record(path: &Path, quota: &Quota) -> anyhow::Result<()> {
         .collect();
     if new.is_empty() {
         return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
     }
     if old.len() + new.len() > TRIM_AT {
         let kept = old.len() + new.len() - KEEP;
@@ -198,6 +208,28 @@ mod tests {
         let current = window("5 h", 61.0, 0, 120);
         let rate = rate(&samples, &current, now()).unwrap();
         assert!((rate - 21.0).abs() < 0.01, "{rate}");
+    }
+
+    #[test]
+    fn concurrent_records_keep_each_sample_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("readings.jsonl");
+        for round in 0..15 {
+            std::thread::scope(|threads| {
+                for _ in 0..8 {
+                    threads.spawn(|| {
+                        let reading = window("5 h", round as f32, 60 - round, 120);
+                        record(&path, &quota(vec![reading])).unwrap();
+                    });
+                }
+            });
+        }
+        // 15 distinct readings, each kept once, trimmed to KEEP after passing TRIM_AT.
+        let samples = load(&path);
+        let mut used: Vec<_> = samples.iter().map(|sample| sample.used as i64).collect();
+        used.dedup();
+        assert_eq!(used.len(), samples.len(), "{samples:?}");
+        assert_eq!(*used.last().unwrap(), 14);
     }
 
     #[test]

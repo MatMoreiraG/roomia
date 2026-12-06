@@ -97,7 +97,10 @@ pub fn refresh_quotas(
             .check_reported_caps(Default::default(), Utc::now())
             .is_ok()
     {
-        quota::refresh_agy(&Config::default().home, room);
+        // The refresh reads the free `/usage` screen; a failure leaves the old reading in place.
+        if let Err(error) = quota::refresh_agy(&Config::default().home, room) {
+            eprintln!("warning: agy quota refresh failed: {error:#}");
+        }
     }
     // Cursor and Devin: read their usage screens when the saved reading is older than its
     // interval. A failure is saved with the reading and shown in the quota, so it is not an
