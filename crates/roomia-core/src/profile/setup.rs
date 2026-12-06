@@ -208,6 +208,10 @@ pub fn check_answer(setting: &str, value: &toml::Value) -> Result<()> {
 
 /// Why `name` cannot name a new profile, if it cannot.
 pub fn check_new_name(name: &str) -> Result<PathBuf> {
+    check_new_name_in(&dir()?, name)
+}
+
+fn check_new_name_in(profiles: &Path, name: &str) -> Result<PathBuf> {
     ensure!(
         valid_name(name),
         "invalid profile name {name:?}: use lowercase letters, digits, - and _"
@@ -216,7 +220,7 @@ pub fn check_new_name(name: &str) -> Result<PathBuf> {
         name != STANDARD,
         "standard is roomia's own profile; choose another name"
     );
-    let path = dir()?.join(format!("{name}.toml"));
+    let path = profiles.join(format!("{name}.toml"));
     if path.try_exists()? {
         bail!(
             "profile {name} already exists at {}; roomia never rewrites a profile, so choose \
@@ -229,7 +233,12 @@ pub fn check_new_name(name: &str) -> Result<PathBuf> {
 
 /// Writes a new profile file; refuses to replace one.
 pub fn save(name: &str, text: &str) -> Result<PathBuf> {
-    let path = check_new_name(name)?;
+    save_in(&dir()?, name, text)
+}
+
+/// [`save`] into the folder `profiles`.
+pub(crate) fn save_in(profiles: &Path, name: &str, text: &str) -> Result<PathBuf> {
+    let path = check_new_name_in(profiles, name)?;
     Profile::parse(name, Source::File(path.clone()), text)?;
     fs::create_dir_all(path.parent().context("profile path has no folder")?)?;
     let mut file = match fs::OpenOptions::new()
