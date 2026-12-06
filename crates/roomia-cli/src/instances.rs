@@ -4,6 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     adapter::{Config, SecretEnv},
+    adapters::{cursor, devin},
     instances::Instance,
     quota::{self, Budgets, Quota},
     route::Settings,
@@ -98,6 +99,28 @@ pub fn refresh_quotas(
     {
         quota::refresh_agy(&Config::default().home, room);
     }
+    // Cursor and Devin: read their usage screens when the saved reading is older than its
+    // interval. A failure is saved with the reading and shown in the quota, so it is not an
+    // error here.
+    let home = Config::default().home;
+    let usable = |adapter: Agent, cli: &str| {
+        instances
+            .iter()
+            .find(|instance| instance.adapter() == adapter)
+            .is_some_and(|instance| {
+                executable(workspace, cli.as_ref())
+                    && instance
+                        .quota(room, settings, &Budgets::load(Some(room)))
+                        .check_reported_caps(Default::default(), Utc::now())
+                        .is_ok()
+            })
+    };
+    if usable(Agent::Cursor, cursor::CLI) {
+        let _ = quota::refresh_cursor(&home);
+    }
+    if usable(Agent::Devin, devin::CLI) {
+        let _ = quota::refresh_devin(&home, workspace);
+    }
     Ok(())
 }
 
@@ -141,6 +164,7 @@ fn stale_accounts(
 /// stops the rest.
 pub fn refresh_accounts(
     path: &Path,
+    workspace: &Path,
     settings: &Settings,
     instances: &[Instance],
     named: bool,
@@ -166,6 +190,22 @@ pub fn refresh_accounts(
                 );
             }
             continue;
+        } else if matches!(instance.adapter(), Agent::Cursor | Agent::Devin) {
+            // `refresh_quotas` already read it if it was past its interval; `--force` reads now.
+            let home = Config::default().home;
+            let result = match (force, instance.adapter()) {
+                (true, Agent::Cursor) => Some(quota::refresh_cursor_forced(&home)),
+                (true, _) => Some(quota::refresh_devin_forced(&home, workspace)),
+                (false, _) => None,
+            };
+            match result {
+                Some(Ok(())) => lines.push(format!("{name}: refreshed")),
+                Some(Err(error)) => lines.push(format!("{name}: not refreshed: {error:#}")),
+                None if named => lines.push(format!(
+                    "{name}: read again when older than its interval; --force reads it now"
+                )),
+                None => {}
+            }
         } else if !matches!(instance.adapter(), Agent::Claude | Agent::Codex) {
             if named {
                 lines.push(format!("{name}: refresh is not supported for this agent"));

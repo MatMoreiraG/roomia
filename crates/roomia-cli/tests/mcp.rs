@@ -743,11 +743,11 @@ fn scripted_conversation() -> Result<()> {
     assert_eq!(quotas["quotas"][3]["plan"], "free");
     assert_eq!(quotas["quotas"][4]["agent"], "copilot");
     assert!(quotas["quotas"][4]["plan"].is_null());
-    // Cursor shows no balance: unknown, with no plan.
+    // Cursor has no reading in a fresh cache: unknown, with no plan.
     assert_eq!(quotas["quotas"][5]["agent"], "cursor");
     assert!(quotas["quotas"][5]["plan"].is_null());
     assert_eq!(quotas["quotas"][5]["windows"][0]["used"]["kind"], "unknown");
-    // Devin shows no balance either: unknown, with no plan.
+    // So has Devin: unknown, with no plan.
     assert_eq!(quotas["quotas"][6]["agent"], "devin");
     assert!(quotas["quotas"][6]["plan"].is_null());
     assert_eq!(quotas["quotas"][6]["windows"][0]["used"]["kind"], "unknown");

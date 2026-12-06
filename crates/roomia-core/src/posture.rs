@@ -633,7 +633,9 @@ fn reading_tip(adapter: Option<&str>) -> &'static str {
             " OpenCode reports a usage estimate when Roomia has learned its free allowance."
         }
         Some("copilot") => " Check the GitHub CLI login and the Copilot quota settings.",
-        Some("cursor") | Some("devin") => " The CLI shows no balance, so its quota stays unknown.",
+        Some("cursor") | Some("devin") => {
+            " Run `roomia quota --refresh --force` to read it from the CLI."
+        }
         Some(_) => "",
         None => " Set ROOMIA_LEADER in this session or [posture] leader to your account name.",
     }

@@ -333,8 +333,8 @@ impl Instance {
                 }
                 Mode::Refresh => quota::copilot::read(settings.copilot(), &config.home, now),
             },
-            Agent::Cursor => cursor::quota(),
-            Agent::Devin => devin::quota(),
+            Agent::Cursor => quota::read_cursor(&config.home, now),
+            Agent::Devin => quota::read_devin(&config.home, now),
             Agent::Local => crate::adapters::local::quota(),
             Agent::Opencode => match mode {
                 Mode::ReadOnly => quota::read_opencode_cached(&config, now),

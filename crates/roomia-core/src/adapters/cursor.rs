@@ -3,8 +3,8 @@
 //! A call runs `agent -p --trust --output-format json` in the call's workdir and reads the one
 //! `{"type":"result",...}` object it prints. A read-only call adds `--mode ask` and runs inside
 //! roomia's role sandbox, which mounts the workspace and room read-only; a writing call adds
-//! `--force` so the CLI applies its edits in the job's checkout. Cursor shows no balance, so the
-//! quota is unknown. The login stays in the user's Cursor account: roomia only runs the CLI, never
+//! `--force` so the CLI applies its edits in the job's checkout. The quota comes
+//! from `quota::read_cursor` (`agent usage`). The login stays in the user's Cursor account: roomia only runs the CLI, never
 //! reads its credentials, and drops `CURSOR_API_KEY` from the child environment.
 
 use std::{
@@ -95,7 +95,7 @@ impl Adapter for Cursor {
     }
 
     fn quota(&self, _room: &Room) -> Quota {
-        quota()
+        crate::quota::read_cursor(&self.0.home, Utc::now())
     }
 }
 
@@ -228,8 +228,9 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
     )
 }
 
-/// Cursor shows no balance or reset, so the reading is always unknown. With no plan, routing
-/// treats it as paid with no reading: last on a weight tie.
+/// The quota before any reading (or after one that failed): unknown. With no plan, routing
+/// treats it as paid with no reading: last on a weight tie. `quota::read_cursor` returns this
+/// until `agent usage` has been read.
 pub fn quota() -> Quota {
     Quota {
         agent: "cursor".into(),
@@ -242,7 +243,7 @@ pub fn quota() -> Quota {
         }],
         limits: Default::default(),
         plan: None,
-        error: Some("Cursor shows no balance; quota unknown".into()),
+        error: Some("Cursor quota not read yet; quota unknown".into()),
     }
 }
 
