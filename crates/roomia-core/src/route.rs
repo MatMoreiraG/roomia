@@ -971,6 +971,8 @@ pub fn route(
             if strength.adapter == "local" && !local_available() {
                 return None;
             }
+            let configured_model = settings.model(&quota.agent);
+            let quota = quota.for_model(configured_model);
             if let Err(error) = quota.check_caps(Default::default(), now) {
                 limited.push(error);
                 return None;
@@ -988,32 +990,31 @@ pub fn route(
                 if reset.is_some_and(|reset| reset <= chrono::TimeDelta::zero()) {
                     continue;
                 }
-                match window.name.as_str() {
-                    "5 h" | "Free" if used >= 90.0 => return None,
-                    "Weekly" if used >= 95.0 => return None,
-                    "5 h"
-                        if window.read_at.is_some_and(|at| {
-                            at <= now && now - at < crate::quota::STALE_READING
-                        }) && let Some((points_left, _)) =
-                            quota.window_headroom(window, now) =>
+                if (window.is_five_hour() || window.name == "Free") && used >= 90.0 {
+                    return None;
+                }
+                if window.is_weekly() && used >= 95.0 {
+                    return None;
+                }
+                if window.is_five_hour() {
+                    if window
+                        .read_at
+                        .is_some_and(|at| at <= now && now - at < crate::quota::STALE_READING)
+                        && let Some((points_left, _)) = quota.window_headroom(window, now)
                     {
                         five_hour = Some(FiveHourHeadroom {
                             points_left,
                             seconds_until_reset: reset.map(|duration| duration.num_seconds()),
                         });
                     }
-                    "Weekly" => {
-                        let days =
-                            reset.map_or(7.0, |duration| duration.as_seconds_f64() / 86400.0);
-                        let share_used = quota
-                            .limits
-                            .for_window(window)
-                            .and_then(|cap| cap.share_used(Reading::Exact(used)))
-                            .unwrap_or(used);
-                        let daily = f64::from(100.0 - share_used) / days.max(0.5);
-                        headroom = Some(headroom.map_or(daily, |previous| previous.min(daily)));
-                    }
-                    _ => {}
+                } else if window.is_weekly() {
+                    let days = reset.map_or(7.0, |duration| duration.as_seconds_f64() / 86400.0);
+                    let share_used = quota
+                        .limit_for(window)
+                        .and_then(|cap| cap.share_used(Reading::Exact(used)))
+                        .unwrap_or(used);
+                    let daily = f64::from(100.0 - share_used) / days.max(0.5);
+                    headroom = Some(headroom.map_or(daily, |previous| previous.min(daily)));
                 }
             }
             // Pace: credits left / days left. Above the threshold a large task prefers copilot; at or below, keep the surplus.
@@ -1674,6 +1675,97 @@ model = 'example/claude' # Model override
         fs::remove_file(dir.path().join("routing.toml"))?;
         Room::open(dir.path())?.ensure_routing_config()?;
         assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        Ok(())
+    }
+
+    #[test]
+    fn agy_routing_uses_the_configured_model_family_or_lowest() -> Result<()> {
+        let now: DateTime<Utc> = "2026-12-06T03:10:00Z".parse()?;
+        let quotas = [
+            Quota {
+                agent: "agy".into(),
+                windows: vec![
+                    Window {
+                        name: "5 h Claude".into(),
+                        used: Reading::Exact(92.0),
+                        resets_at: Some(now + chrono::TimeDelta::hours(4)),
+                        read_at: Some(now - chrono::TimeDelta::minutes(5)),
+                        credits: None,
+                    },
+                    Window {
+                        name: "5 h Gemini".into(),
+                        used: Reading::Exact(3.0),
+                        resets_at: Some(now + chrono::TimeDelta::hours(4)),
+                        read_at: Some(now - chrono::TimeDelta::minutes(5)),
+                        credits: None,
+                    },
+                ],
+                limits: Limits::default(),
+                plan: Some("AI Pro or Ultra".into()),
+                error: None,
+            },
+            Quota {
+                agent: "codex".into(),
+                windows: vec![Window {
+                    name: "Weekly".into(),
+                    used: Reading::Exact(50.0),
+                    resets_at: Some(now + chrono::TimeDelta::days(3)),
+                    read_at: Some(now),
+                    credits: None,
+                }],
+                limits: Limits::default(),
+                plan: None,
+                error: None,
+            },
+        ];
+
+        // Gemini model uses 5 h Gemini (3% used): agy is eligible and wins by weight.
+        let gemini_settings = Settings::parse(
+            "[agy]\nweight = 5\nmodel = 'gemini-4-carbon-high'\n[codex]\nweight = 1",
+        )?;
+        let decision = route(
+            "Design a cache",
+            None,
+            None,
+            &quotas,
+            &gemini_settings,
+            now,
+            || true,
+        )?;
+        assert_eq!(decision.agent, "agy");
+        assert!(
+            decision.reason.contains("5h 97.0 points left"),
+            "{}",
+            decision.reason
+        );
+
+        // Claude model uses 5 h Claude (92% >= 90%): agy is skipped.
+        let claude_settings = Settings::parse(
+            "[agy]\nweight = 5\nmodel = 'claude-opus-5-5-high'\n[codex]\nweight = 1",
+        )?;
+        let decision = route(
+            "Design a cache",
+            None,
+            None,
+            &quotas,
+            &claude_settings,
+            now,
+            || true,
+        )?;
+        assert_eq!(decision.agent, "codex");
+
+        // Unknown/omitted model falls back to the lowest family (5 h Claude at 92%): agy is skipped.
+        let default_settings = Settings::parse("[agy]\nweight = 5\n[codex]\nweight = 1")?;
+        let decision = route(
+            "Design a cache",
+            None,
+            None,
+            &quotas,
+            &default_settings,
+            now,
+            || true,
+        )?;
+        assert_eq!(decision.agent, "codex");
         Ok(())
     }
 }

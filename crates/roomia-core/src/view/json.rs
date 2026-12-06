@@ -115,7 +115,7 @@ fn window_json(quota: &Quota, window: &Window) -> Value {
     if let Some(credits) = window.credits {
         value["credits"] = json!({"used": credits.used, "cap": credits.cap});
     }
-    if let Some(limit) = quota.limits.for_window(window) {
+    if let Some(limit) = quota.limit_for(window) {
         value["limit"] = json!(limit);
         value["share_used_percent"] = json!(limit.share_used(window.used));
         value["limit_reached"] = limit.reached(window.used).into();

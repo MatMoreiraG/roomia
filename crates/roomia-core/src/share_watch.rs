@@ -156,7 +156,9 @@ fn approaching(
         }
         let used = sample.used;
         let before = last.insert(window.name.clone(), sample);
-        let (Some(before), Some(limit)) = (before, limits.for_window(window)) else {
+        let (Some(before), Some(limit)) =
+            (before, crate::quota::limit_in(&quota.agent, limits, window))
+        else {
             continue;
         };
         if read_at <= before.at
@@ -198,7 +200,7 @@ fn reached(
         {
             continue;
         }
-        if let Some(limit) = limits.for_window(window)
+        if let Some(limit) = crate::quota::limit_in(&quota.agent, limits, window)
             && limit.reached(window.used)
         {
             let resets = window.resets_at.map_or_else(String::new, |reset| {
