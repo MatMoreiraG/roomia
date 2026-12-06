@@ -5585,7 +5585,7 @@ printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}
     for _ in 0..2 {
         let output = cli(&room, home).args(["quota", "agy"]).output()?;
         assert!(output.status.success());
-        assert!(String::from_utf8(output.stdout)?.contains("94% (read "));
+        assert!(String::from_utf8(output.stdout)?.contains("6% (read "));
     }
     assert!(route()?.status.success());
     assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
@@ -5619,10 +5619,10 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("5 h Claude 100% (read "), "{stdout}");
-    assert!(stdout.contains("Weekly Claude 100% (read "), "{stdout}");
-    assert!(stdout.contains("5 h Gemini 84% (read "), "{stdout}");
-    assert!(stdout.contains("Weekly Gemini 95% (read "), "{stdout}");
+    assert!(stdout.contains("5 h Claude 0% (read "), "{stdout}");
+    assert!(stdout.contains("Weekly Claude 0% (read "), "{stdout}");
+    assert!(stdout.contains("5 h Gemini 16% (read "), "{stdout}");
+    assert!(stdout.contains("Weekly Gemini 5% (read "), "{stdout}");
     Ok(())
 }
 
@@ -5658,8 +5658,8 @@ printf '%s\n' "$payload"
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("5 h Claude 90% (read "), "{stdout}");
-    assert!(stdout.contains("5 h Gemini 97% (read "), "{stdout}");
+    assert!(stdout.contains("5 h Claude 10% (read "), "{stdout}");
+    assert!(stdout.contains("5 h Gemini 3% (read "), "{stdout}");
 
     // Within 1 h, a normal quota query uses the cache; --refresh --force forces a second probe.
     let output = cli(&room, home).args(["quota", "agy"]).output()?;

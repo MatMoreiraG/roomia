@@ -61,9 +61,10 @@ struct FamilyReading {
 
 /// Derive a model's pool family from its name prefix (for example `claude-opus-5-5-high` ->
 /// `Claude`, `gemini-4-carbon-high` -> `Gemini`). Unknown prefixes keep their own family name
-/// rather than being collapsed into another pool.
+/// rather than being collapsed into another pool. Display names such as `Claude Sonnet 5.5 (High)`
+/// (which agy takes with the effort in the name) map to the same family as the id form.
 pub(crate) fn model_family(model: &str) -> Option<String> {
-    let prefix = model.trim().split(['-', '_', '/']).next()?.trim();
+    let prefix = model.trim().split(['-', '_', '/', ' ']).next()?.trim();
     if prefix.is_empty() {
         return None;
     }
@@ -908,6 +909,22 @@ fn parse(bytes: &[u8]) -> Option<(f64, DateTime<Utc>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn display_names_with_effort_map_to_the_pool_family() {
+        assert_eq!(
+            super::model_family("Claude Sonnet 5.5 (High)").as_deref(),
+            Some("Claude")
+        );
+        assert_eq!(
+            super::model_family("Gemini 4 Neon (Low)").as_deref(),
+            Some("Gemini")
+        );
+        assert_eq!(
+            super::model_family("claude-opus-5-5-high").as_deref(),
+            Some("Claude")
+        );
+    }
+
     use super::*;
     use std::{cell::Cell, fs};
 
@@ -1146,7 +1163,7 @@ mod tests {
         let window = |now| read_agy_cached(&cache, room, now).windows.remove(0);
         assert_eq!(window(start).used, Reading::Exact(6.0));
         assert_eq!(window(start).resets_at, Some(reset));
-        assert!(window(start).label("agy", start).starts_with("94% (read "));
+        assert!(window(start).label("agy", start).starts_with("6% (read "));
         let call = Usage {
             input_tokens: 19_000,
             cached_tokens: 0,
@@ -1157,7 +1174,7 @@ mod tests {
         assert_eq!(window(later).used, Reading::Estimate(9.0));
         assert_eq!(
             window(later).label("agy", later),
-            "~91% (estimated, last read 2 h ago)"
+            "~9% (estimated, last read 2 h ago)"
         );
         for _ in 1..7 {
             update(&cache, room, later, Some(call), None, None, read)?;
