@@ -1,6 +1,7 @@
 //! The latest leader session per room and account, kept after the process exits.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -85,17 +86,32 @@ fn room_history(dir: &Path, room: &Path) -> PathBuf {
 /// The saved session of each account for this room, most recently used first. Reads only.
 pub fn sessions_for(dir: &Path, room: &Path) -> Vec<LastSession> {
     let room = canonical(room);
-    let mut sessions: Vec<LastSession> = fs::read_dir(room_history(dir, &room))
+    let mut sessions: Vec<LastSession> = read_sessions(&room_history(dir, &room))
+        .filter(|saved| saved.room == room)
+        .collect();
+    sessions.sort_by(|a, b| (b.last_used, &b.run).cmp(&(a.last_used, &a.run)));
+    sessions
+}
+
+/// Rooms with saved leader sessions, including rooms that have never had a job.
+pub fn saved_rooms(dir: &Path) -> BTreeSet<PathBuf> {
+    fs::read_dir(dir.join("last"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .flat_map(|entry| read_sessions(&entry.path()))
+        .map(|saved| saved.room)
+        .collect()
+}
+
+fn read_sessions(directory: &Path) -> impl Iterator<Item = LastSession> + use<> {
+    fs::read_dir(directory)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
         .filter_map(|path| read_json(&path))
-        .filter(|saved: &LastSession| saved.room == room)
-        .collect();
-    sessions.sort_by(|a, b| (b.last_used, &b.run).cmp(&(a.last_used, &a.run)));
-    sessions
 }
 
 /// The most recent room session, when it can be resumed and there is no running leader.

@@ -180,8 +180,9 @@ fn main() -> ExitCode {
                 ..Default::default()
             },
             move |window, cx| {
-                let app =
-                    cx.new(|cx| views::RoomiaApp::new(theme, source, settings_source, options, cx));
+                let app = cx.new(|cx| {
+                    views::RoomiaApp::new(theme, source, settings_source, options, window, cx)
+                });
                 // Closing with running jobs or leaders asks first (see `views::close_jobs` and
                 // `views::terminal`).
                 let weak = app.downgrade();

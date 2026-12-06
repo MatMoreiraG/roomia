@@ -30,7 +30,7 @@ use crate::{
         dropdown::Dropdown,
         job_read,
         jobs::JobsTab,
-        leader,
+        leader::{self, SwitchEvent, SwitchPhase, Switching},
         memory::MemoryTab,
         quota_refresh::Refresh,
         read,
@@ -38,7 +38,11 @@ use crate::{
     },
     theme::{Loaded, Theme, ThemeSource},
 };
-use roomia_core::settings::{Settings, SettingsFile};
+use roomia_core::{
+    leader_switch, leaders,
+    room::Room,
+    settings::{Settings, SettingsFile},
+};
 use terminal::{Closing, LeaderPane};
 use widgets::{Fonts, Icon, hsla, icon};
 
@@ -165,6 +169,7 @@ pub struct RoomiaApp {
     home: Option<PathBuf>,
     /// Leader terminals by room folder. They stay alive while another room is shown.
     leaders: HashMap<PathBuf, LeaderPane>,
+    switching: HashMap<PathBuf, Switching>,
     /// The roomia binary to run, or why there is none.
     roomia: Result<PathBuf, String>,
     /// The last failed start, by room.
@@ -195,6 +200,7 @@ impl RoomiaApp {
         source: ThemeSource,
         settings_source: SettingsSource,
         options: Options,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let fonts = Fonts::resolve(&theme, cx);
@@ -204,7 +210,7 @@ impl RoomiaApp {
         let sidebar_open = theme.layout.sidebar_open;
         let mut tasks = vec![
             Self::watch_rooms(cx),
-            Self::watch_selected_room(cx),
+            Self::watch_selected_room(window, cx),
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
             Self::watch_files(source, settings_source, cx),
@@ -286,6 +292,7 @@ impl RoomiaApp {
             quota_refresh_task: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
             leaders: HashMap::new(),
+            switching: HashMap::new(),
             roomia,
             start_error: None,
             closing: Closing::Open,
@@ -299,7 +306,9 @@ impl RoomiaApp {
     }
 
     fn watch_rooms(cx: &mut Context<Self>) -> Task<()> {
+        let started = chrono::Utc::now();
         cx.spawn(async move |this, cx| {
+            let mut startup = true;
             loop {
                 let Ok(show_temporary) =
                     this.read_with(cx, |app, _| app.settings.sidebar.show_temporary)
@@ -308,8 +317,29 @@ impl RoomiaApp {
                 };
                 let (entries, took) = cx
                     .background_executor()
-                    .spawn(async move { read::rooms(show_temporary) })
+                    .spawn(async move {
+                        let (mut entries, took) = read::rooms(show_temporary || startup);
+                        if startup && let Ok(entries) = &mut entries {
+                            let mut saved = leaders::directory()
+                                .map(|dir| leaders::saved_rooms(&dir))
+                                .unwrap_or_default();
+                            for entry in entries.iter() {
+                                saved.remove(&entry.room);
+                                if entry.exists && entry.leaders.is_empty() {
+                                    leader::clear_stale_switch(&entry.room, started);
+                                }
+                            }
+                            for room in saved {
+                                leader::clear_stale_switch(&room, started);
+                            }
+                            if !show_temporary {
+                                entries.retain(|entry| !entry.temporary);
+                            }
+                        }
+                        (entries, took)
+                    })
                     .await;
+                startup &= entries.is_err();
                 let alive = this.update(cx, |app, cx| {
                     app.index_took = Some(took);
                     let first = !app.shell.index_loaded();
@@ -332,18 +362,61 @@ impl RoomiaApp {
         })
     }
 
-    fn watch_selected_room(cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |this, cx| {
+    fn watch_selected_room(window: &Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.room_ms)) else {
                     break;
                 };
                 cx.background_executor().timer(every).await;
-                let Ok(selected) =
-                    this.read_with(cx, |app, _| app.shell.selected().map(Path::to_owned))
-                else {
+                let Ok((selected, pending)) = this.read_with(cx, |app, _| {
+                    let pending = app
+                        .switching
+                        .iter()
+                        .filter(|(_, switch)| switch.phase == SwitchPhase::Waiting)
+                        .map(|(path, switch)| (path.clone(), switch.id.clone()))
+                        .collect::<Vec<_>>();
+                    (app.shell.selected().map(Path::to_owned), pending)
+                }) else {
                     break;
                 };
+                if !pending.is_empty() {
+                    let ready = cx
+                        .background_executor()
+                        .spawn(async move {
+                            pending
+                                .into_iter()
+                                .map(|(path, id)| {
+                                    let ready = Room::open(&path)
+                                        .is_ok_and(|room| leader_switch::ready(&room, &id));
+                                    (path, id, ready)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        let timeout = Duration::from_secs(app.settings.switch.timeout_s);
+                        let now = Instant::now();
+                        for (path, id, ready) in ready {
+                            if app
+                                .switching
+                                .get(&path)
+                                .is_some_and(|switch| switch.id == id)
+                            {
+                                app.advance_switch(
+                                    &path,
+                                    SwitchEvent::Poll {
+                                        ready,
+                                        now,
+                                        timeout,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                    });
+                }
                 if let Some(path) = selected {
                     Self::read_room(this.clone(), path, cx).await;
                 }

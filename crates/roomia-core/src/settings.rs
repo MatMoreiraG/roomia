@@ -56,6 +56,7 @@ pub struct Settings {
     pub jobs: Jobs,
     pub close: Close,
     pub leader: Leader,
+    pub switch: Switch,
     pub terminal: Terminal,
     pub profile: ProfileSettings,
     pub posture: PostureSettings,
@@ -120,6 +121,12 @@ pub struct Close {
 #[serde(default)]
 pub struct Leader {
     pub end_grace_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Switch {
+    pub timeout_s: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +257,12 @@ impl Default for Close {
 impl Default for Leader {
     fn default() -> Self {
         Self { end_grace_ms: 1500 }
+    }
+}
+
+impl Default for Switch {
+    fn default() -> Self {
+        Self { timeout_s: 600 }
     }
 }
 
@@ -404,6 +417,13 @@ pub const FIELDS: &[Field] = &[
         kind: number(200, 600_000, "ms"),
         applies: Applies::Live,
         help: "Chairs, cards, leader status and quota of the selected room.",
+    },
+    Field {
+        key: "switch.timeout_s",
+        label: "Leader handoff timeout",
+        kind: number(1, u64::MAX, "s"),
+        applies: Applies::Live,
+        help: "How long to wait for a handoff before showing that none has arrived.",
     },
     Field {
         key: "poll.files_ms",
