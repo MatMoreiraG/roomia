@@ -2335,6 +2335,12 @@ impl Jobs {
         atomic_write(&self.path(id, "md")?, text.as_bytes())
     }
 
+    /// The workspace paths the job's call declared (`paths` or its plan task's), used to
+    /// scope the worktree auto-commit. Empty when the job record is gone or declares none.
+    pub(crate) fn declared_paths(&self, id: &str) -> Vec<String> {
+        self.read(id).map(|job| job.paths).unwrap_or_default()
+    }
+
     pub(crate) fn record_workspace_warning(&self, id: &str, warning: Option<String>) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
