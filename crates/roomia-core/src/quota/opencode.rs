@@ -59,6 +59,33 @@ pub(crate) fn opencode_limited(config: &Config, now: DateTime<Utc>) -> Option<Da
         .filter(|until| *until > now)
 }
 
+/// What the free plan allows right now. The provider gives no number, so only the time it said
+/// the credits come back (`limited_until`) counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FreeAllowance {
+    Open,
+    /// The limit was hit and the free credits return at this time.
+    Until(DateTime<Utc>),
+    /// The quota cache could not be read.
+    Unreadable(String),
+}
+
+pub fn free_allowance(config: &Config, now: DateTime<Utc>) -> FreeAllowance {
+    allowance_in(&path(config), now)
+}
+
+fn allowance_in(path: &Path, now: DateTime<Utc>) -> FreeAllowance {
+    match read_json::<Cache>(path) {
+        Ok(cache) => cache
+            .limited_until
+            .filter(|until| *until > now)
+            .map_or(FreeAllowance::Open, FreeAllowance::Until),
+        Err(error) => {
+            FreeAllowance::Unreadable(format!("OpenCode quota cache unreadable: {error:#}"))
+        }
+    }
+}
+
 pub fn read_opencode(config: &Config, now: DateTime<Utc>) -> Quota {
     read_live(&path(config), now, |since| stats(config, since, now))
 }
@@ -309,6 +336,28 @@ mod tests {
         let quota = build(stored_sample(), now, |_| panic!("read stats"));
         assert_eq!(quota.windows[0].used, Reading::Unknown);
         assert!(quota.error.unwrap().contains("free allowance unknown"));
+    }
+
+    #[test]
+    fn free_allowance_follows_limited_until_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE);
+        let now = stored_sample().limited_until.unwrap();
+        // No file yet: nothing was ever limited.
+        assert_eq!(allowance_in(&path, now), FreeAllowance::Open);
+        std::fs::write(&path, serde_json::to_vec(&stored_sample()).unwrap()).unwrap();
+        let before = now - TimeDelta::seconds(1);
+        assert_eq!(allowance_in(&path, before), FreeAllowance::Until(now));
+        assert_eq!(allowance_in(&path, now), FreeAllowance::Open);
+        assert_eq!(
+            allowance_in(&path, now + TimeDelta::hours(1)),
+            FreeAllowance::Open
+        );
+        std::fs::write(&path, "not json").unwrap();
+        assert!(matches!(
+            allowance_in(&path, now),
+            FreeAllowance::Unreadable(_)
+        ));
     }
 
     #[test]
