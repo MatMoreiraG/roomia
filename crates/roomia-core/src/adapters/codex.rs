@@ -437,7 +437,15 @@ pub fn refresh_quota(config: &Config) -> Result<()> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn().context("could not start codex app-server")?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(crate::adapter::missing_program_error(
+                &cmd.get_program().to_string_lossy(),
+            ));
+        }
+        Err(error) => return Err(error).context("could not start codex app-server"),
+    };
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
     let (send, recv) = mpsc::channel();

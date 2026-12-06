@@ -1,8 +1,9 @@
 [package]
 name = "roomia-term"
-version = "0.1.0"
+version.workspace = true
 description = "Terminal element for the roomia app: PTY session, Alacritty grid and a GPUI view"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

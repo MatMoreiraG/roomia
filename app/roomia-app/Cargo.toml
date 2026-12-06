@@ -1,8 +1,9 @@
 [package]
 name = "roomia-app"
-version = "0.1.0"
+version.workspace = true
 description = "The roomia desktop app: rooms sidebar and the selected room's view"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

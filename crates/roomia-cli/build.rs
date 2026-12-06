@@ -1,0 +1,35 @@
+use std::process::Command;
+
+fn git_output(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn main() {
+    let version = "V2p.4.12 (prototype)";
+    if let (Some(root), Some(head)) = (
+        git_output(&["rev-parse", "--show-toplevel"]),
+        git_output(&["rev-parse", "--git-path", "HEAD"]),
+    ) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            std::path::Path::new(&root).join(head).display()
+        );
+    }
+    if let (Some(root), Some(reference)) = (
+        git_output(&["rev-parse", "--show-toplevel"]),
+        git_output(&["symbolic-ref", "--quiet", "HEAD"]),
+    ) && let Some(path) = git_output(&["rev-parse", "--git-path", &reference])
+    {
+        println!(
+            "cargo:rerun-if-changed={}",
+            std::path::Path::new(&root).join(path).display()
+        );
+    }
+    let hash = git_output(&["rev-parse", "--short", "HEAD"]).filter(|hash| !hash.is_empty());
+    let version = hash.map_or_else(|| version.to_owned(), |hash| format!("{version} {hash}"));
+    println!("cargo:rustc-env=ROOMIA_CLI_VERSION={version}");
+}

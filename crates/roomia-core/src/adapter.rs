@@ -1906,6 +1906,19 @@ pub(crate) fn spawn(
     spawn_checked(cmd, limits, on_line, || Ok(()))
 }
 
+pub(crate) fn missing_program_error(program: &str) -> anyhow::Error {
+    let name = std::path::Path::new(program)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let message = match name.as_ref() {
+        "bwrap" => "bubblewrap (bwrap) is not installed. Install with `pacman -S bubblewrap` on Arch or `apt install bubblewrap` on Debian/Ubuntu.".to_owned(),
+        "git" => "git is not installed. Install the git package and ensure git is on PATH.".to_owned(),
+        _ => format!("{name} is not installed. Install it and ensure it is on PATH."),
+    };
+    anyhow::anyhow!(message)
+}
+
 /// Run a provider command without terminal input or job logging.
 pub fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
     spawn(
@@ -1938,10 +1951,18 @@ pub(crate) fn spawn_checked(
     }
     let program = cmd.get_program().to_string_lossy().into_owned();
     let dir = cmd.get_current_dir().map(|dir| dir.display().to_string());
-    let mut child = cmd.spawn().with_context(|| match &dir {
-        Some(dir) => format!("could not start {program} in {dir}"),
-        None => format!("could not start {program}"),
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(missing_program_error(&program));
+        }
+        Err(error) => {
+            return Err(error).with_context(|| match &dir {
+                Some(dir) => format!("could not start {program} in {dir}"),
+                None => format!("could not start {program}"),
+            });
+        }
+    };
     if limits.cli {
         jobs::update_cli(|cli| cli.spawned = true);
     }
@@ -2161,7 +2182,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_program_is_named_in_the_start_error() {
+    fn a_missing_program_gets_a_clear_install_message() {
         let error = spawn_checked(
             Command::new("/nonexistent/roomia-test-cli"),
             Duration::from_secs(5),
@@ -2173,7 +2194,42 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("could not start /nonexistent/roomia-test-cli")
+                .contains("roomia-test-cli is not installed. Install it and ensure it is on PATH.")
+        );
+    }
+
+    #[test]
+    fn missing_bubblewrap_names_supported_install_commands() {
+        let error = spawn_checked(
+            Command::new("/nonexistent/bwrap"),
+            Duration::from_secs(5),
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .err()
+        .expect("a missing program cannot start");
+        let message = error.to_string();
+        assert!(
+            message.contains("bubblewrap (bwrap) is not installed"),
+            "{message}"
+        );
+        assert!(message.contains("pacman -S bubblewrap"), "{message}");
+        assert!(message.contains("apt install bubblewrap"), "{message}");
+    }
+
+    #[test]
+    fn missing_git_names_the_package_to_install() {
+        let error = spawn_checked(
+            Command::new("/nonexistent/git"),
+            Duration::from_secs(5),
+            |_| Ok(()),
+            || Ok(()),
+        )
+        .err()
+        .expect("a missing program cannot start");
+        assert_eq!(
+            error.to_string(),
+            "git is not installed. Install the git package and ensure git is on PATH."
         );
     }
 
