@@ -26,7 +26,7 @@ desktop-capture workflow is not used.
    font (Noto Sans Mono here). The assistant paragraph uses `StyledText` with a
    semibold run on `#412 sandbox-tmp` and a mono run on `/tmp`.
 2. **Leader pane fills the region.** Header has the tint dot, room name,
-   `claude2` account with chevron, folder path `~/lab/project`, history/edit/close
+   account A with chevron, folder path `the project folder`, history/edit/close
    buttons. The thread copies v5 text: user bubble, `read`/`queue_status` tool
    lines, assistant paragraph, `call_agent`/`job_wait` lines, second user
    bubble, assistant reply, and the `Working 02:14` spinner line. The composer

@@ -1789,7 +1789,7 @@ fn pane_header() -> impl IntoElement {
                 .text_color(rgb(FAINT))
                 .mr_1()
                 .child(icon_el(Icon::Folder, 12., rgb(FAINT).into()))
-                .child("~/lab/project"),
+                .child("the project folder"),
         )
         .child(icon_btn(Icon::History, 22.))
         .child(icon_btn(Icon::Edit, 22.))

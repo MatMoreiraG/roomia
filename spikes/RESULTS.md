@@ -66,7 +66,7 @@ Without `/dev/dri`, Mesa fell back to software (190-561 ms, ~265 MB). Warm launc
 Pin upstream Zed's `gpui` and `gpui_platform` at `48293a780e93c758b15fe947a6a8e235fa6bde91` (GPUI 0.2.2, `wayland` and `x11`). The standalone build is enough to proceed without a community fork or a Tauri/Electron fallback. See `gpui-term/NOTES.md` for the row renderer and throughput measurements. Selection, clipboard, scrollback, IME, full wide-character support and typing latency are open.
 
 ```bash
-cd ~/lab/project/spikes/gpui-term && ./target/release/gpui-term --terms 1
+cd ./spikes/gpui-term && ./target/release/gpui-term --terms 1
 ```
 
 Use `--terms 6` for a 3 × 2 grid.

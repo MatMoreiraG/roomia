@@ -59,8 +59,7 @@
       "Read(~/.gnupg/**)",
       "Read(~/.config/roomia/accounts/**)",
       "Read(~/.claude/**)",
-      "Read(~/.codex/**)",
-      "Read(~/.config/example/**)"
+      "Read(~/.codex/**)"
     ]
   }
 }

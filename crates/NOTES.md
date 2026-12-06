@@ -241,8 +241,8 @@ name); `account list` marks `primary`, `#2`... and the briefing shows `claude (p
 several. Routing passes instances in that order and breaks ties with it (same adapter only). The
 leader's account is found without reading credentials: `ROOMIA_LEADER` (set by `roomia lead`), then
 `[posture] leader`, then the session's config dir matched against the primary, each account's dir,
-its aliases (`roomia account alias claude2 DIR`) and `~/.SERVICE-NAME` by convention (the owner's
-`claude2` launcher uses `~/.claude-claude2`). The status line saves the reading under that account,
+its aliases (`roomia account alias claude2 DIR`) and `~/.SERVICE-NAME` by convention (for example
+a wrapper that sets the account's config directory). The status line saves the reading under that account,
 so the leader's quota and the briefing agree; an unknown dir is shown as `claude (DIR)`, never as the
 primary. Aliases and conventional dirs are masked in sandboxed calls like account dirs. `roomia lead
 ACCOUNT [-- ARGS]` starts the CLI as its child (see "Running leaders and their sessions" under Programs) in the account's interactive dir (first alias, else
