@@ -1,9 +1,13 @@
 //! roomia-app: one window with the rooms sidebar and the selected room's view.
 //!
 //! Reads go through roomia-core in process, on background threads, in read-only mode. The app
-//! writes settings and room files only through roomia-core functions that check the new content
-//! before writing (today `roomia_core::settings` for settings.json); it never writes the registry
-//! or job files. Its own state is one file, the room remembered for `startup.room = "last"`. The
+//! writes settings and room files, and only through roomia-core functions that check the new
+//! content before writing and refuse to overwrite an edit made on disk since the read:
+//! `roomia_core::settings` for settings.json and the theme file, and
+//! `roomia_core::profile::custom` (`set_one`, `reset_one`, `reset`, `link`, `apply`) and
+//! `profile::save_as` for a room's room.toml and routing.toml and a new profile, each change
+//! logged in the room's `profile-changes.jsonl` as `user (app)`. It never writes the registry or
+//! job files. Its own state is one file, the room remembered for `startup.room = "last"`. The
 //! processes it starts are a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
 //! the user clicks Start, and the roomia commands behind Refresh and Cancel.
 
