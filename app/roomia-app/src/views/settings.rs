@@ -1,8 +1,10 @@
 //! The Settings window, opened from the gear at the foot of the sidebar. It is its own GPUI
 //! window with its own entity; the main window keeps showing the room. One page per file. Every
 //! save goes through roomia-core, which checks the new content and refuses to overwrite an edit
-//! made on disk since the read (`roomia_core::settings`). The window watches the same theme and
-//! settings files as the main window, so an edit on disk — here or by hand — reaches both.
+//! made on disk since the read (`roomia_core::settings`, and `roomia_core::profile::custom` for
+//! the Room page). The window watches the same theme and settings files as the main window, so an
+//! edit on disk — here or by hand — reaches both; the Room page reads the room again when its
+//! files change.
 
 use std::{
     path::{Path, PathBuf},
@@ -15,11 +17,17 @@ use gpui::{
     Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, deferred, div,
     prelude::*, px, size,
 };
-use roomia_core::settings::{SaveError, Settings, SettingsFile, TomlFile};
+use roomia_core::{
+    profile::{
+        custom::{self, Seen},
+        fields::RoomFieldValue,
+    },
+    settings::{SaveError, Settings, SettingsFile, TomlFile},
+};
 
 use super::{
     RoomiaApp, ThemeNote,
-    widgets::{Fonts, Icon, button, hsla, icon, toggle},
+    widgets::{Fonts, Icon, button, hsla, icon, toggle, wrapped_tip},
 };
 use crate::{
     state::{
@@ -27,7 +35,8 @@ use crate::{
         line_input::{LineInput, Outcome},
         settings::{SettingsSource, ms},
         settings_view::{
-            self, APPEARANCE, Change, Page, Row, RowKind, SettingsView, Status, Value,
+            self, APPEARANCE, Change, PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind,
+            SAVE_AS, SettingsView, Status, Value, marker, room_folder, room_row, room_value,
         },
     },
     theme::{Loaded, Theme, ThemeSource},
@@ -43,17 +52,23 @@ enum Saved {
 impl RoomiaApp {
     /// The gear in the sidebar: opens Settings in its own window, or focuses that window when
     /// it is already open. A closed window's handle fails to update, so a stale one is replaced.
+    /// Either way the Room page shows the room selected now.
     pub(super) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.dropdown.close();
+        let room = self.shell.selected().map(Path::to_owned);
         if let Some(handle) = self.settings_window
             && handle
-                .update(cx, |_, window, _| window.activate_window())
+                .update(cx, |settings, window, cx| {
+                    settings.show_room(room.clone(), cx);
+                    window.activate_window();
+                })
                 .is_ok()
         {
             return;
         }
         self.settings_window = None;
         let start = SettingsWindowStart {
+            room,
             theme: self.theme.clone(),
             theme_note: self.theme_note.clone(),
             fonts: self.fonts.clone(),
@@ -90,6 +105,8 @@ impl RoomiaApp {
 /// What the Settings window starts with: the main window's current theme and settings state,
 /// cloned, plus fresh watchers on the same files.
 pub struct SettingsWindowStart {
+    /// The room selected in the main window, for the Room page.
+    pub room: Option<PathBuf>,
     pub theme: Arc<Theme>,
     pub theme_note: ThemeNote,
     pub fonts: Fonts,
@@ -116,6 +133,11 @@ pub struct SettingsWindow {
     appearance_file: Option<TomlFile>,
     /// The theme file the window reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
+    /// The room selected in the main window when the gear was last clicked (its project folder
+    /// or room folder, as the sidebar has it).
+    room: Option<PathBuf>,
+    /// The Room page as last read, or why the room cannot be read; `None` before the first read.
+    room_page: Option<Result<RoomPage, String>>,
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     dropdown: Dropdown,
@@ -136,11 +158,10 @@ impl SettingsWindow {
         let appearance_file = theme_path
             .as_deref()
             .and_then(|path| TomlFile::load(path).ok());
-        let tasks = vec![Self::watch_files(
-            start.theme_source,
-            start.settings_source,
-            cx,
-        )];
+        let tasks = vec![
+            Self::watch_files(start.theme_source, start.settings_source, cx),
+            Self::watch_room(cx),
+        ];
         Self {
             view: SettingsView::new(),
             theme: start.theme,
@@ -151,6 +172,8 @@ impl SettingsWindow {
             settings_path,
             appearance_file,
             theme_path,
+            room: start.room,
+            room_page: None,
             fonts: start.fonts,
             applied_appearance: None,
             dropdown: Dropdown::default(),
@@ -200,6 +223,154 @@ impl SettingsWindow {
                 cx.background_executor().timer(every).await;
             }
         })
+    }
+
+    /// While the Room page is shown, checks the room's files every `poll.files_ms` and reads the
+    /// page again when they changed on disk, by hand or by the leader.
+    fn watch_room(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((watched, every)) = this.update(cx, |app, _| app.room_to_watch()) else {
+                    break;
+                };
+                if let Some((selected, seen)) = watched {
+                    let wanted = selected.clone();
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let room = room_folder(&selected);
+                            let fresh = Seen::read(&room).ok();
+                            if fresh.is_some() && fresh == seen {
+                                return None;
+                            }
+                            Some(RoomPage::read(&room, false))
+                        })
+                        .await;
+                    if let Some(read) = read {
+                        let _ = this.update(cx, |app, cx| app.watched_read(&wanted, read, cx));
+                    }
+                }
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// What the room watcher checks now, and when to check again: the selected room and its
+    /// files as the page read them, while the Room page is shown and nothing is saving.
+    fn room_to_watch(&self) -> (Option<(PathBuf, Option<Seen>)>, std::time::Duration) {
+        let every = ms(self.settings.poll.files_ms);
+        if self.view.page != Page::Room || self.view.busy {
+            return (None, every);
+        }
+        let seen = match &self.room_page {
+            Some(Ok(page)) => Some(page.seen.clone()),
+            _ => None,
+        };
+        (self.room.clone().map(|room| (room, seen)), every)
+    }
+
+    /// A read the room watcher made, applied when its room is still the one shown and nothing
+    /// is saving.
+    fn watched_read(
+        &mut self,
+        room: &Path,
+        read: Result<RoomPage, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.room.as_deref() != Some(room) || self.view.busy {
+            return;
+        }
+        if self.room_page.as_ref() != Some(&read) {
+            self.room_page = Some(read);
+            cx.notify();
+        }
+    }
+
+    /// The room selected in the main window, for the Room page. Another room drops the page
+    /// shown, and reads the new one when the Room page is open.
+    pub fn show_room(&mut self, room: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.room == room {
+            return;
+        }
+        self.room = room;
+        self.room_page = None;
+        if self.view.page == Page::Room {
+            self.view.editing = None;
+            self.view.status = None;
+            self.view.switch_to = None;
+            self.read_room_page(false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads the Room page off the UI thread; `reloaded` says so in the status line.
+    fn read_room_page(&mut self, reloaded: bool, cx: &mut Context<Self>) {
+        let Some(selected) = self.room.clone() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let wanted = selected.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    let room = room_folder(&selected);
+                    RoomPage::read(&room, false)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.room.as_ref() != Some(&wanted) {
+                    return;
+                }
+                app.room_page = Some(read);
+                if reloaded {
+                    app.view.status = Some(Status::Reloaded);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a Room page change through roomia-core off the UI thread, then reads the room again
+    /// and brings its difference file up to date. `keep_mine` reads the room files again first,
+    /// so the change lands on top of an edit made on disk.
+    fn run_room_action(&mut self, action: RoomAction, keep_mine: bool, cx: &mut Context<Self>) {
+        if self.view.busy {
+            return;
+        }
+        let Some(Ok(page)) = &self.room_page else {
+            return;
+        };
+        let room = page.room.clone();
+        let seen = (!keep_mine).then(|| page.seen.clone());
+        let current = page.profile.clone();
+        let selected = self.room.clone();
+        self.view.busy = true;
+        self.view.switch_to = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = action.clone();
+            let (ran, read) = cx
+                .background_executor()
+                .spawn(async move {
+                    let ran = job.run(&room, seen, current.as_deref());
+                    (ran, RoomPage::read(&room, true))
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.view.busy = false;
+                app.view.status = Some(match ran {
+                    Ok(()) => Status::Done(action.label()),
+                    Err(error) if custom::changed_on_disk(&error) => Status::RoomConflict(action),
+                    Err(error) => Status::Problem(format!("Not saved: {error:#}")),
+                });
+                if app.room == selected {
+                    app.room_page = Some(read);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_theme(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
@@ -352,6 +523,9 @@ impl SettingsWindow {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.view.show(page);
                         this.dropdown.close();
+                        if page == Page::Room {
+                            this.read_room_page(false, cx);
+                        }
                         cx.notify();
                     }))
             }))
@@ -363,11 +537,7 @@ impl SettingsWindow {
         let body = match self.view.page {
             Page::General => self.file_page(Page::General, cx),
             Page::Appearance => self.file_page(Page::Appearance, cx),
-            Page::Room => later(
-                &theme,
-                "The room's settings, compared with its profile, come with the profile redesign \
-                 (plan slices 5 and 6). Until then use room.toml or `roomia profile set`.",
-            ),
+            Page::Room => self.room_page_view(cx),
             Page::Misc => later(
                 &theme,
                 "Budgets, routing, accounts and trust come in plan slice 7. Until then use \
@@ -423,7 +593,11 @@ impl SettingsWindow {
         match page {
             Page::General => self.settings_path.clone(),
             Page::Appearance => self.theme_path.clone(),
-            Page::Room | Page::Misc => None,
+            Page::Room => match &self.room_page {
+                Some(Ok(room)) => Some(room.room.join("room.toml")),
+                _ => None,
+            },
+            Page::Misc => None,
         }
     }
 
@@ -435,21 +609,31 @@ impl SettingsWindow {
         let c = &theme.colors;
         let path = self.page_path(page);
         let exists = path.as_deref().is_some_and(Path::is_file);
-        let shown: SharedString = match &path {
-            Some(path) => self.short(path).into(),
-            None => "no config folder (HOME or XDG_CONFIG_HOME is not set)".into(),
+        let shown: SharedString = match (&path, &self.room) {
+            (Some(path), _) => self.short(path).into(),
+            (None, Some(room)) if page == Page::Room => self.short(room).into(),
+            (None, None) if page == Page::Room => "no room selected in the main window".into(),
+            (None, _) => "no config folder (HOME or XDG_CONFIG_HOME is not set)".into(),
         };
         let (status, color): (Option<String>, _) = match self.view.status.clone() {
             Some(Status::Saved(label)) => (Some(format!("Saved: {label}.")), c.good),
+            Some(Status::Done(done)) => (Some(format!("Saved: {done}.")), c.good),
             Some(Status::Reloaded) => (Some("Read again from disk.".into()), c.faint),
             Some(Status::Problem(problem)) => (Some(problem), c.bad),
             Some(Status::Conflict { .. }) => (
                 Some("The file changed on disk since it was read.".into()),
                 c.warn,
             ),
+            Some(Status::RoomConflict(_)) => (
+                Some("The room's files changed on disk since they were read.".into()),
+                c.warn,
+            ),
             None => (self.file_problem(page), c.bad),
         };
-        let conflict = matches!(self.view.status, Some(Status::Conflict { .. }));
+        let conflict = matches!(
+            self.view.status,
+            Some(Status::Conflict { .. } | Status::RoomConflict(_))
+        );
         let note = match page {
             Page::General => self
                 .settings_file
@@ -458,7 +642,10 @@ impl SettingsWindow {
                 .map(|file| format!("Kept as written, not read: {}.", file.unknown().join(", "))),
             _ => None,
         }
-        .or_else(|| (!exists).then(|| "No file yet: the first save creates it.".to_owned()));
+        .or_else(|| {
+            let missing = !exists && page != Page::Room;
+            missing.then(|| "No file yet: the first save creates it.".to_owned())
+        });
         let open_path = path.clone();
         div()
             .flex_none()
@@ -549,7 +736,11 @@ impl SettingsWindow {
                 }
                 _ => None,
             },
-            Page::Room | Page::Misc => None,
+            Page::Room => match &self.room_page {
+                Some(Err(problem)) => Some(problem.clone()),
+                _ => None,
+            },
+            Page::Misc => None,
         }
     }
 
@@ -578,12 +769,32 @@ impl SettingsWindow {
         row: Row,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = self.theme.clone();
-        let s = &theme.sizes;
-        let c = &theme.colors;
         let (value, explicit) = self.row_value(page, row.key);
         let key = row.key;
-        let label = div()
+        let text = self.row_text(row.label.into(), None, key.into(), row.restart, row.help);
+        let control = self.row_control(page, row, &value, cx);
+        let reset = explicit.then(|| {
+            let id = ElementId::NamedInteger("settings-reset".into(), index as u64);
+            let on_click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.save_setting(page, key, Change::Reset, false, cx)
+            });
+            self.reset_link(id).on_click(on_click)
+        });
+        self.row_frame(index, text, reset, control)
+    }
+
+    /// A row's left side: the label with a marker after it, if any, then the key and the help.
+    fn row_text(
+        &self,
+        label: SharedString,
+        marker: Option<gpui::Div>,
+        key: SharedString,
+        restart: bool,
+        help: &'static str,
+    ) -> gpui::Div {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
             .flex_1()
             .min_w_0()
             .flex()
@@ -597,9 +808,10 @@ impl SettingsWindow {
                         div()
                             .text_size(px(s.text_label))
                             .text_color(hsla(c.text))
-                            .child(row.label),
+                            .child(label),
                     )
-                    .when(row.restart, |el| {
+                    .children(marker)
+                    .when(restart, |el| {
                         el.child(
                             div()
                                 .text_size(px(s.text_small))
@@ -613,33 +825,42 @@ impl SettingsWindow {
                     .text_size(px(s.text_small))
                     .text_color(hsla(c.faint))
                     .font(self.fonts.mono.clone())
-                    .child(row.key),
+                    .child(key),
             )
-            .when(!row.help.is_empty(), |el| {
+            .when(!help.is_empty(), |el| {
                 el.child(
                     div()
                         .text_size(px(s.text_small))
                         .text_color(hsla(c.muted))
-                        .child(row.help),
+                        .child(help),
                 )
-            });
-        let control = self.row_control(page, row, &value, cx);
-        let reset = explicit.then(|| {
-            div()
-                .id(ElementId::NamedInteger(
-                    "settings-reset".into(),
-                    index as u64,
-                ))
-                .flex_none()
-                .cursor_pointer()
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.accent_2))
-                .hover(|style| style.text_color(hsla(c.text)))
-                .child("Reset")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.save_setting(page, key, Change::Reset, false, cx)
-                }))
-        });
+            })
+    }
+
+    /// The Reset link of a row that has something to reset.
+    fn reset_link(&self, id: ElementId) -> gpui::Stateful<gpui::Div> {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        div()
+            .id(id)
+            .flex_none()
+            .cursor_pointer()
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.accent_2))
+            .hover(|style| style.text_color(hsla(c.text)))
+            .child("Reset")
+    }
+
+    /// A setting row: its text, the Reset link when there is one, and its control.
+    fn row_frame(
+        &self,
+        index: usize,
+        text: impl IntoElement,
+        reset: Option<impl IntoElement>,
+        control: AnyElement,
+    ) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
         div()
             .flex()
             .items_center()
@@ -648,7 +869,7 @@ impl SettingsWindow {
             .when(index > 0, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
-            .child(label)
+            .child(text)
             .children(reset)
             .child(
                 div()
@@ -657,6 +878,290 @@ impl SettingsWindow {
                     .child(control),
             )
             .into_any_element()
+    }
+
+    /// The Room page: the room's file header, its profile bar and a row per setting.
+    fn room_page_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let waiting = if self.room.is_none() {
+            "No room is selected in the main window. Select one, then click the gear again."
+        } else {
+            "Reading the room…"
+        };
+        let page = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.backdrop(theme.colors.base)))
+            .child(self.file_header(Page::Room, cx));
+        let page = match &self.room_page {
+            Some(Ok(room)) => page
+                .child(self.room_bar(room, cx))
+                .children(self.switch_dialog(room, cx))
+                .child(self.room_rows(room, cx)),
+            // The header says why.
+            Some(Err(_)) => page,
+            None => page.child(later(&theme, waiting)),
+        };
+        page.into_any_element()
+    }
+
+    /// The Room page's bar: the profile and whether the room differs from it, the profile
+    /// dropdown, Reset all and Save as profile.
+    fn room_bar(&self, page: &RoomPage, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let open = self.dropdown.open() == Some(TopCard::Setting(PROFILE_MENU));
+        let current = match &page.profile {
+            Some(name) => name.clone(),
+            None => "no profile".to_owned(),
+        };
+        let has_profiles = !page.profiles.is_empty();
+        let placeholder = page.profile.is_none();
+        let trigger = self
+            .menu_trigger("room-profile", current.into(), placeholder, open)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_dropdown(TopCard::Setting(PROFILE_MENU), has_profiles, window, cx)
+            }));
+        let mut profile = div()
+            .relative()
+            .w(px(s.top_menu_who_width * 1.2))
+            .child(trigger);
+        if open {
+            profile = profile.child(deferred(self.profile_menu(page, cx)).with_priority(1));
+        }
+        let reset_all = (page.differs() && page.profile.is_some()).then(|| {
+            self.action_button("reset-all", "Reset all", false, RoomAction::ResetAll, cx)
+        });
+        let saving = self
+            .view
+            .editing
+            .as_ref()
+            .is_some_and(|(key, _)| *key == SAVE_AS);
+        let save_as = if saving {
+            div()
+                .w(px(s.top_menu_who_width * 1.2))
+                .child(self.row_control(Page::Room, SAVE_AS_ROW, "", cx))
+                .into_any_element()
+        } else {
+            let start = cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                this.view.editing = Some((SAVE_AS, LineInput::new("")));
+                this.settings_input_focus.focus(window, cx);
+                cx.notify();
+            });
+            button(&theme, "room-save-as", "Save as profile…", false)
+                .on_click(start)
+                .into_any_element()
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad + s.small))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(s.text_label))
+                    .text_color(hsla(c.muted))
+                    .child(page.label.clone()),
+            )
+            .child(profile)
+            .children(reset_all)
+            .child(save_as)
+            .into_any_element()
+    }
+
+    /// The profile dropdown's list. Picking another profile opens the switch dialog.
+    fn profile_menu(&self, page: &RoomPage, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        self.menu_card("room-profile-menu")
+            .children(page.profiles.iter().enumerate().map(|(index, name)| {
+                let chosen = page.profile.as_ref() == Some(name);
+                let picked = name.clone();
+                let id = ElementId::NamedInteger("room-profile".into(), index as u64);
+                div()
+                    .id(id)
+                    .px(px(s.pad))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_label))
+                    .cursor_pointer()
+                    .when(chosen, |el| el.font_weight(FontWeight::SEMIBOLD))
+                    .hover(|style| style.bg(hsla(c.hover)))
+                    .child(name.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_dropdown(cx);
+                        if !chosen {
+                            this.view.switch_to = Some(picked.clone());
+                            cx.notify();
+                        }
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    /// Asks how to move the room to the profile picked in the dropdown.
+    fn switch_dialog(&self, page: &RoomPage, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let name = self.view.switch_to.clone()?;
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let question = match &page.profile {
+            Some(current) => format!("Move this room from profile {current} to {name}?"),
+            None => format!("Put this room on profile {name}?"),
+        };
+        let keep = RoomAction::Keep(name.clone());
+        let keep = self.action_button("switch-keep", "Keep this room's values", false, keep, cx);
+        let apply_label = format!("Apply profile {name}");
+        let apply = RoomAction::Apply(name);
+        let apply = self.action_button("switch-apply", apply_label, true, apply, cx);
+        let on_cancel = cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+            this.view.switch_to = None;
+            cx.notify();
+        });
+        let cancel = button(&theme, "switch-cancel", "Cancel", false).on_click(on_cancel);
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(s.pad_small))
+                .mx(px(s.pad + s.small))
+                .mt(px(s.pad_small))
+                .p(px(s.pad))
+                .rounded(px(theme.radii.card))
+                .border_1()
+                .border_color(hsla(c.accent))
+                .bg(hsla(c.raised))
+                .child(div().text_size(px(s.text_label)).child(question))
+                .child(
+                    div()
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.muted))
+                        .child(SWITCH_HELP),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(s.pad_small))
+                        .child(keep)
+                        .child(apply)
+                        .child(cancel),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A button that runs a Room page change.
+    fn action_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        primary: bool,
+        action: RoomAction,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let on_click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+            this.run_room_action(action.clone(), false, cx)
+        });
+        button(&self.theme, id, label, primary).on_click(on_click)
+    }
+
+    /// One row per setting of core's field list, then the room's other settings
+    /// (`limits.ACCOUNT.*`, `roles.ROLE.*`...), which are shown here and edited in the file.
+    fn room_rows(&self, page: &RoomPage, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.theme.sizes;
+        let rows: Vec<AnyElement> = page
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| self.room_setting_row(page, index, row, cx))
+            .collect();
+        div()
+            .id("settings-rows-Room")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(s.pad + s.small))
+            .pb(px(s.pad))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// One room setting: its label with `(custom)` or `(leader)` after it, a hover with the
+    /// profile's value and the last logged change, a Reset when it differs from the profile, and
+    /// its control.
+    fn room_setting_row(
+        &self,
+        page: &RoomPage,
+        index: usize,
+        setting: &RoomFieldValue,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let row = setting.field.map(room_row);
+        let shown = room_value(setting.value.as_ref());
+        let differs = marker(setting).is_some();
+        let tag = marker(setting).map(|text| {
+            let color = if setting.custom { c.warn } else { c.accent_2 };
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(color))
+                .child(text)
+        });
+        let (label, help, restart) = match row {
+            Some(row) => (SharedString::from(row.label), row.help, row.restart),
+            None => (SharedString::from(setting.key.clone()), "", false),
+        };
+        let mut hover = match (&page.profile, &setting.profile_default) {
+            (None, _) => "No profile to compare with.".to_owned(),
+            (Some(name), None) => format!("Profile {name} does not set it."),
+            (Some(name), Some(value)) => match room_value(Some(value)) {
+                text if text.is_empty() => format!("Profile {name}: (empty)"),
+                text => format!("Profile {name}: {text}"),
+            },
+        };
+        if setting.leader_may_change {
+            hover = format!("{hover}\nThe profile lets the leader change it.");
+        }
+        if let Some(change) = page.last_change.get(&setting.key) {
+            hover = format!("{hover}\nLast change: {change}");
+        }
+        let key = setting.key.clone();
+        let id = ElementId::NamedInteger("room-setting".into(), index as u64);
+        let tip = wrapped_tip(hover.into(), theme.clone(), self.fonts.ui.clone(), 360.);
+        let text = self.row_text(label, tag, key.clone().into(), restart, help);
+        let text = div().id(id).flex_1().min_w_0().tooltip(tip).child(text);
+        let reset = (differs && page.profile.is_some()).then(|| {
+            let id = ElementId::NamedInteger("room-reset".into(), index as u64);
+            let on_click = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| {
+                this.run_room_action(RoomAction::Reset(key.clone()), false, cx)
+            });
+            self.reset_link(id).on_click(on_click)
+        });
+        let control = match row {
+            Some(row) => self.row_control(Page::Room, row, &shown, cx),
+            None => div()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font(self.fonts.mono.clone())
+                .text_size(px(s.text_label))
+                .text_color(hsla(c.muted))
+                .child(shown)
+                .into_any_element(),
+        };
+        self.row_frame(index, text, reset, control)
     }
 
     fn row_control(&self, page: Page, row: Row, value: &str, cx: &mut Context<Self>) -> AnyElement {
@@ -675,33 +1180,15 @@ impl SettingsWindow {
             }
             RowKind::Choice(words) => {
                 let open = self.dropdown.open() == Some(TopCard::Setting(key));
-                let trigger = div()
-                    .id(SharedString::from(format!("choice-{key}")))
-                    .h(px(s.button + s.small))
-                    .px(px(s.pad_small))
-                    .flex()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .rounded(px(theme.radii.button))
-                    .border_1()
-                    .border_color(hsla(if open { c.accent } else { c.line }))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(hsla(c.hover)))
-                    .text_size(px(s.text_label))
-                    // An unset icon style shows the icon job's default.
-                    .child(div().flex_1().map(|el| {
-                        if value.is_empty() {
-                            el.text_color(hsla(c.faint)).child("default")
-                        } else {
-                            el.child(value.to_owned())
-                        }
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .child(if open { "▴" } else { "▾" }),
-                    )
+                // An unset icon style shows the icon job's default.
+                let (shown, placeholder) = if value.is_empty() {
+                    ("default".to_owned(), true)
+                } else {
+                    (value.to_owned(), false)
+                };
+                let id = SharedString::from(format!("choice-{key}"));
+                let trigger = self
+                    .menu_trigger(id, shown.into(), placeholder, open)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.toggle_dropdown(TopCard::Setting(key), true, window, cx)
                     }));
@@ -791,20 +1278,52 @@ impl SettingsWindow {
         }
     }
 
-    fn choice_menu(
+    /// A dropdown's button: the value shown, faint when it is a placeholder, and an arrow.
+    fn menu_trigger(
         &self,
-        page: Page,
-        key: &'static str,
-        words: &'static [&'static str],
-        current: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = self.theme.clone();
+        id: impl Into<ElementId>,
+        text: SharedString,
+        placeholder: bool,
+        open: bool,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .id(id)
+            .h(px(s.button + s.small))
+            .px(px(s.pad_small))
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .rounded(px(theme.radii.button))
+            .border_1()
+            .border_color(hsla(if open { c.accent } else { c.line }))
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(c.hover)))
+            .text_size(px(s.text_label))
+            .child(
+                div()
+                    .flex_1()
+                    .when(placeholder, |el| el.text_color(hsla(c.faint)))
+                    .child(text),
+            )
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(if open { "▴" } else { "▾" }),
+            )
+    }
+
+    /// The card a dropdown's list is drawn in, under its button.
+    fn menu_card(&self, id: impl Into<ElementId>) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
         let style = &theme.card;
         div()
-            .id(SharedString::from(format!("choice-menu-{key}")))
+            .id(id)
             .absolute()
             .top(gpui::relative(1.))
             .left_0()
@@ -824,6 +1343,20 @@ impl SettingsWindow {
                     .blur_radius(px(style.shadow_blur)),
             ])
             .occlude()
+    }
+
+    fn choice_menu(
+        &self,
+        page: Page,
+        key: &'static str,
+        words: &'static [&'static str],
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        self.menu_card(SharedString::from(format!("choice-menu-{key}")))
             .children(words.iter().enumerate().map(|(index, word)| {
                 let chosen = *word == current;
                 div()
@@ -869,10 +1402,17 @@ impl SettingsWindow {
             Outcome::Submit => {
                 let text = input.text();
                 self.view.editing = None;
-                match Value::parse(row.kind, &text) {
-                    Ok(value) => self.save_setting(page, key, Change::Set(value), false, cx),
-                    Err(problem) => {
-                        self.view.status = Some(Status::Problem(format!("{key}: {problem}")));
+                if key == SAVE_AS {
+                    let name = text.trim().to_owned();
+                    if !name.is_empty() {
+                        self.run_room_action(RoomAction::SaveAs(name), false, cx);
+                    }
+                } else {
+                    match Value::parse(row.kind, &text) {
+                        Ok(value) => self.save_setting(page, key, Change::Set(value), false, cx),
+                        Err(problem) => {
+                            self.view.status = Some(Status::Problem(format!("{key}: {problem}")));
+                        }
                     }
                 }
             }
@@ -950,7 +1490,15 @@ impl SettingsWindow {
                     }))
                 })
             }
-            Page::Room | Page::Misc => return,
+            Page::Room => {
+                let action = match change {
+                    Change::Set(value) => RoomAction::Set(key, value.to_toml_value()),
+                    Change::Reset => RoomAction::Reset(key.to_owned()),
+                };
+                self.run_room_action(action, keep_mine, cx);
+                return;
+            }
+            Page::Misc => return,
         };
         self.view.busy = true;
         cx.notify();
@@ -986,14 +1534,21 @@ impl SettingsWindow {
 
     /// "Keep mine" after a conflict: read the file again and save the waiting change on top.
     fn keep_mine(&mut self, cx: &mut Context<Self>) {
-        let Some(Status::Conflict { page, key, change }) = self.view.status.clone() else {
-            return;
-        };
-        self.save_setting(page, key, change, true, cx);
+        match self.view.status.clone() {
+            Some(Status::Conflict { page, key, change }) => {
+                self.save_setting(page, key, change, true, cx)
+            }
+            Some(Status::RoomConflict(action)) => self.run_room_action(action, true, cx),
+            _ => {}
+        }
     }
 
     /// Reads the page's file again now, dropping a waiting change.
     fn reload_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Room {
+            self.read_room_page(true, cx);
+            return;
+        }
         let Some(path) = self.page_path(page) else {
             return;
         };
@@ -1068,6 +1623,20 @@ enum Reread {
     General(Result<SettingsFile, String>),
     Appearance(Option<TomlFile>, Loaded),
 }
+
+/// The Room page's "Save as profile" input, drawn like a text setting.
+const SAVE_AS_ROW: Row = Row {
+    key: SAVE_AS,
+    label: "Save as profile",
+    kind: RowKind::Text,
+    restart: false,
+    help: "",
+    unit: "",
+};
+
+const SWITCH_HELP: &str = "Keep: the room's settings stay as they are, and those that differ \
+                           from the new profile show as custom. Apply: every setting takes the \
+                           new profile's value.";
 
 /// A page that comes with a later step.
 fn later(theme: &Theme, text: &'static str) -> AnyElement {

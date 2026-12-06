@@ -36,7 +36,9 @@
 //!   when, why, by whom) in the room's `profile-changes.jsonl`; a fixed setting is refused.
 //! - [`custom`]: compares the room files with [`Profile::render`]. Differences in fixed settings
 //!   make the room 'profile X (custom)'; they are kept in the room's `profile-custom.toml`, which
-//!   links to the profile, and `reset` goes back.
+//!   links to the profile, and `reset` goes back. The app's Room tab writes one setting at a time
+//!   through it (`set_one`, `reset_one`, `link`, `apply`), and [`save_as`] keeps a room's settings
+//!   as a new profile.
 //! - [`fields`]: the Room tab's field list and values compared against the room's profile.
 
 pub mod custom;
@@ -421,6 +423,10 @@ impl Profile {
         &self.room
     }
 
+    pub(crate) fn routing_table(&self) -> &toml::Table {
+        &self.routing
+    }
+
     /// The room.toml and routing.toml of a new room at `room`. `account` looks up an agent the
     /// profile names that is neither built in nor given an adapter.
     pub fn render(
@@ -500,6 +506,32 @@ impl Profile {
             routing,
         })
     }
+}
+
+/// "Save as profile": writes the room's settings ([`custom::profile_text`]: `base`, the room's
+/// profile, with the room's differences) as the new profile `name`, through [`setup::save`], which
+/// never replaces a profile. The room itself is not changed; [`custom::link`] moves it to the new
+/// profile. Returns the new file.
+pub fn save_as(
+    room: &Path,
+    base: &Profile,
+    account: impl Fn(&str) -> Result<Option<AccountDir>>,
+    name: &str,
+    description: Option<&str>,
+) -> Result<PathBuf> {
+    save_as_in(&dir()?, room, base, account, name, description)
+}
+
+pub(crate) fn save_as_in(
+    profiles: &Path,
+    room: &Path,
+    base: &Profile,
+    account: impl Fn(&str) -> Result<Option<AccountDir>>,
+    name: &str,
+    description: Option<&str>,
+) -> Result<PathBuf> {
+    let text = custom::profile_text(room, base, account, description)?;
+    setup::save_in(profiles, name, &text)
 }
 
 /// Runs the room.toml readers over a parsed room.toml or a profile's room tables.

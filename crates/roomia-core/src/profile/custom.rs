@@ -11,6 +11,13 @@
 //! [`reset`] is the way back: it puts the profile's values into the room files, keeping their
 //! comments and the profile link, logs each setting it restored and removes [`FILE`]. The profile
 //! file is never rewritten.
+//!
+//! The Settings window edits a room one setting at a time: [`set_one`] writes a value,
+//! [`reset_one`] puts one profile value back, [`link`] points the room to another profile keeping
+//! its values, and [`apply`] points it to a profile and drops every difference. Each is logged in
+//! the room's `profile-changes.jsonl` and refuses to write when a room file changed on disk since
+//! the caller read it ([`Seen`]). [`profile_text`] is the room's settings as a new profile, for
+//! "Save as profile".
 
 use std::{
     collections::BTreeMap,
@@ -18,14 +25,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 
 use super::{
-    AccountDir, Profile, edit_item,
-    leader::{self, Change, RoomFile, check_file, lock_log, read_file, remove_item, set_item},
+    AccountDir, LEADER_MAY_CHANGE, Profile, edit_item,
+    leader::{
+        self, Change, RoomFile, check_file, lock_log, lookup, read_file, remove_item, set_item,
+        target,
+    },
+    room_profile,
 };
-use crate::room::atomic_write;
+use crate::{room::atomic_write, settings::SaveError};
+
+/// Who a change made in the app's Settings window is logged as.
+pub const BY_APP: &str = "user (app)";
 
 /// The room's difference from its profile.
 pub const FILE: &str = "profile-custom.toml";
@@ -276,24 +290,31 @@ pub fn reset(
         .into_iter()
         .chain(difference.leader)
         .collect();
+    write_profile_values(room, &restored)?;
+    match fs::remove_file(room.join(FILE)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    log_restored(&mut log, profile, &restored, by)?;
+    Ok(restored)
+}
+
+/// Writes the profile's value of each setting into the room files (or removes the setting when
+/// the profile does not set it), after the room's readers accept the new files.
+fn write_profile_values(room: &Path, restored: &[Setting]) -> Result<()> {
     let mut files = Vec::new();
     for file in [RoomFile::Room, RoomFile::Routing] {
         let text = read_file(room, file)?;
         let mut document: toml_edit::DocumentMut = text.parse()?;
-        for setting in &restored {
+        for setting in restored {
             let routing = setting.path.first().is_some_and(|key| key == "routing");
             let keys = match (file, routing) {
                 (RoomFile::Room, false) => &setting.path[..],
                 (RoomFile::Routing, true) => &setting.path[1..],
                 _ => continue,
             };
-            if file == RoomFile::Room
-                && keys == ["workspace", "path"]
-                && document
-                    .get("workspace")
-                    .is_some_and(|item| !item.is_table_like())
-            {
-                document.remove("workspace");
+            if file == RoomFile::Room {
+                drop_legacy_workspace(&mut document, keys);
             }
             match &setting.profile {
                 Some(value) => set_item(&mut document, keys, edit_item(value)?)?,
@@ -309,31 +330,313 @@ pub fn reset(
     for (file, text) in files {
         atomic_write(&room.join(file.name()), text.as_bytes())?;
     }
-    match fs::remove_file(room.join(FILE)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
+    Ok(())
+}
+
+fn json(value: Option<&toml::Value>) -> Option<serde_json::Value> {
+    value.and_then(|value| serde_json::to_value(value).ok())
+}
+
+fn log_restored(
+    log: &mut fs::File,
+    profile: &Profile,
+    restored: &[Setting],
+    by: &str,
+) -> Result<()> {
     let at = Utc::now();
-    let json = |value: &Option<toml::Value>| {
-        value
-            .as_ref()
-            .and_then(|value| serde_json::to_value(value).ok())
-    };
-    for setting in &restored {
+    for setting in restored {
         leader::append(
-            &mut log,
+            log,
             &Change {
                 at,
                 profile: profile.name.clone(),
                 setting: setting.name(),
-                from: json(&setting.room),
-                to: json(&setting.profile),
+                from: json(setting.room.as_ref()),
+                to: json(setting.profile.as_ref()),
                 reason: format!("back to profile {}", profile.name),
                 by: by.to_owned(),
             },
         )?;
     }
-    Ok(restored)
+    Ok(())
+}
+
+/// The legacy top-level `workspace = "/path"` becomes `[workspace]` before a `workspace.*`
+/// setting is written: it is removed, and kept as `path` unless `path` itself is being written.
+/// Returns the legacy value when `path` is.
+fn drop_legacy_workspace(
+    document: &mut toml_edit::DocumentMut,
+    keys: &[String],
+) -> Option<toml::Value> {
+    if keys.first().map(String::as_str) != Some("workspace") {
+        return None;
+    }
+    let legacy = document
+        .get("workspace")
+        .filter(|item| !item.is_table_like())?;
+    let path = legacy.as_str().map(str::to_owned);
+    document.remove("workspace");
+    let path = path?;
+    if keys != ["workspace", "path"] {
+        // Cannot fail: the legacy value was just removed, so `workspace` is free for a table.
+        let _ = set_item(
+            document,
+            &["workspace".to_owned(), "path".to_owned()],
+            toml_edit::value(path.as_str()),
+        );
+        return None;
+    }
+    Some(toml::Value::String(path))
+}
+
+/// The room files as a caller read them. The writes below first compare them with the disk and
+/// refuse with [`SaveError::ChangedOnDisk`] when either file changed since, so an edit made by
+/// hand or by the leader in between is never overwritten.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    room: String,
+    routing: String,
+}
+
+impl Seen {
+    pub fn read(room: &Path) -> Result<Self> {
+        Ok(Self {
+            room: read_file(room, RoomFile::Room)?,
+            routing: read_file(room, RoomFile::Routing)?,
+        })
+    }
+
+    /// The room.toml text as read.
+    pub fn room_text(&self) -> &str {
+        &self.room
+    }
+
+    /// Refuses with [`SaveError::ChangedOnDisk`] when a room file changed since the read.
+    pub fn check(&self, room: &Path) -> Result<()> {
+        if *self != Self::read(room)? {
+            return Err(SaveError::ChangedOnDisk.into());
+        }
+        Ok(())
+    }
+}
+
+/// Whether `error` is the refusal of a write over a room file changed on disk.
+pub fn changed_on_disk(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SaveError>() == Some(&SaveError::ChangedOnDisk)
+}
+
+/// The user sets one room setting (`room.chairs`, `routing.claude.model`) to `value`. The name
+/// must be a room setting and the new file must pass the room's readers, so an unknown key or a
+/// bad value writes nothing. Logged with the reason 'set in Settings'.
+pub fn set_one(
+    room: &Path,
+    setting: &str,
+    value: toml::Value,
+    seen: &Seen,
+    by: &str,
+) -> Result<Change> {
+    ensure!(!value.is_table(), "{setting} takes one value, not a table");
+    let (file, keys) = target(setting)?;
+    let mut log = lock_log(room)?;
+    seen.check(room)?;
+    let text = read_file(room, file)?;
+    let current: toml::Table = toml::from_str(&text)
+        .with_context(|| format!("reading {}", room.join(file.name()).display()))?;
+    let mut document: toml_edit::DocumentMut = text.parse()?;
+    let legacy = match file {
+        RoomFile::Room => drop_legacy_workspace(&mut document, &keys),
+        RoomFile::Routing => None,
+    };
+    let from = lookup(&current, &keys).cloned().or(legacy);
+    set_item(&mut document, &keys, edit_item(&value)?)?;
+    let updated = document.to_string();
+    check_file(file, &updated, room)?;
+    if updated != text {
+        atomic_write(&room.join(file.name()), updated.as_bytes())?;
+    }
+    let change = Change {
+        at: Utc::now(),
+        profile: room_profile(&seen.room)?.unwrap_or_default(),
+        setting: setting.to_owned(),
+        from: json(from.as_ref()),
+        to: json(Some(&value)),
+        reason: "set in Settings".into(),
+        by: by.to_owned(),
+    };
+    leader::append(&mut log, &change)?;
+    Ok(change)
+}
+
+/// Puts one setting back to `profile`'s value (removing it when the profile does not set it).
+/// Returns the setting, or `None` when the room already matches the profile there.
+pub fn reset_one(
+    room: &Path,
+    profile: &Profile,
+    account: impl Fn(&str) -> Result<Option<AccountDir>>,
+    setting: &str,
+    seen: &Seen,
+    by: &str,
+) -> Result<Option<Setting>> {
+    target(setting)?;
+    let mut log = lock_log(room)?;
+    seen.check(room)?;
+    let difference = compare(room, profile, account)?;
+    let Some(found) = difference
+        .custom
+        .into_iter()
+        .chain(difference.leader)
+        .find(|found| found.name() == setting)
+    else {
+        return Ok(None);
+    };
+    let restored = [found];
+    write_profile_values(room, &restored)?;
+    log_restored(&mut log, profile, &restored, by)?;
+    let [found] = restored;
+    Ok(Some(found))
+}
+
+/// Points the room to `profile` and keeps every value it has: what differs from the new profile
+/// shows as `(custom)`. Logged as the setting `profile.name`.
+pub fn link(room: &Path, profile: &Profile, seen: &Seen, by: &str) -> Result<Change> {
+    let mut log = lock_log(room)?;
+    seen.check(room)?;
+    let text = read_file(room, RoomFile::Room)?;
+    let from = room_profile(&text)?;
+    let mut document: toml_edit::DocumentMut = text.parse()?;
+    if document
+        .get("profile")
+        .is_some_and(|item| !item.is_table_like())
+    {
+        document.remove("profile");
+    }
+    set_item(
+        &mut document,
+        &["profile".to_owned(), "name".to_owned()],
+        toml_edit::value(profile.name.as_str()),
+    )?;
+    let updated = document.to_string();
+    check_file(RoomFile::Room, &updated, room)?;
+    if updated != text {
+        atomic_write(&room.join(RoomFile::Room.name()), updated.as_bytes())?;
+    }
+    let change = Change {
+        at: Utc::now(),
+        profile: profile.name.clone(),
+        setting: "profile.name".into(),
+        from: from.map(serde_json::Value::String),
+        to: Some(serde_json::Value::String(profile.name.clone())),
+        reason: format!("room now on profile {}, keeping its values", profile.name),
+        by: by.to_owned(),
+    };
+    leader::append(&mut log, &change)?;
+    Ok(change)
+}
+
+/// Points the room to `profile` and puts every one of its values in, dropping the room's
+/// differences. Returns the settings it restored.
+pub fn apply(
+    room: &Path,
+    profile: &Profile,
+    account: impl Fn(&str) -> Result<Option<AccountDir>>,
+    seen: &Seen,
+    by: &str,
+) -> Result<Vec<Setting>> {
+    link(room, profile, seen, by)?;
+    reset(room, profile, account, by)
+}
+
+fn insert_value(mut table: &mut toml::Table, keys: &[String], value: toml::Value) -> Result<()> {
+    let (last, parents) = keys.split_last().context("empty setting")?;
+    for key in parents {
+        table = table
+            .entry(key.clone())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .with_context(|| format!("{key} must be a table"))?;
+    }
+    table.insert(last.clone(), value);
+    Ok(())
+}
+
+fn remove_value(mut table: &mut toml::Table, keys: &[String]) {
+    let Some((last, parents)) = keys.split_last() else {
+        return;
+    };
+    for key in parents {
+        match table.get_mut(key).and_then(toml::Value::as_table_mut) {
+            Some(inner) => table = inner,
+            None => return,
+        }
+    }
+    table.remove(last);
+}
+
+/// The room's settings as a profile: `base` (the room's profile) with every difference the room
+/// has from it. An account's directory and legacy routing limits are left out, as a profile
+/// refuses them; a mark of a setting the room dropped goes with it. The text is checked as a
+/// profile.
+pub fn profile_text(
+    room: &Path,
+    base: &Profile,
+    account: impl Fn(&str) -> Result<Option<AccountDir>>,
+    description: Option<&str>,
+) -> Result<String> {
+    let difference = compare(room, base, account)?;
+    let mut tables = base.room_table().clone();
+    let mut routing = base.routing_table().clone();
+    for setting in difference.custom.iter().chain(&difference.leader) {
+        let (table, keys) = match setting.path.split_first() {
+            Some((first, rest)) if first == "routing" => {
+                if rest.len() > 1 && matches!(rest[1].as_str(), "config_dir" | "limits") {
+                    continue;
+                }
+                (&mut routing, rest)
+            }
+            _ => (&mut tables, &setting.path[..]),
+        };
+        match &setting.room {
+            Some(value) => insert_value(table, keys, value.clone())?,
+            None => remove_value(table, keys),
+        }
+    }
+    let marks: Vec<toml::Value> = base
+        .leader_may_change
+        .iter()
+        .filter(|mark| {
+            let keys: Vec<&str> = mark.split('.').collect();
+            match keys.split_first() {
+                Some((&"routing", rest)) => lookup(&routing, rest).is_some(),
+                _ => lookup(&tables, &keys[..]).is_some(),
+            }
+        })
+        .map(|mark| toml::Value::String(mark.clone()))
+        .collect();
+    let mut root = toml::Table::new();
+    if let Some(description) = description.or(base.description.as_deref()) {
+        root.insert("description".into(), description.into());
+    }
+    if let Some(agents) = &base.agents {
+        root.insert(
+            "agents".into(),
+            toml::Value::Array(agents.iter().map(|agent| agent.as_str().into()).collect()),
+        );
+    }
+    root.insert(LEADER_MAY_CHANGE.into(), toml::Value::Array(marks));
+    for (key, value) in tables {
+        root.insert(key, value);
+    }
+    if !routing.is_empty() {
+        root.insert("routing".into(), toml::Value::Table(routing));
+    }
+    let text = format!(
+        "# Saved from a room on profile {} with the room's own settings. Every setting is fixed\n\
+         # unless leader_may_change names it.\n{}",
+        base.name,
+        toml::to_string(&root)?
+    );
+    Profile::parse("saved", super::Source::Builtin, &text)?;
+    Ok(text)
 }
 
 #[cfg(test)]
@@ -516,6 +819,236 @@ mod tests {
         assert_eq!(log.len(), 4);
         assert!(log.iter().all(|change| change.by == "user"));
         assert_eq!(log[0].reason, "back to profile mine");
+        Ok(())
+    }
+
+    fn custom_names(dir: &Path, profile: &Profile) -> Result<Vec<String>> {
+        Ok(compare(dir, profile, no_accounts)?
+            .custom
+            .iter()
+            .map(Setting::name)
+            .collect())
+    }
+
+    #[test]
+    fn set_one_makes_a_setting_custom_and_reset_one_puts_it_back() -> Result<()> {
+        let (dir, profile) = room(PROFILE)?;
+        let room_toml = dir.path().join("room.toml");
+        fs::write(
+            &room_toml,
+            format!("# mine\n{}", fs::read_to_string(&room_toml)?),
+        )?;
+        let seen = Seen::read(dir.path())?;
+        let change = set_one(
+            dir.path(),
+            "calls.timeout",
+            toml::Value::String("7m".into()),
+            &seen,
+            BY_APP,
+        )?;
+        assert_eq!(change.from, Some(serde_json::json!("5m")));
+        assert_eq!(change.to, Some(serde_json::json!("7m")));
+        assert_eq!(change.profile, "mine");
+        assert_eq!(custom_names(dir.path(), &profile)?, ["calls.timeout"]);
+        let seen = Seen::read(dir.path())?;
+        set_one(
+            dir.path(),
+            "routing.codex.weight",
+            toml::Value::Integer(7),
+            &seen,
+            BY_APP,
+        )?;
+        assert_eq!(
+            custom_names(dir.path(), &profile)?,
+            ["calls.timeout", "routing.codex.weight"]
+        );
+
+        let seen = Seen::read(dir.path())?;
+        let restored = reset_one(
+            dir.path(),
+            &profile,
+            no_accounts,
+            "calls.timeout",
+            &seen,
+            BY_APP,
+        )?
+        .context("calls.timeout differed")?;
+        assert_eq!(restored.profile, Some(toml::Value::String("5m".into())));
+        let names = custom_names(dir.path(), &profile)?;
+        assert_eq!(names, ["routing.codex.weight"]);
+        let text = fs::read_to_string(&room_toml)?;
+        assert!(text.starts_with("# mine\n"), "comments are kept: {text}");
+        // A setting that already matches is left alone.
+        let seen = Seen::read(dir.path())?;
+        let same = reset_one(
+            dir.path(),
+            &profile,
+            no_accounts,
+            "room.chairs",
+            &seen,
+            BY_APP,
+        )?;
+        assert!(same.is_none());
+
+        let log = leader::history(dir.path())?;
+        assert_eq!(log.len(), 3);
+        assert!(log.iter().all(|change| change.by == BY_APP));
+        assert_eq!(log[2].setting, "calls.timeout");
+        assert_eq!(log[2].reason, "back to profile mine");
+        Ok(())
+    }
+
+    #[test]
+    fn set_one_refuses_unknown_settings_and_bad_values() -> Result<()> {
+        let (dir, _) = room(PROFILE)?;
+        let before = Seen::read(dir.path())?;
+        for (setting, value) in [
+            ("room.chair", toml::Value::Integer(2)),
+            ("nope.x", toml::Value::Integer(2)),
+            ("profile.name", toml::Value::String("other".into())),
+            ("room.chairs", toml::Value::Integer(0)),
+            ("calls.timeout", toml::Value::String("soon".into())),
+        ] {
+            let refused = set_one(dir.path(), setting, value, &before, BY_APP);
+            assert!(refused.is_err(), "{setting}");
+        }
+        assert_eq!(Seen::read(dir.path())?, before);
+        assert!(leader::history(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn writes_refuse_an_edit_made_on_disk_since_the_read() -> Result<()> {
+        let (dir, profile) = room(PROFILE)?;
+        let seen = Seen::read(dir.path())?;
+        let routing = dir.path().join("routing.toml");
+        edit(&routing, "weight = 4", "weight = 5")?;
+        let after_edit = Seen::read(dir.path())?;
+        let error = set_one(
+            dir.path(),
+            "room.chairs",
+            toml::Value::Integer(3),
+            &seen,
+            BY_APP,
+        )
+        .err()
+        .context("should refuse")?;
+        assert!(changed_on_disk(&error), "{error:#}");
+        let error = reset_one(
+            dir.path(),
+            &profile,
+            no_accounts,
+            "routing.codex.weight",
+            &seen,
+            BY_APP,
+        )
+        .err()
+        .context("should refuse")?;
+        assert!(changed_on_disk(&error), "{error:#}");
+        let error = link(dir.path(), &profile, &seen, BY_APP)
+            .err()
+            .context("should refuse")?;
+        assert!(changed_on_disk(&error), "{error:#}");
+        assert_eq!(Seen::read(dir.path())?, after_edit);
+        // Read again, then the change lands on top of the other edit.
+        set_one(
+            dir.path(),
+            "room.chairs",
+            toml::Value::Integer(3),
+            &after_edit,
+            BY_APP,
+        )?;
+        assert!(fs::read_to_string(&routing)?.contains("weight = 5"));
+        Ok(())
+    }
+
+    #[test]
+    fn link_keeps_the_values_and_apply_drops_the_differences() -> Result<()> {
+        let (dir, mine) = room(PROFILE)?;
+        let other = Profile::parse(
+            "other",
+            Source::Builtin,
+            "[room]\nchairs = 6\n[routing.codex]\nweight = 4\n",
+        )?;
+        let seen = Seen::read(dir.path())?;
+        let change = link(dir.path(), &other, &seen, BY_APP)?;
+        assert_eq!(change.from, Some(serde_json::json!("mine")));
+        let text = fs::read_to_string(dir.path().join("room.toml"))?;
+        assert_eq!(room_profile(&text)?.as_deref(), Some("other"));
+        // The room keeps mine's values, which now differ from other.
+        assert_eq!(
+            custom_names(dir.path(), &other)?,
+            ["calls.timeout", "room.chairs"]
+        );
+
+        let seen = Seen::read(dir.path())?;
+        let restored = apply(dir.path(), &mine, no_accounts, &seen, BY_APP)?;
+        assert!(restored.is_empty(), "{restored:?}");
+        let seen = Seen::read(dir.path())?;
+        let restored = apply(dir.path(), &other, no_accounts, &seen, BY_APP)?;
+        let names: Vec<String> = restored.iter().map(Setting::name).collect();
+        assert_eq!(names, ["calls.timeout", "room.chairs"]);
+        assert!(!compare(dir.path(), &other, no_accounts)?.is_custom());
+        let policy = crate::call_policy::RoomPolicy::load(dir.path())?;
+        assert_eq!(policy.chairs, 6);
+        Ok(())
+    }
+
+    #[test]
+    fn save_as_writes_the_room_as_a_profile_it_matches() -> Result<()> {
+        let (dir, profile) = room(PROFILE)?;
+        let seen = Seen::read(dir.path())?;
+        set_one(
+            dir.path(),
+            "calls.timeout",
+            toml::Value::String("9m".into()),
+            &seen,
+            BY_APP,
+        )?;
+        let seen = Seen::read(dir.path())?;
+        set_one(
+            dir.path(),
+            "room.chairs",
+            toml::Value::Integer(5),
+            &seen,
+            BY_APP,
+        )?;
+        let profiles = tempfile::tempdir()?;
+        let path = crate::profile::save_as_in(
+            profiles.path(),
+            dir.path(),
+            &profile,
+            no_accounts,
+            "copy",
+            Some("from a room"),
+        )?;
+        assert_eq!(path, profiles.path().join("copy.toml"));
+        let text = fs::read_to_string(&path)?;
+        let saved = Profile::parse("copy", Source::File(path.clone()), &text)?;
+        assert_eq!(saved.description.as_deref(), Some("from a room"));
+        assert_eq!(saved.leader_may_change, ["room.chairs"]);
+        assert_eq!(
+            saved.room_value("room.chairs"),
+            Some(&toml::Value::Integer(5))
+        );
+        assert_eq!(
+            saved.room_value("calls.timeout"),
+            Some(&toml::Value::String("9m".into()))
+        );
+        // The room matches the saved profile.
+        let difference = compare(dir.path(), &saved, no_accounts)?;
+        assert!(difference.custom.is_empty() && difference.leader.is_empty());
+        // A profile is never replaced.
+        let again = crate::profile::save_as_in(
+            profiles.path(),
+            dir.path(),
+            &profile,
+            no_accounts,
+            "copy",
+            None,
+        );
+        assert!(again.is_err());
+        assert_eq!(fs::read_to_string(&path)?, text);
         Ok(())
     }
 }
