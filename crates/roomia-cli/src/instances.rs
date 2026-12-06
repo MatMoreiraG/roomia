@@ -157,6 +157,14 @@ pub fn refresh_accounts(
     for instance in instances {
         let name = instance.account_name();
         if instance.adapter() == Agent::Agy {
+            if force {
+                lines.push(
+                    match quota::refresh_agy_forced(&Config::default().home, path) {
+                        Ok(()) => format!("{name}: refreshed"),
+                        Err(error) => format!("{name}: not refreshed: {error:#}"),
+                    },
+                );
+            }
             continue;
         } else if !matches!(instance.adapter(), Agent::Claude | Agent::Codex) {
             if named {
