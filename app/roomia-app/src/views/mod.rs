@@ -92,6 +92,24 @@ impl Tab {
             Tab::Memory => Icon::Memory,
         }
     }
+
+    /// What showing this tab needs: whether the leader terminal keeps the keyboard (only on the
+    /// Leader tab, so keys never go to a hidden terminal), and which list to read at once rather
+    /// than leave the previous room's on screen until the next poll.
+    fn on_show(self) -> TabWork {
+        TabWork {
+            focus_terminal: self == Tab::Leader,
+            read_jobs: self == Tab::Jobs,
+            read_memory: self == Tab::Memory,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TabWork {
+    focus_terminal: bool,
+    read_jobs: bool,
+    read_memory: bool,
 }
 
 /// Where the current theme came from, shown in the tab bar.
@@ -732,7 +750,6 @@ impl RoomiaApp {
         if !self.shell.select(&path) {
             return;
         }
-        self.tab = Tab::from_setting(&self.settings.startup.tab);
         let remembered = path.clone();
         cx.background_executor()
             .spawn(async move {
@@ -741,14 +758,37 @@ impl RoomiaApp {
                 }
             })
             .detach();
-        self.dropdown.close();
-        self.focus_pending = true;
         self.memory_input = MemoryInput::None;
         self.memory_editor_focus_pending = false;
         self.jobs_scroll = UniformListScrollHandle::new();
+        self.jobs.show_room(&path);
         self.memory.show_room(&path);
+        self.focus_pending = true;
+        self.show_tab(Tab::from_setting(&self.settings.startup.tab), cx);
         self.read_selected_room(cx);
         cx.notify();
+    }
+
+    /// Shows `tab` for the selected room: moves the keyboard (see [`Tab::on_show`]) and reads
+    /// the tab's list now.
+    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let before = self.shown_tab();
+        self.tab = tab;
+        self.dropdown.close();
+        let shown = self.shown_tab();
+        let work = shown.on_show();
+        // Clicking the tab already shown keeps the keyboard where it is (the Memory editor).
+        if shown != before || work.focus_terminal {
+            self.focus_pending = true;
+        }
+        if work.read_jobs {
+            self.read_jobs(cx);
+        }
+        if work.read_memory {
+            self.read_memory(cx);
+        } else {
+            self.memory_input = MemoryInput::None;
+        }
     }
 
     fn read_selected_room(&mut self, cx: &mut Context<Self>) {
@@ -929,16 +969,7 @@ impl RoomiaApp {
                     ))
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tab = tab;
-                        this.dropdown.close();
-                        if tab == Tab::Jobs {
-                            this.read_jobs(cx);
-                        }
-                        if tab == Tab::Memory {
-                            this.read_memory(cx);
-                        } else {
-                            this.memory_input = MemoryInput::None;
-                        }
+                        this.show_tab(tab, cx);
                         cx.notify();
                     }))
             }))
@@ -1042,5 +1073,22 @@ impl Render for RoomiaApp {
             .children(self.menu_backdrop(cx))
             .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_leader_tab_keeps_the_terminal_focused_and_each_list_tab_reads_its_list() {
+        let work = |tab: Tab| tab.on_show();
+        assert!(work(Tab::Leader).focus_terminal);
+        assert!(!work(Tab::Jobs).focus_terminal && !work(Tab::Memory).focus_terminal);
+        // A room opened on the Jobs or Memory tab (`startup.tab`) reads that list at once.
+        assert!(work(Tab::from_setting("jobs")).read_jobs);
+        assert!(work(Tab::from_setting("memory")).read_memory);
+        let leader = work(Tab::from_setting("leader"));
+        assert!(!leader.read_jobs && !leader.read_memory);
     }
 }

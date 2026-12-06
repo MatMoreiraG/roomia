@@ -9,7 +9,7 @@ use crate::{
     grid::{CursorKind, RowContent},
     palette::dim,
 };
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use gpui::{
     App, Bounds, FontStyle, FontWeight, Pixels, Point, ShapedLine, StrikethroughStyle, TextAlign,
     TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
@@ -37,6 +37,18 @@ fn private_use(c: char) -> bool {
     matches!(c as u32, 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
 }
 
+/// The last column that draws something: a character, combining marks, or a blank that carries
+/// an underline or strikethrough (a status line's tail). Blanks after it are not shaped.
+fn text_end(cells: &[Cell]) -> Option<usize> {
+    cells.iter().rposition(|cell| {
+        cell.c != ' '
+            || cell.zerowidth().is_some()
+            || cell
+                .flags
+                .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+    })
+}
+
 impl Row {
     pub fn new(content: RowContent, config: &TerminalConfig, window: &Window) -> Self {
         let palette = &config.palette;
@@ -49,9 +61,7 @@ impl Row {
         let mut columns = Vec::new();
         let mut backgrounds: Vec<(Range<usize>, u32)> = Vec::new();
         let mut cursor = None;
-        let text_end = cells
-            .iter()
-            .rposition(|cell| cell.c != ' ' || cell.zerowidth().is_some());
+        let text_end = text_end(cells);
         for (col, cell) in cells.iter().enumerate() {
             let (mut fg, mut bg) = (palette.color(cell.fg), palette.color(cell.bg));
             if cell.flags.contains(Flags::DIM) {
@@ -226,5 +236,30 @@ impl Row {
                 quad(window, x + wide - 1., 0., 1., full);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cells(text: &str) -> Vec<Cell> {
+        text.chars()
+            .map(|c| Cell {
+                c,
+                ..Cell::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn underlined_or_struck_blanks_at_the_end_are_shaped() {
+        let mut row = cells("ab   ");
+        assert_eq!(text_end(&row), Some(1));
+        row[3].flags.insert(Flags::UNDERLINE);
+        assert_eq!(text_end(&row), Some(3));
+        row[4].flags.insert(Flags::STRIKEOUT);
+        assert_eq!(text_end(&row), Some(4));
+        assert_eq!(text_end(&cells("   ")), None);
     }
 }
