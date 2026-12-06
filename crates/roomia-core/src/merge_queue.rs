@@ -55,12 +55,24 @@ const MAX_RECOVERIES: u32 = 1;
 pub struct PendingMerge {
     pub(crate) worktree: Worktree,
     pub(crate) head: String,
+    /// The check gate passed on `head` in the job checkout (issue 88), with the same `[tests]`
+    /// commands the queue would run, so a fast-forward to `head` lands without running them
+    /// again.
+    pub(crate) checked: bool,
 }
 
 impl PendingMerge {
-    #[allow(dead_code)] // The call path (J6) builds it after `Worktree::seal`; not wired yet.
     pub(crate) fn new(worktree: Worktree, head: String) -> Self {
-        Self { worktree, head }
+        Self {
+            worktree,
+            head,
+            checked: false,
+        }
+    }
+
+    pub(crate) fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
     }
 
     /// Reattaches to the worktree of job `id` and seals it again (crash recovery, and later
@@ -68,7 +80,7 @@ impl PendingMerge {
     pub(crate) fn load(room: &Room, id: &str) -> Result<Self> {
         let worktree = Worktree::load(room, id)?;
         let head = worktree.seal(id)?;
-        Ok(Self { worktree, head })
+        Ok(Self::new(worktree, head))
     }
 }
 
@@ -549,6 +561,8 @@ enum Tested {
     Nothing,
     /// Tests were not run; the reason says why.
     Unverified(String),
+    /// The candidate is the job head the check gate already passed on; nothing ran again.
+    Checked,
     Ran {
         run: TestOutcome,
         sandboxed: bool,
@@ -766,9 +780,18 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         }
 
         step.mark(EntryState::Testing, Some(&candidate), Some(&parent))?;
-        let tested = match candidate.commit() {
-            None => Tested::Nothing,
-            Some(sha) => step.test(&policy, sha)?,
+        let tested = match &candidate {
+            Candidate::FastForward(sha) if step.pending.checked && *sha == step.pending.head => {
+                step.log.line(format!(
+                    "the check gate passed on {sha} in the job checkout; not running the tests \
+                     again"
+                ));
+                Tested::Checked
+            }
+            _ => match candidate.commit() {
+                None => Tested::Nothing,
+                Some(sha) => step.test(&policy, sha)?,
+            },
         };
         let commit = candidate.commit().map(str::to_owned);
         if step.cancel.requested() {
@@ -832,6 +855,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         "the room branch already holds the job's work".to_owned(),
                     ),
                     Tested::Unverified(reason) => (MergeState::AcceptedUnverified, reason.clone()),
+                    Tested::Checked => (
+                        MergeState::Accepted,
+                        "the check gate passed on this commit; landed without running the \
+                         tests again"
+                            .to_owned(),
+                    ),
                     Tested::Ran { run, .. } => (
                         MergeState::Accepted,
                         if run.state == TestState::PassedOnRetry {

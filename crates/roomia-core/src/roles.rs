@@ -43,6 +43,12 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # env = {}  # extra environment for tests
 # [tests.folders]  # folder (relative to the workspace) -> command
 # "crates/roomia-core" = "cargo test -p roomia-core"
+# [check]  # run the [tests] commands in each job checkout before the job finishes
+# enabled = false
+# max_resumes = 2  # fix rounds: the agent's session resumed with the failure digest
+# stop_without_progress = true  # stop when a fix round leaves the same failures
+# token_budget = true  # fix rounds stop at median job tokens times the overrun factor
+# error_lines = 3  # lines kept per failure in the digest
 # [calls]
 # mode = "sync"
 # timeout = "10m"

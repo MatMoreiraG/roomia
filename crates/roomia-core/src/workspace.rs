@@ -705,6 +705,36 @@ impl Worktree {
             .collect())
     }
 
+    /// Paths the job changed since it started, read in the job's own checkout, where a sealed
+    /// head exists before the merge queue imports it into the project.
+    pub(crate) fn sealed_paths(&self, head: &str) -> Result<Vec<PathBuf>> {
+        let output = worktree_git(
+            &self.path,
+            [
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--name-only",
+                &self.base,
+                head,
+            ],
+        )?;
+        Ok(nul_paths(&output.stdout))
+    }
+
+    /// Puts a sealed checkout back to its head after the check ran in it: tracked edits are
+    /// reverted and new untracked files removed, ignored ones (build output) kept. Returns
+    /// whether anything had to be undone.
+    pub(crate) fn discard_check_leftovers(&self) -> Result<bool> {
+        if status(&self.path, false)?.is_empty() {
+            return Ok(false);
+        }
+        worktree_git(&self.path, ["reset", "-q", "--hard", "HEAD"])?;
+        worktree_git(&self.path, ["clean", "-q", "-f", "-d"])?;
+        Ok(true)
+    }
+
     /// Fast-forwards the room branch to the candidate under the exclusive workspace lock.
     /// Refuses when the branch is no longer where the candidate was built, so an untested tree
     /// never lands. Uncommitted edits in the room checkout block only when they touch a path
@@ -1711,6 +1741,32 @@ fn is_ancestor(path: &Path, older: &str, newer: &str) -> Result<bool> {
             String::from_utf8_lossy(&output.stderr).trim()
         ),
     }
+}
+
+fn nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(OsStr::from_bytes(path)))
+        .collect()
+}
+
+/// Paths changed in the checkout at `dir`: tracked changes against `base` (default `HEAD`) and
+/// untracked files that are not ignored. Used by `roomia check` to pick the commands.
+pub fn changed_in_checkout(dir: &Path, base: Option<&str>) -> Result<Vec<PathBuf>> {
+    let base = base.unwrap_or("HEAD");
+    let tracked = worktree_git(
+        dir,
+        ["diff", "--name-only", "-z", "--no-renames", base, "--"],
+    )?;
+    let untracked = worktree_git(dir, ["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut paths = nul_paths(&tracked.stdout);
+    for path in nul_paths(&untracked.stdout) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 fn git_text(path: &Path, args: &[&str]) -> Result<String> {

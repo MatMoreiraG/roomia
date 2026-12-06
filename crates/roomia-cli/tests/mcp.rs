@@ -2755,6 +2755,11 @@ hold() {
     return 1
 }
 case "$*" in
+    *'fix round'*)
+        printf '%s\n' "$*" >> "$CODEX_HOME/fix-prompts"
+        if [ -f fixable ]; then printf 'fixed\n' > fixed; fi ;;
+    *gate-fixable*) printf 'broken\n' > fixable ;;
+    *gate-stuck*) printf 'stuck\n' > stuck ;;
     *parallel*)
         test "$ROOMIA_ROLE" = junior
         if (printf 'escaped\n' > "$HOME/chair project/leader") 2>/dev/null; then exit 7; fi
@@ -2982,6 +2987,92 @@ fn isolated_chairs_run_together_and_merge_distinct_files() -> Result<()> {
         fixture.git(&project, &["branch", "--list", "roomia/*"])?,
         ""
     );
+    Ok(())
+}
+
+#[test]
+fn the_check_gate_resumes_the_agent_until_the_check_passes_then_merges_without_retesting()
+-> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    let runs = fixture.root.path().join("check-runs");
+    // Fails while `fixed` is missing, printing a long output of which only a digest may travel.
+    fixture.set_tests(&format!(
+        "echo ran >> '{}'; if [ -f fixed ]; then exit 0; fi; \
+         for n in $(/usr/bin/seq 1 300); do echo \"noise line $n\"; done; \
+         echo 'error: fixed is missing'; echo ' --> src/lib.rs:1:1'; exit 1",
+        runs.display()
+    ))?;
+    let path = fixture.room.path().join("room.toml");
+    let mut config = fs::OpenOptions::new().append(true).open(&path)?;
+    writeln!(config, "[check]\nenabled = true\nmax_resumes = 3")?;
+    drop(config);
+
+    let job = fixture.call(&[
+        "chair-a",
+        "gate-fixable",
+        "--role",
+        "junior",
+        "--background",
+    ])?;
+    let result = fixture.wait(&job)?;
+    assert_eq!(result["text"], "done", "{result}");
+    assert_eq!(result["check"]["state"], "passed", "{result}");
+    assert_eq!(result["check"]["resumes"], 1, "{result}");
+    assert_eq!(result["check"]["runs"], 2, "{result}");
+    // Two failing runs (the retry), one resume, one passing run; the merge queue did not test
+    // the same commit again.
+    assert_eq!(fs::read_to_string(&runs)?, "ran\nran\nran\n");
+    assert_eq!(result["merge"]["state"], "accepted", "{result}");
+    assert!(
+        result["merge"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("check gate passed")),
+        "{result}"
+    );
+    assert_eq!(fs::read_to_string(project.join("fixed"))?, "fixed\n");
+
+    let prompts = fs::read_to_string(fixture.root.path().join("chair-a/fix-prompts"))?;
+    assert!(prompts.contains("resume session-chair-a"), "{prompts}");
+    assert!(prompts.contains("error: fixed is missing"), "{prompts}");
+    assert!(prompts.contains("--> src/lib.rs:1:1"), "{prompts}");
+    assert!(!prompts.contains("noise line 1\n"), "{prompts}");
+    assert!(!prompts.contains("noise line 150"), "{prompts}");
+    Ok(())
+}
+
+#[test]
+fn the_check_gate_blocks_a_job_that_makes_no_progress_and_roomia_check_prints_the_digest()
+-> Result<()> {
+    let fixture = WorktreeFixture::new(true, "required")?;
+    let project = fixture.room.workspace();
+    fixture.set_tests("echo 'error: never passes'; exit 1")?;
+    let path = fixture.room.path().join("room.toml");
+    let mut config = fs::OpenOptions::new().append(true).open(&path)?;
+    writeln!(config, "[check]\nenabled = true")?;
+    drop(config);
+
+    let job = fixture.call(&["chair-a", "gate-stuck", "--role", "junior", "--background"])?;
+    let result = fixture.wait(&job)?;
+    assert_eq!(result["status"], "blocked", "{result}");
+    assert_eq!(result["check"]["state"], "blocked", "{result}");
+    assert_eq!(result["check"]["resumes"], 1, "{result}");
+    let error = result["error"].as_str().context("missing error")?;
+    assert!(error.contains("no progress"), "{error}");
+    assert!(error.contains("error: never passes"), "{error}");
+    assert!(error.contains("roomia merge retry"), "{error}");
+    assert!(result["merge"].is_null(), "{result}");
+    // Nothing landed; the checkout is kept for the leader.
+    assert!(!project.join("stuck").exists());
+    let id = job["id"].as_str().context("missing job id")?;
+    let status = roomia_core::jobs::Jobs::new(&fixture.room).status(Some(id))?;
+    assert_eq!(status["status"], "blocked");
+
+    let output = fixture.command().arg("check").output()?;
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.starts_with("Check failed.\n"), "{stdout}");
+    assert!(stdout.contains("- error: never passes"), "{stdout}");
     Ok(())
 }
 

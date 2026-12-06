@@ -1891,6 +1891,7 @@ impl Jobs {
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
+                    && !error.is::<crate::adapter::CheckBlocked>()
                     && !error.is::<crate::adapters::opencode::FreeLimit>()
                     && !error.is::<crate::adapters::devin::QuotaRefused>()
                     && !error.is::<crate::quota::LimitReached>()
@@ -1919,6 +1920,9 @@ impl Jobs {
                 job.status = match error {
                     _ if job.violation.is_some() => Status::Failed,
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
+                    // The check gate stopped the job: its checkout and saved result stay, so
+                    // the leader reads the digest and `roomia merge retry` can still land it.
+                    error if error.is::<crate::adapter::CheckBlocked>() => Status::Blocked,
                     error
                         if error.is::<crate::adapters::opencode::FreeLimit>()
                             || error.is::<crate::adapters::devin::QuotaRefused>()
@@ -1929,7 +1933,13 @@ impl Jobs {
                     _ => Status::Failed,
                 };
                 job.limit_hit |= job.status == Status::LimitHit;
-                job.error = Some(format!("{error:#}"));
+                job.error = Some(match error.downcast_ref::<crate::adapter::CheckBlocked>() {
+                    Some(blocked) => format!(
+                        "{blocked}\nThe job checkout is kept: fix it there and run `roomia merge \
+                         retry {id}` to land it."
+                    ),
+                    None => format!("{error:#}"),
+                });
                 Ok(())
             }
         };

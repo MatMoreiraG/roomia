@@ -418,6 +418,31 @@ until its checkout is removed. A shared `CARGO_TARGET_DIR` saves little here, be
 workspace crates rebuild in every new checkout (issue 72 J9 report). Accepted checkouts are
 removed; `roomia worktrees --clean` removes merged leftovers.
 
+Check gate (#88, `roomia-core/src/check.rs`, `adapter.rs` `check_gate` and `fix_round`). With
+`[check] enabled = true`, a job in its own checkout does not go to the merge queue straight
+away. Roomia seals the checkout, then runs the `[tests]` plan for `base..head` there with
+`retry_failed` always on, under the merge queue's test sandbox when `merge.sandbox_tests` is set,
+and resets the checkout to its head afterwards so nothing the check wrote is committed. Two
+failures in a row give a digest: per failing command its line, then per failure a test name
+(`---- NAME stdout ----`, `test NAME ... FAILED`), a compiler or clippy `error`, or a rustfmt
+`Diff in`, each with at most `error_lines` lines, at most 10 failures and 1500 characters.
+Roomia then resumes the agent's session (the adapter's own `session.resume`, as `continue`
+does) with the digest; each fix round is audited, logged in `costs.log` with the note `check
+fix round` and sealed. Limits: `max_resumes` (default 2), `stop_without_progress` (an identical
+digest after a round), `token_budget` (input plus output tokens of the job against the median
+job tokens of the agent, else the room, times the learned overrun factor from
+`estimates.json`; no history means no budget). Agents that cannot resume headless (local),
+roles without `session_continue`, or a missing session id are blocked on the first real
+failure. A stop ends the job `blocked` with `check` in its result and the digest in its error;
+the checkout stays and `roomia merge retry ID` still lands it through the queue, which tests it.
+On a pass, the queue skips its tests when the candidate is a fast-forward to the checked head
+(`PendingMerge::checked`); a merge commit is tested as before. `roomia check [--dir DIR]
+[--base REV]` runs the plan for the paths changed in DIR (default the workspace) and exits 0
+passed, 1 failed, 2 did not run. Left open: fix rounds run without the quota share watch of the
+first round (they are bounded by `max_resumes`, the budget and the role token cap), shared
+checkout jobs (`worktrees = false`) are not gated, and nothing reports progress while the check
+runs.
+
 ## Goal plans
 
 `roomia plan propose GOAL PATH...` and MCP `plan {goal, paths, tier?, kind?, max_tasks?}`

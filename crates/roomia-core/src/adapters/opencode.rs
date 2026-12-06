@@ -50,8 +50,8 @@ pub(super) fn call(
     config: &Config,
     room: &Room,
     prompt: &str,
-    prepare: impl FnOnce(ProcessLimits) -> Result<()>,
-    check: impl FnMut() -> Result<()>,
+    prepare: impl Fn(ProcessLimits) -> Result<()>,
+    mut check: impl FnMut() -> Result<()>,
 ) -> Result<Turn> {
     let result = adapter::call(
         agent,
@@ -114,7 +114,7 @@ pub(super) fn call(
                     }
                     Ok(())
                 },
-                check,
+                &mut check,
             );
             if steps.metrics.steps.is_some() {
                 session.measured = Some(MeasuredUsage {

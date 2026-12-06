@@ -5,6 +5,7 @@ pub mod adapter;
 pub mod adapters;
 pub mod burn;
 pub mod call_policy;
+pub mod check;
 pub mod cost_summary;
 pub mod estimates;
 pub mod instances;
