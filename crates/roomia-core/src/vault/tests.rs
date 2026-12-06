@@ -1239,3 +1239,188 @@ fn misses_and_metrics_stats_thresholds() {
         "{formatted}"
     );
 }
+
+#[test]
+fn lint_passes_a_connected_vault() {
+    let fixture = Fixture::plain();
+    fixture.write_note(
+        "index.md",
+        "---\nwriter: roomia\n---\n# Vault\n\nStart at [[knowledge/a]].\n",
+    );
+    fixture.write_note(
+        "knowledge/a.md",
+        "---\ntype: how\nsummary: Note A\nstatus: active\nwriter: codex\n---\n\
+         About A. See [[knowledge/b]] and [[index]].\n",
+    );
+    fixture.write_note(
+        "knowledge/b.md",
+        "---\ntype: trap\nsummary: Note B\nstatus: active\nwriter: codex\n---\n\
+         About B. See [[knowledge/a]].\n",
+    );
+    let report = fixture.vault.lint().expect("lint");
+    assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
+    assert!(report.orphans.is_empty(), "{:?}", report.orphans);
+    assert!(report.uncited.is_empty(), "{:?}", report.uncited);
+    assert!(report.duplicates.is_empty(), "{:?}", report.duplicates);
+    assert!(
+        report.missing_summary.is_empty(),
+        "{:?}",
+        report.missing_summary
+    );
+    assert_eq!(report.components, 1);
+    assert!(report.smaller_components.is_empty());
+    assert!(!report.failed());
+}
+
+#[test]
+fn lint_counts_link_components() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note("knowledge/a.md", "See [[knowledge/b]].\n");
+    fixture.write_note("knowledge/b.md", "See [[knowledge/a]].\n");
+    fixture.write_note("knowledge/isle-a.md", "Only [[knowledge/isle-b]].\n");
+    fixture.write_note("knowledge/isle-b.md", "Only [[knowledge/isle-a]].\n");
+    let report = fixture.vault.lint().expect("lint");
+    assert_eq!(report.components, 2);
+    assert_eq!(
+        report.smaller_components,
+        vec![vec![
+            "knowledge/isle-a.md".to_owned(),
+            "knowledge/isle-b.md".to_owned()
+        ]]
+    );
+    assert!(report.failed());
+}
+
+#[test]
+fn lint_reports_broken_links() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note(
+        "knowledge/a.md",
+        "Links [[knowledge/a|itself]], [[missing-note]] and [[gone#Heading]].\n",
+    );
+    let report = fixture.vault.lint().expect("lint");
+    assert_eq!(report.broken_links.len(), 2, "{:?}", report.broken_links);
+    assert!(
+        report
+            .broken_links
+            .contains(&("knowledge/a.md".to_owned(), "missing-note".to_owned()))
+    );
+    assert!(
+        report
+            .broken_links
+            .contains(&("knowledge/a.md".to_owned(), "gone".to_owned()))
+    );
+}
+
+#[test]
+fn lint_reports_orphans_and_uncited() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note("knowledge/a.md", "See [[index]].\n");
+    fixture.write_note("knowledge/lonely.md", "No links here.\n");
+    let report = fixture.vault.lint().expect("lint");
+    let lonely = "knowledge/lonely.md".to_owned();
+    assert!(report.orphans.contains(&lonely), "{:?}", report.orphans);
+    assert!(report.uncited.contains(&lonely), "{:?}", report.uncited);
+}
+
+#[test]
+fn lint_resolves_aliases_case_insensitively() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note(
+        "knowledge/a.md",
+        "---\ntype: how\nsummary: Alpha\n---\nSee [[old-b]] and [[knowledge/b#Details]].\n",
+    );
+    fixture.write_note(
+        "knowledge/b.md",
+        "---\ntype: trap\nsummary: Beta\naliases: [Old-B]\n---\nSee [[index]].\n",
+    );
+    let report = fixture.vault.lint().expect("lint");
+    assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
+    assert!(!report.uncited.contains(&"knowledge/b.md".to_owned()));
+    assert_eq!(report.components, 1);
+}
+
+#[test]
+fn lint_ignores_links_in_code_and_frontmatter() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note(
+        "knowledge/a.md",
+        "---\ntype: how\nsummary: Alpha\nnote: \"[[ghost-front]]\"\n---\n\
+         Real link [[index]]. `inline [[ghost-inline]] code`.\n\
+         ```\n[[ghost-fenced]]\n```\n\
+         ~~~\n[[ghost-tilde]]\n~~~\n",
+    );
+    let report = fixture.vault.lint().expect("lint");
+    assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
+}
+
+#[test]
+fn lint_flags_duplicate_names_and_missing_summaries() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note(
+        "knowledge/a.md",
+        "---\ntype: how\nsummary: Alpha\naliases: [shared]\n---\nSee [[index]].\n",
+    );
+    fixture.write_note(
+        "knowledge/b.md",
+        "---\ntype: trap\nsummary: Beta\naliases: [Shared]\n---\nSee [[knowledge/a]].\n",
+    );
+    fixture.write_note("knowledge/x.md", "Knowledge x.\n");
+    fixture.write_note("user/x.md", "User x.\n");
+    fixture.write_note("knowledge/empty.md", "---\ntype: how\n---\n");
+    let report = fixture.vault.lint().expect("lint");
+    assert!(
+        report.duplicates.contains(&(
+            "shared".to_owned(),
+            vec!["knowledge/a.md".to_owned(), "knowledge/b.md".to_owned()]
+        )),
+        "{:?}",
+        report.duplicates
+    );
+    assert!(
+        report.duplicates.contains(&(
+            "x".to_owned(),
+            vec!["knowledge/x.md".to_owned(), "user/x.md".to_owned()]
+        )),
+        "{:?}",
+        report.duplicates
+    );
+    assert!(
+        report
+            .missing_summary
+            .contains(&"knowledge/empty.md".to_owned()),
+        "{:?}",
+        report.missing_summary
+    );
+}
+
+#[test]
+fn lint_never_writes_and_skips_drafts() {
+    let fixture = Fixture::plain();
+    fixture.write_note("index.md", "# Vault\n\n[[knowledge/a]]\n");
+    fixture.write_note("knowledge/a.md", "See [[index]].\n");
+    fixture.write_note("user/ideias.md", "Lembrar: tela meio feia\n");
+    fixture.write_note(".drafts/job1/note.md", "[[broken-draft-link]]\n");
+    let user_before = fs::read(fixture.vault.root().join("user/ideias.md")).expect("user note");
+    let report = fixture.vault.lint().expect("lint");
+    assert!(
+        !report
+            .broken_links
+            .iter()
+            .any(|(_, target)| target == "broken-draft-link"),
+        "{:?}",
+        report.broken_links
+    );
+    assert_eq!(report.notes, 3, "{}", report.notes);
+    assert_eq!(
+        fs::read(fixture.vault.root().join("user/ideias.md")).expect("user note"),
+        user_before
+    );
+    assert!(!fixture.room.join("vault-index.json").exists());
+}

@@ -20,6 +20,7 @@ mod audit;
 pub mod index;
 pub mod install;
 mod job;
+pub mod lint;
 pub mod metrics;
 pub mod note;
 pub mod retrieve;

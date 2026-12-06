@@ -479,6 +479,14 @@ enum VaultAction {
     },
     /// Show vault pointer and draft metrics and whether any threshold is crossed.
     Stats,
+    /// Check the vault's notes for broken links, orphans and duplicates. Read-only;
+    /// `--strict` exits non-zero when any check fails.
+    Lint {
+        /// Exit non-zero when checks 1-5 find something or the link graph has
+        /// more than one component.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1607,6 +1615,13 @@ fn run(
                 }
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
+                VaultAction::Lint { strict } => {
+                    let (text, failed) = vault::lint(&room)?;
+                    print!("{text}");
+                    if strict && failed {
+                        std::process::exit(1);
+                    }
+                }
             }
         }
         Action::Note { action } => {

@@ -11,7 +11,9 @@ use roomia_core::{
     jobs::Jobs,
     leaders,
     room::Room,
-    vault::{NoteActor, NoteChange, Vault, install_block, metrics, note::NoteType},
+    vault::{
+        NoteActor, NoteChange, Vault, install_block, lint::LintReport, metrics, note::NoteType,
+    },
 };
 
 /// `roomia vault init`: create the vault, then install the room-memory block in the workspace's
@@ -134,6 +136,95 @@ pub fn stats(room: &Room) -> Result<String> {
     }
     let summary = metrics::load_stats(room.path())?;
     Ok(metrics::format_stats(&summary))
+}
+
+/// The lines `roomia vault lint` prints, and whether `--strict` should exit non-zero.
+pub fn lint(room: &Room) -> Result<(String, bool)> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok((
+            "This room has no vault yet; `roomia vault init` creates it.\n".to_owned(),
+            false,
+        ));
+    }
+    let report = vault.lint()?;
+    Ok((format_lint(&report), report.failed()))
+}
+
+/// Counts first, then each non-empty list capped at 20 entries.
+fn format_lint(report: &LintReport) -> String {
+    let mut out = format!(
+        "Vault lint: {} notes, {} broken links, {} orphans, {} uncited, {} duplicates, \
+         {} without summary, {} components",
+        report.notes,
+        report.broken_links.len(),
+        report.orphans.len(),
+        report.uncited.len(),
+        report.duplicates.len(),
+        report.missing_summary.len(),
+        report.components,
+    );
+    if report.components > 1 {
+        let _ = write!(out, " ({} smaller)", report.smaller_components.len());
+    }
+    out.push('\n');
+    section(
+        &mut out,
+        "Broken links",
+        &report
+            .broken_links
+            .iter()
+            .map(|(note, target)| format!("{note} -> {target}"))
+            .collect::<Vec<_>>(),
+    );
+    section(&mut out, "Orphans", &report.orphans);
+    section(&mut out, "Uncited", &report.uncited);
+    section(
+        &mut out,
+        "Duplicates",
+        &report
+            .duplicates
+            .iter()
+            .map(|(name, notes)| format!("{name}: {}", notes.join(", ")))
+            .collect::<Vec<_>>(),
+    );
+    section(&mut out, "Missing summaries", &report.missing_summary);
+    section(
+        &mut out,
+        "Smaller components",
+        &report
+            .smaller_components
+            .iter()
+            .map(|component| {
+                let shown: Vec<&str> = component.iter().take(10).map(String::as_str).collect();
+                let more = component.len() - shown.len();
+                if more == 0 {
+                    format!("{} notes: {}", component.len(), shown.join(", "))
+                } else {
+                    format!(
+                        "{} notes: {}, ... and {more} more",
+                        component.len(),
+                        shown.join(", ")
+                    )
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    out
+}
+
+/// Appends `title: N` and up to 20 `- item` lines, then "... and N more" when truncated.
+fn section(out: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "{title}: {}", items.len());
+    for item in items.iter().take(20) {
+        let _ = writeln!(out, "- {item}");
+    }
+    if items.len() > 20 {
+        let _ = writeln!(out, "... and {} more", items.len() - 20);
+    }
 }
 
 /// The lines `roomia vault notes PATH` prints: the vault folder, then one line per active note
