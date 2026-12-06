@@ -844,3 +844,246 @@ fn the_index_keeps_writers_and_caches_by_head_and_changes() {
     assert!(fixture.listed("src/lib.rs").is_empty());
     assert!(fixture.index().notes.is_empty());
 }
+
+#[test]
+fn pointers_golden_with_matches_stale_and_cap_of_five() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let write = |rel: &str, kind: &str, status: &str, paths: &str, extra: &str, summary: &str| {
+        fixture.write_note(
+            rel,
+            &format!(
+                "---\ntype: {kind}\nsummary: {summary}\npaths: [{paths}]\nstatus: {status}\n\
+                 writer: codex\ncreated: 2026-12-05\nchecked: {head}\n{extra}---\n"
+            ),
+        );
+    };
+    write(
+        "decisions/r1.md",
+        "rule",
+        "accepted",
+        "",
+        "scope: room\n",
+        "Never put secrets in notes.",
+    );
+    write(
+        "knowledge/trap-stale.md",
+        "trap",
+        "active",
+        "src/lib.rs#fn alpha",
+        "",
+        "Alpha must stay pure.",
+    );
+    write(
+        "knowledge/trap-folder.md",
+        "trap",
+        "active",
+        "src/",
+        "",
+        "Folder trap comes after exact.",
+    );
+    write(
+        "decisions/d1.md",
+        "decision",
+        "accepted",
+        "src/lib.rs",
+        "",
+        "Keep alpha small.",
+    );
+    write(
+        "open/i1.md",
+        "issue",
+        "open",
+        "src/lib.rs",
+        "kind: bug\n",
+        "Alpha panics on empty.",
+    );
+    write(
+        "knowledge/h1.md",
+        "how",
+        "active",
+        "src/lib.rs",
+        "",
+        "Run cargo test.",
+    );
+    // Sixth path match should be dropped by the cap of 5.
+    write(
+        "knowledge/h2.md",
+        "how",
+        "active",
+        "src/",
+        "",
+        "Extra how dropped by cap.",
+    );
+
+    // Edit alpha window so trap-stale becomes MaybeOutdated.
+    fixture.write("src/lib.rs", &source().replace("let a = 1;", "let a = 9;"));
+
+    let pointers = fixture
+        .vault
+        .pointers("Update src/lib.rs", &["src/lib.rs".to_owned()])
+        .expect("pointers");
+    let expected = "\
+Vault (open a note only if it matters; run `roomia vault notes PATH` before editing outside these paths):
+- rule decisions/r1.md: Never put secrets in notes.
+- trap knowledge/trap-stale.md: Alpha must stay pure. [maybe outdated: roomia note ok trap-stale if still true]
+- trap knowledge/trap-folder.md: Folder trap comes after exact.
+- decision decisions/d1.md: Keep alpha small.
+- issue open/i1.md: Alpha panics on empty.
+- how knowledge/h1.md: Run cargo test.";
+    assert_eq!(pointers.block, expected);
+    assert_eq!(pointers.lines, 6);
+    assert_eq!(pointers.stale, 1);
+    assert_eq!(
+        pointers.shown,
+        [
+            "decisions/r1.md",
+            "knowledge/trap-stale.md",
+            "knowledge/trap-folder.md",
+            "decisions/d1.md",
+            "open/i1.md",
+            "knowledge/h1.md",
+        ]
+    );
+}
+
+#[test]
+fn pointers_with_no_match_and_keys_fill_remaining_slots() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    let empty = fixture
+        .vault
+        .pointers("Refactor something unrelated", &[])
+        .expect("empty pointers");
+    assert_eq!(empty.block, "");
+    assert_eq!(empty.lines, 0);
+    assert_eq!(empty.tokens, 0);
+
+    // Key match fills remaining slots under 5; user notes without paths are excluded.
+    fixture.write_note(
+        "knowledge/queue-trap.md",
+        &format!(
+            "---\ntype: trap\nsummary: Hold no lock across merge.\nkeys: [merge-queue]\n\
+             status: active\nwriter: codex\ncreated: 2026-12-05\nchecked: {head}\n---\n"
+        ),
+    );
+    fixture.write_note("user/no-paths.md", "merge-queue personal reminder\n");
+    let pointers = fixture
+        .vault
+        .pointers("Investigate the merge-queue deadlock", &[])
+        .expect("key pointers");
+    assert_eq!(pointers.shown, ["knowledge/queue-trap.md"]);
+    assert!(
+        pointers
+            .block
+            .contains("- trap knowledge/queue-trap.md: Hold no lock across merge.")
+    );
+}
+
+#[test]
+fn room_rule_cap_of_three_enforced_at_write() {
+    let fixture = Fixture::git();
+    for n in 1..=3 {
+        let filed = fixture
+            .vault
+            .new_note(
+                None,
+                "leader",
+                NoteType::Rule,
+                &format!("Room rule number {n}"),
+                None,
+                Some("room"),
+            )
+            .expect("rule under cap");
+        assert!(filed.is_some());
+    }
+    let err = fixture
+        .vault
+        .new_note(
+            None,
+            "leader",
+            NoteType::Rule,
+            "Fourth room rule",
+            None,
+            Some("room"),
+        )
+        .expect_err("fourth room rule must fail");
+    assert!(err.to_string().contains("3 standing rules"), "{err}");
+
+    // Retiring one frees a slot.
+    fixture
+        .vault
+        .set_field("decisions/room-rule-number-1.md", "status", "outdated")
+        .expect("retire");
+    assert!(
+        fixture
+            .vault
+            .new_note(
+                None,
+                "leader",
+                NoteType::Rule,
+                "Fourth room rule",
+                None,
+                Some("room"),
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn misses_and_metrics_stats_thresholds() {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    fixture.write_note(
+        "knowledge/alpha.md",
+        &agent_note("trap", "src/lib.rs", &head),
+    );
+    fixture.write_note(
+        "knowledge/own-job.md",
+        &format!(
+            "---\ntype: trap\nsummary: Own note\npaths: [src/lib.rs]\nstatus: active\n\
+             writer: codex\njob: job1\nchecked: {head}\n---\n"
+        ),
+    );
+    let misses = fixture
+        .vault
+        .misses(&["src/lib.rs".to_owned()], &[], "job1")
+        .expect("misses");
+    assert_eq!(misses, 1);
+    let no_misses = fixture
+        .vault
+        .misses(
+            &["src/lib.rs".to_owned()],
+            &["knowledge/alpha.md".to_owned()],
+            "job1",
+        )
+        .expect("no misses");
+    assert_eq!(no_misses, 0);
+
+    let now = chrono::Utc::now().fixed_offset();
+    super::metrics::append_metric(
+        &fixture.room,
+        &super::metrics::JobMetric {
+            job: "j1".into(),
+            at: now,
+            lines: 2,
+            tokens: 60,
+            stale: 1,
+            stale_share: 0.5,
+            shown: vec!["knowledge/a.md".into(), "knowledge/b.md".into()],
+            misses: 1,
+            draft_filled: Some(false),
+            struggle: true,
+        },
+    )
+    .expect("append metric");
+    let stats = super::metrics::load_stats(&fixture.room).expect("load stats");
+    let formatted = super::metrics::format_stats(&stats);
+    assert!(formatted.contains("Vault metrics (1 jobs):"), "{formatted}");
+    assert!(formatted.contains("misses above 10%"), "{formatted}");
+    assert!(formatted.contains("stale above 30%"), "{formatted}");
+    assert!(
+        formatted.contains("struggling empty drafts above 50%"),
+        "{formatted}"
+    );
+}

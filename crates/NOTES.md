@@ -517,6 +517,20 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
 - Tests: `vault/tests.rs` covers Git and plain projects. `roomia-cli/tests/vault.rs` covers
   lookup, initialization, job facts, draft handling and direct filing with temporary projects
   under `/var/tmp`.
+- **Job pointers and ranking** (`vault/retrieve.rs`, `adapter.rs`, `jobs.rs`): candidate paths
+  come from the plan task (`plan::dispatch`), an optional `paths` field on `call_agent` /
+  `Submission`, path tokens extracted from the task text, and files changed by the previous job
+  of the same plan. Up to 3 active `scope: room` rules plus up to 5 matched notes (path prefix
+  matches ranked by type > exact/needle over folder > fresh over stale > newest `created`, with
+  whole-word `keys` filling remaining slots under 5) are injected before the `Draft:` line;
+  read-only calls get pointers without `Draft:`. Rooms without a vault are untouched.
+- **Standing-rule cap:** `roomia note new rule "..." --scope room` sets `status: accepted` and
+  refuses a 4th active room-scoped rule; `Vault::file` enforces the same cap of 3.
+- **Metrics and stats** (`vault/metrics.rs`): each completed job appends one JSON line to
+  `<room>/vault-metrics.jsonl` (pointer lines, tokens, stale count/share, `shown`, `misses` for
+  active notes anchored to changed files that were not shown, `draft_filled`, and `struggle` for
+  conflicts, retries, failed tests or >2x estimate). `roomia vault stats` prints totals and
+  checks the design thresholds (misses > 10%, stale > 30%, struggling empty drafts > 50%).
 
 ## Workspace locks
 

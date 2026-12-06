@@ -18,7 +18,9 @@
 
 pub mod index;
 mod job;
+pub mod metrics;
 pub mod note;
+pub mod retrieve;
 pub mod stale;
 
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
@@ -143,6 +145,10 @@ impl Vault {
         &self.root
     }
 
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     pub fn exists(&self) -> bool {
         self.root.join(".git").exists()
     }
@@ -244,6 +250,13 @@ impl Vault {
             frontmatter: Some(front),
             body: note.body.clone(),
         };
+        if kind == NoteType::Rule && filed.scope() == Some("room") && is_active(&filed) {
+            ensure!(
+                self.active_room_rules_count()? < retrieve::MAX_ROOM_RULES,
+                "cannot add another room rule: {} standing rules already exist (retire or supersede one first)",
+                retrieve::MAX_ROOM_RULES
+            );
+        }
         let folder = self.root.join(kind.folder());
         fs::create_dir_all(&folder)?;
         let base = slug(summary);
@@ -319,15 +332,10 @@ impl Vault {
             }
         }
 
-        let superseded: BTreeSet<&str> = notes
-            .values()
-            .filter(|note| is_active(note))
-            .filter_map(|note| note.supersedes())
-            .collect();
+        let superseded = superseded_stems(&notes);
         let mut found = Vec::new();
         for (rel, note) in &notes {
-            let stem = Path::new(rel).file_stem().and_then(OsStr::to_str);
-            if !is_active(note) || stem.is_some_and(|stem| superseded.contains(stem)) {
+            if !is_active_note(rel, note, &superseded) {
                 continue;
             }
             let Some(entry) = index.notes.get(rel) else {
@@ -336,20 +344,7 @@ impl Vault {
             let Some(by_folder) = matches(&entry.anchors, &query) else {
                 continue;
             };
-            let anchors = entry.anchors_key();
-            let cached = index
-                .cache
-                .states
-                .get(rel)
-                .filter(|cached| key.is_some() && cached.anchors == anchors)
-                .map(|cached| cached.state);
-            let state = cached.unwrap_or_else(|| project.note_state(entry));
-            if key.is_some() {
-                index
-                    .cache
-                    .states
-                    .insert(rel.clone(), index::Cached { anchors, state });
-            }
+            let state = cached_note_state(&mut index.cache, &project, rel, entry, &key);
             found.push(Found {
                 path: rel.clone(),
                 note: note.clone(),
@@ -579,6 +574,41 @@ fn is_active(note: &Note) -> bool {
     !note
         .status()
         .is_some_and(|status| RETIRED.contains(&status))
+}
+
+fn superseded_stems(notes: &BTreeMap<String, Note>) -> BTreeSet<String> {
+    notes
+        .values()
+        .filter(|note| is_active(note))
+        .filter_map(|note| note.supersedes().map(str::to_owned))
+        .collect()
+}
+
+fn is_active_note(rel: &str, note: &Note, superseded: &BTreeSet<String>) -> bool {
+    let stem = Path::new(rel).file_stem().and_then(OsStr::to_str);
+    is_active(note) && !stem.is_some_and(|stem| superseded.contains(stem))
+}
+
+fn cached_note_state(
+    cache: &mut index::Cache,
+    project: &Project,
+    rel: &str,
+    entry: &Entry,
+    key: &Option<String>,
+) -> Staleness {
+    let anchors = entry.anchors_key();
+    let cached = cache
+        .states
+        .get(rel)
+        .filter(|cached| key.is_some() && cached.anchors == anchors)
+        .map(|cached| cached.state);
+    let state = cached.unwrap_or_else(|| project.note_state(entry));
+    if key.is_some() {
+        cache
+            .states
+            .insert(rel.to_owned(), index::Cached { anchors, state });
+    }
+    state
 }
 
 /// Scoped rule, trap, accepted decision, open issue, how, then anything else.

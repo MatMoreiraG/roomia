@@ -202,6 +202,7 @@ pub struct Options {
     pub continuation: Option<Continue>,
     pub role: Option<String>,
     pub plan_id: Option<String>,
+    pub paths: Vec<String>,
 }
 
 struct Attempt {
@@ -661,6 +662,7 @@ pub fn call(
         plan_id: options
             .plan_id
             .filter(|_| roomia_core::vault::Vault::at(room.path(), &room.workspace()).exists()),
+        paths: options.paths,
         max_unread: options.mcp.then_some(policy.leader.max_unread),
         decision: options.decision,
     };

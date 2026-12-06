@@ -174,6 +174,8 @@ pub(crate) struct Job {
     plan: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault: Option<JobVault>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,6 +212,23 @@ struct JobVault {
     changes: Vec<ChangedPath>,
     checked: Option<String>,
     logged_at: Option<DateTime<FixedOffset>>,
+    #[serde(default)]
+    shown: Vec<String>,
+    #[serde(default)]
+    pointer_lines: usize,
+    #[serde(default)]
+    pointer_tokens: usize,
+    #[serde(default)]
+    pointer_stale: usize,
+    #[serde(default)]
+    had_draft: bool,
+    #[serde(default)]
+    metrics_logged: bool,
+}
+
+pub(crate) struct PreparedVault {
+    pub pointers: crate::vault::retrieve::Pointers,
+    pub draft: Option<PathBuf>,
 }
 
 impl Job {
@@ -256,6 +275,7 @@ impl Job {
             handoff: false,
             plan: None,
             plan_id: None,
+            paths: Vec::new(),
             vault: None,
             result: None,
             overrun: None,
@@ -638,6 +658,7 @@ pub(crate) struct JobSnapshot {
 #[derive(Default)]
 pub struct Submission {
     pub plan_id: Option<String>,
+    pub paths: Vec<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
 }
@@ -954,15 +975,47 @@ impl Jobs {
         &self,
         id: &str,
         vault: &Vault,
+        task: &str,
         checkout_base: Option<&str>,
         draft: bool,
-    ) -> Result<Option<PathBuf>> {
+    ) -> Result<Option<PreparedVault>> {
         if !vault.exists() {
             return Ok(None);
         }
         let base = checkout_base
             .map(str::to_owned)
             .or_else(|| vault.project_head());
+        let (candidates, pointers) = {
+            let _lock = self.lock()?;
+            let job = self.read(id)?;
+            let mut candidates = job.paths.clone();
+            if let Some(plan_id) = job.plan_id.as_deref() {
+                if candidates.is_empty()
+                    && let Some(room) = self.0.parent()
+                    && let Ok(plan) = crate::plan::Plan::load(room, plan_id)
+                    && let Some(found) = plan
+                        .tasks
+                        .iter()
+                        .find(|t| t.job.as_deref() == Some(id) || t.prompt == task)
+                {
+                    candidates.extend(found.paths.iter().cloned());
+                }
+                if let Some(prev) = self.previous_plan_job(plan_id, id)
+                    && let Some(prev_vault) = &prev.vault
+                {
+                    for change in &prev_vault.changes {
+                        candidates.push(change.path().to_owned());
+                    }
+                }
+            }
+            candidates.extend(crate::vault::retrieve::extract_paths(
+                task,
+                vault.workspace(),
+            ));
+            let pointers = vault.pointers(task, &candidates)?;
+            (candidates, pointers)
+        };
+        let _ = candidates;
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         job.vault = Some(JobVault {
@@ -971,9 +1024,43 @@ impl Jobs {
             changes: Vec::new(),
             checked: None,
             logged_at: None,
+            shown: pointers.shown.clone(),
+            pointer_lines: pointers.lines,
+            pointer_tokens: pointers.tokens,
+            pointer_stale: pointers.stale,
+            had_draft: draft,
+            metrics_logged: false,
         });
         self.save(&job)?;
-        draft.then(|| vault.prepare_draft(id)).transpose()
+        let draft = draft.then(|| vault.prepare_draft(id)).transpose()?;
+        Ok(Some(PreparedVault { pointers, draft }))
+    }
+
+    fn previous_plan_job(&self, plan_id: &str, current_id: &str) -> Option<Job> {
+        let entries = fs::read_dir(&self.0).ok()?;
+        let mut best: Option<Job> = None;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(OsStr::to_str) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let Ok(job) = serde_json::from_slice::<Job>(&bytes) else {
+                continue;
+            };
+            if job.plan_id.as_deref() == Some(plan_id)
+                && job.id != current_id
+                && job.finished.is_some()
+                && best
+                    .as_ref()
+                    .is_none_or(|prev| job.finished > prev.finished)
+            {
+                best = Some(job);
+            }
+        }
+        best
     }
 
     pub(crate) fn record_vault_changes(
@@ -1024,7 +1111,6 @@ impl Jobs {
         if first_record {
             self.save(job)?;
         }
-        let run = job.vault.as_ref().context("missing vault record")?;
         let landed = job.merge.as_ref().filter(|merge| {
             matches!(
                 merge["state"].as_str(),
@@ -1039,6 +1125,13 @@ impl Jobs {
                 changed_paths(&workspace, Some(base), Some(end), &Default::default())
             })
             .filter(|paths| !paths.is_empty());
+        if let Some(changes) = &changes
+            && let Some(run_mut) = job.vault.as_mut()
+        {
+            run_mut.changes.clone_from(changes);
+            self.save(job)?;
+        }
+        let run = job.vault.as_ref().context("missing vault record")?;
         let checked = if run.checkout {
             merge_commit.or(run.base.as_deref())
         } else {
@@ -1046,6 +1139,22 @@ impl Jobs {
         };
         let reply = fs::read_to_string(self.path(&job.id, "md")?).unwrap_or_default();
         let status = serde_json::to_value(job.status)?;
+        let active_changes = changes.as_deref().unwrap_or(&run.changes);
+        let log_metrics = job.status != Status::Merging && !run.metrics_logged;
+        let draft_filled = if log_metrics && run.had_draft {
+            vault.draft_is_filled(&job.id).ok().flatten()
+        } else {
+            None
+        };
+        let misses = if log_metrics {
+            let changed_list: Vec<String> =
+                active_changes.iter().map(|c| c.path().to_owned()).collect();
+            vault
+                .misses(&changed_list, &run.shown, &job.id)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         vault.record_job(&JobNote {
             id: &job.id,
             agent: &job.agent,
@@ -1063,10 +1172,69 @@ impl Jobs {
             merge_commit,
             at,
             reply: reply.lines().next().unwrap_or_default(),
-            changes: changes.as_deref().unwrap_or(&run.changes),
+            changes: active_changes,
             checked,
             ingest: !run.checkout || landed.is_some() || job.dismissed.is_some(),
-        })
+        })?;
+        if log_metrics {
+            let lines = run.pointer_lines;
+            let stale = run.pointer_stale;
+            let stale_share = if lines == 0 {
+                0.0
+            } else {
+                stale as f64 / lines as f64
+            };
+            let metric = crate::vault::metrics::JobMetric {
+                job: job.id.clone(),
+                at,
+                lines,
+                tokens: run.pointer_tokens,
+                stale,
+                stale_share,
+                shown: run.shown.clone(),
+                misses,
+                draft_filled,
+                struggle: Self::job_struggled(job, finished),
+            };
+            crate::vault::metrics::append_metric(room.path(), &metric)?;
+            if let Some(run_mut) = job.vault.as_mut() {
+                run_mut.metrics_logged = true;
+                self.save(job)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn job_struggled(job: &Job, finished: DateTime<Utc>) -> bool {
+        if job.merge_retried {
+            return true;
+        }
+        if let Some(merge) = &job.merge
+            && let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone())
+            && (matches!(
+                outcome.state,
+                crate::merge_queue::MergeState::Conflict
+                    | crate::merge_queue::MergeState::TestsFailed
+            ) || outcome.passed_on_retry
+                || outcome.tests.iter().any(|test| test.retried))
+        {
+            return true;
+        }
+        if job
+            .overrun
+            .as_ref()
+            .and_then(|overrun| overrun["ratio"].as_f64())
+            .is_some_and(|ratio| ratio > 2.0)
+        {
+            return true;
+        }
+        if let Some(estimate_minutes) = job.estimate.filter(|&minutes| minutes > 0.0) {
+            let actual_s = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
+            if actual_s > 2.0 * estimate_minutes * 60.0 {
+                return true;
+            }
+        }
+        false
     }
 
     fn append_facts(&self, job: &Job, time: DateTime<Utc>, context: JobContext, facts: Vec<&str>) {
@@ -1386,6 +1554,7 @@ impl Jobs {
             handoff: true,
             plan: None,
             plan_id: None,
+            paths: Vec::new(),
             vault: None,
             result: None,
             overrun: None,
@@ -1514,6 +1683,7 @@ impl Jobs {
         job.background = Some(true);
         job.plan = Some(plan);
         job.plan_id = submission.plan_id;
+        job.paths = submission.paths;
         job.decision = submission.decision;
         let ready = confirmation
             .as_mut()
@@ -1629,6 +1799,7 @@ impl Jobs {
             }
             let mut job = Job::queued(id.clone(), agent, config, task, process::id());
             job.plan_id = submission.plan_id;
+            job.paths = submission.paths;
             job.decision = submission.decision;
             self.save(&job)
                 .and_then(|()| self.schedule(capacity, &settings))
