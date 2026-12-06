@@ -2050,3 +2050,44 @@ fn with_test_home(test: &str, run: impl FnOnce(&std::path::Path)) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(test)]
+#[test]
+fn set_budget_writes_toml_and_migrates_legacy() {
+    with_test_home("set_budget_writes_toml_and_migrates_legacy", |home| {
+        let config = home.join(".config/roomia");
+        fs::create_dir_all(&config).unwrap();
+        let legacy = config.join("budgets");
+        fs::write(&legacy, "claude 80 60\n").unwrap();
+
+        roomia_core::quota::set_budget("codex", roomia_core::quota::Period::FiveHour, Some(35), 55)
+            .unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(config.join("budgets.bak")).unwrap(),
+            "claude 80 60\n"
+        );
+        let budgets = Budgets::load(None);
+        assert_eq!(
+            budgets.cap("claude", roomia_core::quota::Period::Weekly),
+            Some(80)
+        );
+        assert_eq!(
+            budgets.ask("codex", roomia_core::quota::Period::FiveHour),
+            Some(35)
+        );
+        assert_eq!(
+            budgets.cap("codex", roomia_core::quota::Period::FiveHour),
+            Some(55)
+        );
+        assert!(
+            roomia_core::quota::set_budget(
+                "codex",
+                roomia_core::quota::Period::FiveHour,
+                Some(55),
+                55
+            )
+            .is_err()
+        );
+    });
+}

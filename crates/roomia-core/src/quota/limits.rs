@@ -11,9 +11,14 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::Serialize;
 
 use super::{Reading, Window};
+use crate::settings::{SaveError, TomlFile};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Period {
+pub const FILE_NAME: &str = "budgets.toml";
+const LEGACY_FILE_NAME: &str = "budgets";
+const BACKUP_FILE_NAME: &str = "budgets.bak";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Period {
     Weekly,
     FiveHour,
 }
@@ -21,17 +26,25 @@ pub(crate) enum Period {
 impl Period {
     const ALL: [Self; 2] = [Self::Weekly, Self::FiveHour];
 
-    pub(crate) fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Weekly => "weekly",
             Self::FiveHour => "five_hour",
         }
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Weekly => "Weekly",
             Self::FiveHour => "5 h",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        match text {
+            "weekly" => Ok(Self::Weekly),
+            "five_hour" => Ok(Self::FiveHour),
+            _ => bail!("unknown budget window {text:?}: expected five_hour or weekly"),
         }
     }
 
@@ -75,11 +88,63 @@ fn validate_cap(cap: u8) -> Result<u8> {
     Ok(cap)
 }
 
-type Caps = [u8; 2];
+fn validate_window_budget(ask: Option<u8>, cap: Option<u8>, prefix: &str) -> Result<WindowBudget> {
+    if let Some(cap) = cap {
+        validate_cap(cap).with_context(|| format!("{prefix}_cap"))?;
+    }
+    if let Some(ask) = ask {
+        let cap = cap.with_context(|| format!("{prefix}_ask requires {prefix}_cap"))?;
+        ensure!(ask >= 1, "{prefix}_ask must be at least 1 (got {ask})");
+        ensure!(
+            ask < cap,
+            "{prefix}_ask ({ask}) must be less than {prefix}_cap ({cap})"
+        );
+    }
+    Ok(WindowBudget { ask, cap })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WindowBudget {
+    ask: Option<u8>,
+    cap: Option<u8>,
+}
+
+type Caps = [WindowBudget; 2];
 type Entry = Result<Caps, String>;
 type RoomCaps = [Option<u8>; 2];
 type RoomEntry = Result<RoomCaps, String>;
 type ParsedRoomEntry = (RoomCaps, Option<(String, DateTime<Utc>)>);
+
+fn parse_toml_pct(table: &toml::Table, key: &str) -> Result<Option<u8>> {
+    let Some(raw) = table.get(key) else {
+        return Ok(None);
+    };
+    raw.as_integer()
+        .and_then(|number| u8::try_from(number).ok())
+        .with_context(|| format!("{key} must be an integer from 1 to 100"))
+        .map(Some)
+}
+
+fn parse_toml_entry(name: &str, value: &toml::Value) -> Result<Caps> {
+    ensure!(
+        crate::route::valid_agent_name(name),
+        "invalid account name {name:?}"
+    );
+    let table = value
+        .as_table()
+        .context("account budgets must be a table")?;
+    let weekly = validate_window_budget(
+        parse_toml_pct(table, "weekly_ask")?,
+        parse_toml_pct(table, "weekly_cap")?,
+        "weekly",
+    )?;
+    let five_hour = validate_window_budget(
+        parse_toml_pct(table, "five_hour_ask")?,
+        parse_toml_pct(table, "five_hour_cap")?,
+        "five_hour",
+    )?;
+    Ok([weekly, five_hour])
+}
 
 fn parse_room_entry(name: &str, value: &toml::Value) -> Result<ParsedRoomEntry> {
     ensure!(
@@ -142,13 +207,35 @@ pub struct Budgets {
 
 impl Budgets {
     pub fn load(room: Option<&Path>) -> Self {
+        Self::load_in(config_root().as_deref(), room)
+    }
+
+    pub(crate) fn load_in(config_dir: Option<&Path>, room: Option<&Path>) -> Self {
         let mut budgets = Self::default();
-        if let Some(path) = config_root().map(|dir| dir.join("budgets")) {
-            match read(&path) {
-                Ok(text) => budgets.parse_general(&path, &text),
-                Err(error) => budgets.error = Some(format!("{error:#}")),
+        if let Some(dir) = config_dir {
+            let toml_path = dir.join(FILE_NAME);
+            let legacy_path = dir.join(LEGACY_FILE_NAME);
+            match read_optional(&toml_path) {
+                Ok(Some(text)) => {
+                    budgets.parse_toml(&toml_path, &text);
+                    budgets.path = toml_path;
+                }
+                Ok(None) => match read_optional(&legacy_path) {
+                    Ok(Some(text)) => {
+                        budgets.parse_general(&legacy_path, &text);
+                        budgets.path = legacy_path;
+                    }
+                    Ok(None) => budgets.path = toml_path,
+                    Err(error) => {
+                        budgets.error = Some(format!("{error:#}"));
+                        budgets.path = legacy_path;
+                    }
+                },
+                Err(error) => {
+                    budgets.error = Some(format!("{error:#}"));
+                    budgets.path = toml_path;
+                }
             }
-            budgets.path = path;
         }
         if let Some(room) = room {
             let path = room.join("room.toml");
@@ -172,6 +259,40 @@ impl Budgets {
             budgets.room_path = path;
         }
         budgets
+    }
+
+    fn parse_toml(&mut self, path: &Path, text: &str) {
+        let table = match text.parse::<toml::Table>() {
+            Ok(table) => table,
+            Err(error) => {
+                self.error = Some(format!("reading {}: {error}", path.display()));
+                return;
+            }
+        };
+        for (name, value) in &table {
+            let location = format!("{} [{name}]", path.display());
+            match parse_toml_entry(name, value) {
+                Ok(
+                    [
+                        WindowBudget {
+                            ask: None,
+                            cap: None,
+                        },
+                        WindowBudget {
+                            ask: None,
+                            cap: None,
+                        },
+                    ],
+                ) => {}
+                Ok(caps) => {
+                    self.accounts.insert(name.clone(), Ok(caps));
+                }
+                Err(error) => {
+                    self.accounts
+                        .insert(name.clone(), Err(format!("{location}: {error:#}")));
+                }
+            }
+        }
     }
 
     fn parse_general(&mut self, path: &Path, text: &str) {
@@ -199,8 +320,14 @@ impl Budgets {
                     validate_cap(text.parse().context("expected integer cap")?)
                 };
                 Ok([
-                    cap(weekly).context("weekly")?,
-                    cap(five_hour).context("5 h")?,
+                    WindowBudget {
+                        ask: None,
+                        cap: Some(cap(weekly).context("weekly")?),
+                    },
+                    WindowBudget {
+                        ask: None,
+                        cap: Some(cap(five_hour).context("5 h")?),
+                    },
                 ])
             })()
             .map_err(|error| format!("{location}: {name}: {error:#}"));
@@ -311,6 +438,15 @@ impl Budgets {
         )
     }
 
+    pub fn ask(&self, account: &str, period: Period) -> Option<u8> {
+        let levels = self.accounts.get(account)?.as_ref().ok()?;
+        levels[period as usize].ask
+    }
+
+    pub fn cap(&self, account: &str, period: Period) -> Option<u8> {
+        self.limit(account, period).map(|limit| limit.cap)
+    }
+
     pub(crate) fn limit(&self, account: &str, period: Period) -> Option<Limit> {
         if let Some((levels, until)) = self.overrides.get(account) {
             let levels = levels.as_ref().ok()?;
@@ -325,8 +461,9 @@ impl Budgets {
             }
         }
         let levels = self.accounts.get(account)?.as_ref().ok()?;
+        let cap = levels[period as usize].cap?;
         Some(Limit {
-            cap: levels[period as usize],
+            cap,
             key: format!("{account} {}", period.key()),
             path: self.path.clone(),
             until: None,
@@ -383,30 +520,9 @@ impl Budgets {
         let root = config_root().context("HOME or XDG_CONFIG_HOME is required")?;
         fs::create_dir_all(&root)?;
         let _lock = directory_lock(&root)?;
-        let path = root.join("budgets");
-        let text = read(&path)?;
-        let mut replacement = Some(format!("{account} {weekly} {five_hour}"));
-        let mut updated = String::new();
-        for line in text.lines() {
-            if fields(line).next() == Some(account) {
-                if let Some(row) = replacement.take() {
-                    updated.push_str(&row);
-                    if let Some((_, comment)) = line.split_once('#') {
-                        updated.push_str(" #");
-                        updated.push_str(comment);
-                    }
-                    updated.push('\n');
-                }
-            } else {
-                updated.push_str(line);
-                updated.push('\n');
-            }
-        }
-        if let Some(row) = replacement {
-            updated.push_str(&row);
-            updated.push('\n');
-        }
-        crate::room::atomic_write(&path, updated.as_bytes())
+        let mut file = BudgetsFile::load(&root.join(FILE_NAME))?;
+        file.set_caps(account, five_hour, weekly)?;
+        Ok(())
     }
 
     pub fn clear_room(room: &Path, account: &str) -> Result<()> {
@@ -425,12 +541,260 @@ impl Budgets {
     }
 }
 
-fn read(path: &Path) -> Result<String> {
+/// `budgets.toml` as read from disk, with migration from an older `budgets` file on first write.
+#[derive(Clone, Debug)]
+pub struct BudgetsFile {
+    toml: TomlFile,
+    budgets: Budgets,
+    legacy: Option<(PathBuf, String)>,
+}
+
+impl BudgetsFile {
+    /// Reads `budgets.toml` at `path`. When it does not exist yet and a sibling `budgets` file
+    /// does, loads the legacy entries in memory and moves the old file to `budgets.bak` on the
+    /// first write.
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut toml = TomlFile::load(path)?;
+        if toml.exists() {
+            let mut budgets = Budgets {
+                path: path.to_owned(),
+                ..Budgets::default()
+            };
+            budgets.parse_toml(path, toml.text());
+            return Ok(Self {
+                toml,
+                budgets,
+                legacy: None,
+            });
+        }
+        let legacy_path = path.with_file_name(LEGACY_FILE_NAME);
+        let Some(text) = read_optional(&legacy_path)? else {
+            let budgets = Budgets {
+                path: path.to_owned(),
+                ..Budgets::default()
+            };
+            return Ok(Self {
+                toml,
+                budgets,
+                legacy: None,
+            });
+        };
+        let mut budgets = Budgets {
+            path: legacy_path.clone(),
+            ..Budgets::default()
+        };
+        budgets.parse_general(&legacy_path, &text);
+        let document = migrated_document(&budgets, &text)?;
+        toml.set_initial_document(document);
+        Ok(Self {
+            toml,
+            budgets,
+            legacy: Some((legacy_path, text)),
+        })
+    }
+
+    pub fn load_default() -> Result<Self> {
+        let root = config_root().context("HOME or XDG_CONFIG_HOME is required")?;
+        Self::load(&root.join(FILE_NAME))
+    }
+
+    pub fn path(&self) -> &Path {
+        self.toml.path()
+    }
+
+    pub fn exists(&self) -> bool {
+        self.toml.exists()
+    }
+
+    pub fn budgets(&self) -> &Budgets {
+        &self.budgets
+    }
+
+    /// Whether `budgets.toml` (or an unmigrated `budgets` file) changed on disk since load.
+    pub fn changed_on_disk(&self) -> Result<bool> {
+        if self.toml.changed_on_disk()? {
+            return Ok(true);
+        }
+        if let Some((legacy_path, legacy_text)) = &self.legacy {
+            return Ok(read_optional(legacy_path)?.as_ref() != Some(legacy_text));
+        }
+        Ok(false)
+    }
+
+    /// Sets one window's `ask` and `cap` for `account` and writes atomically.
+    pub fn set_budget(
+        &mut self,
+        account: &str,
+        window: Period,
+        ask: Option<u8>,
+        cap: u8,
+    ) -> Result<(), SaveError> {
+        validate_account_name(account).map_err(SaveError::Invalid)?;
+        let prefix = window.key();
+        validate_window_budget(ask, Some(cap), prefix)
+            .map_err(|error| SaveError::Invalid(format!("{error:#}")))?;
+        self.apply_and_save(|document| {
+            let entry = ensure_account_table(document, account)?;
+            let ask_key = format!("{prefix}_ask");
+            let cap_key = format!("{prefix}_cap");
+            match ask {
+                Some(ask) => {
+                    entry.insert(&ask_key, toml_edit::value(i64::from(ask)));
+                }
+                None => {
+                    entry.remove(&ask_key);
+                }
+            }
+            entry.insert(&cap_key, toml_edit::value(i64::from(cap)));
+            Ok(())
+        })
+    }
+
+    /// Removes one window's `ask` and `cap` for `account`, dropping `[account]` if empty.
+    pub fn unset_budget(&mut self, account: &str, window: Period) -> Result<(), SaveError> {
+        validate_account_name(account).map_err(SaveError::Invalid)?;
+        let prefix = window.key();
+        self.apply_and_save(|document| {
+            let Some(item) = document.get_mut(account) else {
+                return Ok(());
+            };
+            let Some(entry) = item.as_table_like_mut() else {
+                return Err(format!("{account} must be a table"));
+            };
+            entry.remove(&format!("{prefix}_ask"));
+            entry.remove(&format!("{prefix}_cap"));
+            if entry.is_empty() {
+                document.remove(account);
+            }
+            Ok(())
+        })
+    }
+
+    /// Sets both caps for `account` (used by `roomia limits set`), keeping existing `ask` values
+    /// and unknown keys.
+    pub fn set_caps(&mut self, account: &str, five_hour: u8, weekly: u8) -> Result<(), SaveError> {
+        validate_account_name(account).map_err(SaveError::Invalid)?;
+        validate_cap(five_hour).map_err(|error| SaveError::Invalid(format!("5 h: {error:#}")))?;
+        validate_cap(weekly).map_err(|error| SaveError::Invalid(format!("weekly: {error:#}")))?;
+        self.apply_and_save(|document| {
+            let entry = ensure_account_table(document, account)?;
+            entry.insert("five_hour_cap", toml_edit::value(i64::from(five_hour)));
+            entry.insert("weekly_cap", toml_edit::value(i64::from(weekly)));
+            Ok(())
+        })
+    }
+
+    fn apply_and_save(
+        &mut self,
+        apply: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+    ) -> Result<(), SaveError> {
+        if let Some((legacy_path, legacy_text)) = &self.legacy {
+            let disk =
+                read_optional(legacy_path).map_err(|error| SaveError::Io(format!("{error:#}")))?;
+            if disk.as_ref() != Some(legacy_text) {
+                return Err(SaveError::ChangedOnDisk);
+            }
+        }
+        let path = self.toml.path().to_owned();
+        self.toml.edit(apply, |text| check_toml_text(&path, text))?;
+        if let Some((legacy_path, _)) = self.legacy.take() {
+            let backup_path = legacy_path.with_file_name(BACKUP_FILE_NAME);
+            fs::rename(&legacy_path, &backup_path).map_err(|error| {
+                SaveError::Io(format!(
+                    "moving {} to {}: {error}",
+                    legacy_path.display(),
+                    backup_path.display()
+                ))
+            })?;
+        }
+        let mut budgets = Budgets {
+            path,
+            ..Budgets::default()
+        };
+        budgets.parse_toml(self.toml.path(), self.toml.text());
+        self.budgets = budgets;
+        Ok(())
+    }
+}
+
+/// Sets one window's `ask` and `cap` for `account` in `~/.config/roomia/budgets.toml`, migrating
+/// an older `budgets` file to `budgets.bak` on first write.
+pub fn set_budget(account: &str, window: Period, ask: Option<u8>, cap: u8) -> Result<()> {
+    let root = config_root().context("HOME or XDG_CONFIG_HOME is required")?;
+    fs::create_dir_all(&root)?;
+    let _lock = directory_lock(&root)?;
+    let mut file = BudgetsFile::load(&root.join(FILE_NAME))?;
+    file.set_budget(account, window, ask, cap)?;
+    Ok(())
+}
+
+fn validate_account_name(account: &str) -> Result<(), String> {
+    if crate::route::valid_agent_name(account) {
+        Ok(())
+    } else {
+        Err(format!("invalid account name {account:?}"))
+    }
+}
+
+fn ensure_account_table<'a>(
+    document: &'a mut toml_edit::DocumentMut,
+    account: &str,
+) -> Result<&'a mut dyn toml_edit::TableLike, String> {
+    document
+        .entry(account)
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .ok_or_else(|| format!("{account} must be a table"))
+}
+
+fn check_toml_text(path: &Path, text: &str) -> Result<(), String> {
+    let mut budgets = Budgets::default();
+    budgets.parse_toml(path, text);
+    if let Some(error) = budgets.error {
+        return Err(error);
+    }
+    for entry in budgets.accounts.into_values() {
+        entry?;
+    }
+    Ok(())
+}
+
+fn migrated_document(budgets: &Budgets, legacy_text: &str) -> Result<toml_edit::DocumentMut> {
+    for entry in budgets.accounts.values() {
+        if let Err(error) = entry {
+            bail!("{error}");
+        }
+    }
+    let mut document = toml_edit::DocumentMut::new();
+    for line in legacy_text.lines() {
+        let Some(name) = fields(line).next() else {
+            continue;
+        };
+        let Ok(caps) = budgets.accounts[name] else {
+            continue;
+        };
+        let mut table = toml_edit::Table::new();
+        if let Some(five_hour) = caps[Period::FiveHour as usize].cap {
+            table.insert("five_hour_cap", toml_edit::value(i64::from(five_hour)));
+        }
+        if let Some(weekly) = caps[Period::Weekly as usize].cap {
+            table.insert("weekly_cap", toml_edit::value(i64::from(weekly)));
+        }
+        document.insert(name, toml_edit::Item::Table(table));
+    }
+    Ok(document)
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+fn read(path: &Path) -> Result<String> {
+    Ok(read_optional(path)?.unwrap_or_default())
 }
 
 fn directory_lock(path: &Path) -> Result<File> {
@@ -746,6 +1110,235 @@ mod tests {
             let message = format!("{error:#}");
             assert!(message.contains("routing.toml") && message.contains(&format!("limits.{key}")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reads_toml_first_falls_back_to_legacy_and_toml_wins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("budgets");
+        let toml_path = dir.path().join("budgets.toml");
+
+        // Legacy fallback when budgets.toml is absent.
+        fs::write(&legacy, "claude 70 60\ncodex 50 40\n")?;
+        let loaded = Budgets::load_in(Some(dir.path()), None);
+        assert!(loaded.error("claude").is_none());
+        assert_eq!(loaded.cap("claude", Period::Weekly), Some(70));
+        assert_eq!(loaded.cap("claude", Period::FiveHour), Some(60));
+        assert_eq!(loaded.ask("claude", Period::FiveHour), None);
+        assert_eq!(loaded.cap("codex", Period::FiveHour), Some(40));
+
+        // When both exist, budgets.toml wins completely.
+        fs::write(
+            &toml_path,
+            "[claude]\nfive_hour_ask = 45\nfive_hour_cap = 55\nweekly_ask = 75\nweekly_cap = 90\n\
+             [agy]\nweekly_cap = 30\n",
+        )?;
+        let loaded = Budgets::load_in(Some(dir.path()), None);
+        assert!(loaded.error("claude").is_none());
+        assert_eq!(loaded.ask("claude", Period::FiveHour), Some(45));
+        assert_eq!(loaded.cap("claude", Period::FiveHour), Some(55));
+        assert_eq!(loaded.ask("claude", Period::Weekly), Some(75));
+        assert_eq!(loaded.cap("claude", Period::Weekly), Some(90));
+        assert_eq!(loaded.cap("agy", Period::Weekly), Some(30));
+        assert_eq!(loaded.cap("agy", Period::FiveHour), None);
+        assert_eq!(loaded.cap("codex", Period::FiveHour), None);
+
+        // Even an empty budgets.toml beats the legacy file.
+        fs::write(&toml_path, "")?;
+        let loaded = Budgets::load_in(Some(dir.path()), None);
+        assert!(loaded.error("").is_none());
+        assert_eq!(loaded.cap("claude", Period::FiveHour), None);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_invalid_ask_and_cap_on_read_and_write() -> Result<()> {
+        for (text, account) in [
+            (
+                "[claude]\nfive_hour_ask = 0\nfive_hour_cap = 60\n",
+                "claude",
+            ),
+            (
+                "[claude]\nfive_hour_ask = 60\nfive_hour_cap = 60\n",
+                "claude",
+            ),
+            (
+                "[claude]\nfive_hour_ask = 70\nfive_hour_cap = 60\n",
+                "claude",
+            ),
+            ("[claude]\nfive_hour_ask = 50\n", "claude"),
+            ("[claude]\nfive_hour_cap = 0\n", "claude"),
+            ("[claude]\nfive_hour_cap = 101\n", "claude"),
+            ("[claude]\nweekly_ask = 0\nweekly_cap = 80\n", "claude"),
+            ("[claude]\nweekly_ask = 80\nweekly_cap = 80\n", "claude"),
+            ("[claude]\nweekly_ask = 90\nweekly_cap = 80\n", "claude"),
+            ("[claude]\nweekly_ask = 50\n", "claude"),
+            ("[claude]\nweekly_cap = 0\n", "claude"),
+            ("[claude]\nweekly_cap = 101\n", "claude"),
+            ("[claude]\nfive_hour_cap = \"60\"\n", "claude"),
+            (
+                "[claude]\nfive_hour_ask = 40.5\nfive_hour_cap = 60\n",
+                "claude",
+            ),
+            ("claude = 60\n", "claude"),
+            ("[\"bad/name\"]\nfive_hour_cap = 60\n", "bad/name"),
+        ] {
+            let mut budgets = Budgets::default();
+            budgets.parse_toml(Path::new("budgets.toml"), text);
+            assert!(
+                budgets.error(account).is_some(),
+                "expected error for:\n{text}"
+            );
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        fs::write(&path, "[claude]\nfive_hour_ask = 40\nfive_hour_cap = 60\n")?;
+        let mut file = BudgetsFile::load(&path)?;
+        for bad in [
+            file.set_budget("claude", Period::FiveHour, Some(0), 60),
+            file.set_budget("claude", Period::FiveHour, Some(60), 60),
+            file.set_budget("claude", Period::FiveHour, Some(70), 60),
+            file.set_budget("claude", Period::FiveHour, None, 0),
+            file.set_budget("claude", Period::FiveHour, None, 101),
+            file.set_budget("bad/name", Period::FiveHour, Some(20), 60),
+            file.set_caps("claude", 40, 80),
+        ] {
+            assert!(matches!(bad, Err(SaveError::Invalid(_))), "{bad:?}");
+        }
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            "[claude]\nfive_hour_ask = 40\nfive_hour_cap = 60\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_budgets_on_first_write_and_keeps_bak() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let legacy = dir.path().join("budgets");
+        let toml_path = dir.path().join("budgets.toml");
+        let bak_path = dir.path().join("budgets.bak");
+        let original = "# header\nclaude 70 60\ncodex ignored 55 999 80 # note\n";
+        fs::write(&legacy, original)?;
+
+        let mut file = BudgetsFile::load(&toml_path)?;
+        assert!(!file.exists());
+        assert!(!toml_path.exists());
+        assert!(legacy.exists());
+        assert_eq!(file.budgets().cap("claude", Period::FiveHour), Some(60));
+        assert_eq!(file.budgets().cap("codex", Period::Weekly), Some(80));
+
+        // First write migrates to budgets.toml and moves budgets -> budgets.bak.
+        file.set_budget("codex", Period::FiveHour, Some(40), 75)?;
+        assert!(toml_path.exists());
+        assert!(!legacy.exists());
+        assert_eq!(fs::read_to_string(&bak_path)?, original);
+        assert_eq!(file.budgets().cap("claude", Period::Weekly), Some(70));
+        assert_eq!(file.budgets().cap("claude", Period::FiveHour), Some(60));
+        assert_eq!(file.budgets().ask("codex", Period::FiveHour), Some(40));
+        assert_eq!(file.budgets().cap("codex", Period::FiveHour), Some(75));
+        assert_eq!(file.budgets().cap("codex", Period::Weekly), Some(80));
+
+        // A second write updates budgets.toml without touching budgets.bak.
+        file.set_caps("claude", 65, 85)?;
+        assert_eq!(fs::read_to_string(&bak_path)?, original);
+        let reloaded = Budgets::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.cap("claude", Period::FiveHour), Some(65));
+        assert_eq!(reloaded.cap("claude", Period::Weekly), Some(85));
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_unknown_keys_and_comments_on_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        fs::write(
+            &path,
+            "# keep header\n[claude]\nfive_hour_ask = 40\nfive_hour_cap = 60\n\
+             note = \"work\" # inline\n\n[extra]\nflag = true\n",
+        )?;
+        let mut file = BudgetsFile::load(&path)?;
+        assert!(file.budgets().error("extra").is_none());
+        assert!(file.budgets().error("claude").is_none());
+        file.set_budget("claude", Period::FiveHour, Some(45), 70)?;
+        file.set_caps("codex", 50, 80)?;
+
+        let written = fs::read_to_string(&path)?;
+        assert!(written.contains("# keep header"), "{written}");
+        assert!(written.contains("note = \"work\" # inline"), "{written}");
+        assert!(written.contains("[extra]\nflag = true"), "{written}");
+        let reloaded = Budgets::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.ask("claude", Period::FiveHour), Some(45));
+        assert_eq!(reloaded.cap("claude", Period::FiveHour), Some(70));
+        assert_eq!(reloaded.cap("codex", Period::FiveHour), Some(50));
+        assert_eq!(reloaded.cap("codex", Period::Weekly), Some(80));
+
+        // Clearing ask with None drops five_hour_ask while keeping the unknown key.
+        file.set_budget("claude", Period::FiveHour, None, 72)?;
+        let reloaded = Budgets::load_in(Some(dir.path()), None);
+        assert_eq!(reloaded.ask("claude", Period::FiveHour), None);
+        assert_eq!(reloaded.cap("claude", Period::FiveHour), Some(72));
+        assert!(fs::read_to_string(&path)?.contains("note = \"work\" # inline"));
+
+        // Unsetting the only window drops empty [codex], while [claude] keeps note.
+        file.unset_budget("codex", Period::FiveHour)?;
+        file.unset_budget("codex", Period::Weekly)?;
+        assert!(!fs::read_to_string(&path)?.contains("[codex]"));
+        file.unset_budget("claude", Period::FiveHour)?;
+        assert!(fs::read_to_string(&path)?.contains("note = \"work\" # inline"));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_external_edit_to_toml_or_unmigrated_legacy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("budgets.toml");
+        fs::write(&path, "[claude]\nfive_hour_cap = 60\n")?;
+        let mut file = BudgetsFile::load(&path)?;
+        assert!(!file.changed_on_disk()?);
+        fs::write(&path, "[claude]\nfive_hour_cap = 75\n")?;
+        assert!(file.changed_on_disk()?);
+        assert_eq!(
+            file.set_budget("claude", Period::Weekly, Some(60), 80),
+            Err(SaveError::ChangedOnDisk)
+        );
+        assert_eq!(
+            file.set_caps("claude", 50, 80),
+            Err(SaveError::ChangedOnDisk)
+        );
+        assert_eq!(
+            file.unset_budget("claude", Period::FiveHour),
+            Err(SaveError::ChangedOnDisk)
+        );
+        assert_eq!(fs::read_to_string(&path)?, "[claude]\nfive_hour_cap = 75\n");
+
+        // External edit to unmigrated legacy budgets is also refused.
+        let legacy_dir = tempfile::tempdir()?;
+        let legacy = legacy_dir.path().join("budgets");
+        let migrated = legacy_dir.path().join("budgets.toml");
+        fs::write(&legacy, "claude 70 60\n")?;
+        let mut legacy_file = BudgetsFile::load(&migrated)?;
+        fs::write(&legacy, "claude 80 50\n")?;
+        assert!(legacy_file.changed_on_disk()?);
+        assert_eq!(
+            legacy_file.set_budget("claude", Period::FiveHour, Some(30), 50),
+            Err(SaveError::ChangedOnDisk)
+        );
+        assert!(!migrated.exists());
+        assert_eq!(fs::read_to_string(&legacy)?, "claude 80 50\n");
+
+        // External creation of budgets.toml after loading from missing file is refused.
+        let fresh_dir = tempfile::tempdir()?;
+        let fresh = fresh_dir.path().join("budgets.toml");
+        let mut empty = BudgetsFile::load(&fresh)?;
+        fs::write(&fresh, "[codex]\nweekly_cap = 50\n")?;
+        assert_eq!(
+            empty.set_budget("claude", Period::FiveHour, Some(40), 60),
+            Err(SaveError::ChangedOnDisk)
+        );
+        assert_eq!(fs::read_to_string(&fresh)?, "[codex]\nweekly_cap = 50\n");
         Ok(())
     }
 }
