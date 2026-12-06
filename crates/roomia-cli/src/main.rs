@@ -1717,9 +1717,14 @@ fn run(
                 .map_or_else(env::current_dir, |room| Ok(room.workspace()))?;
             instances::refresh_quotas(path, &workspace, &settings, &selected)?;
             if refresh {
-                for line in
-                    instances::refresh_accounts(path, &settings, &selected, agent.is_some(), force)
-                {
+                for line in instances::refresh_accounts(
+                    path,
+                    &workspace,
+                    &settings,
+                    &selected,
+                    agent.is_some(),
+                    force,
+                ) {
                     println!("{line}");
                 }
             }

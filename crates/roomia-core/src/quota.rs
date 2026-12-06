@@ -12,8 +12,11 @@ use serde_json::Value;
 
 mod agy;
 mod claude;
+mod cli_usage;
 mod codex;
 pub mod copilot;
+mod cursor;
+mod devin;
 pub(crate) mod limits;
 
 pub use limits::{Budgets, Limit, LimitReached, Limits, config_root};
@@ -21,6 +24,9 @@ mod opencode;
 
 pub(crate) use opencode::{opencode_limited, record_opencode_limit};
 pub use opencode::{read_opencode, read_opencode_cached};
+
+pub use cursor::{read_cursor, refresh_cursor, refresh_cursor_forced};
+pub use devin::{read_devin, refresh_devin, refresh_devin_forced};
 
 pub(crate) use agy::record_agy;
 pub use agy::{read_agy, refresh_agy, refresh_agy_forced};
