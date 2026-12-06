@@ -22,6 +22,7 @@ use roomia_core::{
     call_policy::{RoomPolicy, parse_duration},
     instances,
     jobs::{JobPolls, JobWait, Jobs},
+    leader_switch,
     names::Names,
     posture::{self, Mode},
     quota::{Quota, Reading},
@@ -30,7 +31,10 @@ use roomia_core::{
     route::{Settings, Tier},
     statusline::Config as StatuslineConfig,
     trust,
-    view::{AccountQuota, Mode as ViewMode, Options as ViewOptions, RoomView, json as view_json},
+    view::{
+        AccountQuota, Mode as ViewMode, Options as ViewOptions, RoomView, json as view_json,
+        unread_jobs,
+    },
     worker,
 };
 use serde_json::{Value, json};
@@ -46,7 +50,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nCall handoff_done after writing the requested leader handoff and clearing unread finished jobs.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -667,6 +671,11 @@ fn tools(room: &Room) -> Vec<Value> {
             json!({"id": job}),
             &["id"],
         ),
+        json!({
+            "name": "handoff_done",
+            "description": "Leader only. Mark the requested leader handoff ready after writing it and clearing unread finished jobs.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+        }),
         tool(
             "route",
             "Preview which agent would take a task without calling any; use call_agent to actually delegate.",
@@ -1088,6 +1097,33 @@ fn call_tool(
                     .into();
             }
             Ok(result)
+        }
+        "handoff_done" => {
+            human_command()?;
+            ensure!(
+                args.as_object().is_some_and(|args| args.is_empty()),
+                "handoff_done takes no arguments"
+            );
+            let unread = unread_jobs(
+                room,
+                &ViewOptions {
+                    now: Utc::now(),
+                    mode: ViewMode::ReadOnly,
+                    progress_bytes: 0,
+                },
+            )?;
+            if !unread.is_empty() {
+                let ids = unread
+                    .iter()
+                    .map(|job| job.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!(
+                    "Finished jobs are unread ({ids}). Read and dismiss them before handoff_done."
+                );
+            }
+            leader_switch::mark_ready(room)?;
+            Ok(json!({"ok": true}))
         }
         "route" => {
             let task = string("task")?;
