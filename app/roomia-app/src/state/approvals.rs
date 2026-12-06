@@ -223,6 +223,7 @@ mod tests {
                 account: "codex",
                 detail: "reached: 5 h 72% (ask 70, cap 85)".into(),
                 percent: Some(72.0),
+                role: None,
                 task: "Fix it",
             },
         )

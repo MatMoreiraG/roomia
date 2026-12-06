@@ -100,6 +100,10 @@ impl RoomiaApp {
                 "This uses account {} past its quota ask level.",
                 pending.account
             ),
+            (Kind::Role, _) => format!(
+                "It asks for the {} role, above this agent's highest role.",
+                request.role.as_deref().unwrap_or("unknown")
+            ),
             (Kind::Other, _) => format!("This uses account {}.", pending.account),
         };
         let others = self.approvals.count().saturating_sub(1);
