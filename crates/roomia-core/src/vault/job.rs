@@ -10,7 +10,7 @@ use chrono::{DateTime, FixedOffset, Local};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CODE_WRITER, Stamp, Vault, atomic_write, filing_fields,
+    CODE_WRITER, NoteActor, Stamp, Vault, atomic_write, filing_fields,
     note::{Frontmatter, Note, NoteType, Value},
     output, project_git, text,
 };
@@ -56,7 +56,7 @@ pub(crate) struct JobNote<'a> {
 }
 
 impl Vault {
-    fn draft(&self, id: &str) -> Result<PathBuf> {
+    pub(super) fn draft(&self, id: &str) -> Result<PathBuf> {
         ensure!(
             !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()),
             "invalid job id {id:?}"
@@ -77,8 +77,7 @@ impl Vault {
     /// Write a new note into the current job's outbox or file it for the leader.
     pub fn new_note(
         &self,
-        job: Option<&str>,
-        writer: &str,
+        actor: NoteActor<'_>,
         kind: NoteType,
         summary: &str,
         paths: Option<Vec<String>>,
@@ -87,19 +86,25 @@ impl Vault {
         if !self.exists() {
             return Ok(None);
         }
+        ensure!(
+            !matches!(actor, NoteActor::User),
+            "use user/ for personal notes"
+        );
+        let job = actor.job();
+        let writer = actor.writer();
+        let _lock = self.lock()?;
+        self.audit_locked(None, job)?;
         let mut front = Frontmatter::default();
         front.set("type", Value::Text(kind.name().into()));
         ensure!(!summary.trim().is_empty(), "the summary is empty");
         front.set("summary", Value::Text(summary.trim().into()));
         if let Some(scope) = scope {
-            ensure!(job.is_none(), "a job cannot set a rule scope");
+            ensure!(
+                matches!(actor, NoteActor::Leader(_)),
+                "only the leader can set a rule scope"
+            );
             ensure!(kind == NoteType::Rule, "only rules take a scope");
             ensure!(scope == "room", "unknown scope {scope}");
-            ensure!(
-                self.active_room_rules_count()? < super::retrieve::MAX_ROOM_RULES,
-                "cannot add another room rule: {} standing rules already exist (retire or supersede one first)",
-                super::retrieve::MAX_ROOM_RULES
-            );
             front.set("scope", Value::Text(scope.into()));
             front.set("status", Value::Text("accepted".into()));
         }
@@ -125,7 +130,6 @@ impl Vault {
             atomic_write(&draft, note.render().as_bytes())?;
             return Ok(Some(draft));
         }
-        let _lock = self.lock()?;
         let date = Local::now().format("%Y-%m-%d").to_string();
         let head = self.project_head();
         let path = self.file(
@@ -165,6 +169,7 @@ impl Vault {
 
     pub(crate) fn record_job(&self, job: &JobNote<'_>) -> Result<()> {
         let _lock = self.lock()?;
+        self.audit_locked(None, None)?;
         let time = job.at;
         let date = time.format("%Y-%m-%d").to_string();
         let log = format!("log/jobs/{}/{}.md", time.format("%Y-%m"), job.id);
@@ -211,73 +216,55 @@ impl Vault {
         linked: bool,
     ) -> Result<()> {
         let draft = self.draft(job.id)?;
-        let Some(raw) = read_optional(&draft)? else {
-            return Ok(());
+        let queue = self.change_draft(job.id)?;
+        let pending = self.pending_changes(job.account, job.id, job.checked)?;
+        let filed = match read_optional(&draft)? {
+            Some(raw) if !linked => self.file_draft(job, date, &raw)?,
+            _ => None,
         };
-        let mut note = Note::parse(&raw);
-        note.body = note.body.replacen(DRAFT_HINT, "", 1);
-        if !linked
-            && (note
-                .summary()
-                .is_some_and(|summary| !summary.trim().is_empty())
-                || !note.body.trim().is_empty())
-        {
-            let front = note.frontmatter.get_or_insert_with(Frontmatter::default);
-            if front.text("type").is_none() {
-                front.set("type", Value::Text("trap".into()));
-            }
-            if front
-                .text("summary")
-                .is_none_or(|summary| summary.trim().is_empty())
-            {
-                let summary = note
-                    .body
-                    .lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty())
-                    .unwrap_or_default();
-                front.set(
-                    "summary",
-                    Value::Text(summary.chars().take(super::SUMMARY_CHARS).collect()),
-                );
-            }
-            if front.text("paths") == Some("auto") {
-                front.set(
-                    "paths",
-                    Value::List(job.changes.iter().map(ChangedPath::anchor).collect()),
-                );
-            }
-            front.remove("status");
-            front.remove("scope");
-            let filed = self.file(
-                &note,
-                &Stamp {
-                    writer: job.account,
-                    job: Some(job.id),
-                    created: date,
-                    checked: job.checked,
-                },
-            )?;
+        let linked_entry = filed.as_ref().map(|filed| {
             let target = filed.trim_end_matches(".md");
-            let log_file = self.root.join(log);
-            let saved = atomic_write(
-                &log_file,
-                format!("{entry}Notes: [[{target}]]\n").as_bytes(),
-            )
-            .and_then(|()| {
+            format!("{entry}Notes: [[{target}]]\n")
+        });
+        let mut paths: Vec<_> = pending.keys().map(String::as_str).collect();
+        if let Some(filed) = filed.as_deref() {
+            paths.extend([filed, log]);
+        }
+        if !paths.is_empty() {
+            let saved = (|| {
+                for (path, note) in &pending {
+                    atomic_write(&self.root.join(path), note.after.as_bytes())?;
+                }
+                if let Some(linked_entry) = &linked_entry {
+                    atomic_write(&self.root.join(log), linked_entry.as_bytes())?;
+                }
                 self.commit_paths(
                     job.account,
-                    &format!("File note from job {}", job.id),
-                    &[&filed, log],
+                    &format!("File notes from job {}", job.id),
+                    &paths,
                 )
-            });
+            })();
             if let Err(error) = saved {
-                atomic_write(&log_file, entry.as_bytes())?;
-                self.remove_uncommitted_note(&filed);
+                for (path, note) in &pending {
+                    atomic_write(&self.root.join(path), note.before.as_bytes())?;
+                }
+                if let Some(filed) = &filed {
+                    atomic_write(&self.root.join(log), entry.as_bytes())?;
+                    self.remove_uncommitted_note(filed);
+                }
                 return Err(error);
             }
+            for (path, note) in &pending {
+                self.update_checked_baseline(path, note)?;
+            }
         }
-        fs::remove_file(&draft)?;
+        for file in [&draft, &queue] {
+            match fs::remove_file(file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         // Keep any other files an agent left in the draft directory.
         if let Some(dir) = draft.parent() {
             let _ = fs::remove_dir(dir);
@@ -285,7 +272,56 @@ impl Vault {
         Ok(())
     }
 
-    fn remove_uncommitted_note(&self, path: &str) {
+    fn file_draft(&self, job: &JobNote<'_>, date: &str, raw: &str) -> Result<Option<String>> {
+        let mut note = Note::parse(raw);
+        note.body = note.body.replacen(DRAFT_HINT, "", 1);
+        if note
+            .summary()
+            .is_none_or(|summary| summary.trim().is_empty())
+            && note.body.trim().is_empty()
+        {
+            return Ok(None);
+        }
+        let front = note.frontmatter.get_or_insert_with(Frontmatter::default);
+        if front.text("type").is_none() {
+            front.set("type", Value::Text("trap".into()));
+        }
+        if front
+            .text("summary")
+            .is_none_or(|summary| summary.trim().is_empty())
+        {
+            let summary = note
+                .body
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or_default();
+            front.set(
+                "summary",
+                Value::Text(summary.chars().take(super::SUMMARY_CHARS).collect()),
+            );
+        }
+        if front.text("paths") == Some("auto") {
+            front.set(
+                "paths",
+                Value::List(job.changes.iter().map(ChangedPath::anchor).collect()),
+            );
+        }
+        front.remove("status");
+        front.remove("scope");
+        self.file(
+            &note,
+            &Stamp {
+                writer: job.account,
+                job: Some(job.id),
+                created: date,
+                checked: job.checked,
+            },
+        )
+        .map(Some)
+    }
+
+    pub(super) fn remove_uncommitted_note(&self, path: &str) {
         let _ = self.git(&["reset", "--quiet", "HEAD", "--", path]);
         let _ = fs::remove_file(self.root.join(path));
     }

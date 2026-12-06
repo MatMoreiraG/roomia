@@ -141,6 +141,17 @@ case "$prompt" in
     *filled-draft*)
         "$TEST_ROOMIA" note new trap 'Keep alpha in its function' >/dev/null
         printf '%s\n' 'Callers depend on this function.' >> "$draft" ;;
+    *audit-vault*)
+        printf '%s\n' 'Dirty text with the writer field removed.' > "$ROOMIA_JOB_ROOM/vault/knowledge/audit-target.md"
+        printf '%s\n' 'My unsaved text.' > "$ROOMIA_JOB_ROOM/vault/knowledge/personal.md" ;;
+    *change-vault*)
+        "$TEST_ROOMIA" note comment audit-target 'Check a second caller.'
+        "$TEST_ROOMIA" note ok knowledge/audit-target.md
+        if "$TEST_ROOMIA" note mark audit-target wrong; then exit 8; fi
+        if "$TEST_ROOMIA" note status use-alpha accepted; then exit 9; fi
+        if "$TEST_ROOMIA" note comment knowledge/personal.md 'Forbidden'; then exit 10; fi
+        if "$TEST_ROOMIA" note comment log/day.md 'Forbidden'; then exit 11; fi
+        if grep -F 'Check a second caller.' "$ROOMIA_JOB_ROOM/vault/knowledge/audit-target.md"; then exit 12; fi ;;
 esac
 printf 'fn alpha() {\n    let a = 2;\n}\n' > src/lib.rs
 printf '%s\n' '{"type":"thread.started","thread_id":"fixture-session"}'
@@ -355,6 +366,14 @@ fn a_room_without_a_vault_leaves_note_writes_and_jobs_alone() -> Result<()> {
         project.stdout(".", &["note", "new", "how", "No vault yet"])?,
         ""
     );
+    for args in [
+        vec!["note", "comment", "missing", "No vault"],
+        vec!["note", "ok", "missing"],
+        vec!["note", "mark", "missing", "wrong"],
+        vec!["note", "status", "missing", "accepted"],
+    ] {
+        assert_eq!(project.stdout(".", &args)?, "");
+    }
     let job = project.start_agent("no-vault", &[])?;
     assert_eq!(job["status"], "done");
     assert!(!project.vault().exists());
@@ -473,7 +492,17 @@ fn rule_cap_pointers_miss_metric_and_stats() -> Result<()> {
     assert!(stderr.contains("3 standing rules"), "{stderr}");
 
     // Anchor a trap to src/lib.rs, then run a job whose task does NOT name src/lib.rs.
-    project.note("lib-trap.md", "trap", "Keep alpha pure", "src/lib.rs")?;
+    project.stdout(
+        ".",
+        &[
+            "note",
+            "new",
+            "trap",
+            "Keep alpha pure",
+            "--paths",
+            "src/lib.rs",
+        ],
+    )?;
     // start_agent modifies src/lib.rs, so lib-trap.md is a miss for this job!
     let _job = project.start_agent("unrelated-task", &["--worktree=false"])?;
 
@@ -488,5 +517,116 @@ fn rule_cap_pointers_miss_metric_and_stats() -> Result<()> {
     assert!(stats.contains("Vault metrics (1 jobs):"), "{stats}");
     assert!(stats.contains("Misses: 1 across 1/1 jobs"), "{stats}");
     assert!(stats.contains("misses above 10%"), "{stats}");
+    Ok(())
+}
+
+#[test]
+fn an_in_place_job_edit_is_quarantined_and_a_user_note_is_left_alone() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    project.stdout(".", &["note", "new", "trap", "Audit target"])?;
+    let target = project.vault().join("knowledge/audit-target.md");
+    let before = fs::read_to_string(&target)?;
+    let job = project.start_agent("audit-vault", &[])?;
+    assert_eq!(job["status"], "done");
+    assert_eq!(fs::read_to_string(target)?, before);
+    assert_eq!(
+        fs::read_to_string(project.vault().join("knowledge/personal.md"))?,
+        "My unsaved text.\n"
+    );
+    let room = project.path().join(".roomia");
+    assert_eq!(
+        fs::read_to_string(room.join("vault-quarantine/audit-target.md"))?,
+        "Dirty text with the writer field removed.\n"
+    );
+    let metrics = fs::read_to_string(room.join("vault-metrics.jsonl"))?;
+    let first = metrics.lines().next().context("missing audit event")?;
+    let event: Value = serde_json::from_str(first)?;
+    assert_eq!(event["event"], "vault_edit_quarantined");
+    assert_eq!(event["path"], "knowledge/audit-target.md");
+    assert_eq!(event["running_jobs"], serde_json::json!([job["id"]]));
+    assert!(
+        project
+            .stdout(".", &["vault", "stats"])?
+            .contains("Vault metrics (1 jobs):")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cli_save_copies_idle_edits_without_rewriting_the_original_prose() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    project.stdout(".", &["note", "new", "trap", "Audit target"])?;
+    let target = project.vault().join("knowledge/audit-target.md");
+    let before = fs::read_to_string(&target)?;
+    fs::write(&target, format!("{before}Notes I typed outside Roomia.\n"))?;
+    project.stdout(".", &["note", "comment", "audit-target", "Review soon."])?;
+    let current = fs::read_to_string(&target)?;
+    assert!(current.starts_with(&before));
+    assert!(current.contains("## Comments\n"));
+    assert!(current.contains("user: Review soon."));
+    assert!(!current.contains("Notes I typed"));
+    let copy = Note::parse(&fs::read_to_string(
+        project.vault().join("user/audit-target-copy.md"),
+    )?);
+    assert!(copy.belongs_to_user());
+    assert_eq!(copy.field("copied_from"), Some("knowledge/audit-target.md"));
+    assert_eq!(copy.body, "Notes I typed outside Roomia.\n");
+
+    project.stdout(
+        ".",
+        &[
+            "note",
+            "mark",
+            "audit-target",
+            "wrong",
+            "--reason",
+            "The API changed.",
+        ],
+    )?;
+    let marked = Note::parse(&fs::read_to_string(&target)?);
+    assert_eq!(marked.status(), Some("wrong"));
+    assert_eq!(marked.checked(), Some(project.head.as_str()));
+    assert!(marked.body.contains("user: marked wrong: The API changed."));
+    assert_eq!(marked.body.matches("## Comments").count(), 1);
+    assert_eq!(
+        project.authors()?,
+        ["user", "user", "user", "leader", "roomia"]
+    );
+    assert!(!project.path().join(".roomia/vault-quarantine").exists());
+    Ok(())
+}
+
+#[test]
+fn a_job_can_comment_and_confirm_at_landing() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["init"])?;
+    project.stdout(".", &["note", "new", "trap", "Audit target"])?;
+    project.stdout(".", &["note", "new", "decision", "Use alpha"])?;
+    fs::write(project.vault().join("knowledge/personal.md"), "Personal.\n")?;
+    let job = project.start_agent("change-vault", &[])?;
+    assert_eq!(job["status"], "done");
+    let id = job["id"].as_str().context("missing id")?;
+    let writer = job["account"].as_str().context("missing account")?;
+    let note = Note::parse(&fs::read_to_string(
+        project.vault().join("knowledge/audit-target.md"),
+    )?);
+    assert_eq!(note.writer(), Some("leader"));
+    assert_eq!(note.status(), Some("active"));
+    assert_eq!(note.checked(), job["merge"]["to"].as_str());
+    assert!(
+        note.body
+            .contains(&format!("{writer} (job {id}): Check a second caller."))
+    );
+    assert!(
+        note.body
+            .contains(&format!("confirmed by {writer} in job {id}"))
+    );
+    let decision = Note::parse(&fs::read_to_string(
+        project.vault().join("decisions/use-alpha.md"),
+    )?);
+    assert_eq!(decision.status(), Some("proposed"));
+    assert!(!project.vault().join(".drafts").join(id).exists());
     Ok(())
 }

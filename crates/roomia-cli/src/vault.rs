@@ -8,9 +8,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use roomia_core::{
+    jobs::Jobs,
     leaders,
     room::Room,
-    vault::{Vault, metrics, note::NoteType},
+    vault::{NoteActor, NoteChange, Vault, metrics, note::NoteType},
 };
 
 pub fn new_note(
@@ -23,23 +24,8 @@ pub fn new_note(
 ) -> Result<Option<PathBuf>> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
-    let job = env::var("ROOMIA_JOB").ok();
-    if job.is_some() {
-        ensure!(
-            env::var_os("ROOMIA_JOB_ROOM").as_deref().map(Path::new) == Some(room.path()),
-            "a job can write drafts only in its own room"
-        );
-    }
     if !vault.exists() {
         return Ok(None);
-    }
-    if job.is_some() {
-        ensure!(
-            env::var_os("ROOMIA_JOB_DRAFT").is_some(),
-            "this call has no writable draft"
-        );
-    } else {
-        crate::human_command()?;
     }
     let kind = NoteType::parse(kind).with_context(|| format!("unknown note type {kind}"))?;
     let paths = if paths.is_empty() {
@@ -67,20 +53,52 @@ pub fn new_note(
                 .collect::<Result<_>>()?,
         )
     };
+    with_actor(room, |actor| {
+        // Direct filing has always treated the room operator as the leader.
+        let actor = match actor {
+            NoteActor::User => NoteActor::Leader("leader"),
+            actor => actor,
+        };
+        vault.new_note(actor, kind, summary, paths, scope)
+    })
+}
+
+pub fn change_note(room: &Room, slug: &str, change: NoteChange) -> Result<()> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok(());
+    }
+    with_actor(room, |actor| vault.change_note(actor, slug, change))
+}
+
+fn with_actor<T>(room: &Room, run: impl FnOnce(NoteActor<'_>) -> Result<T>) -> Result<T> {
+    if let Ok(job) = env::var("ROOMIA_JOB") {
+        ensure!(
+            env::var_os("ROOMIA_JOB_ROOM").as_deref().map(Path::new) == Some(room.path()),
+            "a job can write drafts only in its own room"
+        );
+        ensure!(
+            env::var_os("ROOMIA_JOB_DRAFT").is_some(),
+            "this call has no writable draft"
+        );
+        let writer = Jobs::new(room).vault_draft_writer(&job)?;
+        return run(NoteActor::Agent {
+            writer: &writer,
+            job: &job,
+        });
+    }
+    crate::human_command()?;
     let writer = env::var(leaders::RUN_VAR).ok().and_then(|run| {
         leaders::all_in(&leaders::directory().ok()?)
             .into_iter()
-            .find(|found| found.record.room == room.path() && found.record.run == run)
+            .find(|found| {
+                found.record.room == room.path()
+                    && found.record.run == run
+                    && found.liveness != leaders::Liveness::Gone
+            })
             .map(|found| found.record.account)
     });
-    vault.new_note(
-        job.as_deref(),
-        writer.as_deref().unwrap_or("leader"),
-        kind,
-        summary,
-        paths,
-        scope,
-    )
+    run(writer.as_deref().map_or(NoteActor::User, NoteActor::Leader))
 }
 
 /// The lines `roomia vault stats` prints: totals and threshold checks from `vault-metrics.jsonl`.

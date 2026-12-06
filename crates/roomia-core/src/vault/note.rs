@@ -5,7 +5,7 @@
 //! comments. Nested maps and multi-line strings are not read. Keys roomia does not know are kept,
 //! so a note survives being read and written again.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, ops::Range};
 
 /// The longest summary a note may carry, in characters.
 pub const SUMMARY_CHARS: usize = 120;
@@ -190,20 +190,11 @@ pub struct Note {
 
 impl Note {
     pub fn parse(text: &str) -> Self {
-        if let Some(rest) = text
-            .strip_prefix("---\n")
-            .or_else(|| text.strip_prefix("---\r\n"))
-        {
-            let mut offset = 0;
-            for line in rest.split_inclusive('\n') {
-                if line.trim_end() == "---" {
-                    return Self {
-                        frontmatter: Some(Frontmatter::parse(&rest[..offset])),
-                        body: rest[offset + line.len()..].to_owned(),
-                    };
-                }
-                offset += line.len();
-            }
+        if let Some((block, body)) = frontmatter_range(text) {
+            return Self {
+                frontmatter: Some(Frontmatter::parse(&text[block])),
+                body: text[body..].to_owned(),
+            };
         }
         Self {
             frontmatter: None,
@@ -291,6 +282,56 @@ impl Note {
     pub fn links(&self) -> Vec<String> {
         wikilinks(&self.body)
     }
+}
+
+/// The raw frontmatter block and the start of the body, including for CRLF files.
+pub(super) fn frontmatter_range(text: &str) -> Option<(Range<usize>, usize)> {
+    let (opening, rest) = text.split_once('\n')?;
+    if opening != "---" && opening != "---\r" {
+        return None;
+    }
+    let start = opening.len() + 1;
+    let mut end = start;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            return Some((start..end, end + line.len()));
+        }
+        end += line.len();
+    }
+    None
+}
+
+/// Change just one field in a note, keeping the other lines and the body verbatim.
+pub(super) fn replace_field(raw: &str, key: &str, value: Option<&str>) -> String {
+    let newline = if raw.starts_with("---\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let field = value.map(|value| format!("{key}: {}{newline}", quote(value, false)));
+    let Some((block, _)) = frontmatter_range(raw) else {
+        return field.map_or_else(|| raw.to_owned(), |field| format!("---\n{field}---\n{raw}"));
+    };
+    let mut out = raw[..block.start].to_owned();
+    let mut field = field.as_deref();
+    for line in raw[block.clone()].split_inclusive('\n') {
+        if !line.starts_with(char::is_whitespace)
+            && line
+                .split_once(':')
+                .is_some_and(|(name, _)| name.trim_end() == key)
+        {
+            if let Some(field) = field.take() {
+                out.push_str(field);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    if let Some(field) = field {
+        out.push_str(field);
+    }
+    out.push_str(&raw[block.end..]);
+    out
 }
 
 /// The targets of `[[target]]`, `[[target|alias]]` and `[[target#heading]]` links, outside fenced

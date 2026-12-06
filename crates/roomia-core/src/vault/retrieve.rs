@@ -146,15 +146,20 @@ impl Vault {
         }
         let mut index = self.load_index();
         let notes = self.scan(&mut index)?;
-        let superseded = super::superseded_stems(&notes);
-        Ok(notes
-            .iter()
-            .filter(|(rel, note)| {
-                super::is_active_note(rel, note, &superseded) && is_room_rule(note)
-            })
-            .count())
+        Ok(room_rules_count(&notes))
     }
 
+    pub(super) fn check_room_rule_update(&self, path: &str, updated: &Note) -> Result<()> {
+        let mut notes = self.scan(&mut self.load_index())?;
+        let before = room_rules_count(&notes);
+        notes.insert(path.to_owned(), updated.clone());
+        let after = room_rules_count(&notes);
+        anyhow::ensure!(
+            after <= MAX_ROOM_RULES || after <= before,
+            "cannot add another room rule: {MAX_ROOM_RULES} standing rules already exist (retire or supersede one first)"
+        );
+        Ok(())
+    }
     /// Counts active notes anchored to any of `changed_paths` that were not in `shown` (excluding
     /// notes filed by `exclude_job`).
     pub fn misses(
@@ -226,7 +231,15 @@ impl Vault {
 }
 
 fn is_room_rule(note: &Note) -> bool {
-    note.note_type() == Some("rule") && note.scope() == Some("room")
+    !note.belongs_to_user() && note.note_type() == Some("rule") && note.scope() == Some("room")
+}
+
+fn room_rules_count(notes: &BTreeMap<String, Note>) -> usize {
+    let superseded = super::superseded_stems(notes);
+    notes
+        .iter()
+        .filter(|(rel, note)| super::is_active_note(rel, note, &superseded) && is_room_rule(note))
+        .count()
 }
 
 fn sort_matches(matches: &mut [Found]) {

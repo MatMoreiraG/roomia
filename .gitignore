@@ -40,7 +40,8 @@ codex-out*.txt
 /.roomia/
 
 # Local reports and working notes
-/deliverables/
+/deliverables/*
+!/deliverables/vault-slice-4-report.md
 
 # python caches
 __pycache__/

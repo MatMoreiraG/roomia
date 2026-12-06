@@ -385,39 +385,22 @@ fn code_never_writes_into_a_note_without_writer() {
     ] {
         let error = fixture
             .vault
-            .set_field(path, "status", "outdated")
+            .change_note(NoteActor::Leader("leader"), path, NoteChange::Ok)
             .expect_err("refused");
-        assert!(error.to_string().contains("belongs to the user"), "{error}");
+        if path.starts_with("knowledge/") {
+            assert!(error.to_string().contains("belongs to the user"), "{error}");
+        }
         assert_eq!(
             fs::read_to_string(fixture.vault.root().join(path)).expect("read"),
             before
         );
     }
-    fixture.write_note(
-        "knowledge/agent.md",
-        &agent_note("trap", "src/lib.rs", "abc1"),
-    );
-    fixture
-        .vault
-        .set_field("knowledge/agent.md", "status", "outdated")
-        .expect("status");
-    fixture
-        .vault
-        .set_field("knowledge/agent.md", "checked", "def2")
-        .expect("checked");
-    let note = Note::parse(
-        &fs::read_to_string(fixture.vault.root().join("knowledge/agent.md")).expect("read"),
-    );
-    assert_eq!(note.status(), Some("outdated"));
-    assert_eq!(note.checked(), Some("def2"));
-    assert_eq!(note.summary(), Some("A trap about src/lib.rs"));
     assert!(
         fixture
             .vault
-            .set_field("knowledge/agent.md", "summary", "rewritten")
+            .change_note(NoteActor::Leader("leader"), "../x.md", NoteChange::Ok)
             .is_err()
     );
-    assert!(fixture.vault.set_field("../x.md", "status", "x").is_err());
 }
 
 #[test]
@@ -987,8 +970,7 @@ fn room_rule_cap_of_three_enforced_at_write() {
         let filed = fixture
             .vault
             .new_note(
-                None,
-                "leader",
+                NoteActor::Leader("leader"),
                 NoteType::Rule,
                 &format!("Room rule number {n}"),
                 None,
@@ -1000,8 +982,7 @@ fn room_rule_cap_of_three_enforced_at_write() {
     let err = fixture
         .vault
         .new_note(
-            None,
-            "leader",
+            NoteActor::Leader("leader"),
             NoteType::Rule,
             "Fourth room rule",
             None,
@@ -1013,14 +994,20 @@ fn room_rule_cap_of_three_enforced_at_write() {
     // Retiring one frees a slot.
     fixture
         .vault
-        .set_field("decisions/room-rule-number-1.md", "status", "outdated")
+        .change_note(
+            NoteActor::User,
+            "room-rule-number-1",
+            NoteChange::Mark {
+                status: "outdated".into(),
+                reason: None,
+            },
+        )
         .expect("retire");
     assert!(
         fixture
             .vault
             .new_note(
-                None,
-                "leader",
+                NoteActor::Leader("leader"),
                 NoteType::Rule,
                 "Fourth room rule",
                 None,
@@ -1028,6 +1015,169 @@ fn room_rule_cap_of_three_enforced_at_write() {
             )
             .is_ok()
     );
+    assert!(
+        fixture
+            .vault
+            .change_note(
+                NoteActor::Leader("leader"),
+                "room-rule-number-1",
+                NoteChange::Status("accepted".into()),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn leader_status_and_user_copy_and_delete_are_committed() -> Result<()> {
+    let fixture = Fixture::git();
+    let vault = &fixture.vault;
+    let decision = "---\ntype: decision\nsummary: Use alpha\nwriter: chair\nstatus: proposed\n---\nUse alpha.\n";
+    fixture.write_note("decisions/use-alpha.md", decision);
+    fixture.write_note(
+        "open/fix-alpha.md",
+        "---\ntype: issue\nwriter: chair\nstatus: open\n---\nFix alpha.\n",
+    );
+    vault.commit("chair", "File notes")?;
+
+    let leader = NoteActor::Leader("lead-account");
+    let agent = NoteActor::Agent {
+        writer: "chair",
+        job: "test1",
+    };
+    assert!(
+        vault
+            .change_note(agent, "use-alpha", NoteChange::Edit(decision.into()))
+            .is_err()
+    );
+    vault.prepare_draft("test1")?;
+    let other = NoteActor::Agent {
+        writer: "other",
+        job: "test1",
+    };
+    assert!(
+        vault
+            .change_note(other, "use-alpha", NoteChange::Edit(decision.into()))
+            .is_err()
+    );
+    vault.change_note(
+        agent,
+        "use-alpha",
+        NoteChange::Edit(decision.replace("Use alpha.\n", "Use alpha in callers.\n")),
+    )?;
+    assert_eq!(
+        fs::read_to_string(vault.root().join("decisions/use-alpha.md"))?,
+        decision
+    );
+    assert!(
+        vault
+            .change_note(
+                NoteActor::User,
+                "use-alpha",
+                NoteChange::Status("accepted".into())
+            )
+            .is_err()
+    );
+    assert!(
+        vault
+            .change_note(leader, "fix-alpha", NoteChange::Status("accepted".into()))
+            .is_err()
+    );
+    vault.change_note(leader, "use-alpha", NoteChange::Status("accepted".into()))?;
+    vault.change_note(leader, "fix-alpha", NoteChange::Status("done".into()))?;
+    assert_eq!(
+        Note::parse(&fs::read_to_string(
+            vault.root().join("decisions/use-alpha.md")
+        )?)
+        .status(),
+        Some("accepted")
+    );
+    assert_eq!(
+        Note::parse(&fs::read_to_string(vault.root().join("open/fix-alpha.md"))?).status(),
+        Some("done")
+    );
+
+    assert!(vault.copy_note(agent, "use-alpha", None).is_err());
+    assert!(vault.delete_note(leader, "use-alpha").is_err());
+    let copy = vault
+        .copy_note(NoteActor::User, "use-alpha", Some("My edited copy.\n"))?
+        .context("copy")?;
+    let copy = Note::parse(&fs::read_to_string(copy)?);
+    assert!(copy.belongs_to_user());
+    assert_eq!(copy.field("copied_from"), Some("decisions/use-alpha.md"));
+    assert_eq!(copy.body, "My edited copy.\n");
+    let trash = vault
+        .delete_note(NoteActor::User, "use-alpha")?
+        .context("trash")?;
+    assert!(trash.starts_with(vault.root().join(".trash")));
+    assert!(!vault.root().join("decisions/use-alpha.md").exists());
+    assert_eq!(
+        Note::parse(&fs::read_to_string(trash)?).status(),
+        Some("accepted")
+    );
+    vault.save_user_note(NoteActor::User, "user/personal.md", "Personal text.\n")?;
+    assert_eq!(
+        fs::read_to_string(vault.root().join("user/personal.md"))?,
+        "Personal text.\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_preserves_both_versions_of_a_dirty_authored_note_and_the_user_index() -> Result<()> {
+    let fixture = Fixture::plain();
+    let vault = &fixture.vault;
+    let authored = "knowledge/target.md";
+    let personal = "knowledge/personal.md";
+    let original = "---\nwriter: chair\n---\nOriginal.\n";
+    fixture.write_note(authored, original);
+    fixture.write_note(personal, "Mine.\n");
+    vault.commit("user", "Seed the vault")?;
+    fixture.write_note(authored, "---\nwriter: chair\n---\nStaged.\n");
+    fixture.write_note(personal, "My staged text.\n");
+    vault.git(&["add", "--", authored, personal])?;
+    fixture.write_note(authored, "Unstaged and writer removed.\n");
+    let user_text = "---\nwriter: my pen name\n---\nMy unsaved text.\n";
+    fixture.write_note(personal, user_text);
+    vault.audit_after_job("chair1")?;
+
+    let quarantine = fixture.room.join("vault-quarantine");
+    assert_eq!(
+        fs::read_to_string(quarantine.join("target.md"))?,
+        "Unstaged and writer removed.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(quarantine.join("target-2.md"))?,
+        "---\nwriter: chair\n---\nStaged.\n"
+    );
+    assert_eq!(fs::read_to_string(vault.root().join(authored))?, original);
+    assert_eq!(fs::read_to_string(vault.root().join(personal))?, user_text);
+    let staged = output(vault.vault_git().args(["show", &format!(":{personal}")]))
+        .context("missing index entry")?;
+    assert_eq!(staged, b"My staged text.\n");
+    Ok(())
+}
+
+#[test]
+fn adding_a_comment_preserves_frontmatter_and_other_sections_byte_for_byte() -> Result<()> {
+    let fixture = Fixture::plain();
+    let path = "knowledge/raw.md";
+    let before = "---\r\nwriter: chair\r\n# keep this comment\r\nkeys: [one, two]\r\n---\r\n\
+                  ```md\r\n## Comments\r\n```\r\n\r\n## Comments\r\n- Previous comment.\r\n";
+    let after = "## References\r\nLeave this alone.\r\n";
+    fixture.write_note(path, &format!("{before}{after}"));
+    fixture.vault.commit("chair", "File the note")?;
+    fixture.vault.change_note(
+        NoteActor::User,
+        path,
+        NoteChange::Comment("New comment.\nOne line.".into()),
+    )?;
+    let text = fs::read_to_string(fixture.vault.root().join(path))?;
+    let added = text
+        .strip_prefix(before)
+        .and_then(|text| text.strip_suffix(after))
+        .context("original bytes changed")?;
+    assert!(added.ends_with("user: New comment. One line.\r\n\r\n"));
+    Ok(())
 }
 
 #[test]

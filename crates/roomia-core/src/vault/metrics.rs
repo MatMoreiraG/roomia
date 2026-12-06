@@ -83,8 +83,12 @@ impl VaultStats {
 
 /// Appends one metric record to `<room>/vault-metrics.jsonl`.
 pub fn append_metric(room: &Path, metric: &JobMetric) -> Result<()> {
+    append_record(room, metric)
+}
+
+pub(super) fn append_record(room: &Path, record: &impl Serialize) -> Result<()> {
     let path = room.join(METRICS_FILE);
-    let mut line = serde_json::to_string(metric)?;
+    let mut line = serde_json::to_string(record)?;
     line.push('\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line.as_bytes())?;
@@ -105,7 +109,11 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
         if trimmed.is_empty() {
             continue;
         }
-        let metric: JobMetric = serde_json::from_str(trimmed)?;
+        let record: serde_json::Value = serde_json::from_str(trimmed)?;
+        if record["event"] == "vault_edit_quarantined" {
+            continue;
+        }
+        let metric: JobMetric = serde_json::from_value(record)?;
         stats.jobs += 1;
         stats.lines += metric.lines;
         stats.tokens += metric.tokens;
