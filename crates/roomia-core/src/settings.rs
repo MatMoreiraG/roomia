@@ -58,6 +58,7 @@ pub struct Settings {
     pub leader: Leader,
     pub switch: Switch,
     pub terminal: Terminal,
+    pub render: Render,
     pub profile: ProfileSettings,
     pub posture: PostureSettings,
     /// Maximum running jobs per agent across all rooms.
@@ -133,6 +134,14 @@ pub struct Switch {
 #[serde(default)]
 pub struct Terminal {
     pub quit_grace_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Render {
+    /// The graphics card the app draws on: `integrated`, `discrete` or `auto` (the renderer's
+    /// own choice).
+    pub gpu: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,6 +278,14 @@ impl Default for Switch {
 impl Default for Terminal {
     fn default() -> Self {
         Self { quit_grace_ms: 500 }
+    }
+}
+
+impl Default for Render {
+    fn default() -> Self {
+        Self {
+            gpu: "integrated".into(),
+        }
     }
 }
 
@@ -529,6 +546,13 @@ pub const FIELDS: &[Field] = &[
         kind: number(0, 10_000, "ms"),
         applies: Applies::Live,
         help: "The same on a platform quit, where the app cannot wait long.",
+    },
+    Field {
+        key: "render.gpu",
+        label: "Graphics card",
+        kind: Kind::Choice(&["integrated", "discrete", "auto"]),
+        applies: Applies::Restart,
+        help: "integrated keeps a second, discrete card asleep; auto lets the renderer choose.",
     },
     Field {
         key: "profile.default",
@@ -1398,5 +1422,17 @@ mod tests {
             json!({"mode": "balanced", "later": 1, "tight_used": 72.5})
         );
         assert_eq!(back["statusline"], json!({"icons": "text", "future": true}));
+    }
+
+    #[test]
+    fn the_graphics_card_defaults_to_integrated_and_takes_only_its_choices() {
+        assert_eq!(Settings::default().render.gpu, "integrated");
+        let (_dir, path) = file("{\"render\": {\"gpu\": \"discrete\"}}");
+        let mut file = SettingsFile::load(&path).unwrap();
+        assert_eq!(file.settings().render.gpu, "discrete");
+        file.set("render.gpu", json!("auto")).unwrap();
+        assert_eq!(file.settings().render.gpu, "auto");
+        assert!(file.set("render.gpu", json!("fastest")).is_err());
+        assert_eq!(field("render.gpu").unwrap().applies, Applies::Restart);
     }
 }
