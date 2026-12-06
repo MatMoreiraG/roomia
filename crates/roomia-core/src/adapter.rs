@@ -857,18 +857,19 @@ fn run_call(
     );
     limits.validate(config.account_name(adapter))?;
     let read_quota = {
-        let (adapter, home, room, dir) = (
+        let (adapter, home, room, dir, model) = (
             adapter.to_owned(),
             config.home.clone(),
             room.path().to_owned(),
             config.config_dir.clone(),
+            config.effective_model(adapter),
         );
         let account = config.account_name(&adapter).to_owned();
         move |now| {
             let mut quota = match adapter.as_str() {
                 "claude" => quota::read_claude_account(&home, &room, dir.as_deref(), now),
                 "codex" => quota::read_codex_account(&home, dir.as_deref(), now),
-                "agy" => quota::read_agy(&home, &room, now),
+                "agy" => quota::read_agy(&home, &room, now).for_model(model.as_deref()),
                 _ => unreachable!("unsupported quota limits"),
             };
             quota.agent.clone_from(&account);

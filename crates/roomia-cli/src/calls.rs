@@ -551,6 +551,7 @@ pub fn call(
             fallback_quota.as_ref()
         };
         if let Some(quota) = quota {
+            let quota = quota.for_model(config.model.as_deref());
             let now = Utc::now();
             let forecast = quota_history
                 .as_ref()
@@ -564,7 +565,7 @@ pub fn call(
                         .check_caps(forecast.for_dispatch(config.override_quota_prediction), now)?;
                     quota.check_limited()?;
                     if options.mcp {
-                        check_quota(quota)?;
+                        check_quota(&quota)?;
                     }
                     Ok(())
                 };
@@ -898,11 +899,15 @@ fn execute(
         }
         let chair = Jobs::new(room).attempt(id, agent.name(), &config)?;
         let available = if mcp && auto && agent != Agent::Opencode {
-            let quota = instance.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
+            let quota = instance
+                .quota(room.path(), &settings, &Budgets::load(Some(room.path())))
+                .for_model(config.model.as_deref());
             quota.check_limits().and_then(|()| check_quota(&quota))
         } else if !auto {
             // A queued explicit job can wait while quota fills: recheck before it starts.
-            let quota = instance.quota(room.path(), &settings, &Budgets::load(Some(room.path())));
+            let quota = instance
+                .quota(room.path(), &settings, &Budgets::load(Some(room.path())))
+                .for_model(config.model.as_deref());
             quota.check_limits().and_then(|()| {
                 if mcp {
                     check_quota(&quota)

@@ -299,18 +299,20 @@ struct Load {
 }
 
 fn length(window: &Window) -> Option<TimeDelta> {
-    match window.name.as_str() {
-        "5 h" => Some(TimeDelta::hours(5)),
-        "Weekly" => Some(TimeDelta::days(7)),
-        "Month" => Some(TimeDelta::days(30)),
-        _ => None,
+    if window.is_five_hour() {
+        Some(TimeDelta::hours(5))
+    } else if window.is_weekly() {
+        Some(TimeDelta::days(7))
+    } else if window.name == "Month" {
+        Some(TimeDelta::days(30))
+    } else {
+        None
     }
 }
 
 fn load(quota: &Quota, window: &Window, now: DateTime<Utc>) -> Option<Load> {
     let share = quota
-        .limits
-        .for_window(window)
+        .limit_for(window)
         .map_or(100.0, |limit| f32::from(limit.cap));
     let used = if share == 0.0 {
         100.0
@@ -342,6 +344,8 @@ fn short(window: &Window) -> String {
     match window.name.as_str() {
         "5 h" => "5h".into(),
         "Weekly" => "week".into(),
+        name if name.starts_with("5 h ") => format!("5h {}", &name[4..]),
+        name if name.starts_with("Weekly ") => format!("week {}", &name[7..]),
         name => name.to_lowercase(),
     }
 }
@@ -379,9 +383,9 @@ fn spare(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String>
 fn full(account: &Account, rules: &Rules, now: DateTime<Utc>) -> Option<String> {
     account.quota.windows.iter().find_map(|window| {
         let load = load(&account.quota, window, now)?;
-        let limit = account.quota.limits.for_window(window);
+        let limit = account.quota.limit_for(window);
         let reached = limit.is_some_and(|limit| limit.reached(window.used));
-        let threshold = if window.name == "5 h" {
+        let threshold = if window.is_five_hour() {
             rules.avoid_used
         } else {
             rules.avoid_used.max(95.0)
@@ -414,8 +418,7 @@ fn leader_mode(leader: Option<&Account>, rules: &Rules, now: DateTime<Utc>) -> (
     for window in &leader.quota.windows {
         let zero_share = leader
             .quota
-            .limits
-            .for_window(window)
+            .limit_for(window)
             .is_some_and(|limit| limit.cap == 0);
         let stale = window.read_at.is_some_and(|at| {
             at > now
@@ -584,7 +587,7 @@ fn windows(account: &Account, now: DateTime<Utc>) -> String {
         .windows
         .iter()
         .map(|window| {
-            let mut text = account.quota.limits.for_window(window).map_or_else(
+            let mut text = account.quota.limit_for(window).map_or_else(
                 || format!("{} {}", short(window), used(window)),
                 |limit| match limit.room_source() {
                     Some(source) => format!("{} [{source}]", limit.display(window)),
