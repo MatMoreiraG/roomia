@@ -17,6 +17,9 @@ pub struct VaultIndex {
     /// By note path inside the vault, such as `knowledge/merge-lock.md`.
     #[serde(default)]
     pub notes: BTreeMap<String, Entry>,
+    /// The vault commit the last writers were read at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_head: Option<String>,
     #[serde(default)]
     pub cache: Cache,
 }

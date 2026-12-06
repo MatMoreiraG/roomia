@@ -1,0 +1,710 @@
+//! The room vault: markdown notes about the project in `<room>/vault/`, a git repository of its
+//! own, plus `<room>/vault-index.json` with what roomia computes about them.
+//!
+//! ```text
+//! vault/
+//!   index.md      written by code
+//!   knowledge/    how, trap
+//!   decisions/    decision, rule
+//!   open/         issue
+//!   log/          day files, now.md, handoff.md, jobs/YYYY-MM/<id>.md
+//!   user/         the user's notes, no schema
+//!   .drafts/<job>/  per-job outbox (not tracked)
+//!   .trash/       deletes made in the app
+//! ```
+//!
+//! A note without `writer` belongs to the user: code reads it and never writes into it. Notes
+//! code files are named by a slug of their summary and never renamed afterwards.
+
+pub mod index;
+pub mod note;
+pub mod stale;
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
+    fmt::Write as _,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
+
+use crate::room::atomic_write;
+use index::{Anchor, Entry, VaultIndex};
+use note::{MAX_KEYS, Note, NoteType, SUMMARY_CHARS, Value};
+use stale::{Project, Renames, Staleness};
+
+/// The folders of a new vault, below its root.
+pub const FOLDERS: [&str; 8] = [
+    "knowledge",
+    "decisions",
+    "open",
+    "log",
+    "log/jobs",
+    "user",
+    ".drafts",
+    ".trash",
+];
+/// The most words a slug takes from a summary.
+pub const SLUG_WORDS: usize = 6;
+/// The writer id code uses for the notes it owns, such as `index.md`.
+pub const CODE_WRITER: &str = "roomia";
+
+/// Statuses that keep a note out of `roomia vault notes` and the job pointers.
+const RETIRED: [&str; 7] = [
+    "wrong",
+    "outdated",
+    "superseded",
+    "rejected",
+    "proposed",
+    "done",
+    "dropped",
+];
+/// Frontmatter fields code may change in a note it did not write.
+const CODE_FIELDS: [&str; 2] = ["status", "checked"];
+
+const INDEX_NOTE: &str = "---\nwriter: roomia\n---\n# Vault\n\nRoomia keeps this page up to date. \
+                          Notes live in knowledge/, decisions/ and open/; your own go in user/.\n";
+const GITIGNORE: &str = ".drafts/\n";
+
+/// A vault and the project its notes talk about.
+pub struct Vault {
+    root: PathBuf,
+    index_path: PathBuf,
+    workspace: PathBuf,
+}
+
+/// The fields code stamps on a note it files.
+pub struct Stamp<'a> {
+    pub writer: &'a str,
+    pub job: Option<&'a str>,
+    /// `YYYY-MM-DD`.
+    pub created: &'a str,
+    /// The project commit where the note's anchors are true.
+    pub checked: Option<&'a str>,
+}
+
+/// A note `roomia vault notes PATH` lists.
+#[derive(Debug)]
+pub struct Found {
+    /// The note's path inside the vault, such as `knowledge/merge-lock.md`.
+    pub path: String,
+    pub note: Note,
+    pub state: Staleness,
+    /// Matched through a folder anchor that covers the path, not the file itself.
+    pub by_folder: bool,
+}
+
+impl Found {
+    /// The note's type, or `note` for the user's notes without one.
+    pub fn kind(&self) -> &str {
+        self.note.note_type().unwrap_or("note")
+    }
+
+    /// The summary, or for notes without one the first line of text, at most
+    /// [`SUMMARY_CHARS`] characters.
+    pub fn summary(&self) -> String {
+        let text = self.note.summary().map(str::to_owned).unwrap_or_else(|| {
+            self.note
+                .body
+                .lines()
+                .map(|line| line.trim().trim_start_matches('#').trim())
+                .find(|line| !line.is_empty())
+                .unwrap_or_default()
+                .to_owned()
+        });
+        if text.chars().count() <= SUMMARY_CHARS {
+            return text;
+        }
+        let mut cut: String = text.chars().take(SUMMARY_CHARS - 1).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+impl Vault {
+    /// The vault of the room at `room`, whose notes talk about `workspace`.
+    pub fn at(room: &Path, workspace: &Path) -> Self {
+        Self {
+            root: room.join("vault"),
+            index_path: room.join("vault-index.json"),
+            workspace: workspace.to_owned(),
+        }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn exists(&self) -> bool {
+        self.root.join(".git").exists()
+    }
+
+    /// Creates the folders, `index.md` and the vault's git repository with a first commit. Safe
+    /// to run again: it only adds what is missing. The repository ignores the user's and the
+    /// system's git configuration.
+    pub fn init(room: &Path, workspace: &Path) -> Result<Self> {
+        let vault = Self::at(room, workspace);
+        for folder in FOLDERS {
+            fs::create_dir_all(vault.root.join(folder))
+                .with_context(|| format!("could not create the vault folder {folder}"))?;
+        }
+        write_new(&vault.root.join("index.md"), INDEX_NOTE)?;
+        write_new(&vault.root.join(".gitignore"), GITIGNORE)?;
+        if !vault.root.join(".git").exists() {
+            vault.git(&["init", "--quiet", "--initial-branch=main"])?;
+        }
+        if vault.head().is_none() {
+            vault.commit(CODE_WRITER, "Start the vault")?;
+        }
+        Ok(vault)
+    }
+
+    /// Stages everything in the vault and commits it authored as `author`. Does nothing when
+    /// there is nothing to commit.
+    pub fn commit(&self, author: &str, message: &str) -> Result<()> {
+        self.git(&["add", "--all", "--", "."])?;
+        let staged = self
+            .vault_git()
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .context("could not run git in the vault")?;
+        if staged.success() && self.head().is_some() {
+            return Ok(());
+        }
+        let author_email = format!("{author}@roomia.invalid");
+        let mut command = self.vault_git();
+        command
+            .env("GIT_AUTHOR_NAME", author)
+            .env("GIT_AUTHOR_EMAIL", &author_email)
+            .args([
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-verify",
+                "-m",
+                message,
+            ]);
+        run(&mut command)
+    }
+
+    /// Files a note by its type under a slug of its summary (`-2`, `-3`... when the name is
+    /// taken) and stamps the code fields. Returns its path inside the vault. Nothing is
+    /// committed: the caller commits once for everything it filed.
+    pub fn file(&self, note: &Note, stamp: &Stamp) -> Result<String> {
+        let mut front = note.frontmatter.clone().unwrap_or_default();
+        let kind = note
+            .note_type()
+            .context("the note has no type")
+            .and_then(|name| {
+                NoteType::parse(name).with_context(|| format!("unknown note type {name}"))
+            })?;
+        let summary = note.summary().context("the note has no summary")?;
+        ensure!(
+            summary.chars().count() <= SUMMARY_CHARS,
+            "the summary is longer than {SUMMARY_CHARS} characters"
+        );
+        ensure!(
+            note.keys().len() <= MAX_KEYS,
+            "a note takes at most {MAX_KEYS} keys"
+        );
+        ensure!(!stamp.writer.trim().is_empty(), "the writer is empty");
+        if front.text("status").is_none() {
+            front.set("status", Value::Text(kind.initial_status().to_owned()));
+        }
+        front.set("writer", Value::Text(stamp.writer.to_owned()));
+        for (key, value) in [
+            ("job", stamp.job),
+            ("created", Some(stamp.created)),
+            ("checked", stamp.checked),
+        ] {
+            match value {
+                Some(value) => front.set(key, Value::Text(value.to_owned())),
+                None => front.remove(key),
+            }
+        }
+        let filed = Note {
+            frontmatter: Some(front),
+            body: note.body.clone(),
+        };
+        let folder = self.root.join(kind.folder());
+        fs::create_dir_all(&folder)?;
+        let base = slug(summary);
+        let mut number = 1;
+        let name = loop {
+            let name = match number {
+                1 => format!("{base}.md"),
+                n => format!("{base}-{n}.md"),
+            };
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(folder.join(&name))
+            {
+                Ok(mut file) => {
+                    file.write_all(filed.render().as_bytes())?;
+                    break name;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => number += 1,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let path = format!("{}/{name}", kind.folder());
+        self.take_baseline(&path, &filed)?;
+        Ok(path)
+    }
+
+    /// Changes a code field (`status` or `checked`) of a note. Refused for the user's notes,
+    /// which code never writes into.
+    pub fn set_field(&self, path: &str, key: &str, value: &str) -> Result<()> {
+        ensure!(
+            CODE_FIELDS.contains(&key),
+            "code changes only {} in a note",
+            CODE_FIELDS.join(" and ")
+        );
+        let file = self.note_file(path)?;
+        let mut note = Note::parse(&fs::read_to_string(&file)?);
+        if note.belongs_to_user() {
+            bail!("{path} has no writer, so it belongs to the user and roomia does not change it");
+        }
+        if let Some(front) = &mut note.frontmatter {
+            front.set(key, Value::Text(value.to_owned()));
+        }
+        atomic_write(&file, note.render().as_bytes())
+    }
+
+    /// The active notes anchored at `path` (relative to the workspace; a folder or `.` covers
+    /// everything under it), best first. Updates the index and its staleness cache.
+    pub fn notes(&self, path: &str) -> Result<Vec<Found>> {
+        let query = index::normalize(path.split('#').next().unwrap_or_default().trim())
+            .with_context(|| format!("{path} is not a path inside the workspace"))?;
+        let project = Project::open(&self.workspace);
+        let mut index = self.load_index();
+        let before = serde_json::to_string(&index)?;
+        let notes = self.scan(&mut index)?;
+
+        let key = project.cache_key();
+        if index.cache.key != key {
+            index.cache.key.clone_from(&key);
+            index.cache.states.clear();
+        }
+        if key.is_some() {
+            let mut memo = Renames::new();
+            for entry in index.notes.values_mut() {
+                if !entry.anchors.is_empty() && entry.followed != key {
+                    project.follow(entry, &mut memo);
+                    entry.followed.clone_from(&key);
+                }
+            }
+        }
+
+        let superseded: BTreeSet<&str> = notes
+            .values()
+            .filter(|note| is_active(note))
+            .filter_map(|note| note.supersedes())
+            .collect();
+        let mut found = Vec::new();
+        for (rel, note) in &notes {
+            let stem = Path::new(rel).file_stem().and_then(OsStr::to_str);
+            if !is_active(note) || stem.is_some_and(|stem| superseded.contains(stem)) {
+                continue;
+            }
+            let Some(entry) = index.notes.get(rel) else {
+                continue;
+            };
+            let Some(by_folder) = matches(&entry.anchors, &query) else {
+                continue;
+            };
+            let anchors = entry.anchors_key();
+            let cached = index
+                .cache
+                .states
+                .get(rel)
+                .filter(|cached| key.is_some() && cached.anchors == anchors)
+                .map(|cached| cached.state);
+            let state = cached.unwrap_or_else(|| project.note_state(entry));
+            if key.is_some() {
+                index
+                    .cache
+                    .states
+                    .insert(rel.clone(), index::Cached { anchors, state });
+            }
+            found.push(Found {
+                path: rel.clone(),
+                note: note.clone(),
+                state,
+                by_folder,
+            });
+        }
+        found.sort_by(|a, b| {
+            type_rank(&a.note)
+                .cmp(&type_rank(&b.note))
+                .then(a.by_folder.cmp(&b.by_folder))
+                .then(a.state.is_stale().cmp(&b.state.is_stale()))
+                .then(b.note.created().cmp(&a.note.created()))
+                .then(a.path.cmp(&b.path))
+        });
+        if serde_json::to_string(&index)? != before {
+            self.save_index(&index)?;
+        }
+        Ok(found)
+    }
+
+    /// Reads every note outside `log/` and the dot folders, and brings the index entries up to
+    /// date with them. Returns the notes by path.
+    fn scan(&self, index: &mut VaultIndex) -> Result<BTreeMap<String, Note>> {
+        let mut files = Vec::new();
+        list_notes(&self.root, &self.root, &mut files);
+        files.sort();
+        let head = self.head();
+        let writers = if head != index.vault_head || index.notes.is_empty() {
+            index.vault_head.clone_from(&head);
+            Some(self.last_writers())
+        } else {
+            None
+        };
+        let mut notes = BTreeMap::new();
+        let mut entries = BTreeMap::new();
+        for rel in files {
+            let Ok(text) = fs::read_to_string(self.root.join(&rel)) else {
+                continue;
+            };
+            let digest = hex(&Sha256::digest(text.as_bytes()));
+            let note = Note::parse(&text);
+            let old = index.notes.remove(&rel).unwrap_or_default();
+            let last_writer = match &writers {
+                Some(writers) => writers.get(&rel).cloned(),
+                None => old.last_writer.clone(),
+            };
+            let entry = if old.digest == digest {
+                Entry { last_writer, ..old }
+            } else {
+                Entry::build(&note, &self.workspace, old, digest, last_writer)
+            };
+            entries.insert(rel.clone(), entry);
+            notes.insert(rel, note);
+        }
+        index.notes = entries;
+        index
+            .cache
+            .states
+            .retain(|rel, _| index.notes.contains_key(rel));
+        Ok(notes)
+    }
+
+    /// For projects without git: records what the note's anchors look like now, so later reads
+    /// can tell whether they changed. With git, `checked` is the baseline instead.
+    fn take_baseline(&self, path: &str, note: &Note) -> Result<()> {
+        let project = Project::open(&self.workspace);
+        if project.is_git() {
+            return Ok(());
+        }
+        let mut index = self.load_index();
+        let text = note.render();
+        let mut entry = Entry::build(
+            note,
+            &self.workspace,
+            Entry::default(),
+            hex(&Sha256::digest(text.as_bytes())),
+            None,
+        );
+        for anchor in &entry.anchors {
+            if let Some(baseline) = project.measure(anchor) {
+                entry.baseline.insert(anchor.raw.clone(), baseline);
+            }
+        }
+        index.notes.insert(path.to_owned(), entry);
+        self.save_index(&index)
+    }
+
+    /// The author of the last vault commit that touched each file.
+    fn last_writers(&self) -> HashMap<String, String> {
+        let mut writers = HashMap::new();
+        let Some(out) = output(self.vault_git().args([
+            "log",
+            "--format=%x01%an",
+            "--name-only",
+            "--no-renames",
+            "--",
+            ".",
+        ])) else {
+            return writers;
+        };
+        let mut author = String::new();
+        for line in String::from_utf8_lossy(&out).lines() {
+            if let Some(name) = line.strip_prefix('\u{1}') {
+                name.clone_into(&mut author);
+            } else if !line.is_empty() {
+                writers
+                    .entry(line.to_owned())
+                    .or_insert_with(|| author.clone());
+            }
+        }
+        writers
+    }
+
+    fn load_index(&self) -> VaultIndex {
+        fs::read(&self.index_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_index(&self, index: &VaultIndex) -> Result<()> {
+        let mut bytes = serde_json::to_vec_pretty(index)?;
+        bytes.push(b'\n');
+        atomic_write(&self.index_path, &bytes)
+    }
+
+    /// The file of a note given by its path inside the vault.
+    fn note_file(&self, path: &str) -> Result<PathBuf> {
+        let rel = index::normalize(path)
+            .filter(|rel| !rel.is_empty())
+            .with_context(|| format!("{path} is not a path inside the vault"))?;
+        Ok(self.root.join(rel))
+    }
+
+    fn head(&self) -> Option<String> {
+        output(
+            self.vault_git()
+                .args(["rev-parse", "--verify", "--quiet", "HEAD"]),
+        )
+        .map(|out| text(&out))
+    }
+
+    fn git(&self, args: &[&str]) -> Result<()> {
+        run(self.vault_git().args(args))
+    }
+
+    /// Git in the vault with no user or system configuration and roomia as the committer.
+    fn vault_git(&self) -> Command {
+        let mut command = Command::new("git");
+        command
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_AUTHOR_NAME", CODE_WRITER)
+            .env("GIT_AUTHOR_EMAIL", "roomia@roomia.invalid")
+            .env("GIT_COMMITTER_NAME", CODE_WRITER)
+            .env("GIT_COMMITTER_EMAIL", "roomia@roomia.invalid")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "color.ui=false",
+            ]);
+        remove_git_vars(&mut command);
+        command
+    }
+}
+
+/// A file name for a summary: its first [`SLUG_WORDS`] words, lowercase, joined by `-`.
+/// Accented Latin letters lose their accents; other characters split words.
+pub fn slug(summary: &str) -> String {
+    let mut folded = String::with_capacity(summary.len());
+    for c in summary.chars().flat_map(char::to_lowercase) {
+        folded.push(fold_accent(c));
+    }
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .take(SLUG_WORDS)
+        .collect();
+    if words.is_empty() {
+        return "note".to_owned();
+    }
+    words.join("-")
+}
+
+fn fold_accent(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'ç' => 'c',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ñ' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ý' | 'ÿ' => 'y',
+        other => other,
+    }
+}
+
+/// Not retired by its status (user notes have none, so they count as active).
+fn is_active(note: &Note) -> bool {
+    !note
+        .status()
+        .is_some_and(|status| RETIRED.contains(&status))
+}
+
+/// Scoped rule, trap, accepted decision, open issue, how, then anything else.
+fn type_rank(note: &Note) -> u8 {
+    match note.note_type() {
+        Some("rule") if note.scope().is_some() => 0,
+        Some("trap") => 1,
+        Some("decision" | "rule") => 2,
+        Some("issue") => 3,
+        Some("how") => 4,
+        _ => 5,
+    }
+}
+
+/// Whether an anchor covers `query` or sits under it, by path component; `Some(true)` when the
+/// only match is a folder anchor covering the query. Renamed anchors match where they are now
+/// and where they were.
+fn matches(anchors: &[Anchor], query: &str) -> Option<bool> {
+    let mut by_folder = None;
+    for anchor in anchors {
+        for path in [anchor.path.as_str(), anchor.current_path()] {
+            if path == query || under(path, query) {
+                return Some(false);
+            }
+            if anchor.folder && under(query, path) {
+                by_folder = Some(true);
+            }
+        }
+    }
+    by_folder
+}
+
+/// `path` is inside `folder` (`folder` empty: the whole workspace).
+fn under(path: &str, folder: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Note files below `dir`, relative to `root`: markdown outside dot folders and `log/`, and not
+/// `index.md` at the top.
+fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let Some(rel) = rel.to_str().map(|rel| rel.replace('\\', "/")) else {
+            continue;
+        };
+        if entry.file_name().to_string_lossy().starts_with('.') || rel == "log" || rel == "index.md"
+        {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            list_notes(root, &path, out);
+        } else if kind.is_file() && rel.ends_with(".md") {
+            out.push(rel);
+        }
+    }
+}
+
+/// Writes `text` to `path` unless the file is already there.
+fn write_new(path: &Path, text: &str) -> Result<()> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => Ok(file.write_all(text.as_bytes())?),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not write {}", path.display())),
+    }
+}
+
+/// Git in the project, read only: hooks, fsmonitor, colour and inherited repository variables
+/// off.
+pub(crate) fn project_git(workspace: &Path) -> Command {
+    #[cfg(test)]
+    let mut command = crate::test_git(workspace);
+    #[cfg(not(test))]
+    let mut command = Command::new("git");
+    command
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "color.ui=false",
+            "-c",
+            "color.diff=false",
+            "-c",
+            "color.status=false",
+        ]);
+    remove_git_vars(&mut command);
+    command
+}
+
+fn remove_git_vars(command: &mut Command) {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_NAMESPACE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+    ] {
+        command.env_remove(key);
+    }
+}
+
+/// Standard output of a command that succeeded.
+pub(crate) fn output(command: &mut Command) -> Option<Vec<u8>> {
+    let out = command.stderr(Stdio::null()).output().ok()?;
+    out.status.success().then_some(out.stdout)
+}
+
+/// Runs a command, failing with its error output.
+fn run(command: &mut Command) -> Result<()> {
+    let out = command
+        .stdout(Stdio::null())
+        .output()
+        .context("could not run git")?;
+    ensure!(
+        out.status.success(),
+        "git failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(())
+}
+
+/// A one-line command output without its final newline.
+pub(crate) fn text(out: &[u8]) -> String {
+    String::from_utf8_lossy(out)
+        .trim_end_matches(['\n', '\r'])
+        .to_owned()
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

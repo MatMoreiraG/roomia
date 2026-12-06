@@ -1,0 +1,105 @@
+//! `roomia vault`: the room's notes about the project.
+
+use std::{
+    fmt::Write as _,
+    path::{Component, Path, PathBuf},
+};
+
+use anyhow::{Result, bail};
+use roomia_core::{room::Room, vault::Vault};
+
+/// The lines `roomia vault notes PATH` prints: the vault folder, then one line per active note
+/// anchored at PATH, best first, with a flag when its code may have changed.
+pub fn notes(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.exists() {
+        return Ok("This room has no vault yet; `roomia vault init` creates it.\n".to_owned());
+    }
+    let query = workspace_relative(&workspace, cwd, path)?;
+    let shown = if query.is_empty() { "." } else { &query };
+    let found = vault.notes(&query)?;
+    if found.is_empty() {
+        return Ok(format!("No active notes for {shown}.\n"));
+    }
+    let mut out = format!("Notes for {shown} in {}:\n", vault.root().display());
+    for note in &found {
+        let kind = match note.note.issue_kind() {
+            Some(issue) => format!("{} ({issue})", note.kind()),
+            None => note.kind().to_owned(),
+        };
+        let flag = if note.state.is_stale() {
+            format!(" [{}]", note.state.label())
+        } else {
+            String::new()
+        };
+        let _ = writeln!(out, "- {kind} {}: {}{flag}", note.path, note.summary());
+    }
+    Ok(out)
+}
+
+/// PATH relative to the workspace, as `a/b` (empty for the workspace itself). An absolute path
+/// must be inside the workspace; a relative one is read from `cwd` when `cwd` is inside the
+/// workspace, else from the workspace (an agent's own checkout mirrors it).
+fn workspace_relative(workspace: &Path, cwd: &Path, path: &Path) -> Result<String> {
+    let workspace = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_owned());
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_owned());
+    let full = if path.is_absolute() {
+        path.to_owned()
+    } else if cwd.starts_with(&workspace) {
+        cwd.join(path)
+    } else {
+        workspace.join(path)
+    };
+    let full = full.canonicalize().unwrap_or_else(|_| clean(&full));
+    let Ok(relative) = full.strip_prefix(&workspace) else {
+        bail!(
+            "{} is outside the workspace {}",
+            path.display(),
+            workspace.display()
+        );
+    };
+    let parts: Vec<String> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Ok(parts.join("/"))
+}
+
+/// The path with `.` and `..` resolved by name, for paths that do not exist (any more).
+fn clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_resolve_against_the_workspace() -> Result<()> {
+        let workspace = Path::new("/no/such/workspace");
+        let elsewhere = Path::new("/no/such/checkout");
+        let inside = Path::new("/no/such/workspace/crates");
+        let rel = |cwd: &Path, path: &str| workspace_relative(workspace, cwd, Path::new(path));
+        assert_eq!(rel(elsewhere, "crates/a.rs")?, "crates/a.rs");
+        assert_eq!(rel(inside, "a.rs")?, "crates/a.rs");
+        assert_eq!(rel(inside, "../app/")?, "app");
+        assert_eq!(rel(inside, "..")?, "");
+        assert_eq!(rel(elsewhere, "/no/such/workspace/app/x.ts")?, "app/x.ts");
+        assert!(rel(elsewhere, "/etc/passwd").is_err());
+        assert!(rel(inside, "../../x").is_err());
+        Ok(())
+    }
+}
