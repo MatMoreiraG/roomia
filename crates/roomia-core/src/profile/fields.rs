@@ -801,20 +801,20 @@ weekly_cap = 70
         assert_eq!(chairs.origin, FieldOrigin::Leader);
         assert!(chairs.leader_may_change);
 
-        // Fixed settings added to the room show custom.
+        // Settings the room owns (tests, room quota limits) are never custom.
         let tests = find("tests.command");
         assert_eq!(tests.value, Some(toml::Value::String("cargo test".into())));
         assert_eq!(
             tests.profile_default,
             Some(toml::Value::String(String::new()))
         );
-        assert!(tests.custom);
-        assert_eq!(tests.origin, FieldOrigin::Custom);
+        assert!(!tests.custom);
+        assert_eq!(tests.origin, FieldOrigin::Profile);
 
         let limit = find("limits.claude.weekly_cap");
         assert_eq!(limit.value, Some(toml::Value::Integer(50)));
         assert_eq!(limit.profile_default, None);
-        assert!(limit.custom);
+        assert!(!limit.custom);
 
         // Room with standard profile and no profile pointer still lists fields cleanly.
         let standard = Profile::load(STANDARD)?;
