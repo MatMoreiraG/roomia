@@ -150,6 +150,11 @@ fn main() -> ExitCode {
     if let Err(problem) = &settings {
         eprintln!("settings: {problem}; using the default settings");
     }
+    let preference = settings
+        .as_ref()
+        .map(|file| file.settings().render.gpu.clone())
+        .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
+    let gpu_choice = gpu::prepare(&preference);
     let options = views::Options {
         theme_path: source.path().filter(|_| from_file).map(ToOwned::to_owned),
         room: args.room,
@@ -184,6 +189,9 @@ fn main() -> ExitCode {
                 ..Default::default()
             },
             move |window, cx| {
+                // The renderer exists now; say once which card it is drawing on.
+                let adapter = window.gpu_specs().map(|specs| specs.device_name);
+                eprintln!("GPU={}", gpu_choice.report(adapter.as_deref()));
                 let app = cx.new(|cx| {
                     views::RoomiaApp::new(theme, source, settings_source, options, window, cx)
                 });
@@ -208,4 +216,414 @@ fn main() -> ExitCode {
         cx.activate(true);
     });
     ExitCode::SUCCESS
+}
+
+/// Picks the graphics card before GPUI starts.
+///
+/// GPUI's wgpu renderer has no option for this. On Linux it lists every Vulkan and GL adapter,
+/// sorts them by `ZED_DEVICE_ID`, then the compositor's card, then discrete before integrated,
+/// and uses the first that can draw to the window. Listing alone loads each driver, and loading
+/// the NVIDIA driver wakes a discrete card that is runtime suspended. So for `integrated` the
+/// app sets, for its own process only and only where the user has not set them:
+///
+/// - `ZED_DEVICE_ID`, the integrated card's PCI device id, so it sorts first;
+/// - `VK_DRIVER_FILES` (and the older `VK_ICD_FILENAMES`), the Vulkan driver manifests for
+///   that card's vendor, so the Vulkan loader never opens another vendor's driver;
+/// - `__EGL_VENDOR_LIBRARY_FILENAMES`, the EGL vendor manifests without NVIDIA's, for the GL
+///   fallback.
+///
+/// `discrete` sets only `ZED_DEVICE_ID`; `auto` sets nothing.
+mod gpu {
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+    };
+
+    const INTEL: u32 = 0x8086;
+    const NVIDIA: u32 = 0x10de;
+    const AMD: u32 = 0x1002;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Preference {
+        Integrated,
+        Discrete,
+        Auto,
+    }
+
+    impl Preference {
+        pub fn parse(text: &str) -> Self {
+            match text {
+                "discrete" => Self::Discrete,
+                "auto" => Self::Auto,
+                _ => Self::Integrated,
+            }
+        }
+
+        fn name(self) -> &'static str {
+            match self {
+                Self::Integrated => "integrated",
+                Self::Discrete => "discrete",
+                Self::Auto => "auto",
+            }
+        }
+    }
+
+    /// A display controller on the PCI bus.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Card {
+        pub slot: String,
+        pub vendor: u32,
+        pub device: u32,
+        /// The firmware's primary display card.
+        pub boot_vga: bool,
+    }
+
+    impl Card {
+        /// Intel cards are integrated; NVIDIA cards are not; anything else counts as integrated
+        /// when it is the firmware's primary card next to another one.
+        fn integrated(&self, count: usize) -> bool {
+            match self.vendor {
+                INTEL => true,
+                NVIDIA => false,
+                _ => self.boot_vga && count > 1,
+            }
+        }
+    }
+
+    /// What was chosen, for the start-up line.
+    #[derive(Debug)]
+    pub struct Choice {
+        preference: Preference,
+        card: Option<Card>,
+        /// Variables set for the renderer, and ones the user had already set.
+        set: Vec<&'static str>,
+        kept: Vec<&'static str>,
+    }
+
+    impl Choice {
+        /// `adapter` is the renderer's own name for the card it opened.
+        pub fn report(&self, adapter: Option<&str>) -> String {
+            let mut line = adapter.unwrap_or("unknown adapter").to_owned();
+            line.push_str(&format!(" (render.gpu={}", self.preference.name()));
+            if let Some(card) = &self.card {
+                line.push_str(&format!(
+                    ", asked for {:04x}:{:04x} at {}",
+                    card.vendor, card.device, card.slot
+                ));
+            }
+            if !self.set.is_empty() {
+                line.push_str(&format!(", set {}", self.set.join(" ")));
+            }
+            if !self.kept.is_empty() {
+                line.push_str(&format!(", kept the user's {}", self.kept.join(" ")));
+            }
+            line.push(')');
+            line
+        }
+    }
+
+    /// Lists the cards, decides, and sets the renderer's variables. Call before any thread
+    /// starts.
+    pub fn prepare(preference: &str) -> Choice {
+        let preference = Preference::parse(preference);
+        let cards = cards(Path::new("/sys/bus/pci/devices"));
+        let card = pick(&cards, preference).cloned();
+        let mut choice = Choice {
+            preference,
+            card: card.clone(),
+            set: Vec::new(),
+            kept: Vec::new(),
+        };
+        let Some(card) = card else {
+            return choice;
+        };
+        let wanted = environment(
+            &card,
+            preference,
+            &manifests(&vulkan_dirs()),
+            &manifests(&egl_dirs()),
+        );
+        for (name, value) in wanted {
+            if env::var_os(name).is_some() {
+                choice.kept.push(name);
+                continue;
+            }
+            // SAFETY: called from `main` before GPUI or anything else has started a thread,
+            // so nothing can read the environment concurrently.
+            unsafe { env::set_var(name, &value) };
+            choice.set.push(name);
+        }
+        choice
+    }
+
+    pub fn cards(root: &Path) -> Vec<Card> {
+        let Ok(entries) = fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let hex = |path: PathBuf| {
+            let text = fs::read_to_string(path).ok()?;
+            u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+        };
+        let mut cards: Vec<Card> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let dir = entry.path();
+                // Class 0x03xxxx: display controllers.
+                if hex(dir.join("class"))? >> 16 != 0x03 {
+                    return None;
+                }
+                Some(Card {
+                    slot: entry.file_name().to_string_lossy().into_owned(),
+                    vendor: hex(dir.join("vendor"))?,
+                    device: hex(dir.join("device"))?,
+                    boot_vga: fs::read_to_string(dir.join("boot_vga"))
+                        .is_ok_and(|text| text.trim() == "1"),
+                })
+            })
+            .collect();
+        cards.sort_by(|a, b| a.slot.cmp(&b.slot));
+        cards
+    }
+
+    pub fn pick(cards: &[Card], preference: Preference) -> Option<&Card> {
+        // With one card there is nothing to choose and nothing to keep asleep.
+        if cards.len() < 2 {
+            return None;
+        }
+        match preference {
+            Preference::Integrated => cards.iter().find(|card| card.integrated(cards.len())),
+            Preference::Discrete => cards.iter().find(|card| !card.integrated(cards.len())),
+            Preference::Auto => None,
+        }
+    }
+
+    /// The vendor a driver library belongs to, from its file name.
+    fn library_vendor(library: &str) -> Option<u32> {
+        let library = library.to_ascii_lowercase();
+        if library.contains("nvidia") || library.contains("nouveau") {
+            Some(NVIDIA)
+        } else if library.contains("intel") {
+            Some(INTEL)
+        } else if library.contains("radeon") || library.contains("amd") {
+            Some(AMD)
+        } else {
+            None
+        }
+    }
+
+    /// The variables to set for `card`. `vulkan` and `egl` are the driver manifests found,
+    /// with the library each one loads.
+    pub fn environment(
+        card: &Card,
+        preference: Preference,
+        vulkan: &[(PathBuf, String)],
+        egl: &[(PathBuf, String)],
+    ) -> Vec<(&'static str, String)> {
+        let mut set = vec![("ZED_DEVICE_ID", format!("{:04x}", card.device))];
+        if preference != Preference::Integrated {
+            return set;
+        }
+        let join = |files: Vec<&PathBuf>| {
+            files
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        };
+        let drivers: Vec<&PathBuf> = vulkan
+            .iter()
+            .filter(|(_, library)| library_vendor(library) == Some(card.vendor))
+            .map(|(path, _)| path)
+            .collect();
+        if !drivers.is_empty() {
+            let files = join(drivers);
+            set.push(("VK_DRIVER_FILES", files.clone()));
+            set.push(("VK_ICD_FILENAMES", files));
+        }
+        if card.vendor != NVIDIA {
+            let vendors: Vec<&PathBuf> = egl
+                .iter()
+                .filter(|(_, library)| library_vendor(library) != Some(NVIDIA))
+                .map(|(path, _)| path)
+                .collect();
+            if !vendors.is_empty() && vendors.len() < egl.len() {
+                set.push(("__EGL_VENDOR_LIBRARY_FILENAMES", join(vendors)));
+            }
+        }
+        set
+    }
+
+    fn env_dirs(name: &str, default: &str) -> Vec<PathBuf> {
+        env::var(name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| default.to_owned())
+            .split(':')
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn home_dir(name: &str, under_home: &str) -> Option<PathBuf> {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(under_home)))
+    }
+
+    /// The Vulkan loader's driver manifest folders, in its search order.
+    fn vulkan_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        dirs.extend(home_dir("XDG_CONFIG_HOME", ".config"));
+        dirs.extend(env_dirs("XDG_CONFIG_DIRS", "/etc/xdg"));
+        dirs.push(PathBuf::from("/etc"));
+        dirs.extend(home_dir("XDG_DATA_HOME", ".local/share"));
+        dirs.extend(env_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"));
+        dirs.into_iter()
+            .map(|dir| dir.join("vulkan/icd.d"))
+            .collect()
+    }
+
+    /// libglvnd's EGL vendor manifest folders.
+    fn egl_dirs() -> Vec<PathBuf> {
+        let mut dirs = vec![PathBuf::from("/etc/glvnd/egl_vendor.d")];
+        dirs.extend(
+            env_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+                .into_iter()
+                .map(|dir| dir.join("glvnd/egl_vendor.d")),
+        );
+        dirs
+    }
+
+    /// Every `*.json` manifest in `dirs` with the library it names (`ICD.library_path`).
+    fn manifests(dirs: &[PathBuf]) -> Vec<(PathBuf, String)> {
+        let mut found: Vec<(PathBuf, String)> = Vec::new();
+        for dir in dirs {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+                .collect();
+            files.sort();
+            for path in files {
+                let library = fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|json| json["ICD"]["library_path"].as_str().map(str::to_owned));
+                if let Some(library) = library
+                    && !found.iter().any(|(known, _)| known == &path)
+                {
+                    found.push((path, library));
+                }
+            }
+        }
+        found
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn card(slot: &str, vendor: u32, device: u32, boot_vga: bool) -> Card {
+            Card {
+                slot: slot.into(),
+                vendor,
+                device,
+                boot_vga,
+            }
+        }
+
+        #[test]
+        fn picks_the_integrated_or_discrete_card_and_nothing_for_one_card() {
+            let intel = card("0000:00:02.0", INTEL, 0xa7ab, true);
+            let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
+            let both = [intel.clone(), nvidia.clone()];
+            assert_eq!(pick(&both, Preference::Integrated), Some(&intel));
+            assert_eq!(pick(&both, Preference::Discrete), Some(&nvidia));
+            assert_eq!(pick(&both, Preference::Auto), None);
+            assert_eq!(pick(&both[..1], Preference::Integrated), None);
+            // An AMD APU next to an NVIDIA card: the firmware's primary card is integrated.
+            let apu = card("0000:05:00.0", AMD, 0x1681, true);
+            assert_eq!(
+                pick(&[nvidia.clone(), apu.clone()], Preference::Integrated),
+                Some(&apu)
+            );
+            assert_eq!(Preference::parse("bogus"), Preference::Integrated);
+        }
+
+        #[test]
+        fn keeps_other_vendors_drivers_out_for_the_integrated_card() {
+            let intel = card("0000:00:02.0", INTEL, 0xa7ab, true);
+            let manifest = |path: &str, library: &str| (PathBuf::from(path), library.to_owned());
+            let vulkan = [
+                manifest(
+                    "/usr/share/vulkan/icd.d/intel_icd.json",
+                    "libvulkan_intel.so",
+                ),
+                manifest(
+                    "/usr/share/vulkan/icd.d/intel_hasvk_icd.json",
+                    "libvulkan_intel_hasvk.so",
+                ),
+                manifest(
+                    "/usr/share/vulkan/icd.d/nvidia_icd.json",
+                    "libGLX_nvidia.so.0",
+                ),
+                manifest("/usr/share/vulkan/icd.d/lvp_icd.json", "libvulkan_lvp.so"),
+            ];
+            let egl = [
+                manifest(
+                    "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+                    "libEGL_nvidia.so.0",
+                ),
+                manifest(
+                    "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+                    "libEGL_mesa.so.0",
+                ),
+            ];
+            let drivers = "/usr/share/vulkan/icd.d/intel_icd.json:\
+                           /usr/share/vulkan/icd.d/intel_hasvk_icd.json";
+            assert_eq!(
+                environment(&intel, Preference::Integrated, &vulkan, &egl),
+                [
+                    ("ZED_DEVICE_ID", "a7ab".to_owned()),
+                    ("VK_DRIVER_FILES", drivers.to_owned()),
+                    ("VK_ICD_FILENAMES", drivers.to_owned()),
+                    (
+                        "__EGL_VENDOR_LIBRARY_FILENAMES",
+                        "/usr/share/glvnd/egl_vendor.d/50_mesa.json".to_owned()
+                    ),
+                ]
+            );
+            let nvidia = card("0000:01:00.0", NVIDIA, 0x2d98, false);
+            assert_eq!(
+                environment(&nvidia, Preference::Discrete, &vulkan, &egl),
+                [("ZED_DEVICE_ID", "2d98".to_owned())]
+            );
+        }
+
+        #[test]
+        fn reads_display_cards_from_sysfs() {
+            let root = tempfile::tempdir().unwrap();
+            let write = |slot: &str, class: &str, vendor: &str, device: &str| {
+                let dir = root.path().join(slot);
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("class"), class).unwrap();
+                fs::write(dir.join("vendor"), vendor).unwrap();
+                fs::write(dir.join("device"), device).unwrap();
+            };
+            write("0000:01:00.0", "0x030000\n", "0x10de\n", "0x2d98\n");
+            write("0000:00:02.0", "0x030000\n", "0x8086\n", "0xa7ab\n");
+            write("0000:00:14.0", "0x0c0330\n", "0x8086\n", "0x7ae0\n");
+            fs::write(root.path().join("0000:00:02.0/boot_vga"), "1\n").unwrap();
+            assert_eq!(
+                cards(root.path()),
+                [
+                    card("0000:00:02.0", INTEL, 0xa7ab, true),
+                    card("0000:01:00.0", NVIDIA, 0x2d98, false),
+                ]
+            );
+        }
+    }
 }

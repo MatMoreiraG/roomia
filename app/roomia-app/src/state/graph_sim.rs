@@ -1,0 +1,1361 @@
+//! The Memory tab graph's physics and camera, with no GPUI types.
+//!
+//! [`GraphSim`] is a force-directed layout: springs along links, many-body repulsion through a
+//! Barnes-Hut quadtree, a pull of each node toward its folder's anchor, a weak pull toward the
+//! centre, velocity damping and cooling (`alpha`). One [`GraphSim::step`] is one fixed tick; the
+//! same seed, graph and inputs always give the same positions. It falls asleep when it has cooled
+//! and its nodes barely move, and stays asleep until it is woken (drag, new data, resize).
+//!
+//! [`SimRunner`] steps a sim on its own thread at a fixed rate and publishes positions. While the
+//! sim sleeps the thread blocks on its command channel, so an idle graph costs nothing.
+//!
+//! [`Camera`] maps world to screen and back, and animates zoom, inertia and fitting.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+pub type Vec2 = [f32; 2];
+
+/// Tuning of the forces. World units are roughly logical pixels at zoom 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Params {
+    /// Rest length of a link.
+    pub link_distance: f32,
+    /// Many-body strength; negative repels.
+    pub charge: f32,
+    /// Barnes-Hut opening angle: a cell is treated as one body when `size / distance < theta`.
+    pub theta: f32,
+    /// Pull toward the folder's anchor.
+    pub anchor_strength: f32,
+    /// Pull toward the origin.
+    pub center_strength: f32,
+    /// Share of the velocity lost every tick.
+    pub velocity_decay: f32,
+    /// How fast `alpha` moves toward its target every tick.
+    pub alpha_decay: f32,
+    /// Below this the sim counts as cooled.
+    pub alpha_min: f32,
+    /// Mean squared speed (world units per tick) under which a cool sim sleeps.
+    pub sleep_energy: f32,
+    /// Speed limit, world units per tick.
+    pub max_speed: f32,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Self {
+            link_distance: 42.0,
+            charge: -70.0,
+            theta: 0.9,
+            anchor_strength: 0.05,
+            center_strength: 0.012,
+            velocity_decay: 0.4,
+            // About 300 ticks (five seconds at 60 Hz) from 1 to `alpha_min`.
+            alpha_decay: 1.0 - 0.001_f32.powf(1.0 / 300.0),
+            alpha_min: 0.001,
+            sleep_energy: 0.0004,
+            max_speed: 60.0,
+        }
+    }
+}
+
+/// The graph handed to a sim: one key and folder group per node, and links by node index.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphInput {
+    pub keys: Vec<String>,
+    pub groups: Vec<usize>,
+    /// How many groups there are; anchors sit evenly on a circle.
+    pub group_count: usize,
+    pub edges: Vec<(usize, usize)>,
+}
+
+/// Alpha after new data arrives in a running layout: warm enough to place new nodes, cool
+/// enough to keep the rest where the eye left it.
+const REHEAT: f32 = 0.4;
+/// Alpha kept while a node is held.
+const DRAG_ALPHA: f32 = 0.3;
+/// Deepest quadtree level; deeper points share a cell.
+const MAX_DEPTH: u32 = 24;
+const NONE: u32 = u32::MAX;
+
+#[derive(Clone)]
+pub struct GraphSim {
+    params: Params,
+    seed: u64,
+    keys: Vec<String>,
+    pos: Vec<Vec2>,
+    vel: Vec<Vec2>,
+    groups: Vec<usize>,
+    anchors: Vec<Vec2>,
+    edges: Vec<(u32, u32)>,
+    /// Per link: its strength and the share of the correction the target takes.
+    link_strength: Vec<f32>,
+    link_bias: Vec<f32>,
+    degree: Vec<u32>,
+    alpha: f32,
+    alpha_target: f32,
+    pinned: Option<(usize, Vec2)>,
+    asleep: bool,
+    energy: f32,
+    steps: u64,
+    tree: QuadTree,
+}
+
+impl fmt::Debug for GraphSim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphSim")
+            .field("nodes", &self.pos.len())
+            .field("edges", &self.edges.len())
+            .field("alpha", &self.alpha)
+            .field("asleep", &self.asleep)
+            .field("steps", &self.steps)
+            .finish()
+    }
+}
+
+impl GraphSim {
+    pub fn new(input: &GraphInput, seed: u64, params: Params) -> Self {
+        let mut sim = Self {
+            params,
+            seed,
+            keys: Vec::new(),
+            pos: Vec::new(),
+            vel: Vec::new(),
+            groups: Vec::new(),
+            anchors: Vec::new(),
+            edges: Vec::new(),
+            link_strength: Vec::new(),
+            link_bias: Vec::new(),
+            degree: Vec::new(),
+            alpha: 1.0,
+            alpha_target: 0.0,
+            pinned: None,
+            asleep: false,
+            energy: 0.0,
+            steps: 0,
+            tree: QuadTree::default(),
+        };
+        sim.set_graph(input, false);
+        sim.alpha = 1.0;
+        sim
+    }
+
+    /// Replaces the graph. With `keep`, nodes whose key is already here keep their position and
+    /// speed; new ones start next to a placed neighbour, else near their folder's anchor.
+    pub fn set_graph(&mut self, input: &GraphInput, keep: bool) {
+        let n = input.keys.len();
+        let old: HashMap<&str, usize> = if keep {
+            self.keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (key.as_str(), index))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let group_count = input.group_count.max(1);
+        let radius = 70.0 + 16.0 * (n as f32).sqrt();
+        self.anchors = (0..group_count)
+            .map(|group| {
+                if group_count == 1 {
+                    return [0.0, 0.0];
+                }
+                let angle = -std::f32::consts::FRAC_PI_2
+                    + std::f32::consts::TAU * group as f32 / group_count as f32;
+                [angle.cos() * radius, angle.sin() * radius]
+            })
+            .collect();
+        self.groups = input
+            .groups
+            .iter()
+            .map(|group| (*group).min(group_count - 1))
+            .chain(std::iter::repeat(0))
+            .take(n)
+            .collect();
+        self.edges = input
+            .edges
+            .iter()
+            .filter(|(from, to)| *from < n && *to < n && from != to)
+            .map(|&(from, to)| (from as u32, to as u32))
+            .collect();
+        self.degree = vec![0; n];
+        for &(from, to) in &self.edges {
+            self.degree[from as usize] += 1;
+            self.degree[to as usize] += 1;
+        }
+        self.link_strength = self
+            .edges
+            .iter()
+            .map(|&(from, to)| {
+                1.0 / self.degree[from as usize]
+                    .min(self.degree[to as usize])
+                    .max(1) as f32
+            })
+            .collect();
+        self.link_bias = self
+            .edges
+            .iter()
+            .map(|&(from, to)| {
+                let from = self.degree[from as usize] as f32;
+                let to = self.degree[to as usize] as f32;
+                from / (from + to)
+            })
+            .collect();
+
+        let mut pos = vec![[f32::NAN, f32::NAN]; n];
+        let mut vel = vec![[0.0, 0.0]; n];
+        for (index, key) in input.keys.iter().enumerate() {
+            if let Some(&before) = old.get(key.as_str())
+                && let Some(&point) = self.pos.get(before)
+            {
+                pos[index] = point;
+                vel[index] = self.vel[before];
+            }
+        }
+        // New nodes: beside a placed neighbour if there is one, else near the folder anchor.
+        for index in 0..n {
+            if !pos[index][0].is_nan() {
+                continue;
+            }
+            let mut random = Random::new(self.seed ^ hash(&input.keys[index]));
+            let neighbour = self.edges.iter().find_map(|&(from, to)| {
+                let other = if from as usize == index {
+                    to as usize
+                } else if to as usize == index {
+                    from as usize
+                } else {
+                    return None;
+                };
+                (!pos[other][0].is_nan()).then_some(pos[other])
+            });
+            let (base, spread) = match neighbour {
+                Some(point) => (point, self.params.link_distance * 0.5),
+                None => (
+                    self.anchors[self.groups[index]],
+                    self.params.link_distance * (1.0 + (n as f32).sqrt() * 0.15),
+                ),
+            };
+            let angle = random.next() * std::f32::consts::TAU;
+            let distance = spread * random.next().sqrt();
+            pos[index] = [
+                base[0] + angle.cos() * distance,
+                base[1] + angle.sin() * distance,
+            ];
+        }
+        self.pos = pos;
+        self.vel = vel;
+        self.keys = input.keys.clone();
+        if self.pinned.is_some_and(|(node, _)| node >= n) {
+            self.pinned = None;
+        }
+        if keep {
+            self.alpha = self.alpha.max(REHEAT);
+        }
+        self.wake();
+    }
+
+    /// Starts again from the seeded layout.
+    pub fn reset(&mut self) {
+        let input = GraphInput {
+            keys: std::mem::take(&mut self.keys),
+            groups: self.groups.clone(),
+            group_count: self.anchors.len(),
+            edges: self
+                .edges
+                .iter()
+                .map(|&(from, to)| (from as usize, to as usize))
+                .collect(),
+        };
+        self.pos.clear();
+        self.vel.clear();
+        self.pinned = None;
+        self.alpha_target = 0.0;
+        self.set_graph(&input, false);
+        self.alpha = 1.0;
+    }
+
+    #[cfg(test)]
+    pub fn positions(&self) -> &[Vec2] {
+        &self.pos
+    }
+
+    pub fn asleep(&self) -> bool {
+        self.asleep
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    pub fn wake(&mut self) {
+        self.asleep = false;
+        self.alpha = self.alpha.max(self.params.alpha_min * 20.0);
+    }
+
+    /// Holds `node` at `at` until [`release`](Self::release).
+    pub fn pin(&mut self, node: usize, at: Vec2) {
+        if node >= self.pos.len() {
+            return;
+        }
+        self.pinned = Some((node, at));
+        self.alpha_target = DRAG_ALPHA;
+        self.alpha = self.alpha.max(DRAG_ALPHA);
+        self.asleep = false;
+    }
+
+    /// Lets the held node go with the speed it was dragged at.
+    pub fn release(&mut self) {
+        self.pinned = None;
+        self.alpha_target = 0.0;
+    }
+
+    #[cfg(test)]
+    pub fn pinned(&self) -> Option<usize> {
+        self.pinned.map(|(node, _)| node)
+    }
+
+    /// One fixed tick. Does nothing while asleep.
+    pub fn step(&mut self) {
+        if self.asleep {
+            return;
+        }
+        let n = self.pos.len();
+        let alpha = self.alpha;
+        let params = self.params;
+        if n > 1 {
+            self.tree.build(&self.pos);
+            let strength = params.charge * alpha;
+            let theta2 = params.theta * params.theta;
+            for index in 0..n {
+                let push = self.tree.force(index, self.pos[index], strength, theta2);
+                self.vel[index][0] += push[0];
+                self.vel[index][1] += push[1];
+            }
+        }
+        for (link, &(from, to)) in self.edges.iter().enumerate() {
+            let (from, to) = (from as usize, to as usize);
+            let mut x = self.pos[to][0] + self.vel[to][0] - self.pos[from][0] - self.vel[from][0];
+            let mut y = self.pos[to][1] + self.vel[to][1] - self.pos[from][1] - self.vel[from][1];
+            if x == 0.0 && y == 0.0 {
+                (x, y) = jiggle(link as u64);
+            }
+            let length = (x * x + y * y).sqrt();
+            let pull = (length - params.link_distance) / length * alpha * self.link_strength[link];
+            x *= pull;
+            y *= pull;
+            let bias = self.link_bias[link];
+            self.vel[to][0] -= x * bias;
+            self.vel[to][1] -= y * bias;
+            self.vel[from][0] += x * (1.0 - bias);
+            self.vel[from][1] += y * (1.0 - bias);
+        }
+        let anchor = params.anchor_strength * alpha;
+        let center = params.center_strength * alpha;
+        for index in 0..n {
+            let home = self.anchors[self.groups[index]];
+            let [x, y] = self.pos[index];
+            self.vel[index][0] += (home[0] - x) * anchor - x * center;
+            self.vel[index][1] += (home[1] - y) * anchor - y * center;
+        }
+        let mut energy = 0.0;
+        let keep = 1.0 - params.velocity_decay;
+        for index in 0..n {
+            if let Some((node, at)) = self.pinned
+                && node == index
+            {
+                // A held node goes where the pointer is; its speed is the pointer's, so a
+                // release throws it.
+                self.vel[index] = [at[0] - self.pos[index][0], at[1] - self.pos[index][1]];
+                self.pos[index] = at;
+                continue;
+            }
+            let mut v = [self.vel[index][0] * keep, self.vel[index][1] * keep];
+            let speed2 = v[0] * v[0] + v[1] * v[1];
+            if speed2 > params.max_speed * params.max_speed {
+                let scale = params.max_speed / speed2.sqrt();
+                v = [v[0] * scale, v[1] * scale];
+            }
+            self.vel[index] = v;
+            self.pos[index][0] += v[0];
+            self.pos[index][1] += v[1];
+            energy += v[0] * v[0] + v[1] * v[1];
+        }
+        self.energy = if n == 0 { 0.0 } else { energy / n as f32 };
+        self.alpha += (self.alpha_target - self.alpha) * params.alpha_decay;
+        self.steps += 1;
+        let cooled = self.alpha < params.alpha_min
+            || (self.alpha < 0.05 && self.energy < params.sleep_energy);
+        if self.pinned.is_none() && cooled {
+            self.asleep = true;
+            self.vel.fill([0.0, 0.0]);
+        }
+    }
+
+    /// Repulsion on one node computed against every other node, for checking the quadtree.
+    #[cfg(test)]
+    fn exact_repulsion(&self, index: usize) -> Vec2 {
+        let strength = self.params.charge * self.alpha;
+        let mut push = [0.0, 0.0];
+        for (other, point) in self.pos.iter().enumerate() {
+            if other == index {
+                continue;
+            }
+            let x = point[0] - self.pos[index][0];
+            let y = point[1] - self.pos[index][1];
+            let l = (x * x + y * y).max(1.0);
+            push[0] += x * strength / l;
+            push[1] += y * strength / l;
+        }
+        push
+    }
+}
+
+/// A deterministic nudge for points on top of each other.
+fn jiggle(salt: u64) -> (f32, f32) {
+    let mut random = Random::new(salt.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xabcd);
+    ((random.next() - 0.5) * 1e-3, (random.next() - 0.5) * 1e-3)
+}
+
+fn hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// splitmix64, as floats in `0..1`.
+struct Random(u64);
+
+impl Random {
+    fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        (z >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cell {
+    /// Centre and half width of the square.
+    center: Vec2,
+    half: f32,
+    /// Number of bodies and the sum of their positions.
+    mass: f32,
+    sum: Vec2,
+    children: [u32; 4],
+    /// The body in a leaf, `NONE` for an empty leaf or an inner cell.
+    body: u32,
+}
+
+impl Cell {
+    fn new(center: Vec2, half: f32) -> Self {
+        Self {
+            center,
+            half,
+            mass: 0.0,
+            sum: [0.0, 0.0],
+            children: [NONE; 4],
+            body: NONE,
+        }
+    }
+
+    fn is_leaf(&self) -> bool {
+        self.children == [NONE; 4]
+    }
+}
+
+/// A Barnes-Hut quadtree, rebuilt every tick into reused storage.
+#[derive(Clone, Default)]
+struct QuadTree {
+    cells: Vec<Cell>,
+    stack: Vec<u32>,
+}
+
+impl QuadTree {
+    fn build(&mut self, points: &[Vec2]) {
+        self.cells.clear();
+        let (mut min, mut max) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for point in points {
+            min = [min[0].min(point[0]), min[1].min(point[1])];
+            max = [max[0].max(point[0]), max[1].max(point[1])];
+        }
+        let half = ((max[0] - min[0]).max(max[1] - min[1]) * 0.5).max(1.0) * 1.0001;
+        let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
+        self.cells.push(Cell::new(center, half));
+        for (body, point) in points.iter().enumerate() {
+            self.insert(body as u32, *point, points);
+        }
+    }
+
+    fn quadrant(cell: &Cell, point: Vec2) -> usize {
+        usize::from(point[0] >= cell.center[0]) | (usize::from(point[1] >= cell.center[1]) << 1)
+    }
+
+    fn child(&mut self, parent: usize, quadrant: usize) -> usize {
+        let existing = self.cells[parent].children[quadrant];
+        if existing != NONE {
+            return existing as usize;
+        }
+        let cell = self.cells[parent];
+        let half = cell.half * 0.5;
+        let center = [
+            cell.center[0] + if quadrant & 1 == 1 { half } else { -half },
+            cell.center[1] + if quadrant & 2 == 2 { half } else { -half },
+        ];
+        self.cells.push(Cell::new(center, half));
+        let index = self.cells.len() - 1;
+        self.cells[parent].children[quadrant] = index as u32;
+        index
+    }
+
+    fn insert(&mut self, body: u32, point: Vec2, points: &[Vec2]) {
+        let mut node = 0;
+        let mut depth = 0;
+        loop {
+            let cell = &mut self.cells[node];
+            cell.mass += 1.0;
+            cell.sum[0] += point[0];
+            cell.sum[1] += point[1];
+            if cell.is_leaf() {
+                if cell.body == NONE && cell.mass == 1.0 {
+                    cell.body = body;
+                    return;
+                }
+                if depth >= MAX_DEPTH {
+                    // Points this close share the leaf.
+                    return;
+                }
+                // Push the resident body one level down, then keep inserting the new one.
+                let resident = cell.body;
+                cell.body = NONE;
+                let at = points[resident as usize];
+                let quadrant = Self::quadrant(&self.cells[node], at);
+                let child = self.child(node, quadrant);
+                let below = &mut self.cells[child];
+                below.mass = 1.0;
+                below.sum = at;
+                below.body = resident;
+            }
+            let quadrant = Self::quadrant(&self.cells[node], point);
+            node = self.child(node, quadrant);
+            depth += 1;
+        }
+    }
+
+    /// The velocity change on `body` at `point` from every other body.
+    fn force(&mut self, body: usize, point: Vec2, strength: f32, theta2: f32) -> Vec2 {
+        let mut push = [0.0, 0.0];
+        self.stack.clear();
+        self.stack.push(0);
+        while let Some(node) = self.stack.pop() {
+            let cell = self.cells[node as usize];
+            if cell.mass == 0.0 {
+                continue;
+            }
+            let leaf = cell.is_leaf();
+            if leaf && cell.body == body as u32 {
+                // The node itself, maybe with others on the same spot; those are skipped.
+                continue;
+            }
+            let center = [cell.sum[0] / cell.mass, cell.sum[1] / cell.mass];
+            let mut x = center[0] - point[0];
+            let mut y = center[1] - point[1];
+            let mut l = x * x + y * y;
+            let width = cell.half * 2.0;
+            if leaf || width * width < theta2 * l {
+                if l == 0.0 {
+                    (x, y) = jiggle(body as u64);
+                    l = x * x + y * y;
+                }
+                let l = l.max(1.0);
+                let w = strength * cell.mass / l;
+                push[0] += x * w;
+                push[1] += y * w;
+            } else {
+                self.stack
+                    .extend(cell.children.iter().copied().filter(|child| *child != NONE));
+            }
+        }
+        push
+    }
+}
+
+/// What the runner thread publishes after each tick.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Frame {
+    pub positions: Vec<Vec2>,
+    /// Steps still coming; the view keeps drawing frames while this holds.
+    pub awake: bool,
+    pub steps: u64,
+    /// Counts `set_graph` calls, so a frame is matched with the graph it belongs to.
+    pub generation: u64,
+}
+
+enum Command {
+    Graph(GraphInput, u64),
+    Pin(usize, Vec2),
+    Release,
+    Wake,
+    Reset,
+    Pause(bool),
+}
+
+/// A [`GraphSim`] on its own thread, stepped `TICKS_PER_SECOND` times a second while awake.
+pub struct SimRunner {
+    commands: Sender<Command>,
+    frame: Arc<Mutex<Frame>>,
+    generation: u64,
+    thread: Option<JoinHandle<()>>,
+}
+
+pub const TICKS_PER_SECOND: u32 = 60;
+
+impl fmt::Debug for SimRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimRunner")
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl SimRunner {
+    pub fn start(input: GraphInput, seed: u64, params: Params) -> Self {
+        let (commands, receiver) = mpsc::channel();
+        let frame = Arc::new(Mutex::new(Frame {
+            awake: true,
+            generation: 1,
+            ..Frame::default()
+        }));
+        let shared = frame.clone();
+        let thread = std::thread::Builder::new()
+            .name("graph-sim".into())
+            .spawn(move || run(GraphSim::new(&input, seed, params), &receiver, &shared))
+            .ok();
+        let runner = Self {
+            commands,
+            frame,
+            generation: 1,
+            thread,
+        };
+        if runner.thread.is_none() {
+            runner.lock().awake = false;
+        }
+        runner
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Frame> {
+        self.frame
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    fn send(&self, command: Command, wakes: bool) {
+        if self.commands.send(command).is_ok() && wakes {
+            self.lock().awake = true;
+        }
+    }
+
+    /// Replaces the graph; known keys keep their place.
+    pub fn set_graph(&mut self, input: GraphInput) {
+        self.generation += 1;
+        self.send(Command::Graph(input, self.generation), true);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn pin(&self, node: usize, at: Vec2) {
+        self.send(Command::Pin(node, at), true);
+    }
+
+    pub fn release(&self) {
+        self.send(Command::Release, true);
+    }
+
+    pub fn wake(&self) {
+        self.send(Command::Wake, true);
+    }
+
+    pub fn reset(&self) {
+        self.send(Command::Reset, true);
+    }
+
+    /// A paused runner takes commands but does not step (the graph is not shown).
+    pub fn pause(&self, paused: bool) {
+        self.send(Command::Pause(paused), !paused);
+    }
+
+    /// Copies the latest frame into `into` and returns whether more frames are coming.
+    pub fn latest(&self, into: &mut Frame) -> bool {
+        let frame = self.lock();
+        into.positions.clone_from(&frame.positions);
+        into.awake = frame.awake;
+        into.steps = frame.steps;
+        into.generation = frame.generation;
+        frame.awake
+    }
+
+    #[cfg(test)]
+    pub fn awake(&self) -> bool {
+        self.lock().awake
+    }
+}
+
+impl Drop for SimRunner {
+    fn drop(&mut self) {
+        // Closing the channel ends the thread's wait; it exits at its next look.
+        let (closed, _) = mpsc::channel();
+        drop(std::mem::replace(&mut self.commands, closed));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// The runner thread's own state.
+struct Worker {
+    sim: GraphSim,
+    generation: u64,
+    paused: bool,
+}
+
+impl Worker {
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Graph(input, generation) => {
+                self.sim.set_graph(&input, true);
+                self.generation = generation;
+            }
+            Command::Pin(node, at) => self.sim.pin(node, at),
+            Command::Release => self.sim.release(),
+            Command::Wake => self.sim.wake(),
+            Command::Reset => self.sim.reset(),
+            Command::Pause(paused) => self.paused = paused,
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.paused || self.sim.asleep()
+    }
+
+    fn publish(&self, frame: &Mutex<Frame>) {
+        let mut shared = frame.lock().unwrap_or_else(|poison| poison.into_inner());
+        shared.positions.clone_from(&self.sim.pos);
+        shared.awake = !self.idle();
+        shared.steps = self.sim.steps();
+        shared.generation = self.generation;
+    }
+}
+
+fn run(sim: GraphSim, commands: &Receiver<Command>, frame: &Mutex<Frame>) {
+    let tick = Duration::from_secs(1) / TICKS_PER_SECOND;
+    let mut worker = Worker {
+        sim,
+        generation: 1,
+        paused: false,
+    };
+    let mut next = Instant::now();
+    loop {
+        if worker.idle() {
+            worker.publish(frame);
+            // Nothing to do until a command arrives: no timer, no spinning.
+            match commands.recv() {
+                Ok(command) => worker.apply(command),
+                Err(_) => return,
+            }
+            next = Instant::now();
+            continue;
+        }
+        loop {
+            match commands.try_recv() {
+                Ok(command) => worker.apply(command),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        if worker.idle() {
+            continue;
+        }
+        worker.sim.step();
+        worker.publish(frame);
+        next += tick;
+        let now = Instant::now();
+        if next < now {
+            next = now;
+        }
+        // Wait for the next tick, taking commands as they come.
+        while let Some(wait) = next.checked_duration_since(Instant::now()) {
+            if wait.is_zero() {
+                break;
+            }
+            match commands.recv_timeout(wait) {
+                Ok(command) => worker.apply(command),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+}
+
+pub const MIN_ZOOM: f32 = 0.05;
+pub const MAX_ZOOM: f32 = 8.0;
+
+/// The view onto the world: `screen = (world - center) * zoom + viewport / 2`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Camera {
+    pub center: Vec2,
+    pub zoom: f32,
+    pub viewport: Vec2,
+    target_zoom: f32,
+    /// The screen point a zoom keeps fixed.
+    zoom_anchor: Vec2,
+    /// Pan speed in screen pixels per second, for inertia.
+    velocity: Vec2,
+    /// Where a double click asked to centre.
+    target_center: Option<Vec2>,
+    /// Keep fitting the whole graph until the user moves the view.
+    pub follow: bool,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            center: [0.0, 0.0],
+            zoom: 1.0,
+            viewport: [1.0, 1.0],
+            target_zoom: 1.0,
+            zoom_anchor: [0.0, 0.0],
+            velocity: [0.0, 0.0],
+            target_center: None,
+            follow: true,
+        }
+    }
+}
+
+impl Camera {
+    pub fn to_screen(self, world: Vec2) -> Vec2 {
+        [
+            (world[0] - self.center[0]) * self.zoom + self.viewport[0] * 0.5,
+            (world[1] - self.center[1]) * self.zoom + self.viewport[1] * 0.5,
+        ]
+    }
+
+    pub fn to_world(self, screen: Vec2) -> Vec2 {
+        [
+            (screen[0] - self.viewport[0] * 0.5) / self.zoom + self.center[0],
+            (screen[1] - self.viewport[1] * 0.5) / self.zoom + self.center[1],
+        ]
+    }
+
+    /// Moves the view with the pointer (screen pixels).
+    pub fn pan_by(&mut self, delta: Vec2) {
+        self.center[0] -= delta[0] / self.zoom;
+        self.center[1] -= delta[1] / self.zoom;
+        self.follow = false;
+        self.target_center = None;
+        self.velocity = [0.0, 0.0];
+    }
+
+    /// Lets go of a pan moving at `velocity` screen pixels per second.
+    pub fn fling(&mut self, velocity: Vec2) {
+        self.velocity = velocity;
+    }
+
+    /// Zooms by `factor` around the screen point `at`, smoothly.
+    pub fn zoom_at(&mut self, at: Vec2, factor: f32) {
+        self.target_zoom = (self.target_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.zoom_anchor = at;
+        self.follow = false;
+        self.velocity = [0.0, 0.0];
+    }
+
+    /// Glides to put `world` in the middle.
+    pub fn center_on(&mut self, world: Vec2) {
+        self.target_center = Some(world);
+        self.follow = false;
+        self.velocity = [0.0, 0.0];
+    }
+
+    /// Fits the whole graph from now on, until the user moves the view.
+    pub fn fit(&mut self) {
+        self.follow = true;
+        self.target_center = None;
+        self.velocity = [0.0, 0.0];
+    }
+
+    /// The centre and zoom that show every point with a margin of `margin` screen pixels.
+    pub fn fit_for(&self, points: &[Vec2], margin: f32) -> Option<(Vec2, f32)> {
+        let mut min = [f32::MAX; 2];
+        let mut max = [f32::MIN; 2];
+        for point in points {
+            if !point[0].is_finite() || !point[1].is_finite() {
+                continue;
+            }
+            min = [min[0].min(point[0]), min[1].min(point[1])];
+            max = [max[0].max(point[0]), max[1].max(point[1])];
+        }
+        if min[0] > max[0] {
+            return None;
+        }
+        let width = (max[0] - min[0]).max(1.0);
+        let height = (max[1] - min[1]).max(1.0);
+        let room = [
+            (self.viewport[0] - 2.0 * margin).max(1.0),
+            (self.viewport[1] - 2.0 * margin).max(1.0),
+        ];
+        let zoom = (room[0] / width).min(room[1] / height).clamp(MIN_ZOOM, 2.0);
+        Some(([(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5], zoom))
+    }
+
+    /// Advances the animations by `dt` seconds. `fit` is the current fit, used while
+    /// following. Returns whether anything is still moving.
+    pub fn tick(&mut self, dt: f32, fit: Option<(Vec2, f32)>) -> bool {
+        let dt = dt.clamp(0.0, 0.1);
+        let ease = 1.0 - (-dt * 14.0).exp();
+        let mut moving = false;
+        if self.follow
+            && let Some((center, zoom)) = fit
+        {
+            let ease = 1.0 - (-dt * 6.0).exp();
+            let next_zoom = (self.zoom.ln() + (zoom.ln() - self.zoom.ln()) * ease).exp();
+            let next_center = [
+                self.center[0] + (center[0] - self.center[0]) * ease,
+                self.center[1] + (center[1] - self.center[1]) * ease,
+            ];
+            let delta = ((next_zoom - self.zoom) * self.viewport[0]).abs()
+                + ((next_center[0] - self.center[0]) * self.zoom).abs()
+                + ((next_center[1] - self.center[1]) * self.zoom).abs();
+            self.zoom = next_zoom;
+            self.target_zoom = next_zoom;
+            self.center = next_center;
+            moving |= delta > 0.05;
+        }
+        if self.zoom != self.target_zoom {
+            let anchor = self.to_world(self.zoom_anchor);
+            if (self.target_zoom / self.zoom - 1.0).abs() > 1e-3 {
+                self.zoom =
+                    (self.zoom.ln() + (self.target_zoom.ln() - self.zoom.ln()) * ease).exp();
+                moving = true;
+            } else {
+                self.zoom = self.target_zoom;
+            }
+            // Keep the world point under the anchor where it was on screen.
+            self.center = [
+                anchor[0] - (self.zoom_anchor[0] - self.viewport[0] * 0.5) / self.zoom,
+                anchor[1] - (self.zoom_anchor[1] - self.viewport[1] * 0.5) / self.zoom,
+            ];
+        }
+        if let Some(target) = self.target_center {
+            let gap = [target[0] - self.center[0], target[1] - self.center[1]];
+            if (gap[0].abs() + gap[1].abs()) * self.zoom < 0.5 {
+                self.center = target;
+                self.target_center = None;
+            } else {
+                self.center[0] += gap[0] * ease;
+                self.center[1] += gap[1] * ease;
+                moving = true;
+            }
+        }
+        let speed = self.velocity[0].abs() + self.velocity[1].abs();
+        if speed > 8.0 {
+            self.center[0] -= self.velocity[0] * dt / self.zoom;
+            self.center[1] -= self.velocity[1] * dt / self.zoom;
+            let decay = (-dt * 5.0).exp();
+            self.velocity = [self.velocity[0] * decay, self.velocity[1] * decay];
+            moving = true;
+        } else {
+            self.velocity = [0.0, 0.0];
+        }
+        moving
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A graph of `n` nodes in `groups` folders, each linked to a few earlier nodes of mostly
+    /// the same folder.
+    pub(crate) fn synthetic(n: usize, groups: usize, seed: u64) -> GraphInput {
+        let mut random = Random::new(seed);
+        let keys = (0..n).map(|index| format!("note-{index}")).collect();
+        let node_groups: Vec<usize> = (0..n).map(|index| index % groups).collect();
+        let mut edges = Vec::new();
+        for index in 1..n {
+            let links = 1 + (random.next() * 2.5) as usize;
+            for _ in 0..links {
+                let other = (random.next() * index as f32) as usize;
+                let same = node_groups[other] == node_groups[index];
+                if same || random.next() < 0.15 {
+                    edges.push((index, other));
+                }
+            }
+        }
+        GraphInput {
+            keys,
+            groups: node_groups,
+            group_count: groups,
+            edges,
+        }
+    }
+
+    fn distance(a: Vec2, b: Vec2) -> f32 {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+    }
+
+    fn settle(sim: &mut GraphSim, limit: usize) -> usize {
+        for step in 0..limit {
+            if sim.asleep() {
+                return step;
+            }
+            sim.step();
+        }
+        limit
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_layout_and_another_seed_does_not() {
+        let input = synthetic(120, 5, 7);
+        let mut first = GraphSim::new(&input, 42, Params::default());
+        let mut second = GraphSim::new(&input, 42, Params::default());
+        let mut other = GraphSim::new(&input, 43, Params::default());
+        for _ in 0..150 {
+            first.step();
+            second.step();
+            other.step();
+        }
+        assert_eq!(first.positions(), second.positions());
+        assert_ne!(first.positions(), other.positions());
+    }
+
+    #[test]
+    fn cools_down_falls_asleep_and_stops_moving() {
+        let input = synthetic(200, 5, 1);
+        let mut sim = GraphSim::new(&input, 1, Params::default());
+        let steps = settle(&mut sim, 2000);
+        assert!(sim.asleep(), "still awake after {steps} steps");
+        assert!(steps <= 400, "took {steps} steps");
+        assert!(
+            sim.positions()
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+        );
+        let before = sim.positions().to_vec();
+        let count = sim.steps();
+        sim.step();
+        assert_eq!(sim.positions(), before.as_slice());
+        assert_eq!(sim.steps(), count);
+        sim.wake();
+        assert!(!sim.asleep());
+    }
+
+    #[test]
+    fn links_pull_together_and_folders_cluster() {
+        let input = synthetic(300, 5, 3);
+        let mut sim = GraphSim::new(&input, 9, Params::default());
+        settle(&mut sim, 2000);
+        let pos = sim.positions();
+        let linked: f32 = input
+            .edges
+            .iter()
+            .map(|&(a, b)| distance(pos[a], pos[b]))
+            .sum::<f32>()
+            / input.edges.len() as f32;
+        let mut random = Random::new(5);
+        let unlinked: f32 = (0..500)
+            .map(|_| {
+                let a = (random.next() * 300.0) as usize;
+                let b = (random.next() * 300.0) as usize;
+                distance(pos[a], pos[b])
+            })
+            .sum::<f32>()
+            / 500.0;
+        assert!(
+            linked * 2.0 < unlinked,
+            "linked {linked}, random {unlinked}"
+        );
+
+        // Each node is nearer its own folder's centroid than the other folders' on average.
+        let mut centroids = [[0.0f32; 3]; 5];
+        for (index, group) in input.groups.iter().enumerate() {
+            centroids[*group][0] += pos[index][0];
+            centroids[*group][1] += pos[index][1];
+            centroids[*group][2] += 1.0;
+        }
+        let centroids: Vec<Vec2> = centroids
+            .iter()
+            .map(|c| [c[0] / c[2], c[1] / c[2]])
+            .collect();
+        let nearest_own = input
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(index, group)| {
+                let own = distance(pos[*index], centroids[**group]);
+                centroids
+                    .iter()
+                    .enumerate()
+                    .all(|(other, c)| other == **group || own <= distance(pos[*index], *c))
+            })
+            .count();
+        // About a third of the links cross folders and chance would give one in five, so
+        // seven in ten shows the anchors at work.
+        assert!(nearest_own * 10 >= 300 * 7, "{nearest_own} of 300");
+    }
+
+    #[test]
+    fn the_quadtree_matches_the_exact_repulsion() {
+        let input = synthetic(400, 4, 11);
+        let mut sim = GraphSim::new(&input, 5, Params::default());
+        for _ in 0..30 {
+            sim.step();
+        }
+        let strength = sim.params.charge * sim.alpha;
+        let mut tree = QuadTree::default();
+        tree.build(&sim.pos);
+        // With theta near zero the tree is exact.
+        for index in [0, 17, 199, 399] {
+            let exact = sim.exact_repulsion(index);
+            let tree_exact = tree.force(index, sim.pos[index], strength, 1e-6);
+            assert!(distance(exact, tree_exact) <= 1e-3 * (1.0 + exact[0].abs() + exact[1].abs()));
+            let approx = tree.force(index, sim.pos[index], strength, 0.81);
+            let size = (exact[0].powi(2) + exact[1].powi(2)).sqrt();
+            assert!(
+                distance(exact, approx) <= 0.15 * size + 1e-3,
+                "{exact:?} vs {approx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn coincident_points_do_not_break_the_tree() {
+        let input = GraphInput {
+            keys: (0..5).map(|i| i.to_string()).collect(),
+            groups: vec![0; 5],
+            group_count: 1,
+            edges: vec![(0, 1)],
+        };
+        let mut sim = GraphSim::new(&input, 1, Params::default());
+        sim.pos.fill([3.0, 3.0]);
+        for _ in 0..50 {
+            sim.step();
+        }
+        assert!(
+            sim.positions()
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+        );
+        assert!(distance(sim.positions()[0], sim.positions()[2]) > 1.0);
+    }
+
+    #[test]
+    fn a_held_node_follows_the_pointer_and_is_thrown_on_release() {
+        let input = synthetic(50, 3, 2);
+        let mut sim = GraphSim::new(&input, 2, Params::default());
+        settle(&mut sim, 2000);
+        assert!(sim.asleep());
+        let [x, y] = sim.positions()[4];
+        sim.pin(4, [x, y]);
+        assert!(!sim.asleep());
+        sim.step();
+        assert_eq!(sim.positions()[4], [x, y]);
+        sim.pin(4, [x + 10.0, y]);
+        sim.step();
+        assert_eq!(sim.positions()[4], [x + 10.0, y]);
+        // Held, it never sleeps.
+        for _ in 0..600 {
+            sim.step();
+        }
+        assert!(!sim.asleep());
+        assert_eq!(sim.pinned(), Some(4));
+        // Dragged 20 px in the last tick and let go: it keeps going the same way.
+        sim.pin(4, [x + 30.0, y]);
+        sim.step();
+        sim.release();
+        sim.step();
+        assert!(sim.positions()[4][0] > x + 35.0, "{:?}", sim.positions()[4]);
+        settle(&mut sim, 3000);
+        assert!(sim.asleep());
+    }
+
+    #[test]
+    fn new_data_keeps_known_nodes_and_places_new_ones_near_a_neighbour() {
+        let input = synthetic(80, 4, 4);
+        let mut sim = GraphSim::new(&input, 3, Params::default());
+        settle(&mut sim, 2000);
+        let before = sim.positions().to_vec();
+        let mut bigger = input.clone();
+        bigger.keys.push("new".into());
+        bigger.groups.push(1);
+        bigger.edges.push((80, 10));
+        sim.set_graph(&bigger, true);
+        assert!(!sim.asleep());
+        assert_eq!(&sim.positions()[..80], before.as_slice());
+        assert!(distance(sim.positions()[80], before[10]) <= Params::default().link_distance);
+        // Removing a node maps the rest by key.
+        let mut smaller = input.clone();
+        smaller.keys.remove(0);
+        smaller.groups.remove(0);
+        smaller.edges = Vec::new();
+        sim.set_graph(&smaller, true);
+        assert_eq!(sim.positions()[0], before[1]);
+        // A reset starts again from the seed.
+        let mut fresh = GraphSim::new(&smaller, 3, Params::default());
+        sim.reset();
+        assert_eq!(sim.positions(), fresh.positions());
+        sim.step();
+        fresh.step();
+        assert_eq!(sim.positions(), fresh.positions());
+    }
+
+    #[test]
+    fn the_runner_sleeps_without_stepping_and_wakes_on_commands() {
+        let input = synthetic(60, 3, 8);
+        let mut runner = SimRunner::start(input.clone(), 1, Params::default());
+        let mut frame = Frame::default();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runner.latest(&mut frame) {
+            assert!(Instant::now() < deadline, "never slept");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(frame.positions.len(), 60);
+        let steps = frame.steps;
+        std::thread::sleep(Duration::from_millis(150));
+        runner.latest(&mut frame);
+        assert_eq!(frame.steps, steps, "stepped while asleep");
+
+        runner.pin(3, [900.0, 900.0]);
+        assert!(runner.awake());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            runner.latest(&mut frame);
+            if frame.positions[3] == [900.0, 900.0] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the pin never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        runner.release();
+        let mut more = input;
+        more.keys.push("late".into());
+        more.groups.push(0);
+        runner.set_graph(more);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            runner.latest(&mut frame);
+            if frame.generation == runner.generation() && frame.positions.len() == 61 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the new graph never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Paused, it takes commands but does not step.
+        runner.pause(true);
+        std::thread::sleep(Duration::from_millis(50));
+        runner.latest(&mut frame);
+        let steps = frame.steps;
+        runner.wake();
+        std::thread::sleep(Duration::from_millis(100));
+        runner.latest(&mut frame);
+        assert_eq!(frame.steps, steps);
+        drop(runner);
+    }
+
+    #[test]
+    fn the_camera_maps_both_ways_and_zooms_around_the_pointer() {
+        let mut camera = Camera {
+            viewport: [800.0, 600.0],
+            ..Camera::default()
+        };
+        camera.center = [10.0, -20.0];
+        camera.zoom = 2.0;
+        camera.target_zoom = 2.0;
+        let world = [33.0, 44.0];
+        let back = camera.to_world(camera.to_screen(world));
+        assert!(distance(world, back) < 1e-4);
+
+        let pointer = [600.0, 150.0];
+        let under = camera.to_world(pointer);
+        camera.zoom_at(pointer, 1.5);
+        for _ in 0..120 {
+            camera.tick(1.0 / 60.0, None);
+        }
+        assert!((camera.zoom - 3.0).abs() < 1e-3, "{}", camera.zoom);
+        assert!(distance(camera.to_world(pointer), under) < 1e-2);
+        assert!(!camera.tick(1.0 / 60.0, None));
+        camera.zoom_at(pointer, 1e9);
+        for _ in 0..600 {
+            camera.tick(1.0 / 60.0, None);
+        }
+        assert_eq!(camera.zoom, MAX_ZOOM);
+    }
+
+    #[test]
+    fn the_camera_fits_everything_and_glides_after_a_fling() {
+        let mut camera = Camera {
+            viewport: [400.0, 300.0],
+            ..Camera::default()
+        };
+        let points = [[-500.0, 0.0], [500.0, 100.0], [0.0, -200.0]];
+        let fit = camera.fit_for(&points, 20.0);
+        for _ in 0..240 {
+            camera.tick(1.0 / 60.0, fit);
+        }
+        for point in points {
+            let screen = camera.to_screen(point);
+            assert!((0.0..=400.0).contains(&screen[0]) && (0.0..=300.0).contains(&screen[1]));
+        }
+        camera.pan_by([10.0, 0.0]);
+        assert!(!camera.follow);
+        let start = camera.center;
+        camera.fling([600.0, 0.0]);
+        let mut frames = 0;
+        while camera.tick(1.0 / 60.0, fit) {
+            frames += 1;
+            assert!(frames < 600);
+        }
+        assert!(camera.center[0] < start[0]);
+        camera.center_on([1000.0, 1000.0]);
+        while camera.tick(1.0 / 60.0, fit) {}
+        assert_eq!(camera.center, [1000.0, 1000.0]);
+    }
+
+    /// Prints the cost of one tick at 100, 1,000 and 5,000 notes. Run with
+    /// `cargo test --release -p roomia-app sim_step_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run by hand in release"]
+    fn sim_step_cost() {
+        for n in [100, 1000, 5000] {
+            let input = synthetic(n, 5, 1);
+            let mut sim = GraphSim::new(&input, 1, Params::default());
+            let started = Instant::now();
+            let mut steps = 0;
+            while steps < 120 {
+                sim.step();
+                steps += 1;
+            }
+            let per = started.elapsed() / steps;
+            let settled = settle(&mut sim, 5000) + steps as usize;
+            println!(
+                "{n} notes, {} links: {:.2} ms per step, asleep after {settled} steps",
+                input.edges.len(),
+                per.as_secs_f64() * 1000.0
+            );
+        }
+    }
+}

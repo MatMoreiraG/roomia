@@ -5,6 +5,7 @@ pub mod agent_icon;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;
+pub mod graph_sim;
 pub mod icon_style;
 pub mod job_read;
 pub mod jobs;
