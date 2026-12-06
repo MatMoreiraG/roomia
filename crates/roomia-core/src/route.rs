@@ -1683,7 +1683,11 @@ model = 'example/claude' # Model override
 
         fs::remove_file(dir.path().join("routing.toml"))?;
         Room::open(dir.path())?.ensure_routing_config()?;
-        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        // A recreated routing.toml keeps OpenCode on its free model, the one change from the defaults.
+        let mut expected = Settings::default().0;
+        expected.get_mut("opencode").unwrap().model =
+            Some(crate::adapters::opencode::DEFAULT_FREE_MODEL.to_owned());
+        assert_eq!(Settings::load(dir.path())?.0, expected);
         Ok(())
     }
 
