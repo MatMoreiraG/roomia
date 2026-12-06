@@ -2,7 +2,7 @@
 //!
 //! The app runs `roomia --room ROOM lead ACCOUNT` on a PTY in the room's project folder, with
 //! `ROOMIA_APP=1` and a status record path for that run. The `/bin/sh` stays session leader so
-//! `lead` sees a user terminal. Nothing starts without the user's click.
+//! `lead` sees a user terminal.
 
 use std::{
     collections::BTreeSet,
@@ -11,12 +11,17 @@ use std::{
     fs, io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use roomia_term::{Program, Session, SpawnOptions, Updates, emulator::Answers, pty::GridSize};
 
-use roomia_core::accounts::LEAD_SERVICES;
+use roomia_core::{
+    accounts::LEAD_SERVICES,
+    leader_switch,
+    leaders::{self, Grace},
+    room::Room,
+};
 
 use super::room::Leader;
 
@@ -57,6 +62,121 @@ pub struct StartChoice {
     pub model: Option<String>,
     /// The room's own leader (`[posture] leader`).
     pub configured: bool,
+}
+
+pub struct Switching {
+    pub to: StartChoice,
+    pub id: String,
+    pub since: Instant,
+    pub phase: SwitchPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchPhase {
+    Waiting,
+    TimedOut,
+    Ending,
+    Failed,
+    Cancelled,
+}
+
+pub enum SwitchEvent {
+    Poll {
+        ready: bool,
+        now: Instant,
+        timeout: Duration,
+    },
+    Cancel,
+    SwitchNow,
+}
+
+impl Switching {
+    pub fn requested(to: StartChoice, id: String, since: Instant) -> Self {
+        Self {
+            to,
+            id,
+            since,
+            phase: SwitchPhase::Waiting,
+        }
+    }
+
+    pub fn transition(&self, event: SwitchEvent) -> SwitchPhase {
+        use SwitchPhase::*;
+
+        match (self.phase, event) {
+            (Ending | Cancelled, _) => self.phase,
+            (_, SwitchEvent::Cancel) => Cancelled,
+            (_, SwitchEvent::SwitchNow) => Ending,
+            (
+                Waiting,
+                SwitchEvent::Poll {
+                    ready,
+                    now,
+                    timeout,
+                },
+            ) => {
+                if now.saturating_duration_since(self.since) >= timeout {
+                    TimedOut
+                } else if ready {
+                    Ending
+                } else {
+                    Waiting
+                }
+            }
+            (phase, SwitchEvent::Poll { .. }) => phase,
+        }
+    }
+}
+
+pub fn handoff_args(program: &str) -> Vec<String> {
+    const PROMPT: &str =
+        "Take over as leader: read deliverables/handoff-leader.md, then room_status.";
+    let args: &[&str] = match program {
+        "claude" => &["--", "--", PROMPT],
+        "codex" => &["--", PROMPT],
+        "opencode" => &["--", "--prompt", PROMPT],
+        "copilot" => &["--", "--interactive", PROMPT],
+        "agy" => &["--", "--prompt-interactive", PROMPT],
+        _ => &[],
+    };
+    args.iter().map(|arg| (*arg).to_owned()).collect()
+}
+
+/// End the recorded CLI the same way as an external leader, then reap its app-owned terminal.
+pub fn end_for_switch(room: &Path, pid: u32, hangup: Duration) -> Result<(), String> {
+    let own = super::existing::own_processes(&[pid]);
+    if let Ok(dir) = leaders::directory()
+        && let Some(found) = leaders::running_for(&dir, room)
+            .into_iter()
+            .find(|found| own.contains(&found.record.pid))
+    {
+        // The app owns the terminal and can clean up its remaining processes itself.
+        super::existing::end_for_resume(
+            &found.record,
+            Grace {
+                hangup,
+                ..Grace::default()
+            },
+        )?;
+    }
+    let left = end_all(&[pid], hangup);
+    if left.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Leader processes are still running: {left:?}"))
+    }
+}
+
+pub fn clear_stale_switch(path: &Path, started: chrono::DateTime<chrono::Utc>) {
+    if let Ok(room) = Room::open(path)
+        && let Some(request) = leader_switch::pending(&room)
+        && request.requested_at < started
+        && let Ok(dir) = leaders::directory()
+        && leaders::running_for(&dir, room.path()).is_empty()
+        && let Err(error) = leader_switch::cancel_if_current(&room, &request.id)
+    {
+        eprintln!("Could not clear a stale leader switch: {error:#}");
+    }
 }
 
 /// The accounts the room's data supports as leader, without duplicates: the room's configured
@@ -268,6 +388,73 @@ mod tests {
     };
 
     use super::*;
+
+    fn requested() -> Switching {
+        Switching::requested(
+            StartChoice {
+                account: "next".into(),
+                program: "codex".into(),
+                model: None,
+                configured: false,
+            },
+            "request".into(),
+            Instant::now(),
+        )
+    }
+
+    fn poll(switch: &Switching, elapsed: u64, ready: bool) -> SwitchPhase {
+        switch.transition(SwitchEvent::Poll {
+            ready,
+            now: switch.since + Duration::from_secs(elapsed),
+            timeout: Duration::from_secs(600),
+        })
+    }
+
+    #[test]
+    fn requested_switch_waits_until_ready() {
+        let switch = requested();
+        assert_eq!(switch.to.account, "next");
+        assert_eq!(switch.id, "request");
+        assert_eq!(switch.phase, SwitchPhase::Waiting);
+        assert_eq!(poll(&switch, 1, false), SwitchPhase::Waiting);
+        assert_eq!(poll(&switch, 1, true), SwitchPhase::Ending);
+    }
+
+    #[test]
+    fn switch_can_be_cancelled_while_waiting() {
+        let mut switch = requested();
+        switch.phase = switch.transition(SwitchEvent::Cancel);
+        assert_eq!(switch.phase, SwitchPhase::Cancelled);
+        assert_eq!(poll(&switch, 1, true), SwitchPhase::Cancelled);
+    }
+
+    #[test]
+    fn timeout_requires_a_user_action_even_if_the_handoff_arrives_later() {
+        let mut switch = requested();
+        switch.phase = poll(&switch, 600, false);
+        assert_eq!(switch.phase, SwitchPhase::TimedOut);
+        assert_eq!(poll(&switch, 601, true), SwitchPhase::TimedOut);
+        assert_eq!(
+            switch.transition(SwitchEvent::Cancel),
+            SwitchPhase::Cancelled
+        );
+        assert_eq!(
+            switch.transition(SwitchEvent::SwitchNow),
+            SwitchPhase::Ending
+        );
+    }
+
+    #[test]
+    fn switch_now_ends_without_waiting_and_cannot_end_twice() {
+        let mut switch = requested();
+        switch.phase = switch.transition(SwitchEvent::SwitchNow);
+        assert_eq!(switch.phase, SwitchPhase::Ending);
+        assert_eq!(
+            switch.transition(SwitchEvent::SwitchNow),
+            SwitchPhase::Ending
+        );
+        assert_eq!(switch.transition(SwitchEvent::Cancel), SwitchPhase::Ending);
+    }
 
     #[test]
     fn lists_the_configured_leader_then_other_accounts_that_can_lead() {
