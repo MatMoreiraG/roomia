@@ -9,15 +9,20 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use roomia_core::{
     accounts, leaders,
     names::Names,
     room::Room,
-    view::{Mode, Options, RoomEntry, RoomView, RoomsIndex},
+    view::{self, Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
 
-use super::{existing, leader, leader_status::LeaderStatus, room::RoomDetails};
+use super::{
+    existing, leader,
+    leader_status::LeaderStatus,
+    plans::{JobFacts, PlanSummary},
+    room::RoomDetails,
+};
 
 /// Bytes read from the end of each running job's log for its last progress line.
 const PROGRESS_BYTES: usize = 2048;
@@ -49,6 +54,7 @@ pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
     };
     let view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
     let mut details = RoomDetails::from_view(&view, now);
+    details.plan = latest_plan(&room, now);
     // Registered accounts come from the accounts file only; none of their folders is opened.
     let names = Names::load();
     let registered: Vec<(String, String)> = accounts::all()
@@ -64,6 +70,21 @@ pub fn room(path: &Path, own: &[u32]) -> Result<RoomDetails, String> {
         }
     }
     Ok(details)
+}
+
+/// The newest saved plan, with each dispatched task's job read on its own (no full history).
+fn latest_plan(room: &Room, now: DateTime<Utc>) -> Result<Option<PlanSummary>, String> {
+    let plans = view::saved_plans(room).map_err(|error| format!("{error:#}"))?;
+    let Some(plan) = plans.first() else {
+        return Ok(None);
+    };
+    let job = |id: &str| job_facts(room, id, now);
+    Ok(Some(PlanSummary::build(plan, job)))
+}
+
+fn job_facts(room: &Room, id: &str, now: DateTime<Utc>) -> Option<JobFacts> {
+    let job = view::job_view(room, id, now).ok()?;
+    Some(JobFacts::of(&job))
 }
 
 /// Read the same file whose modification time we checked, even if a hook replaces its path.

@@ -6,23 +6,39 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
-    IntoElement, ParentElement, SharedString, Styled, Window, canvas, div, ease_in_out, fill,
-    point, prelude::*, px, size,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Window, canvas,
+    deferred, div, ease_in_out, fill, point, prelude::*, px, size,
 };
 
 use super::{
-    RoomiaApp, marquee,
-    widgets::{Icon, card, card_head, hsla, icon, later_card, note, pill, tint_dot, wrapped_tip},
+    RoomiaApp, Tab, marquee,
+    widgets::{Icon, card, card_head, hsla, icon, note, pill, strip_card, tint_dot, wrapped_tip},
 };
 use crate::{
     state::{
         Details,
+        dropdown::TopCard,
         jobs::{duration, state_colors},
         leader_status::{LeaderStatus, Level, Usage},
+        merge::QueueState,
+        plans::{TaskState, plan_line},
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
 };
+
+/// One line of a top card's dropdown.
+struct MenuRow {
+    color: Color,
+    /// The task number or the job id, before the title.
+    lead: String,
+    title: String,
+    who: String,
+    label: &'static str,
+    note: Option<String>,
+    /// A failed task: the row is tinted and its note uses the bad colour.
+    alert: bool,
+}
 
 impl RoomiaApp {
     pub(super) fn leader_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -58,12 +74,12 @@ impl RoomiaApp {
         .size_full();
 
         let top = div()
-            .h(px(s.card_strip_height()))
+            .h(px(s.top_strip_height()))
             .flex_none()
             .flex()
             .gap(px(s.gap))
-            .child(later_card(&theme, "Merge queue"))
-            .child(later_card(&theme, "Board"));
+            .child(self.top_card(TopCard::MergeQueue, cx))
+            .child(self.top_card(TopCard::Plan, cx));
         let (chairs, row_height) = self.chairs_card();
         let bottom = chairs
             .flex_none()

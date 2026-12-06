@@ -13,7 +13,7 @@ use roomia_core::{
     view::{JobView, QuotaAttemptView, UsageChange},
 };
 
-use super::room::JobState;
+use super::{plans::PlanSummary, room::JobState};
 use crate::theme::{Color, Theme};
 
 /// How long a failed cancel stays visible in the panel.
@@ -212,11 +212,53 @@ pub enum Loaded {
     Failed(String),
 }
 
+/// One read of the Jobs tab: every job, newest first, and the room's saved plans.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct History {
+    pub rows: Vec<JobRow>,
+    pub plans: Vec<PlanSummary>,
+}
+
+/// A line of the history list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// A group's header: the plan's index in `History::plans`, `None` for jobs of no plan.
+    Group(Option<usize>),
+    /// A job: its index in `History::rows`.
+    Job(usize),
+}
+
+/// The history grouped by plan. Each group holds its jobs newest first, and the group with the
+/// newest job comes first. Jobs of no plan form a "No plan" group. With no job in any plan the
+/// list is not grouped.
+pub fn group(rows: &[JobRow], plans: &[PlanSummary]) -> Vec<Entry> {
+    let plan_of = |row: &JobRow| plans.iter().position(|plan| plan.has_job(&row.id));
+    let mut groups: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let plan = plan_of(row);
+        match groups.iter_mut().find(|(key, _)| *key == plan) {
+            Some((_, jobs)) => jobs.push(index),
+            None => groups.push((plan, vec![index])),
+        }
+    }
+    if groups.iter().all(|(plan, _)| plan.is_none()) {
+        return (0..rows.len()).map(Entry::Job).collect();
+    }
+    let mut entries = Vec::with_capacity(rows.len() + groups.len());
+    for (plan, jobs) in groups {
+        entries.push(Entry::Group(plan));
+        entries.extend(jobs.into_iter().map(Entry::Job));
+    }
+    entries
+}
+
 /// History rows of the selected room, the open panel and every detail loaded so far.
 #[derive(Debug, Default)]
 pub struct JobsTab {
     room: Option<PathBuf>,
     rows: Option<Result<Vec<JobRow>, String>>,
+    plans: Vec<PlanSummary>,
+    entries: Vec<Entry>,
     open: Option<String>,
     details: HashMap<String, Loaded>,
     /// A cancel in progress, by job id.
@@ -246,13 +288,34 @@ impl JobsTab {
         }
     }
 
+    pub fn plans(&self) -> &[PlanSummary] {
+        &self.plans
+    }
+
+    /// The list's lines: plan headers and jobs (`group`).
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
     /// Applies a history read. A read for another room is dropped. Returns whether anything shown
     /// changed.
-    pub fn set_rows(&mut self, room: &Path, rows: Result<Vec<JobRow>, String>) -> bool {
-        if self.room.as_deref() != Some(room) || self.rows.as_ref() == Some(&rows) {
+    pub fn set_rows(&mut self, room: &Path, history: Result<History, String>) -> bool {
+        if self.room.as_deref() != Some(room) {
             return false;
         }
+        let (rows, plans) = match history {
+            Ok(history) => (Ok(history.rows), history.plans),
+            Err(error) => (Err(error), Vec::new()),
+        };
+        if self.rows.as_ref() == Some(&rows) && self.plans == plans {
+            return false;
+        }
+        self.entries = match &rows {
+            Ok(rows) => group(rows, &plans),
+            Err(_) => Vec::new(),
+        };
         self.rows = Some(rows);
+        self.plans = plans;
         true
     }
 
@@ -350,6 +413,7 @@ mod tests {
     use roomia_core::adapter::Effort;
 
     use super::*;
+    use crate::state::plans::tests as plan_tests;
 
     fn view(id: &str, status: Status, finished: Option<DateTime<Utc>>) -> JobView {
         let started = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
@@ -482,15 +546,70 @@ mod tests {
         assert_eq!(quota_line(&attempt), "work · no reading");
     }
 
+    fn rows(rows: Vec<JobRow>) -> Result<History, String> {
+        Ok(History {
+            rows,
+            plans: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn history_groups_by_plan_with_the_newest_group_first() {
+        let row = |id: &str| JobRow::from_view(&view(id, Status::Done, None));
+        // Newest first, as the history comes.
+        let list = [row("n1"), row("p1a"), row("p2a"), row("n2"), row("p1b")];
+        let summary = |id: &str, jobs: &[&str]| {
+            let tasks = jobs
+                .iter()
+                .enumerate()
+                .map(|(n, job)| plan_tests::task(n + 1, Some(*job)))
+                .collect();
+            let done = |_: &str| Some(plan_tests::facts(Status::Done));
+            PlanSummary::build(&plan_tests::plan(id, tasks), done)
+        };
+        let plans = [summary("p2", &["p2a"]), summary("p1", &["p1a", "p1b"])];
+        assert_eq!(
+            group(&list, &plans),
+            [
+                Entry::Group(None),
+                Entry::Job(0),
+                Entry::Job(3),
+                Entry::Group(Some(1)),
+                Entry::Job(1),
+                Entry::Job(4),
+                Entry::Group(Some(0)),
+                Entry::Job(2)
+            ]
+        );
+        // No job in any plan: a plain list, no "No plan" header.
+        assert_eq!(group(&list[..1], &plans), [Entry::Job(0)]);
+        assert_eq!(group(&list, &[]).len(), list.len());
+        assert!(group(&[], &plans).is_empty());
+
+        let room = Path::new("/room");
+        let mut tab = JobsTab::default();
+        tab.show_room(room);
+        let history = History {
+            rows: list.to_vec(),
+            plans: plans.to_vec(),
+        };
+        assert!(tab.set_rows(room, Ok(history.clone())));
+        assert_eq!(tab.entries().len(), 8);
+        assert_eq!(tab.plans()[1].progress(), "2/2");
+        assert!(!tab.set_rows(room, Ok(history)));
+        assert!(tab.set_rows(room, Err("unreadable".into())));
+        assert!(tab.entries().is_empty() && tab.plans().is_empty());
+    }
+
     #[test]
     fn the_panel_toggles_loads_once_and_reloads_a_finished_job() {
         let room = Path::new("/room");
         let mut tab = JobsTab::default();
         tab.show_room(room);
         let running = view("a1", Status::Running, None);
-        assert!(tab.set_rows(room, Ok(vec![JobRow::from_view(&running)])));
-        assert!(!tab.set_rows(room, Ok(vec![JobRow::from_view(&running)])));
-        assert!(!tab.set_rows(Path::new("/other"), Ok(Vec::new())));
+        assert!(tab.set_rows(room, rows(vec![JobRow::from_view(&running)])));
+        assert!(!tab.set_rows(room, rows(vec![JobRow::from_view(&running)])));
+        assert!(!tab.set_rows(Path::new("/other"), rows(Vec::new())));
 
         assert_eq!(tab.toggle("a1").as_deref(), Some("a1"));
         assert_eq!(tab.open(), Some("a1"));
@@ -508,7 +627,7 @@ mod tests {
 
         // The job finished: the row moved on, so the panel reads it again.
         let done = view("a1", Status::Done, Some(running.started));
-        tab.set_rows(room, Ok(vec![JobRow::from_view(&done)]));
+        tab.set_rows(room, rows(vec![JobRow::from_view(&done)]));
         assert_eq!(tab.load_if_needed().as_deref(), Some("a1"));
         assert!(!tab.set_detail(Path::new("/other"), "a1", Err("x".into())));
         assert!(tab.set_detail(room, "a1", Ok(detail(done))));
