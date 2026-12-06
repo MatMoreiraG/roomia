@@ -18,9 +18,6 @@ use roomia_core::leaders::{
     self, Activity, Ended, Grace, LeftoverProcess, Liveness, Record, TakeOver,
 };
 
-/// How long the activity check watches the other leader before asking.
-pub const ACTIVITY_SAMPLE: Duration = Duration::from_millis(800);
-
 /// A leader of the room that runs outside this window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExistingLeader {
@@ -111,8 +108,9 @@ pub fn lead_args(take: &TakeOver, fork: bool) -> Option<Vec<String>> {
 }
 
 /// Whether the other leader looks in the middle of a reply (see `leaders::activity`).
-pub fn activity(record: &Record) -> Activity {
-    leaders::activity(record, ACTIVITY_SAMPLE)
+/// `sample` is `poll.activity_ms`.
+pub fn activity(record: &Record, sample: Duration) -> Activity {
+    leaders::activity(record, sample)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -270,7 +268,10 @@ mod tests {
         leaders::write(&records, &rec).unwrap();
         let other = read(&records, &room, &BTreeSet::new()).remove(0);
         assert_eq!(other.resume_blocked(), None);
-        assert!(matches!(activity(&other.record), Activity::Idle(_)));
+        assert!(matches!(
+            activity(&other.record, Duration::from_millis(800)),
+            Activity::Idle(_)
+        ));
 
         let reaper = thread::spawn(move || child.wait());
         let ended = end_for_resume(&other.record, Grace::default()).unwrap();
@@ -298,7 +299,7 @@ mod tests {
             session.screen_text()
         );
         let pid = session.pid().unwrap();
-        assert!(crate::state::leader::end_all(&[pid]).is_empty());
+        assert!(crate::state::leader::end_all(&[pid], Duration::from_millis(1500)).is_empty());
         let _ = session.exit_status();
     }
 

@@ -20,9 +20,6 @@ use roomia_core::accounts::LEAD_SERVICES;
 
 use super::room::Leader;
 
-/// How long the leaders get to exit after `SIGHUP` before they are killed.
-pub const END_GRACE: Duration = Duration::from_millis(1500);
-
 /// A private status record location owned by one terminal run.
 pub struct StatusRecord {
     pub path: PathBuf,
@@ -252,12 +249,13 @@ shift 2
 }
 
 /// End every process the leaders started (see [`roomia_term::reap::end`]). Returns those still
-/// running afterwards, which should be none.
-pub fn end_all(leaders: &[u32]) -> BTreeSet<u32> {
+/// running afterwards, which should be none. `grace` (`leader.end_grace_ms`) is how long they get
+/// to exit after `SIGHUP` before they are killed.
+pub fn end_all(leaders: &[u32], grace: Duration) -> BTreeSet<u32> {
     if leaders.is_empty() {
         return BTreeSet::new();
     }
-    roomia_term::reap::end(leaders, END_GRACE)
+    roomia_term::reap::end(leaders, grace)
 }
 
 #[cfg(test)]
@@ -397,7 +395,7 @@ exec sleep 300
         let leader = session.pid().unwrap();
         assert!(running(leader) && running(helper));
 
-        let left = end_all(&[leader]);
+        let left = end_all(&[leader], Duration::from_millis(1500));
         assert!(left.is_empty(), "still running: {left:?}");
         assert!(!running(helper), "the helper outlived the close");
         assert!(session.exit_status().is_some() || !running(leader));

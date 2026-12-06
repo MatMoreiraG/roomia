@@ -5,10 +5,12 @@ pub mod agent_icon;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;
+pub mod icon_style;
 pub mod job_read;
 pub mod jobs;
 pub mod leader;
 pub mod leader_status;
+pub mod line_input;
 pub mod memory;
 pub mod memory_read;
 pub mod merge;
@@ -17,6 +19,8 @@ pub mod quota_refresh;
 pub mod read;
 pub mod room;
 pub mod rooms;
+pub mod settings;
+pub mod settings_view;
 
 use std::path::{Path, PathBuf};
 
@@ -80,7 +84,11 @@ impl Shell {
     }
 
     pub fn toggle_missing(&mut self) {
-        self.show_missing = !self.show_missing;
+        self.set_show_missing(!self.show_missing);
+    }
+
+    pub fn set_show_missing(&mut self, show: bool) {
+        self.show_missing = show;
         self.rebuild();
     }
 

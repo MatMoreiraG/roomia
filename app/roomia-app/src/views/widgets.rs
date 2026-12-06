@@ -71,6 +71,7 @@ pub enum Icon {
     Memory,
     Folder,
     Close,
+    Gear,
 }
 
 fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla, s: f32) {
@@ -138,6 +139,24 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
         Icon::Close => {
             poly(&mut p, &[(3.5, 3.5), (10.5, 10.5)]);
             poly(&mut p, &[(10.5, 3.5), (3.5, 10.5)]);
+        }
+        Icon::Gear => {
+            // Eight teeth round a ring, then the hub.
+            let ring: Vec<(f32, f32)> = (0..=16)
+                .map(|step| {
+                    let angle = step as f32 * std::f32::consts::PI / 8.0;
+                    let radius = if step % 2 == 0 { 5.6 } else { 4.4 };
+                    (7. + radius * angle.cos(), 7. + radius * angle.sin())
+                })
+                .collect();
+            poly(&mut p, &ring);
+            let hub: Vec<(f32, f32)> = (0..=12)
+                .map(|step| {
+                    let angle = step as f32 * std::f32::consts::PI / 6.0;
+                    (7. + 1.8 * angle.cos(), 7. + 1.8 * angle.sin())
+                })
+                .collect();
+            poly(&mut p, &hub);
         }
     }
     if let Ok(path) = p.build() {
@@ -556,6 +575,35 @@ pub fn button(
                 .hover(|style| style.bg(hsla(c.hover)))
         })
         .child(label.into())
+}
+
+/// An on/off switch: a pill track with a knob, the accent when on.
+pub fn toggle(theme: &Theme, id: impl Into<gpui::ElementId>, on: bool) -> gpui::Stateful<Div> {
+    use gpui::InteractiveElement;
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let height = s.button * 0.75;
+    let knob = height - 2.0 * s.tiny;
+    div()
+        .id(id)
+        .flex_none()
+        .w(px(height * 1.8))
+        .h(px(height))
+        .p(px(s.tiny))
+        .flex()
+        .items_center()
+        .when(on, |el| el.justify_end())
+        .rounded(px(height * 0.5))
+        .cursor_pointer()
+        .bg(hsla(if on { c.accent } else { c.raised }))
+        .border_1()
+        .border_color(hsla(if on { c.accent_2 } else { c.line }))
+        .hover(|style| style.border_color(hsla(c.accent_2)))
+        .child(div().size(px(knob - 2.0)).rounded_full().bg(hsla(if on {
+            c.text
+        } else {
+            c.muted
+        })))
 }
 
 /// Faint text for an empty or not yet wired area.

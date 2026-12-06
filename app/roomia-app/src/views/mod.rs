@@ -7,6 +7,7 @@ mod jobs;
 mod marquee;
 mod memory;
 mod quota;
+mod settings;
 mod sidebar;
 mod terminal;
 mod widgets;
@@ -25,25 +26,26 @@ use gpui::{
 
 use crate::{
     state::{
-        Details, Shell, dropdown::Dropdown, job_read, jobs::JobsTab, leader, memory::MemoryTab,
-        quota_refresh::Refresh, read,
+        Details, Shell,
+        dropdown::Dropdown,
+        job_read,
+        jobs::JobsTab,
+        leader,
+        memory::MemoryTab,
+        quota_refresh::Refresh,
+        read,
+        settings::{self as app_settings, RoomRead, SettingsSource, ms},
+        settings_view::SettingsView,
     },
     theme::{Loaded, Theme, ThemeSource},
 };
+use roomia_core::settings::{Settings, SettingsFile, TomlFile};
 use terminal::{Closing, LeaderPane};
 use widgets::{Fonts, Icon, hsla, icon};
 
-/// How often the rooms registry is read again. Each read parses every entry (thousands on a
-/// machine that ran the test suite) and checks job runners, so it stays on a slow beat.
-const INDEX_EVERY: Duration = Duration::from_secs(3);
-/// How often the selected room is read again.
-const ROOM_EVERY: Duration = Duration::from_secs(1);
-/// How often the theme file is checked for a change.
-const THEME_EVERY: Duration = Duration::from_secs(1);
-/// How often the job history is read again while the Jobs tab is shown. Each read parses every
-/// job record of the room (hundreds), so it runs only on that tab and on a slower beat.
-const JOBS_EVERY: Duration = Duration::from_secs(2);
-const MEMORY_EVERY: Duration = Duration::from_secs(2);
+// The read beats come from `poll.*` in settings.json (`roomia_core::settings`). Each loop reads
+// its interval again after every pass, so a change applies without a restart. The registry read
+// parses every entry and the Jobs read every job record, so their defaults are slower.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -54,6 +56,23 @@ enum Tab {
 
 impl Tab {
     const ALL: [Tab; 3] = [Tab::Leader, Tab::Jobs, Tab::Memory];
+
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Leader => "leader",
+            Tab::Jobs => "jobs",
+            Tab::Memory => "memory",
+        }
+    }
+
+    /// `startup.tab`; anything else is the Leader tab.
+    fn from_setting(name: &str) -> Self {
+        match name {
+            "jobs" => Tab::Jobs,
+            "memory" => Tab::Memory,
+            _ => Tab::Leader,
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -89,11 +108,30 @@ pub struct Options {
     pub exit_after: Option<Duration>,
     /// `--roomia FILE`: the roomia binary to run.
     pub roomia: Option<PathBuf>,
+    /// The first read of settings.json, or why it could not be used.
+    pub settings: Result<SettingsFile, String>,
 }
 
 pub struct RoomiaApp {
     theme: Arc<Theme>,
     theme_note: ThemeNote,
+    /// The settings in use: the last good read of settings.json, else the defaults.
+    settings: Arc<Settings>,
+    /// The file as last read, for the Settings view's saves; `None` when it is unreadable.
+    settings_file: Option<SettingsFile>,
+    /// Why settings.json is not applied (bad JSON or value); the last good settings stay.
+    settings_problem: Option<String>,
+    settings_path: Option<PathBuf>,
+    /// `--roomia FILE`, which wins over `roomia_binary`.
+    roomia_flag: Option<PathBuf>,
+    /// The Settings view, when open; it takes the place of the room view.
+    settings_view: Option<SettingsView>,
+    /// Takes the keys while a setting's text input is open.
+    settings_input_focus: gpui::FocusHandle,
+    /// The theme file as text, for the Appearance page's saves; `None` when it is not TOML.
+    appearance_file: Option<TomlFile>,
+    /// The theme file the app reads and watches, whether or not it exists.
+    theme_path: Option<PathBuf>,
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     shell: Shell,
@@ -159,17 +197,24 @@ impl RoomiaApp {
     pub fn new(
         theme: Theme,
         source: ThemeSource,
+        settings_source: SettingsSource,
         options: Options,
         cx: &mut Context<Self>,
     ) -> Self {
         let fonts = Fonts::resolve(&theme, cx);
         eprintln!("UI_FONT={}", fonts.ui_family);
+        let settings_path = settings_source.path().map(Path::to_owned);
+        let theme_path = source.path().map(Path::to_owned);
+        let appearance_file = theme_path
+            .as_deref()
+            .and_then(|path| TomlFile::load(path).ok());
+        let sidebar_open = theme.layout.sidebar_open;
         let mut tasks = vec![
             Self::watch_rooms(cx),
             Self::watch_selected_room(cx),
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
-            Self::watch_theme(source, cx),
+            Self::watch_files(source, settings_source, cx),
         ];
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
@@ -184,10 +229,20 @@ impl RoomiaApp {
                 cx.update(|cx| cx.quit());
             }));
         }
-        let roomia = leader::find_roomia(options.roomia.as_deref());
+        let (settings_file, settings_problem) = match options.settings {
+            Ok(file) => (Some(file), None),
+            Err(problem) => (None, Some(problem)),
+        };
+        let settings = settings_file
+            .as_ref()
+            .map(|file| file.settings().clone())
+            .unwrap_or_default();
+        let roomia = find_roomia(options.roomia.as_deref(), &settings);
         if let Err(error) = &roomia {
             eprintln!("{error}");
         }
+        let mut shell = Shell::default();
+        shell.set_show_missing(settings.sidebar.show_missing);
         // A platform quit skips the close confirmation; still leave no leader behind.
         let quit = cx.on_app_quit(|app, _| {
             app.end_leaders_now();
@@ -201,14 +256,23 @@ impl RoomiaApp {
         Self {
             theme: Arc::new(theme),
             theme_note,
+            wanted: app_settings::startup_room(options.room, &settings),
+            tab: Tab::from_setting(&settings.startup.tab),
+            settings: Arc::new(settings),
+            settings_file,
+            settings_problem,
+            settings_path,
+            roomia_flag: options.roomia,
+            settings_view: None,
+            settings_input_focus: cx.focus_handle(),
+            appearance_file,
+            theme_path,
             fonts,
             applied_appearance: None,
-            shell: Shell::default(),
+            shell,
             index_took: None,
-            wanted: options.room,
-            sidebar_open: true,
+            sidebar_open,
             sidebar_moves: 0,
-            tab: Tab::Leader,
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             room_read_revision: 0,
@@ -246,9 +310,14 @@ impl RoomiaApp {
     fn watch_rooms(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
+                let Ok(show_temporary) =
+                    this.read_with(cx, |app, _| app.settings.sidebar.show_temporary)
+                else {
+                    break;
+                };
                 let (entries, took) = cx
                     .background_executor()
-                    .spawn(async { read::rooms(false) })
+                    .spawn(async move { read::rooms(show_temporary) })
                     .await;
                 let alive = this.update(cx, |app, cx| {
                     app.index_took = Some(took);
@@ -263,7 +332,11 @@ impl RoomiaApp {
                 if alive.is_err() {
                     break;
                 }
-                cx.background_executor().timer(INDEX_EVERY).await;
+                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.registry_ms))
+                else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
             }
         })
     }
@@ -271,7 +344,10 @@ impl RoomiaApp {
     fn watch_selected_room(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(ROOM_EVERY).await;
+                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.room_ms)) else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
                 let Ok(selected) =
                     this.read_with(cx, |app, _| app.shell.selected().map(Path::to_owned))
                 else {
@@ -286,20 +362,25 @@ impl RoomiaApp {
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
         let read_path = path.clone();
-        let Ok((own, revision, record)) = this.read_with(cx, |app, _| {
+        let Ok((own, revision, record, settings)) = this.read_with(cx, |app, _| {
             let record = app
                 .leaders
                 .get(&path)
                 .and_then(|pane| pane.status_record.as_ref())
                 .map(|record| (record.path.clone(), record.started));
-            (app.live_leaders(), app.room_read_revision, record)
+            (
+                app.live_leaders(),
+                app.room_read_revision,
+                record,
+                RoomRead::of(&app.settings),
+            )
         }) else {
             return;
         };
         let (details, leader_status) = cx
             .background_executor()
             .spawn(async move {
-                let details = read::room(&read_path, &own);
+                let details = read::room(&read_path, &own, settings);
                 let status = record.map(|(path, started)| {
                     let status = read::leader_status(&path, started);
                     (path, started, status)
@@ -333,9 +414,12 @@ impl RoomiaApp {
     fn watch_jobs(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(JOBS_EVERY).await;
+                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.jobs_ms)) else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
                 let Ok(selected) = this.read_with(cx, |app, _| {
-                    (app.tab == Tab::Jobs)
+                    (app.shown_tab() == Tab::Jobs && app.settings_view.is_none())
                         .then(|| app.shell.selected().map(Path::to_owned))
                         .flatten()
                 }) else {
@@ -351,10 +435,13 @@ impl RoomiaApp {
     fn watch_memory(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(MEMORY_EVERY).await;
+                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.memory_ms)) else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
                 let Ok((selected, include_logs)) = this.read_with(cx, |app, _| {
                     (
-                        (app.tab == Tab::Memory)
+                        (app.shown_tab() == Tab::Memory && app.settings_view.is_none())
                             .then(|| app.shell.selected().map(Path::to_owned))
                             .flatten(),
                         app.memory.show_logs,
@@ -444,30 +531,90 @@ impl RoomiaApp {
         });
     }
 
-    fn watch_theme(mut source: ThemeSource, cx: &mut Context<Self>) -> Task<()> {
+    /// Checks the theme and settings files every `poll.files_ms` and applies a change.
+    fn watch_files(
+        mut theme: ThemeSource,
+        mut settings: SettingsSource,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let (back, loaded) = cx
+                let (back, loaded, read) = cx
                     .background_executor()
                     .spawn(async move {
-                        let loaded = source.poll();
-                        (source, loaded)
+                        let loaded = theme.poll().map(|loaded| {
+                            let text = theme.path().and_then(|path| TomlFile::load(path).ok());
+                            (loaded, text)
+                        });
+                        let read = settings.poll();
+                        ((theme, settings), loaded, read)
                     })
                     .await;
-                source = back;
-                if let Some(loaded) = loaded {
-                    let path = source.path().map(Path::to_owned);
-                    let alive = this.update(cx, |app, cx| {
+                (theme, settings) = back;
+                let path = theme.path().map(Path::to_owned);
+                let alive = this.update(cx, |app, cx| {
+                    if let Some((loaded, text)) = loaded {
+                        app.appearance_file = text;
                         app.apply_theme(loaded, path, cx);
                         cx.notify();
-                    });
-                    if alive.is_err() {
-                        break;
                     }
-                }
-                cx.background_executor().timer(THEME_EVERY).await;
+                    if let Some(read) = read {
+                        app.apply_settings(read, cx);
+                        cx.notify();
+                    }
+                    ms(app.settings.poll.files_ms)
+                });
+                let Ok(every) = alive else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
             }
         })
+    }
+
+    /// A new read of settings.json. A bad file keeps the settings in use and shows why.
+    fn apply_settings(&mut self, read: Result<SettingsFile, String>, cx: &mut Context<Self>) {
+        let file = match read {
+            Ok(file) => file,
+            Err(problem) => {
+                if self.settings_problem.as_ref() != Some(&problem) {
+                    eprintln!("settings: {problem}");
+                }
+                self.settings_problem = Some(problem);
+                self.settings_file = None;
+                return;
+            }
+        };
+        self.settings_problem = None;
+        let new = file.settings().clone();
+        self.settings_file = Some(file);
+        if new == *self.settings {
+            return;
+        }
+        let old = std::mem::replace(&mut self.settings, Arc::new(new));
+        let new = self.settings.clone();
+        if old.sidebar.show_missing != new.sidebar.show_missing {
+            self.shell.set_show_missing(new.sidebar.show_missing);
+        }
+        if old.roomia_binary != new.roomia_binary && self.roomia_flag.is_none() {
+            self.roomia = find_roomia(None, &new);
+        }
+        if old.sidebar.show_temporary != new.sidebar.show_temporary {
+            // Read the registry now so the list follows the switch.
+            cx.spawn(async move |this, cx| {
+                let (entries, took) = cx
+                    .background_executor()
+                    .spawn(async move { read::rooms(new.sidebar.show_temporary) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    app.index_took = Some(took);
+                    if app.shell.set_entries(entries) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn apply_theme(&mut self, loaded: Loaded, path: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -488,6 +635,13 @@ impl RoomiaApp {
         };
         if theme.fonts != self.theme.fonts {
             self.fonts = Fonts::resolve(&theme, cx);
+        }
+        // `layout.sidebar_open` opens or closes the sidebar when it changes.
+        if theme.layout.sidebar_open != self.theme.layout.sidebar_open
+            && theme.layout.sidebar_open != self.sidebar_open
+        {
+            self.sidebar_open = theme.layout.sidebar_open;
+            self.sidebar_moves += 1;
         }
         let terminal_changed = theme.terminal != self.theme.terminal;
         self.theme = Arc::new(theme);
@@ -515,10 +669,23 @@ impl RoomiaApp {
     }
 
     fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        // A click on a room shows it, also from the Settings view.
+        if self.settings_view.take().is_some() {
+            self.focus_pending = true;
+            cx.notify();
+        }
         if !self.shell.select(&path) {
             return;
         }
-        self.tab = Tab::Leader;
+        self.tab = Tab::from_setting(&self.settings.startup.tab);
+        let remembered = path.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = app_settings::remember_room(&remembered) {
+                    eprintln!("could not remember the selected room: {error}");
+                }
+            })
+            .detach();
         self.dropdown.close();
         self.focus_pending = true;
         self.memory_input = MemoryInput::None;
@@ -589,6 +756,18 @@ impl RoomiaApp {
                 format!("THEME={} (file not applied: {error})", self.theme.name)
             }
         };
+        let settings = match (&self.settings_problem, &self.settings_path) {
+            (Some(problem), _) => format!("SETTINGS=file not applied: {problem}"),
+            (None, Some(path))
+                if self
+                    .settings_file
+                    .as_ref()
+                    .is_some_and(SettingsFile::exists) =>
+            {
+                format!("SETTINGS=from {}", path.display())
+            }
+            _ => "SETTINGS=defaults".to_owned(),
+        };
         let mut leaders: Vec<String> = self
             .leaders
             .iter()
@@ -613,13 +792,31 @@ impl RoomiaApp {
                 Err(error) => error.clone(),
             }
         );
-        format!("{rooms}\n{selected}\n{theme}\n{leaders}")
+        format!("{rooms}\n{selected}\n{theme}\n{settings}\n{leaders}")
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.sidebar_moves += 1;
         cx.notify();
+    }
+
+    /// The room tabs `layout.tabs` shows, in its order.
+    fn tabs(&self) -> Vec<Tab> {
+        self.theme
+            .tabs()
+            .filter_map(|name| Tab::ALL.into_iter().find(|tab| tab.name() == name))
+            .collect()
+    }
+
+    /// The tab drawn: the chosen one, or the first shown when `layout.tabs` hides it.
+    fn shown_tab(&self) -> Tab {
+        let tabs = self.tabs();
+        if tabs.contains(&self.tab) {
+            self.tab
+        } else {
+            tabs.first().copied().unwrap_or(Tab::Leader)
+        }
     }
 
     fn short(&self, path: &Path) -> String {
@@ -653,8 +850,8 @@ impl RoomiaApp {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                 )
             })
-            .children(Tab::ALL.into_iter().map(|tab| {
-                let active = tab == self.tab;
+            .children(self.tabs().into_iter().map(|tab| {
+                let active = tab == self.shown_tab();
                 div()
                     .id(SharedString::from(tab.label()))
                     .h(px(s.row_height))
@@ -678,6 +875,7 @@ impl RoomiaApp {
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.tab = tab;
+                        this.settings_view = None;
                         this.dropdown.close();
                         if tab == Tab::Jobs {
                             this.read_jobs(cx);
@@ -726,6 +924,14 @@ impl RoomiaApp {
     }
 }
 
+/// `--roomia FILE` first, then `roomia_binary`, then beside the app and `PATH`.
+fn find_roomia(flag: Option<&Path>, settings: &Settings) -> Result<PathBuf, String> {
+    let configured = Some(settings.roomia_binary.as_str())
+        .filter(|path| !path.is_empty())
+        .map(Path::new);
+    leader::find_roomia(flag.or(configured))
+}
+
 fn relative_width(fraction: f32) -> gpui::DefiniteLength {
     gpui::relative(fraction)
 }
@@ -750,18 +956,18 @@ impl Render for RoomiaApp {
             self.memory_editor_focus.focus(window, cx);
         }
         let theme = self.theme.clone();
-        let main = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(self.tab_bar(cx))
-            .child(match self.tab {
+        let main = div().flex_1().min_w_0().min_h_0().flex().flex_col();
+        let main = if self.settings_view.is_some() {
+            main.child(self.settings_page_view(window, cx))
+        } else {
+            main.child(self.tab_bar(cx)).child(match self.shown_tab() {
                 Tab::Leader => self.leader_view(cx).into_any_element(),
                 Tab::Jobs => self.jobs_view(cx).into_any_element(),
                 Tab::Memory => self.memory_view(cx).into_any_element(),
-            });
+            })
+        };
+        let sidebar = self.sidebar(cx);
+        let right = theme.layout.sidebar_side == crate::theme::Side::Right;
         div()
             .relative()
             .size_full()
@@ -770,8 +976,13 @@ impl Render for RoomiaApp {
             .font(self.fonts.ui.clone())
             .text_size(px(theme.sizes.text))
             .text_color(hsla(theme.colors.text))
-            .child(self.sidebar(cx))
-            .child(main)
+            .map(|el| {
+                if right {
+                    el.child(main).child(sidebar)
+                } else {
+                    el.child(sidebar).child(main)
+                }
+            })
             .children(self.menu_backdrop(cx))
             .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))

@@ -1,0 +1,160 @@
+//! The general settings (`settings.json`, read and written through `roomia_core::settings`): the
+//! watcher that reloads them, the durations the views and reads take from them, and the room
+//! remembered for `startup.room = "last"`.
+
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use roomia_core::settings::{Settings, SettingsFile};
+
+use crate::watch::FileWatch;
+
+/// `settings.json` and its watcher. Polled from a background task.
+#[derive(Debug)]
+pub struct SettingsSource {
+    watch: FileWatch,
+}
+
+impl SettingsSource {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            watch: FileWatch::new(path),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.watch.path()
+    }
+
+    /// The file read again when it changed since the last call (always on the first call). An
+    /// error names the file and the line or key; the app keeps the settings it had.
+    pub fn poll(&mut self) -> Option<Result<SettingsFile, String>> {
+        if !self.watch.changed() {
+            return None;
+        }
+        let path = self.watch.path()?;
+        Some(SettingsFile::load(path).map_err(|error| format!("{error:#}")))
+    }
+}
+
+pub fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+pub fn secs(value: u64) -> Duration {
+    Duration::from_secs(value)
+}
+
+/// What a room read takes from the settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomRead {
+    pub progress_bytes: usize,
+    pub near_cap_points: f32,
+}
+
+impl RoomRead {
+    pub fn of(settings: &Settings) -> Self {
+        Self {
+            progress_bytes: usize::try_from(settings.jobs.progress_bytes).unwrap_or(usize::MAX),
+            near_cap_points: settings.quota.near_cap_points as f32,
+        }
+    }
+}
+
+impl Default for RoomRead {
+    fn default() -> Self {
+        Self::of(&Settings::default())
+    }
+}
+
+/// The room to select at start: `--room` first, then `startup.room`.
+pub fn startup_room(flag: Option<PathBuf>, settings: &Settings) -> Option<PathBuf> {
+    flag.or_else(|| match settings.startup.room.as_str() {
+        "none" => None,
+        "last" => last_room(),
+        path => Some(PathBuf::from(path)),
+    })
+}
+
+/// The app's own state file, `$XDG_STATE_HOME/roomia/app-last-room` (default
+/// `~/.local/state/roomia`). It holds one path and nothing else reads it.
+fn last_room_file() -> Option<PathBuf> {
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+        .map(|state| state.join("roomia").join("app-last-room"))
+}
+
+fn last_room() -> Option<PathBuf> {
+    let text = fs::read_to_string(last_room_file()?).ok()?;
+    let path = PathBuf::from(text.trim_end_matches('\n'));
+    path.is_absolute().then_some(path)
+}
+
+/// Remembers the selected room for `startup.room = "last"`. Blocking; run off the UI thread.
+pub fn remember_room(room: &Path) -> Result<(), String> {
+    let file = last_room_file().ok_or("HOME or XDG_STATE_HOME is required")?;
+    if last_room().as_deref() == Some(room) {
+        return Ok(());
+    }
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let mut text = room.as_os_str().to_string_lossy().into_owned();
+    text.push('\n');
+    roomia_core::room::atomic_write(&file, text.as_bytes()).map_err(|error| format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flag_wins_over_the_startup_setting() {
+        let mut settings = Settings::default();
+        assert_eq!(startup_room(None, &settings), None);
+        settings.startup.room = "/rooms/a".into();
+        assert_eq!(
+            startup_room(None, &settings),
+            Some(PathBuf::from("/rooms/a"))
+        );
+        assert_eq!(
+            startup_room(Some("/b".into()), &settings),
+            Some(PathBuf::from("/b"))
+        );
+    }
+
+    #[test]
+    fn the_source_reloads_on_change_and_reports_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut source = SettingsSource::new(Some(path.clone()));
+        let first = source.poll().unwrap().unwrap();
+        assert_eq!(first.settings(), &Settings::default());
+        assert!(source.poll().is_none());
+        fs::write(&path, "{\"poll\": {\"room_ms\": 400}}").unwrap();
+        assert_eq!(source.poll().unwrap().unwrap().settings().poll.room_ms, 400);
+        fs::write(&path, "{\"poll\": {\"room_ms\": 1}}").unwrap();
+        let error = source.poll().unwrap().unwrap_err();
+        assert!(error.contains("poll.room_ms"), "{error}");
+    }
+
+    #[test]
+    fn room_read_takes_its_numbers_from_the_settings() {
+        let mut settings = Settings::default();
+        settings.jobs.progress_bytes = 4096;
+        settings.quota.near_cap_points = 9;
+        assert_eq!(
+            RoomRead::of(&settings),
+            RoomRead {
+                progress_bytes: 4096,
+                near_cap_points: 9.0
+            }
+        );
+        assert_eq!(RoomRead::default().progress_bytes, 2048);
+    }
+}
