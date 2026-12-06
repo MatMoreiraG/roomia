@@ -115,6 +115,63 @@ impl Local {
         Ok(())
     }
 
+    fn ensure_server_started(
+        &self,
+        room: &Room,
+        limits: ProcessLimits,
+        server_healthy: impl Fn() -> std::io::Result<bool>,
+    ) -> Result<()> {
+        let began = Instant::now();
+        self.check_power(room)?;
+        if !server_healthy().unwrap_or(false)
+            && !self.ctl(room, "start", limits.remaining(began.elapsed())?)?
+        {
+            self.check_power(room)?;
+            return Err(
+                anyhow::Error::new(LocalPowerUnavailable).context("local control start failed")
+            );
+        }
+        self.check_power(room)
+    }
+
+    fn call_with_health(
+        &self,
+        room: &Room,
+        prompt: &str,
+        server_healthy: impl Fn() -> std::io::Result<bool>,
+    ) -> Result<Turn> {
+        self.check_power(room)?;
+        let mut last_check = Instant::now();
+        let mut power_lost = false;
+        let result = opencode::call(
+            self.name(),
+            &self.config(),
+            room,
+            prompt,
+            |limits| self.ensure_server_started(room, limits, &server_healthy),
+            || {
+                if last_check.elapsed() >= Duration::from_secs(1) {
+                    if !self.available(room) {
+                        power_lost = true;
+                        return Err(anyhow::Error::new(LocalPowerUnavailable)
+                            .context("interrupted active call"));
+                    }
+                    last_check = Instant::now();
+                }
+                Ok(())
+            },
+        );
+        if power_lost {
+            // This call's own request was just aborted; only other roomia jobs still hold the server.
+            let busy = Busy {
+                slots_processing: None,
+                jobs: Jobs::new(room).seated_for("local").unwrap_or_default(),
+            };
+            let _ = self.stop_server(room, &busy);
+        }
+        result
+    }
+
     /// Stops the local server unless `busy` shows something still using it.
     fn stop_server(&self, room: &Room, busy: &Busy) -> Result<bool> {
         if busy.is_busy() {
@@ -196,47 +253,7 @@ impl Adapter for Local {
 
     fn call(&self, room: &Room, prompt: &str) -> Result<Turn> {
         // Refuse before a job record exists, so a temporary power state never shows as a failed job.
-        self.check_power(room)?;
-        let mut last_check = Instant::now();
-        let mut power_lost = false;
-        let result = opencode::call(
-            self.name(),
-            &self.config(),
-            room,
-            prompt,
-            |limits| {
-                let began = Instant::now();
-                self.check_power(room)?;
-                if !healthy().unwrap_or(false)
-                    && !self.ctl(room, "start", limits.remaining(began.elapsed())?)?
-                {
-                    self.check_power(room)?;
-                    return Err(anyhow::Error::new(LocalPowerUnavailable)
-                        .context("local control start failed"));
-                }
-                self.check_power(room)
-            },
-            || {
-                if last_check.elapsed() >= Duration::from_secs(1) {
-                    if !self.available(room) {
-                        power_lost = true;
-                        return Err(anyhow::Error::new(LocalPowerUnavailable)
-                            .context("interrupted active call"));
-                    }
-                    last_check = Instant::now();
-                }
-                Ok(())
-            },
-        );
-        if power_lost {
-            // This call's own request was just aborted; only other roomia jobs still hold the server.
-            let busy = Busy {
-                slots_processing: None,
-                jobs: Jobs::new(room).seated_for("local").unwrap_or_default(),
-            };
-            let _ = self.stop_server(room, &busy);
-        }
-        result
+        self.call_with_health(room, prompt, healthy)
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -313,7 +330,9 @@ mod tests {
             local_ctl: ctl,
             ..Config::default()
         });
-        let error = local.call(&room, "fixture").unwrap_err();
+        let error = local
+            .call_with_health(&room, "fixture", || Ok(false))
+            .unwrap_err();
         assert!(error.is::<LocalPowerUnavailable>());
         assert_eq!(
             Jobs::new(&room).status(None)?["jobs"],
@@ -394,7 +413,9 @@ mod tests {
             "control poll leaked into job log: {log}"
         );
 
-        let error = local.call(&room, "fixture").unwrap_err();
+        let error = local
+            .ensure_server_started(&room, Duration::from_secs(5).into(), || Ok(false))
+            .unwrap_err();
         assert!(
             error.is::<LocalPowerUnavailable>(),
             "expected LocalPowerUnavailable, got: {error:#}"

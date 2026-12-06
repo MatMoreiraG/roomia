@@ -1015,7 +1015,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
         let helper = dir.path().join("wl-copy");
-        fs::copy("/bin/sh", &helper).unwrap();
+        let staged_helper = dir.path().join("wl-copy.new");
+        fs::copy("/bin/sh", &staged_helper).unwrap();
+        fs::rename(staged_helper, &helper).unwrap();
         let mut clipboards = [None, Some("--primary")].map(|selection| {
             let clipboard = Command::new(&helper)
                 .args(["-c", "read -r line", "wl-copy"])
