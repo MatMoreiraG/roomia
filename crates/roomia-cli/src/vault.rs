@@ -11,8 +11,33 @@ use roomia_core::{
     jobs::Jobs,
     leaders,
     room::Room,
-    vault::{NoteActor, NoteChange, Vault, metrics, note::NoteType},
+    vault::{NoteActor, NoteChange, Vault, install_block, metrics, note::NoteType},
 };
+
+/// `roomia vault init`: create the vault, then install the room-memory block in the workspace's
+/// instruction files unless `instructions` is false. Returns the lines to print.
+pub fn init(room: &Room, instructions: bool) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::init(room.path(), &workspace)?;
+    let mut out = format!("Vault ready at {}\n", vault.root().display());
+    if instructions {
+        let updated = install_block(&workspace, vault.root())?;
+        if updated.is_empty() {
+            out.push_str("Room instructions already up to date.\n");
+        } else {
+            let names: Vec<String> = updated
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                })
+                .collect();
+            let _ = writeln!(out, "Updated room instructions in {}.", names.join(", "));
+        }
+    }
+    Ok(out)
+}
 
 pub fn new_note(
     room: &Room,

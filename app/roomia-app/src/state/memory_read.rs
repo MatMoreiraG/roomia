@@ -1,0 +1,185 @@
+//! Memory tab filesystem reads and the explicit user-note writes.
+
+use std::{
+    fs::{self, OpenOptions},
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use chrono::Utc;
+use roomia_core::{
+    room::{self, Room},
+    vault::Vault,
+};
+
+use super::memory::{MemoryNote, Snapshot};
+
+static NEW_NOTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    let notes = vault
+        .all_notes(include_logs)
+        .map_err(|error| format!("{error:#}"))?
+        .into_iter()
+        .map(MemoryNote::from)
+        .collect();
+    Ok(Snapshot {
+        vault_root: vault.root().to_owned(),
+        notes,
+        obsidian_installed: find_obsidian().is_some(),
+    })
+}
+
+pub fn create_user_note(room_path: &Path) -> Result<String, String> {
+    let room = open_room(room_path)?;
+    let workspace = room.workspace();
+    let vault = if Vault::at(room.path(), &workspace).exists() {
+        Vault::at(room.path(), &workspace)
+    } else {
+        Vault::init(room.path(), &workspace).map_err(|error| format!("{error:#}"))?
+    };
+    let user_dir = vault.root().join("user");
+    fs::create_dir_all(&user_dir)
+        .map_err(|error| format!("Could not create {}: {error}", user_dir.display()))?;
+    let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    for _ in 0..100 {
+        let sequence = NEW_NOTE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("note-{timestamp}-{sequence}.md");
+        let path = user_dir.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(_) => {
+                let relative = format!("user/{name}");
+                return Ok(relative);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(format!("Could not create {}: {error}", path.display()));
+            }
+        }
+    }
+    Err("Could not find an unused user-note filename.".into())
+}
+
+pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result<(), String> {
+    let rel = Path::new(relative);
+    let valid_path = rel.components().count() == 2
+        && matches!(
+            rel.components().next(),
+            Some(Component::Normal(folder)) if folder == "user"
+        )
+        && rel.extension().is_some_and(|extension| extension == "md");
+    if !valid_path {
+        return Err("Only notes directly inside the vault's user folder can be saved.".into());
+    }
+    let room = open_room(room_path)?;
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    if !vault.exists() {
+        return Err("The room vault no longer exists.".into());
+    }
+    let file = vault.root().join(rel);
+    room::atomic_write(&file, content.as_bytes()).map_err(|error| format!("{error:#}"))?;
+    vault
+        .commit("user", "Update user note")
+        .map_err(|error| format!("{error:#}"))
+}
+
+pub fn find_obsidian() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        let candidate = dir.join(if cfg!(windows) {
+            "obsidian.exe"
+        } else {
+            "obsidian"
+        });
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn open_room(path: &Path) -> Result<Room, String> {
+    if !path.exists() {
+        return Err(format!(
+            "The room folder {} no longer exists.",
+            path.display()
+        ));
+    }
+    Room::open(path).map_err(|error| format!("{error:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::*;
+
+    fn test_room(base: &Path) -> (PathBuf, PathBuf) {
+        let project = base.join("project");
+        let room_path = project.join(".roomia");
+        fs::create_dir_all(&room_path).unwrap();
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {project:?}\n[room]\nchairs = 1\n"),
+        )
+        .unwrap();
+        fs::write(room_path.join("sessions.json"), "{}").unwrap();
+        (project, room_path)
+    }
+
+    #[test]
+    fn creates_and_saves_plain_user_notes_in_vault_git() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        let relative = create_user_note(&room_path).unwrap();
+        assert!(relative.starts_with("user/note-"));
+        assert!(relative.ends_with(".md"));
+        let room = Room::open(&room_path).unwrap();
+        let vault = Vault::at(&room_path, &room.workspace());
+        assert_eq!(
+            fs::read_to_string(vault.root().join(&relative)).unwrap(),
+            ""
+        );
+        save_user_note(&room_path, &relative, "Free text\n[[another note]]").unwrap();
+
+        let author = Command::new("git")
+            .current_dir(vault.root())
+            .args(["log", "-1", "--format=%an"])
+            .output()
+            .unwrap();
+        assert!(author.status.success());
+        assert_eq!(String::from_utf8_lossy(&author.stdout).trim(), "user");
+        fs::create_dir_all(vault.root().join("knowledge")).unwrap();
+        fs::write(vault.root().join("knowledge/how.md"), "A useful how note").unwrap();
+        fs::create_dir_all(vault.root().join("log")).unwrap();
+        fs::write(vault.root().join("log/today.md"), "A log entry").unwrap();
+        assert_eq!(
+            fs::read_to_string(vault.root().join(&relative)).unwrap(),
+            "Free text\n[[another note]]"
+        );
+        let visible = read(&room_path, false).unwrap();
+        assert!(visible.notes.iter().any(|note| note.path == relative));
+        assert!(
+            visible
+                .notes
+                .iter()
+                .any(|note| note.path == "knowledge/how.md")
+        );
+        assert!(!visible.notes.iter().any(|note| note.path == "log/today.md"));
+        let with_logs = read(&room_path, true).unwrap();
+        assert!(
+            with_logs
+                .notes
+                .iter()
+                .any(|note| note.path == "log/today.md")
+        );
+    }
+
+    #[test]
+    fn refuses_paths_outside_the_user_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        assert!(save_user_note(&room_path, "../knowledge/agent.md", "x").is_err());
+        assert!(save_user_note(&room_path, "user/nested/note.md", "x").is_err());
+    }
+}
