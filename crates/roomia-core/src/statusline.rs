@@ -154,13 +154,19 @@ impl Config {
         if let Some(toml::Value::Table(table)) = root.remove("on_finish") {
             self.apply_on_finish(table);
         }
-        if user_defaults {
-            self.apply_fields(root)?;
+        let mut error = None;
+        if user_defaults && let Err(err) = self.apply_fields(root) {
+            error = Some(err);
         }
-        if let Some(toml::Value::Table(table)) = section {
-            self.apply_fields(table)?;
+        if let Some(toml::Value::Table(table)) = section
+            && let Err(err) = self.apply_fields(table)
+        {
+            error = Some(err);
         }
-        Ok(())
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     fn apply_on_finish(&mut self, mut table: toml::Table) {
@@ -218,8 +224,12 @@ impl Config {
         if let Ok(Some(value)) = field::<bool>(&mut table, "account") {
             self.show_account = value;
         }
+        let mut error = None;
         if let Ok(Some(value)) = field::<String>(&mut table, "model") {
-            self.model_mode = ModelMode::parse(&value)?;
+            match ModelMode::parse(&value) {
+                Ok(mode) => self.model_mode = mode,
+                Err(err) => error = Some(err),
+            }
         }
         if let Ok(Some(values)) = field::<HashMap<String, String>>(&mut table, "default_models") {
             self.default_models.extend(values);
@@ -233,7 +243,10 @@ impl Config {
             Some("text") => self.text_icons = true,
             _ => {}
         }
-        Ok(())
+        match error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -391,7 +404,7 @@ pub fn limit_for(job: &JobSummary, medians: &Medians, estimates: &Estimates) -> 
 }
 
 pub fn overdue(job: &JobSummary, limit: Option<Limit>, now: DateTime<Utc>) -> bool {
-    if job.status == Status::Waiting {
+    if !matches!(job.status, Status::Running | Status::Merging) {
         return false;
     }
     // Time in the merge queue does not count: the clock stops when the agent finished.
@@ -403,8 +416,7 @@ pub fn overdue(job: &JobSummary, limit: Option<Limit>, now: DateTime<Utc>) -> bo
     if let Some(limit) = limit {
         elapsed > limit.margin_s
     } else {
-        matches!(job.status, Status::Running | Status::Merging)
-            && elapsed >= 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64())
+        elapsed >= 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64())
     }
 }
 
@@ -752,6 +764,7 @@ mod tests {
         running.started = at(79);
         assert!(!overdue(&running, None, at(0)));
         assert!(!overdue(&job(Status::Handoff, 1_000, None), None, at(0)));
+        assert!(!check(&job(Status::Handoff, 1_000, None)));
     }
 
     #[test]
@@ -896,6 +909,27 @@ mod tests {
         );
         assert!(config.on_finish_report);
         assert!(!config.on_finish_channel);
+        Ok(())
+    }
+
+    #[test]
+    fn unrecognized_model_mode_does_not_skip_following_fields() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let room = tempfile::tempdir()?;
+        let user = home.path().join(".config/roomia");
+        fs::create_dir_all(&user)?;
+        fs::write(
+            user.join("config.toml"),
+            "[statusline]\nmodel = 'bogus'\nicons = 'text'\n\
+             [statusline.default_models]\nclaude = 'sonnet'\n",
+        )?;
+        let config = Config::load(Some(home.path()), room.path());
+        assert_eq!(config.model_mode, ModelMode::Auto);
+        assert!(config.text_icons);
+        assert_eq!(
+            config.default_models.get("claude").map(String::as_str),
+            Some("sonnet")
+        );
         Ok(())
     }
 }

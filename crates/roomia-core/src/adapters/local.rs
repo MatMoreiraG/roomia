@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use super::opencode;
 use crate::{
@@ -58,7 +58,8 @@ impl Local {
     ) -> Result<Output> {
         let mut cmd = Command::new(&self.0.local_ctl);
         cmd.arg(action).current_dir(room.workspace());
-        spawn(cmd, timeout, |_| Ok(()))
+        let limits = timeout.into().silent();
+        spawn(cmd, limits, |_| Ok(()))
     }
 
     fn ctl(&self, room: &Room, action: &str, timeout: impl Into<ProcessLimits>) -> Result<bool> {
@@ -210,7 +211,8 @@ impl Adapter for Local {
                     && !self.ctl(room, "start", limits.remaining(began.elapsed())?)?
                 {
                     self.check_power(room)?;
-                    bail!("{UNAVAILABLE} (local control start failed)");
+                    return Err(anyhow::Error::new(LocalPowerUnavailable)
+                        .context("local control start failed"));
                 }
                 self.check_power(room)
             },
@@ -218,7 +220,8 @@ impl Adapter for Local {
                 if last_check.elapsed() >= Duration::from_secs(1) {
                     if !self.available(room) {
                         power_lost = true;
-                        bail!("{UNAVAILABLE} (interrupted active call)");
+                        return Err(anyhow::Error::new(LocalPowerUnavailable)
+                            .context("interrupted active call"));
                     }
                     last_check = Instant::now();
                 }
@@ -362,6 +365,40 @@ mod tests {
         assert!(local.stop_server(&room, &Busy::default())?);
         assert!(stopped.exists());
         assert!(busy(&room)?.jobs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn control_does_not_log_into_active_job_and_start_failure_is_power_unavailable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let workspace = room.workspace();
+        // `/bin/sh ok` runs the `ok` script in the workspace; prints noise on stdout and stderr.
+        fs::write(
+            workspace.join("ok"),
+            "echo poll-noise; echo err-noise >&2\n",
+        )?;
+        // `/bin/sh start` fails with exit 1.
+        fs::write(workspace.join("start"), "exit 1\n")?;
+        let local = Local(Config {
+            local_ctl: "/bin/sh".into(),
+            ..Config::default()
+        });
+        let log_path = dir.path().join("job.log");
+        let log_file = fs::File::create(&log_path)?;
+        let ok = crate::jobs::with_test_output("t1", log_file, false, || local.available(&room));
+        assert!(ok);
+        let log = fs::read_to_string(&log_path)?;
+        assert!(
+            !log.contains("poll-noise") && !log.contains("err-noise"),
+            "control poll leaked into job log: {log}"
+        );
+
+        let error = local.call(&room, "fixture").unwrap_err();
+        assert!(
+            error.is::<LocalPowerUnavailable>(),
+            "expected LocalPowerUnavailable, got: {error:#}"
+        );
         Ok(())
     }
 }

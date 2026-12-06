@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    adapter::{self, Adapter, Config, MeasuredUsage, Turn, Usage, command, spawn_checked, turn},
+    adapter::{
+        self, Adapter, Config, MeasuredUsage, SessionRun, Turn, Usage, command, spawn_checked, turn,
+    },
     quota::{Quota, Reading, Window, cache_dir},
     roles::{EditScope, Resolved},
     room::Room,
@@ -85,24 +87,7 @@ impl Adapter for Devin {
                     || Ok(()),
                 )?;
                 let export = read_export(&export);
-                let parsed = parse(&output.stdout, export.as_ref());
-                if parsed.is_err() {
-                    // A quota refusal is not a generic CLI failure: the router skips the agent.
-                    if quota_refusal(&output.stdout, &output.stderr) {
-                        return Err(QuotaRefused.into());
-                    }
-                    output.ensure_success("devin")?;
-                }
-                if parsed.is_ok()
-                    && let Some(usage) = export.as_ref().and_then(export_usage)
-                {
-                    session.measured = Some(MeasuredUsage {
-                        usage,
-                        metrics: Default::default(),
-                        totals: None,
-                    });
-                }
-                parsed
+                finish_call(&output, export.as_ref(), session)
             },
         )
     }
@@ -119,6 +104,29 @@ impl Adapter for Devin {
 /// The CLI has no headless switch that keeps the shell tool while turning writes off for every
 /// role, so a role that restricts the shell is refused instead of being run with a shell it does
 /// not allow.
+fn finish_call(
+    output: &crate::adapter::Output,
+    export: Option<&Value>,
+    session: &mut SessionRun,
+) -> Result<Turn> {
+    let parsed = parse(&output.stdout, export);
+    if let Some(usage) = export.and_then(export_usage) {
+        session.measured = Some(MeasuredUsage {
+            usage,
+            metrics: Default::default(),
+            totals: None,
+        });
+    }
+    if parsed.is_err() {
+        // A quota refusal is not a generic CLI failure: the router skips the agent.
+        if quota_refusal(&output.stdout, &output.stderr) {
+            return Err(QuotaRefused.into());
+        }
+        output.ensure_success("devin")?;
+    }
+    parsed
+}
+
 fn ensure_role(role: &Resolved) -> Result<()> {
     ensure!(
         role.capabilities.unrestricted_shell(),
@@ -670,5 +678,35 @@ mod tests {
         fs::write(home.path().join(".local/share/devin"), "")?;
         assert!(state_dirs(home.path()).is_err());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_call_still_records_measured_usage_from_export() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = crate::adapter::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"boom".to_vec(),
+        };
+        let export = serde_json::json!({
+            "final_metrics": {
+                "total_prompt_tokens": 1200,
+                "total_cached_tokens": 300,
+                "total_completion_tokens": 45
+            }
+        });
+        let mut session = SessionRun::default();
+        assert!(finish_call(&output, Some(&export), &mut session).is_err());
+        let measured = session.measured.expect("export usage must be recorded");
+        assert_eq!(
+            measured.usage,
+            Usage {
+                input_tokens: 1200,
+                cached_tokens: 300,
+                output_tokens: 45,
+            }
+        );
     }
 }
