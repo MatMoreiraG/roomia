@@ -1,5 +1,5 @@
-//! The Leader tab's top cards (Plan and Merge queue): which one has its dropdown open, and the
-//! rows each dropdown lists. At most one is open at a time.
+//! The Leader tab's dropdowns: which one is open, and the rows each one lists. At most one is
+//! open at a time.
 
 use super::{
     merge::{MergeSummary, QueueState},
@@ -11,6 +11,7 @@ use crate::theme::{Color, Theme};
 pub enum TopCard {
     Plan,
     MergeQueue,
+    SwitchLeader,
 }
 
 #[derive(Debug, Default)]
@@ -106,7 +107,9 @@ mod tests {
         assert_eq!(dropdown.open(), Some(TopCard::Plan));
         dropdown.toggle(TopCard::MergeQueue, true);
         assert_eq!(dropdown.open(), Some(TopCard::MergeQueue));
-        dropdown.toggle(TopCard::MergeQueue, true);
+        dropdown.toggle(TopCard::SwitchLeader, true);
+        assert_eq!(dropdown.open(), Some(TopCard::SwitchLeader));
+        dropdown.toggle(TopCard::SwitchLeader, true);
         assert_eq!(dropdown.open(), None);
         assert!(!dropdown.close());
         dropdown.toggle(TopCard::Plan, true);

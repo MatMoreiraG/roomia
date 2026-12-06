@@ -12,11 +12,14 @@ use gpui::{
 
 use super::{
     RoomiaApp, marquee,
-    widgets::{Icon, card, card_head, hsla, icon, note, pill, strip_card, tint_dot, wrapped_tip},
+    widgets::{
+        Icon, agent_icon as draw_agent_icon, card, card_head, hsla, icon, note, pill, strip_card,
+        tint_dot, wrapped_tip,
+    },
 };
 use crate::{
     state::{
-        Details,
+        Details, agent_icon,
         dropdown::{MenuRow, TopCard, merge_rows, plan_rows},
         jobs::{duration, state_colors},
         leader_status::{LeaderStatus, Level, Usage},
@@ -112,6 +115,7 @@ impl RoomiaApp {
         let (name, id) = match which {
             TopCard::Plan => ("Plan", "top-card-plan"),
             TopCard::MergeQueue => ("Merge queue", "top-card-merge"),
+            TopCard::SwitchLeader => ("Switch leader", "switch-leader-card"),
         };
         let mut failed = 0;
         let (line, line_color, has_items) = match (which, details) {
@@ -133,6 +137,7 @@ impl RoomiaApp {
                 };
                 (merge.line(), color, merge.has_items())
             }
+            (TopCard::SwitchLeader, Some(details)) => (details.name.clone(), c.muted, false),
         };
         let open = self.dropdown.open() == Some(which);
         let content = div()
@@ -260,6 +265,7 @@ impl RoomiaApp {
                 merge_rows(&details.merge, &theme),
                 details.merge.other_rooms_line(),
             ),
+            TopCard::SwitchLeader => ("Switch leader".to_owned(), Vec::new(), None),
         };
         let caption = |text: String| {
             div()
@@ -449,6 +455,22 @@ impl RoomiaApp {
                 Some(Leader::Problem(_)) if !elsewhere => "leader setting unreadable".into(),
                 _ => "".into(),
             });
+        let leader_control = terminal
+            .filter(|pane| pane.live())
+            .and_then(|_| {
+                ready
+                    .filter(|details| details.existing.is_empty() && details.lead_choices.len() > 1)
+                    .and_then(|details| {
+                        active_account
+                            .map(|current| self.leader_switch_control(details, current, cx))
+                    })
+            })
+            .unwrap_or_else(|| {
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla(c.muted))
+                    .child(leader.clone())
+            });
         let folder = ready
             .map(|details| self.short(&details.workspace))
             .unwrap_or_else(|| self.short(selected));
@@ -473,12 +495,7 @@ impl RoomiaApp {
                     .text_size(px(s.text_label))
                     .child(name),
             )
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(hsla(c.muted))
-                    .child(leader),
-            )
+            .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
                     el.child(leader_status(&theme, pane.status.as_ref()))
@@ -597,6 +614,163 @@ impl RoomiaApp {
             .child(head.relative())
             .child(body)
             .into_any_element()
+    }
+
+    fn leader_switch_control(
+        &self,
+        details: &RoomDetails,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let current = current.to_owned();
+        let open = self.dropdown.open() == Some(TopCard::SwitchLeader);
+        let mut control = div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .child(
+                div()
+                    .id("switch-leader-trigger")
+                    .flex()
+                    .items_center()
+                    .gap(px(s.tiny))
+                    .cursor_pointer()
+                    .text_color(hsla(theme.colors.muted))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(current.clone()))
+                    .child(
+                        div()
+                            .text_size(px(s.text_small))
+                            .text_color(hsla(theme.colors.faint))
+                            .child(if open { "▴" } else { "▾" }),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_dropdown(TopCard::SwitchLeader, true, window, cx)
+                    })),
+            );
+        if open {
+            control = control
+                .child(deferred(self.switch_leader_menu(details, &current, cx)).with_priority(1));
+        }
+        control
+    }
+
+    fn switch_leader_menu(
+        &self,
+        details: &RoomDetails,
+        current: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let style = &theme.card;
+        let mut menu = div()
+            .id("switch-leader-menu")
+            .absolute()
+            .top(gpui::relative(1.))
+            .left_0()
+            .mt(px(s.tiny))
+            .min_w(px(s.top_menu_who_width * 2.0))
+            .max_h(px(s.top_menu_max_height))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py(px(s.tiny))
+            .rounded(px(theme.radii.card))
+            .border(px(s.card_border_width))
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
+                    .blur_radius(px(style.shadow_blur)),
+            ])
+            .occlude()
+            .child(
+                div()
+                    .px(px(s.pad))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.faint))
+                    .child(format!("Switch leader of {}", details.name)),
+            );
+        for (index, choice) in details.lead_choices.iter().enumerate() {
+            let is_current = choice.account == current;
+            let detail = choice.model.as_deref().unwrap_or("provider default");
+            let mut row = div()
+                .id(gpui::ElementId::NamedInteger(
+                    "switch-leader-choice".into(),
+                    index as u64,
+                ))
+                .flex()
+                .flex_col()
+                .px(px(s.pad))
+                .py(px(s.tiny))
+                .text_size(px(s.text_label))
+                .when(index > 0, |el| {
+                    el.border_t_1().border_color(hsla(c.line_soft))
+                })
+                .when(is_current, |el| el.opacity(theme.opacity.free_chair))
+                .when(!is_current, |el| {
+                    el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.pad_small))
+                        .child(draw_agent_icon(
+                            agent_icon::agent_icon(&choice.program),
+                            s.icon_small,
+                            theme.tint(&choice.program),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(choice.account.clone()),
+                        )
+                        .when(is_current, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.faint))
+                                    .child("current"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .pl(px(s.icon_small + s.pad_small))
+                        .text_size(px(s.text_small))
+                        .text_color(hsla(c.faint))
+                        .child(detail.to_owned()),
+                );
+            if !is_current {
+                let choice = choice.clone();
+                let details = details.clone();
+                row = row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.switch_leader(&details, &choice, window, cx);
+                }));
+            }
+            menu = menu.child(row);
+        }
+        menu = menu.child(
+            div()
+                .px(px(s.pad))
+                .pt(px(s.pad_small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .border_t_1()
+                .border_color(hsla(c.line_soft))
+                .child("The current leader writes the handoff, then the new leader starts with it already read."),
+        );
+        menu.into_any_element()
     }
 
     /// Left: the Start control in the leader terminal's place. Right: the room's facts and its
@@ -860,6 +1034,11 @@ impl RoomiaApp {
             .as_ref()
             .map(|job| theme.tint(&job.program))
             .unwrap_or(c.neutral);
+        let (glyph, icon_color) = agent_icon::chair_icon(
+            chair.job.as_ref().map(|job| job.program.as_str()),
+            chair.job.as_ref().map(|job| job.state),
+            theme,
+        );
         let base = div()
             .flex_none()
             .flex()
@@ -882,7 +1061,7 @@ impl RoomiaApp {
                         .flex()
                         .items_center()
                         .gap(px(s.icon_gap))
-                        .child(tint_dot(theme, tint, false))
+                        .child(draw_agent_icon(glyph, s.icon_small, icon_color))
                         .child(format!("chair {}", chair.number))
                         .child(div().flex_1())
                         .child(
@@ -939,7 +1118,7 @@ impl RoomiaApp {
                             .flex()
                             .items_center()
                             .gap(px(s.icon_gap))
-                            .child(tint_dot(theme, tint, true))
+                            .child(draw_agent_icon(glyph, s.icon_small, icon_color))
                             .child(
                                 div()
                                     .flex_1()
@@ -979,7 +1158,7 @@ impl RoomiaApp {
                         div()
                             .flex_none()
                             .h(px(s.chair_line_height()))
-                            .pl(px(s.tint_dot + s.icon_gap))
+                            .pl(px(s.icon_small + s.icon_gap))
                             .font(self.fonts.mono.clone())
                             .text_size(px(s.text_small))
                             .text_color(hsla(c.faint))
@@ -988,7 +1167,7 @@ impl RoomiaApp {
                             .child(detail),
                     )
                     .child(
-                        div().flex_none().pl(px(s.tint_dot + s.icon_gap)).child(
+                        div().flex_none().pl(px(s.icon_small + s.icon_gap)).child(
                             div()
                                 .id(SharedString::from(format!(
                                     "chair-job-{}-{}",

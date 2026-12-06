@@ -109,6 +109,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   script can skip drawing in the app and still forward its JSON.
 - **Nothing starts on its own.** Selecting a room, `--room` and every timer only read. A start
   happens in `start_leader`/`restart_leader`, which only button clicks call.
+- **Switch leader.** The pane-head menu lists configured leader accounts and their room model; selecting another account uses the same `roomia lead` launch path as Start after the outgoing leader writes its handoff.
 - **Switching rooms.** Terminals are kept by room folder for the life of the app. Another room
   only stops drawing them; their programs keep running and their grids keep filling. Coming back
   shows the same terminal and gives it the keyboard focus; a room without one takes the focus away,
@@ -147,6 +148,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   The read-only snapshot looks for the job's checkout and uses the room workspace when there is
   no checkout. Hover for the full title and path. The tile uses `~` for home and keeps the end of
   long folder paths.
+- Chair icons identify Claude, Codex, agy, OpenCode, Copilot, Cursor, Devin or local; their colour follows job state, while free chairs use a neutral icon.
 - A finished tile keeps the layout and shows the result instead of the live state: a dot and
   label coloured like the Jobs tab (`done`, `failed`, `timeout`, `limit hit`, `blocked`) and the
   final duration. No clock, no progress bar, and its line does not scroll.

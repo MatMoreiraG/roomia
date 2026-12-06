@@ -151,6 +151,18 @@ impl RoomiaApp {
         self.launch(launch, choice.program.clone(), window, cx);
     }
 
+    /// Start another account through the same command path as the Start control.
+    pub(super) fn switch_leader(
+        &mut self,
+        details: &RoomDetails,
+        choice: &StartChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dropdown.close();
+        self.start_leader(details, choice, window, cx);
+    }
+
     /// Start an exited leader again with the same account and folders. Runs only from a click.
     pub(super) fn restart_leader(
         &mut self,
