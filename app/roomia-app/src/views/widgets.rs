@@ -195,6 +195,36 @@ fn draw_agent_icon(
                 (7., 1.),
             ],
         ),
+        AgentIcon::ClaudeAi => {
+            // Claude's starburst: spokes of uneven length around a centre. An approximation of
+            // the logo's shape, see ICONS.md.
+            const LENGTHS: [f32; 12] = [6., 4.2, 5.4, 3.8, 6., 4.4, 5.6, 3.8, 6., 4.2, 5.4, 4.];
+            for (i, len) in LENGTHS.iter().enumerate() {
+                let angle = (i as f32 + 0.35 * (i % 3) as f32) * std::f32::consts::TAU / 12.;
+                let (sin, cos) = angle.sin_cos();
+                poly(
+                    &mut path,
+                    &[
+                        (7. + cos * 1.2, 7. + sin * 1.2),
+                        (7. + cos * len, 7. + sin * len),
+                    ],
+                );
+            }
+        }
+        AgentIcon::GeminiAi => poly(
+            &mut path,
+            &[
+                (7., 1.),
+                (8., 5.5),
+                (13., 7.),
+                (8., 8.),
+                (7., 13.),
+                (6., 8.),
+                (1., 7.),
+                (6., 5.5),
+                (7., 1.),
+            ],
+        ),
         AgentIcon::Codex => {
             poly(
                 &mut path,
