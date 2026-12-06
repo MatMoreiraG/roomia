@@ -11,8 +11,8 @@ use roomia_core::{
     instances::Agent,
     jobs::Status,
     leaders::LastSession,
-    quota::{Limit, Reading, Window},
-    view::{AccountQuota, JobView, LeaderView, RoomView},
+    quota::{FreeAllowance, Limit, Reading, Window},
+    view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
 use super::{merge::MergeSummary, plans::PlanSummary};
@@ -201,6 +201,15 @@ pub struct QuotaRow {
 pub enum QuotaStatus {
     Windows(Vec<QuotaWindow>),
     Error(String),
+    /// A text-only line with no bar and no percentage: OpenCode's free plan and the local agent.
+    Availability(Availability),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Availability {
+    pub available: bool,
+    /// `Available`, `Not available until Sun 03:04` or `Not available: on battery`.
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -224,14 +233,24 @@ pub enum QuotaLevel {
 
 impl QuotaRow {
     /// `near_cap` is `quota.near_cap_points`: a bar turns amber that many points below the cap.
+    /// `local` is the room's local readiness; without it the local agent has no row.
     fn from_accounts(
         accounts: &[AccountQuota],
         now: &DateTime<impl TimeZone<Offset: Display>>,
         near_cap: f32,
+        local: Option<&LocalView>,
     ) -> Vec<Self> {
         let mut rows: Vec<_> = accounts
             .iter()
-            .filter_map(|account| Self::from_account(account, now, near_cap))
+            .filter_map(|account| {
+                if account.adapter == Agent::Local {
+                    return local.map(|local| Self {
+                        account: account.account.clone(),
+                        status: QuotaStatus::local(local.ready, &local.reason),
+                    });
+                }
+                Self::from_account(account, now, near_cap)
+            })
             .collect();
         rows.sort_by_key(|row| !row.status.has_reading());
         rows
@@ -243,6 +262,13 @@ impl QuotaRow {
         near_cap: f32,
     ) -> Option<Self> {
         let quota = &account.quota;
+        if let Some(allowance) = &account.free_allowance {
+            return Some(Self {
+                account: account.account.clone(),
+                status: QuotaStatus::opencode(allowance, now),
+            });
+        }
+        // The local agent's row comes from the room's local readiness (`from_accounts`).
         if account.account == "local"
             || quota.agent == "local"
             || account.adapter == Agent::Local
@@ -277,7 +303,65 @@ impl QuotaRow {
     }
 }
 
+/// Raw `tomada=off tampa=closed gpu=91°C` words that stop the local agent, as short reasons.
+/// A stopped server is not one of them: it starts on demand. The temperature limit is the
+/// helper's default.
+pub fn local_reasons(raw: &str) -> Vec<&'static str> {
+    const TOO_HOT_C: u32 = 87;
+    let mut reasons = Vec::new();
+    for word in raw.split_whitespace() {
+        let word = word.trim_matches(|ch| ch == '(' || ch == ')');
+        match word.split_once('=') {
+            Some(("tomada", "off")) => reasons.push("on battery"),
+            Some(("tampa", "closed" | "fechada" | "fechado")) => reasons.push("lid closed"),
+            Some(("gpu", value))
+                if value
+                    .trim_end_matches("°C")
+                    .parse::<u32>()
+                    .is_ok_and(|degrees| degrees >= TOO_HOT_C) =>
+            {
+                reasons.push("too hot");
+            }
+            _ => {}
+        }
+    }
+    reasons
+}
+
 impl QuotaStatus {
+    /// OpenCode's free plan has no number, only a time when the credits come back.
+    fn opencode(allowance: &FreeAllowance, now: &DateTime<impl TimeZone<Offset: Display>>) -> Self {
+        let (available, text) = match allowance {
+            FreeAllowance::Until(until) if *until > now.to_utc() => (
+                false,
+                format!("Not available until {}", short_time(*until, now)),
+            ),
+            FreeAllowance::Until(_) | FreeAllowance::Open => (true, "Available".to_owned()),
+            FreeAllowance::Unreadable(error) => {
+                let line = error.lines().map(str::trim).find(|line| !line.is_empty());
+                return Self::Error(line.unwrap_or("Quota unavailable").to_owned());
+            }
+        };
+        Self::Availability(Availability { available, text })
+    }
+
+    /// The local agent is available when core says it can take a call; otherwise the failing
+    /// conditions are named when they can be read from `reason`.
+    fn local(ready: bool, reason: &str) -> Self {
+        let reasons = local_reasons(reason);
+        let text = if ready {
+            "Available".to_owned()
+        } else if reasons.is_empty() {
+            "Not available".to_owned()
+        } else {
+            format!("Not available: {}", reasons.join(", "))
+        };
+        Self::Availability(Availability {
+            available: ready,
+            text,
+        })
+    }
+
     fn has_reading(&self) -> bool {
         matches!(self, Self::Windows(windows) if windows.iter().any(|window| window.used_percent.is_some()))
     }
@@ -314,15 +398,9 @@ impl QuotaWindow {
         } else {
             QuotaLevel::Good
         };
-        let reset = window.resets_at.map(|reset| {
-            let reset = reset.with_timezone(&now.timezone());
-            let format = if reset.date_naive() == now.date_naive() {
-                "%H:%M"
-            } else {
-                "%a %H:%M"
-            };
-            format!("resets {}", reset.format(format))
-        });
+        let reset = window
+            .resets_at
+            .map(|reset| format!("resets {}", short_time(reset, now)));
         Self {
             name: window.name.clone(),
             used_percent,
@@ -336,6 +414,17 @@ impl QuotaWindow {
             level,
         }
     }
+}
+
+/// `03:04` for a time today, `Sun 03:04` for any other day, in `now`'s time zone.
+fn short_time(time: DateTime<Utc>, now: &DateTime<impl TimeZone<Offset: Display>>) -> String {
+    let time = time.with_timezone(&now.timezone());
+    let format = if time.date_naive() == now.date_naive() {
+        "%H:%M"
+    } else {
+        "%a %H:%M"
+    };
+    time.format(format).to_string()
 }
 
 /// One program in the quota list. `boxed` is false when it has a single block, so the view draws
@@ -487,8 +576,12 @@ impl RoomDetails {
             .iter()
             .map(|issue| (issue.account.clone(), issue.error.clone()))
             .collect();
-        details.quotas =
-            QuotaRow::from_accounts(&view.quotas, &now.with_timezone(&Local), near_cap);
+        details.quotas = QuotaRow::from_accounts(
+            &view.quotas,
+            &now.with_timezone(&Local),
+            near_cap,
+            view.local.as_ref(),
+        );
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
         details.merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
@@ -1006,6 +1099,7 @@ mod tests {
                     error: None,
                 },
                 agents: vec!["copilot".into()],
+                free_allowance: None,
             },
             &names,
         )
@@ -1040,6 +1134,7 @@ mod tests {
                     error: error.map(str::to_owned),
                 },
                 agents: vec![account.into()],
+                free_allowance: None,
             },
             &Names::from_pairs([]),
         )
@@ -1063,6 +1158,166 @@ mod tests {
         let mut renamed = account_quota("local", Agent::Codex, &[Reading::Exact(30.0)], None);
         renamed.account = "work".into();
         assert!(QuotaRow::from_account(&renamed, &now, 5.0).is_none());
+    }
+
+    fn local_view(ready: bool, reason: &str) -> LocalView {
+        LocalView {
+            ready,
+            reason: reason.into(),
+            busy: false,
+            slots_processing: None,
+            server_online: false,
+        }
+    }
+
+    fn opencode_account(allowance: FreeAllowance) -> AccountQuota {
+        let mut account = account_quota(
+            "opencode",
+            Agent::Opencode,
+            &[Reading::Unknown],
+            Some("OpenCode free allowance unknown: no sample verified"),
+        );
+        account.free_allowance = Some(allowance);
+        account
+    }
+
+    fn availability(row: &QuotaRow) -> (bool, &str) {
+        let QuotaStatus::Availability(status) = &row.status else {
+            panic!("expected an availability line, got {:?}", row.status);
+        };
+        (status.available, &status.text)
+    }
+
+    #[test]
+    fn opencode_is_available_without_a_limit() {
+        let now = Utc::now();
+        let account = opencode_account(FreeAllowance::Open);
+        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        assert_eq!(row.account, "opencode");
+        assert_eq!(availability(&row), (true, "Available"));
+    }
+
+    #[test]
+    fn opencode_waits_for_a_future_limit_and_ignores_a_past_one() {
+        let now = Local.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+        let later = now + TimeDelta::hours(3);
+        let account = opencode_account(FreeAllowance::Until(later.to_utc()));
+        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        assert_eq!(availability(&row), (false, "Not available until 15:00"));
+
+        let other_day = Local.with_ymd_and_hms(2026, 12, 13, 3, 4, 0).unwrap();
+        let account = opencode_account(FreeAllowance::Until(other_day.to_utc()));
+        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        assert_eq!(
+            availability(&row),
+            (
+                false,
+                format!("Not available until {}", other_day.format("%a 03:04")).as_str()
+            )
+        );
+
+        let past = now - TimeDelta::minutes(1);
+        let account = opencode_account(FreeAllowance::Until(past.to_utc()));
+        let row = QuotaRow::from_account(&account, &now, 5.0).unwrap();
+        assert_eq!(availability(&row), (true, "Available"));
+    }
+
+    #[test]
+    fn opencode_shows_an_error_only_when_the_cache_is_unreadable() {
+        let account = opencode_account(FreeAllowance::Unreadable("cache broken\nmore".into()));
+        let row = QuotaRow::from_account(&account, &Utc::now(), 5.0).unwrap();
+        assert_eq!(row.status, QuotaStatus::Error("cache broken".into()));
+    }
+
+    #[test]
+    fn local_reasons_name_each_failing_condition() {
+        assert_eq!(
+            local_reasons("servidor=parado tomada=on tampa=open gpu=45°C"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            local_reasons("servidor=parado tomada=off tampa=open gpu=0°C"),
+            ["on battery"]
+        );
+        assert_eq!(
+            local_reasons("servidor=rodando tomada=on tampa=closed gpu=60°C vram=1 MiB"),
+            ["lid closed"]
+        );
+        assert_eq!(
+            local_reasons("servidor=rodando tomada=on tampa=open gpu=87°C"),
+            ["too hot"]
+        );
+        assert_eq!(
+            local_reasons("llm-local: agora não (tomada=off tampa=closed gpu=90°C)"),
+            ["on battery", "lid closed", "too hot"]
+        );
+        assert!(local_reasons("local model unavailable: on battery / lid closed / hot").is_empty());
+    }
+
+    #[test]
+    fn local_row_follows_readiness_and_a_stopped_server_does_not_block() {
+        let account = account_quota("local", Agent::Local, &[], None);
+        let rows = |local: Option<&LocalView>| {
+            QuotaRow::from_accounts(std::slice::from_ref(&account), &Utc::now(), 5.0, local)
+        };
+        assert!(rows(None).is_empty());
+        let ready = local_view(true, "server offline, starts on demand");
+        assert_eq!(availability(&rows(Some(&ready))[0]), (true, "Available"));
+        for (reason, text) in [
+            (
+                "servidor=parado tomada=off tampa=open gpu=0°C",
+                "Not available: on battery",
+            ),
+            (
+                "servidor=parado tomada=on tampa=closed gpu=0°C",
+                "Not available: lid closed",
+            ),
+            (
+                "servidor=rodando tomada=on tampa=open gpu=90°C",
+                "Not available: too hot",
+            ),
+            (
+                "local model unavailable: on battery / lid closed / hot",
+                "Not available",
+            ),
+        ] {
+            let blocked = local_view(false, reason);
+            assert_eq!(availability(&rows(Some(&blocked))[0]), (false, text));
+        }
+    }
+
+    #[test]
+    fn availability_rows_sit_alphabetically_with_the_others() {
+        let status = |text: &str| {
+            QuotaStatus::Availability(Availability {
+                available: true,
+                text: text.into(),
+            })
+        };
+        let mut rows: Vec<QuotaRow> = ["opencode", "local", "devin", "cursor", "copilot"]
+            .into_iter()
+            .map(|account| QuotaRow {
+                account: account.into(),
+                status: status("Available"),
+            })
+            .collect();
+        rows.extend([
+            windows_row("codex", &["5 h"]),
+            windows_row("claude2", &["5 h"]),
+            windows_row("agy", &["5 h"]),
+            windows_row("claude", &["5 h"]),
+        ]);
+        let tree = group_quotas(&rows);
+        let names: Vec<_> = tree.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "agy", "claude", "codex", "copilot", "cursor", "devin", "local", "opencode"
+            ]
+        );
+        let last = tree.last().unwrap();
+        assert!(!last.boxed);
+        assert_eq!(capitalize(&last.blocks[0].title), "Opencode");
     }
 
     #[test]
@@ -1095,7 +1350,7 @@ mod tests {
             account_quota("empty-error", Agent::Codex, &[], Some("Unavailable")),
             account_quota("empty", Agent::Codex, &[], None),
         ];
-        let rows = QuotaRow::from_accounts(&accounts, &Utc::now(), 5.0);
+        let rows = QuotaRow::from_accounts(&accounts, &Utc::now(), 5.0, None);
         let names: Vec<_> = rows.iter().map(|row| row.account.as_str()).collect();
         assert_eq!(names, ["zeta", "alpha", "unknown", "error", "empty-error"]);
     }
