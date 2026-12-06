@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::Write,
     process::{Command, Stdio},
 };
 
@@ -88,23 +88,12 @@ printf '%s\n' "$?" > "$status"
     anyhow::ensure!(launcher.wait()?.success(), "terminal launcher failed");
     // The shell owns the new session and the PTY. Release it after reparenting.
     writeln!(master, "ready")?;
-    let answer = std::thread::spawn(move || -> Result<()> {
-        let mut reader = BufReader::new(master.try_clone()?);
-        let mut line = String::new();
-        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
-            if let Some(rest) = line.strip_prefix("Type confirm ") {
-                let code = rest
-                    .split_whitespace()
-                    .next()
-                    .context("missing challenge code")?;
-                writeln!(master, "confirm {code}")?;
-            }
-            line.clear();
-        }
-        Ok(())
+    let drain = std::thread::spawn(move || {
+        // The master reports EIO when the shell closes the slave.
+        let _ = io::copy(&mut master, &mut io::sink());
     });
     let mut output = launcher.wait_with_output()?;
-    answer.join().unwrap()?;
+    drain.join().unwrap();
     let code: i32 = fs::read_to_string(status.path())?
         .trim()
         .parse()

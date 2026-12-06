@@ -104,7 +104,7 @@ fn app_statusline_records_raw_input_and_saves_the_leaders_reading() -> Result<()
     assert!(!unused.exists());
     let text = String::from_utf8(output.stdout)?;
     assert!(text.starts_with("cx #1F 3s · 1 unread · "), "{text}");
-    assert!(text.contains("5 h 42% (ask 50, cap 70)"), "{text}");
+    assert!(text.contains("5 h 42% (cap 70)"), "{text}");
     Ok(())
 }
 
@@ -368,8 +368,8 @@ fn saves_the_leaders_quota_even_when_there_are_no_jobs() -> Result<()> {
     fs::write(config.join("budgets"), "claude 50 70 50 90\n")?;
     let output = statusline(home, &["statusline"], &payload)?;
     let text = String::from_utf8(output.stdout)?;
-    assert!(text.contains("5 h 42% (ask 50, cap 70)"), "{text}");
-    assert!(text.contains("weekly 81% (ask 50, cap 90)"), "{text}");
+    assert!(text.contains("5 h 42% (cap 70)"), "{text}");
+    assert!(text.contains("weekly 81% (cap 90)"), "{text}");
     Ok(())
 }
 

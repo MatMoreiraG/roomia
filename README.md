@@ -51,7 +51,7 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 - A merge queue that tests. A merge that conflicts or fails its tests keeps the job's worktree, and `roomia merge retry ID` tries again.
 - A check gate, off until you set `enabled = true` under `[check]` in `room.toml`. When an agent finishes, roomia runs the `[tests]` commands for the files the job touched in the job's own checkout, outside the agent's sandbox. A failing command gets a second run, so one flaky failure does not count. If it fails twice, roomia resumes the same agent session with a short digest of the failures (test names and the first lines of each error) and checks again. The job is returned blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the job runs past its token budget. A job that passes goes to the merge queue, which does not test the same commit again. `roomia check` runs the same check by hand and prints the digest.
 - One leader, over MCP. `roomia mcp` serves tools with concurrent calls, so status and quota answer while a delegation runs. `roomia lead ACCOUNT` starts a leader attached to the room, and `roomia statusline` shows running jobs in Claude Code's status line.
-- Visible limits. `roomia quota` shows one reading per account. `roomia cost` prints tokens per call, job or agent. For each account you set an `ask` level, where roomia asks you before spending more, and a `cap` it never crosses.
+- Visible limits. `roomia quota` shows one reading per account. `roomia cost` prints tokens per call, job or agent. `roomia limits` shows the per-account caps for delegated calls.
 - Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
 - Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile can mark settings the leader may change, and each change is logged.
 - A background worker that feeds approved backlog tasks to the local model while power and temperature allow.
@@ -152,7 +152,6 @@ A small suite compared agents on tasks with a hidden check. The results are narr
 ## Plans
 
 - The desktop app: the leader's terminal in the middle, the rooms on one side, the queue, quota and chairs a glance away. A prototype is in `spikes/gpui-term`.
-- Finish the per-account `ask` and `cap` limits.
 - Windows once Linux is solid.
 
 Platform-specific code lives behind `crates/roomia-core/src/platform/`.

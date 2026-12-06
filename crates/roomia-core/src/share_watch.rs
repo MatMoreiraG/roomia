@@ -258,8 +258,7 @@ mod tests {
         let since = now - TimeDelta::minutes(10);
         let reset = now + TimeDelta::hours(2);
         let fresh = now - TimeDelta::minutes(1);
-        let mut limits = cap(80);
-        limits.windows[0].1.ask = Some(50);
+        let limits = cap(80);
         assert!(reached(&quota(50.0, fresh, reset), &limits, since, now).is_ok());
         assert!(reached(&quota(79.0, fresh, reset), &limits, since, now).is_ok());
         let error = reached(&quota(80.0, fresh, reset), &limits, since, now).unwrap_err();

@@ -17,7 +17,6 @@ use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, FixedOffset, Local, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::{
     adapter::{Config, Effort, Usage},
@@ -1682,26 +1681,13 @@ impl Jobs {
         let _lock = self.lock()?;
         self.check_unread(submission.max_unread)?;
         let (id, log) = self.reserve_id(job_seed())?;
-        // The runner verifies its live Roomia parent before reading this digest.
-        // Keep the submitter alive until the runner has authenticated it.
-        let prepare_confirmation = || -> Result<_> {
-            if !config.confirm_quota {
-                return Ok((Stdio::null(), Stdio::null(), None));
-            }
-            let (reader, mut writer) = io::pipe()?;
-            writer.write_all(&quota_confirmation(room.path(), &id, task, &plan)?)?;
-            let (ack, signal) = io::pipe()?;
-            Ok((Stdio::from(reader), Stdio::from(signal), Some(ack)))
-        };
-        let (input, output, mut confirmation) =
-            prepare_confirmation().map_err(|error| self.discard_start(&id, error))?;
         let mut command = Command::new(runner);
         command
             .arg("--room")
             .arg(room.path())
             .args(["job-run", &id])
-            .stdin(input)
-            .stdout(output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(log);
         detach(&mut command)?;
         // The runner locks this file for its whole life, so any observer can tell a live runner
@@ -1718,11 +1704,8 @@ impl Jobs {
         job.plan_id = submission.plan_id;
         job.paths = submission.paths;
         job.decision = submission.decision;
-        let ready = confirmation
-            .as_mut()
-            .map_or(Ok(()), wait_quota_confirmation);
-        if let Err(error) = ready
-            .and_then(|()| self.save(&job))
+        if let Err(error) = self
+            .save(&job)
             .and_then(|()| self.schedule(capacity, &settings))
         {
             // The child cannot enter its adapter while this room's jobs lock is held.
@@ -1740,13 +1723,8 @@ impl Jobs {
         )
     }
 
-    pub fn run(
-        &self,
-        id: &str,
-        execute: impl FnOnce(&str, Value, bool) -> Result<Value>,
-    ) -> Result<()> {
+    pub fn run(&self, id: &str, execute: impl FnOnce(&str, Value) -> Result<Value>) -> Result<()> {
         install_cancel_handler()?;
-        let proof = runner_quota_confirmation();
         let _runner = self.hold_runner_lock(id)?;
         let (task, plan) = {
             let _lock = self.lock()?;
@@ -1765,24 +1743,12 @@ impl Jobs {
             }
             (job.task, job.plan.context("missing job plan")?)
         };
-        let confirmed = match proof {
-            Some(proof) => {
-                proof
-                    == quota_confirmation(
-                        self.0.parent().context("missing room")?,
-                        id,
-                        &task,
-                        &plan,
-                    )?
-            }
-            None => false,
-        };
         let log = OpenOptions::new()
             .append(true)
             .open(self.path(id, "log")?)?;
         let run = with_output(id, log, true, || {
             self.await_chair(id)?;
-            execute(&task, plan, confirmed)
+            execute(&task, plan)
         });
         self.finish(id, run.as_ref().map(Value::clone))
     }
@@ -3807,76 +3773,6 @@ pub(crate) fn same_process(pid: u32, birth: Option<u64>) -> bool {
     }
 }
 
-fn quota_confirmation(room: &Path, id: &str, task: &str, plan: &Value) -> Result<[u8; 32]> {
-    Ok(Sha256::digest(serde_json::to_vec(&(
-        room.as_os_str().as_bytes(),
-        id,
-        task,
-        plan,
-    ))?)
-    .into())
-}
-
-#[cfg(target_os = "linux")]
-fn runner_quota_confirmation() -> Option<[u8; 32]> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-    if !fs::metadata("/proc/self/fd/0").ok()?.file_type().is_fifo()
-        || !fs::metadata("/proc/self/fd/1").ok()?.file_type().is_fifo()
-    {
-        return None;
-    }
-    let parent = u32::try_from(nix::unistd::getppid().as_raw()).ok()?;
-    if parent <= 1 {
-        return None;
-    }
-    let launcher = fs::metadata(format!("/proc/{parent}/exe")).ok()?;
-    let runner = fs::metadata("/proc/self/exe").ok()?;
-    if (launcher.dev(), launcher.ino()) != (runner.dev(), runner.ino()) {
-        return None;
-    }
-    crate::platform::linux::verify_user_terminal(parent).ok()?;
-    let mut proof = [0; 32];
-    io::stdin().read_exact(&mut proof).ok()?;
-    let mut ack = io::stdout().lock();
-    ack.write_all(&[1]).ok()?;
-    ack.flush().ok()?;
-    Some(proof)
-}
-
-#[cfg(target_os = "linux")]
-fn wait_quota_confirmation(reader: &mut io::PipeReader) -> Result<()> {
-    use nix::libc;
-    use std::os::fd::AsRawFd;
-
-    let mut poll = libc::pollfd {
-        fd: reader.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // The runner acknowledges before it acquires the job lock held by its parent.
-    ensure!(
-        unsafe { libc::poll(&mut poll, 1, 5_000) } > 0,
-        "job runner could not verify quota confirmation"
-    );
-    let mut ack = [0];
-    reader
-        .read_exact(&mut ack)
-        .context("job runner could not verify quota confirmation")?;
-    ensure!(ack == [1], "job runner rejected quota confirmation");
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn wait_quota_confirmation(_: &mut io::PipeReader) -> Result<()> {
-    bail!("background quota confirmation requires Linux")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn runner_quota_confirmation() -> Option<[u8; 32]> {
-    None
-}
-
 #[cfg(target_os = "linux")]
 fn detach(command: &mut Command) -> Result<()> {
     use std::os::unix::process::CommandExt;
@@ -4886,7 +4782,7 @@ mod tests {
         jobs.save(&job)?;
         assert_eq!(registry::seated_elsewhere(temp.path(), "codex"), 1);
 
-        jobs.run(id, |_, _, _| panic!("cancelled job started its adapter"))?;
+        jobs.run(id, |_, _| panic!("cancelled job started its adapter"))?;
 
         let job = jobs.read(id)?;
         assert!(!job.stopping);
