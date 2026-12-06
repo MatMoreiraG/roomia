@@ -280,6 +280,8 @@ fn quota_refusal(stdout: &[u8], stderr: &[u8]) -> bool {
         "rate limit",
         "resource_exhausted",
         "too many requests",
+        "usage quota has been exhausted",
+        "-32011",
     ]
     .iter()
     .any(|phrase| text.contains(phrase))
@@ -596,6 +598,16 @@ mod tests {
         assert!(quota_refusal(b"", b"HTTP 429 resource_exhausted"));
         assert!(!quota_refusal(b"all good", b""));
         assert!(!quota_refusal(b"", b"Error: not logged in"));
+    }
+
+    #[test]
+    fn quota_refusal_matches_json_rpc_code_and_usage_quota_text() {
+        let stdout = br#"{"jsonrpc":"2.0","error":{"code":-32011,"message":"Your weekly usage quota has been exhausted"}}"#;
+        assert!(quota_refusal(stdout, b""));
+        assert!(quota_refusal(
+            b"",
+            b"{\"error\":{\"code\":-32011,\"message\":\"Your weekly usage quota has been exhausted\"}}"
+        ));
     }
 
     #[test]
