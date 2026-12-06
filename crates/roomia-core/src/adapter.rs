@@ -1623,12 +1623,26 @@ pub(crate) fn add_draft_dir(cmd: &mut Command, room: &Room, role: Option<&Resolv
 }
 
 pub(crate) fn role_command(
+    cmd: Command,
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    role: &Resolved,
+    writable: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<Command> {
+    role_command_with(cmd, agent, config, room, role, writable, || Ok(Vec::new()))
+}
+
+/// `role_command` plus `additional_writable` directories that stay writable even when the call's
+/// account has its own `config_dir` (which replaces `writable` then).
+pub(crate) fn role_command_with(
     mut cmd: Command,
     agent: &str,
     config: &Config,
     room: &Room,
     role: &Resolved,
     writable: impl FnOnce() -> Result<Vec<PathBuf>>,
+    additional_writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
     let routing = room.path().join("routing.toml");
     let workspace = room.workspace().canonicalize()?;
@@ -1671,9 +1685,17 @@ pub(crate) fn role_command(
             mode,
             hide: &hide,
         },
-        || match &config.config_dir {
-            Some(dir) => Ok(vec![dir.clone()]),
-            None => writable(),
+        move || {
+            let mut dirs = match &config.config_dir {
+                Some(dir) => vec![dir.clone()],
+                None => writable()?,
+            };
+            for dir in additional_writable()? {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            Ok(dirs)
         },
     )
 }
