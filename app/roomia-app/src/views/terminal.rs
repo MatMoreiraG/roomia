@@ -697,7 +697,6 @@ impl RoomiaApp {
         if let Some(pane) = self
             .shell
             .selected()
-            .filter(|_| self.settings_view.is_none())
             .and_then(|room| self.leaders.get(room))
         {
             pane.view.read(cx).focus_handle(cx).focus(window, cx);

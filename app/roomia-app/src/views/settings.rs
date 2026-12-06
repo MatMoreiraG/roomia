@@ -1,29 +1,36 @@
-//! The Settings view, opened from the gear at the foot of the sidebar. It takes the centre of the
-//! window; one page per file. Every save goes through roomia-core, which checks the new content
-//! and refuses to overwrite an edit made on disk since the read (`roomia_core::settings`).
+//! The Settings window, opened from the gear at the foot of the sidebar. It is its own GPUI
+//! window with its own entity; the main window keeps showing the room. One page per file. Every
+//! save goes through roomia-core, which checks the new content and refuses to overwrite an edit
+//! made on disk since the read (`roomia_core::settings`). The window watches the same theme and
+//! settings files as the main window, so an edit on disk — here or by hand — reaches both.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui::{
-    AnyElement, BoxShadow, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Window, deferred, div,
-    prelude::*, px,
+    AnyElement, Bounds, BoxShadow, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, deferred,
+    div, prelude::*, px, size,
 };
-use roomia_core::settings::{SaveError, SettingsFile, TomlFile};
+use roomia_core::settings::{SaveError, Settings, SettingsFile, TomlFile};
 
 use super::{
-    RoomiaApp,
-    widgets::{Icon, button, hsla, toggle},
+    RoomiaApp, ThemeNote,
+    widgets::{Fonts, Icon, button, hsla, icon, toggle},
 };
 use crate::{
     state::{
-        dropdown::TopCard,
+        dropdown::{Dropdown, TopCard},
         line_input::{LineInput, Outcome},
+        settings::{SettingsSource, ms},
         settings_view::{
             self, APPEARANCE, Change, Page, Row, RowKind, SettingsView, Status, Value,
         },
     },
-    theme::{Loaded, Theme},
+    theme::{Loaded, Theme, ThemeSource},
 };
 
 /// What a background save gives back.
@@ -33,24 +40,277 @@ enum Saved {
 }
 
 impl RoomiaApp {
+    /// The gear in the sidebar: opens Settings in its own window, or focuses that window when
+    /// it is already open. A closed window's handle fails to update, so a stale one is replaced.
     pub(super) fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        if self.settings_view.take().is_none() {
-            self.settings_view = Some(SettingsView::new());
-        } else {
-            self.focus_pending = true;
-        }
         self.dropdown.close();
+        if let Some(handle) = self.settings_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        self.settings_window = None;
+        let start = SettingsWindowStart {
+            theme: self.theme.clone(),
+            theme_note: self.theme_note.clone(),
+            fonts: self.fonts.clone(),
+            settings: self.settings.clone(),
+            settings_file: self.settings_file.clone(),
+            settings_problem: self.settings_problem.clone(),
+            theme_source: ThemeSource::new(self.theme_path.clone()),
+            settings_source: SettingsSource::new(self.settings_path.clone()),
+        };
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(760.), px(620.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(520.), px(440.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Settings")),
+                    ..Default::default()
+                }),
+                app_id: Some("roomia".into()),
+                ..Default::default()
+            },
+            move |_, cx| cx.new(|cx| SettingsWindow::new(start, cx)),
+        );
+        match opened {
+            Ok(window) => self.settings_window = Some(window),
+            Err(error) => eprintln!("could not open the settings window: {error:#}"),
+        }
+    }
+}
+
+/// What the Settings window starts with: the main window's current theme and settings state,
+/// cloned, plus fresh watchers on the same files.
+pub struct SettingsWindowStart {
+    pub theme: Arc<Theme>,
+    pub theme_note: ThemeNote,
+    pub fonts: Fonts,
+    pub settings: Arc<Settings>,
+    pub settings_file: Option<SettingsFile>,
+    pub settings_problem: Option<String>,
+    pub theme_source: ThemeSource,
+    pub settings_source: SettingsSource,
+}
+
+/// The Settings window's root view: the page state plus the file state it edits.
+pub struct SettingsWindow {
+    view: SettingsView,
+    theme: Arc<Theme>,
+    theme_note: ThemeNote,
+    /// The settings in use: the last good read of settings.json, else the defaults.
+    settings: Arc<Settings>,
+    /// The file as last read, for the saves; `None` when it is unreadable.
+    settings_file: Option<SettingsFile>,
+    /// Why settings.json is not applied (bad JSON or value); the last good settings stay.
+    settings_problem: Option<String>,
+    settings_path: Option<PathBuf>,
+    /// The theme file as text, for the Appearance page's saves; `None` when it is not TOML.
+    appearance_file: Option<TomlFile>,
+    /// The theme file the window reads and watches, whether or not it exists.
+    theme_path: Option<PathBuf>,
+    fonts: Fonts,
+    applied_appearance: Option<WindowBackgroundAppearance>,
+    dropdown: Dropdown,
+    /// Takes the keys while a setting's choice list is open, so Escape closes it.
+    menu_focus: gpui::FocusHandle,
+    /// Takes the keys while a setting's text input is open.
+    settings_input_focus: gpui::FocusHandle,
+    home: Option<PathBuf>,
+    _tasks: Vec<Task<()>>,
+}
+
+impl SettingsWindow {
+    /// Starts from the main window's theme and settings, then watches the same files, so a save
+    /// here applies in the main window and a hand edit shows up here.
+    pub fn new(start: SettingsWindowStart, cx: &mut Context<Self>) -> Self {
+        let theme_path = start.theme_source.path().map(Path::to_owned);
+        let settings_path = start.settings_source.path().map(Path::to_owned);
+        let appearance_file = theme_path
+            .as_deref()
+            .and_then(|path| TomlFile::load(path).ok());
+        let tasks = vec![Self::watch_files(start.theme_source, start.settings_source, cx)];
+        Self {
+            view: SettingsView::new(),
+            theme: start.theme,
+            theme_note: start.theme_note,
+            settings: start.settings,
+            settings_file: start.settings_file,
+            settings_problem: start.settings_problem,
+            settings_path,
+            appearance_file,
+            theme_path,
+            fonts: start.fonts,
+            applied_appearance: None,
+            dropdown: Dropdown::default(),
+            menu_focus: cx.focus_handle(),
+            settings_input_focus: cx.focus_handle(),
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            _tasks: tasks,
+        }
+    }
+
+    /// Checks the theme and settings files every `poll.files_ms` and applies a change, the
+    /// same files and the same guard the main window uses.
+    fn watch_files(
+        mut theme: ThemeSource,
+        mut settings: SettingsSource,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (back, loaded, read) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let loaded = theme.poll().map(|loaded| {
+                            let text = theme.path().and_then(|path| TomlFile::load(path).ok());
+                            (loaded, text)
+                        });
+                        let read = settings.poll();
+                        ((theme, settings), loaded, read)
+                    })
+                    .await;
+                (theme, settings) = back;
+                let alive = this.update(cx, |app, cx| {
+                    if let Some((loaded, text)) = loaded {
+                        app.appearance_file = text;
+                        app.apply_theme(loaded, cx);
+                        cx.notify();
+                    }
+                    if let Some(read) = read {
+                        app.apply_settings(read);
+                        cx.notify();
+                    }
+                    ms(app.settings.poll.files_ms)
+                });
+                let Ok(every) = alive else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    fn apply_theme(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+        let theme = match loaded {
+            Loaded::Default => {
+                self.theme_note = ThemeNote::Default;
+                Theme::default()
+            }
+            Loaded::File(theme) => {
+                self.theme_note = ThemeNote::File(self.theme_path.clone().unwrap_or_default());
+                *theme
+            }
+            Loaded::Error(error) => {
+                eprintln!("theme: {error}");
+                self.theme_note = ThemeNote::Error(error);
+                return;
+            }
+        };
+        if theme.fonts != self.theme.fonts {
+            self.fonts = Fonts::resolve(&theme, cx);
+        }
+        self.theme = Arc::new(theme);
+    }
+
+    /// A new read of settings.json. A bad file keeps the settings in use and shows why.
+    fn apply_settings(&mut self, read: Result<SettingsFile, String>) {
+        let file = match read {
+            Ok(file) => file,
+            Err(problem) => {
+                if self.settings_problem.as_ref() != Some(&problem) {
+                    eprintln!("settings: {problem}");
+                }
+                self.settings_problem = Some(problem);
+                self.settings_file = None;
+                return;
+            }
+        };
+        self.settings_problem = None;
+        let new = file.settings().clone();
+        self.settings_file = Some(file);
+        if new != *self.settings {
+            self.settings = Arc::new(new);
+        }
+    }
+
+    fn toggle_dropdown(
+        &mut self,
+        which: TopCard,
+        has_items: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dropdown.toggle(which, has_items);
+        if self.dropdown.open().is_some() {
+            // Escape reaches the dropdown, not the row under it.
+            self.menu_focus.focus(window, cx);
+        }
         cx.notify();
     }
 
-    pub(super) fn settings_page_view(
+    fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+        if self.dropdown.close() {
+            cx.notify();
+        }
+    }
+
+    /// While a dropdown is open: an invisible layer over the window that closes it on a click
+    /// outside the list or on Escape. The list itself is drawn above it.
+    fn menu_backdrop(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.dropdown.open()?;
+        Some(
+            div()
+                .id("top-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .track_focus(&self.menu_focus)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        this.close_dropdown(cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_dropdown(cx)),
+                )
+                .occlude()
+                .into_any_element(),
+        )
+    }
+
+    fn icon_button(
         &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(view) = &self.settings_view else {
-            return div().into_any_element();
-        };
+        id: &'static str,
+        glyph: Icon,
+        _cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = &self.theme;
+        div()
+            .id(id)
+            .size(px(theme.sizes.button))
+            .rounded(px(theme.radii.button))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.bg(hsla(theme.colors.hover)))
+            .child(icon(glyph, theme.sizes.icon, theme.colors.faint))
+    }
+
+    fn short(&self, path: &Path) -> String {
+        crate::state::room::short_path(path, self.home.as_deref())
+    }
+
+    /// The window's content: the page tabs and a close button over the open page.
+    fn page_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -64,14 +324,8 @@ impl RoomiaApp {
             .bg(hsla(theme.backdrop(c.bar)))
             .border_b_1()
             .border_color(hsla(c.line))
-            .when(!self.sidebar_open, |el| {
-                el.child(
-                    self.icon_button("open-sidebar-settings", Icon::Side, cx)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                )
-            })
             .children(Page::ALL.into_iter().map(|page| {
-                let active = page == view.page;
+                let active = page == self.view.page;
                 div()
                     .id(SharedString::from(format!(
                         "settings-page-{}",
@@ -91,9 +345,7 @@ impl RoomiaApp {
                     })
                     .child(page.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(view) = &mut this.settings_view {
-                            view.show(page);
-                        }
+                        this.view.show(page);
                         this.dropdown.close();
                         cx.notify();
                     }))
@@ -101,11 +353,11 @@ impl RoomiaApp {
             .child(div().flex_1())
             .child(
                 self.icon_button("close-settings", Icon::Close, cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_settings(cx))),
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
             );
-        let body = match view.page {
-            Page::General => self.file_page(Page::General, window, cx),
-            Page::Appearance => self.file_page(Page::Appearance, window, cx),
+        let body = match self.view.page {
+            Page::General => self.file_page(Page::General, cx),
+            Page::Appearance => self.file_page(Page::Appearance, cx),
             Page::Room => later(
                 &theme,
                 "The room's settings, compared with its profile, come with the profile redesign \
@@ -128,7 +380,7 @@ impl RoomiaApp {
     }
 
     /// A page for one file: its header, then a row per setting.
-    fn file_page(&self, page: Page, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn file_page(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -182,8 +434,7 @@ impl RoomiaApp {
             Some(path) => self.short(path).into(),
             None => "no config folder (HOME or XDG_CONFIG_HOME is not set)".into(),
         };
-        let view = self.settings_view.as_ref();
-        let (status, color): (Option<String>, _) = match view.and_then(|view| view.status.clone()) {
+        let (status, color): (Option<String>, _) = match self.view.status.clone() {
             Some(Status::Saved(label)) => (Some(format!("Saved: {label}.")), c.good),
             Some(Status::Reloaded) => (Some("Read again from disk.".into()), c.faint),
             Some(Status::Problem(problem)) => (Some(problem), c.bad),
@@ -193,10 +444,7 @@ impl RoomiaApp {
             ),
             None => (self.file_problem(page), c.bad),
         };
-        let conflict = matches!(
-            view.and_then(|view| view.status.as_ref()),
-            Some(Status::Conflict { .. })
-        );
+        let conflict = matches!(self.view.status, Some(Status::Conflict { .. }));
         let note = match page {
             Page::General => self
                 .settings_file
@@ -291,7 +539,7 @@ impl RoomiaApp {
                 .as_ref()
                 .map(|problem| format!("Not applied, the last good settings stay: {problem}")),
             Page::Appearance => match &self.theme_note {
-                super::ThemeNote::Error(problem) => {
+                ThemeNote::Error(problem) => {
                     Some(format!("Not applied, the last good theme stays: {problem}"))
                 }
                 _ => None,
@@ -462,9 +710,9 @@ impl RoomiaApp {
             }
             RowKind::Whole | RowKind::Decimal | RowKind::Text | RowKind::List => {
                 let editing = self
-                    .settings_view
+                    .view
+                    .editing
                     .as_ref()
-                    .and_then(|view| view.editing.as_ref())
                     .filter(|(editing, _)| *editing == key)
                     .map(|(_, input)| input.split());
                 let unit = row.unit;
@@ -518,13 +766,13 @@ impl RoomiaApp {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            if let Some(view) = &mut this.settings_view
-                                && view
-                                    .editing
-                                    .as_ref()
-                                    .is_none_or(|(editing, _)| *editing != key)
+                            if this
+                                .view
+                                .editing
+                                .as_ref()
+                                .is_none_or(|(editing, _)| *editing != key)
                             {
-                                view.editing = Some((key, LineInput::new(&shown)));
+                                this.view.editing = Some((key, LineInput::new(&shown)));
                             }
                             this.settings_input_focus.focus(window, cx);
                             cx.notify();
@@ -603,10 +851,7 @@ impl RoomiaApp {
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = &mut self.settings_view else {
-            return;
-        };
-        let Some((key, input)) = &mut view.editing else {
+        let Some((key, input)) = &mut self.view.editing else {
             return;
         };
         if *key != row.key {
@@ -615,16 +860,14 @@ impl RoomiaApp {
         let key = *key;
         match input.key(&event.keystroke.key, event.keystroke.key_char.as_deref()) {
             Outcome::Edited => {}
-            Outcome::Cancel => view.editing = None,
+            Outcome::Cancel => self.view.editing = None,
             Outcome::Submit => {
                 let text = input.text();
-                view.editing = None;
+                self.view.editing = None;
                 match Value::parse(row.kind, &text) {
                     Ok(value) => self.save_setting(page, key, Change::Set(value), false, cx),
                     Err(problem) => {
-                        if let Some(view) = &mut self.settings_view {
-                            view.status = Some(Status::Problem(format!("{key}: {problem}")));
-                        }
+                        self.view.status = Some(Status::Problem(format!("{key}: {problem}")));
                     }
                 }
             }
@@ -643,10 +886,7 @@ impl RoomiaApp {
         keep_mine: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(view) = &mut self.settings_view else {
-            return;
-        };
-        if view.busy {
+        if self.view.busy {
             return;
         }
         let label = settings_view::find_row(page, key).map_or(key, |row| row.label);
@@ -656,7 +896,7 @@ impl RoomiaApp {
                     (Some(file), _) if !keep_mine => Ok(file.clone()),
                     (_, Some(path)) => Err(path.clone()),
                     _ => {
-                        view.status = Some(Status::Problem(
+                        self.view.status = Some(Status::Problem(
                             "No config folder to save settings in.".into(),
                         ));
                         cx.notify();
@@ -681,7 +921,7 @@ impl RoomiaApp {
             }
             Page::Appearance => {
                 let Some(path) = self.theme_path.clone() else {
-                    view.status = Some(Status::Problem(
+                    self.view.status = Some(Status::Problem(
                         "No config folder to save the theme in.".into(),
                     ));
                     cx.notify();
@@ -707,35 +947,33 @@ impl RoomiaApp {
             }
             Page::Room | Page::Misc => return,
         };
-        view.busy = true;
+        self.view.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let saved = task.await;
             let _ = this.update(cx, |app, cx| {
                 let result = match saved {
                     Saved::General(Ok(file)) => {
-                        app.apply_settings(Ok(file), cx);
+                        app.apply_settings(Ok(file));
                         Ok(())
                     }
                     Saved::Appearance(Ok(file)) => {
                         // The watcher would pick it up too; apply now so the change shows at once.
                         if let Ok(theme) = Theme::parse(file.text()) {
                             let path = app.theme_path.clone();
-                            app.apply_theme(Loaded::File(Box::new(theme)), path, cx);
+                            app.apply_theme(Loaded::File(Box::new(theme)), cx);
                         }
                         app.appearance_file = Some(file);
                         Ok(())
                     }
                     Saved::General(Err(error)) | Saved::Appearance(Err(error)) => Err(error),
                 };
-                if let Some(view) = &mut app.settings_view {
-                    view.busy = false;
-                    view.status = Some(match result {
-                        Ok(()) => Status::Saved(label),
-                        Err(SaveError::ChangedOnDisk) => Status::Conflict { page, key, change },
-                        Err(error) => Status::Problem(format!("{label}: {error}")),
-                    });
-                }
+                app.view.busy = false;
+                app.view.status = Some(match result {
+                    Ok(()) => Status::Saved(label),
+                    Err(SaveError::ChangedOnDisk) => Status::Conflict { page, key, change },
+                    Err(error) => Status::Problem(format!("{label}: {error}")),
+                });
                 cx.notify();
             });
         })
@@ -744,11 +982,7 @@ impl RoomiaApp {
 
     /// "Keep mine" after a conflict: read the file again and save the waiting change on top.
     fn keep_mine(&mut self, cx: &mut Context<Self>) {
-        let Some(Status::Conflict { page, key, change }) = self
-            .settings_view
-            .as_ref()
-            .and_then(|view| view.status.clone())
-        else {
+        let Some(Status::Conflict { page, key, change }) = self.view.status.clone() else {
             return;
         };
         self.save_setting(page, key, change, true, cx);
@@ -784,20 +1018,43 @@ impl RoomiaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match read {
-                    Reread::General(settings) => app.apply_settings(settings, cx),
+                    Reread::General(settings) => app.apply_settings(settings),
                     Reread::Appearance(file, loaded) => {
                         app.appearance_file = file;
-                        let path = app.theme_path.clone();
-                        app.apply_theme(loaded, path, cx);
+                        app.apply_theme(loaded, cx);
                     }
                 }
-                if let Some(view) = &mut app.settings_view {
-                    view.status = Some(Status::Reloaded);
-                }
+                app.view.status = Some(Status::Reloaded);
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let appearance = if self.theme.transparency.enabled {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
+        if self.applied_appearance != Some(appearance) {
+            window.set_background_appearance(appearance);
+            self.applied_appearance = Some(appearance);
+        }
+        let theme = self.theme.clone();
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.backdrop(theme.colors.base)))
+            .font(self.fonts.ui.clone())
+            .text_size(px(theme.sizes.text))
+            .text_color(hsla(theme.colors.text))
+            .child(self.page_view(cx))
+            .children(self.menu_backdrop(cx))
     }
 }
 

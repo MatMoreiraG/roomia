@@ -156,8 +156,11 @@ fn main() -> ExitCode {
     };
 
     gpui_platform::application().run(move |cx| {
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        // The app ends with its main window; the Settings window may still be open then.
+        let main_window = std::rc::Rc::new(std::cell::Cell::new(None));
+        let closed_main = main_window.clone();
+        cx.on_window_closed(move |cx, id| {
+            if closed_main.get() == Some(id) || cx.windows().is_empty() {
                 cx.quit();
             }
         })
@@ -189,10 +192,13 @@ fn main() -> ExitCode {
                 app
             },
         );
-        if let Err(error) = window {
-            eprintln!("could not open the window: {error:#}");
-            cx.quit();
-            return;
+        match window {
+            Ok(handle) => main_window.set(Some(handle.window_id())),
+            Err(error) => {
+                eprintln!("could not open the window: {error:#}");
+                cx.quit();
+                return;
+            }
         }
         cx.activate(true);
     });

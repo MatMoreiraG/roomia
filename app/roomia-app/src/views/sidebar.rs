@@ -164,7 +164,6 @@ impl RoomiaApp {
         .m(px(s.pad_small))
         .cursor_pointer()
         .on_click(cx.listener(|this, _, _, cx| {
-            this.settings_view = None;
             this.tab = super::Tab::Memory;
             this.read_memory(cx);
             cx.notify();
@@ -227,12 +226,16 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar foot: the gear that opens the Settings view.
+    /// The sidebar foot: the gear that opens the Settings window.
     fn settings_entry(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let s = &theme.sizes;
         let c = &theme.colors;
-        let open = self.settings_view.is_some();
+        // A closed window's handle fails to update; the gear then opens a fresh one.
+        let open = match self.settings_window {
+            Some(window) => window.update(cx, |_, _, _| ()).is_ok(),
+            None => false,
+        };
         div()
             .id("open-settings")
             .flex_none()
