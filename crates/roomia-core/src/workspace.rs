@@ -608,7 +608,7 @@ impl Worktree {
                 OsStr::new("HEAD"),
                 OsStr::new("--"),
             ];
-            args.extend(rejected.iter().map(PathBuf::as_os_str));
+            args.extend(rejected.iter().map(|path| path.as_os_str()));
             worktree_git(&self.path, args)?;
         }
         // Save the index separately so a partially staged file keeps both versions.
@@ -624,7 +624,7 @@ impl Worktree {
                 OsStr::new("add"),
                 OsStr::new("--"),
             ];
-            args.extend(take.iter().map(PathBuf::as_os_str));
+            args.extend(take.iter().map(|path| path.as_os_str()));
             worktree_git(&self.path, args)?;
         }
         self.set_kept(keep);
@@ -890,7 +890,7 @@ impl Worktree {
                 OsStr::new("-d"),
                 OsStr::new("--"),
             ];
-            args.extend(leftovers.iter().map(PathBuf::as_os_str));
+            args.extend(leftovers.iter().map(|path| path.as_os_str()));
             worktree_git(&self.path, args)?;
         }
         Ok(true)
@@ -3472,10 +3472,7 @@ mod tests {
         assert!(warning.contains("staged-out"), "{warning}");
         assert_eq!(fs::read_to_string(job.path.join("stray.toml"))?, "[x]\n");
         assert_eq!(fs::read_to_string(job.path.join("staged-out"))?, "staged\n");
-        assert_eq!(
-            fs::read_to_string(job.path.join("other/skip"))?,
-            "skip\n"
-        );
+        assert_eq!(fs::read_to_string(job.path.join("other/skip"))?, "skip\n");
         Ok(())
     }
 
@@ -3501,10 +3498,7 @@ mod tests {
         kept.sort();
         assert_eq!(
             kept,
-            [
-                PathBuf::from("exact.txt.bak"),
-                PathBuf::from("outside.txt"),
-            ]
+            [PathBuf::from("exact.txt.bak"), PathBuf::from("outside.txt"),]
         );
         Ok(())
     }
