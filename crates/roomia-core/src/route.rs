@@ -824,6 +824,9 @@ fn edit_routing(
     let lock = fs::File::open(room.path())?;
     lock.lock()?;
     let _lock = crate::state::UnlockOnDrop(lock);
+    // The profile writers (leader changes, the Settings window, reset) hold this lock while
+    // they edit room.toml and routing.toml; take it too so no update is lost.
+    let _room_files = crate::profile::leader::lock_log(room.path())?;
     let mut document = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
     let changed = edit(&mut document)?;
     if changed {
@@ -1680,7 +1683,11 @@ model = 'example/claude' # Model override
 
         fs::remove_file(dir.path().join("routing.toml"))?;
         Room::open(dir.path())?.ensure_routing_config()?;
-        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
+        // A recreated routing.toml keeps OpenCode on its free model, the one change from the defaults.
+        let mut expected = Settings::default().0;
+        expected.get_mut("opencode").unwrap().model =
+            Some(crate::adapters::opencode::DEFAULT_FREE_MODEL.to_owned());
+        assert_eq!(Settings::load(dir.path())?.0, expected);
         Ok(())
     }
 
