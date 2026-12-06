@@ -1,17 +1,18 @@
 # roomia's standard profile: the room a new user gets without choosing anything.
 #
-# A profile holds every room setting except quota and the leader. To make your own, run
+# A profile holds every room setting. To make your own, run
 # `roomia profile show standard > ~/.config/roomia/profiles/NAME.toml`, edit it, and create a
 # room with `roomia init NAME`.
 #
-# - Top-level tables take the room.toml keys: [room], [workspace], [calls], [mcp], [merge],
-#   [leader], [accounts], [lessons], [statusline], [on_finish], [posture], [sandbox],
-#   [protect] and [roles.NAME]. room.toml in a new room lists every key with its default.
+# - Top-level tables take the room.toml keys: [room], [workspace] (with path = "." relative to
+#   the folder holding .roomia), [calls], [mcp], [merge], [tests], [check], [leader], [accounts],
+#   [limits.AGENT] (active only in trusted rooms), [lessons], [statusline], [on_finish],
+#   [posture], [sandbox], [protect] and [roles.NAME]. room.toml in a new room lists every key
+#   with its default.
 # - [routing.AGENT] tables take the routing.toml keys of that agent (model, effort, weight,
 #   tiers, routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
-# - Not allowed: [tests] (the test commands belong to the project, set them in the room), [limits] and an agent's `limits` (quota lives in the user-wide budgets file and
-#   `roomia limits`), [posture] leader, [workspace] path, and an agent's `config_dir` (accounts
-#   come from `roomia account`).
+# - Not allowed: `profile` / `[profile]` (belongs in room.toml), an agent's `config_dir`
+#   (accounts come from `roomia account`), and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
 
 description = "roomia's defaults: every installed agent, four chairs, a checkout per writing job"
 
@@ -22,8 +23,8 @@ description = "roomia's defaults: every installed agent, four chairs, a checkout
 
 # The settings the room's leader may change ('leader may change'); every other one is fixed.
 # Each must have a value in the profile. Leader changes are logged in the room's
-# profile-changes.jsonl. Quota, trust, commit or push permission, [tests] and the workspace path
-# are never offered.
+# profile-changes.jsonl. Quota, trust, commit or push permission, [tests], workspace.path and
+# posture.leader are never offered to the leader even when set in a profile.
 # leader_may_change = ["room.chairs"]
 
 [routing.opencode]

@@ -24,7 +24,7 @@ pub(crate) const ROOM_DEFAULTS: &str = r#"# Workspace and call defaults
 # [room]
 # chairs = 4
 # [workspace]
-# path = "/absolute/project"  # defaults to room directory
+# path = "."  # relative to the folder holding .roomia, or an absolute path
 # default_junior = "exclusive"
 # default_senior = "shared"
 # worktrees = true  # each writing job gets its own Git checkout; false shares this one under locks
