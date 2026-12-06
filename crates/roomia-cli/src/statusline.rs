@@ -576,11 +576,11 @@ mod tests {
     fn shows_other_rooms_tagged_with_their_folder_name() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
-        let sala = dir.path().join("sala/.roomia");
-        let chat = dir.path().join("claude-chat/.roomia");
-        write_jobs(&sala, now, &[("mine1", 1, "codex", "done", 300, Some(200))])?;
+        let alpha = dir.path().join("alpha/.roomia");
+        let beta = dir.path().join("beta/.roomia");
+        write_jobs(&alpha, now, &[("mine1", 1, "codex", "done", 300, Some(200))])?;
         write_jobs(
-            &chat,
+            &beta,
             now,
             &[
                 ("run01", 1, "claude", "running", 90, None),
@@ -590,28 +590,28 @@ mod tests {
             ],
         )?;
         // The icon of a named instance comes from the other room's routing.
-        fs::write(chat.join("routing.toml"), "[helper]\nadapter = 'codex'")?;
-        write_jobs(&chat, now, &[("help1", 5, "helper", "running", 5, None)])?;
+        fs::write(beta.join("routing.toml"), "[helper]\nadapter = 'codex'")?;
+        write_jobs(&beta, now, &[("help1", 5, "helper", "running", 5, None)])?;
         let config = Config {
             text_icons: true,
             ..Config::default()
         };
         let rooms = vec![
-            own_room(&sala),
-            Room::other(chat.clone(), now, config.clone(), None),
+            own_room(&alpha),
+            Room::other(beta.clone(), now, config.clone(), None),
         ];
         let line = render(rooms, &Settings::default(), None, now, config.clone(), true);
         assert_eq!(
             line,
-            "cx2 claude-chat#5 5s · cl claude-chat#2 30s · cl claude-chat#1 1m30s · \
-             cx claude-chat#3X 4m40s (2m00s) · +1"
+            "cx2 beta#5 5s · cl beta#2 30s · cl beta#1 1m30s · \
+             cx beta#3X 4m40s (2m00s) · +1"
         );
         let rooms = vec![
-            own_room(&sala),
-            Room::other(chat, now, config.clone(), None),
+            own_room(&alpha),
+            Room::other(beta, now, config.clone(), None),
         ];
         let ansi = render(rooms, &Settings::default(), None, now, config, false);
-        assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mclaude-chat#1\x1b[0m"));
+        assert!(ansi.contains("\x1b[38;5;75mcl\x1b[0m \x1b[38;5;243mbeta#1\x1b[0m"));
         assert!(!ansi.contains("stale") && !ansi.contains("#4"));
         assert_eq!(
             room_name(Path::new("/w/a-very-long-project/.roomia")),
