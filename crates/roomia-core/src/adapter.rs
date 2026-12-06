@@ -1109,6 +1109,7 @@ fn run_call(
     if result.as_ref().is_err_and(|error| {
         error.is::<crate::adapters::opencode::FreeLimit>()
             || error.is::<crate::adapters::devin::QuotaRefused>()
+            || error.is::<crate::adapters::claude::QuotaRefused>()
     }) {
         jobs.record_limit_hit(&job)?;
     }
@@ -1254,7 +1255,9 @@ fn run_call(
     if let Some(id) = session_id {
         if cancelled.is_err()
             || result.as_ref().is_err_and(|err| {
-                err.is::<CallTimeout>() || err.is::<crate::share_watch::ShareReached>()
+                err.is::<CallTimeout>()
+                    || err.is::<crate::share_watch::ShareReached>()
+                    || err.is::<crate::adapters::claude::QuotaRefused>()
             })
         {
             mark_interrupted(room, &marker, id, true)?;
@@ -1331,7 +1334,8 @@ fn run_call(
     if let Err(error) = &result {
         let refused = error.is::<crate::adapters::local::LocalPowerUnavailable>()
             || error.is::<crate::adapters::agy::QuotaRefused>()
-            || error.is::<crate::adapters::devin::QuotaRefused>();
+            || error.is::<crate::adapters::devin::QuotaRefused>()
+            || error.is::<crate::adapters::claude::QuotaRefused>();
         jobs::update_cli(|cli| {
             let can_retry =
                 if let Some(limit) = error.downcast_ref::<crate::adapters::opencode::FreeLimit>() {
@@ -1540,7 +1544,9 @@ fn fix_round(
     )?;
     if cancelled.is_err()
         || result.as_ref().is_err_and(|error| {
-            error.is::<CallTimeout>() || error.is::<crate::share_watch::ShareReached>()
+            error.is::<CallTimeout>()
+                || error.is::<crate::share_watch::ShareReached>()
+                || error.is::<crate::adapters::claude::QuotaRefused>()
         })
     {
         mark_interrupted(call.room, call.marker, &id, true)?;

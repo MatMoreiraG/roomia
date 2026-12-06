@@ -3,7 +3,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -129,10 +129,10 @@ impl Adapter for Claude {
                 });
                 session.measured = requests.measurement();
                 let output = output?;
-                output.ensure_success("Claude")?;
-                parse(&output.stdout)
+                finish_output(&output, requests.rejected_five_hour)
             },
         )
+        .map_err(crate::adapters::opencode::limit_first)
     }
 
     fn interactive_cmd(&self, room: &Room) -> Option<Command> {
@@ -190,16 +190,25 @@ pub fn refresh_quota(config: &Config) -> Result<()> {
 fn refresh_in(config: &Config, cwd: &Path) -> Result<()> {
     let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
     let mut seen = false;
+    let mut rejected_five_hour = None;
     let mut error = None;
     let output = spawn(refresh_cmd(config, cwd), Duration::from_secs(60), |line| {
         if let Ok(event) = serde_json::from_slice(line) {
             seen |= claude_info(&event).is_some();
+            if let Some(state) = five_hour_limit_state(&event) {
+                rejected_five_hour = state;
+            }
             if error.is_none() {
                 error = cache_rate_event(&cache, &event).err();
             }
         }
         Ok(())
     })?;
+    if !output.status.success()
+        && let Some(resets_at) = rejected_five_hour
+    {
+        return Err(QuotaRefused::five_hour(resets_at).into());
+    }
     output.ensure_success("Claude")?;
     if let Some(error) = error {
         return Err(error);
@@ -350,16 +359,99 @@ fn denied_verification(result: &Value) -> Vec<&'static str> {
         .collect()
 }
 
+#[derive(Debug)]
+pub struct QuotaRefused {
+    resets_at: DateTime<Utc>,
+    notes: Vec<String>,
+}
+
+impl QuotaRefused {
+    fn five_hour(resets_at: DateTime<Utc>) -> Self {
+        Self {
+            resets_at,
+            notes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_notes(&self, mut notes: Vec<String>) -> Self {
+        notes.extend(self.notes.iter().cloned());
+        Self {
+            resets_at: self.resets_at,
+            notes,
+        }
+    }
+}
+
+impl std::fmt::Display for QuotaRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Claude account limit reached, resets at {}",
+            self.resets_at.with_timezone(&Local).format("%H:%M")
+        )?;
+        for note in &self.notes {
+            write!(f, "\n{note}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for QuotaRefused {}
+
+fn five_hour_limit_state(event: &Value) -> Option<Option<DateTime<Utc>>> {
+    let info = claude_info(event)?;
+    let window = &info["unifiedWindows"]["five_hour"];
+    let is_five_hour = info["rateLimitType"] == "five_hour";
+    if !window.is_object() && !is_five_hour {
+        return None;
+    }
+    let status = window["status"]
+        .as_str()
+        .or_else(|| is_five_hour.then(|| info["status"].as_str()).flatten())?;
+    if status != "rejected" {
+        return Some(None);
+    }
+    let utilization = window["utilization"]
+        .as_f64()
+        .or_else(|| is_five_hour.then(|| info["utilization"].as_f64()).flatten())?;
+    if utilization < 1.0 {
+        return None;
+    }
+    let resets_at = crate::quota::timestamp(&window["resetsAt"]).or_else(|| {
+        is_five_hour
+            .then(|| crate::quota::timestamp(&info["resetsAt"]))
+            .flatten()
+    })?;
+    Some(Some(resets_at))
+}
+
+fn finish_output(
+    output: &adapter::Output,
+    rejected_five_hour: Option<DateTime<Utc>>,
+) -> Result<Turn> {
+    if !output.status.success()
+        && let Some(resets_at) = rejected_five_hour
+    {
+        return Err(QuotaRefused::five_hour(resets_at).into());
+    }
+    output.ensure_success("Claude")?;
+    parse(&output.stdout)
+}
+
 #[derive(Default)]
 struct Requests {
     messages: HashSet<String>,
     metrics: CallMetrics,
     assistant: Usage,
     result: Option<Usage>,
+    rejected_five_hour: Option<DateTime<Utc>>,
 }
 
 impl Requests {
     fn observe(&mut self, event: &Value) {
+        if let Some(state) = five_hour_limit_state(event) {
+            self.rejected_five_hour = state;
+        }
         if event["type"] == "result" {
             let usage = &event["usage"];
             if usage.is_object() {
@@ -704,6 +796,164 @@ mod tests {
         );
         let quota = read_claude_cached(&cache, room.path(), Utc::now());
         assert_eq!(quota.windows[0].used, Reading::Exact(42.0));
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_five_hour_rate_limit_reports_account_limit_and_marks_partial_work() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let resets_at = 1_796_529_000_i64;
+        let expected_reset = DateTime::<Utc>::from_timestamp(resets_at, 0)
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%H:%M")
+            .to_string();
+        let expected_msg = format!("account limit reached, resets at {expected_reset}");
+
+        let nonzero = |stdout: &[u8]| adapter::Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+        };
+
+        for sample in [
+            json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "rateLimitType": "five_hour",
+                    "utilization": 1.0,
+                    "resetsAt": resets_at,
+                }
+            }),
+            json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "resetsAt": resets_at,
+                    "rateLimitType": "five_hour",
+                    "overageStatus": "rejected",
+                    "unifiedWindows": {
+                        "five_hour": {
+                            "utilization": 1.02,
+                            "resetsAt": resets_at,
+                            "status": "rejected",
+                        },
+                        "seven_day": {
+                            "utilization": 0.25,
+                            "resetsAt": 1_797_062_400_i64,
+                            "status": "allowed",
+                        }
+                    }
+                }
+            }),
+        ] {
+            let line = format!("{sample}\n");
+            let mut requests = Requests::default();
+            for event in json_lines(line.as_bytes()) {
+                requests.observe(&event);
+            }
+            let error =
+                finish_output(&nonzero(line.as_bytes()), requests.rejected_five_hour).unwrap_err();
+            assert!(error.is::<QuotaRefused>(), "{error:#}");
+            assert!(
+                error.to_string().contains(&expected_msg),
+                "unexpected message: {error:#}"
+            );
+        }
+
+        // Allowed events (even with overageStatus "rejected") or utilization < 1 keep normal exit reporting.
+        for non_limit in [
+            json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "allowed",
+                    "rateLimitType": "five_hour",
+                    "overageStatus": "rejected",
+                    "unifiedWindows": {
+                        "five_hour": {"utilization": 0.42, "resetsAt": resets_at, "status": "allowed"}
+                    }
+                }
+            }),
+            json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "rejected",
+                    "rateLimitType": "five_hour",
+                    "utilization": 0.95,
+                    "resetsAt": resets_at,
+                }
+            }),
+        ] {
+            let line = format!("{non_limit}\n");
+            let mut requests = Requests::default();
+            for event in json_lines(line.as_bytes()) {
+                requests.observe(&event);
+            }
+            let error = finish_output(
+                &nonzero(b"plain stderr failure\n"),
+                requests.rejected_five_hour,
+            )
+            .unwrap_err();
+            assert!(!error.is::<QuotaRefused>(), "{error:#}");
+        }
+
+        // Retained worktree + job recording marks the job limit_hit and partial_work with the limit message first.
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let jobs = crate::jobs::Jobs::new(&room);
+        let retained = "Job worktree retained at '/var/tmp/wt/checkout' on 'roomia/job/work'.";
+        let err = jobs
+            .run_sync(
+                "claude",
+                &Config::default(),
+                "implement feature",
+                |id| {
+                    jobs.record_call(
+                        id,
+                        Some("session-1"),
+                        Some("src/lib.rs".into()),
+                        Some(retained.into()),
+                        None,
+                    )?;
+                    let raw: anyhow::Error = QuotaRefused::five_hour(
+                        DateTime::<Utc>::from_timestamp(resets_at, 0).unwrap(),
+                    )
+                    .into();
+                    Err::<Turn, _>(crate::adapters::opencode::limit_first(
+                        raw.context(
+                            "The job changed or created these files before it failed: src/lib.rs",
+                        )
+                        .context(retained),
+                    ))
+                },
+                |_| json!({}),
+            )
+            .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.lines().next().unwrap().contains(&expected_msg),
+            "{rendered}"
+        );
+        let status = jobs.status(None)?["jobs"][0].clone();
+        let id = status["id"].as_str().unwrap();
+        assert_eq!(status["status"], "limit_hit");
+        assert_eq!(status["limit_hit"], true);
+        assert_eq!(status["partial_work"], true);
+        assert_eq!(status["workspace_warning"], retained);
+        assert_eq!(status["changes"], "src/lib.rs");
+
+        let failure = jobs.result_with_note(id, None)?;
+        assert_eq!(failure["status"], "limit_hit");
+        assert_eq!(failure["limit_hit"], true);
+        assert_eq!(failure["partial_work"], true);
+        assert_eq!(failure["workspace_warning"], retained);
+        assert_eq!(failure["changes"], "src/lib.rs");
+        assert!(
+            failure["error"].as_str().unwrap().contains(&expected_msg),
+            "{failure}"
+        );
         Ok(())
     }
 }

@@ -162,6 +162,8 @@ pub(crate) struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_warning: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial_work: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     limit_hit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     violation: Option<String>,
@@ -276,6 +278,7 @@ impl Job {
             session_at: None,
             changes: None,
             workspace_warning: None,
+            partial_work: false,
             limit_hit: false,
             violation: None,
             error: None,
@@ -1651,6 +1654,7 @@ impl Jobs {
             session_at: None,
             changes: None,
             workspace_warning: None,
+            partial_work: false,
             limit_hit: false,
             violation: None,
             error: None,
@@ -1998,6 +2002,7 @@ impl Jobs {
                     && !error.is::<crate::adapter::CheckBlocked>()
                     && !error.is::<crate::adapters::opencode::FreeLimit>()
                     && !error.is::<crate::adapters::devin::QuotaRefused>()
+                    && !error.is::<crate::adapters::claude::QuotaRefused>()
                     && !error.is::<crate::quota::LimitReached>()
             })
             .and_then(|error| Some((self.late_output(&job)?, *error)));
@@ -2030,6 +2035,7 @@ impl Jobs {
                     error
                         if error.is::<crate::adapters::opencode::FreeLimit>()
                             || error.is::<crate::adapters::devin::QuotaRefused>()
+                            || error.is::<crate::adapters::claude::QuotaRefused>()
                             || error.is::<crate::quota::LimitReached>() =>
                     {
                         Status::LimitHit
@@ -2037,6 +2043,8 @@ impl Jobs {
                     _ => Status::Failed,
                 };
                 job.limit_hit |= job.status == Status::LimitHit;
+                job.partial_work = job.violation.is_none()
+                    && (job.changes.is_some() || has_retained_worktree(&job));
                 job.error = Some(match error.downcast_ref::<crate::adapter::CheckBlocked>() {
                     Some(blocked) => format!(
                         "{blocked}\nThe job checkout is kept: fix it there and run `roomia merge \
@@ -3070,14 +3078,24 @@ impl Jobs {
             _ if report_failure => {
                 let partial = self.path(id, "md")?;
                 let log = self.path(id, "log")?;
-                Ok(json!({
+                let mut result = json!({
                     "agent": job.agent,
                     "status": job.status,
                     "error": job.error.as_deref().unwrap_or("failed"),
                     "changes": job.changes,
                     "partial_reply": partial.is_file().then_some(partial),
                     "log": log.is_file().then_some(log),
-                }))
+                });
+                if let Some(warning) = &job.workspace_warning {
+                    result["workspace_warning"] = warning.clone().into();
+                }
+                if job.limit_hit {
+                    result["limit_hit"] = true.into();
+                }
+                if job.partial_work {
+                    result["partial_work"] = true.into();
+                }
+                Ok(result)
             }
             _ => Err(anyhow::anyhow!(
                 "{}: {}{}",
@@ -3354,7 +3372,7 @@ impl Jobs {
             let reply = path_to_reply.is_file().then_some(path_to_reply);
             progress(&path, reply.as_deref(), progress_chars)?
         };
-        Ok(json!({
+        let mut view = json!({
             "id": job.id, "chair": job.chair, "label": job.label(), "agent": job.agent, "account": job.account, "model": job.model, "effort": job.effort, "task": job.task,
             "started": started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
@@ -3369,7 +3387,11 @@ impl Jobs {
             "outside_plan_reason": job.outside_plan_reason,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
-        }))
+        });
+        if job.partial_work {
+            view["partial_work"] = true.into();
+        }
+        Ok(view)
     }
 }
 
@@ -3449,6 +3471,12 @@ fn finish_merge_timing_at(job: &mut Job, now: DateTime<Utc>) {
     }
 }
 
+fn has_retained_worktree(job: &Job) -> bool {
+    job.workspace_warning
+        .as_deref()
+        .is_some_and(|warning| warning.starts_with("Job worktree retained at "))
+}
+
 fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
     if error.is::<crate::adapter::CallTimeout>() {
         Some("Agent stopped at the timeout.")
@@ -3457,6 +3485,7 @@ fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
         || error.is::<opencode::FreeLimit>()
         || error.is::<devin::QuotaRefused>()
         || error.is::<agy::QuotaRefused>()
+        || error.is::<claude::QuotaRefused>()
     {
         Some("Agent stopped for quota.")
     } else {
