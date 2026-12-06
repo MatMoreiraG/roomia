@@ -578,7 +578,11 @@ mod tests {
         let now = DateTime::from_timestamp_secs(1_800_000_000).unwrap();
         let alpha = dir.path().join("alpha/.roomia");
         let beta = dir.path().join("beta/.roomia");
-        write_jobs(&alpha, now, &[("mine1", 1, "codex", "done", 300, Some(200))])?;
+        write_jobs(
+            &alpha,
+            now,
+            &[("mine1", 1, "codex", "done", 300, Some(200))],
+        )?;
         write_jobs(
             &beta,
             now,
