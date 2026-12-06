@@ -237,7 +237,7 @@ fn wrap_test(mounts: &Command, cmd: Command) -> Command {
     wrap(wrapper, cmd)
 }
 
-fn sandbox_command(
+pub(crate) fn sandbox_command(
     room: &Path,
     workspace: &Path,
     policy: SandboxPolicy<'_>,

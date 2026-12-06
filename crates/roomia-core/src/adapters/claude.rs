@@ -1,5 +1,10 @@
 use std::{
-    collections::HashSet, env, fs, io::ErrorKind, path::Path, process::Command, time::Duration,
+    collections::HashSet,
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
 };
 
 use anyhow::{Result, ensure};
@@ -95,6 +100,41 @@ impl Claude {
     }
 }
 
+/// Writable state for a sandboxed Claude call: its login and the cache folder where Claude Code
+/// creates the temporary directory its shell commands use (#81).
+fn state_dirs(home: &Path) -> Result<Vec<PathBuf>> {
+    state_dirs_with(home, env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+}
+
+fn state_dirs_with(home: &Path, xdg_cache: Option<PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut dirs = crate::platform::native_state("claude", home)?;
+    dirs.push(cache_tmp_dir_with(home, xdg_cache)?);
+    Ok(dirs)
+}
+
+fn cache_tmp_dir(home: &Path) -> Result<PathBuf> {
+    cache_tmp_dir_with(home, env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+}
+
+/// `<cache>/claude-tmp`, created when missing. Claude Code makes its per-checkout temporary
+/// directory below this before running a shell command, even in a read-only root.
+fn cache_tmp_dir_with(home: &Path, xdg_cache: Option<PathBuf>) -> Result<PathBuf> {
+    let cache = xdg_cache
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".cache"));
+    let dir = cache.join("claude-tmp");
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => ensure!(
+            metadata.is_dir(),
+            "Claude cache path must be a directory: {}",
+            dir.display()
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => fs::create_dir_all(&dir)?,
+        Err(error) => return Err(error.into()),
+    }
+    Ok(dir.canonicalize()?)
+}
+
 impl Adapter for Claude {
     fn name(&self) -> &str {
         "claude"
@@ -109,9 +149,15 @@ impl Adapter for Claude {
             |room, config, role, session, prompt| {
                 let cache = claude_cache_dir(&config.home, config.config_dir.as_deref());
                 let cmd = Self(config.clone()).headless_cmd(room, session, prompt, Some(role));
-                let cmd = adapter::role_command(cmd, self.name(), config, room, role, || {
-                    crate::platform::native_state(self.name(), &config.home)
-                })?;
+                let cmd = adapter::role_command_with(
+                    cmd,
+                    self.name(),
+                    config,
+                    room,
+                    role,
+                    || state_dirs(&config.home),
+                    || Ok(vec![cache_tmp_dir(&config.home)?]),
+                )?;
                 let mut requests = Requests::default();
                 let output = spawn(cmd, config.process_limits().for_cli(), |line| {
                     let Ok(event) = serde_json::from_slice(line) else {
@@ -526,6 +572,78 @@ mod tests {
         quota::{Reading, read_claude_cached},
         roles::{Assignment, Policy},
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claude_sandbox_binds_its_cache_temp_dir_writable_and_other_agents_do_not() -> Result<()> {
+        use crate::{
+            platform::{HomeMounts, SandboxHome, SandboxPolicy},
+            roles::{Assignment, Policy},
+        };
+        use std::ffi::OsStr;
+
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().join("home");
+        fs::create_dir(&home)?;
+        let room = Room::init(fixture.path().join("project"))?;
+        let workspace = room.workspace().canonicalize()?;
+        let routing = room.path().join("routing.toml");
+        let role = Policy::load(&room)?.resolve(
+            &room,
+            "claude",
+            "claude",
+            &Assignment::default(),
+            Some("senior"),
+            |_| Ok(None),
+        )?;
+        let mounts = |dirs: &[PathBuf]| {
+            crate::platform::linux::sandbox_command(
+                room.path(),
+                &workspace,
+                SandboxPolicy {
+                    routing: &routing,
+                    role: Some(&role),
+                    hooks: None,
+                    native: true,
+                },
+                HomeMounts {
+                    home: &home,
+                    mode: SandboxHome::HideSecrets,
+                    hide: &[],
+                },
+                dirs,
+            )
+        };
+
+        let claude = state_dirs_with(&home, None)?;
+        let tmp = cache_tmp_dir_with(&home, None)?;
+        assert!(claude.contains(&tmp));
+        let wrapper = mounts(&claude)?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert!(
+            args.windows(3)
+                .any(|mount| mount == [OsStr::new("--bind"), tmp.as_os_str(), tmp.as_os_str()]),
+            "{args:?}"
+        );
+
+        let other = crate::platform::native_state("codex", &home)?;
+        let wrapper = mounts(&other)?;
+        let args: Vec<_> = wrapper.get_args().collect();
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_str().is_some_and(|arg| arg.contains("claude-tmp"))),
+            "{args:?}"
+        );
+
+        // XDG_CACHE_HOME, when absolute, chooses the folder instead of ~/.cache.
+        let xdg = fixture.path().join("xdg-cache");
+        assert_eq!(
+            cache_tmp_dir_with(&home, Some(xdg.clone()))?,
+            xdg.join("claude-tmp").canonicalize()?
+        );
+        Ok(())
+    }
 
     #[test]
     fn restricted_roles_do_not_expose_bash() -> Result<()> {

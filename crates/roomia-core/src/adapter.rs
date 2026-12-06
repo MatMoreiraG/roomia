@@ -1642,12 +1642,26 @@ pub(crate) fn add_draft_dir(cmd: &mut Command, room: &Room, role: Option<&Resolv
 }
 
 pub(crate) fn role_command(
+    cmd: Command,
+    agent: &str,
+    config: &Config,
+    room: &Room,
+    role: &Resolved,
+    writable: impl FnOnce() -> Result<Vec<PathBuf>>,
+) -> Result<Command> {
+    role_command_with(cmd, agent, config, room, role, writable, || Ok(Vec::new()))
+}
+
+/// `role_command` plus `additional_writable` directories that stay writable even when the call's
+/// account has its own `config_dir` (which replaces `writable` then).
+pub(crate) fn role_command_with(
     mut cmd: Command,
     agent: &str,
     config: &Config,
     room: &Room,
     role: &Resolved,
     writable: impl FnOnce() -> Result<Vec<PathBuf>>,
+    additional_writable: impl FnOnce() -> Result<Vec<PathBuf>>,
 ) -> Result<Command> {
     let routing = room.path().join("routing.toml");
     let workspace = room.workspace().canonicalize()?;
@@ -1690,9 +1704,17 @@ pub(crate) fn role_command(
             mode,
             hide: &hide,
         },
-        || match &config.config_dir {
-            Some(dir) => Ok(vec![dir.clone()]),
-            None => writable(),
+        move || {
+            let mut dirs = match &config.config_dir {
+                Some(dir) => vec![dir.clone()],
+                None => writable()?,
+            };
+            for dir in additional_writable()? {
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+            Ok(dirs)
         },
     )
 }
@@ -2301,8 +2323,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn idle_limit_counts_partial_stdout_and_stderr_but_hard_limit_still_applies() -> Result<()> {
-        let idle = Duration::from_millis(300);
-        let hard = Duration::from_millis(650);
+        // The margins are wide enough that a loaded machine cannot stretch a `sleep` plus a
+        // process spawn past the idle limit, nor the five short sleeps past the hard limit.
+        let idle = Duration::from_millis(500);
+        let hard = Duration::from_millis(1500);
         let limits = ProcessLimits {
             idle: Some(idle),
             ..hard.into()
@@ -2345,14 +2369,16 @@ mod tests {
     #[test]
     fn file_changes_in_watched_directories_reset_the_idle_timer() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let idle = Duration::from_millis(400);
+        let idle = Duration::from_secs(1);
         let limits = ProcessLimits {
             idle: Some(idle),
             ..Duration::from_secs(10).into()
         };
-        // Silent on stdout and stderr, but writes a file every 100 ms for about 1.2 s.
+        // Silent on stdout and stderr, but writes a file every 100 ms for about 2.5 s. The idle
+        // limit leaves almost a second of slack per write, so a busy machine cannot stall the
+        // child or the poll loop long enough to trip it.
         let script = format!(
-            "for n in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $n > {}/out; /bin/sleep 0.1; done",
+            "for n in $(seq 1 25); do echo $n > {}/out; /bin/sleep 0.1; done",
             dir.path().display()
         );
         let run = || {

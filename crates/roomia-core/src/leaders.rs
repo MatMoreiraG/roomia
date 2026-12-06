@@ -1004,7 +1004,8 @@ mod tests {
         assert_eq!(liveness(&rec), Liveness::Gone);
         // It is still running: it was not signalled. It exits on its own.
         assert_eq!(&process::carrying(&run), processes);
-        assert!(wait_until(Duration::from_secs(5), || process::carrying(
+        // The helper sleeps 4 s; give the loaded-machine margin room to see it exit.
+        assert!(wait_until(Duration::from_secs(15), || process::carrying(
             &run
         )
         .is_empty()));
@@ -1030,7 +1031,7 @@ mod tests {
                 clipboard.id(),
                 birth(clipboard.id()),
                 &run,
-                Duration::from_secs(2)
+                Duration::from_secs(5)
             ));
             clipboard
         });
@@ -1073,11 +1074,11 @@ mod tests {
             rec.pid,
             rec.birth,
             &run,
-            Duration::from_secs(2)
+            Duration::from_secs(5)
         ));
         use std::io::Write;
         leader.stdin.take().unwrap().write_all(b"exec\n").unwrap();
-        assert!(wait_until(Duration::from_secs(2), || liveness(&rec) == Liveness::Gone));
+        assert!(wait_until(Duration::from_secs(5), || liveness(&rec) == Liveness::Gone));
         let result = end(&rec, Grace::default());
         let running = leader.try_wait().unwrap().is_none();
         if running {
@@ -1133,7 +1134,7 @@ mod tests {
         let busy_run = new_run_id();
         let mut busy = sleeper(&busy_run, "while :; do :; done");
         let rec = record(dir.path(), busy.id(), &busy_run);
-        let seen = activity(&rec, Duration::from_millis(500));
+        let seen = activity(&rec, Duration::from_secs(1));
         busy.kill().unwrap();
         busy.wait().unwrap();
         assert!(matches!(seen, Activity::Busy(_)), "{seen:?}");
