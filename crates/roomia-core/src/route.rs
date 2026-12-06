@@ -307,6 +307,12 @@ impl Settings {
         self.0.keys().map(String::as_str)
     }
 
+    /// The routing defaults or configured values used to rank an agent.
+    pub fn ranking(&self, agent: &str) -> Option<(&[Tier], bool, i64)> {
+        let entry = self.0.get(agent)?;
+        Some((&entry.tiers, entry.enabled, entry.weight))
+    }
+
     /// Kinds of work the agent was picked for (`routes` in routing.toml); empty means none.
     pub fn routes(&self, agent: &str) -> &[String] {
         self.0.get(agent).map_or(&[], |entry| &entry.routes)

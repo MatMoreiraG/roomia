@@ -12,10 +12,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Bounds, BoxShadow, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, deferred, div,
-    prelude::*, px, size,
+    AnyElement, Bounds, BoxShadow, ClipboardItem, Context, ElementId, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    SharedString, Styled, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, deferred, div, prelude::*, px, size,
 };
 use roomia_core::{
     profile::{
@@ -31,12 +31,13 @@ use super::{
 };
 use crate::{
     state::{
-        dropdown::{Dropdown, TopCard},
+        dropdown::{Dropdown, SettingCard, TopCard},
         line_input::{LineInput, Outcome},
         settings::{SettingsSource, ms},
         settings_view::{
-            self, APPEARANCE, Change, PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind,
-            SAVE_AS, SettingsView, Status, Value, marker, room_folder, room_row, room_value,
+            self, APPEARANCE, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
+            PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS, SettingsView, Status,
+            Value, marker, room_folder, room_row, room_value,
         },
     },
     theme::{Loaded, Theme, ThemeSource},
@@ -47,6 +48,28 @@ use crate::{
 enum Saved {
     General(Result<SettingsFile, SaveError>),
     Appearance(Result<TomlFile, SaveError>),
+}
+
+#[derive(Clone)]
+enum ControlKey {
+    Fixed(Page, &'static str),
+    Misc(String, usize),
+}
+
+impl ControlKey {
+    fn key(&self) -> &str {
+        match self {
+            Self::Fixed(_, key) => key,
+            Self::Misc(key, _) => key,
+        }
+    }
+
+    fn card(&self) -> TopCard {
+        TopCard::Setting(match self {
+            Self::Fixed(_, key) => SettingCard::Fixed(key),
+            Self::Misc(_, index) => SettingCard::Row(*index),
+        })
+    }
 }
 
 impl RoomiaApp {
@@ -138,6 +161,10 @@ pub struct SettingsWindow {
     room: Option<PathBuf>,
     /// The Room page as last read, or why the room cannot be read; `None` before the first read.
     room_page: Option<Result<RoomPage, String>>,
+    misc_tab: MiscTab,
+    misc_read: Option<Arc<MiscRead>>,
+    misc_read_id: u64,
+    misc_error: Option<(String, String)>,
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     dropdown: Dropdown,
@@ -161,6 +188,7 @@ impl SettingsWindow {
         let tasks = vec![
             Self::watch_files(start.theme_source, start.settings_source, cx),
             Self::watch_room(cx),
+            Self::watch_misc(cx),
         ];
         Self {
             view: SettingsView::new(),
@@ -174,6 +202,10 @@ impl SettingsWindow {
             theme_path,
             room: start.room,
             room_page: None,
+            misc_tab: MiscTab::default(),
+            misc_read: None,
+            misc_read_id: 0,
+            misc_error: None,
             fonts: start.fonts,
             applied_appearance: None,
             dropdown: Dropdown::default(),
@@ -255,6 +287,94 @@ impl SettingsWindow {
         })
     }
 
+    fn watch_misc(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((target, every)) = this.update(cx, |app, _| {
+                    let target = app
+                        .can_read_misc()
+                        .then(|| app.misc_read.clone().map(|read| (app.misc_source(), read)))
+                        .flatten();
+                    (target, ms(app.settings.poll.files_ms))
+                }) else {
+                    break;
+                };
+                if let Some((source, current)) = target {
+                    let wanted = source.clone();
+                    let before = current.clone();
+                    let read = cx
+                        .background_executor()
+                        .spawn(async move {
+                            current.changed(source.tab).then(|| Arc::new(source.read()))
+                        })
+                        .await;
+                    if let Some(read) = read {
+                        let _ = this.update(cx, |app, cx| {
+                            let same_read = app
+                                .misc_read
+                                .as_ref()
+                                .is_some_and(|now| Arc::ptr_eq(now, &before));
+                            if same_read && app.can_read_misc() && app.misc_source() == wanted {
+                                if read.data.is_err() {
+                                    app.view.status = None;
+                                }
+                                app.misc_read = Some(read);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    fn misc_source(&self) -> MiscSource {
+        let room = match self.misc_tab {
+            MiscTab::Budgets | MiscTab::Routing => self.room.clone(),
+            MiscTab::Accounts | MiscTab::Trust => None,
+        };
+        MiscSource {
+            tab: self.misc_tab,
+            room,
+        }
+    }
+
+    fn can_read_misc(&self) -> bool {
+        self.view.page == Page::Misc
+            && !self.view.busy
+            && self.view.editing.is_none()
+            && self.dropdown.open().is_none()
+            && !matches!(self.view.status, Some(Status::MiscConflict(_)))
+    }
+
+    fn read_misc(&mut self, reloaded: bool, cx: &mut Context<Self>) {
+        self.misc_read_id += 1;
+        self.misc_read = None;
+        self.misc_error = None;
+        self.view.editing = None;
+        self.view.status = None;
+        self.dropdown.close();
+        let source = self.misc_source();
+        let read_id = self.misc_read_id;
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move { Arc::new(source.read()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.view.page == Page::Misc && app.misc_read_id == read_id {
+                    if reloaded && read.data.is_ok() {
+                        app.view.status = Some(Status::Reloaded);
+                    }
+                    app.misc_read = Some(read);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// What the room watcher checks now, and when to check again: the selected room and its
     /// files as the page read them, while the Room page is shown and nothing is saving.
     fn room_to_watch(&self) -> (Option<(PathBuf, Option<Seen>)>, std::time::Duration) {
@@ -292,6 +412,7 @@ impl SettingsWindow {
         if self.room == room {
             return;
         }
+        let misc = self.misc_source();
         self.room = room;
         self.room_page = None;
         if self.view.page == Page::Room {
@@ -299,6 +420,9 @@ impl SettingsWindow {
             self.view.status = None;
             self.view.switch_to = None;
             self.read_room_page(false, cx);
+        }
+        if self.view.page == Page::Misc && misc != self.misc_source() {
+            self.read_misc(false, cx);
         }
         cx.notify();
     }
@@ -322,7 +446,7 @@ impl SettingsWindow {
                     return;
                 }
                 app.room_page = Some(read);
-                if reloaded {
+                if reloaded && app.view.page == Page::Room {
                     app.view.status = Some(Status::Reloaded);
                 }
                 cx.notify();
@@ -359,13 +483,17 @@ impl SettingsWindow {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.view.busy = false;
-                app.view.status = Some(match ran {
-                    Ok(()) => Status::Done(action.label()),
-                    Err(error) if custom::changed_on_disk(&error) => Status::RoomConflict(action),
-                    Err(error) => Status::Problem(format!("Not saved: {error:#}")),
-                });
                 if app.room == selected {
                     app.room_page = Some(read);
+                    if app.view.page == Page::Room {
+                        app.view.status = Some(match ran {
+                            Ok(()) => Status::Done(action.label()),
+                            Err(error) if custom::changed_on_disk(&error) => {
+                                Status::RoomConflict(action)
+                            }
+                            Err(error) => Status::Problem(format!("Not saved: {error:#}")),
+                        });
+                    }
                 }
                 cx.notify();
             });
@@ -521,10 +649,13 @@ impl SettingsWindow {
                     })
                     .child(page.label())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        let old = this.view.page;
                         this.view.show(page);
                         this.dropdown.close();
                         if page == Page::Room {
                             this.read_room_page(false, cx);
+                        } else if page == Page::Misc && old != page {
+                            this.read_misc(false, cx);
                         }
                         cx.notify();
                     }))
@@ -538,11 +669,7 @@ impl SettingsWindow {
             Page::General => self.file_page(Page::General, cx),
             Page::Appearance => self.file_page(Page::Appearance, cx),
             Page::Room => self.room_page_view(cx),
-            Page::Misc => later(
-                &theme,
-                "Budgets, routing, accounts and trust come in plan slice 7. Until then use \
-                 `roomia limits`, routing.toml, `roomia account` and `roomia trust`.",
-            ),
+            Page::Misc => self.misc_page(cx),
         };
         div()
             .flex_1()
@@ -552,6 +679,254 @@ impl SettingsWindow {
             .child(bar)
             .child(body)
             .into_any_element()
+    }
+
+    fn misc_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let strip = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .px(px(s.pad_small))
+            .h(px(s.bar_height))
+            .bg(hsla(theme.backdrop(c.bar)))
+            .border_b_1()
+            .border_color(hsla(c.line_soft))
+            .children(MiscTab::ALL.into_iter().map(|tab| {
+                let active = self.misc_tab == tab;
+                div()
+                    .id(SharedString::from(format!("misc-tab-{}", tab.label())))
+                    .h(px(s.row_height))
+                    .px(px(s.pad_small + s.tiny))
+                    .rounded(px(theme.radii.row))
+                    .flex()
+                    .items_center()
+                    .text_size(px(s.text_label))
+                    .cursor_pointer()
+                    .text_color(hsla(if active { c.text } else { c.faint }))
+                    .when(active, |el| el.bg(hsla(c.raised)))
+                    .when(!active, |el| {
+                        el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                    })
+                    .child(tab.label())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.misc_tab != tab {
+                            this.misc_tab = tab;
+                            this.read_misc(false, cx);
+                            cx.notify();
+                        }
+                    }))
+            }));
+        let mut list = div()
+            .id(SharedString::from(format!(
+                "misc-rows-{}",
+                self.misc_tab.label()
+            )))
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(s.pad + s.small))
+            .py(px(s.pad_small));
+        let data = self.misc_read.as_ref().map(|read| &read.data);
+        match data {
+            Some(Ok(MiscData::Editable(page))) => {
+                let mut index = 0;
+                for group in &page.groups {
+                    list = list.child(
+                        div()
+                            .mt(px(s.pad_small))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(group.name.clone()),
+                    );
+                    if let Some(note) = &group.note {
+                        list = list.child(
+                            div()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.warn))
+                                .child(note.clone()),
+                        );
+                    }
+                    for row in &group.rows {
+                        list = list.child(self.misc_row(index, row, cx));
+                        index += 1;
+                    }
+                }
+            }
+            Some(Ok(MiscData::Entries(entries))) => {
+                if entries.is_empty() {
+                    list = list.child(if self.misc_tab == MiscTab::Accounts {
+                        "No registered accounts."
+                    } else {
+                        "No trusted workspaces."
+                    });
+                }
+                for (label, detail) in entries {
+                    list = list.child(
+                        div()
+                            .py(px(s.pad_small))
+                            .border_b_1()
+                            .border_color(hsla(c.line_soft))
+                            .child(label.clone())
+                            .when(!detail.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(s.text_small))
+                                        .text_color(hsla(c.muted))
+                                        .child(detail.clone()),
+                                )
+                            }),
+                    );
+                }
+            }
+            None => list = list.child("Reading…"),
+            Some(Err(_)) => {}
+        }
+        let command = match self.misc_tab {
+            MiscTab::Accounts => Some("roomia account"),
+            MiscTab::Trust => Some("roomia trust"),
+            _ => None,
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.backdrop(c.base)))
+            .child(strip)
+            .child(self.file_header(Page::Misc, cx))
+            .when_some(command, |el, command| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.pad_small))
+                        .px(px(s.pad + s.small))
+                        .pt(px(s.pad_small))
+                        .child(div().font(self.fonts.mono.clone()).child(command))
+                        .when(self.misc_tab == MiscTab::Accounts, |el| {
+                            el.child(
+                                button(theme, "copy-account-command", "Copy", false).on_click(
+                                    move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            command.to_owned(),
+                                        ))
+                                    },
+                                ),
+                            )
+                        }),
+                )
+            })
+            .child(list)
+            .into_any_element()
+    }
+
+    fn misc_row(&self, index: usize, row: &MiscRow, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        let marker = row.marker.map(|marker| {
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.warn))
+                .child(marker)
+        });
+        let mut text = self.row_text(
+            row.field.label.into(),
+            marker,
+            row.key.clone().into(),
+            row.field.restart,
+            row.field.help,
+        );
+        if let Some(note) = &row.note {
+            text = text.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(note.clone()),
+            );
+        }
+        if let Some((key, error)) = &self.misc_error
+            && key == &row.key
+        {
+            text = text.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.bad))
+                    .child(error.clone()),
+            );
+        }
+        let control = if row.editable {
+            self.control(
+                ControlKey::Misc(row.key.clone(), index),
+                row.field,
+                &row.value,
+                cx,
+            )
+        } else {
+            div()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.muted))
+                .font(self.fonts.mono.clone())
+                .child(row.value.clone())
+                .into_any_element()
+        };
+        self.row_frame(index, text, None::<AnyElement>, control)
+    }
+
+    fn run_misc_action(&mut self, action: MiscAction, keep_mine: bool, cx: &mut Context<Self>) {
+        if self.view.busy {
+            return;
+        }
+        let Some(current) = self.misc_read.clone() else {
+            return;
+        };
+        if !matches!(&current.data, Ok(MiscData::Editable(_))) {
+            return;
+        }
+        let source = self.misc_source();
+        let read_id = self.misc_read_id;
+        self.view.busy = true;
+        self.view.editing = None;
+        self.misc_error = None;
+        self.view.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let job = action.clone();
+            let wanted = source.clone();
+            let (result, read) = cx
+                .background_executor()
+                .spawn(async move {
+                    let Ok(MiscData::Editable(page)) = &current.data else {
+                        return (Ok(()), None);
+                    };
+                    let result = job.run(page, keep_mine);
+                    let read = result.is_ok().then(|| Arc::new(wanted.read()));
+                    (result, read)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.view.busy = false;
+                if app.view.page == Page::Misc && app.misc_read_id == read_id {
+                    match result {
+                        Ok(()) => {
+                            app.misc_read = read;
+                            if app.file_problem(Page::Misc).is_none() {
+                                app.view.status = Some(Status::Done(action.key));
+                            }
+                        }
+                        Err(error) if custom::changed_on_disk(&error) => {
+                            app.view.status = Some(Status::MiscConflict(action));
+                        }
+                        Err(error) => app.misc_error = Some((action.key, format!("{error:#}"))),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A page for one file: its header, then a row per setting.
@@ -597,7 +972,7 @@ impl SettingsWindow {
                 Some(Ok(room)) => Some(room.room.join("room.toml")),
                 _ => None,
             },
-            Page::Misc => None,
+            Page::Misc => self.misc_read.as_ref()?.path.clone(),
         }
     }
 
@@ -610,9 +985,11 @@ impl SettingsWindow {
         let path = self.page_path(page);
         let exists = path.as_deref().is_some_and(Path::is_file);
         let shown: SharedString = match (&path, &self.room) {
+            (Some(path), _) if page == Page::Misc => path.display().to_string().into(),
             (Some(path), _) => self.short(path).into(),
             (None, Some(room)) if page == Page::Room => self.short(room).into(),
             (None, None) if page == Page::Room => "no room selected in the main window".into(),
+            (None, _) if page == Page::Misc => SharedString::default(),
             (None, _) => "no config folder (HOME or XDG_CONFIG_HOME is not set)".into(),
         };
         let (status, color): (Option<String>, _) = match self.view.status.clone() {
@@ -628,11 +1005,15 @@ impl SettingsWindow {
                 Some("The room's files changed on disk since they were read.".into()),
                 c.warn,
             ),
+            Some(Status::MiscConflict(_)) => (
+                Some("The settings changed on disk since they were read.".into()),
+                c.warn,
+            ),
             None => (self.file_problem(page), c.bad),
         };
         let conflict = matches!(
             self.view.status,
-            Some(Status::Conflict { .. } | Status::RoomConflict(_))
+            Some(Status::Conflict { .. } | Status::RoomConflict(_) | Status::MiscConflict(_))
         );
         let note = match page {
             Page::General => self
@@ -643,7 +1024,15 @@ impl SettingsWindow {
             _ => None,
         }
         .or_else(|| {
-            let missing = !exists && page != Page::Room;
+            let missing = !exists
+                && match page {
+                    Page::Room => false,
+                    Page::Misc => {
+                        path.is_some()
+                            && matches!(self.misc_tab, MiscTab::Budgets | MiscTab::Routing)
+                    }
+                    _ => true,
+                };
             missing.then(|| "No file yet: the first save creates it.".to_owned())
         });
         let open_path = path.clone();
@@ -673,17 +1062,21 @@ impl SettingsWindow {
                             .text_color(hsla(c.muted))
                             .child(shown),
                     )
-                    .when(exists, |el| {
-                        el.child(
-                            button(&theme, "settings-open-file", "Open in editor", false).on_click(
-                                cx.listener(move |_, _, _, cx| {
-                                    if let Some(path) = &open_path {
-                                        cx.open_with_system(path);
-                                    }
-                                }),
-                            ),
-                        )
-                    })
+                    .when(
+                        exists
+                            && !(page == Page::Misc
+                                && matches!(self.misc_tab, MiscTab::Accounts | MiscTab::Trust)),
+                        |el| {
+                            el.child(
+                                button(&theme, "settings-open-file", "Open in editor", false)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if let Some(path) = &open_path {
+                                            cx.open_with_system(path);
+                                        }
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         button(&theme, "settings-reload", "Reload", false).on_click(
                             cx.listener(move |this, _, _, cx| this.reload_page(page, cx)),
@@ -740,7 +1133,7 @@ impl SettingsWindow {
                 Some(Err(problem)) => Some(problem.clone()),
                 _ => None,
             },
-            Page::Misc => None,
+            Page::Misc => self.misc_read.as_ref()?.data.as_ref().err().cloned(),
         }
     }
 
@@ -913,7 +1306,8 @@ impl SettingsWindow {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let open = self.dropdown.open() == Some(TopCard::Setting(PROFILE_MENU));
+        let card = TopCard::Setting(SettingCard::Fixed(PROFILE_MENU));
+        let open = self.dropdown.open() == Some(card);
         let current = match &page.profile {
             Some(name) => name.clone(),
             None => "no profile".to_owned(),
@@ -923,7 +1317,7 @@ impl SettingsWindow {
         let trigger = self
             .menu_trigger("room-profile", current.into(), placeholder, open)
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_dropdown(TopCard::Setting(PROFILE_MENU), has_profiles, window, cx)
+                this.toggle_dropdown(card, has_profiles, window, cx)
             }));
         let mut profile = div()
             .relative()
@@ -946,7 +1340,7 @@ impl SettingsWindow {
                 .into_any_element()
         } else {
             let start = cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                this.view.editing = Some((SAVE_AS, LineInput::new("")));
+                this.view.editing = Some((SAVE_AS.into(), LineInput::new("")));
                 this.settings_input_focus.focus(window, cx);
                 cx.notify();
             });
@@ -1164,21 +1558,32 @@ impl SettingsWindow {
     }
 
     fn row_control(&self, page: Page, row: Row, value: &str, cx: &mut Context<Self>) -> AnyElement {
+        self.control(ControlKey::Fixed(page, row.key), row, value, cx)
+    }
+
+    fn control(
+        &self,
+        target: ControlKey,
+        row: Row,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let key = row.key;
+        let key = target.key();
         match row.kind {
             RowKind::Toggle => {
                 let on = value == "true";
                 toggle(&theme, SharedString::from(format!("toggle-{key}")), on)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.save_setting(page, key, Change::Set(Value::Bool(!on)), false, cx)
+                        this.save_control(&target, Value::Bool(!on), cx)
                     }))
                     .into_any_element()
             }
             RowKind::Choice(words) => {
-                let open = self.dropdown.open() == Some(TopCard::Setting(key));
+                let card = target.card();
+                let open = self.dropdown.open() == Some(card);
                 // An unset icon style shows the icon job's default.
                 let (shown, placeholder) = if value.is_empty() {
                     ("default".to_owned(), true)
@@ -1189,12 +1594,12 @@ impl SettingsWindow {
                 let trigger = self
                     .menu_trigger(id, shown.into(), placeholder, open)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_dropdown(TopCard::Setting(key), true, window, cx)
+                        this.toggle_dropdown(card, true, window, cx)
                     }));
                 let mut control = div().relative().child(trigger);
                 if open {
                     control = control.child(
-                        deferred(self.choice_menu(page, key, words, value, cx)).with_priority(1),
+                        deferred(self.choice_menu(&target, words, value, cx)).with_priority(1),
                     );
                 }
                 control.into_any_element()
@@ -1204,10 +1609,11 @@ impl SettingsWindow {
                     .view
                     .editing
                     .as_ref()
-                    .filter(|(editing, _)| *editing == key)
+                    .filter(|(editing, _)| editing == key)
                     .map(|(_, input)| input.split());
                 let unit = row.unit;
                 let shown = value.to_owned();
+                let input_key = key.to_owned();
                 div()
                     .id(SharedString::from(format!("input-{key}")))
                     .h(px(s.button + s.small))
@@ -1261,16 +1667,17 @@ impl SettingsWindow {
                                 .view
                                 .editing
                                 .as_ref()
-                                .is_none_or(|(editing, _)| *editing != key)
+                                .is_none_or(|(editing, _)| *editing != input_key)
                             {
-                                this.view.editing = Some((key, LineInput::new(&shown)));
+                                this.view.editing =
+                                    Some((input_key.clone(), LineInput::new(&shown)));
                             }
                             this.settings_input_focus.focus(window, cx);
                             cx.notify();
                         }),
                     )
                     .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                        this.settings_input_key(page, row, event, cx)
+                        this.settings_input_key(&target, row, event, cx)
                     }))
                     .into_any_element()
             }
@@ -1346,8 +1753,7 @@ impl SettingsWindow {
 
     fn choice_menu(
         &self,
-        page: Page,
-        key: &'static str,
+        target: &ControlKey,
         words: &'static [&'static str],
         current: &str,
         cx: &mut Context<Self>,
@@ -1355,9 +1761,11 @@ impl SettingsWindow {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
+        let key = target.key();
         self.menu_card(SharedString::from(format!("choice-menu-{key}")))
             .children(words.iter().enumerate().map(|(index, word)| {
                 let chosen = *word == current;
+                let target = target.clone();
                 div()
                     .id(ElementId::NamedInteger(
                         SharedString::from(format!("choice-{key}")),
@@ -1374,7 +1782,7 @@ impl SettingsWindow {
                         this.close_dropdown(cx);
                         if !chosen {
                             let value = Value::Text((*word).to_owned());
-                            this.save_setting(page, key, Change::Set(value), false, cx);
+                            this.save_control(&target, value, cx);
                         }
                     }))
             }))
@@ -1383,7 +1791,7 @@ impl SettingsWindow {
 
     fn settings_input_key(
         &mut self,
-        page: Page,
+        target: &ControlKey,
         row: Row,
         event: &KeyDownEvent,
         cx: &mut Context<Self>,
@@ -1391,25 +1799,32 @@ impl SettingsWindow {
         let Some((key, input)) = &mut self.view.editing else {
             return;
         };
-        if *key != row.key {
+        if key.as_str() != target.key() {
             return;
         }
-        let key = *key;
         match input.key(&event.keystroke.key, event.keystroke.key_char.as_deref()) {
             Outcome::Edited => {}
             Outcome::Cancel => self.view.editing = None,
             Outcome::Submit => {
                 let text = input.text();
                 self.view.editing = None;
-                if key == SAVE_AS {
+                if target.key() == SAVE_AS {
                     let name = text.trim().to_owned();
                     if !name.is_empty() {
                         self.run_room_action(RoomAction::SaveAs(name), false, cx);
                     }
+                } else if let ControlKey::Misc(key, _) = target {
+                    match MiscAction::from_text(self.misc_tab, key, row, &text) {
+                        Ok(action) => self.run_misc_action(action, false, cx),
+                        Err(problem) => {
+                            self.misc_error = Some((key.clone(), format!("{problem:#}")))
+                        }
+                    }
                 } else {
                     match Value::parse(row.kind, &text) {
-                        Ok(value) => self.save_setting(page, key, Change::Set(value), false, cx),
+                        Ok(value) => self.save_control(target, value, cx),
                         Err(problem) => {
+                            let key = target.key();
                             self.view.status = Some(Status::Problem(format!("{key}: {problem}")));
                         }
                     }
@@ -1418,6 +1833,22 @@ impl SettingsWindow {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn save_control(&mut self, target: &ControlKey, value: Value, cx: &mut Context<Self>) {
+        match target {
+            ControlKey::Fixed(page, key) => {
+                self.save_setting(*page, key, Change::Set(value), false, cx);
+            }
+            ControlKey::Misc(key, _) => self.run_misc_action(
+                MiscAction {
+                    key: key.clone(),
+                    value: Some(value.to_toml_value()),
+                },
+                false,
+                cx,
+            ),
+        }
     }
 
     /// Saves one change off the UI thread. `keep_mine` reads the file again first, so the change
@@ -1520,11 +1951,13 @@ impl SettingsWindow {
                     Saved::General(Err(error)) | Saved::Appearance(Err(error)) => Err(error),
                 };
                 app.view.busy = false;
-                app.view.status = Some(match result {
-                    Ok(()) => Status::Saved(label),
-                    Err(SaveError::ChangedOnDisk) => Status::Conflict { page, key, change },
-                    Err(error) => Status::Problem(format!("{label}: {error}")),
-                });
+                if app.view.page == page {
+                    app.view.status = Some(match result {
+                        Ok(()) => Status::Saved(label),
+                        Err(SaveError::ChangedOnDisk) => Status::Conflict { page, key, change },
+                        Err(error) => Status::Problem(format!("{label}: {error}")),
+                    });
+                }
                 cx.notify();
             });
         })
@@ -1538,12 +1971,20 @@ impl SettingsWindow {
                 self.save_setting(page, key, change, true, cx)
             }
             Some(Status::RoomConflict(action)) => self.run_room_action(action, true, cx),
+            Some(Status::MiscConflict(action)) => self.run_misc_action(action, true, cx),
             _ => {}
         }
     }
 
     /// Reads the page's file again now, dropping a waiting change.
     fn reload_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        if page == Page::Misc {
+            if !self.view.busy {
+                self.read_misc(true, cx);
+                cx.notify();
+            }
+            return;
+        }
         if page == Page::Room {
             self.read_room_page(true, cx);
             return;
@@ -1582,7 +2023,9 @@ impl SettingsWindow {
                         app.apply_theme(loaded, cx);
                     }
                 }
-                app.view.status = Some(Status::Reloaded);
+                if app.view.page == page {
+                    app.view.status = Some(Status::Reloaded);
+                }
                 cx.notify();
             });
         })
@@ -1636,16 +2079,3 @@ const SAVE_AS_ROW: Row = Row {
 const SWITCH_HELP: &str = "Keep: the room's settings stay as they are, and those that differ \
                            from the new profile show as custom. Apply: every setting takes the \
                            new profile's value.";
-
-/// A page that comes with a later step.
-fn later(theme: &Theme, text: &'static str) -> AnyElement {
-    div()
-        .flex_1()
-        .px(px(theme.sizes.pad + theme.sizes.small))
-        .py(px(theme.sizes.pad))
-        .bg(hsla(theme.backdrop(theme.colors.base)))
-        .text_size(px(theme.sizes.text_label))
-        .text_color(hsla(theme.colors.faint))
-        .child(text)
-        .into_any_element()
-}

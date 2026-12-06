@@ -7,8 +7,12 @@ use anyhow::{Result, ensure};
 
 use crate::{room::Room, state};
 
+pub fn path() -> Result<PathBuf> {
+    Ok(state::base_path()?.join("trusted.json"))
+}
+
 pub fn entries() -> Result<BTreeSet<PathBuf>> {
-    state::read_json(&state::base_path()?.join("trusted.json"))
+    state::read_json(&path()?)
 }
 
 pub fn is_trusted(room: &Room) -> Result<bool> {

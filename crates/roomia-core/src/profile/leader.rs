@@ -106,7 +106,11 @@ pub(crate) fn target(setting: &str) -> Result<(RoomFile, Vec<String>)> {
     );
     if parts[0] == "routing" {
         ensure!(
-            parts.len() == 3,
+            parts.len() == 3
+                || matches!(
+                    parts.as_slice(),
+                    ["routing", _, "limits", "five_hour" | "weekly"]
+                ),
             "{setting:?} is not a setting: an agent's setting is routing.AGENT.KEY"
         );
         return Ok((RoomFile::Routing, parts[1..].to_vec()));

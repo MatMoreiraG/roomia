@@ -48,7 +48,7 @@ impl Period {
         }
     }
 
-    pub(crate) fn supported(self, adapter: &str) -> bool {
+    pub fn supported(self, adapter: &str) -> bool {
         matches!(adapter, "claude" | "codex") || adapter == "agy" && matches!(self, Self::Weekly)
     }
 }
@@ -447,6 +447,12 @@ impl Budgets {
         self.limit(account, period).map(|limit| limit.cap)
     }
 
+    /// The active, trusted room override before applying any routing cap.
+    pub fn room_override(&self, account: &str, period: Period) -> Option<u8> {
+        let (levels, _) = self.overrides.get(account)?;
+        levels.as_ref().ok()?[period as usize]
+    }
+
     pub(crate) fn limit(&self, account: &str, period: Period) -> Option<Limit> {
         if let Some((levels, until)) = self.overrides.get(account) {
             let levels = levels.as_ref().ok()?;
@@ -518,8 +524,6 @@ impl Budgets {
             return crate::room::atomic_write(&path, config.to_string().as_bytes());
         }
         let root = config_root().context("HOME or XDG_CONFIG_HOME is required")?;
-        fs::create_dir_all(&root)?;
-        let _lock = directory_lock(&root)?;
         let mut file = BudgetsFile::load(&root.join(FILE_NAME))?;
         file.set_caps(account, five_hour, weekly)?;
         Ok(())
@@ -610,13 +614,21 @@ impl BudgetsFile {
         &self.budgets
     }
 
+    /// The configured value, including one loaded from an unmigrated file.
+    pub fn configured(&self, account: &str, key: &str) -> Option<&toml_edit::Value> {
+        self.toml.get(&format!("{account}.{key}"))?.as_value()
+    }
+
     /// Whether `budgets.toml` (or an unmigrated `budgets` file) changed on disk since load.
     pub fn changed_on_disk(&self) -> Result<bool> {
         if self.toml.changed_on_disk()? {
             return Ok(true);
         }
-        if let Some((legacy_path, legacy_text)) = &self.legacy {
-            return Ok(read_optional(legacy_path)?.as_ref() != Some(legacy_text));
+        if !self.toml.exists() {
+            let legacy_path = self.toml.path().with_file_name(LEGACY_FILE_NAME);
+            return Ok(
+                read_optional(&legacy_path)?.as_ref() != self.legacy.as_ref().map(|(_, text)| text)
+            );
         }
         Ok(false)
     }
@@ -629,10 +641,24 @@ impl BudgetsFile {
         ask: Option<u8>,
         cap: u8,
     ) -> Result<(), SaveError> {
-        validate_account_name(account).map_err(SaveError::Invalid)?;
+        self.set_window(account, window, ask, Some(cap))
+    }
+
+    /// Saves the edited window, removing it when both fields are empty.
+    pub fn set_window(
+        &mut self,
+        account: &str,
+        window: Period,
+        ask: Option<u8>,
+        cap: Option<u8>,
+    ) -> Result<(), SaveError> {
         let prefix = window.key();
-        validate_window_budget(ask, Some(cap), prefix)
+        validate_window_budget(ask, cap, prefix)
             .map_err(|error| SaveError::Invalid(format!("{error:#}")))?;
+        let Some(cap) = cap else {
+            return self.unset_budget(account, window);
+        };
+        validate_account_name(account).map_err(SaveError::Invalid)?;
         self.apply_and_save(|document| {
             let entry = ensure_account_table(document, account)?;
             let ask_key = format!("{prefix}_ask");
@@ -688,14 +714,20 @@ impl BudgetsFile {
         &mut self,
         apply: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
     ) -> Result<(), SaveError> {
-        if let Some((legacy_path, legacy_text)) = &self.legacy {
-            let disk =
-                read_optional(legacy_path).map_err(|error| SaveError::Io(format!("{error:#}")))?;
-            if disk.as_ref() != Some(legacy_text) {
-                return Err(SaveError::ChangedOnDisk);
-            }
-        }
         let path = self.toml.path().to_owned();
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let io = |error: io::Error| SaveError::Io(format!("writing {}: {error}", path.display()));
+        fs::create_dir_all(parent).map_err(io)?;
+        let _lock = directory_lock(parent).map_err(|error| SaveError::Io(format!("{error:#}")))?;
+        if self
+            .changed_on_disk()
+            .map_err(|error| SaveError::Io(format!("{error:#}")))?
+        {
+            return Err(SaveError::ChangedOnDisk);
+        }
         self.toml.edit(apply, |text| check_toml_text(&path, text))?;
         if let Some((legacy_path, _)) = self.legacy.take() {
             let backup_path = legacy_path.with_file_name(BACKUP_FILE_NAME);
@@ -721,8 +753,6 @@ impl BudgetsFile {
 /// an older `budgets` file to `budgets.bak` on first write.
 pub fn set_budget(account: &str, window: Period, ask: Option<u8>, cap: u8) -> Result<()> {
     let root = config_root().context("HOME or XDG_CONFIG_HOME is required")?;
-    fs::create_dir_all(&root)?;
-    let _lock = directory_lock(&root)?;
     let mut file = BudgetsFile::load(&root.join(FILE_NAME))?;
     file.set_budget(account, window, ask, cap)?;
     Ok(())
@@ -879,6 +909,12 @@ impl Limits {
         self.windows
             .iter()
             .find_map(|(period, limit)| (period.label() == window.name).then_some(limit))
+    }
+
+    pub fn for_period(&self, period: Period) -> Option<&Limit> {
+        self.windows
+            .iter()
+            .find_map(|(window, limit)| (*window == period).then_some(limit))
     }
 
     pub(crate) fn missing_windows<'a>(
@@ -1339,6 +1375,20 @@ mod tests {
             Err(SaveError::ChangedOnDisk)
         );
         assert_eq!(fs::read_to_string(&fresh)?, "[codex]\nweekly_cap = 50\n");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_to_shadow_legacy_budgets_created_after_the_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(FILE_NAME);
+        let mut file = BudgetsFile::load(&path)?;
+        fs::write(dir.path().join(LEGACY_FILE_NAME), "codex 70 60\n")?;
+        assert_eq!(
+            file.set_budget("codex", Period::Weekly, Some(40), 60),
+            Err(SaveError::ChangedOnDisk)
+        );
+        assert!(!path.exists());
         Ok(())
     }
 }
