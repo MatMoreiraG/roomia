@@ -162,6 +162,8 @@ pub struct SettingsWindow {
     /// The Room page as last read, or why the room cannot be read; `None` before the first read.
     room_page: Option<Result<RoomPage, String>>,
     misc_tab: MiscTab,
+    /// The agent shown on the Routing sub-tab (the first one when unset or gone).
+    misc_agent: Option<String>,
     misc_read: Option<Arc<MiscRead>>,
     misc_read_id: u64,
     misc_error: Option<(String, String)>,
@@ -203,6 +205,7 @@ impl SettingsWindow {
             room: start.room,
             room_page: None,
             misc_tab: MiscTab::default(),
+            misc_agent: None,
             misc_read: None,
             misc_read_id: 0,
             misc_error: None,
@@ -731,10 +734,25 @@ impl SettingsWindow {
             .px(px(s.pad + s.small))
             .py(px(s.pad_small));
         let data = self.misc_read.as_ref().map(|read| &read.data);
+        let routing = self.misc_tab == MiscTab::Routing;
+        let shown = match data {
+            Some(Ok(MiscData::Editable(page))) if routing => page
+                .groups
+                .iter()
+                .map(|group| &group.name)
+                .find(|name| Some(*name) == self.misc_agent.as_ref())
+                .or_else(|| page.groups.first().map(|group| &group.name))
+                .cloned(),
+            _ => None,
+        };
         match data {
             Some(Ok(MiscData::Editable(page))) => {
                 let mut index = 0;
                 for group in &page.groups {
+                    if routing && shown.as_ref() != Some(&group.name) {
+                        index += group.rows.len();
+                        continue;
+                    }
                     list = list.child(
                         div()
                             .mt(px(s.pad_small))
@@ -784,6 +802,45 @@ impl SettingsWindow {
             None => list = list.child("Reading…"),
             Some(Err(_)) => {}
         }
+        // Routing has a long list of options per agent: one chip per agent, one agent at a time.
+        let agent_strip = match data {
+            Some(Ok(MiscData::Editable(page))) if routing => Some(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(s.tiny))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .border_b_1()
+                    .border_color(hsla(c.line_soft))
+                    .children(page.groups.iter().map(|group| {
+                        let name = group.name.clone();
+                        let active = shown.as_ref() == Some(&name);
+                        div()
+                            .id(SharedString::from(format!("routing-agent-{name}")))
+                            .h(px(s.row_height))
+                            .px(px(s.pad_small + s.tiny))
+                            .rounded(px(theme.radii.row))
+                            .flex()
+                            .items_center()
+                            .text_size(px(s.text_label))
+                            .cursor_pointer()
+                            .text_color(hsla(if active { c.text } else { c.faint }))
+                            .when(active, |el| el.bg(hsla(c.raised)))
+                            .when(!active, |el| {
+                                el.hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+                            })
+                            .child(name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.misc_agent = Some(name.clone());
+                                cx.notify();
+                            }))
+                    })),
+            ),
+            _ => None,
+        };
         let command = match self.misc_tab {
             MiscTab::Accounts => Some("roomia account"),
             MiscTab::Trust => Some("roomia trust"),
@@ -797,6 +854,7 @@ impl SettingsWindow {
             .bg(hsla(theme.backdrop(c.base)))
             .child(strip)
             .child(self.file_header(Page::Misc, cx))
+            .when_some(agent_strip, |el, strip| el.child(strip))
             .when_some(command, |el, command| {
                 el.child(
                     div()
