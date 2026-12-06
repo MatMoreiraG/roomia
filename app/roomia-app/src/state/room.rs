@@ -227,12 +227,17 @@ pub struct QuotaWindow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuotaLevel {
     Good,
-    NearCap,
+    /// 50% used or more.
+    Yellow,
+    /// 80% used or more.
+    Orange,
+    /// 95% used or more, or the room's cap reached.
     AtCap,
 }
 
 impl QuotaRow {
-    /// `near_cap` is `quota.near_cap_points`: a bar turns amber that many points below the cap.
+    /// `near_cap` is `quota.near_cap_points`; the bar colours are fixed now (50, 80 and 95%), so
+    /// it no longer changes anything.
     /// `local` is the room's local readiness; without it the local agent has no row.
     fn from_accounts(
         accounts: &[AccountQuota],
@@ -372,7 +377,7 @@ impl QuotaWindow {
         window: &Window,
         limit: Option<&Limit>,
         now: &DateTime<impl TimeZone<Offset: Display>>,
-        near_cap: f32,
+        _near_cap: f32,
     ) -> Self {
         let (used_percent, label) = match window.used {
             Reading::Exact(value) => (Some(value), format!("{value:.0}%")),
@@ -388,13 +393,13 @@ impl QuotaWindow {
         let cap = limit.map(|limit| limit.cap);
         let level = if window.used == Reading::Limited
             || limit.is_some_and(|limit| limit.reached(window.used))
-            || limit.is_none() && used_percent.is_some_and(|used| used >= 100.0)
+            || used_percent.is_some_and(|used| used >= 95.0)
         {
             QuotaLevel::AtCap
-        } else if let (Some(used), Some(cap)) = (used_percent, cap)
-            && used >= f32::from(cap) - near_cap
-        {
-            QuotaLevel::NearCap
+        } else if used_percent.is_some_and(|used| used >= 80.0) {
+            QuotaLevel::Orange
+        } else if used_percent.is_some_and(|used| used >= 50.0) {
+            QuotaLevel::Yellow
         } else {
             QuotaLevel::Good
         };
@@ -1004,7 +1009,7 @@ mod tests {
                 Reading::Estimate(60.6),
                 Some(60.6),
                 "~61%",
-                QuotaLevel::Good,
+                QuotaLevel::Yellow,
             ),
             (Reading::Limited, Some(100.0), "100%", QuotaLevel::AtCap),
             (Reading::Unknown, None, "—", QuotaLevel::Good),
@@ -1066,8 +1071,13 @@ mod tests {
             routing_cap: None,
         };
         for (used, level) in [
-            (Reading::Exact(79.0), QuotaLevel::Good),
-            (Reading::Exact(80.0), QuotaLevel::NearCap),
+            (Reading::Exact(49.0), QuotaLevel::Good),
+            (Reading::Exact(50.0), QuotaLevel::Yellow),
+            (Reading::Exact(79.0), QuotaLevel::Yellow),
+            (Reading::Exact(80.0), QuotaLevel::Orange),
+            (Reading::Exact(84.0), QuotaLevel::Orange),
+            (Reading::Exact(95.0), QuotaLevel::AtCap),
+            // The high end of a range decides, and the cap (85 here) turns it red early.
             (Reading::Range(68.0, 85.0), QuotaLevel::AtCap),
             (Reading::Unknown, QuotaLevel::Good),
         ] {
