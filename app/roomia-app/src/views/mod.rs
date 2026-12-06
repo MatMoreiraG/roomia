@@ -1,5 +1,6 @@
 //! GPUI views. They draw `state` and the theme, and run every read on a background thread.
 
+mod approvals;
 mod center;
 mod close_jobs;
 mod existing;
@@ -199,6 +200,8 @@ pub struct RoomiaApp {
     close_focus: gpui::FocusHandle,
     /// "Resume here and end the other" in progress.
     takeover: Option<existing::Takeover>,
+    /// Call approval requests that leaders' calls wait on (`views::approvals`).
+    approvals: crate::state::approvals::Approvals,
     /// Focus the selected room's terminal on the next frame (after a room change).
     focus_pending: bool,
     _tasks: Vec<Task<()>>,
@@ -232,6 +235,7 @@ impl RoomiaApp {
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
             Self::watch_files(source, settings_source, cx),
+            Self::watch_approvals(cx),
         ];
         if let Some(delay) = options.exit_after {
             let start = Instant::now();
@@ -317,6 +321,7 @@ impl RoomiaApp {
             close_rooms: Vec::new(),
             close_focus: cx.focus_handle(),
             takeover: None,
+            approvals: Default::default(),
             focus_pending: false,
             _tasks: tasks,
             _quit: quit,
@@ -1071,6 +1076,7 @@ impl Render for RoomiaApp {
                 }
             })
             .children(self.menu_backdrop(cx))
+            .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))
     }

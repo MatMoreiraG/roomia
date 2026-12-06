@@ -1,18 +1,20 @@
 use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use roomia_core::{
+    action_cost::QuotaForecast,
     adapter::{Config, Effort},
     adapters::{
         devin::QuotaRefused,
         opencode::{FreeLimit, limit_first},
     },
+    call_approval,
     call_policy::{Continue, Mode, RoomPolicy},
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
-    quota::{Budgets, LimitReached},
+    quota::{Budgets, LimitReached, Quota},
     roles::{self, EditScope},
     room::Room,
     route::{Settings, Tier, infer_tier},
@@ -196,6 +198,10 @@ pub struct Options {
     /// Kind of work for auto routing; matches `routes` in routing.toml (not the permission `role`).
     pub kind: Option<String>,
     pub mcp: bool,
+    /// A leader waits on this call (`roomia call`, MCP `call_agent`, plan dispatch): at a quota
+    /// ask level it files an approval request for the app and waits up to 60 s for the answer.
+    /// Any other call at the ask level is refused without a request.
+    pub interactive: bool,
     pub decision: Option<Value>,
     pub continuation: Option<Continue>,
     pub role: Option<String>,
@@ -271,6 +277,7 @@ impl Attempt {
             "effort": self.config.effort,
             "estimate": self.config.estimate,
             "override_quota_prediction": self.config.override_quota_prediction,
+            "quota_approved": self.config.quota_approved,
             "worktree": self.config.worktree,
             "read_only": self.config.read_only,
             "timeout_secs": self.config.timeout.as_secs(),
@@ -318,6 +325,7 @@ impl Attempt {
                 effort: serde_json::from_value(value["effort"].clone())?,
                 estimate: value["estimate"].as_f64(),
                 override_quota_prediction: value["override_quota_prediction"] == true,
+                quota_approved: value["quota_approved"] == true,
                 worktree: value["worktree"].as_bool(),
                 read_only: value["read_only"] == true,
                 timeout: Duration::new(seconds, nanos as u32),
@@ -580,6 +588,11 @@ pub fn call(
                     None => preflight?,
                 }
             }
+            if index == 0 {
+                let forecast = forecast.for_dispatch(config.override_quota_prediction);
+                config.quota_approved =
+                    approve_at_ask(room, instance, &quota, forecast, now, task, &options)?;
+            }
             quota_warnings.extend(
                 quota
                     .call_warnings(options.estimate, forecast.five_hour, now)
@@ -753,6 +766,54 @@ pub fn call(
     let mut result = result.with_context(|| warning.clone())?;
     append_warning(&mut result, warning);
     Ok(result)
+}
+
+/// At a quota ask level the leader's call files an approval request for the app and waits up to
+/// 60 s for the answer (`call_approval`). Returns whether the user approved it. The cap is
+/// checked first and never asked about: an explicit call at its cap was already refused, and an
+/// auto pick at its cap is left to dispatch, which moves on. A denial or no answer refuses the
+/// call; no other agent is tried in its place.
+fn approve_at_ask(
+    room: &Room,
+    instance: &Instance,
+    quota: &Quota,
+    forecast: QuotaForecast,
+    now: DateTime<Utc>,
+    task: &str,
+    options: &Options,
+) -> Result<bool> {
+    let Ok(Some(ask)) = quota.check_gate(forecast, now) else {
+        return Ok(false);
+    };
+    ensure!(
+        options.interactive,
+        "{}",
+        call_approval::unattended(instance.name(), &ask.details)
+    );
+    let request = call_approval::file(
+        room.path(),
+        call_approval::New {
+            kind: call_approval::Kind::QuotaAsk,
+            agent: instance.name(),
+            account: instance.account_name(),
+            detail: ask.details.clone(),
+            percent: ask.percent,
+            task,
+        },
+    )?;
+    if !options.mcp {
+        eprintln!(
+            "{} is at its quota ask level ({}). Waiting up to {} s for approval in the Roomia app.",
+            instance.name(),
+            ask.details,
+            call_approval::WAIT.num_seconds()
+        );
+    }
+    let state = call_approval::wait(room.path(), &request)?;
+    match call_approval::refusal(&request, state) {
+        Some(refused) => Err(refused.into()),
+        None => Ok(true),
+    }
 }
 
 /// Whether the call would run in its own Git checkout: the room or call turns worktrees on and

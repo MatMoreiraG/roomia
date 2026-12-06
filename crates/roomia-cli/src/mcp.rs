@@ -948,6 +948,7 @@ fn call_tool(
                     timeout,
                     background,
                     mcp: true,
+                    interactive: true,
                     decision,
                     continuation,
                     plan: Some(plan),

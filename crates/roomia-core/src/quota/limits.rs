@@ -473,10 +473,19 @@ impl Budgets {
     }
 
     pub(crate) fn limit(&self, account: &str, period: Period) -> Option<Limit> {
+        // The ask level lives in the general file only; a room override keeps it while it stays
+        // below the override's cap.
+        let general = self
+            .accounts
+            .get(account)
+            .and_then(|entry| entry.as_ref().ok())
+            .map(|levels| levels[period as usize]);
+        let ask = general.and_then(|budget| budget.ask);
         if let Some((levels, until)) = self.overrides.get(account) {
             let levels = levels.as_ref().ok()?;
             if let Some(cap) = levels[period as usize] {
                 return Some(Limit {
+                    ask: ask.filter(|&ask| ask < cap),
                     cap,
                     key: format!("{account} {}", period.key()),
                     path: self.room_path.clone(),
@@ -485,9 +494,9 @@ impl Budgets {
                 });
             }
         }
-        let levels = self.accounts.get(account)?.as_ref().ok()?;
-        let cap = levels[period as usize].cap?;
+        let cap = general?.cap?;
         Some(Limit {
+            ask,
             cap,
             key: format!("{account} {}", period.key()),
             path: self.path.clone(),
@@ -865,6 +874,10 @@ fn fields(text: &str) -> impl Iterator<Item = &str> {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Limit {
+    /// From this usage a leader's call waits for the user's approval in the app
+    /// (`call_approval`); unattended work is not started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask: Option<u8>,
     pub cap: u8,
     pub key: String,
     pub path: PathBuf,
@@ -921,9 +934,9 @@ impl Limits {
                 source.push_str(", cap from routing.toml");
             }
             format!(
-                "{} cap {} [{source}]",
+                "{} {} [{source}]",
                 period.label().to_lowercase(),
-                limit.cap
+                limit.levels()
             )
         })
     }
@@ -964,6 +977,7 @@ impl Limits {
 impl Limit {
     pub(crate) fn routing(path: &Path, instance: &str, period: Period, cap: u8) -> Self {
         Self {
+            ask: None,
             cap,
             key: format!("{instance}.limits.{}", period.key()),
             path: path.join("routing.toml"),
@@ -996,6 +1010,23 @@ impl Limit {
                 .is_some_and(|used| used + ahead >= f32::from(self.cap))
     }
 
+    /// Whether `reading`, plus `ahead` predicted points, reaches the ask level.
+    pub(crate) fn asks_by(&self, reading: Reading, ahead: f32) -> bool {
+        self.ask.is_some_and(|ask| {
+            reading
+                .upper_used()
+                .is_some_and(|used| used + ahead >= f32::from(ask))
+        })
+    }
+
+    /// `cap 85`, or `ask 70, cap 85` with an ask level.
+    pub fn levels(&self) -> String {
+        match self.ask {
+            Some(ask) => format!("ask {ask}, cap {}", self.cap),
+            None => format!("cap {}", self.cap),
+        }
+    }
+
     pub fn share_used(&self, reading: Reading) -> Option<f32> {
         let used = reading.minimum_used()?;
         (self.cap > 0).then(|| 100.0 * used / f32::from(self.cap))
@@ -1010,9 +1041,9 @@ impl Limit {
             Reading::Unknown => "unknown".into(),
         };
         format!(
-            "{} {reading} (cap {})",
+            "{} {reading} ({})",
             window.name.to_lowercase(),
-            self.cap
+            self.levels()
         )
     }
 }
@@ -1415,6 +1446,44 @@ mod tests {
             Err(SaveError::ChangedOnDisk)
         );
         assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_ask_level_comes_from_the_general_file_and_stays_below_the_cap() -> Result<()> {
+        let mut budgets = Budgets {
+            path: PathBuf::from("budgets.toml"),
+            room_path: PathBuf::from("room.toml"),
+            ..Budgets::default()
+        };
+        budgets.parse_toml(
+            Path::new("budgets.toml"),
+            "[claude]\nfive_hour_ask = 70\nfive_hour_cap = 85\nweekly_cap = 90\n",
+        );
+        let five_hour = budgets.limit("claude", Period::FiveHour).unwrap();
+        assert_eq!((five_hour.ask, five_hour.cap), (Some(70), 85));
+        assert_eq!(five_hour.levels(), "ask 70, cap 85");
+        assert!(five_hour.asks_by(Reading::Exact(70.0), 0.0));
+        assert!(!five_hour.asks_by(Reading::Exact(60.0), 0.0));
+        assert!(five_hour.asks_by(Reading::Exact(60.0), 10.0));
+        assert!(!five_hour.reached(Reading::Exact(70.0)));
+        assert_eq!(budgets.limit("claude", Period::Weekly).unwrap().ask, None);
+        assert_eq!(
+            budgets.limit("claude", Period::Weekly).unwrap().levels(),
+            "cap 90"
+        );
+
+        // A room override above the ask keeps it; one at or under it drops it.
+        let table: toml::Table = toml::from_str("[limits.claude]\nfive_hour_cap = 95\n")?;
+        let mut raised = budgets.clone();
+        raised.parse_room(Path::new("room.toml"), &table, Utc::now(), true);
+        assert_eq!(
+            raised.limit("claude", Period::FiveHour).unwrap().ask,
+            Some(70)
+        );
+        let table: toml::Table = toml::from_str("[limits.claude]\nfive_hour_cap = 60\n")?;
+        budgets.parse_room(Path::new("room.toml"), &table, Utc::now(), true);
+        assert_eq!(budgets.limit("claude", Period::FiveHour).unwrap().ask, None);
         Ok(())
     }
 

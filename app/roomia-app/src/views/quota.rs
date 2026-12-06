@@ -305,9 +305,15 @@ impl RoomiaApp {
             QuotaLevel::AtCap => c.quota_red,
         };
         let age = reading.age.as_ref().map(|age| format!("Read {age}"));
+        let levels = match (reading.ask, reading.cap) {
+            (Some(ask), Some(cap)) => Some(format!("asks at {ask}%, cap {cap}%")),
+            (None, Some(cap)) => Some(format!("cap {cap}%")),
+            _ => None,
+        };
         let tooltip = [
             Some(reading.name.as_str()),
             Some(reading.label.as_str()),
+            levels.as_deref(),
             reading.reset.as_deref(),
             reading.credits.as_deref(),
             age.as_deref(),
@@ -367,6 +373,9 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
     let used_color = hsla(used_color);
     let cap = reading.cap;
     let cap_color = hsla(c.bad);
+    // The ask level: from there a leader's call waits for approval in this app.
+    let ask = reading.ask;
+    let ask_color = hsla(c.quota_orange);
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -390,15 +399,18 @@ fn quota_bar(theme: &Theme, reading: &QuotaWindow, used_color: Color) -> impl In
                 ));
             }
             let mark_width = mark_width.min(width);
-            if let Some(cap) = cap {
-                let x = (width * (f32::from(cap) / 100.0) - mark_width / 2.0)
+            for (level, color) in [(ask, ask_color), (cap, cap_color)] {
+                let Some(level) = level else {
+                    continue;
+                };
+                let x = (width * (f32::from(level) / 100.0) - mark_width / 2.0)
                     .clamp(px(0.0), width - mark_width);
                 window.paint_quad(fill(
                     gpui::Bounds {
                         origin: bounds.origin + point(x, px(0.0)),
                         size: size(mark_width, height),
                     },
-                    cap_color,
+                    color,
                 ));
             }
         },

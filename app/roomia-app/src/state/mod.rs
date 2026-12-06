@@ -2,6 +2,7 @@
 //! Reads go through `read`, which the views run on background threads.
 
 pub mod agent_icon;
+pub mod approvals;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;

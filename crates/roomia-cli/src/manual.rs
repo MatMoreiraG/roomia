@@ -187,7 +187,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
     Ok(json!({
         "agent": name, "label": settings.label(name), "card": card,
         "quota": quota_state(&quota),
-        "quota_policy": "Roomia refuses or stops calls at the cap. Run roomia limits for effective caps.",
+        "quota_policy": "At an ask level the call waits up to 60 s for the user's approval in the Roomia app; if the user denies it or nobody answers, it is refused: do not repeat it, choose another agent or account. At the cap Roomia refuses or stops calls, with no approval. Run roomia limits for effective levels.",
         "model": model, "models": choices.models(),
         "efforts": choices.efforts(model, max).into_iter().map(|effort| effort.name()).collect::<Vec<_>>(),
         "roles": rules,

@@ -220,6 +220,35 @@ impl Quota {
         Ok(())
     }
 
+    /// The first window at or predicted past its ask level, for a call the cap check let
+    /// through. A leader's call then waits for the user's approval (`call_approval`).
+    pub fn ask_crossing(
+        &self,
+        forecast: crate::action_cost::QuotaForecast,
+        now: DateTime<Utc>,
+    ) -> Option<AskCrossing> {
+        self.windows.iter().find_map(|window| {
+            let limit = self.limit_for(window)?;
+            let status = crossing_status(limit, window, forecast, now, Limit::asks_by)?;
+            Some(AskCrossing {
+                window: window.name.clone(),
+                percent: current_reading(window, now).upper_used(),
+                details: format!("{status}: {}", limit.display(window)),
+            })
+        })
+    }
+
+    /// The cap (a hard stop, never asked about), then the ask level: `Some` when the call needs
+    /// the user's approval before it starts.
+    pub fn check_gate(
+        &self,
+        forecast: crate::action_cost::QuotaForecast,
+        now: DateTime<Utc>,
+    ) -> Result<Option<AskCrossing>> {
+        self.check_caps(forecast, now)?;
+        Ok(self.ask_crossing(forecast, now))
+    }
+
     fn crossing(
         &self,
         forecast: crate::action_cost::QuotaForecast,
@@ -227,24 +256,7 @@ impl Quota {
     ) -> Option<String> {
         self.windows.iter().find_map(|window| {
             let limit = self.limit_for(window)?;
-            let used = if window.resets_at.is_some_and(|reset| reset <= now) {
-                Reading::Exact(0.0)
-            } else {
-                window.used
-            };
-            let prediction = forecast.for_window(&window.name);
-            let status = if limit.reached(used) {
-                "reached".into()
-            } else if let Some(prediction) = prediction
-                && limit.reached_by(used, prediction.high as f32)
-            {
-                format!(
-                    "would be reached (recent jobs cost {} points)",
-                    prediction.range()
-                )
-            } else {
-                return None;
-            };
+            let status = crossing_status(limit, window, forecast, now, Limit::reached_by)?;
             let routing = limit.routing_cap.as_ref().map_or_else(String::new, |path| {
                 format!(", capped by {}", path.display())
             });
@@ -379,6 +391,47 @@ impl Quota {
             |limit| limit.display(window),
         )
     }
+}
+
+/// A window at its ask level, as `Quota::ask_crossing` found it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskCrossing {
+    pub window: String,
+    /// The reading's high end, when there is one.
+    pub percent: Option<f32>,
+    /// Such as `reached: 5 h 72% (ask 70, cap 85)`.
+    pub details: String,
+}
+
+/// A window past its reset counts as empty.
+fn current_reading(window: &Window, now: DateTime<Utc>) -> Reading {
+    if window.resets_at.is_some_and(|reset| reset <= now) {
+        Reading::Exact(0.0)
+    } else {
+        window.used
+    }
+}
+
+/// `reached`, or `would be reached (...)` when recent jobs predict crossing the level `crosses`
+/// tests (the cap or the ask level); `None` below it.
+fn crossing_status(
+    limit: &Limit,
+    window: &Window,
+    forecast: crate::action_cost::QuotaForecast,
+    now: DateTime<Utc>,
+    crosses: fn(&Limit, Reading, f32) -> bool,
+) -> Option<String> {
+    let used = current_reading(window, now);
+    if crosses(limit, used, 0.0) {
+        return Some("reached".into());
+    }
+    let prediction = forecast.for_window(&window.name)?;
+    crosses(limit, used, prediction.high as f32).then(|| {
+        format!(
+            "would be reached (recent jobs cost {} points)",
+            prediction.range()
+        )
+    })
 }
 
 pub(crate) fn limit_in<'a>(agent: &str, limits: &'a Limits, window: &Window) -> Option<&'a Limit> {
@@ -894,6 +947,55 @@ mod tests {
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("4.0–16.0 points"));
         assert!(warnings[0].contains("6.0 points left under the cap"));
+    }
+
+    /// A 5 h window with ask 70 and cap 85, read a minute before `now`.
+    fn asking(used: f32) -> Quota {
+        let mut quota = five_hour(Reading::Exact(used), 1, 200, Some(85));
+        quota.limits.windows[0].1.ask = Some(70);
+        quota
+    }
+
+    #[test]
+    fn the_ask_level_asks_for_approval_and_the_cap_refuses_without_asking() {
+        use crate::action_cost::{Prediction, QuotaForecast};
+        let now = time("2026-12-02T12:00:00Z");
+        let none = QuotaForecast::default();
+        assert_eq!(asking(60.0).check_gate(none, now).unwrap(), None);
+
+        let hit = asking(72.0).check_gate(none, now).unwrap().unwrap();
+        assert_eq!(hit.window, "5 h");
+        assert_eq!(hit.percent, Some(72.0));
+        assert_eq!(hit.details, "reached: 5 h 72% (ask 70, cap 85)");
+
+        // Recent jobs that would take the window past the ask level ask too.
+        let forecast = QuotaForecast {
+            five_hour: Some(Prediction {
+                low: 4.0,
+                high: 12.0,
+            }),
+            weekly: None,
+        };
+        let predicted = asking(60.0).check_gate(forecast, now).unwrap().unwrap();
+        assert!(
+            predicted.details.starts_with("would be reached"),
+            "{predicted:?}"
+        );
+        assert_eq!(
+            asking(60.0)
+                .check_gate(forecast.for_dispatch(true), now)
+                .unwrap(),
+            None
+        );
+
+        // At the cap there is no request: the call is refused outright.
+        let error = asking(86.0).check_gate(none, now).unwrap_err();
+        assert!(error.is::<LimitReached>(), "{error:#}");
+        assert!(error.to_string().contains("quota cap reached"), "{error:#}");
+        // A window past its reset counts as empty: no ask.
+        let mut reset = asking(72.0);
+        reset.windows[0].resets_at = Some(now - chrono::TimeDelta::minutes(1));
+        assert_eq!(reset.ask_crossing(none, now), None);
     }
 
     #[test]

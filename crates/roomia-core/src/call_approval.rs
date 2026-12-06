@@ -1,0 +1,527 @@
+//! Call approval requests (#94). A leader's call that needs the user's yes, such as one that
+//! takes an account past its quota ask level, files a request under `call-approvals/` in the
+//! room and waits up to [`WAIT`] for the answer. The app lists the pending requests of every room
+//! and writes the user's answer into the same file. Nothing else answers: no terminal prompt, no
+//! flag. With the app closed the request expires and the call is refused. The cap is never asked
+//! about; it stays a hard stop checked before any request is filed.
+//!
+//! One JSON file per request. Its state moves once, from pending to approved, denied or expired,
+//! under the folder lock, so an answer and the expiry cannot both win. A pending request past its
+//! deadline reads as expired even when nobody wrote that, so a request left by a call that crashed
+//! is harmless: no one waits on it, the app no longer shows it and a late answer does not land.
+//!
+//! `kind` says what is asked. Only the quota ask level files requests today; a role above the
+//! agent's ceiling (#98) is meant to reuse the same files, dialog and wait.
+
+use std::{
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{leaders::new_run_id, room::atomic_write, state::UnlockOnDrop};
+
+/// The folder under the room that holds the requests.
+pub const DIR: &str = "call-approvals";
+/// How long a call waits for the answer. Fixed on purpose: it is not a setting.
+pub const WAIT: TimeDelta = TimeDelta::seconds(60);
+const POLL: Duration = Duration::from_millis(500);
+/// Requests filed longer ago than this are removed when a new one is filed.
+const KEEP: TimeDelta = TimeDelta::days(1);
+const TASK_CHARS: usize = 200;
+
+/// What the user is asked to approve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    /// The call takes an account past its quota ask level.
+    QuotaAsk,
+    /// A kind this build does not know, written by a newer roomia.
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Approve,
+    Deny,
+}
+
+/// What a call files: who it would launch and why it needs the user's yes.
+#[derive(Clone, Debug)]
+pub struct New<'a> {
+    pub kind: Kind,
+    /// The agent the call launches (an instance such as `claude2`).
+    pub agent: &'a str,
+    /// The account the call uses.
+    pub account: &'a str,
+    /// Why it is asked, such as `reached: 5 h 72% (ask 70, cap 85)`.
+    pub detail: String,
+    /// The usage that triggered the request, when the kind has one.
+    pub percent: Option<f32>,
+    pub task: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Request {
+    pub id: String,
+    pub kind: Kind,
+    pub agent: String,
+    pub account: String,
+    pub detail: String,
+    #[serde(default)]
+    pub percent: Option<f32>,
+    /// The task's first line, shortened.
+    #[serde(default)]
+    pub task: String,
+    pub created: DateTime<Utc>,
+    pub expires: DateTime<Utc>,
+    pub state: State,
+    /// Who answered (`app`), when someone did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<DateTime<Utc>>,
+}
+
+impl Request {
+    fn new(new: New, now: DateTime<Utc>) -> Self {
+        Self {
+            id: new_run_id(),
+            kind: new.kind,
+            agent: new.agent.to_owned(),
+            account: new.account.to_owned(),
+            detail: new.detail,
+            percent: new.percent,
+            task: first_line(new.task),
+            created: now,
+            expires: now + WAIT,
+            state: State::Pending,
+            answered_by: None,
+            answered_at: None,
+        }
+    }
+
+    /// The state as of `now`: a pending request past its deadline is expired.
+    pub fn state_at(&self, now: DateTime<Utc>) -> State {
+        if self.state == State::Pending && now >= self.expires {
+            State::Expired
+        } else {
+            self.state
+        }
+    }
+
+    /// Records the user's answer. It lands only on a request still pending at `now`; any other
+    /// request keeps (or, past its deadline, takes) its final state. Returns the state after.
+    pub fn answer(&mut self, answer: Answer, by: &str, now: DateTime<Utc>) -> State {
+        if self.state_at(now) == State::Pending {
+            self.state = match answer {
+                Answer::Approve => State::Approved,
+                Answer::Deny => State::Denied,
+            };
+            self.answered_by = Some(by.to_owned());
+            self.answered_at = Some(now);
+        } else {
+            self.state = self.state_at(now);
+        }
+        self.state
+    }
+
+    /// The waiting call gives up: a request still pending becomes expired. Returns the state after.
+    pub fn expire(&mut self) -> State {
+        if self.state == State::Pending {
+            self.state = State::Expired;
+        }
+        self.state
+    }
+
+    /// Seconds left to answer, zero once the deadline passed.
+    pub fn seconds_left(&self, now: DateTime<Utc>) -> i64 {
+        (self.expires - now).num_seconds().max(0)
+    }
+}
+
+/// A call the user did not approve. The text says whether the user denied it or nobody answered,
+/// and tells the leader not to repeat the same call.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The refusal for a request that ended in `state`, or `None` when it was approved.
+pub fn refusal(request: &Request, state: State) -> Option<Refused> {
+    let outcome = match state {
+        State::Approved => return None,
+        State::Denied => "the user DENIED it in the Roomia app".to_owned(),
+        State::Expired | State::Pending => format!(
+            "NOBODY ANSWERED the approval request in the Roomia app within {} s (the app may be \
+             closed), so it counts as denied",
+            WAIT.num_seconds()
+        ),
+    };
+    let why = match request.kind {
+        Kind::QuotaAsk => format!(
+            "it would use account {} past its quota ask level ({})",
+            request.account, request.detail
+        ),
+        Kind::Other => request.detail.clone(),
+    };
+    Some(Refused(format!(
+        "Call to {} refused and not started: {outcome}; {why}. Do not repeat the same call. \
+         Choose another agent or account.",
+        request.agent
+    )))
+}
+
+/// The refusal for a job at the quota ask level that no one waits on (backlog, scheduled or
+/// queued work), where filing a request would only hold the job for nothing.
+pub fn unattended(agent: &str, detail: &str) -> String {
+    format!(
+        "{agent}: quota ask level {detail}. Not started: approval is asked in the Roomia app only \
+         while a leader's call waits for it, and no call is waiting on this job (backlog, \
+         scheduled or queued work, or the account passed its ask level after the call was \
+         accepted)."
+    )
+}
+
+fn dir(room: &Path) -> PathBuf {
+    room.join(DIR)
+}
+
+fn path(room: &Path, id: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid approval request id {id:?}"
+    );
+    Ok(dir(room).join(format!("{id}.json")))
+}
+
+fn lock(room: &Path) -> Result<UnlockOnDrop> {
+    let dir = dir(room);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let file = File::open(&dir).with_context(|| format!("opening {}", dir.display()))?;
+    file.lock()?;
+    Ok(UnlockOnDrop(file))
+}
+
+fn write(room: &Path, request: &Request) -> Result<()> {
+    atomic_write(
+        &path(room, &request.id)?,
+        &serde_json::to_vec_pretty(request)?,
+    )
+}
+
+/// Files a pending request and returns it. Old requests are removed first.
+pub fn file(room: &Path, new: New) -> Result<Request> {
+    let _lock = lock(room)?;
+    let now = Utc::now();
+    prune(room, now);
+    let request = Request::new(new, now);
+    write(room, &request)?;
+    Ok(request)
+}
+
+/// One request, or `None` when its file is gone.
+pub fn read(room: &Path, id: &str) -> Result<Option<Request>> {
+    let path = path(room, id)?;
+    match fs::read(&path) {
+        Ok(data) => serde_json::from_slice(&data)
+            .map(Some)
+            .with_context(|| format!("reading {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn all(room: &Path) -> Vec<Request> {
+    let Ok(entries) = fs::read_dir(dir(room)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+        .collect()
+}
+
+/// The requests still waiting for an answer at `now`, oldest first. Unreadable files are
+/// skipped. Reads only; the app calls this every second.
+pub fn pending(room: &Path, now: DateTime<Utc>) -> Vec<Request> {
+    let mut found: Vec<_> = all(room)
+        .into_iter()
+        .filter(|request| request.state_at(now) == State::Pending)
+        .collect();
+    found.sort_by_key(|request| request.created);
+    found
+}
+
+fn prune(room: &Path, now: DateTime<Utc>) {
+    for request in all(room) {
+        if now - request.created > KEEP
+            && let Ok(path) = path(room, &request.id)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn update(room: &Path, id: &str, change: impl FnOnce(&mut Request) -> State) -> Result<State> {
+    let _lock = lock(room)?;
+    let mut request = read(room, id)?.context("unknown approval request")?;
+    let before = request.clone();
+    let state = change(&mut request);
+    if request != before {
+        write(room, &request)?;
+    }
+    Ok(state)
+}
+
+/// Writes the user's answer (`by` is who answered, such as `app`). Returns the request's state
+/// after it: an answer to a request already answered or expired changes nothing.
+pub fn answer(room: &Path, id: &str, answer: Answer, by: &str) -> Result<State> {
+    update(room, id, |request| request.answer(answer, by, Utc::now()))
+}
+
+/// Waits for the answer to a request filed by [`file`], up to its deadline. A request nobody
+/// answered by then is marked expired; a file that vanished counts as no answer.
+pub fn wait(room: &Path, request: &Request) -> Result<State> {
+    wait_until(room, &request.id, request.expires, POLL)
+}
+
+fn wait_until(room: &Path, id: &str, deadline: DateTime<Utc>, poll: Duration) -> Result<State> {
+    loop {
+        let now = Utc::now();
+        if now >= deadline {
+            return match read(room, id)? {
+                Some(_) => update(room, id, Request::expire),
+                None => Ok(State::Expired),
+            };
+        }
+        match read(room, id)? {
+            None => return Ok(State::Expired),
+            Some(request) if request.state != State::Pending => return Ok(request.state),
+            Some(_) => {}
+        }
+        let left = (deadline - now).to_std().unwrap_or_default();
+        thread::sleep(poll.min(left));
+    }
+}
+
+fn first_line(task: &str) -> String {
+    let line = task
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    if line.chars().count() <= TASK_CHARS {
+        return line.to_owned();
+    }
+    let mut short: String = line.chars().take(TASK_CHARS - 1).collect();
+    short.push('…');
+    short
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new() -> New<'static> {
+        New {
+            kind: Kind::QuotaAsk,
+            agent: "claude2",
+            account: "claude2",
+            detail: "reached: 5 h 72% (ask 70, cap 85)".into(),
+            percent: Some(72.0),
+            task: "Fix the parser\nmore lines",
+        }
+    }
+
+    fn time(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn a_pending_request_moves_once_to_approved_denied_or_expired() {
+        let now = time("2026-12-06T12:00:00Z");
+        let request = Request::new(new(), now);
+        assert_eq!(request.state, State::Pending);
+        assert_eq!(request.expires - request.created, WAIT);
+        assert_eq!(request.task, "Fix the parser");
+
+        let mut approved = request.clone();
+        assert_eq!(
+            approved.answer(Answer::Approve, "app", now),
+            State::Approved
+        );
+        assert_eq!(approved.answered_by.as_deref(), Some("app"));
+        // A later answer or the expiry does not undo it.
+        assert_eq!(approved.answer(Answer::Deny, "app", now), State::Approved);
+        assert_eq!(approved.expire(), State::Approved);
+
+        let mut denied = request.clone();
+        assert_eq!(denied.answer(Answer::Deny, "app", now), State::Denied);
+        assert_eq!(denied.answer(Answer::Approve, "app", now), State::Denied);
+
+        let mut expired = request.clone();
+        assert_eq!(expired.expire(), State::Expired);
+        assert_eq!(expired.answer(Answer::Approve, "app", now), State::Expired);
+        assert_eq!(expired.answered_by, None);
+    }
+
+    #[test]
+    fn a_request_past_its_deadline_reads_as_expired_and_takes_no_answer() {
+        let now = time("2026-12-06T12:00:00Z");
+        let mut request = Request::new(new(), now);
+        assert_eq!(
+            request.state_at(now + TimeDelta::seconds(59)),
+            State::Pending
+        );
+        assert_eq!(request.seconds_left(now + TimeDelta::seconds(59)), 1);
+        let late = now + WAIT;
+        assert_eq!(request.state_at(late), State::Expired);
+        assert_eq!(request.seconds_left(late + WAIT), 0);
+        assert_eq!(request.answer(Answer::Approve, "app", late), State::Expired);
+        assert_eq!(request.state, State::Expired);
+    }
+
+    #[test]
+    fn the_refusal_says_whether_the_user_denied_or_nobody_answered() {
+        let request = Request::new(new(), Utc::now());
+        assert!(refusal(&request, State::Approved).is_none());
+        let denied = refusal(&request, State::Denied).unwrap().to_string();
+        assert!(denied.contains("the user DENIED it"), "{denied}");
+        assert!(!denied.contains("NOBODY ANSWERED"), "{denied}");
+        let silent = refusal(&request, State::Expired).unwrap().to_string();
+        assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
+        assert!(silent.contains("within 60 s"), "{silent}");
+        assert!(!silent.contains("DENIED"), "{silent}");
+        for text in [&denied, &silent] {
+            assert!(text.contains("Do not repeat the same call"), "{text}");
+            assert!(text.contains("Choose another agent or account"), "{text}");
+            assert!(
+                text.contains("claude2") && text.contains("ask 70"),
+                "{text}"
+            );
+            assert!(!text.contains("--confirm-quota"), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_app_answer_reaches_the_waiting_call() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path().to_owned();
+        let request = file(&room, new())?;
+        assert_eq!(pending(&room, Utc::now()), [request.clone()]);
+        let answering = {
+            let (room, id) = (room.clone(), request.id.clone());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                answer(&room, &id, Answer::Approve, "app")
+            })
+        };
+        let deadline = Utc::now() + TimeDelta::seconds(10);
+        let state = wait_until(&room, &request.id, deadline, Duration::from_millis(20))?;
+        assert_eq!(state, State::Approved);
+        assert_eq!(answering.join().unwrap()?, State::Approved);
+        assert!(pending(&room, Utc::now()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn with_no_answer_the_wait_ends_expired_and_a_late_answer_does_not_land() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let request = file(room, new())?;
+        let deadline = Utc::now() + TimeDelta::milliseconds(100);
+        let state = wait_until(room, &request.id, deadline, Duration::from_millis(20))?;
+        assert_eq!(state, State::Expired);
+        assert_eq!(read(room, &request.id)?.unwrap().state, State::Expired);
+        assert_eq!(
+            answer(room, &request.id, Answer::Approve, "app")?,
+            State::Expired
+        );
+        assert!(pending(room, Utc::now()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_denial_ends_the_wait_and_a_vanished_file_counts_as_no_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let request = file(room, new())?;
+        assert_eq!(
+            answer(room, &request.id, Answer::Deny, "app")?,
+            State::Denied
+        );
+        let deadline = Utc::now() + TimeDelta::seconds(10);
+        assert_eq!(
+            wait_until(room, &request.id, deadline, Duration::from_millis(20))?,
+            State::Denied
+        );
+        let gone = file(room, new())?;
+        fs::remove_file(path(room, &gone.id)?)?;
+        assert_eq!(
+            wait_until(room, &gone.id, deadline, Duration::from_millis(20))?,
+            State::Expired
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_request_left_by_a_crashed_call_is_not_shown_and_old_ones_are_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let now = Utc::now();
+        // Still marked pending, but its call is gone and its deadline passed.
+        let stale = Request::new(new(), now - TimeDelta::minutes(5));
+        let old = Request::new(new(), now - TimeDelta::days(2));
+        fs::create_dir_all(room.join(DIR))?;
+        write(room, &stale)?;
+        write(room, &old)?;
+        fs::write(room.join(DIR).join("broken.json"), b"{")?;
+        assert!(pending(room, now).is_empty());
+        let fresh = file(room, new())?;
+        assert!(read(room, &old.id)?.is_none());
+        assert!(read(room, &stale.id)?.is_some());
+        assert_eq!(pending(room, Utc::now()), [fresh]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unknown_kind_still_reads() -> Result<()> {
+        let mut value = serde_json::to_value(Request::new(new(), Utc::now()))?;
+        assert_eq!(value["kind"], "quota-ask");
+        assert_eq!(value["state"], "pending");
+        value["kind"] = "role-elevation".into();
+        let request: Request = serde_json::from_value(value)?;
+        assert_eq!(request.kind, Kind::Other);
+        Ok(())
+    }
+
+    #[test]
+    fn ids_are_checked_before_they_name_a_file() {
+        assert!(path(Path::new("/room"), "../../etc/passwd").is_err());
+        assert!(read(Path::new("/room"), "x").is_err());
+    }
+}

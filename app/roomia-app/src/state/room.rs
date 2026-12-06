@@ -223,6 +223,8 @@ pub struct QuotaWindow {
     pub reset: Option<String>,
     pub credits: Option<String>,
     pub age: Option<String>,
+    /// From this usage a leader's call waits for the user's approval in this app.
+    pub ask: Option<u8>,
     pub cap: Option<u8>,
     pub level: QuotaLevel,
 }
@@ -419,6 +421,7 @@ impl QuotaWindow {
                 .credits
                 .map(|credits| format!("{:.1}/{:.0} credits", credits.used, credits.cap)),
             age: window.short_age(now.to_utc()),
+            ask: limit.and_then(|limit| limit.ask),
             cap,
             level,
         }
@@ -1066,6 +1069,7 @@ mod tests {
     fn quota_mark_uses_window_percentages() {
         let now = Utc::now();
         let mut limit = Limit {
+            ask: Some(70),
             cap: 85,
             key: String::new(),
             path: PathBuf::new(),
@@ -1084,7 +1088,10 @@ mod tests {
             (Reading::Unknown, QuotaLevel::Good),
         ] {
             let view = QuotaWindow::from_window(&quota_window(used), Some(&limit), &now, 5.0);
-            assert_eq!((view.cap, view.level), (Some(85), level));
+            assert_eq!(
+                (view.ask, view.cap, view.level),
+                (Some(70), Some(85), level)
+            );
         }
         limit.cap = 0;
         let view =

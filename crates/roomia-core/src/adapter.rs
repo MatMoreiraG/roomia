@@ -257,6 +257,9 @@ pub struct Config {
     pub effort: Option<Effort>,
     pub estimate: Option<f64>,
     pub override_quota_prediction: bool,
+    /// The user approved this call at the quota ask level in the app (`call_approval`). Without
+    /// it, dispatch does not start a call past an ask level.
+    pub quota_approved: bool,
     pub worktree: Option<bool>,
     pub timeout: Duration,
     pub hard_timeout: Duration,
@@ -285,6 +288,7 @@ impl Default for Config {
             effort: None,
             estimate: None,
             override_quota_prediction: false,
+            quota_approved: false,
             worktree: None,
             local_ctl: env::var_os("ROOMIA_LOCAL_CTL")
                 .map(PathBuf::from)
@@ -712,6 +716,20 @@ pub(crate) fn call(
     Ok(turn)
 }
 
+/// A call past an ask level starts only after the user approved it in the app; the leader's call
+/// asked before the job existed. Anything else at the ask level (backlog, scheduled or queued
+/// work, a fallback account) has no one waiting to approve it, so it is not started.
+fn unattended_ask(quota: &Quota, ask: Option<quota::AskCrossing>, approved: bool) -> Result<()> {
+    match ask {
+        Some(ask) if !approved => Err(quota::LimitReached(crate::call_approval::unattended(
+            &quota.agent,
+            &ask.details,
+        ))
+        .into()),
+        _ => Ok(()),
+    }
+}
+
 fn run_call(
     adapter: &str,
     room: &Room,
@@ -1002,10 +1020,11 @@ fn run_call(
         .then(|| read_quota(Utc::now()).with_limits(limits.clone()));
     let quota_checked_at = Utc::now();
     if let Some(quota) = &quota {
-        let check = quota.check_caps(
+        let check = quota.check_gate(
             forecast.for_dispatch(config.override_quota_prediction),
             quota_checked_at,
         );
+        let check = check.and_then(|ask| unattended_ask(quota, ask, config.quota_approved));
         if let Some(warning) = quota.limits.warning() {
             check.with_context(|| format!("Warning: {warning}"))?;
         } else {
@@ -2081,6 +2100,34 @@ fn terminate(child: &mut Child) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unapproved_job_at_the_ask_level_is_not_started() {
+        let quota = Quota {
+            agent: "claude2".into(),
+            windows: Vec::new(),
+            limits: quota::Limits::default(),
+            plan: None,
+            error: None,
+        };
+        let ask = || {
+            Some(quota::AskCrossing {
+                window: "5 h".into(),
+                percent: Some(72.0),
+                details: "reached: 5 h 72% (ask 70, cap 85)".into(),
+            })
+        };
+        assert!(unattended_ask(&quota, None, false).is_ok());
+        assert!(unattended_ask(&quota, ask(), true).is_ok());
+        let error = unattended_ask(&quota, ask(), false).unwrap_err();
+        assert!(error.is::<quota::LimitReached>());
+        let text = error.to_string();
+        assert!(text.contains("claude2: quota ask level reached"), "{text}");
+        assert!(
+            text.contains("Not started") && text.contains("backlog"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_missing_program_is_named_in_the_start_error() {

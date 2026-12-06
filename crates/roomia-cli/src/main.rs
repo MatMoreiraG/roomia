@@ -535,6 +535,13 @@ enum LimitsAction {
         five_hour: u8,
         #[arg(long, value_name = "CAP")]
         weekly: u8,
+        /// From this 5 h usage a leader's call waits for approval in the Roomia app. Kept when
+        /// omitted; must be below the cap. General budgets.toml only.
+        #[arg(long, value_name = "ASK", conflicts_with = "room")]
+        five_hour_ask: Option<u8>,
+        /// The weekly ask level, as --five-hour-ask.
+        #[arg(long, value_name = "ASK", conflicts_with = "room")]
+        weekly_ask: Option<u8>,
         #[arg(long)]
         room: bool,
         #[arg(long, requires = "room", value_name = "DATETIME")]
@@ -1283,18 +1290,24 @@ fn run(
                     account,
                     five_hour,
                     weekly,
+                    five_hour_ask,
+                    weekly_ask,
                     room,
                     until,
                 }),
         } => {
             user_terminal()?;
-            let scope = room.then(|| Room::open(room_path)).transpose()?;
-            Budgets::set(
-                &account,
-                five_hour,
-                weekly,
-                scope.as_ref().map(|room| (room.path(), until.as_deref())),
-            )?;
+            if five_hour_ask.is_some() || weekly_ask.is_some() {
+                set_with_asks(&account, (five_hour_ask, five_hour), (weekly_ask, weekly))?;
+            } else {
+                let scope = room.then(|| Room::open(room_path)).transpose()?;
+                Budgets::set(
+                    &account,
+                    five_hour,
+                    weekly,
+                    scope.as_ref().map(|room| (room.path(), until.as_deref())),
+                )?;
+            }
         }
         Action::Limits {
             action: Some(LimitsAction::Clear { account, room: _ }),
@@ -1371,6 +1384,7 @@ fn run(
                     continuation,
                     plan: Some(plan),
                     decision,
+                    interactive: true,
                     ..Default::default()
                 },
                 |_| Ok(None),
@@ -1844,6 +1858,22 @@ fn run(
                 channel.claude_channel,
             )?;
         }
+    }
+    Ok(())
+}
+
+/// `roomia limits set` with an ask level: each window's ask and cap are written together to the
+/// general budgets.toml, keeping a window's current ask when only the other one is given.
+fn set_with_asks(
+    account: &str,
+    five_hour: (Option<u8>, u8),
+    weekly: (Option<u8>, u8),
+) -> Result<()> {
+    use roomia_core::quota::{BudgetsFile, Period};
+    let mut file = BudgetsFile::load_default()?;
+    for (period, (ask, cap)) in [(Period::FiveHour, five_hour), (Period::Weekly, weekly)] {
+        let ask = ask.or_else(|| file.budgets().ask(account, period));
+        file.set_budget(account, period, ask, cap)?;
     }
     Ok(())
 }

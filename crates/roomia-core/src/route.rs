@@ -352,6 +352,7 @@ impl Settings {
                     let limit = match (budgets.limit(account, period), routing) {
                         (Some(mut budget), Some(routing)) if routing.cap < budget.cap => {
                             budget.cap = routing.cap;
+                            budget.ask = budget.ask.filter(|&ask| ask < routing.cap);
                             budget.routing_cap = Some(routing.path);
                             budget
                         }

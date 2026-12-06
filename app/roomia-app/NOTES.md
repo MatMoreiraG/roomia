@@ -40,6 +40,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | `src/views/existing.rs` | yes | the "already running" control, take-over confirmation and flow |
 | `src/views/terminal.rs` | yes | leader panes, Start control, exit bar, close confirmation, theme to terminal |
 | `src/views/close_jobs.rs` | yes | the running jobs dialog on close and its three choices |
+| `src/views/approvals.rs` | yes | the call approval dialog: polling, Approve and Deny, "apply to all pending" |
+| `src/state/approvals.rs` | no | pending call approval requests of every room, the queue shown one at a time, answers |
 | `src/state/settings.rs` | no | settings.json watcher, durations taken from it, the room remembered for `startup.room = "last"` |
 | `src/state/settings_view.rs` | no | Settings view state: pages, the rows of each page, the edit in progress, the save status |
 | `src/state/line_input.rs` | no | single-line text input (cursor, keys) shared by the Settings rows |
@@ -76,7 +78,8 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   at least two room rows at the default minimum window height.
   Account-wide readings come from the selected room's read-only snapshot. The last readings stay
   visible while another room loads. With no selection or no readings, the card says "No quota yet."
-  Each window gets its own line with usage, local reset time, and a cap mark. Credits appear
+  Each window gets its own line with usage, local reset time, an ask mark (orange, when an ask
+  level is set) and a cap mark. Credits appear
   by the account name when available. Bars turn amber within five percentage points of the cap and use
   the bad colour at cap or when limited. Hover over a window for its details and reading age. Core
   flags readings older than one minute as stale. The card hides local accounts and accounts with
@@ -307,6 +310,19 @@ are placeholders until plan slices 5 to 7.
   list) at once; the other leader is not touched.
 - The resume runs in the other leader's folder when it still exists (Claude Code and Codex look
   for sessions by folder), with its account, as `roomia --room ROOM lead ACCOUNT --resume ...`.
+
+## Call approvals
+
+- Core's `call_approval` files one request per call in the room folder's `call-approvals/` when a
+  leader's call would pass a quota ask level. The call waits 60 s for an answer.
+- Every second the app reads the pending requests of every room in the registry whose folder
+  exists, off the UI thread, oldest first. One request at a time shows as a dialog: the room, the
+  agent, the account and its usage, the window detail, the task, and the seconds left.
+- **Approve** or **Deny** writes the answer (`answered_by = "app"`) off the UI thread. With more
+  than one waiting, the "Apply to all pending" toggle answers every request shown in the queue.
+  A request already answered here is not shown again while a stale read still lists it.
+- A request past its 60 s drops from the queue on its own; the waiting call reports that nobody
+  answered. With the app closed, every request ends that way.
 
 ## Not in this step
 

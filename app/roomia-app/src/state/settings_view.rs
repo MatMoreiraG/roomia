@@ -666,31 +666,15 @@ impl MiscTab {
     }
 }
 
+const ASK_HELP: &str = "From this usage a leader's call waits up to 60 s for approval in this \
+    app. Unattended work is not started.";
+const CAP_HELP: &str = "Stop at this usage. No approval passes it.";
+
 const BUDGET_FIELDS: &[Row] = &[
-    row(
-        "five_hour_ask",
-        "5 h ask",
-        RowKind::Whole,
-        "Ask before reaching this usage.",
-    ),
-    row(
-        "five_hour_cap",
-        "5 h cap",
-        RowKind::Whole,
-        "Stop at this usage.",
-    ),
-    row(
-        "weekly_ask",
-        "Weekly ask",
-        RowKind::Whole,
-        "Ask before reaching this usage.",
-    ),
-    row(
-        "weekly_cap",
-        "Weekly cap",
-        RowKind::Whole,
-        "Stop at this usage.",
-    ),
+    row("five_hour_ask", "5 h ask", RowKind::Whole, ASK_HELP),
+    row("five_hour_cap", "5 h cap", RowKind::Whole, CAP_HELP),
+    row("weekly_ask", "Weekly ask", RowKind::Whole, ASK_HELP),
+    row("weekly_cap", "Weekly cap", RowKind::Whole, CAP_HELP),
 ];
 
 const ROUTING_FIELDS: &[Row] = &[

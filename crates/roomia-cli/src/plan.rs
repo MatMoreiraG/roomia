@@ -217,6 +217,8 @@ pub fn dispatch(
                     task: task.n,
                 })),
                 mcp: request.mcp,
+                // The leader waits on the dispatch; a task at an ask level asks in the app.
+                interactive: true,
                 ..Default::default()
             },
             &ask,
