@@ -11,9 +11,9 @@ use std::{
 
 use gpui::{
     AnyElement, Bounds, BoxShadow, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, deferred,
-    div, prelude::*, px, size,
+    KeyDownEvent, MouseButton, ParentElement, Render, SharedString, Styled, Task, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, deferred, div, prelude::*, px,
+    size,
 };
 use roomia_core::settings::{SaveError, Settings, SettingsFile, TomlFile};
 
@@ -62,13 +62,10 @@ impl RoomiaApp {
             theme_source: ThemeSource::new(self.theme_path.clone()),
             settings_source: SettingsSource::new(self.settings_path.clone()),
         };
+        let bounds = Bounds::centered(None, size(px(760.), px(620.)), cx);
         let opened = cx.open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(760.), px(620.)),
-                    cx,
-                ))),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(520.), px(440.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from("Settings")),
@@ -135,7 +132,11 @@ impl SettingsWindow {
         let appearance_file = theme_path
             .as_deref()
             .and_then(|path| TomlFile::load(path).ok());
-        let tasks = vec![Self::watch_files(start.theme_source, start.settings_source, cx)];
+        let tasks = vec![Self::watch_files(
+            start.theme_source,
+            start.settings_source,
+            cx,
+        )];
         Self {
             view: SettingsView::new(),
             theme: start.theme,
@@ -960,7 +961,6 @@ impl SettingsWindow {
                     Saved::Appearance(Ok(file)) => {
                         // The watcher would pick it up too; apply now so the change shows at once.
                         if let Ok(theme) = Theme::parse(file.text()) {
-                            let path = app.theme_path.clone();
                             app.apply_theme(Loaded::File(Box::new(theme)), cx);
                         }
                         app.appearance_file = Some(file);
