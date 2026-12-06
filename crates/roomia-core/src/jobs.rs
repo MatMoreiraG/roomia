@@ -364,7 +364,7 @@ pub struct SessionJob {
 }
 
 // Older jobs recorded the adapter in "agent" and the account only in their plan or cost row.
-/// The user-wide caps from `[chairs]` in `~/.config/roomia/config.toml`.
+/// The user-wide caps from `chairs` in `~/.config/roomia/settings.json` (or `config.toml`).
 #[cfg(not(test))]
 fn user_caps() -> BTreeMap<String, usize> {
     registry::user_caps(env::var_os("HOME").map(PathBuf::from).as_deref())

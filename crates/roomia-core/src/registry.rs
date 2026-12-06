@@ -305,6 +305,10 @@ pub fn parse_caps(text: &str) -> BTreeMap<String, usize> {
     let Some(toml::Value::Table(table)) = root.remove("chairs") else {
         return BTreeMap::new();
     };
+    parse_caps_table(table)
+}
+
+fn parse_caps_table(table: toml::Table) -> BTreeMap<String, usize> {
     table
         .into_iter()
         .filter_map(|(agent, cap)| {
@@ -314,11 +318,22 @@ pub fn parse_caps(text: &str) -> BTreeMap<String, usize> {
         .collect()
 }
 
-/// The caps in `~/.config/roomia/config.toml`; none when the file or section is missing.
+/// The caps in `~/.config/roomia/settings.json` (falling back to `config.toml`); none when
+/// neither file sets them. When both define an agent, `settings.json` wins.
 pub fn user_caps(home: Option<&Path>) -> BTreeMap<String, usize> {
-    home.and_then(|home| fs::read_to_string(home.join(".config/roomia/config.toml")).ok())
+    let Some(home) = home else {
+        return BTreeMap::new();
+    };
+    let dir = home.join(".config/roomia");
+    let mut caps = fs::read_to_string(dir.join("config.toml"))
         .map(|text| parse_caps(&text))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(file) = crate::settings::SettingsFile::load(&dir.join(crate::settings::FILE_NAME))
+        && let Some(table) = file.section_toml("chairs")
+    {
+        caps.extend(parse_caps_table(table));
+    }
+    caps
 }
 
 /// Rooms other than `own` that still exist and have a live job or a job event within `recent` of
@@ -759,5 +774,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(user_caps(Some(dir.path())).get("codex"), Some(&2));
+    }
+
+    #[test]
+    fn reads_chair_caps_from_settings_json_with_config_toml_fallback() {
+        // Only settings.json.
+        let json_only = tempfile::tempdir().unwrap();
+        let config = json_only.path().join(".config/roomia");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("settings.json"),
+            r#"{"chairs": {"codex": 4, "local": 1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            user_caps(Some(json_only.path())),
+            BTreeMap::from([("codex".to_owned(), 4), ("local".to_owned(), 1)])
+        );
+
+        // Only config.toml.
+        let toml_only = tempfile::tempdir().unwrap();
+        let config = toml_only.path().join(".config/roomia");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "[chairs]\ncodex = 2\nclaude = 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            user_caps(Some(toml_only.path())),
+            BTreeMap::from([("claude".to_owned(), 3), ("codex".to_owned(), 2)])
+        );
+
+        // Both present with a conflict: settings.json wins per agent.
+        let both = tempfile::tempdir().unwrap();
+        let config = both.path().join(".config/roomia");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "[chairs]\ncodex = 2\nclaude = 3\n",
+        )
+        .unwrap();
+        fs::write(
+            config.join("settings.json"),
+            r#"{"chairs": {"codex": 5, "local": 1}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            user_caps(Some(both.path())),
+            BTreeMap::from([
+                ("claude".to_owned(), 3),
+                ("codex".to_owned(), 5),
+                ("local".to_owned(), 1),
+            ])
+        );
     }
 }

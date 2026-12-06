@@ -14,13 +14,13 @@
 //!   file changed on disk since it was read, they refuse with [`SaveError::ChangedOnDisk`] and
 //!   write nothing; the caller reloads, then sets the key again if the user wants to keep theirs.
 //!
-//! `config.toml` folds into this file later. Its tables keep their names here (`profile`,
-//! `posture`, `chairs`, `statusline`, see [`RESERVED`]): they are kept as written and not
-//! reported as unknown, and [`SettingsFile::section_toml`] gives one back as a TOML table, so the
-//! readers that parse `config.toml` today can take it unchanged, with `config.toml` as the
-//! fallback when the section is absent.
+//! The `config.toml` sections (`profile`, `posture`, `chairs`, `statusline`, `on_finish`) live
+//! here now. [`Settings`] types their fields, and [`SettingsFile::section_toml`] returns any
+//! section present in the file as a TOML table so callers can apply only the keys set here on top
+//! of `config.toml` as a fallback.
 
 use std::{
+    collections::BTreeMap,
     fmt, fs, io,
     path::{Path, PathBuf},
 };
@@ -37,16 +37,13 @@ pub use toml_file::TomlFile;
 
 pub const FILE_NAME: &str = "settings.json";
 
-/// Top-level tables of `config.toml` that will move here. They are kept and not checked yet.
-pub const RESERVED: [&str; 4] = ["profile", "posture", "chairs", "statusline"];
-
 /// `settings.json` in the roomia config folder.
 pub fn path() -> Option<PathBuf> {
     config_root().map(|root| root.join(FILE_NAME))
 }
 
-/// Every setting the app reads, with its default when the file does not set it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Every general setting, with its default when the file does not set it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub startup: Startup,
@@ -60,6 +57,12 @@ pub struct Settings {
     pub close: Close,
     pub leader: Leader,
     pub terminal: Terminal,
+    pub profile: ProfileSettings,
+    pub posture: PostureSettings,
+    /// Maximum running jobs per agent across all rooms.
+    pub chairs: BTreeMap<String, usize>,
+    pub statusline: StatuslineSettings,
+    pub on_finish: OnFinishSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +128,73 @@ pub struct Terminal {
     pub quit_grace_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProfileSettings {
+    /// Default profile for `roomia init`.
+    pub default: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PostureSettings {
+    /// `auto`, `conserve`, `balanced` or `spend`.
+    pub mode: String,
+    /// Account name for the leader when automatic detection picks the wrong one.
+    #[serde(deserialize_with = "null_as_empty")]
+    pub leader: String,
+    pub tight_used: f64,
+    pub ahead_of_pace: f64,
+    pub spare_left: f64,
+    pub spare_within: f64,
+    pub avoid_used: f64,
+    pub stale_minutes: u64,
+    pub remind_minutes: u64,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub conserve: String,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub balanced: String,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub spend: String,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub unknown: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatuslineSettings {
+    pub keep_prompts: usize,
+    pub keep_minutes: f64,
+    /// `auto` or `leader`.
+    pub dismiss: String,
+    pub leader_grace: f64,
+    pub quota: bool,
+    pub role: bool,
+    pub chair: bool,
+    pub time: bool,
+    pub account: bool,
+    /// `auto`, `always` or `never`.
+    pub model: String,
+    pub default_models: BTreeMap<String, String>,
+    /// `nerd` or `text`.
+    pub icons: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OnFinishSettings {
+    pub report: bool,
+    pub channel: bool,
+    pub leave_after: f64,
+}
+
+fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 impl Default for Startup {
     fn default() -> Self {
         Self {
@@ -186,6 +256,63 @@ impl Default for Leader {
 impl Default for Terminal {
     fn default() -> Self {
         Self { quit_grace_ms: 500 }
+    }
+}
+
+impl Default for ProfileSettings {
+    fn default() -> Self {
+        Self {
+            default: crate::profile::STANDARD.into(),
+        }
+    }
+}
+
+impl Default for PostureSettings {
+    fn default() -> Self {
+        Self {
+            mode: "auto".into(),
+            leader: String::new(),
+            tight_used: 80.0,
+            ahead_of_pace: 20.0,
+            spare_left: 30.0,
+            spare_within: 0.15,
+            avoid_used: 90.0,
+            stale_minutes: 30,
+            remind_minutes: 30,
+            conserve: String::new(),
+            balanced: String::new(),
+            spend: String::new(),
+            unknown: String::new(),
+        }
+    }
+}
+
+impl Default for StatuslineSettings {
+    fn default() -> Self {
+        Self {
+            keep_prompts: 5,
+            keep_minutes: 15.0,
+            dismiss: "auto".into(),
+            leader_grace: 120.0,
+            quota: true,
+            role: true,
+            chair: true,
+            time: true,
+            account: true,
+            model: "auto".into(),
+            default_models: BTreeMap::new(),
+            icons: "nerd".into(),
+        }
+    }
+}
+
+impl Default for OnFinishSettings {
+    fn default() -> Self {
+        Self {
+            report: true,
+            channel: true,
+            leave_after: 2.0,
+        }
     }
 }
 
@@ -383,7 +510,214 @@ pub const FIELDS: &[Field] = &[
         applies: Applies::Live,
         help: "The same on a platform quit, where the app cannot wait long.",
     },
+    Field {
+        key: "profile.default",
+        label: "Default profile",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Profile used by roomia init when none is named.",
+    },
+    Field {
+        key: "posture.mode",
+        label: "Posture mode",
+        kind: Kind::Choice(&["auto", "conserve", "balanced", "spend"]),
+        applies: Applies::Live,
+        help: "auto computes posture from quota; the other choices force that mode.",
+    },
+    Field {
+        key: "posture.leader",
+        label: "Default leader account",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Account name when automatic detection picks the wrong leader. Empty: auto.",
+    },
+    Field {
+        key: "posture.stale_minutes",
+        label: "Stale quota reading",
+        kind: number(0, 43_200, "min"),
+        applies: Applies::Live,
+        help: "Leader readings older than this count as stale for posture.",
+    },
+    Field {
+        key: "posture.remind_minutes",
+        label: "Posture reminder interval",
+        kind: number(0, 43_200, "min"),
+        applies: Applies::Live,
+        help: "Repeat the posture hint after this many minutes; 0 only on a mode change.",
+    },
+    Field {
+        key: "posture.conserve",
+        label: "Conserve advice",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Replaces the built-in conserve advice when non-empty.",
+    },
+    Field {
+        key: "posture.balanced",
+        label: "Balanced advice",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Replaces the built-in balanced advice when non-empty.",
+    },
+    Field {
+        key: "posture.spend",
+        label: "Spend advice",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Replaces the built-in spend advice when non-empty.",
+    },
+    Field {
+        key: "posture.unknown",
+        label: "Unknown-posture advice",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "Replaces the built-in advice when quota is unknown.",
+    },
+    Field {
+        key: "statusline.keep_prompts",
+        label: "Status line finished prompts",
+        kind: number(0, 1_000, "prompts"),
+        applies: Applies::Live,
+        help: "Prompts a completed job stays on the status line.",
+    },
+    Field {
+        key: "statusline.dismiss",
+        label: "Status line dismiss mode",
+        kind: Kind::Choice(&["auto", "leader"]),
+        applies: Applies::Live,
+        help: "auto drops finished jobs on timers; leader lets the leader dismiss them.",
+    },
+    Field {
+        key: "statusline.quota",
+        label: "Status line quota",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Show the leader's quota readings and warnings.",
+    },
+    Field {
+        key: "statusline.role",
+        label: "Status line role",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Show each job's role in parentheses.",
+    },
+    Field {
+        key: "statusline.chair",
+        label: "Status line chair",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Show the chair marker on each job.",
+    },
+    Field {
+        key: "statusline.time",
+        label: "Status line elapsed time",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Show how long each job has been running.",
+    },
+    Field {
+        key: "statusline.account",
+        label: "Status line account number",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Show the account number next to the agent icon.",
+    },
+    Field {
+        key: "statusline.model",
+        label: "Status line model",
+        kind: Kind::Choice(&["auto", "always", "never"]),
+        applies: Applies::Live,
+        help: "auto shows the model only when it differs from the agent's default.",
+    },
+    Field {
+        key: "statusline.icons",
+        label: "Status line icons",
+        kind: Kind::Choice(&["nerd", "text"]),
+        applies: Applies::Live,
+        help: "Icon style for the terminal status line.",
+    },
+    Field {
+        key: "on_finish.report",
+        label: "Report unread finishes",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Tell the leader to report unread finished jobs on the next interaction.",
+    },
+    Field {
+        key: "on_finish.channel",
+        label: "Claude Code job notices",
+        kind: Kind::Bool,
+        applies: Applies::Live,
+        help: "Send background-job completion notices to a Claude Code leader.",
+    },
 ];
+
+/// Floating-point keys from `config.toml` that live in `Settings` outside [`FIELDS`].
+struct FloatField {
+    key: &'static str,
+    min: f64,
+    max: Option<f64>,
+}
+
+const FLOAT_FIELDS: &[FloatField] = &[
+    FloatField {
+        key: "posture.tight_used",
+        min: 0.0,
+        max: Some(100.0),
+    },
+    FloatField {
+        key: "posture.ahead_of_pace",
+        min: 0.0,
+        max: Some(100.0),
+    },
+    FloatField {
+        key: "posture.spare_left",
+        min: 0.0,
+        max: Some(100.0),
+    },
+    FloatField {
+        key: "posture.spare_within",
+        min: 0.0,
+        max: Some(1.0),
+    },
+    FloatField {
+        key: "posture.avoid_used",
+        min: 0.0,
+        max: Some(100.0),
+    },
+    FloatField {
+        key: "statusline.keep_minutes",
+        min: 0.0,
+        max: None,
+    },
+    FloatField {
+        key: "statusline.leader_grace",
+        min: 0.0,
+        max: None,
+    },
+    FloatField {
+        key: "on_finish.leave_after",
+        min: 0.0,
+        max: None,
+    },
+];
+
+fn float_field(key: &str) -> Option<&'static FloatField> {
+    FLOAT_FIELDS.iter().find(|field| field.key == key)
+}
+
+fn is_known_key(key: &str) -> bool {
+    field(key).is_some() || float_field(key).is_some() || key == "statusline.default_models"
+}
+
+fn is_known_section(section: &str) -> bool {
+    let prefix = format!("{section}.");
+    FIELDS.iter().any(|field| field.key.starts_with(&prefix))
+        || FLOAT_FIELDS
+            .iter()
+            .any(|field| field.key.starts_with(&prefix))
+        || section == "statusline"
+}
 
 /// The field for a dotted key.
 pub fn field(key: &str) -> Option<&'static Field> {
@@ -498,8 +832,13 @@ impl SettingsFile {
 
     /// Sets one known key and saves the file, leaving every other key as it was.
     pub fn set(&mut self, key: &str, value: Value) -> Result<(), SaveError> {
-        let field = field(key).ok_or_else(|| SaveError::Invalid(format!("no setting {key}")))?;
-        check_value(field, &value).map_err(SaveError::Invalid)?;
+        if let Some(field) = field(key) {
+            check_value(field, &value).map_err(SaveError::Invalid)?;
+        } else if let Some(field) = float_field(key) {
+            check_float_value(field, &value).map_err(SaveError::Invalid)?;
+        } else {
+            return Err(SaveError::Invalid(format!("no setting {key}")));
+        }
         let mut root = self.root.clone();
         insert(&mut root, key, value).map_err(SaveError::Invalid)?;
         self.save(root)
@@ -507,7 +846,7 @@ impl SettingsFile {
 
     /// Removes one key from the file so its default applies again, and saves.
     pub fn unset(&mut self, key: &str) -> Result<(), SaveError> {
-        if field(key).is_none() {
+        if field(key).is_none() && float_field(key).is_none() {
             return Err(SaveError::Invalid(format!("no setting {key}")));
         }
         if get(&self.root, key).is_none() {
@@ -518,8 +857,8 @@ impl SettingsFile {
         self.save(root)
     }
 
-    /// One of the [`RESERVED`] `config.toml` tables, as TOML, when the file has it. JSON `null`
-    /// has no TOML form and is left out.
+    /// One of the file's sections as a TOML table, when the file has it. JSON `null` has no TOML
+    /// form and is left out.
     pub fn section_toml(&self, name: &str) -> Option<toml::Table> {
         match to_toml(self.root.get(name)?)? {
             toml::Value::Table(table) => Some(table),
@@ -603,21 +942,56 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             check_value(field, value)?;
         }
     }
+    for field in FLOAT_FIELDS {
+        let mut parts = field.key.split('.');
+        let section = parts.next().unwrap_or_default();
+        if parts.next().is_some()
+            && let Some(value) = root.get(section)
+            && !value.is_object()
+        {
+            return Err(format!("{section} must be an object ({{ ... }})"));
+        }
+        if let Some(value) = get(root, field.key) {
+            check_float_value(field, value)?;
+        }
+    }
+    if let Some(chairs) = root.get("chairs") {
+        let Some(table) = chairs.as_object() else {
+            return Err("chairs must be an object ({ ... })".into());
+        };
+        for (agent, value) in table {
+            let valid = value
+                .as_u64()
+                .and_then(|cap| usize::try_from(cap).ok())
+                .is_some_and(|cap| cap > 0);
+            if !valid {
+                return Err(format!("chairs.{agent} must be a positive whole number"));
+            }
+        }
+    }
+    if let Some(models) = get(root, "statusline.default_models") {
+        let Some(table) = models.as_object() else {
+            return Err("statusline.default_models must be an object ({ ... })".into());
+        };
+        for (agent, value) in table {
+            if !value.is_string() {
+                return Err(format!("statusline.default_models.{agent} must be text"));
+            }
+        }
+    }
     let settings: Settings =
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
     let mut unknown = Vec::new();
     for (key, value) in root {
-        if RESERVED.contains(&key.as_str()) || FIELDS.iter().any(|field| field.key == key) {
+        if key == "chairs" || FIELDS.iter().any(|field| field.key == key) {
             continue;
         }
-        let prefix = format!("{key}.");
-        let section = FIELDS.iter().any(|field| field.key.starts_with(&prefix));
         match value {
-            Value::Object(table) if section => unknown.extend(
+            Value::Object(table) if is_known_section(key) => unknown.extend(
                 table
                     .keys()
                     .map(|sub| format!("{key}.{sub}"))
-                    .filter(|full| field(full).is_none()),
+                    .filter(|full| !is_known_key(full)),
             ),
             _ => unknown.push(key.clone()),
         }
@@ -638,11 +1012,51 @@ fn check_value(field: &Field, value: &Value) -> Result<(), String> {
             _ => Err(format!("{key} must be one of {}", words.join(", "))),
         },
         Kind::Text => match value.as_str() {
+            None if value.is_null() && is_nullable_text(key) => Ok(()),
             None => Err(format!("{key} must be text")),
             Some(text) if key == "startup.room" => check_room(text),
+            Some(text) if key == "profile.default" => check_profile_name(text),
             Some(_) => Ok(()),
         },
         Kind::Bool => Ok(()),
+    }
+}
+
+fn is_nullable_text(key: &str) -> bool {
+    matches!(
+        key,
+        "posture.leader"
+            | "posture.conserve"
+            | "posture.balanced"
+            | "posture.spend"
+            | "posture.unknown"
+    )
+}
+
+fn check_float_value(field: &FloatField, value: &Value) -> Result<(), String> {
+    let key = field.key;
+    let Some(number) = value.as_f64().filter(|number| number.is_finite()) else {
+        return Err(format!("{key} must be a number"));
+    };
+    if number < field.min {
+        return Err(format!("{key} must be at least {}", field.min));
+    }
+    if let Some(max) = field.max
+        && number > max
+    {
+        return Err(format!("{key} must be from {} to {max}", field.min));
+    }
+    Ok(())
+}
+
+fn check_profile_name(text: &str) -> Result<(), String> {
+    if crate::profile::valid_name(text) {
+        Ok(())
+    } else {
+        Err(
+            "profile.default must be a valid profile name (lowercase letters, digits, - and _)"
+                .into(),
+        )
     }
 }
 
@@ -821,6 +1235,22 @@ mod tests {
                 "absolute folder path",
             ),
             ("{\"close\": {\"confirm_running\": 1}}", "true or false"),
+            (
+                "{\"profile\": {\"default\": \"../bad\"}}",
+                "valid profile name",
+            ),
+            ("{\"posture\": {\"spare_within\": 2.0}}", "from 0 to 1"),
+            ("{\"chairs\": {\"codex\": 0}}", "positive whole number"),
+            (
+                "{\"chairs\": {\"codex\": \"two\"}}",
+                "positive whole number",
+            ),
+            ("{\"statusline\": {\"keep_minutes\": -1}}", "at least 0"),
+            (
+                "{\"statusline\": {\"default_models\": {\"claude\": 1}}}",
+                "must be text",
+            ),
+            ("{\"on_finish\": {\"leave_after\": -2}}", "at least 0"),
             ("[1, 2]", "one JSON object"),
             ("{\"poll\": {\n  \"room_ms\": 1000,\n}", "line 3"),
         ] {
@@ -861,13 +1291,20 @@ mod tests {
             check_value(field, &value).unwrap();
             assert_eq!(Settings::default().value(field.key), Some(value));
         }
-        // Every key of the struct is in the field list.
+        // Every key of the struct is known to check() and none shows up as unknown.
         let defaults = serde_json::to_value(Settings::default()).unwrap();
-        for (key, value) in defaults.as_object().unwrap() {
+        let root = defaults.as_object().unwrap();
+        let (parsed, unknown) = check(root).unwrap();
+        assert_eq!(parsed, Settings::default());
+        assert!(unknown.is_empty(), "{unknown:?}");
+        for (key, value) in root {
+            if key == "chairs" {
+                continue;
+            }
             match value {
                 Value::Object(table) => {
                     for sub in table.keys() {
-                        assert!(field(&format!("{key}.{sub}")).is_some(), "{key}.{sub}");
+                        assert!(is_known_key(&format!("{key}.{sub}")), "{key}.{sub}");
                     }
                 }
                 _ => assert!(field(key).is_some(), "{key}"),
@@ -876,13 +1313,34 @@ mod tests {
     }
 
     #[test]
-    fn reserved_config_tables_come_back_as_toml() {
+    fn config_sections_parse_into_typed_settings_and_come_back_as_toml() {
         let (_dir, path) = file(
-            r#"{"posture": {"mode": "auto", "tight_used": 70.5, "leader": null},
-                "chairs": {"claude": 2}}"#,
+            r#"{"profile": {"default": "mine"},
+                "posture": {"mode": "auto", "tight_used": 70.5, "leader": null},
+                "chairs": {"claude": 2},
+                "statusline": {"keep_prompts": 3, "keep_minutes": 8.5, "icons": "text",
+                    "default_models": {"claude": "sonnet"}},
+                "on_finish": {"report": false, "leave_after": 4.5}}"#,
         );
         let file = SettingsFile::load(&path).unwrap();
         assert!(file.unknown().is_empty());
+        assert_eq!(file.settings().profile.default, "mine");
+        assert_eq!(file.settings().posture.tight_used, 70.5);
+        assert!(file.settings().posture.leader.is_empty());
+        assert_eq!(file.settings().chairs.get("claude"), Some(&2));
+        assert_eq!(file.settings().statusline.keep_prompts, 3);
+        assert_eq!(file.settings().statusline.keep_minutes, 8.5);
+        assert_eq!(file.settings().statusline.icons, "text");
+        assert_eq!(
+            file.settings()
+                .statusline
+                .default_models
+                .get("claude")
+                .map(String::as_str),
+            Some("sonnet")
+        );
+        assert!(!file.settings().on_finish.report);
+        assert_eq!(file.settings().on_finish.leave_after, 4.5);
         let posture = file.section_toml("posture").unwrap();
         assert_eq!(posture["mode"].as_str(), Some("auto"));
         assert_eq!(posture["tight_used"].as_float(), Some(70.5));
@@ -894,6 +1352,31 @@ mod tests {
         )]))
         .unwrap();
         assert_eq!(crate::registry::parse_caps(&text)["claude"], 2);
-        assert_eq!(file.section_toml("statusline"), None);
+        assert!(file.section_toml("statusline").is_some());
+    }
+
+    #[test]
+    fn unknown_keys_inside_config_sections_are_reported_and_kept_on_save() {
+        let (_dir, path) = file(
+            r#"{"posture": {"mode": "balanced", "later": 1},
+                "statusline": {"icons": "text", "future": true},
+                "profile": {"default": "mine", "extra": "x"}}"#,
+        );
+        let mut file = SettingsFile::load(&path).unwrap();
+        let mut unknown = file.unknown().to_vec();
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            ["posture.later", "profile.extra", "statusline.future"]
+        );
+        file.set("profile.default", json!("other")).unwrap();
+        file.set("posture.tight_used", json!(72.5)).unwrap();
+        let back: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(back["profile"], json!({"default": "other", "extra": "x"}));
+        assert_eq!(
+            back["posture"],
+            json!({"mode": "balanced", "later": 1, "tight_used": 72.5})
+        );
+        assert_eq!(back["statusline"], json!({"icons": "text", "future": true}));
     }
 }
