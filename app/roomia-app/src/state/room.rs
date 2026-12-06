@@ -193,7 +193,10 @@ fn busy_chairs(chairs: &[Chair]) -> usize {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaRow {
+    /// The name shown, which a `[names]` entry may have changed (`copilot` shown as `work`).
     pub account: String,
+    /// The program, from the account's real agent name: what the rows are grouped by.
+    pub program: String,
     pub status: QuotaStatus,
 }
 
@@ -249,9 +252,8 @@ impl QuotaRow {
             .iter()
             .filter_map(|account| {
                 if account.adapter == Agent::Local {
-                    return local.map(|local| Self {
-                        account: account.account.clone(),
-                        status: QuotaStatus::local(local.ready, &local.reason),
+                    return local.map(|local| {
+                        Self::of(account, QuotaStatus::local(local.ready, &local.reason))
                     });
                 }
                 Self::from_account(account, now, near_cap)
@@ -268,10 +270,7 @@ impl QuotaRow {
     ) -> Option<Self> {
         let quota = &account.quota;
         if let Some(allowance) = &account.free_allowance {
-            return Some(Self {
-                account: account.account.clone(),
-                status: QuotaStatus::opencode(allowance, now),
-            });
+            return Some(Self::of(account, QuotaStatus::opencode(allowance, now)));
         }
         // The local agent's row comes from the room's local readiness (`from_accounts`).
         if account.account == "local"
@@ -301,10 +300,15 @@ impl QuotaRow {
                     .collect(),
             )
         };
-        Some(Self {
+        Some(Self::of(account, status))
+    }
+
+    fn of(account: &AccountQuota, status: QuotaStatus) -> Self {
+        Self {
             account: account.account.clone(),
+            program: program_of(&account.quota.agent).to_owned(),
             status,
-        })
+        }
     }
 }
 
@@ -478,15 +482,13 @@ fn split_family(name: &str) -> (&str, Option<&str>) {
 /// alphabetically. A program with more than one block is boxed.
 pub fn group_quotas(rows: &[QuotaRow]) -> Vec<QuotaProgram> {
     let mut sorted: Vec<&QuotaRow> = rows.iter().collect();
-    sorted.sort_by(|a, b| {
-        (program_of(&a.account), &a.account).cmp(&(program_of(&b.account), &b.account))
-    });
+    sorted.sort_by(|a, b| (&a.program, &a.account).cmp(&(&b.program, &b.account)));
     let mut programs: Vec<QuotaProgram> = Vec::new();
     for row in &sorted {
-        let program = program_of(&row.account);
+        let program = row.program.as_str();
         let accounts_in_program = sorted
             .iter()
-            .filter(|other| program_of(&other.account) == program)
+            .filter(|other| other.program == program)
             .count();
         let blocks = row_blocks(row, accounts_in_program > 1);
         match programs.last_mut() {
@@ -1308,6 +1310,7 @@ mod tests {
             .into_iter()
             .map(|account| QuotaRow {
                 account: account.into(),
+                program: account.into(),
                 status: status("Available"),
             })
             .collect();
@@ -1427,10 +1430,29 @@ mod tests {
     fn windows_row(account: &str, names: &[&str]) -> QuotaRow {
         QuotaRow {
             account: account.into(),
+            program: program_of(account).to_owned(),
             status: QuotaStatus::Windows(
                 names.iter().map(|name| named_window(name, 10.0)).collect(),
             ),
         }
+    }
+
+    #[test]
+    fn a_renamed_account_stays_in_its_program() {
+        // `[names]` shows `claude2` as `work`; the row still groups under claude.
+        let mut renamed = windows_row("claude2", &["5 h"]);
+        renamed.account = "work".into();
+        let tree = group_quotas(&[windows_row("claude", &["5 h"]), renamed]);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].name, "claude");
+        let titles: Vec<_> = tree[0].blocks.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["claude", "work"]);
+        // And the row built from an account takes the program from the real agent name.
+        let row = QuotaRow::from_account(&monthly_account(), &Utc::now(), 5.0).unwrap();
+        assert_eq!(
+            (row.account.as_str(), row.program.as_str()),
+            ("work", "copilot")
+        );
     }
 
     fn block_shape(program: &QuotaProgram) -> Vec<(&str, Vec<&str>)> {
@@ -1492,6 +1514,7 @@ mod tests {
     fn programs_are_alphabetical_and_errors_stay_in_their_account() {
         let error = QuotaRow {
             account: "codex".into(),
+            program: "codex".into(),
             status: QuotaStatus::Error("No login".into()),
         };
         let tree = group_quotas(&[

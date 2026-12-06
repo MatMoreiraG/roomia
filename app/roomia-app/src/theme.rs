@@ -974,17 +974,22 @@ impl ThemeSource {
         if !self.watch.changed() {
             return None;
         }
-        let Some(path) = self.watch.path() else {
-            return Some(Loaded::Default);
-        };
-        Some(match fs::read_to_string(path) {
+        Some(self.watch.path().map_or(Loaded::Default, Loaded::read))
+    }
+}
+
+impl Loaded {
+    /// The theme file at `path`: defaults only when it does not exist; any other read error
+    /// (permissions, not UTF-8) is an error, so the current theme stays.
+    pub fn read(path: &Path) -> Self {
+        match fs::read_to_string(path) {
             Ok(text) => match Theme::parse(&text) {
                 Ok(theme) => Loaded::File(Box::new(theme)),
                 Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Default,
             Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
-        })
+        }
     }
 }
 
@@ -1143,5 +1148,19 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert_eq!(source.poll(), Some(Loaded::Default));
         assert_eq!(ThemeSource::new(None).poll(), Some(Loaded::Default));
+    }
+
+    #[test]
+    fn only_a_missing_file_reads_as_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            Loaded::read(&dir.path().join("theme.toml")),
+            Loaded::Default
+        );
+        // A folder in the file's place cannot be read: an error, not a silent reset.
+        assert!(matches!(Loaded::read(dir.path()), Loaded::Error(_)));
+        let bytes = dir.path().join("bytes.toml");
+        fs::write(&bytes, [0xff, 0xfe]).unwrap();
+        assert!(matches!(Loaded::read(&bytes), Loaded::Error(_)));
     }
 }

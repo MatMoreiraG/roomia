@@ -406,6 +406,15 @@ impl SettingsView {
             self.switch_to = None;
         }
     }
+
+    /// Enter in the open input: its text, closing the input. While another save runs the input
+    /// stays open with the text and this returns `None`, since the save would be dropped.
+    pub fn submit(&mut self) -> Option<String> {
+        if self.busy {
+            return None;
+        }
+        self.editing.take().map(|(_, input)| input.text())
+    }
 }
 
 /// The row of a page with this key.
@@ -1540,5 +1549,20 @@ mod tests {
         let page = RoomPage::read(room, true).unwrap();
         assert!(!page.differs());
         assert!(!room.join(custom::FILE).exists());
+    }
+
+    #[test]
+    fn enter_while_a_save_runs_keeps_the_edit() {
+        let mut view = SettingsView::new();
+        view.editing = Some(("max_chairs".into(), LineInput::new("7")));
+        view.busy = true;
+        assert_eq!(view.submit(), None);
+        assert_eq!(
+            view.editing,
+            Some(("max_chairs".into(), LineInput::new("7")))
+        );
+        view.busy = false;
+        assert_eq!(view.submit().as_deref(), Some("7"));
+        assert_eq!(view.editing, None);
     }
 }

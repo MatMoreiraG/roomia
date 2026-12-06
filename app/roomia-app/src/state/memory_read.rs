@@ -62,15 +62,39 @@ pub fn create_user_note(room_path: &Path) -> Result<String, String> {
     Err("Could not find an unused user-note filename.".into())
 }
 
-pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result<(), String> {
+/// `user/NAME.md`: the only notes the app writes.
+fn is_user_note(relative: &str) -> bool {
     let rel = Path::new(relative);
-    let valid_path = rel.components().count() == 2
+    rel.components().count() == 2
         && matches!(
             rel.components().next(),
             Some(Component::Normal(folder)) if folder == "user"
         )
-        && rel.extension().is_some_and(|extension| extension == "md");
-    if !valid_path {
+        && rel.extension().is_some_and(|extension| extension == "md")
+}
+
+/// Removes a note "New note" created when the editor closes without saving it, if the file is
+/// still empty (anything written to it on disk is kept). Returns whether it was removed.
+pub fn discard_empty_note(room_path: &Path, relative: &str) -> Result<bool, String> {
+    if !is_user_note(relative) {
+        return Ok(false);
+    }
+    let room = open_room(room_path)?;
+    let path = Vault::at(room.path(), &room.workspace())
+        .root()
+        .join(relative);
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => fs::remove_file(&path)
+            .map(|()| true)
+            .map_err(|error| format!("Could not remove {}: {error}", path.display())),
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("Could not read {}: {error}", path.display())),
+    }
+}
+
+pub fn save_user_note(room_path: &Path, relative: &str, content: &str) -> Result<(), String> {
+    if !is_user_note(relative) {
         return Err("Only notes directly inside the vault's user folder can be saved.".into());
     }
     let room = open_room(room_path)?;
@@ -179,5 +203,34 @@ mod tests {
         let (_project, room_path) = test_room(temp.path());
         assert!(save_user_note(&room_path, "../knowledge/agent.md", "x").is_err());
         assert!(save_user_note(&room_path, "user/nested/note.md", "x").is_err());
+    }
+
+    #[test]
+    fn closing_an_unsaved_new_note_removes_only_an_empty_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        let room = Room::open(&room_path).unwrap();
+        let root = Vault::at(&room_path, &room.workspace()).root().to_owned();
+
+        let empty = create_user_note(&room_path).unwrap();
+        assert_eq!(discard_empty_note(&room_path, &empty), Ok(true));
+        assert!(!root.join(&empty).exists());
+        // Already gone: nothing to do.
+        assert_eq!(discard_empty_note(&room_path, &empty), Ok(false));
+
+        // Text written to the file by another program stays.
+        let written = create_user_note(&room_path).unwrap();
+        fs::write(root.join(&written), "kept").unwrap();
+        assert_eq!(discard_empty_note(&room_path, &written), Ok(false));
+        assert!(root.join(&written).exists());
+
+        // Never outside `user/`.
+        fs::create_dir_all(root.join("knowledge")).unwrap();
+        fs::write(root.join("knowledge/empty.md"), "").unwrap();
+        assert_eq!(
+            discard_empty_note(&room_path, "knowledge/empty.md"),
+            Ok(false)
+        );
+        assert!(root.join("knowledge/empty.md").exists());
     }
 }

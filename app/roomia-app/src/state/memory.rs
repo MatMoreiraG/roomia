@@ -422,9 +422,25 @@ impl MemoryTab {
     pub fn finish_save(&mut self, result: Result<(), String>) {
         self.saving = false;
         match result {
-            Ok(()) => self.error = None,
+            Ok(()) => {
+                self.error = None;
+                // Saved once, the note is the user's even if empty.
+                if let Some(editor) = &mut self.editor {
+                    editor.is_new = false;
+                }
+            }
             Err(error) => self.error = Some(error),
         }
+    }
+
+    /// Closes the editor. Returns the path of a note created by "New note" and never saved, for
+    /// the caller to remove if it is still empty on disk.
+    pub fn close_editor(&mut self) -> Option<String> {
+        self.error = None;
+        self.editor
+            .take()
+            .filter(|editor| editor.is_new)
+            .map(|editor| editor.path)
     }
 }
 
@@ -806,5 +822,20 @@ pub(crate) mod tests {
         outdated.state = Staleness::MaybeOutdated;
         assert!(is_faded(&outdated));
         assert!(is_thick_border(&outdated));
+    }
+
+    #[test]
+    fn closing_a_new_note_before_saving_hands_back_its_path() {
+        let mut tab = MemoryTab::default();
+        tab.open_new_note("user/note-1.md".into());
+        assert_eq!(tab.close_editor().as_deref(), Some("user/note-1.md"));
+        assert!(tab.editor.is_none());
+
+        tab.open_new_note("user/note-2.md".into());
+        tab.finish_save(Ok(()));
+        assert_eq!(tab.close_editor(), None);
+
+        tab.begin_edit("user/old.md".into(), "text".into(), false);
+        assert_eq!(tab.close_editor(), None);
     }
 }
