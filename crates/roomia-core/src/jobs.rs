@@ -5476,8 +5476,7 @@ mod tests {
     }
 
     #[test]
-    fn a_merge_whose_process_died_is_blocked_and_a_later_recovery_still_lands_it() -> Result<()>
-    {
+    fn a_merge_whose_process_died_is_blocked_and_a_later_recovery_still_lands_it() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let jobs = Jobs(temp.path().join("jobs"));
         fs::create_dir(&jobs.0)?;
@@ -5497,7 +5496,12 @@ mod tests {
         jobs.save(&dead)?;
 
         let summaries = statusline_jobs(temp.path());
-        let status = |id: &str| summaries.iter().find(|job| job.id == id).map(|job| job.status);
+        let status = |id: &str| {
+            summaries
+                .iter()
+                .find(|job| job.id == id)
+                .map(|job| job.status)
+        };
         assert_eq!(status("live1"), Some(Status::Merging));
         assert_eq!(status("dead1"), Some(Status::Blocked));
 
