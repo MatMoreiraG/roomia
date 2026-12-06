@@ -20,4 +20,4 @@ unused optional `gpui_platform` dependency in `roomia-term`.
 
 **Unavailable references:** `.roomia/deliverables/vault-structure/final.md` and
 `.roomia/deliverables/app-jobs-tab.md` were not present in this checkout. The referenced board and
-minutes under `/home/user/lab/project/.roomia/` could not be read because access was denied.
+minutes under `<room>/.roomia/` could not be read because access was denied.
