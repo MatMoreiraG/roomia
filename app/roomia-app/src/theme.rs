@@ -253,6 +253,13 @@ pub struct Sizes {
     pub jobs_agent_width: f32,
     pub jobs_model_width: f32,
     pub jobs_duration_width: f32,
+    /// Height of the one line inside the closed Plan and Merge queue cards.
+    pub top_card_height: f32,
+    /// The tallest a Plan or Merge queue dropdown grows before it scrolls.
+    pub top_menu_max_height: f32,
+    /// Columns of a dropdown row: who ran it and its state; the title takes the rest.
+    pub top_menu_who_width: f32,
+    pub top_menu_state_width: f32,
     pub quota_card_height: f32,
     pub quota_card_min_height: f32,
     /// The largest share of the sidebar the quota card can occupy.
@@ -562,6 +569,10 @@ impl Default for Sizes {
             jobs_agent_width: 96.0,
             jobs_model_width: 150.0,
             jobs_duration_width: 64.0,
+            top_card_height: 24.0,
+            top_menu_max_height: 360.0,
+            top_menu_who_width: 170.0,
+            top_menu_state_width: 72.0,
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
@@ -587,6 +598,11 @@ impl Default for Sizes {
 impl Sizes {
     pub fn card_strip_height(&self) -> f32 {
         self.card_head_height + 2.0 * self.card_border_width
+    }
+
+    /// The closed Plan and Merge queue cards: one line and their border.
+    pub fn top_strip_height(&self) -> f32 {
+        self.top_card_height + 2.0 * self.card_border_width
     }
 
     pub fn card_body_pad_y(&self) -> f32 {
@@ -739,6 +755,10 @@ impl Theme {
             ("jobs_agent_width", s.jobs_agent_width),
             ("jobs_model_width", s.jobs_model_width),
             ("jobs_duration_width", s.jobs_duration_width),
+            ("top_card_height", s.top_card_height),
+            ("top_menu_max_height", s.top_menu_max_height),
+            ("top_menu_who_width", s.top_menu_who_width),
+            ("top_menu_state_width", s.top_menu_state_width),
         ] {
             if !(value.is_finite() && value > 0.0) {
                 return Err(format!("sizes.{name} must be a positive number"));

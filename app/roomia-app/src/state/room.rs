@@ -15,6 +15,8 @@ use roomia_core::{
     view::{AccountQuota, JobView, LeaderView, RoomView},
 };
 
+use super::{merge::MergeSummary, plans::PlanSummary};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomDetails {
     pub room: PathBuf,
@@ -42,6 +44,9 @@ pub struct RoomDetails {
     /// `read::room`.
     pub existing: Vec<super::existing::ExistingLeader>,
     pub last_session: Option<LastSession>,
+    /// The newest saved plan with its tasks' states; filled by `read::room`.
+    pub plan: Result<Option<PlanSummary>, String>,
+    pub merge: MergeSummary,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -374,6 +379,7 @@ impl RoomDetails {
         details.quotas = QuotaRow::from_accounts(&view.quotas, &now.with_timezone(&Local));
         details.quota_age_seconds = newest_quota_age(&view.quotas, now);
         details.unread = view.unread.len();
+        details.merge = MergeSummary::build(&view.merge_queue, &view.room, &view.jobs);
         details
     }
 
@@ -434,6 +440,8 @@ impl RoomDetails {
             lead_choices: Vec::new(),
             existing: Vec::new(),
             last_session: None,
+            plan: Ok(None),
+            merge: MergeSummary::default(),
         }
     }
 }

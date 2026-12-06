@@ -2,11 +2,14 @@
 //! Reads go through `read`, which the views run on background threads.
 
 pub mod closing;
+pub mod dropdown;
 pub mod existing;
 pub mod job_read;
 pub mod jobs;
 pub mod leader;
 pub mod leader_status;
+pub mod merge;
+pub mod plans;
 pub mod quota_refresh;
 pub mod read;
 pub mod room;

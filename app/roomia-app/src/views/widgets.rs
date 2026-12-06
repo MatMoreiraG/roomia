@@ -237,6 +237,44 @@ pub fn card(theme: &Theme, tint: Color, head: impl IntoElement, body: impl IntoE
 /// The tinted card shell, with a header row and optional body added by the caller.
 fn card_shell(theme: &Theme, tint: Color, head: impl IntoElement) -> Div {
     let style = &theme.card;
+    card_frame(theme, tint).child(
+        div()
+            .relative()
+            .h(px(theme.sizes.card_head_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme.sizes.pad_small))
+            .px(px(theme.sizes.pad))
+            .bg(hsla(tint.alpha(style.head)))
+            .border_b(px(theme.sizes.card_border_width))
+            .border_color(hsla(tint.alpha(style.head_border)))
+            .text_size(px(theme.sizes.text))
+            .child(head),
+    )
+}
+
+/// A one-line card: the tinted card look with only a row of `content`, `sizes.top_card_height`
+/// tall.
+pub fn strip_card(theme: &Theme, tint: Color, content: impl IntoElement) -> Div {
+    card_frame(theme, tint).child(
+        div()
+            .relative()
+            .h(px(theme.sizes.top_card_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(theme.sizes.pad_small))
+            .px(px(theme.sizes.pad))
+            .bg(hsla(tint.alpha(theme.card.head)))
+            .text_size(px(theme.sizes.text))
+            .child(content),
+    )
+}
+
+/// The card's border, background, wash and shadow.
+fn card_frame(theme: &Theme, tint: Color) -> Div {
+    let style = &theme.card;
     div()
         .flex_1()
         .min_w_0()
@@ -256,21 +294,6 @@ fn card_shell(theme: &Theme, tint: Color, head: impl IntoElement) -> Div {
                 .blur_radius(px(style.shadow_blur)),
         ])
         .child(wash(tint, style.wash, style.wash_middle))
-        .child(
-            div()
-                .relative()
-                .h(px(theme.sizes.card_head_height))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(theme.sizes.pad_small))
-                .px(px(theme.sizes.pad))
-                .bg(hsla(tint.alpha(style.head)))
-                .border_b(px(theme.sizes.card_border_width))
-                .border_color(hsla(tint.alpha(style.head_border)))
-                .text_size(px(theme.sizes.text))
-                .child(head),
-        )
 }
 
 /// A card head: bold title, and meta text pushed to the right.
@@ -357,15 +380,6 @@ pub fn note(theme: &Theme, text: impl Into<SharedString>) -> Div {
         .text_color(hsla(theme.colors.faint))
         .py(px(theme.sizes.pad_small))
         .child(text.into())
-}
-
-/// A header for a card that will be wired up in a later step.
-pub fn later_card(theme: &Theme, title: &'static str) -> Div {
-    card_shell(
-        theme,
-        theme.colors.neutral,
-        card_head(theme, title, "later step"),
-    )
 }
 
 /// A small hover label, such as a room's full path.

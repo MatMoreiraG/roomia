@@ -29,10 +29,12 @@ use crate::{
 
 mod index;
 pub mod json;
+mod plans;
 mod watch;
 
 pub use crate::merge_queue::{MergeQueueView, ParkedMerge, QueueHead};
 pub use index::{RoomEntry, RoomsIndex, RunningLeader};
+pub use plans::saved_plans;
 pub use watch::{WatchSet, index_watch_paths, watch_paths};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
