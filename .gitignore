@@ -51,3 +51,6 @@ __pycache__/
 
 # test fixtures left behind by interrupted runs
 /crates/*/.tmp*/
+
+# Leftovers of test runs
+.tmp*/
