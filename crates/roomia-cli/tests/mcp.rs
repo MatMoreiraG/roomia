@@ -3919,20 +3919,14 @@ fn isolated_protected_path_audit_keeps_the_violation_out_of_main() -> Result<()>
 fn isolated_merge_lands_the_work_and_preserves_ignored_files() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "required")?;
     let project = fixture.room.workspace();
-    for task in ["ignored"] {
-        let result = fixture.call(&["chair-a", task, "--role", "operator"])?;
-        assert_eq!(result["text"], "done");
-        if task != "ignored" {
-            assert!(result["warning"].is_null(), "{result}");
-        } else {
-            assert!(
-                result["warning"]
-                    .as_str()
-                    .unwrap()
-                    .contains("but kept worktree")
-            );
-        }
-    }
+    let result = fixture.call(&["chair-a", "ignored", "--role", "operator"])?;
+    assert_eq!(result["text"], "done");
+    assert!(
+        result["warning"]
+            .as_str()
+            .unwrap()
+            .contains("but kept worktree")
+    );
     // Called agents no longer commit or stage (#98): roomia seals the diff. What stays covered here is
     // that a merge lands the work and keeps ignored files in the retained checkout.
     assert_eq!(fs::read_to_string(project.join("saved"))?, "merged\n");

@@ -350,7 +350,7 @@ fn the_job_note_and_daily_log_record_the_landed_job() -> Result<()> {
     assert_eq!(entry.writer(), Some("roomia"));
     assert_eq!(entry.field("agent"), Some("vault-chair"));
     assert_eq!(entry.field("model"), Some("fixture-model"));
-    assert_eq!(entry.field("role"), Some("junior"));
+    assert_eq!(entry.field("role"), Some("contributor"));
     assert_eq!(entry.field("effort"), Some("high"));
     assert_eq!(entry.status(), Some("merged"));
     assert!(
