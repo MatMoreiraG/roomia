@@ -1,0 +1,6 @@
+{
+  "report": "full",
+  "done": "Added a `vault_head` equality guard in `crates/roomia-core/src/vault.rs` before calling `last_writers()`.",
+  "learned": [],
+  "left": "nothing"
+}

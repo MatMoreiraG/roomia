@@ -1,0 +1,6 @@
+{
+  "report": "partial",
+  "done": "Inspected `crates/roomia-core/src/vault/note.rs` frontmatter quote escaping.",
+  "learned": [],
+  "left": null
+}

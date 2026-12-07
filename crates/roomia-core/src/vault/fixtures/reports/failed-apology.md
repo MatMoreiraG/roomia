@@ -1,0 +1,1 @@
+I'm sorry, I wasn't able to finish updating `crates/roomia-core/src/vault/job.rs` because `cargo test` failed with a missing OpenSSL development library (`ld: cannot find -lssl`) and I hit the turn limit before resolving the build environment.

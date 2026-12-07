@@ -1,0 +1,4 @@
+- Done: Fixed `Vault::lint` duplicate detection in `crates/roomia-core/src/vault/lint.rs`.
+- Went wrong: None.
+- Learned: `lint.rs`: `user/` notes take part in the undirected link graph even though the linker never edits them.
+- Left: nothing

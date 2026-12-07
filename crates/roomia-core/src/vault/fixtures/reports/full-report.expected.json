@@ -1,0 +1,8 @@
+{
+  "report": "full",
+  "done": "Added path boundary checks to `crates/roomia-core/src/vault/link.rs` and updated unit tests.",
+  "learned": [
+    "`link.rs`: `vault.rs.bak` must not match `vault.rs` because `.` is followed by an alphanumeric character."
+  ],
+  "left": "Run `cargo test -p roomia-core` in CI."
+}

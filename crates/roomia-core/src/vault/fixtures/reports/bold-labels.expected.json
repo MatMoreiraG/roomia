@@ -1,0 +1,8 @@
+{
+  "report": "full",
+  "done": "Updated `crates/roomia-core/src/vault/session.rs` to render session note headers from job metadata.",
+  "learned": [
+    "`session.rs`: `last_writers()` skips commits with trailer `Roomia-Kind: link`."
+  ],
+  "left": "nothing"
+}

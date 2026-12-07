@@ -1,0 +1,6 @@
+{
+  "report": "full",
+  "done": "Trimmed trailing whitespace in `crates/roomia-core/src/vault/metrics.rs` and verified metrics serialization.",
+  "learned": [],
+  "left": "nothing"
+}

@@ -1,0 +1,79 @@
+[
+  {
+    "title": "merge_queue.rs",
+    "aliases": [],
+    "kind": "file",
+    "path": "files/merge_queue.rs.md",
+    "paths": ["crates/roomia-core/src/merge_queue.rs"]
+  },
+  {
+    "title": "vault.rs",
+    "aliases": [],
+    "kind": "file",
+    "path": "files/vault.rs.md",
+    "paths": ["crates/roomia-core/src/vault.rs"]
+  },
+  {
+    "title": "vault-lint.rs",
+    "aliases": [],
+    "kind": "file",
+    "path": "files/vault-lint.rs.md",
+    "paths": ["crates/roomia-core/src/vault/lint.rs"]
+  },
+  {
+    "title": "vault-mod.rs",
+    "aliases": [],
+    "kind": "file",
+    "path": "files/vault-mod.rs.md",
+    "paths": ["crates/roomia-core/src/vault/mod.rs"]
+  },
+  {
+    "title": "quota-mod.rs",
+    "aliases": [],
+    "kind": "file",
+    "path": "files/quota-mod.rs.md",
+    "paths": ["crates/roomia-core/src/quota/mod.rs"]
+  },
+  {
+    "title": "Chair",
+    "aliases": [],
+    "kind": "concept",
+    "path": "concepts/Chair.md"
+  },
+  {
+    "title": "Policy",
+    "aliases": [],
+    "kind": "concept",
+    "path": "concepts/Policy.md"
+  },
+  {
+    "title": "Hibernar",
+    "aliases": ["hibernou"],
+    "kind": "concept",
+    "path": "concepts/Hibernar.md"
+  },
+  {
+    "title": "self-link",
+    "aliases": ["Self Link", "self-alias"],
+    "kind": "how",
+    "path": "knowledge/self-link.md"
+  },
+  {
+    "title": "lock-order",
+    "aliases": ["room lock"],
+    "kind": "decision",
+    "path": "decisions/lock-order.md"
+  },
+  {
+    "title": "vault-lock",
+    "aliases": ["room lock"],
+    "kind": "how",
+    "path": "knowledge/vault-lock.md"
+  },
+  {
+    "title": "user-note",
+    "aliases": ["Owner Guide"],
+    "kind": "note",
+    "path": "user/user-note.md"
+  }
+]

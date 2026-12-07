@@ -1,0 +1,6 @@
+{
+  "report": "partial",
+  "done": "Updated `crates/roomia-core/src/vault/write.rs` to reject empty note summaries.",
+  "learned": [],
+  "left": null
+}

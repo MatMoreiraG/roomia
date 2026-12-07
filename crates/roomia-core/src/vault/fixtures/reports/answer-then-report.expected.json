@@ -1,0 +1,6 @@
+{
+  "report": "full",
+  "done": "Verified `user/` handling in `crates/roomia-core/src/vault/lint.rs` and `crates/roomia-core/src/vault.rs`.",
+  "learned": [],
+  "left": "nothing"
+}
