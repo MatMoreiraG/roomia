@@ -250,6 +250,9 @@ pub struct CommandEntry {
     pub cli_equivalent: Option<String>,
     #[serde(default)]
     pub options: Vec<CommandOption>,
+    /// The JSON input schema of an MCP tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
 }
 
 /// One flag, argument or schema property of a [`CommandEntry`].

@@ -660,3 +660,43 @@ fn a_job_can_comment_and_confirm_at_landing() -> Result<()> {
     assert!(!project.vault().join(".drafts").join(id).exists());
     Ok(())
 }
+
+#[test]
+fn vault_inventory_dumps_commands_and_tools() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init"])?;
+    let said = project.stdout(".", &["vault", "inventory"])?;
+    assert!(said.contains("vault-inventory.json"), "{said}");
+    let dump: Value = serde_json::from_slice(&fs::read(
+        project.path().join(".roomia/vault-inventory.json"),
+    )?)?;
+    let commands = dump["commands"].as_array().context("commands")?;
+    let lint = commands
+        .iter()
+        .find(|c| c["name"] == "roomia vault lint")
+        .context("vault lint")?;
+    assert_eq!(lint["surface"], "cli");
+    assert!(
+        lint["about"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("broken links")
+    );
+    assert!(
+        lint["options"]
+            .as_array()
+            .is_some_and(|o| o.iter().any(|o| o["name"] == "--strict"))
+    );
+    let call = commands
+        .iter()
+        .find(|c| c["name"] == "call_agent")
+        .context("call_agent")?;
+    assert_eq!(call["surface"], "mcp");
+    assert!(call["schema"]["properties"]["task"].is_object());
+    assert!(
+        dump["files"]
+            .as_array()
+            .is_some_and(|f| f.iter().any(|f| f["path"] == "src/lib.rs"))
+    );
+    Ok(())
+}

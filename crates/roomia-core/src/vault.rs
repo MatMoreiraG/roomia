@@ -23,7 +23,7 @@ mod garden;
 mod generated;
 pub mod index;
 pub mod install;
-mod inventory;
+pub mod inventory;
 mod job;
 mod link;
 pub mod lint;

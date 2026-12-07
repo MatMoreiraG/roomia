@@ -547,7 +547,7 @@ fn prompt(room: &Room, params: &Value, connection: &Connection) -> Result<Value,
     }))
 }
 
-fn tools(room: &Room) -> Vec<Value> {
+pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let settings = Settings::load(room.path()).unwrap_or_default();
     let mut names: Vec<String> = instances::names(&settings).map(str::to_owned).collect();
     names.extend(

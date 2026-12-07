@@ -152,6 +152,94 @@ pub fn stats(room: &Room) -> Result<String> {
     Ok(metrics::format_stats(&summary))
 }
 
+/// `roomia vault inventory`: scan the workspace, add the clap commands of `root` and the MCP
+/// tools, and write `vault-inventory.json` in the room. Returns the line to print.
+pub fn inventory(room: &Room, root: &clap::Command) -> Result<String> {
+    use roomia_core::vault::inventory::{self, CommandEntry, CommandOption, Options};
+
+    let workspace = room.workspace();
+    let mut found = inventory::collect(
+        &workspace,
+        &Options {
+            room: Some(room.path().to_owned()),
+            ..Options::default()
+        },
+    )?;
+    let mut commands = Vec::new();
+    walk_clap(root, "roomia", &mut commands);
+    for tool in crate::mcp::tools(room) {
+        let name = tool["name"].as_str().unwrap_or_default().to_owned();
+        let options = tool["inputSchema"]["properties"]
+            .as_object()
+            .map(|props| {
+                props
+                    .iter()
+                    .map(|(key, value)| CommandOption {
+                        name: key.clone(),
+                        help: value["description"].as_str().map(str::to_owned),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        commands.push(CommandEntry {
+            name,
+            surface: "mcp".to_owned(),
+            about: tool["description"].as_str().map(str::to_owned),
+            source: Some("crates/roomia-cli/src/mcp.rs".to_owned()),
+            cli_equivalent: None,
+            options,
+            schema: Some(tool["inputSchema"].clone()),
+        });
+    }
+    found.commands = commands;
+    let path = room.path().join("vault-inventory.json");
+    inventory::save(&path, &found)?;
+    Ok(format!(
+        "Inventory written to {}: {} files, {} commands and tools.\n",
+        path.display(),
+        found.files.len(),
+        found.commands.len()
+    ))
+}
+
+fn walk_clap(
+    command: &clap::Command,
+    name: &str,
+    out: &mut Vec<roomia_core::vault::inventory::CommandEntry>,
+) {
+    use roomia_core::vault::inventory::{CommandEntry, CommandOption};
+
+    for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+        let full = format!("{name} {}", sub.get_name());
+        let options = sub
+            .get_arguments()
+            .filter(|arg| !arg.is_hide_set() && arg.get_id() != "help" && arg.get_id() != "version")
+            .map(|arg| CommandOption {
+                name: match (arg.get_long(), arg.get_value_names()) {
+                    (Some(long), _) => format!("--{long}"),
+                    (None, Some(names)) => names
+                        .iter()
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    (None, None) => arg.get_id().to_string(),
+                },
+                help: arg.get_help().map(|help| help.to_string()),
+            })
+            .collect();
+        out.push(CommandEntry {
+            name: full.clone(),
+            surface: "cli".to_owned(),
+            about: sub.get_about().map(|about| about.to_string()),
+            source: Some("crates/roomia-cli/src/main.rs".to_owned()),
+            cli_equivalent: None,
+            options,
+            schema: None,
+        });
+        walk_clap(sub, &full, out);
+    }
+}
+
 /// The lines `roomia vault lint` prints, and whether `--strict` should exit non-zero.
 pub fn lint(room: &Room) -> Result<(String, bool)> {
     let vault = Vault::at(room.path(), &room.workspace());

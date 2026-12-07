@@ -556,6 +556,9 @@ enum VaultAction {
         #[arg(long)]
         strict: bool,
     },
+    /// Write `vault-inventory.json` in the room: files, modules, commands, MCP tools, settings,
+    /// screens and programs of the workspace.
+    Inventory,
 }
 
 #[derive(Subcommand)]
@@ -1790,6 +1793,7 @@ fn run(
                 }
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
+                VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
                 VaultAction::Lint { strict } => {
                     let (text, failed) = vault::lint(&room)?;
                     print!("{text}");
