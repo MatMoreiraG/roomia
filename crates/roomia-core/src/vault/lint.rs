@@ -89,7 +89,7 @@ impl Vault {
     pub fn lint(&self) -> Result<LintReport> {
         let _lock = self.exists().then(|| self.lock()).transpose()?;
         let mut files = Vec::new();
-        list_markdown(&self.root, &mut files);
+        list_markdown(&self.root, &self.root, &mut files);
         files.sort();
 
         let mut extra = LintReport::default();
@@ -190,12 +190,9 @@ impl Vault {
             {
                 idents.insert(stem);
             }
-            for field in [
-                scanned.note.field("title"),
-                scanned.note.field("summary"),
-            ]
-            .into_iter()
-            .flatten()
+            for field in [scanned.note.field("title"), scanned.note.field("summary")]
+                .into_iter()
+                .flatten()
             {
                 let name = field.trim().to_lowercase();
                 if !name.is_empty() {
@@ -261,8 +258,7 @@ impl Vault {
             components.push(component);
         }
         components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
-        let mut smaller_components: Vec<Vec<String>> =
-            components.iter().skip(1).cloned().collect();
+        let mut smaller_components: Vec<Vec<String>> = components.iter().skip(1).cloned().collect();
         smaller_components.sort_by(|a, b| a[0].cmp(&b[0]));
 
         extra.missing_properties.sort();
@@ -575,8 +571,9 @@ fn scan_line(line: &str, targets: &mut Vec<String>, code: &mut Option<usize>) {
     }
 }
 
-/// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`).
-pub(super) fn list_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`) and the
+/// top-level templates folder, whose files are templates, not notes.
+pub(super) fn list_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -586,10 +583,18 @@ pub(super) fn list_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         let path = entry.path();
         if kind.is_dir() {
-            if !entry.file_name().to_string_lossy().starts_with('.') {
-                list_markdown(&path, out);
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let templates = dir == root && name == super::schema::TEMPLATES_FOLDER;
+            if !name.starts_with('.') && !templates {
+                list_markdown(root, &path, out);
             }
         } else if kind.is_file()
+            && !(dir == root
+                && matches!(
+                    path.file_name().and_then(OsStr::to_str),
+                    Some("Guide.md" | "Start.md")
+                ))
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))

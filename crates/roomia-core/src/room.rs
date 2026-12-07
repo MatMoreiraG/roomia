@@ -1,3 +1,5 @@
+//! Rooms on disk: creating and opening a room, its workspace path, and the board, minutes, cost,
+//! session and atomic file helpers the commands share.
 use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapter::{CallMetrics, Effort, Usage};
 
+/// One line of `costs.log`: what a call used and where it ran.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CostEntry {
     pub time: DateTime<Utc>,
@@ -50,6 +53,7 @@ impl CostEntry {
     }
 }
 
+/// An initialized room directory together with the workspace its jobs run in.
 pub struct Room {
     path: PathBuf,
     workspace: PathBuf,
@@ -57,10 +61,12 @@ pub struct Room {
 }
 
 impl Room {
+    /// Creates the room files at `path`, keeping any that already exist.
     pub fn init(path: impl AsRef<Path>) -> Result<Self> {
         Self::init_with_workspace(path, None)
     }
 
+    /// Like [`Self::init`], also recording a separate workspace path.
     pub fn init_with_workspace(path: impl AsRef<Path>, workspace: Option<&Path>) -> Result<Self> {
         Self::init_files(
             path.as_ref(),
@@ -180,6 +186,7 @@ impl Room {
             .unwrap_or(legacy)
     }
 
+    /// Opens an existing room, resolving the workspace from its room.toml.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path
             .as_ref()
@@ -228,10 +235,12 @@ impl Room {
         Ok(self.path.join("routing.toml"))
     }
 
+    /// The room directory holding the board, minutes, costs and sessions.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
+    /// The folder jobs run in, the room directory unless room.toml sets another.
     pub fn workspace(&self) -> PathBuf {
         self.workspace.clone()
     }
@@ -257,6 +266,7 @@ impl Room {
         (self.workspace != self.path).then_some(&self.path)
     }
 
+    /// Appends one dated entry from `author` to the end of the minutes.
     pub fn append_minutes(&self, author: &str, text: &str) -> Result<()> {
         self.append(
             "minutes.md",
@@ -264,6 +274,7 @@ impl Room {
         )
     }
 
+    /// The last `n` dated minutes entries, oldest first; empty text for zero.
     pub fn recent_minutes(&self, n: usize) -> Result<String> {
         if n == 0 {
             return Ok(String::new());
@@ -288,14 +299,17 @@ impl Room {
         Ok(text[start..].trim_start_matches('\n').to_owned())
     }
 
+    /// The board file as written.
     pub fn read_board(&self) -> Result<String> {
         Ok(fs::read_to_string(self.path.join("board.md"))?)
     }
 
+    /// Replaces the board file atomically.
     pub fn write_board(&self, text: &str) -> Result<()> {
         atomic_write(&self.path.join("board.md"), text.as_bytes())
     }
 
+    /// Appends a cost entry to `costs.log` under a file lock.
     pub fn log_cost(&self, entry: CostEntry) -> Result<()> {
         use std::io::{Seek, SeekFrom};
 
@@ -335,6 +349,7 @@ impl Room {
         Ok(costs)
     }
 
+    /// The cost log with Codex session totals turned back into per-call tokens.
     pub fn cost_history(&self) -> Result<Vec<CostEntry>> {
         let mut history = self.costs()?;
         let mut previous = BTreeMap::new();
@@ -353,6 +368,7 @@ impl Room {
         Ok(history)
     }
 
+    /// The saved session id for `agent`, when the room has one.
     pub fn session(&self, agent: &str) -> Option<String> {
         self.read_session(agent).ok().flatten()
     }
@@ -361,6 +377,7 @@ impl Room {
         Ok(self.sessions()?.remove(agent))
     }
 
+    /// Saves `id` as the session for `agent`.
     pub fn set_session(&self, agent: &str, id: &str) -> Result<()> {
         let lock = File::open(&self.path)?;
         lock.lock()?;
@@ -372,6 +389,7 @@ impl Room {
         )
     }
 
+    /// All saved session ids keyed by agent name.
     pub fn sessions(&self) -> Result<BTreeMap<String, String>> {
         let file = File::open(self.path.join("sessions.json"))?;
         serde_json::from_reader(file).context("could not parse sessions.json")

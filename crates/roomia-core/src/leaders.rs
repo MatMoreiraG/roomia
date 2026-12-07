@@ -1019,9 +1019,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
         let mut clipboards = [None, Some("--primary")].map(|selection| {
-            let helper_dir = dir
-                .path()
-                .join(if selection.is_some() { "primary" } else { "regular" });
+            let helper_dir = dir.path().join(if selection.is_some() {
+                "primary"
+            } else {
+                "regular"
+            });
             fs::create_dir(&helper_dir).unwrap();
             let helper = helper_dir.join("wl-copy");
             let staged_helper = helper_dir.join("wl-copy.new");

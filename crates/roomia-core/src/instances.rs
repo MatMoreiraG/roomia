@@ -1,3 +1,5 @@
+//! Room instances: how an agent name resolves to an adapter, a config directory and the account
+//! behind it, which agents are installed, and which quota and leader a room reads.
 use std::{
     collections::BTreeMap,
     env,
@@ -21,6 +23,7 @@ use crate::{
     view::Mode,
 };
 
+/// A built-in agent program, named by the adapter it runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent {
     Codex,
@@ -38,6 +41,7 @@ pub enum Agent {
 }
 
 impl Agent {
+    /// Every built-in agent, in the order the CLI and MCP output lists them.
     pub const ALL: [Self; 8] = [
         Self::Codex,
         Self::Claude,
@@ -49,6 +53,7 @@ impl Agent {
         Self::Local,
     ];
 
+    /// Turns an agent name such as "codex" into its variant.
     pub fn parse(name: &str) -> Result<Self> {
         Ok(match name {
             "codex" => Self::Codex,
@@ -63,6 +68,7 @@ impl Agent {
         })
     }
 
+    /// The stable name used in routing, jobs and cost records.
     pub fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
@@ -76,6 +82,7 @@ impl Agent {
         }
     }
 
+    /// Builds the adapter this agent runs with the given configuration.
     pub fn adapter(self, config: Config) -> Box<dyn Adapter> {
         match self {
             Self::Codex => Box::new(Codex(config)),
@@ -90,6 +97,7 @@ impl Agent {
     }
 }
 
+/// Whether `name` resolves to an executable file, as a path under `room` or through PATH.
 pub fn executable(room: &Path, name: &OsStr) -> bool {
     let is_executable = |path: &Path| {
         fs::metadata(path)
@@ -103,6 +111,7 @@ pub fn executable(room: &Path, name: &OsStr) -> bool {
     })
 }
 
+/// One agent as a room may call it: adapter, optional config directory and the account behind it.
 pub struct Instance {
     pub(crate) name: String,
     pub(crate) adapter: Agent,
@@ -112,18 +121,22 @@ pub struct Instance {
 }
 
 impl Instance {
+    /// The instance name the room uses to call it.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The built-in agent program this instance runs.
     pub fn adapter(&self) -> Agent {
         self.adapter
     }
 
+    /// The configuration directory the instance uses, when it has its own.
     pub fn dir(&self) -> Option<&Path> {
         self.dir.as_deref()
     }
 
+    /// The registered account name this instance signs in as, when it is linked.
     pub fn login(&self) -> Option<&str> {
         self.login.as_deref()
     }
@@ -140,10 +153,12 @@ impl Instance {
         }
     }
 
+    /// Resolves an agent name for the given room and routing settings.
     pub fn resolve(room: &Room, settings: &Settings, name: &str) -> Result<Self> {
         Self::resolve_at(room.path(), settings, name)
     }
 
+    /// Like [`Self::resolve`], but reads relative account paths from `path`.
     pub fn resolve_at(path: &Path, settings: &Settings, name: &str) -> Result<Self> {
         let names = Names::load();
         let name = id(settings, &names, name);
@@ -224,6 +239,7 @@ impl Instance {
         })
     }
 
+    /// Fills a call configuration with this instance's name, directory and account.
     pub fn configure(&self, config: &mut Config) {
         config.instance = (self.name != self.adapter.name()).then(|| self.name.clone());
         config.config_dir.clone_from(&self.dir);
@@ -231,6 +247,7 @@ impl Instance {
             .then(|| self.account_name().to_owned());
     }
 
+    /// Whether the agent's commands are found from the room workspace and it is logged in.
     pub fn installed(&self, room: &Room) -> bool {
         self.installed_in(&room.workspace())
     }
@@ -241,6 +258,7 @@ impl Instance {
         self.installed_in_mode(workspace, Mode::Refresh)
     }
 
+    /// Like [`Self::installed_in`], with the mode deciding whether a login is checked.
     pub fn installed_in_mode(&self, workspace: &Path, mode: Mode) -> bool {
         if !self.commands_found(workspace) {
             return false;
@@ -293,14 +311,17 @@ impl Instance {
         }
     }
 
+    /// The account name jobs and costs record for this instance.
     pub fn account_name(&self) -> &str {
         &self.account
     }
 
+    /// Reads the current quota for this instance's account.
     pub fn quota(&self, path: &Path, settings: &Settings, budgets: &Budgets) -> Quota {
         self.quota_in(path, settings, budgets, Mode::Refresh)
     }
 
+    /// Reads quota, either cached or refreshed according to `mode`.
     pub fn quota_in(
         &self,
         path: &Path,
@@ -357,6 +378,7 @@ impl Instance {
         quota::free_allowance(&config, now)
     }
 
+    /// The adapter and directory that identify this instance's quota.
     pub fn quota_key(&self) -> (&'static str, Option<PathBuf>) {
         let adapter = self.adapter.name();
         (adapter, quota::account_dir(adapter, self.dir.as_deref()))
@@ -526,6 +548,7 @@ pub fn preference_rank(instance: &Instance) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// The agent names a room can call, built-in agents first in their fixed order.
 // Keep the established order for built-in agents in CLI and MCP output.
 pub fn names(settings: &Settings) -> impl Iterator<Item = &str> {
     Agent::ALL
@@ -538,6 +561,7 @@ pub fn names(settings: &Settings) -> impl Iterator<Item = &str> {
         )
 }
 
+/// Every configured agent resolved as an instance for `room`.
 pub fn all(room: &Room, settings: &Settings) -> Result<Vec<Instance>> {
     names(settings)
         .map(|name| Instance::resolve(room, settings, name))
@@ -605,6 +629,7 @@ pub fn quota_instances_or_skip(
     instances
 }
 
+/// One account's quota together with the agents that share it.
 pub struct AccountQuota {
     pub adapter: Agent,
     pub quota: Quota,
@@ -613,6 +638,7 @@ pub struct AccountQuota {
     pub free_allowance: Option<quota::FreeAllowance>,
 }
 
+/// The instances whose quota to show, optionally narrowed to one name.
 pub fn quota_instances(
     path: &Path,
     settings: &Settings,
@@ -646,6 +672,7 @@ pub fn quota_instances(
     Ok(instances)
 }
 
+/// Reads quota for each instance's account, grouped by account.
 pub fn quotas(
     path: &Path,
     settings: &Settings,

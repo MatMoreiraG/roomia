@@ -1086,7 +1086,8 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
     let mut unknown = Vec::new();
     for (key, value) in root {
-        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key) {
+        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key)
+        {
             continue;
         }
         match value {
@@ -1263,7 +1264,10 @@ mod tests {
         assert!(loaded.unknown().is_empty());
         let (_dir, path) = file(r#"{"call_defaults": {"codex": {"effort": 3}}}"#);
         let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
-        assert!(error.contains("call_defaults.codex.effort must be text"), "{error}");
+        assert!(
+            error.contains("call_defaults.codex.effort must be text"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -364,7 +364,7 @@ impl Vault {
     /// Reads every note of the vault and compares them with `inventory`.
     pub fn coverage(&self, inventory: &Inventory) -> Result<CoverageReport> {
         let mut files = Vec::new();
-        list_markdown(&self.root, &mut files);
+        list_markdown(&self.root, &self.root, &mut files);
         files.sort();
         let mut notes = Vec::new();
         for file in files {

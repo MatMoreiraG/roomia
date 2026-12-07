@@ -229,8 +229,7 @@ fn edits_only_touch_regions(before: &[u8], edits: &[&[u8]]) -> bool {
         return false;
     };
     edits.iter().all(|bytes| {
-        std::str::from_utf8(bytes)
-            .is_ok_and(|after| generated::is_region_only_edit(before, after))
+        std::str::from_utf8(bytes).is_ok_and(|after| generated::is_region_only_edit(before, after))
     })
 }
 
@@ -406,7 +405,8 @@ Original prose.
     fn damaged_marker_cannot_mask_prose_edit_in_audit() -> Result<()> {
         let env = TestVault::new()?;
         let path = "decisions/use-regions.md";
-        let base = "---\ntype: decision\nsummary: Guard markers.\nwriter: codex\n---\nOriginal prose.\n";
+        let base =
+            "---\ntype: decision\nsummary: Guard markers.\nwriter: codex\n---\nOriginal prose.\n";
         env.write_note(path, base)?;
         env.vault.commit("codex", "File agent note")?;
 
