@@ -232,6 +232,20 @@ struct JobVault {
     had_draft: bool,
     #[serde(default)]
     metrics_logged: bool,
+    /// Merge retries so far; the session note's attempt number is this plus one.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    retries: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// A merge retry is a new attempt: its session note gets a second row, the first one stays.
+fn next_vault_attempt(job: &mut Job) {
+    if let Some(run) = job.vault.as_mut() {
+        run.retries += 1;
+    }
 }
 
 pub(crate) struct PreparedVault {
@@ -1154,6 +1168,7 @@ impl Jobs {
             pointer_stale: pointers.stale,
             had_draft: draft,
             metrics_logged: false,
+            retries: 0,
         });
         self.save(&job)?;
         let draft = draft.then(|| vault.prepare_draft(id)).transpose()?;
@@ -1282,6 +1297,28 @@ impl Jobs {
         } else {
             0
         };
+        let merge = job.merge.as_ref().and_then(|merge| {
+            let state = merge["state"].as_str()?;
+            Some(match merge["reason"].as_str() {
+                Some(reason) => format!("{state}: {reason}"),
+                None => state.to_owned(),
+            })
+        });
+        let tokens = room.costs().ok().and_then(|costs| {
+            let mine: Vec<_> = costs
+                .iter()
+                .filter(|entry| entry.job.as_deref() == Some(job.id.as_str()))
+                .collect();
+            (!mine.is_empty()).then(|| {
+                mine.iter().fold((0, 0), |(input, output), entry| {
+                    (
+                        input + entry.input_tokens + entry.cached_tokens,
+                        output + entry.output_tokens,
+                    )
+                })
+            })
+        });
+        let local = |time: DateTime<Utc>| time.with_timezone(&Local).fixed_offset();
         vault.record_job(&JobNote {
             id: &job.id,
             agent: &job.agent,
@@ -1298,10 +1335,28 @@ impl Jobs {
             plan: job.plan_id.as_deref(),
             merge_commit,
             at,
-            reply: reply.lines().next().unwrap_or_default(),
+            reply: &reply,
             changes: active_changes,
             checked,
             ingest: !run.checkout || landed.is_some() || job.dismissed.is_some(),
+            task: &job.task,
+            error: job.error.as_deref(),
+            violation: job.violation.as_deref(),
+            workspace_warning: job.workspace_warning.as_deref(),
+            merge: merge.as_deref(),
+            chair: job.chair.or_else(|| {
+                job.vacated_chairs
+                    .iter()
+                    .max_by_key(|(_, left)| **left)
+                    .map(|(chair, _)| *chair)
+            }),
+            parent_session: job.parent_session.as_deref(),
+            plan_task: job.plan_task,
+            tokens,
+            attempt: run.retries + 1,
+            started: local(job.started),
+            finished: local(finished),
+            report: true,
         })?;
         if log_metrics {
             let lines = run.pointer_lines;
@@ -3278,6 +3333,7 @@ impl Jobs {
         }
         job.merge_started = Some(now);
         job.merge_retried = true;
+        next_vault_attempt(&mut job);
         job.status = Status::Merging;
         job.pid = process::id();
         job.birth = process_birth(job.pid);
@@ -4091,6 +4147,78 @@ fn interrupt(_job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_merge_retry_keeps_the_first_attempt_in_the_session_note() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let workspace = room.workspace();
+        let vault = Vault::at(room.path(), &workspace);
+        if !vault.exists() {
+            Vault::init(room.path(), &workspace)?;
+        }
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let config = Config::default();
+        let mut job = Job::running("rt12a".into(), "claude", &config, "Land it", u32::MAX);
+        job.status = Status::Blocked;
+        job.finished = Some(Utc::now());
+        job.error = Some("tests failed: cargo test".into());
+        job.vault = Some(JobVault {
+            base: None,
+            checkout: true,
+            changes: Vec::new(),
+            checked: None,
+            logged_at: None,
+            shown: Vec::new(),
+            pointer_lines: 0,
+            pointer_tokens: 0,
+            pointer_stale: 0,
+            had_draft: false,
+            metrics_logged: true,
+            retries: 0,
+        });
+        jobs.save(&job)?;
+        fs::write(
+            jobs.path(&job.id, "md")?,
+            "Done: Landed it.\nWent wrong: flaky test.\nLeft: nothing\n",
+        )?;
+        jobs.record_vault_completion(&mut job)?;
+
+        // What `begin_merge_retry` does to the vault record, then a retry that lands.
+        next_vault_attempt(&mut job);
+        assert!(!serde_json::to_string(&job)?.contains("\"retries\":0"));
+        job.status = Status::Done;
+        job.error = None;
+        job.finished = Some(Utc::now());
+        job.merge = Some(json!({"state": "accepted", "from": "a1", "to": "a1"}));
+        jobs.save(&job)?;
+        jobs.record_vault_completion(&mut job)?;
+
+        let at = job
+            .vault
+            .as_ref()
+            .and_then(|run| run.logged_at)
+            .context("logged")?;
+        let date = at.format("%Y-%m-%d").to_string();
+        let note = fs::read_to_string(
+            vault
+                .root()
+                .join(format!("sessions/{}/Job rt12a ({date}).md", &date[..7])),
+        )?;
+        let attempts = crate::vault::note::Note::parse(&note);
+        assert_eq!(attempts.field("attempts"), Some("2"), "{note}");
+        assert_eq!(attempts.field("outcome"), Some("merged"));
+        let rows: Vec<&str> = note.lines().filter(|line| line.starts_with("| ")).collect();
+        assert_eq!(rows.len(), 3, "{note}");
+        assert!(
+            rows[1].starts_with("| 1 |")
+                && rows[1].contains("| blocked | tests failed: cargo test |")
+        );
+        assert!(rows[2].starts_with("| 2 |") && rows[2].contains("| merged |"));
+        assert!(note.contains("> Land it\n"));
+        Ok(())
+    }
 
     #[test]
     fn parent_session_is_stored_shown_and_optional_in_old_files() -> Result<()> {
