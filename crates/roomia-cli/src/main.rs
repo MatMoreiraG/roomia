@@ -580,6 +580,29 @@ enum VaultAction {
         #[arg(long)]
         strict: bool,
     },
+    /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
+    /// summary and the start of their first section, at most 600 bytes. Notes the term names
+    /// come first, then notes containing it.
+    Find {
+        /// A note name, path, alias or any text; several words are joined with spaces.
+        #[arg(required = true, num_args = 1.., value_name = "TERM")]
+        term: Vec<String>,
+    },
+    /// List session notes, newest first, one line each.
+    Log {
+        /// Only sessions of this agent id, account or leader.
+        #[arg(long, value_name = "AGENT")]
+        agent: Option<String>,
+        /// Only sessions mentioning this note, path or term (resolved through the term table).
+        #[arg(long, value_name = "NAME")]
+        about: Option<String>,
+        /// Only sessions with this outcome, such as `failed` or `merged`.
+        #[arg(long, value_name = "OUTCOME")]
+        outcome: Option<String>,
+        /// Only sessions started on or after this date (`YYYY-MM-DD`).
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1818,6 +1841,24 @@ fn run(
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
                 VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
                 VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
+                VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
+                VaultAction::Log {
+                    agent,
+                    about,
+                    outcome,
+                    since,
+                } => print!(
+                    "{}",
+                    vault::log(
+                        &room,
+                        &roomia_core::vault::retrieve::LogFilter {
+                            agent: agent.as_deref(),
+                            about: about.as_deref(),
+                            outcome: outcome.as_deref(),
+                            since: since.as_deref(),
+                        },
+                    )?
+                ),
                 VaultAction::Coverage { only, strict } => {
                     let (text, failed) = vault::coverage(&room, only.as_deref())?;
                     print!("{text}");

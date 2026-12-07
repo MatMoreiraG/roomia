@@ -12,8 +12,8 @@ use roomia_core::{
     leaders,
     room::Room,
     vault::{
-        NewNote, NoteActor, NoteChange, Vault, install_block, inventory, lint::LintReport,
-        metrics, note::NoteType,
+        NewNote, NoteActor, NoteChange, Vault, install_block, inventory, lint::LintReport, metrics,
+        note::NoteType, retrieve,
     },
 };
 
@@ -268,6 +268,32 @@ pub fn link(room: &Room, apply: bool) -> Result<String> {
         let _ = writeln!(out, "- {path}");
     }
     Ok(out)
+}
+
+/// What `roomia vault find TERM` prints: at most 600 bytes about the notes the term names or
+/// contains.
+pub fn find(room: &Room, term: &str) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok("This room has no vault yet; `roomia vault init` creates it.\n".to_owned());
+    }
+    let hits = vault.find(term)?;
+    Ok(retrieve::format_find(term, &hits))
+}
+
+/// What `roomia vault log` prints: one line per session that passes `filter`, newest first.
+pub fn log(room: &Room, filter: &retrieve::LogFilter<'_>) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok("This room has no vault yet; `roomia vault init` creates it.\n".to_owned());
+    }
+    if let Some(since) = filter.since {
+        ensure!(
+            chrono::NaiveDate::parse_from_str(since.trim(), "%Y-%m-%d").is_ok(),
+            "--since takes a date as YYYY-MM-DD, not {since}"
+        );
+    }
+    Ok(retrieve::format_log(&vault.log(filter)?))
 }
 
 /// The lines `roomia vault coverage` prints, and whether `--strict` should exit non-zero.

@@ -760,3 +760,58 @@ fn vault_coverage_reports_and_strict_fails_below_the_minimum() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn vault_find_and_log_filter_a_fixture() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init"])?;
+    let vault = project.vault();
+    fs::create_dir_all(vault.join("concepts"))?;
+    fs::write(
+        vault.join("concepts/Merge queue.md"),
+        "---\ntype: concept\nsummary: Lands finished jobs one at a time.\nwriter: roomia\n\
+         status: written\nverified_by:\n---\nLands finished jobs one at a time.\n\n\
+         ## What it is\nThe queue that merges each finished job.\n",
+    )?;
+    let session = |id: &str, account: &str, outcome: &str, day: &str| -> Result<()> {
+        let folder = vault.join("sessions/2026-12");
+        fs::create_dir_all(&folder)?;
+        fs::write(
+            folder.join(format!("Job {id} (2026-12-{day}).md")),
+            format!(
+                "---\ntype: session\nsummary: Worked on {id}.\nwriter: roomia\njob: {id}\n\
+                 agent: claude\naccount: {account}\noutcome: {outcome}\n\
+                 started: 2026-12-{day}T10:00:00+00:00\n---\nWorked on {id}.\n"
+            ),
+        )?;
+        Ok(())
+    };
+    session("j1", "claude2", "failed", "01")?;
+    session("j2", "claude2", "merged", "02")?;
+    session("j3", "codex", "failed", "03")?;
+    session("j4", "claude2", "failed", "04")?;
+
+    let found = project.stdout(".", &["vault", "find", "merge", "queue"])?;
+    assert!(found.len() <= 600, "{found}");
+    assert!(
+        found.starts_with(
+            "- concepts/Merge queue.md (concept, written) [unverified]: Lands finished jobs"
+        ),
+        "{found}"
+    );
+
+    let log = project.stdout(
+        ".",
+        &["vault", "log", "--agent", "claude2", "--outcome", "failed"],
+    )?;
+    assert_eq!(
+        log,
+        "- 2026-12-04 10:00 claude2 failed [[Job j4 (2026-12-04)]]: Worked on j4.\n\
+         - 2026-12-01 10:00 claude2 failed [[Job j1 (2026-12-01)]]: Worked on j1.\n"
+    );
+    let since = project.stdout(".", &["vault", "log", "--since", "2026-12-03"])?;
+    assert_eq!(since.lines().count(), 2, "{since}");
+    let bad = project.roomia(".", &["vault", "log", "--since", "soon"])?;
+    assert!(!bad.status.success());
+    Ok(())
+}
