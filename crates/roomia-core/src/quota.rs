@@ -1,3 +1,6 @@
+//! Quota readings and limits: one [`Quota`] per account, its windows, and the caps and ask levels
+//! that decide whether a call may start.
+
 use std::{
     env, fmt,
     fs::{self, File},
@@ -52,6 +55,7 @@ pub const STALE_READING: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 /// using `STALE_READING`.
 pub const DISPLAY_STALE: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 
+/// One account's quota: its windows, effective limits, plan name and any reader error.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Quota {
     pub agent: String,
@@ -62,6 +66,7 @@ pub struct Quota {
 }
 
 impl Quota {
+    /// Attaches limits, adding any windows they name that the reading lacks (except for agy) and merging their errors.
     pub fn with_limits(mut self, limits: Limits) -> Self {
         if self.agent != "agy" || self.windows.is_empty() {
             self.windows
@@ -77,6 +82,7 @@ impl Quota {
         self
     }
 
+    /// The limit that applies to this window, if one is configured.
     pub fn limit_for(&self, window: &Window) -> Option<&Limit> {
         limit_in(&self.agent, &self.limits, window)
     }
@@ -151,6 +157,7 @@ impl Quota {
         }
     }
 
+    /// Checks the configured caps against the readings now, without a forecast.
     pub fn check_limits(&self) -> Result<()> {
         self.check_caps(Default::default(), Utc::now())
     }
@@ -172,6 +179,7 @@ impl Quota {
         Ok(())
     }
 
+    /// Refuses a call when a window is past its cap or its reading is missing, stale or predates the reset.
     pub fn check_caps(
         &self,
         forecast: crate::action_cost::QuotaForecast,
@@ -385,6 +393,7 @@ impl Quota {
         warnings
     }
 
+    /// The window's label with its limit folded in when one applies.
     pub fn display(&self, window: &Window, now: DateTime<Utc>) -> String {
         self.limit_for(window).map_or_else(
             || window.label(&self.agent, now),
@@ -472,6 +481,7 @@ fn compare_tightest(a: &Window, b: &Window) -> std::cmp::Ordering {
         })
 }
 
+/// One quota window: its reading, reset and read times, and credits when counted in credits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Window {
     pub name: String,
@@ -482,12 +492,14 @@ pub struct Window {
     pub credits: Option<Credits>,
 }
 
+/// Used and total AI credits for a window counted in credits, as Copilot reports.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Credits {
     pub cap: f64,
     pub used: f64,
 }
 
+/// How much of a window is used: exact, a range, an estimate, limited, or unknown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Reading {
     Exact(f32),
@@ -526,14 +538,17 @@ impl fmt::Display for Reading {
     }
 }
 
+/// The note shown when agy's weekly Gemini quota is nearly spent, pointing at the chat handoff.
 pub const GEMINI_HANDOFF_HINT: &str =
     "For text-only work, use gemini_handoff. Gemini chat has a separate quota.";
 
 impl Window {
+    /// Whether this is a 5 h window, including named family windows such as `5 h Claude`.
     pub fn is_five_hour(&self) -> bool {
         self.name == "5 h" || self.name.starts_with("5 h ")
     }
 
+    /// Whether this is a weekly window, including named family windows such as `Weekly Gemini`.
     pub fn is_weekly(&self) -> bool {
         self.name == "Weekly" || self.name.starts_with("Weekly ")
     }
@@ -554,6 +569,7 @@ impl Window {
             .or_else(|| self.name.strip_prefix("Weekly "))
     }
 
+    /// A handoff hint when this is agy's weekly window and at least 95% is used.
     pub fn gemini_chat_hint(&self, is_agy: bool) -> Option<&'static str> {
         (is_agy && self.is_weekly() && self.used.minimum_used().is_some_and(|used| used >= 95.0))
             .then_some(GEMINI_HANDOFF_HINT)
@@ -576,6 +592,7 @@ impl Window {
             .is_some_and(|read_at| now - read_at > DISPLAY_STALE)
     }
 
+    /// A readable age such as `2h 30m ago`, or `age unknown` when the reading has no time.
     pub fn age(&self, now: DateTime<Utc>) -> String {
         self.read_at.map_or_else(
             || "age unknown".into(),
@@ -586,6 +603,7 @@ impl Window {
         )
     }
 
+    /// The display text for a window, covering limited, credit, agy and plain percentage readings.
     pub fn label(&self, agent: &str, now: DateTime<Utc>) -> String {
         if self.used == Reading::Limited
             && let Some(reset) = self.resets_at
@@ -641,6 +659,7 @@ impl Window {
         self.used.to_string()
     }
 
+    /// A short note: the Gemini handoff hint for agy, or `window reset` for a codex window.
     pub fn note(&self, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
         if let Some(hint) = self.gemini_chat_hint(agent == "agy") {
             return Some(hint);
