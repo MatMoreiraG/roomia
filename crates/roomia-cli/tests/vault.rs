@@ -647,11 +647,14 @@ fn a_job_can_comment_and_confirm_at_landing() -> Result<()> {
     assert_eq!(note.checked(), job["merge"]["to"].as_str());
     // The linker may turn "(job ID)" into a wikilink to the session note, so the assertions
     // check the parts around it.
-    assert!(note.body.contains(&format!("{writer} (")));
+    let named = |text: &str| note.body.contains(&format!("{writer} {text}")) || note.body.contains(&format!("[[{writer}]] {text}"));
+    assert!(named("("), "{}", note.body);
     assert!(note.body.contains("Check a second caller."));
     assert!(
+        note.body.contains(&format!("confirmed by {writer} in "))
+            || note.body.contains(&format!("confirmed by [[{writer}]] in ")),
+        "{}",
         note.body
-            .contains(&format!("confirmed by {writer} in "))
     );
     let decision = Note::parse(&fs::read_to_string(
         project.vault().join("decisions/use-alpha.md"),

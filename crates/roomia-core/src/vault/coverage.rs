@@ -190,7 +190,10 @@ pub fn redact_secrets(text: &str) -> String {
                 let names: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
                 out.push_str("[redacted: ");
                 out.push_str(&names.join(", "));
-                out.push_str("]\n");
+                out.push_str("]");
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
             }
             None => out.push_str(line),
         }

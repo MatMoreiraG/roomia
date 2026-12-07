@@ -1551,7 +1551,7 @@ fn ingest_files_the_draft_then_relinks_older_notes_in_a_link_commit() -> Result<
     )
     .context("git log")?;
     let log = String::from_utf8(log)?;
-    let mut lines = log.lines();
+    let mut lines = log.lines().filter(|line| !line.trim().is_empty());
     let link_commit = lines.next().context("link commit")?;
     assert!(link_commit.starts_with("roomia\u{1}"), "{link_commit}");
     assert!(link_commit.contains("Link vault notes"), "{link_commit}");
