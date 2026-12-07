@@ -466,6 +466,26 @@ impl Vault {
         needles
     }
 
+    /// Number of `proposed` decisions waiting for the leader, for the briefing.
+    pub fn proposed_decisions_count(&self) -> Result<usize> {
+        if !self.exists() {
+            return Ok(0);
+        }
+        let mut index = self.load_index();
+        let notes = self.scan(&mut index)?;
+        let superseded = super::superseded_stems(&notes);
+        Ok(notes
+            .iter()
+            .filter(|(rel, note)| {
+                let stem = Path::new(rel.as_str()).file_stem().and_then(OsStr::to_str);
+                !note.belongs_to_user()
+                    && note.kind() == Some(Kind::Decision)
+                    && note.status() == Some("proposed")
+                    && !stem.is_some_and(|stem| superseded.contains(stem))
+            })
+            .count())
+    }
+
     /// Active standing rules (`type: rule`, `scope: room`) currently in the vault.
     pub fn active_room_rules_count(&self) -> Result<usize> {
         if !self.exists() {
@@ -557,8 +577,16 @@ impl Vault {
     }
 }
 
+/// A standing rule: an old `rule`, or a `decision` the leader accepted, with `scope: room`. A
+/// proposed (or rejected) decision is never a rule.
 fn is_room_rule(note: &Note) -> bool {
-    !note.belongs_to_user() && note.note_type() == Some("rule") && note.scope() == Some("room")
+    !note.belongs_to_user()
+        && note.scope() == Some("room")
+        && match note.note_type() {
+            Some("rule") => note.status() != Some("proposed"),
+            Some("decision") => note.status() == Some("accepted"),
+            _ => false,
+        }
 }
 
 fn room_rules_count(notes: &BTreeMap<String, Note>) -> usize {
@@ -1174,6 +1202,32 @@ mod tests {
         aliases: []\nwriter: roomia\ncreated: 2026-12-01\nstatus: written\nverified_by:\n---\n\
         Lands finished jobs one at a time.\n\n## What it is\nThe queue that rebases and merges \
         each finished job.\n\n## How it works\nOne lock.\n";
+
+    #[test]
+    fn a_proposed_room_decision_is_never_a_rule_until_accepted() {
+        let fx = fixture();
+        let note = |status: &str| {
+            format!(
+                "---\ntype: decision\nsummary: Never push to main.\nscope: room\n\
+                 writer: claude2\nstatus: {status}\ncreated: 2026-12-01\n---\nNever push.\n"
+            )
+        };
+        let rule_shown = |fx: &Fixture| {
+            fx.vault
+                .pointers_at("Unrelated words.", &[], time("2026-12-07T12:00:00+01:00"))
+                .expect("pointers")
+                .shown
+                .contains(&"decisions/Never push.md".to_owned())
+        };
+        fx.note("decisions/Never push.md", &note("proposed"));
+        assert!(!rule_shown(&fx));
+        assert_eq!(fx.vault.active_room_rules_count().expect("count"), 0);
+        assert_eq!(fx.vault.proposed_decisions_count().expect("count"), 1);
+        fx.note("decisions/Never push.md", &note("accepted"));
+        assert!(rule_shown(&fx));
+        assert_eq!(fx.vault.active_room_rules_count().expect("count"), 1);
+        assert_eq!(fx.vault.proposed_decisions_count().expect("count"), 0);
+    }
 
     #[test]
     fn a_task_naming_merge_queue_gets_that_pointer_marked_unverified() {

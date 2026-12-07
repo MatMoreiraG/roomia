@@ -1087,6 +1087,33 @@ fn room_rule_cap_of_three_enforced_at_write() {
 }
 
 #[test]
+fn a_batch_accept_moves_three_proposed_decisions() -> Result<()> {
+    let fixture = Fixture::git();
+    let vault = &fixture.vault;
+    for name in ["one", "two", "three"] {
+        fixture.write_note(
+            &format!("decisions/{name}.md"),
+            &format!("---\ntype: decision\nsummary: D {name}\nwriter: chair\nstatus: proposed\n---\nD.\n"),
+        );
+    }
+    vault.commit("chair", "File notes")?;
+    assert_eq!(vault.proposed_decisions_count()?, 3);
+    for name in ["one", "two", "three"] {
+        vault.change_note(
+            NoteActor::Leader("leader"),
+            name,
+            NoteChange::Status("accepted".into()),
+        )?;
+    }
+    assert_eq!(vault.proposed_decisions_count()?, 0);
+    for name in ["one", "two", "three"] {
+        let text = fs::read_to_string(vault.root().join(format!("decisions/{name}.md")))?;
+        assert!(text.contains("status: accepted"), "{name}: {text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn leader_status_and_user_copy_and_delete_are_committed() -> Result<()> {
     let fixture = Fixture::git();
     let vault = &fixture.vault;

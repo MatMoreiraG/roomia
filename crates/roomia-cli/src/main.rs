@@ -657,12 +657,18 @@ enum NoteAction {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Accept or reject a decision or rule, or close an issue (leader only).
+    /// List decision and problem notes, one line each: status, slug and summary.
+    List {
+        /// Only notes with this status (for example `proposed`).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+    },
+    /// Accept or reject decisions or rules, or close issues (leader only). Takes one or more
+    /// slugs followed by the new status: `note status A B C accepted`.
     Status {
-        /// Note slug.
-        slug: String,
-        /// New status for the note.
-        status: String,
+        /// Note slugs, then the new status as the last word.
+        #[arg(required = true, num_args = 2.., value_name = "SLUG... STATUS")]
+        args: Vec<String>,
     },
 }
 
@@ -1944,8 +1950,15 @@ fn run(
                 } => {
                     vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
                 }
-                NoteAction::Status { slug, status } => {
-                    vault::change_note(&room, &slug, NoteChange::Status(status))?;
+                NoteAction::List { status } => {
+                    print!("{}", vault::list_notes(&room, status.as_deref())?);
+                }
+                NoteAction::Status { mut args } => {
+                    let status = args.pop().context("a status is required")?;
+                    for slug in &args {
+                        vault::change_note(&room, slug, NoteChange::Status(status.clone()))
+                            .with_context(|| format!("note {slug} (set {status})"))?;
+                    }
                 }
             }
         }

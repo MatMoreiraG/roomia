@@ -104,6 +104,34 @@ pub fn new_note(
     })
 }
 
+/// One line per decision or problem note (`status  slug  summary`), optionally only those with
+/// `status`; empty when the room has no vault.
+pub fn list_notes(room: &Room, status: Option<&str>) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    let mut out = String::new();
+    for listed in vault.all_notes(false)? {
+        let note = &listed.note;
+        if note.belongs_to_user()
+            || !matches!(
+                note.note_type(),
+                Some("decision" | "rule" | "problem" | "trap" | "issue")
+            )
+            || status.is_some_and(|wanted| note.status() != Some(wanted))
+        {
+            continue;
+        }
+        let slug = listed.path.rsplit('/').next().unwrap_or(&listed.path);
+        let slug = slug.strip_suffix(".md").unwrap_or(slug);
+        out.push_str(&format!(
+            "{}  {}  {}\n",
+            note.status().unwrap_or("-"),
+            slug,
+            note.summary().unwrap_or("")
+        ));
+    }
+    Ok(out)
+}
+
 pub fn change_note(room: &Room, slug: &str, change: NoteChange) -> Result<()> {
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
