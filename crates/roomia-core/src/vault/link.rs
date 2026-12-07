@@ -1,1 +1,1250 @@
 //! The automatic linker: term table, matching, plan and apply.
+//!
+//! [`term_table`] turns every note into the forms that name it (title, aliases and forms generated
+//! by kind). [`plan`] finds those forms in the unprotected text of one note and lists the edits;
+//! [`apply`] writes them. Front matter, fenced code, headings, existing links, URLs, comments,
+//! generated regions and inline code (unless it is exactly a file, command or setting form) are
+//! never changed, and user notes are never edited at all. Links written by a run are protected on
+//! the next run, so `link(link(x)) == link(x)`.
+
+// Nothing outside the tests calls the linker until ingest and `roomia vault link` use it (T14).
+#![allow(dead_code)]
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ops::Range,
+};
+
+use serde::Deserialize;
+
+use super::note::{Note, frontmatter_range};
+
+/// The vault file that lists linker exceptions.
+pub(crate) const EXCEPTIONS_FILE: &str = "exceptions.md";
+
+/// One note as a link target. `kind` is the note's `type:` read as a string.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub(crate) struct Target {
+    /// The file stem; this is what a `[[link]]` points at.
+    pub title: String,
+    pub aliases: Vec<String>,
+    pub kind: String,
+    /// The note's path inside the vault, such as `files/vault.rs.md`.
+    pub path: String,
+    /// Source paths, for file notes.
+    pub paths: Vec<String>,
+    /// Setting keys, for setting notes.
+    pub keys: Vec<String>,
+    /// `exact` makes every form of the note case-sensitive.
+    pub link_case: Option<String>,
+    /// A code-made note that lists the notes sharing a name; it wins a form claimed by several.
+    pub disambiguation: bool,
+}
+
+impl Target {
+    /// Reads a target from a parsed note at `path` (relative to the vault).
+    pub(crate) fn from_note(path: &str, note: &Note) -> Self {
+        let owned = |items: Vec<&str>| items.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        let mut paths = owned(note.list("path"));
+        if paths.is_empty() {
+            paths = note
+                .paths()
+                .into_iter()
+                .map(|anchor| anchor.split('#').next().unwrap_or_default().to_owned())
+                .filter(|anchor| !anchor.is_empty() && !anchor.ends_with('/'))
+                .collect();
+        }
+        Self {
+            title: stem(path).to_owned(),
+            aliases: owned(note.list("aliases")),
+            kind: note.note_type().unwrap_or_default().to_owned(),
+            path: path.to_owned(),
+            paths,
+            keys: owned(note.keys()),
+            link_case: note.field("link_case").map(str::to_owned),
+            disambiguation: note.field("disambiguation") == Some("true"),
+        }
+    }
+
+    /// File, command and setting forms may be linked when they are a whole inline code span.
+    fn links_from_code(&self) -> bool {
+        matches!(self.kind.as_str(), "file" | "command" | "setting")
+    }
+}
+
+/// What `exceptions.md` says about one form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Exception {
+    /// `form`: never linked.
+    Never,
+    /// `form -> note`: linked only to this note, whatever else claims it.
+    Only(String),
+}
+
+/// The rules in `exceptions.md`, keyed by the case-folded form.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Exceptions {
+    rules: BTreeMap<String, (String, Exception)>,
+}
+
+impl Exceptions {
+    /// Reads one rule per line: `form` or `form -> note`. Front matter, blank lines, headings and
+    /// HTML comments are skipped; a list marker, surrounding backticks and `[[ ]]` are dropped.
+    pub(crate) fn parse(text: &str) -> Self {
+        let body = frontmatter_range(text).map_or(0, |(_, body)| body);
+        let mut rules = BTreeMap::new();
+        for line in text[body..].lines() {
+            let line = line.trim();
+            let line = line
+                .strip_prefix("- ")
+                .or_else(|| line.strip_prefix("* "))
+                .unwrap_or(line)
+                .trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with("<!--") {
+                continue;
+            }
+            let (form, rule) = match line.split_once("->") {
+                Some((form, note)) => {
+                    let note = note.trim();
+                    let note = note
+                        .strip_prefix("[[")
+                        .and_then(|rest| rest.strip_suffix("]]"))
+                        .unwrap_or(note);
+                    (form.trim(), Exception::Only(note.trim().to_owned()))
+                }
+                None => (line, Exception::Never),
+            };
+            let form = form
+                .strip_prefix('`')
+                .and_then(|rest| rest.strip_suffix('`'))
+                .unwrap_or(form);
+            if !form.is_empty() {
+                rules.insert(fold(form), (form.to_owned(), rule));
+            }
+        }
+        Self { rules }
+    }
+}
+
+/// A form claimed by several notes and so left unlinked; lint lists them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ambiguous {
+    pub form: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolution {
+    Note(usize),
+    /// Ambiguous or an exception: matched (so no shorter form links inside it) but not linked.
+    Blocked,
+}
+
+#[derive(Clone, Debug)]
+struct Form {
+    folded: String,
+    /// The spellings an `exact` form accepts.
+    texts: BTreeSet<String>,
+    exact: bool,
+    /// Matches only as a whole inline code span (`[merge]`).
+    code_only: bool,
+    resolution: Resolution,
+}
+
+/// Every form that names a note, ready for matching.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Terms {
+    targets: Vec<Target>,
+    forms: Vec<Form>,
+    by_folded: HashMap<String, usize>,
+    /// Case-folded first token to forms, longest first.
+    by_token: HashMap<String, Vec<usize>>,
+    by_path: HashMap<String, usize>,
+    ambiguous: Vec<Ambiguous>,
+}
+
+impl Terms {
+    /// Forms claimed by several notes, sorted by form.
+    pub(crate) fn ambiguous(&self) -> &[Ambiguous] {
+        &self.ambiguous
+    }
+
+    pub(crate) fn targets(&self) -> &[Target] {
+        &self.targets
+    }
+
+    fn matches_at(&self, form: usize, text: &str, start: usize, end: usize) -> Option<usize> {
+        let form = &self.forms[form];
+        let rest = &text[start..end];
+        if form.exact {
+            return form
+                .texts
+                .iter()
+                .rev()
+                .find(|spelling| rest.starts_with(spelling.as_str()))
+                .map(String::len);
+        }
+        let mut wanted = form.folded.chars().peekable();
+        for (offset, c) in rest.char_indices() {
+            if wanted.peek().is_none() {
+                return Some(offset);
+            }
+            for lower in c.to_lowercase() {
+                if wanted.next() != Some(lower) {
+                    return None;
+                }
+            }
+        }
+        wanted.peek().is_none().then_some(rest.len())
+    }
+}
+
+struct Claim {
+    text: String,
+    target: usize,
+    exact: bool,
+    code_only: bool,
+}
+
+/// Builds the term table over every note, user notes included.
+pub(crate) fn term_table(targets: Vec<Target>, exceptions: &Exceptions) -> Terms {
+    let mut groups: BTreeMap<String, Vec<Claim>> = BTreeMap::new();
+    for claim in claims(&targets) {
+        groups.entry(fold(&claim.text)).or_default().push(claim);
+    }
+    for (folded, (form, rule)) in &exceptions.rules {
+        if let Exception::Only(note) = rule
+            && let Some(target) = targets.iter().position(|t| &t.title == note)
+        {
+            let claims = groups.entry(folded.clone()).or_default();
+            if !claims.iter().any(|claim| claim.target == target) {
+                claims.push(Claim {
+                    text: form.clone(),
+                    target,
+                    exact: code_like(form) || forces_exact(&targets[target]),
+                    code_only: false,
+                });
+            }
+        }
+    }
+
+    let mut terms = Terms {
+        by_path: targets
+            .iter()
+            .enumerate()
+            .map(|(index, target)| (normalize(&target.path), index))
+            .collect(),
+        ..Terms::default()
+    };
+    for (folded, claims) in groups {
+        let owners: BTreeSet<usize> = claims.iter().map(|claim| claim.target).collect();
+        let resolution = match exceptions.rules.get(&folded).map(|rule| &rule.1) {
+            Some(Exception::Never) => Resolution::Blocked,
+            Some(Exception::Only(note)) => targets
+                .iter()
+                .position(|t| &t.title == note)
+                .map_or(Resolution::Blocked, Resolution::Note),
+            None if owners.len() == 1 => Resolution::Note(claims[0].target),
+            None => {
+                let pages: Vec<usize> = owners
+                    .iter()
+                    .copied()
+                    .filter(|&owner| targets[owner].disambiguation)
+                    .collect();
+                if let [page] = pages[..] {
+                    Resolution::Note(page)
+                } else {
+                    terms.ambiguous.push(Ambiguous {
+                        form: claims[0].text.clone(),
+                        notes: owners.iter().map(|&o| targets[o].title.clone()).collect(),
+                    });
+                    Resolution::Blocked
+                }
+            }
+        };
+        let kept: Vec<&Claim> = match resolution {
+            Resolution::Note(target) => claims.iter().filter(|c| c.target == target).collect(),
+            Resolution::Blocked => claims.iter().collect(),
+        };
+        let form = Form {
+            texts: kept.iter().map(|claim| claim.text.clone()).collect(),
+            exact: kept.iter().all(|claim| claim.exact),
+            code_only: kept.iter().all(|claim| claim.code_only),
+            folded: folded.clone(),
+            resolution,
+        };
+        let id = terms.forms.len();
+        if !form.code_only
+            && let Some(token) = first_token(&folded)
+        {
+            terms.by_token.entry(token).or_default().push(id);
+        }
+        terms.by_folded.insert(folded, id);
+        terms.forms.push(form);
+    }
+    for ids in terms.by_token.values_mut() {
+        ids.sort_by(|&a, &b| {
+            let (a, b) = (&terms.forms[a].folded, &terms.forms[b].folded);
+            b.len().cmp(&a.len()).then_with(|| a.cmp(b))
+        });
+    }
+    terms.targets = targets;
+    terms
+}
+
+fn claims(targets: &[Target]) -> Vec<Claim> {
+    // Which file notes claim each path suffix; a suffix is a form only when one note claims it.
+    let mut suffix_owners: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+    for (index, target) in targets.iter().enumerate() {
+        if target.kind == "file" {
+            for path in &target.paths {
+                for suffix in suffixes(path) {
+                    suffix_owners.entry(suffix).or_default().insert(index);
+                }
+            }
+        }
+    }
+
+    let mut claims = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        let exact = forces_exact(target);
+        let mut push = |text: String, code_only: bool| {
+            if !text.trim().is_empty() {
+                claims.push(Claim {
+                    exact: exact || code_like(&text),
+                    text,
+                    target: index,
+                    code_only,
+                });
+            }
+        };
+        push(target.title.clone(), false);
+        for alias in &target.aliases {
+            push(alias.clone(), false);
+        }
+        match target.kind.as_str() {
+            "file" => {
+                for path in &target.paths {
+                    for suffix in suffixes(path) {
+                        if suffix_owners.get(&suffix).is_some_and(|o| o.len() == 1) {
+                            push(suffix, false);
+                        }
+                    }
+                    for module in module_paths(path) {
+                        push(module, false);
+                    }
+                }
+            }
+            "setting" => {
+                let table = target
+                    .title
+                    .split_once(" (")
+                    .map_or(target.title.as_str(), |(table, _)| table)
+                    .trim();
+                for key in &target.keys {
+                    push(format!("{table}.{key}"), false);
+                }
+                push(format!("[{table}]"), true);
+            }
+            "session" => {
+                if let Some(id) = target
+                    .title
+                    .strip_prefix("Job ")
+                    .and_then(|rest| rest.split_whitespace().next())
+                {
+                    push(id.to_owned(), false);
+                    push(format!("Job {id}"), false);
+                }
+            }
+            "concept" => push(plural(&target.title), false),
+            _ => {}
+        }
+    }
+    claims
+}
+
+fn forces_exact(target: &Target) -> bool {
+    target.link_case.as_deref() == Some("exact")
+}
+
+/// Code-like forms (with `_ . / :` or an inner capital) match case-sensitively.
+fn code_like(form: &str) -> bool {
+    let mut previous: Option<char> = None;
+    for c in form.chars() {
+        if matches!(c, '_' | '.' | '/' | ':')
+            || (c.is_uppercase() && previous.is_some_and(char::is_alphanumeric))
+        {
+            return true;
+        }
+        previous = Some(c);
+    }
+    false
+}
+
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn first_token(folded: &str) -> Option<String> {
+    let token: String = folded.chars().take_while(|&c| is_token_char(c)).collect();
+    (!token.is_empty()).then_some(token)
+}
+
+fn normalize(path: &str) -> String {
+    path.trim_start_matches("./").replace('\\', "/")
+}
+
+fn stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.strip_suffix(".md").unwrap_or(name)
+}
+
+/// The full path and every shorter path suffix, down to the bare file name.
+fn suffixes(path: &str) -> Vec<String> {
+    let path = normalize(path);
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    (0..parts.len())
+        .map(|start| parts[start..].join("/"))
+        .collect()
+}
+
+/// `crate::vault::lint` and `vault::lint` for `.../src/vault/lint.rs`. A one-segment path
+/// (`vault`) is left out: it is an ordinary word.
+fn module_paths(path: &str) -> Vec<String> {
+    let path = normalize(path);
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let Some(src) = parts.iter().rposition(|&part| part == "src") else {
+        return Vec::new();
+    };
+    let mut segments: Vec<&str> = parts[src + 1..].to_vec();
+    let Some(last) = segments.pop().and_then(|name| name.strip_suffix(".rs")) else {
+        return Vec::new();
+    };
+    if last != "mod" {
+        segments.push(last);
+    }
+    let valid = |segment: &&str| segment.chars().all(is_token_char) && !segment.is_empty();
+    if segments.is_empty() || segments == ["lib"] || segments == ["main"] {
+        return Vec::new();
+    }
+    if !segments.iter().all(valid) {
+        return Vec::new();
+    }
+    let module = segments.join("::");
+    let mut forms = vec![format!("crate::{module}")];
+    if segments.len() > 1 {
+        forms.push(module);
+    }
+    forms
+}
+
+/// The English plural of the last word: `chairs`, `policies`, `boxes`.
+fn plural(title: &str) -> String {
+    let lower = fold(title);
+    let before_y = lower.strip_suffix('y').and_then(|rest| rest.chars().last());
+    if before_y.is_some_and(|c| c.is_alphabetic() && !"aeiou".contains(c)) {
+        format!("{}ies", &title[..title.len() - 1])
+    } else if ["s", "x", "z", "ch", "sh"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        format!("{title}es")
+    } else {
+        format!("{title}s")
+    }
+}
+
+/// One planned link: the text at `range` becomes `replacement`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Edit {
+    pub range: Range<usize>,
+    pub target: String,
+    pub surface: String,
+    pub replacement: String,
+}
+
+/// The links one run would add to one note, in text order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkPlan {
+    pub edits: Vec<Edit>,
+}
+
+impl LinkPlan {
+    pub(crate) fn len(&self) -> usize {
+        self.edits.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.edits.is_empty()
+    }
+}
+
+/// True for notes code never writes: anything under `user/` or without `writer`.
+pub(crate) fn is_user_note(path: &str, text: &str) -> bool {
+    normalize(path).starts_with("user/") || Note::parse(text).belongs_to_user()
+}
+
+/// Lists the links to add to the note at `path` (relative to the vault) holding `text`.
+pub(crate) fn plan(terms: &Terms, path: &str, text: &str) -> LinkPlan {
+    let path = normalize(path);
+    if path == EXCEPTIONS_FILE || is_user_note(&path, text) {
+        return LinkPlan::default();
+    }
+
+    // The note's own names are never linked.
+    let own_target = terms.by_path.get(&path).copied();
+    let mut own_names: BTreeSet<String> = BTreeSet::from([fold(stem(&path))]);
+    own_names.extend(Note::parse(text).list("aliases").into_iter().map(fold));
+    if let Some(target) = own_target {
+        let target = &terms.targets[target];
+        own_names.insert(fold(&target.title));
+        own_names.extend(target.aliases.iter().map(|alias| fold(alias)));
+    }
+    let linkable = |form: usize, surface: &str| match terms.forms[form].resolution {
+        Resolution::Note(target) => {
+            (Some(target) != own_target && !own_names.contains(&fold(surface))).then_some(target)
+        }
+        Resolution::Blocked => None,
+    };
+
+    let layout = Layout::scan(text);
+    let mut found: Vec<(Range<usize>, usize)> = Vec::new();
+
+    for code in &layout.code {
+        let content = &text[code.inner.clone()];
+        let Some(&form) = terms.by_folded.get(&fold(content)) else {
+            continue;
+        };
+        let spelled = !terms.forms[form].exact || terms.forms[form].texts.contains(content);
+        if let Some(target) = linkable(form, content)
+            && spelled
+            && terms.targets[target].links_from_code()
+        {
+            found.push((code.outer.clone(), target));
+        }
+    }
+
+    let mut start = 0;
+    while start < text.len() {
+        if layout.protected[start] {
+            start += 1;
+            continue;
+        }
+        let end = (start..text.len())
+            .find(|&at| layout.protected[at])
+            .unwrap_or(text.len());
+        match_run(terms, text, start..end, &mut |range, form| {
+            if let Some(target) = linkable(form, &text[range.clone()]) {
+                found.push((range, target));
+            }
+        });
+        start = end;
+    }
+
+    found.sort_by_key(|(range, _)| range.start);
+    let edits = found
+        .into_iter()
+        .map(|(range, target)| {
+            let title = terms.targets[target].title.clone();
+            let surface = match layout.code.iter().find(|code| code.outer == range) {
+                Some(code) => text[code.inner.clone()].to_owned(),
+                None => text[range.clone()].to_owned(),
+            };
+            let replacement = if surface == title {
+                format!("[[{title}]]")
+            } else if layout.in_table(range.start) {
+                format!("[[{title}\\|{surface}]]")
+            } else {
+                format!("[[{title}|{surface}]]")
+            };
+            Edit {
+                range,
+                target: title,
+                surface,
+                replacement,
+            }
+        })
+        .collect();
+    LinkPlan { edits }
+}
+
+/// Writes a plan made by [`plan`] for this same `text`.
+pub(crate) fn apply(text: &str, plan: &LinkPlan) -> String {
+    let mut out = String::with_capacity(text.len() + plan.edits.len() * 8);
+    let mut at = 0;
+    for edit in &plan.edits {
+        out.push_str(&text[at..edit.range.start]);
+        out.push_str(&edit.replacement);
+        at = edit.range.end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// `apply(text, plan(...))`.
+pub(crate) fn link(terms: &Terms, path: &str, text: &str) -> String {
+    apply(text, &plan(terms, path, text))
+}
+
+/// Finds forms in one unprotected run, longest form first at each token start.
+fn match_run(
+    terms: &Terms,
+    text: &str,
+    run: Range<usize>,
+    found: &mut impl FnMut(Range<usize>, usize),
+) {
+    let mut at = run.start;
+    while at < run.end {
+        let c = text[at..].chars().next().unwrap_or_default();
+        let starts_token =
+            is_token_char(c) && !text[..at].chars().next_back().is_some_and(is_token_char);
+        if !starts_token {
+            at += c.len_utf8();
+            continue;
+        }
+        let token_end = text[at..run.end]
+            .char_indices()
+            .find(|&(_, c)| !is_token_char(c))
+            .map_or(run.end, |(offset, _)| at + offset);
+        let mut next = token_end;
+        if boundary_before(text, at)
+            && let Some(candidates) = terms.by_token.get(&fold(&text[at..token_end]))
+        {
+            for &form in candidates {
+                if let Some(len) = terms.matches_at(form, text, at, run.end)
+                    && boundary_after(text, at + len)
+                {
+                    found(at..at + len, form);
+                    next = at + len;
+                    break;
+                }
+            }
+        }
+        at = next;
+    }
+}
+
+fn blocks_boundary(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
+}
+
+fn boundary_before(text: &str, at: usize) -> bool {
+    let mut before = text[..at].chars().rev();
+    match before.next() {
+        None => true,
+        Some('.') => !before.next().is_some_and(char::is_alphanumeric),
+        Some(c) => !blocks_boundary(c),
+    }
+}
+
+fn boundary_after(text: &str, at: usize) -> bool {
+    let mut after = text[at..].chars();
+    match after.next() {
+        None => true,
+        Some('.') => !after.next().is_some_and(char::is_alphanumeric),
+        Some(c) => !blocks_boundary(c),
+    }
+}
+
+struct CodeSpan {
+    outer: Range<usize>,
+    inner: Range<usize>,
+}
+
+/// Which bytes the linker must not touch, the inline code spans it may replace, and the lines of
+/// Markdown tables.
+struct Layout {
+    protected: Vec<bool>,
+    code: Vec<CodeSpan>,
+    tables: Vec<Range<usize>>,
+}
+
+enum Block {
+    Normal,
+    Fence { mark: char, len: usize },
+    Comment,
+    Region(String),
+}
+
+impl Layout {
+    fn scan(text: &str) -> Self {
+        let mut layout = Self {
+            protected: vec![false; text.len()],
+            code: Vec::new(),
+            tables: Vec::new(),
+        };
+        let body = frontmatter_range(text).map_or(0, |(_, body)| body);
+        layout.protect(0..body);
+
+        // (start, end without the line break)
+        let mut lines = Vec::new();
+        let mut at = body;
+        for line in text[body..].split_inclusive('\n') {
+            let content = line.trim_end_matches(['\n', '\r']);
+            lines.push((at, at + content.len()));
+            at += line.len();
+        }
+
+        let mut block = Block::Normal;
+        let mut in_table = false;
+        for (index, &(start, end)) in lines.iter().enumerate() {
+            let line = &text[start..end];
+            match &block {
+                Block::Fence { mark, len } => {
+                    layout.protect(start..end);
+                    if closes_fence(container_content(line), *mark, *len) {
+                        block = Block::Normal;
+                    }
+                    continue;
+                }
+                Block::Region(name) => {
+                    layout.protect(start..end);
+                    if line.contains(&format!("<!-- roomia:end {name} -->")) {
+                        block = Block::Normal;
+                    }
+                    continue;
+                }
+                Block::Comment => match line.find("-->") {
+                    Some(close) => {
+                        layout.protect(start..start + close + 3);
+                        block = Block::Normal;
+                        layout.scan_inline(text, start + close + 3..end, &mut block);
+                        continue;
+                    }
+                    None => {
+                        layout.protect(start..end);
+                        continue;
+                    }
+                },
+                Block::Normal => {}
+            }
+
+            let content = container_content(line);
+            if let Some((mark, len)) = opens_fence(content) {
+                layout.protect(start..end);
+                block = Block::Fence { mark, len };
+                in_table = false;
+                continue;
+            }
+            if let Some(name) = content
+                .strip_prefix("<!-- roomia:gen ")
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                layout.protect(start..end);
+                if !line.contains(&format!("<!-- roomia:end {name} -->")) {
+                    block = Block::Region(name.to_owned());
+                }
+                continue;
+            }
+            let next = lines.get(index + 1).map(|&(s, e)| &text[s..e]);
+            if is_atx_heading(content)
+                || (!line.trim().is_empty() && next.is_some_and(is_setext_underline))
+            {
+                layout.protect(start..end);
+                in_table = false;
+                continue;
+            }
+
+            if in_table && (line.trim().is_empty() || !line.contains('|')) {
+                in_table = false;
+            }
+            if !in_table && line.contains('|') && next.is_some_and(is_delimiter_row) {
+                in_table = true;
+            }
+            if in_table {
+                layout.tables.push(start..end);
+            }
+            layout.scan_inline(text, start..end, &mut block);
+        }
+        layout
+    }
+
+    fn protect(&mut self, range: Range<usize>) {
+        self.protected[range].fill(true);
+    }
+
+    fn in_table(&self, at: usize) -> bool {
+        self.tables.iter().any(|line| line.contains(&at))
+    }
+
+    /// Protects the inline constructs of one line: code spans, comments, links, URLs and tags.
+    fn scan_inline(&mut self, text: &str, range: Range<usize>, block: &mut Block) {
+        let bytes = text.as_bytes();
+        let end = range.end;
+        let mut at = range.start;
+        while at < end {
+            let rest = &text[at..end];
+            let previous = text[..at].chars().next_back();
+            match bytes[at] {
+                b'\\' => {
+                    at += 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+                }
+                b'`' => {
+                    let run = rest.bytes().take_while(|&b| b == b'`').count();
+                    match closing_backticks(&text[at + run..end], run) {
+                        Some(offset) => {
+                            let close = at + run + offset;
+                            let outer = at..close + run;
+                            let mut inner = at + run..close;
+                            let content = &text[inner.clone()];
+                            if content.len() > 2
+                                && content.starts_with(' ')
+                                && content.ends_with(' ')
+                            {
+                                inner = inner.start + 1..inner.end - 1;
+                            }
+                            self.protect(outer.clone());
+                            self.code.push(CodeSpan { outer, inner });
+                            at = close + run;
+                        }
+                        None => at += run,
+                    }
+                }
+                b'<' if rest.starts_with("<!--") => match rest[4..].find("-->") {
+                    Some(close) => {
+                        self.protect(at..at + 4 + close + 3);
+                        at += 4 + close + 3;
+                    }
+                    None => {
+                        self.protect(at..end);
+                        *block = Block::Comment;
+                        return;
+                    }
+                },
+                b'!' | b'[' => {
+                    let open = if bytes[at] == b'!' { at + 1 } else { at };
+                    if open >= end || bytes[open] != b'[' {
+                        at += 1;
+                        continue;
+                    }
+                    if text[open..end].starts_with("[[") {
+                        match text[open + 2..end].find("]]") {
+                            Some(close) => {
+                                let stop = open + 2 + close + 2;
+                                self.protect(at..stop);
+                                at = stop;
+                            }
+                            None => at = open + 2,
+                        }
+                        continue;
+                    }
+                    match matching(bytes, open, end, b'[', b']') {
+                        Some(close) => {
+                            // `[text](url)` and `[text][label]` are protected whole.
+                            let mut stop = close + 1;
+                            let tail = match bytes.get(stop) {
+                                Some(b'(') if stop < end => matching(bytes, stop, end, b'(', b')'),
+                                Some(b'[') if stop < end => matching(bytes, stop, end, b'[', b']'),
+                                _ => None,
+                            };
+                            if let Some(tail) = tail {
+                                stop = tail + 1;
+                            }
+                            self.protect(at..stop);
+                            at = stop;
+                        }
+                        None => at = open + 1,
+                    }
+                }
+                b'#' if !previous.is_some_and(|c| !c.is_whitespace())
+                    && rest[1..].chars().next().is_some_and(is_token_char) =>
+                {
+                    let stop = rest[1..]
+                        .char_indices()
+                        .find(|&(_, c)| !(is_token_char(c) || matches!(c, '-' | '/')))
+                        .map_or(end, |(offset, _)| at + 1 + offset);
+                    self.protect(at..stop);
+                    at = stop;
+                }
+                b if b.is_ascii_alphabetic() && !previous.is_some_and(char::is_alphanumeric) => {
+                    match url_len(rest) {
+                        Some(len) => {
+                            self.protect(at..at + len);
+                            at += len;
+                        }
+                        None => at += 1,
+                    }
+                }
+                _ => at += rest.chars().next().map_or(1, char::len_utf8),
+            }
+        }
+    }
+}
+
+/// The line without leading blanks and blockquote markers.
+fn container_content(line: &str) -> &str {
+    let mut content = line.trim_start();
+    while let Some(rest) = content.strip_prefix('>') {
+        content = rest.trim_start();
+    }
+    content
+}
+
+fn opens_fence(content: &str) -> Option<(char, usize)> {
+    let mark = content.chars().next().filter(|&c| c == '`' || c == '~')?;
+    let len = content.chars().take_while(|&c| c == mark).count();
+    if len < 3 || (mark == '`' && content[len..].contains('`')) {
+        return None;
+    }
+    Some((mark, len))
+}
+
+fn closes_fence(content: &str, mark: char, len: usize) -> bool {
+    let run = content.chars().take_while(|&c| c == mark).count();
+    run >= len && content[run..].trim().is_empty()
+}
+
+fn is_atx_heading(content: &str) -> bool {
+    let hashes = content.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && content[hashes..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || c == '\t')
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let content = line.trim();
+    let leading = line.len() - line.trim_start().len();
+    leading <= 3
+        && !content.is_empty()
+        && (content.bytes().all(|b| b == b'=') || content.bytes().all(|b| b == b'-'))
+}
+
+fn is_delimiter_row(line: &str) -> bool {
+    let row = line.trim();
+    let row = row.strip_prefix('|').unwrap_or(row);
+    let row = row.strip_suffix('|').unwrap_or(row);
+    !row.is_empty()
+        && row.split('|').all(|cell| {
+            let cell = cell.trim();
+            let cell = cell.strip_prefix(':').unwrap_or(cell);
+            let cell = cell.strip_suffix(':').unwrap_or(cell);
+            !cell.is_empty() && cell.bytes().all(|b| b == b'-')
+        })
+}
+
+/// The offset of the next run of exactly `run` backticks.
+fn closing_backticks(rest: &str, run: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'`' {
+            let len = bytes[at..].iter().take_while(|&&b| b == b'`').count();
+            if len == run {
+                return Some(at);
+            }
+            at += len;
+        } else {
+            at += 1;
+        }
+    }
+    None
+}
+
+/// The index of the bracket closing the one at `open`, skipping escapes.
+fn matching(bytes: &[u8], open: usize, end: usize, left: u8, right: u8) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut at = open;
+    while at < end {
+        match bytes[at] {
+            b'\\' => at += 1,
+            b if b == left => depth += 1,
+            b if b == right => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The length of a bare URL (`scheme://...` up to the next blank or `<`, `>`) at the start.
+fn url_len(rest: &str) -> Option<usize> {
+    let scheme = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        .count();
+    let after = rest[scheme..].strip_prefix("://")?;
+    let tail = after
+        .char_indices()
+        .find(|&(_, c)| c.is_whitespace() || c == '<' || c == '>')
+        .map_or(after.len(), |(offset, _)| offset);
+    (tail > 0).then_some(scheme + 3 + tail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/vault/fixtures/link");
+
+    const CASES: [&str; 10] = [
+        "ambiguous-form",
+        "existing-link",
+        "fenced-block",
+        "heading",
+        "inline-code-file-name",
+        "path-vs-suffix",
+        "plural-concept",
+        "self-link",
+        "user-note",
+        "vault-rs-bak",
+    ];
+
+    fn fixture(name: &str) -> String {
+        fs::read_to_string(format!("{FIXTURES}/{name}"))
+            .unwrap_or_else(|error| panic!("fixture {name}: {error}"))
+    }
+
+    fn fixture_terms() -> Terms {
+        let targets: Vec<Target> = serde_json::from_str(&fixture("notes.json")).unwrap();
+        term_table(targets, &Exceptions::default())
+    }
+
+    /// The vault path a case stands for: the note of that title in `notes.json`, if any.
+    fn case_path(terms: &Terms, name: &str) -> String {
+        terms
+            .targets()
+            .iter()
+            .find(|target| target.title == name)
+            .map_or_else(|| format!("knowledge/{name}.md"), |t| t.path.clone())
+    }
+
+    fn check_case(name: &str) {
+        let terms = fixture_terms();
+        let input = fixture(&format!("{name}.in.md"));
+        let expected = fixture(&format!("{name}.out.md"));
+        let linked = link(&terms, &case_path(&terms, name), &input);
+        assert_eq!(linked, expected, "linker case {name}");
+    }
+
+    macro_rules! fixture_cases {
+        ($($test:ident => $name:literal,)*) => {
+            $(#[test]
+            fn $test() {
+                check_case($name);
+            })*
+        };
+    }
+
+    fixture_cases! {
+        case_ambiguous_form => "ambiguous-form",
+        case_existing_link => "existing-link",
+        case_fenced_block => "fenced-block",
+        case_heading => "heading",
+        case_inline_code_file_name => "inline-code-file-name",
+        case_path_vs_suffix => "path-vs-suffix",
+        case_plural_concept => "plural-concept",
+        case_self_link => "self-link",
+        case_user_note => "user-note",
+        case_vault_rs_bak => "vault-rs-bak",
+    }
+
+    #[test]
+    fn every_fixture_case_has_a_test() {
+        let mut on_disk: Vec<String> = fs::read_dir(FIXTURES)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                name.strip_suffix(".in.md").map(str::to_owned)
+            })
+            .collect();
+        on_disk.sort();
+        assert_eq!(on_disk, CASES);
+    }
+
+    /// Fixture inputs, expected outputs, and every input under another path and joined together.
+    fn idempotence_inputs(terms: &Terms) -> Vec<(String, String)> {
+        let mut inputs = Vec::new();
+        let mut joined = String::from("---\nwriter: claude\n---\n");
+        for name in CASES {
+            let input = fixture(&format!("{name}.in.md"));
+            let output = fixture(&format!("{name}.out.md"));
+            let body = frontmatter_range(&input).map_or(0, |(_, body)| body);
+            joined.push_str(&input[body..]);
+            inputs.push((case_path(terms, name), input.clone()));
+            inputs.push((case_path(terms, name), output));
+            inputs.push(("knowledge/other.md".to_owned(), input));
+        }
+        inputs.push(("knowledge/joined.md".to_owned(), joined));
+        inputs
+    }
+
+    #[test]
+    fn linking_twice_changes_nothing() {
+        let terms = fixture_terms();
+        for (path, input) in idempotence_inputs(&terms) {
+            let once = link(&terms, &path, &input);
+            let twice = link(&terms, &path, &once);
+            assert_eq!(twice, once, "second run changed {path}:\n{input}");
+            assert!(plan(&terms, &path, &once).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn user_notes_are_never_edited() {
+        let terms = fixture_terms();
+        for name in CASES {
+            let input = fixture(&format!("{name}.in.md"));
+            for path in [format!("user/{name}.md"), format!("./user/sub/{name}.md")] {
+                assert!(plan(&terms, &path, &input).is_empty(), "{path}");
+                assert_eq!(link(&terms, &path, &input), input, "{path}");
+            }
+            // The same text without `writer` belongs to the user wherever it lives.
+            let without_writer: String = input
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("writer:"))
+                .collect();
+            let path = format!("knowledge/{name}.md");
+            assert_eq!(
+                link(&terms, &path, &without_writer),
+                without_writer,
+                "{name}"
+            );
+            assert!(is_user_note(&path, &without_writer));
+        }
+    }
+
+    fn target(title: &str, kind: &str) -> Target {
+        Target {
+            title: title.to_owned(),
+            kind: kind.to_owned(),
+            path: format!("{kind}s/{title}.md"),
+            ..Target::default()
+        }
+    }
+
+    const NOTE: &str = "---\nwriter: claude\n---\n";
+
+    #[test]
+    fn table_links_escape_the_pipe() {
+        let terms = fixture_terms();
+        let text = format!(
+            "{NOTE}| File | Role |\n|---|:-:|\n| lint.rs | the chair |\n\nAfter: lint.rs\n"
+        );
+        let linked = link(&terms, "knowledge/t.md", &text);
+        assert_eq!(
+            linked,
+            format!(
+                "{NOTE}| File | Role |\n|---|:-:|\n| [[vault-lint.rs\\|lint.rs]] | the \
+                 [[Chair\\|chair]] |\n\nAfter: [[vault-lint.rs|lint.rs]]\n"
+            )
+        );
+        assert_eq!(link(&terms, "knowledge/t.md", &linked), linked);
+    }
+
+    #[test]
+    fn setting_forms_and_backtick_only_table_names() {
+        let mut merge = target("merge (room.toml)", "setting");
+        merge.keys = vec!["sandbox_tests".to_owned()];
+        let terms = term_table(vec![merge], &Exceptions::default());
+        let text = format!("{NOTE}Set merge.sandbox_tests in `[merge]`; [merge] and merge stay.\n");
+        assert_eq!(
+            link(&terms, "knowledge/s.md", &text),
+            format!(
+                "{NOTE}Set [[merge (room.toml)|merge.sandbox_tests]] in [[merge (room.toml)|[merge]]]; \
+                 [merge] and merge stay.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn disambiguation_page_wins_a_shared_form_and_exceptions_apply() {
+        let mut lead_codex = target("lead.rs (codex)", "file");
+        lead_codex.aliases = vec!["leader file".to_owned()];
+        let mut lead_claude = target("lead.rs (claude_code)", "file");
+        lead_claude.aliases = vec!["leader file".to_owned()];
+        let mut page = target("leader file", "map");
+        page.disambiguation = true;
+        let chair = target("Chair", "concept");
+        let plan_concept = Target {
+            link_case: Some("exact".to_owned()),
+            ..target("Plan", "concept")
+        };
+        let exceptions = Exceptions::parse(
+            "---\ntype: map\n---\n# Exceptions\n- chairs\n- `seat` -> [[Chair]]\n",
+        );
+        let terms = term_table(
+            vec![lead_codex, lead_claude, page, chair, plan_concept],
+            &exceptions,
+        );
+        assert!(terms.ambiguous().is_empty());
+        let text = format!("{NOTE}The leader file, a seat, two chairs, a Plan to plan.\n");
+        assert_eq!(
+            link(&terms, "knowledge/d.md", &text),
+            format!(
+                "{NOTE}The [[leader file]], a [[Chair|seat]], two chairs, a [[Plan]] to plan.\n"
+            )
+        );
+    }
+
+    #[test]
+    fn file_forms_include_module_paths_and_skip_shared_suffixes() {
+        let terms = fixture_terms();
+        let text = format!(
+            "{NOTE}See vault::lint, crate::vault::lint and crate::vault; mod.rs is shared.\n"
+        );
+        assert_eq!(
+            link(&terms, "knowledge/m.md", &text),
+            format!(
+                "{NOTE}See [[vault-lint.rs|vault::lint]], [[vault-lint.rs|crate::vault::lint]] \
+                 and crate::vault; mod.rs is shared.\n"
+            )
+        );
+        let ambiguous: Vec<&str> = terms.ambiguous().iter().map(|a| a.form.as_str()).collect();
+        assert_eq!(ambiguous, ["crate::vault", "room lock"]);
+    }
+
+    #[test]
+    fn comments_regions_tags_and_multiline_blocks_stay_untouched() {
+        let terms = fixture_terms();
+        let text = format!(
+            "{NOTE}<!-- roomia:gen files -->\nvault.rs\n<!-- roomia:end files -->\n\
+             a <!-- chair\nvault.rs --> chair #chair\nSetext chair\n---\n> ```\n> chair\n> ```\n"
+        );
+        assert_eq!(
+            link(&terms, "knowledge/c.md", &text),
+            format!(
+                "{NOTE}<!-- roomia:gen files -->\nvault.rs\n<!-- roomia:end files -->\n\
+                 a <!-- chair\nvault.rs --> [[Chair|chair]] #chair\nSetext chair\n---\n> ```\n> chair\n> ```\n"
+            )
+        );
+    }
+
+    #[test]
+    fn plan_lists_each_edit() {
+        let terms = fixture_terms();
+        let text = format!("{NOTE}chairs and `merge_queue.rs`\n");
+        let plan = plan(&terms, "knowledge/p.md", &text);
+        let summary: Vec<(&str, &str, &str)> = plan
+            .edits
+            .iter()
+            .map(|e| {
+                (
+                    e.target.as_str(),
+                    e.surface.as_str(),
+                    e.replacement.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Chair", "chairs", "[[Chair|chairs]]"),
+                ("merge_queue.rs", "merge_queue.rs", "[[merge_queue.rs]]"),
+            ]
+        );
+        assert_eq!(plan.len(), 2);
+    }
+}
