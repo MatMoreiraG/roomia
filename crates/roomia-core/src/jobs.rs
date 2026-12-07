@@ -23,7 +23,7 @@ use crate::{
     adapters::{agy, claude, codex, devin, opencode},
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
-    estimates::{Estimates, limit},
+    estimates::{Estimates, History, dirty_done},
     lessons::{self, Entry, JobContext},
     merge_queue::{MergeOutcome, MergeState, PendingMerge},
     names::Names,
@@ -32,7 +32,6 @@ use crate::{
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
-    statusline::medians,
     vault::{ChangedPath, JobNote, Vault, changed_paths},
     view::{JobView, Options},
 };
@@ -439,6 +438,14 @@ pub struct JobSummary {
     pub(crate) handoff: bool,
     #[serde(default)]
     pub(crate) merge_started: Option<DateTime<Utc>>,
+    /// Read loosely (any JSON) so an odd value never hides the job; only the estimator uses
+    /// them, to tell clean finished jobs from dirty ones and to group by effort.
+    #[serde(default)]
+    pub(crate) effort: Option<Value>,
+    #[serde(default)]
+    pub(crate) error: Option<Value>,
+    #[serde(default)]
+    pub(crate) merge: Option<Value>,
 }
 
 /// The one rule for an unread result, shared by [`Job`] and [`JobSummary`]: a finished
@@ -2094,20 +2101,22 @@ impl Jobs {
             return;
         };
         let actual = (finished - job.started).num_milliseconds().max(0) as f64 / 1000.0;
-        let medians = medians(&statusline_jobs(room), finished);
+        let history = History::new(&statusline_jobs(room), finished);
         let mut table = Estimates::load(room);
-        let median = medians.get(&(job.agent.clone(), job.role.clone())).copied();
-        let found = limit(
+        let found = history.limit(
+            &job.agent,
+            job.role.as_deref(),
+            job.model.as_deref(),
+            job.effort.map(Effort::name),
             job.estimate,
-            median,
             table.series(&job.agent, job.role.as_deref()),
         );
         // Without an estimate or history the status line falls back to 80% of the timeout.
-        let (base, margin, factor, explicit) = match found {
-            Some(found) => (found.base_s, found.margin_s, found.factor, found.explicit),
+        let (base, margin, factor) = match found {
+            Some(found) => (found.base_s, found.margin_s, found.factor),
             None => {
                 let margin = 0.8 * job.timeout_seconds.unwrap_or(DEFAULT_TIMEOUT.as_secs_f64());
-                (margin, margin, 1.0, false)
+                (margin, margin, 1.0)
             }
         };
         let done = job.status == Status::Done;
@@ -2129,12 +2138,19 @@ impl Jobs {
                 },
             }));
         }
-        if done && found.is_some() && base > 0.0 {
+        // Only a clean finish teaches: a gate SIGKILL or a cancelled merge is not an estimate.
+        let merge_state = job
+            .merge
+            .as_ref()
+            .and_then(|merge| merge["state"].as_str())
+            .unwrap_or("");
+        let clean = done && dirty_done(job.error.as_deref().unwrap_or(""), merge_state).is_none();
+        if let Some(found) = found.filter(|_| clean && base > 0.0) {
             let ratio = actual / base;
-            table.record(
+            table.record_for(
                 &job.agent,
                 job.role.as_deref(),
-                explicit,
+                &found,
                 if overdue { ratio } else { ratio.min(1.0) },
             );
             let _ = table.save(room);
@@ -2143,18 +2159,24 @@ impl Jobs {
 
     fn limit_info(&self, job: &Job) -> Option<Value> {
         let room = self.0.parent()?;
-        let jobs = statusline_jobs(room);
-        let medians = medians(&jobs, Utc::now());
+        let history = History::new(&statusline_jobs(room), Utc::now());
         let table = Estimates::load(room);
-        let median = medians.get(&(job.agent.clone(), job.role.clone())).copied();
-        let found = limit(
+        let found = history.limit(
+            &job.agent,
+            job.role.as_deref(),
+            job.model.as_deref(),
+            job.effort.map(Effort::name),
             job.estimate,
-            median,
             table.series(&job.agent, job.role.as_deref()),
         )?;
         Some(json!({
             "estimate_s": found.base_s, "margin_s": found.margin_s, "factor": found.factor,
-            "basis": if found.explicit { "leader estimate" } else { "median" },
+            "basis": match (found.explicit, found.scale) {
+                (true, Some(_)) => "leader estimate x agent factor",
+                (true, None) => "leader estimate",
+                (false, _) => "history",
+            },
+            "agent_factor": found.scale,
         }))
     }
 
@@ -4278,7 +4300,8 @@ mod tests {
     }
 
     #[test]
-    fn done_after_orange_is_an_estimating_mistake_and_raises_the_next_margin() -> Result<()> {
+    fn done_after_orange_is_an_estimating_mistake_and_estimates_raise_the_next_margin()
+    -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
@@ -4297,10 +4320,19 @@ mod tests {
         }
         let table = Estimates::load(room.path());
         let series = table.series("codex", None).context("series")?;
-        assert_eq!(series.explicit.len(), 5);
+        // From the fourth job on, three clean jobs give codex a leader factor (~2.2): its
+        // overruns are kept apart, against the scaled estimate.
+        assert_eq!((series.explicit.len(), series.scaled.len()), (3, 2));
         assert!(series.median.is_empty());
-        let next = limit(Some(1.0), None, Some(series)).unwrap();
+        let next = crate::estimates::limit(Some(1.0), None, Some(series)).unwrap();
         assert!(next.factor > 1.9 && next.margin_s >= 120.0);
+        let history = History::new(&statusline_jobs(room.path()), Utc::now());
+        let scaled = history
+            .limit("codex", None, None, None, Some(1.0), Some(series))
+            .unwrap();
+        let scale = scaled.scale.context("agent factor")?;
+        assert!((2.0..2.3).contains(&scale), "{scale}");
+        assert!((scaled.base_s - 60.0 * scale).abs() < 1e-9);
         let table = crate::estimates::table(room.path());
         assert!(table.contains("codex/-") && table.contains("leader estimate"));
         Ok(())
@@ -4380,7 +4412,7 @@ mod tests {
     }
 
     #[test]
-    fn learned_ratios_are_capped_and_medians_stay_per_role() -> Result<()> {
+    fn learned_ratios_are_capped_and_estimates_blend_across_roles() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
@@ -4395,15 +4427,18 @@ mod tests {
         }
         let late = finished_job(&jobs, "late1", Some("viewer"), None, 30, true)?;
         assert_eq!(late.overrun.context("overrun")?["kind"], "estimate");
-        // The same agent as an operator has no history, so viewer jobs do not set its limit.
+        // Without an estimate the base is the agent+model+effort blend, whatever the role: the
+        // viewer jobs set the operator's limit too, but its overruns stay in its own series.
         let operator = finished_job(&jobs, "operator1", Some("operator"), None, 30, true)?;
-        assert!(operator.overrun.is_none());
+        assert_eq!(operator.overrun.context("overrun")?["kind"], "estimate");
         let table = Estimates::load(room.path());
-        // Two ordinary finishes (ratio 1) and the late one (ratio ~3).
+        // fast0 had no history; fast1 (role median) and fast2 (blend) are ordinary finishes
+        // (ratio 1) and the late one is ~3.
         let ratios = &table.series("codex", Some("viewer")).unwrap().median;
         assert_eq!(ratios.len(), 3);
         assert!((ratios[2] - 3.0).abs() < 0.2);
-        assert!(table.series("codex", Some("operator")).is_none());
+        let operator = &table.series("codex", Some("operator")).unwrap().median;
+        assert_eq!(operator.len(), 1);
         Ok(())
     }
 

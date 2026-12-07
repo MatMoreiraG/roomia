@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use roomia_core::{
-    estimates::Estimates,
+    estimates::{Estimates, History},
     instances,
     jobs::{JobSummary, Status, retain_chair_markers, statusline_jobs},
     names::Names,
@@ -15,7 +15,7 @@ use roomia_core::{
     quota::{Budgets, Reading},
     registry::{other_rooms, register_pending},
     route::{LocalBackend, Settings},
-    statusline::{Config, PromptHistory, limit_for, medians, overdue, visible_jobs},
+    statusline::{Config, PromptHistory, overdue, visible_jobs},
 };
 
 pub fn standalone(room: &Path, no_color: bool) -> Result<()> {
@@ -286,7 +286,7 @@ fn render(
     let mut entries = Vec::new();
     for (index, mut room) in rooms.into_iter().enumerate() {
         // Chairs, medians and estimates belong to each room.
-        let medians = medians(&room.jobs, now);
+        let history = History::new(&room.jobs, now);
         let estimates = Estimates::load(&room.path);
         retain_chair_markers(&mut room.jobs);
         if let Some(since) = room.since {
@@ -300,7 +300,7 @@ fn render(
             let color = match job.status {
                 Status::Queued | Status::Waiting => 243,
                 Status::Running | Status::Handoff | Status::Merging => {
-                    if overdue(job, limit_for(job, &medians, &estimates), now) {
+                    if overdue(job, history.limit_for(job, &estimates), now) {
                         214
                     } else {
                         75

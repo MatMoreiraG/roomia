@@ -366,20 +366,18 @@ fn visible(
 
 pub type Medians = HashMap<(String, Option<String>), f64>;
 
-/// Median duration of each agent's last ten finished jobs, separately per role.
+/// Median duration of each agent's last ten clean finished jobs (see
+/// [`crate::estimates::clean_seconds`]), separately per role.
 pub fn medians(jobs: &[JobSummary], now: DateTime<Utc>) -> Medians {
     let mut samples: HashMap<(String, Option<String>), Vec<f64>> = HashMap::new();
     // The job reader orders completed jobs by finish time, newest first.
-    for job in jobs.iter().filter(|job| job.status == Status::Done) {
-        if let Some(finished) = job
-            .finished
-            .filter(|&finished| finished <= now && finished >= job.started)
-        {
+    for job in jobs {
+        if let Some(seconds) = crate::estimates::clean_seconds(job, now) {
             let agent = samples
                 .entry((job.agent.clone(), job.role.clone()))
                 .or_default();
             if agent.len() < 10 {
-                agent.push((finished - job.started).num_milliseconds() as f64 / 1000.0);
+                agent.push(seconds);
             }
         }
     }
@@ -394,7 +392,8 @@ pub fn medians(jobs: &[JobSummary], now: DateTime<Utc>) -> Medians {
         .collect()
 }
 
-/// The limit a job is measured against, from its estimate or its agent and role history.
+/// The limit from the bare estimate or the agent's role median, without the leader factor or
+/// the blend. The status line and job finish use [`crate::estimates::History::limit_for`].
 pub fn limit_for(job: &JobSummary, medians: &Medians, estimates: &Estimates) -> Option<Limit> {
     limit(
         job.estimate,
@@ -451,6 +450,9 @@ mod tests {
             birth: None,
             handoff: false,
             merge_started: None,
+            effort: None,
+            error: None,
+            merge: None,
         }
     }
 

@@ -1,6 +1,7 @@
 //! `roomia estimates backtest`: replays the room's job history and ranks ways to predict a job's
-//! duration by the spread of their error. It only reports; the estimator in `estimates.rs` and
-//! `statusline::medians` is left as it is.
+//! duration by the spread of their error. It only reports. `Chosen` is what the estimator
+//! (`estimates::History::limit`) uses as a job's base, built from the same shared functions
+//! (`estimates::leader_factor`, `estimates::blend`, `estimates::dirty_done`).
 //!
 //! Each job is predicted from the jobs that had finished by the time it was dispatched (walk
 //! forward), never from later ones. The error is `ln(actual / predicted)`.
@@ -75,11 +76,8 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
         "" => return Err("unreadable record"),
         _ => return Err("not finished"),
     }
-    if error.contains("sigkill") {
-        return Err("blocked: gate SIGKILLed");
-    }
-    if merge_state == "cancelled" {
-        return Err("cancelled");
+    if let Some(reason) = crate::estimates::dirty_done(&error, merge_state) {
+        return Err(reason);
     }
     let (Some(started), Some(finished)) = (time("started"), time("finished")) else {
         return Err("no finish time");
@@ -159,11 +157,19 @@ pub enum Algo {
     /// Weighted median of the agent's last 10 jobs, weight 0.8^age.
     EwMedian,
     LeaderEstimate,
-    /// What roomia measures a job against today: the leader's estimate, else the current median.
+    /// What roomia measured a job against before the backtest: the leader's estimate, else the
+    /// current median.
     RoomiaBase,
+    /// The leader's estimate times the agent's leader factor (`estimates::leader_factor`), only
+    /// once the agent has enough earlier clean jobs with an estimate.
+    LeaderAgentFactor,
+    /// What roomia measures a job against now (`estimates::History::limit`): the estimate times
+    /// the agent factor (the bare estimate before there is one), else the blend k=3, else the
+    /// agent's role median.
+    Chosen,
 }
 
-pub const ALGOS: [Algo; 11] = [
+pub const ALGOS: [Algo; 13] = [
     Algo::Current,
     Algo::Global,
     Algo::Agent,
@@ -175,7 +181,17 @@ pub const ALGOS: [Algo; 11] = [
     Algo::EwMedian,
     Algo::LeaderEstimate,
     Algo::RoomiaBase,
+    Algo::LeaderAgentFactor,
+    Algo::Chosen,
 ];
+
+/// The algorithms that use the leader's estimate, left out of the history-only table.
+fn uses_estimate(algo: Algo) -> bool {
+    matches!(
+        algo,
+        Algo::LeaderEstimate | Algo::RoomiaBase | Algo::LeaderAgentFactor | Algo::Chosen
+    )
+}
 
 impl Algo {
     pub fn name(self) -> String {
@@ -189,6 +205,8 @@ impl Algo {
             Self::EwMedian => "agent EW median (last 10)".into(),
             Self::LeaderEstimate => "leader estimate (ref)".into(),
             Self::RoomiaBase => "estimate else current (ref)".into(),
+            Self::LeaderAgentFactor => "leader x agent factor".into(),
+            Self::Chosen => "chosen: est x factor else hier k=3".into(),
         }
     }
 
@@ -201,6 +219,8 @@ impl Algo {
             Self::Current => 3,
             Self::AgentModelEffort => 4,
             Self::RoomiaBase => 5,
+            Self::LeaderAgentFactor => 5,
+            Self::Chosen => 6,
             Self::EwMedian => 6,
             Self::Hierarchical(k) => 7 + k,
             Self::Regression => 30,
@@ -248,21 +268,28 @@ impl Algo {
                 let (slope, intercept) = ols(&points)?;
                 Some((intercept + slope * chars_ln(job.task_chars)).exp())
             }
-            Self::Hierarchical(k) => {
-                if !enough(prior) {
-                    return None;
+            Self::Hierarchical(k) => crate::estimates::blend(
+                &durations(prior),
+                &durations(&agent()),
+                &durations(&same_model_effort(job, prior)),
+                f64::from(k),
+            ),
+            Self::LeaderAgentFactor => {
+                let estimate = job.estimate_s?;
+                Some(estimate * leader_factor(job, prior)?)
+            }
+            Self::Chosen => {
+                if let Some(estimate) = job.estimate_s {
+                    return Some(estimate * leader_factor(job, prior).unwrap_or(1.0));
                 }
-                let mut log_pred = median(&durations(prior)).ln();
-                for group in [agent(), same_model_effort(job, prior)] {
-                    if group.is_empty() {
-                        break;
-                    }
-                    let n = group.len() as f64;
-                    let weight = n / (n + f64::from(k));
-                    log_pred =
-                        weight * median(&durations(&group)).ln() + (1.0 - weight) * log_pred;
-                }
-                Some(log_pred.exp())
+                Self::Hierarchical(3).predict(job, prior).or_else(|| {
+                    let role: Vec<_> = prior
+                        .iter()
+                        .filter(|s| s.agent == job.agent && s.role == job.role)
+                        .copied()
+                        .collect();
+                    crate::estimates::median(&durations(recent(&role)))
+                })
             }
             Self::EwMedian => {
                 let group = agent();
@@ -284,6 +311,16 @@ impl Algo {
                 .or_else(|| Self::Current.predict(job, prior)),
         }
     }
+}
+
+/// The agent's leader factor from its prior jobs with an estimate, as the estimator learns it.
+fn leader_factor(job: &Sample, prior: &[&Sample]) -> Option<f64> {
+    let ratios: Vec<f64> = prior
+        .iter()
+        .filter(|s| s.agent == job.agent)
+        .filter_map(|s| s.estimate_s.map(|estimate| s.duration_s / estimate))
+        .collect();
+    crate::estimates::leader_factor(&ratios)
 }
 
 fn same_model_effort<'a>(job: &Sample, prior: &[&'a Sample]) -> Vec<&'a Sample> {
@@ -308,10 +345,7 @@ fn chars_ln(chars: usize) -> f64 {
 
 /// The median as `statusline::medians` takes it: the mean of the two middle values.
 pub fn median(values: &[f64]) -> f64 {
-    let mut values = values.to_vec();
-    values.sort_unstable_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    (values[(values.len() - 1) / 2] + values[mid]) / 2.0
+    crate::estimates::median(values).unwrap_or(f64::NAN)
 }
 
 fn weighted_median(mut values: Vec<(f64, f64)>) -> f64 {
@@ -506,7 +540,7 @@ pub fn report(samples: &[Sample], dropped: &BTreeMap<&'static str, usize>) -> St
     let history_only: Vec<Algo> = ALGOS
         .iter()
         .copied()
-        .filter(|algo| !matches!(algo, Algo::LeaderEstimate | Algo::RoomiaBase))
+        .filter(|algo| !uses_estimate(*algo))
         .collect();
     let history_rows = common(&preds, &history_only, &all);
     let (text, history_ranking) = table(
@@ -692,6 +726,32 @@ mod tests {
         assert_eq!(preds[4][&Algo::Global], 250.0);
         assert!((preds[4][&Algo::Hierarchical(5)] - 250.0).abs() < 1e-9);
         assert!(!preds[4].contains_key(&Algo::Agent));
+    }
+
+    #[test]
+    fn leader_agent_factor_scales_the_estimate_once_the_agent_has_history() {
+        let samples = history();
+        let preds = predictions(&samples);
+        // a0..a2 have fewer than three earlier jobs with an estimate: no factor, and the chosen
+        // method keeps the bare estimate.
+        for pred in &preds[..3] {
+            assert!(!pred.contains_key(&Algo::LeaderAgentFactor));
+            assert_eq!(pred[&Algo::Chosen], 120.0);
+        }
+        // a3 sees 100, 200, 300 s against 120 s estimates: factor 200/120, so 200 s.
+        assert!((preds[3][&Algo::LeaderAgentFactor] - 200.0).abs() < 1e-9);
+        assert!((preds[3][&Algo::Chosen] - 200.0).abs() < 1e-9);
+        // b0 has an estimate but b has no history of its own.
+        assert!(!preds[4].contains_key(&Algo::LeaderAgentFactor));
+        assert_eq!(preds[4][&Algo::Chosen], 120.0);
+        // Without an estimate the chosen method is the blend k=3.
+        let mut bare = samples.clone();
+        bare[4].estimate_s = None;
+        let preds = predictions(&bare);
+        assert_eq!(
+            preds[4][&Algo::Chosen],
+            preds[4][&Algo::Hierarchical(3)]
+        );
     }
 
     #[test]
