@@ -650,3 +650,106 @@ fn lead_resumes_or_branches_each_program_its_own_way() -> Result<()> {
     assert!(!fixture.home().join("opencode.args").exists());
     Ok(())
 }
+
+/// A fake `copilot` leader that writes its run id and, with `MODE=note`, a session note through
+/// `roomia session note` before it exits.
+const FAKE_NOTE_LEADER: &str = r#"#!/bin/sh
+printf '%s\n' "$ROOMIA_LEADER_RUN" > "$HOME/copilot.run"
+if [ "$MODE" = note ]; then
+    "$ROOMIA_EXE" --room "$ROOM" session note --asked "Fix the parser." --done "Fixed it." \
+        > "$HOME/note.path" 2> "$HOME/note.err" || exit 5
+fi
+exit 0
+"#;
+
+impl Fixture {
+    /// The room's vault, initialised, and a fake leader for [`FAKE_NOTE_LEADER`].
+    fn note_leader(&self) -> Result<roomia_core::vault::Vault> {
+        let vault = roomia_core::vault::Vault::init(self.room.path(), &self.room.workspace())?;
+        let path = self.home().join("copilot");
+        fs::write(&path, FAKE_NOTE_LEADER)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(vault)
+    }
+
+    fn lead_with_git(&self, mode: &str) -> Command {
+        let mut command = self.lead("copilot", &[]);
+        // The vault commits with git; the fake leader calls roomia itself.
+        command
+            .env("PATH", format!("{}:/usr/bin:/bin", self.home().display()))
+            .env("MODE", mode)
+            .env("ROOM", self.room.path())
+            .env("ROOMIA_EXE", env!("CARGO_BIN_EXE_roomia"));
+        command
+    }
+}
+
+/// The leader session notes in the vault, as (file name, text).
+fn leader_notes(vault: &roomia_core::vault::Vault) -> Vec<(String, String)> {
+    let mut notes = Vec::new();
+    for month in fs::read_dir(vault.root().join("sessions"))
+        .unwrap()
+        .flatten()
+    {
+        for entry in fs::read_dir(month.path()).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("Session ") {
+                notes.push((name, fs::read_to_string(entry.path()).unwrap()));
+            }
+        }
+    }
+    notes.sort();
+    notes
+}
+
+#[test]
+fn lead_exit_without_a_note_writes_a_skeleton() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let vault = fixture.note_leader()?;
+    let output = terminal_output(&mut fixture.lead_with_git("none"))?;
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let notes = leader_notes(&vault);
+    assert_eq!(notes.len(), 1, "{notes:?}\n{}", stderr(&output));
+    let (name, text) = &notes[0];
+    assert!(name.starts_with("Session 1 ("), "{name}");
+    let note = roomia_core::vault::note::Note::parse(text);
+    assert_eq!(note.field("writer"), Some("roomia"));
+    assert_eq!(note.field("leader"), Some("copilot"));
+    assert_eq!(
+        note.field("run"),
+        Some(fixture.line("copilot.run").as_str())
+    );
+    assert_eq!(note.summary(), Some(roomia_core::vault::NO_SUMMARY));
+    assert!(text.contains("## Jobs in this session"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_leader_note_written_during_the_run_leaves_no_skeleton() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let vault = fixture.note_leader()?;
+    let output = terminal_output(&mut fixture.lead_with_git("note"))?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}{}",
+        stderr(&output),
+        fs::read_to_string(fixture.home().join("note.err")).unwrap_or_default()
+    );
+    let notes = leader_notes(&vault);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let (name, text) = &notes[0];
+    assert!(fixture.line("note.path").ends_with(name.as_str()));
+    let note = roomia_core::vault::note::Note::parse(text);
+    assert_eq!(note.field("writer"), Some("copilot"));
+    assert_eq!(
+        note.field("run"),
+        Some(fixture.line("copilot.run").as_str())
+    );
+    assert_eq!(note.summary(), Some("Fixed it."));
+    assert!(
+        text.contains("## What the person asked\nFix the parser.\n"),
+        "{text}"
+    );
+    Ok(())
+}

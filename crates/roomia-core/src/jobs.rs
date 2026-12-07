@@ -1015,6 +1015,25 @@ impl Jobs {
         Ok(running)
     }
 
+    /// Every job of the room at `room`, as a leader session note lists them (no jobs lock: the
+    /// vault lock may be held).
+    pub(crate) fn leader_jobs(room: &Path) -> Result<Vec<crate::vault::LeaderJob>> {
+        Ok(Self(room.join("jobs"))
+            .records()?
+            .into_iter()
+            .map(|job| crate::vault::LeaderJob {
+                status: serde_json::to_value(job.status)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+                account: job.account.unwrap_or_else(|| job.agent.clone()),
+                id: job.id,
+                started: job.started,
+                parent_session: job.parent_session,
+            })
+            .collect())
+    }
+
     /// The account authorized to write this running job's vault draft.
     pub fn vault_draft_writer(&self, id: &str) -> Result<String> {
         let job = self.read(id)?;

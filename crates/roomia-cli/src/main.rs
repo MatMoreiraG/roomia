@@ -282,6 +282,11 @@ enum Action {
         #[command(subcommand)]
         action: NoteAction,
     },
+    /// The leader's session notes in the vault.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
     /// Run queued backlog jobs in this room.
     #[cfg(target_os = "linux")]
     Worker {
@@ -658,6 +663,33 @@ enum NoteAction {
         slug: String,
         /// New status for the note.
         status: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Write the leader's session note: what happened since the previous one. Roomia adds the
+    /// number, dates, leader, run and the jobs this leader run dispatched. Give at least one
+    /// section.
+    Note {
+        /// What the person asked.
+        #[arg(long, value_name = "TEXT")]
+        asked: Option<String>,
+        /// What was done and why.
+        #[arg(long, value_name = "TEXT")]
+        done: Option<String>,
+        /// What went wrong, the leader's own mistakes included.
+        #[arg(long, value_name = "TEXT")]
+        went_wrong: Option<String>,
+        /// What was learned.
+        #[arg(long, value_name = "TEXT")]
+        learned: Option<String>,
+        /// Decisions taken, with the alternative rejected.
+        #[arg(long, value_name = "TEXT")]
+        decisions: Option<String>,
+        /// What is left pending.
+        #[arg(long, value_name = "TEXT")]
+        left: Option<String>,
     },
 }
 
@@ -1916,6 +1948,29 @@ fn run(
                     vault::change_note(&room, &slug, NoteChange::Status(status))?;
                 }
             }
+        }
+        Action::Session {
+            action:
+                SessionAction::Note {
+                    asked,
+                    done,
+                    went_wrong,
+                    learned,
+                    decisions,
+                    left,
+                },
+        } => {
+            human_command()?;
+            let room = Room::open(room_path)?;
+            let sections = roomia_core::vault::LeaderSections {
+                asked,
+                done,
+                went_wrong,
+                learned,
+                decisions,
+                left,
+            };
+            println!("{}", lead::session_note(&room, sections)?);
         }
         #[cfg(target_os = "linux")]
         Action::Worker { once, max_hours } => {
