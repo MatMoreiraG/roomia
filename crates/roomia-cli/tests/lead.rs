@@ -405,6 +405,9 @@ fn opencode_leads_with_roomia_in_its_config_content_and_keeps_its_own_environmen
         ])
     );
     assert_eq!(server["environment"]["ROOMIA_LEADER"], "opencode");
+    let run_id = fixture.var("opencode", "ROOMIA_LEADER_RUN").unwrap();
+    assert_eq!(run_id.len(), 32);
+    assert_eq!(server["environment"]["ROOMIA_LEADER_RUN"], run_id.as_str());
     assert_eq!(
         fixture.var("opencode", "ROOMIA_LEADER").as_deref(),
         Some("opencode")
@@ -436,6 +439,9 @@ fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {
         json!(["--room", fixture.room_path(), "mcp"])
     );
     assert_eq!(server["env"]["ROOMIA_LEADER"], "copilot");
+    let run_id = fixture.var("copilot", "ROOMIA_LEADER_RUN").unwrap();
+    assert_eq!(run_id.len(), 32);
+    assert_eq!(server["env"]["ROOMIA_LEADER_RUN"], run_id.as_str());
     assert_eq!(
         fixture.var("copilot", "ROOMIA_LEADER").as_deref(),
         Some("copilot")
@@ -597,6 +603,18 @@ fn lead_passes_a_terminate_signal_on_to_the_leader_and_still_removes_its_record(
     assert_eq!(fixture.line("term"), "passed-on");
     assert!(fixture.home().join("record.json").exists());
     assert!(fixture.leader_records().is_empty(), "record left behind");
+    Ok(())
+}
+
+#[test]
+fn codex_gets_the_leader_run_id_in_its_mcp_server_env() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.fake("codex")?;
+    run(&mut fixture.lead("codex", &[]))?;
+    let run_id = fixture.var("codex", "ROOMIA_LEADER_RUN").unwrap();
+    assert_eq!(run_id.len(), 32);
+    let setting = format!("mcp_servers.roomia.env.ROOMIA_LEADER_RUN=\"{run_id}\"");
+    assert!(fixture.args("codex").contains(&setting));
     Ok(())
 }
 

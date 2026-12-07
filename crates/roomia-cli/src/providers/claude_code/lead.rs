@@ -44,6 +44,7 @@ pub(crate) fn configure(
     if !job_notifications {
         let servers = json!({"mcpServers": {"roomia": {
             "type": "stdio", "command": server.exe, "args": server.args,
+            "env": server.env,
         }}});
         cmd.arg("--mcp-config").arg(servers.to_string());
     }
@@ -181,6 +182,7 @@ mod tests {
             &["--resume".into()],
             false,
             &crate::lead::SessionArgs::default(),
+            "run1",
         ));
         let envs = envs(&cmd);
         let dir = home.path().join(".claude-claude2").display().to_string();
@@ -217,6 +219,7 @@ mod tests {
                     &[],
                     false,
                     &crate::lead::SessionArgs::default(),
+                    "run1",
                 ));
                 assert!(envs(&cmd).contains(&("CLAUDE_CONFIG_DIR".into(), None)));
                 assert!(envs(&cmd).contains(&(LEADER_VAR.into(), Some("claude".into()))));
