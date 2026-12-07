@@ -897,11 +897,7 @@ mod tests {
     fn a_record_is_running_only_with_its_start_time_and_run_id() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut child = Command::new("/bin/sleep")
-            .arg("30")
-            .env(RUN_VAR, &run)
-            .spawn()
-            .unwrap();
+        let mut child = sleeper(&run, "exec sleep 30");
         let pid = child.id();
         let rec = record(dir.path(), pid, &run);
         let path = write(dir.path(), &rec).unwrap();
