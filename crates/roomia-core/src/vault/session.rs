@@ -57,16 +57,33 @@
 //! Day pages (`bulletin/<date>.md`, region `sessions`) and agent pages (`agents/<account>.md`,
 //! region `jobs`, newest [`AGENT_JOBS`] rows) are regenerated from the session notes on disk.
 //! A page that exists with another writer is left alone.
+//!
+//! # Leader session notes
+//!
+//! `roomia session note` ([`Vault::leader_note`]) writes `Session N (date)`: the leader's six
+//! sections (only those given), and *Jobs in this session* (region `jobs`, ids also in the
+//! `jobs` property). N is one more than the highest of the notes on disk and
+//! `vault-index.json`'s `leader_sessions`. A run lists its own jobs (`parent_session`) that no
+//! earlier note listed, so overlapping leaders never take each other's jobs. A leader without
+//! a run id gets jobs with no `parent_session`, not listed yet, started after the latest leader
+//! note (else the run's start, else the last 24 hours). When `roomia lead` exits,
+//! [`Vault::leader_exit`] writes a skeleton (`writer: roomia`, [`NO_SUMMARY`]) if the run wrote
+//! no note or dispatched jobs after its last one. Day pages list leader sessions too.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, FixedOffset, Local, Utc};
+
+use crate::room::atomic_write;
+
 use super::{
-    CODE_WRITER,
+    CODE_WRITER, Vault,
     generated::{get_region, set_region},
     job::JobNote,
     note::{Frontmatter, Note, SUMMARY_CHARS, Value},
@@ -713,6 +730,8 @@ pub(crate) struct SessionRow {
     pub outcome: String,
     pub summary: String,
     pub started: String,
+    /// A leader session note (`Session N (date)`), listed on day pages only.
+    pub leader: bool,
 }
 
 impl SessionRow {
@@ -730,55 +749,46 @@ impl SessionRow {
     }
 }
 
-/// The job session notes under `sessions/` (only `sessions/<month>/` when given).
+/// The session notes under `sessions/` (`sessions/<month>/` when given): job sessions and
+/// leader sessions, oldest first.
 pub(crate) fn session_rows(root: &Path, month: Option<&str>) -> Vec<SessionRow> {
-    let base = root.join(Kind::Session.folder());
-    let folders: Vec<PathBuf> = match month {
-        Some(month) => vec![base.join(month)],
-        None => fs::read_dir(&base)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.is_dir())
-                    .collect()
+    let notes = match month {
+        Some(month) => session_notes(root)
+            .into_iter()
+            .filter(|(title, _)| {
+                title
+                    .rsplit_once(" (")
+                    .is_some_and(|(_, date)| date.starts_with(month))
             })
-            .unwrap_or_default(),
+            .collect(),
+        None => session_notes(root),
     };
     let mut rows = Vec::new();
-    for folder in folders {
-        let Ok(entries) = fs::read_dir(&folder) else {
+    for (title, note) in notes {
+        let leader = is_leader_note(&note);
+        if !leader && note.field("job").is_none() {
             continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
-                continue;
-            }
-            let Some(title) = path.file_stem().and_then(|stem| stem.to_str()) else {
-                continue;
-            };
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let note = Note::parse(&text);
-            if note.kind() != Some(Kind::Session) || note.field("job").is_none() {
-                continue;
-            }
-            let date = title
-                .rsplit_once(" (")
-                .and_then(|(_, date)| date.strip_suffix(')'))
-                .or(note.created())
-                .unwrap_or_default();
-            rows.push(SessionRow {
-                title: title.to_owned(),
-                date: date.to_owned(),
-                account: note.field("account").unwrap_or_default().to_owned(),
-                outcome: note.field("outcome").unwrap_or_default().to_owned(),
-                summary: note.summary().unwrap_or_default().to_owned(),
-                started: note.field("started").unwrap_or_default().to_owned(),
-            });
         }
+        let date = title
+            .rsplit_once(" (")
+            .and_then(|(_, date)| date.strip_suffix(')'))
+            .or(note.created())
+            .unwrap_or_default()
+            .to_owned();
+        let (account, outcome) = if leader {
+            (note.field("leader"), Some("leader session"))
+        } else {
+            (note.field("account"), note.field("outcome"))
+        };
+        rows.push(SessionRow {
+            date,
+            account: account.unwrap_or_default().to_owned(),
+            outcome: outcome.unwrap_or_default().to_owned(),
+            summary: note.summary().unwrap_or_default().to_owned(),
+            started: note.field("started").unwrap_or_default().to_owned(),
+            leader,
+            title,
+        });
     }
     rows.sort_by(|a, b| a.started.cmp(&b.started).then(a.title.cmp(&b.title)));
     rows
@@ -868,7 +878,7 @@ pub(crate) fn render_agent(
     let mine: Vec<&SessionRow> = rows
         .iter()
         .rev()
-        .filter(|row| row.account == job.account)
+        .filter(|row| !row.leader && row.account == job.account)
         .collect();
     let mut lines: Vec<String> = mine
         .iter()
@@ -887,6 +897,384 @@ pub(crate) fn render_agent(
         lines.push(format!("- and {} more", mine.len() - AGENT_JOBS));
     }
     Some(set_region(&text, "jobs", &lines.join("\n")))
+}
+
+/// What a leader session note writes in place of the leader's sections when it wrote none.
+pub const NO_SUMMARY: &str = "The leader wrote no summary.";
+/// How far back a leader without a run id and without a previous note looks for jobs.
+const FALLBACK_HOURS: i64 = 24;
+
+/// A job as a leader session note lists it (read from `jobs/<id>.json`).
+#[derive(Clone, Debug)]
+pub struct LeaderJob {
+    pub id: String,
+    pub account: String,
+    pub status: String,
+    pub started: DateTime<Utc>,
+    /// The leader run that dispatched it (`ROOMIA_LEADER_RUN`), if any.
+    pub parent_session: Option<String>,
+}
+
+/// The leader's six sections of a session note. A `None` or blank section is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaderSections {
+    pub asked: Option<String>,
+    pub done: Option<String>,
+    pub went_wrong: Option<String>,
+    pub learned: Option<String>,
+    pub decisions: Option<String>,
+    pub left: Option<String>,
+}
+
+impl LeaderSections {
+    /// The sections with text, by heading, in the order of [`schema::LEADER_SESSION_SECTIONS`].
+    fn present(&self) -> Vec<(&'static str, &str)> {
+        [
+            ("What the person asked", &self.asked),
+            ("What was done and why", &self.done),
+            ("What went wrong", &self.went_wrong),
+            ("What was learned", &self.learned),
+            ("Decisions", &self.decisions),
+            ("Left pending", &self.left),
+        ]
+        .into_iter()
+        .filter_map(|(name, text)| {
+            let text = text.as_deref()?.trim();
+            (!text.is_empty()).then_some((name, text))
+        })
+        .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.present().is_empty()
+    }
+}
+
+/// What `roomia session note` asks to write.
+#[derive(Clone, Debug)]
+pub struct LeaderNote<'a> {
+    /// The account that leads.
+    pub leader: &'a str,
+    /// The leader run (`ROOMIA_LEADER_RUN`); `None` for a leader with no run id, which gets the
+    /// time window since the previous note, limited to jobs with no `parent_session`.
+    pub run: Option<&'a str>,
+    /// When the run started, if known.
+    pub started: Option<DateTime<Utc>>,
+    pub sections: LeaderSections,
+}
+
+/// A leader session note already in the vault.
+#[derive(Clone, Debug)]
+struct LeaderRecord {
+    number: u32,
+    run: String,
+    ended: Option<DateTime<Utc>>,
+    jobs: Vec<String>,
+}
+
+/// The `sessions/<month>/` notes with `type: session`, with their titles.
+fn session_notes(root: &Path) -> Vec<(String, Note)> {
+    let base = root.join(Kind::Session.folder());
+    let Ok(months) = fs::read_dir(&base) else {
+        return Vec::new();
+    };
+    let mut notes = Vec::new();
+    for folder in months.flatten().map(|entry| entry.path()) {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for path in entries.flatten().map(|entry| entry.path()) {
+            if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+                continue;
+            }
+            let (Some(title), Ok(text)) = (
+                path.file_stem().and_then(|stem| stem.to_str()),
+                fs::read_to_string(&path),
+            ) else {
+                continue;
+            };
+            let note = Note::parse(&text);
+            if note.kind() == Some(Kind::Session) {
+                notes.push((title.to_owned(), note));
+            }
+        }
+    }
+    notes
+}
+
+fn is_leader_note(note: &Note) -> bool {
+    note.field("job").is_none() && note.field("number").is_some()
+}
+
+fn leader_records(root: &Path) -> Vec<LeaderRecord> {
+    session_notes(root)
+        .into_iter()
+        .filter(|(_, note)| is_leader_note(note))
+        .map(|(_, note)| LeaderRecord {
+            number: note
+                .field("number")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0),
+            run: note.field("run").unwrap_or_default().to_owned(),
+            ended: note
+                .field("ended")
+                .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
+                .map(|time| time.with_timezone(&Utc)),
+            jobs: note.list("jobs").into_iter().map(str::to_owned).collect(),
+        })
+        .collect()
+}
+
+/// The jobs a new note of `run` lists, oldest first. With a run: its jobs that no earlier note
+/// listed. Without: jobs with no `parent_session`, not listed yet, started after the previous
+/// leader note (else after `since`, else in the last [`FALLBACK_HOURS`]).
+fn jobs_for<'a>(
+    run: Option<&str>,
+    jobs: &'a [LeaderJob],
+    records: &[LeaderRecord],
+    since: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Vec<&'a LeaderJob> {
+    let listed: BTreeSet<&str> = records
+        .iter()
+        .flat_map(|record| record.jobs.iter().map(String::as_str))
+        .collect();
+    let window = records
+        .iter()
+        .filter_map(|record| record.ended)
+        .max()
+        .or(since)
+        .unwrap_or(now - chrono::Duration::hours(FALLBACK_HOURS));
+    let mut out: Vec<&LeaderJob> = jobs
+        .iter()
+        .filter(|job| !listed.contains(job.id.as_str()))
+        .filter(|job| match run {
+            Some(run) => job.parent_session.as_deref() == Some(run),
+            None => job.parent_session.is_none() && job.started > window,
+        })
+        .collect();
+    out.sort_by(|a, b| a.started.cmp(&b.started).then(a.id.cmp(&b.id)));
+    out
+}
+
+/// One line of *Jobs in this session*: a link to the job's session note when it has one.
+fn job_line(job: &LeaderJob, rows: &[SessionRow]) -> String {
+    let prefix = format!("Job {} (", job.id);
+    match rows.iter().find(|row| row.title.starts_with(&prefix)) {
+        Some(row) => format!("- [[{}]] {}: {}", row.title, job.account, row.tail()),
+        None => format!("- Job `{}` {}: {}", job.id, job.account, job.status),
+    }
+}
+
+struct LeaderRender<'a> {
+    number: u32,
+    date: &'a str,
+    leader: &'a str,
+    run: &'a str,
+    started: &'a str,
+    ended: &'a str,
+    writer: &'a str,
+    sections: &'a LeaderSections,
+    jobs: &'a [&'a LeaderJob],
+    rows: &'a [SessionRow],
+}
+
+fn leader_summary(sections: &LeaderSections) -> String {
+    let text = match (&sections.done, &sections.asked) {
+        (Some(done), _) if !done.trim().is_empty() => first_sentence(done),
+        (_, Some(asked)) if !asked.trim().is_empty() => format!("Asked: {}", first_sentence(asked)),
+        _ => sections
+            .present()
+            .first()
+            .map_or_else(|| NO_SUMMARY.to_owned(), |(_, text)| first_sentence(text)),
+    };
+    clip(text.trim(), SUMMARY_CHARS)
+}
+
+fn render_leader(note: &LeaderRender<'_>) -> String {
+    let summary = leader_summary(note.sections);
+    let mut front = Frontmatter::default();
+    for (key, value) in [
+        ("type", Value::Text(Kind::Session.name().into())),
+        ("summary", Value::Text(summary.clone())),
+        ("aliases", Value::List(Vec::new())),
+        ("writer", Value::Text(note.writer.into())),
+        ("authors", Value::List(vec![note.leader.to_owned()])),
+        ("created", Value::Text(note.date.into())),
+        ("number", Value::Text(note.number.to_string())),
+        ("leader", Value::Text(note.leader.into())),
+        ("run", Value::Text(note.run.into())),
+        ("started", Value::Text(note.started.into())),
+        ("ended", Value::Text(note.ended.into())),
+        (
+            "jobs",
+            Value::List(note.jobs.iter().map(|job| job.id.clone()).collect()),
+        ),
+    ] {
+        front.set(key, value);
+    }
+    let mut body = format!("{summary}\n");
+    let present = note.sections.present();
+    if present.is_empty() {
+        let _ = write!(body, "\n{NO_SUMMARY}\n");
+    }
+    for (name, text) in present {
+        let _ = write!(body, "\n## {name}\n{text}\n");
+    }
+    let _ = write!(body, "\n## Jobs in this session\n{}", region_block("jobs"));
+    let text = Note {
+        frontmatter: Some(front),
+        body,
+    }
+    .render();
+    let lines: Vec<String> = if note.jobs.is_empty() {
+        vec!["No jobs.".to_owned()]
+    } else {
+        note.jobs
+            .iter()
+            .map(|job| job_line(job, note.rows))
+            .collect()
+    };
+    set_region(&text, "jobs", &lines.join("\n"))
+}
+
+impl Vault {
+    /// `roomia session note`: writes the next leader session note (`Session N (date)`) with the
+    /// leader's sections and the jobs of this session, refreshes the day page and commits.
+    /// Returns the note's path inside the vault.
+    pub fn leader_note(&self, note: &LeaderNote<'_>) -> Result<String> {
+        self.leader_note_at(note, Local::now().fixed_offset())
+    }
+
+    /// On `roomia lead` exit: when run `run` wrote no note, or dispatched jobs after its last
+    /// one, writes a skeleton note (jobs plus [`NO_SUMMARY`]) so the bulletin has no holes.
+    /// Returns its path, or `None` when nothing was missing.
+    pub fn leader_exit(
+        &self,
+        leader: &str,
+        run: &str,
+        started: Option<DateTime<Utc>>,
+    ) -> Result<Option<String>> {
+        self.leader_exit_at(leader, run, started, Local::now().fixed_offset())
+    }
+
+    pub(crate) fn leader_exit_at(
+        &self,
+        leader: &str,
+        run: &str,
+        started: Option<DateTime<Utc>>,
+        now: DateTime<FixedOffset>,
+    ) -> Result<Option<String>> {
+        let records = leader_records(&self.root);
+        if records.iter().any(|record| record.run == run) {
+            let jobs = self.room_jobs()?;
+            if jobs_for(Some(run), &jobs, &records, started, now.to_utc()).is_empty() {
+                return Ok(None);
+            }
+        }
+        let note = LeaderNote {
+            leader,
+            run: Some(run),
+            started,
+            sections: LeaderSections::default(),
+        };
+        self.leader_note_at(&note, now).map(Some)
+    }
+
+    fn room_jobs(&self) -> Result<Vec<LeaderJob>> {
+        let room = self.root.parent().context("the vault has no room")?;
+        crate::jobs::Jobs::leader_jobs(room)
+    }
+
+    pub(crate) fn leader_note_at(
+        &self,
+        note: &LeaderNote<'_>,
+        now: DateTime<FixedOffset>,
+    ) -> Result<String> {
+        ensure!(!note.leader.trim().is_empty(), "the leader is empty");
+        let run = note.run.map(str::trim).filter(|run| !run.is_empty());
+        let _lock = self.lock()?;
+        self.audit_locked(None, None)?;
+        let records = leader_records(&self.root);
+        let jobs = self.room_jobs()?;
+        let listed = jobs_for(run, &jobs, &records, note.started, now.to_utc());
+
+        let previous_end = records
+            .iter()
+            .filter(|record| record.run == run.unwrap_or_default())
+            .filter_map(|record| record.ended)
+            .max();
+        let started = previous_end
+            .or(note.started)
+            .or_else(|| listed.first().map(|job| job.started))
+            .unwrap_or_else(|| now.to_utc())
+            .with_timezone(now.offset());
+
+        let mut index = self.load_index();
+        let number = records
+            .iter()
+            .map(|record| record.number)
+            .chain([index.leader_sessions])
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let date = now.format("%Y-%m-%d").to_string();
+        let path = format!(
+            "{}/{}.md",
+            schema::session_folder(&date),
+            schema::title_for(
+                Kind::Session,
+                &Source::Leader {
+                    number,
+                    date: &date
+                }
+            )
+        );
+        let file = self.root.join(&path);
+        ensure!(!file.exists(), "{path} already exists");
+        fs::create_dir_all(file.parent().context("missing session directory")?)?;
+        let writer = if note.sections.is_empty() {
+            CODE_WRITER
+        } else {
+            note.leader
+        };
+        let rows = session_rows(&self.root, None);
+        let text = render_leader(&LeaderRender {
+            number,
+            date: &date,
+            leader: note.leader,
+            run: run.unwrap_or_default(),
+            started: &started.to_rfc3339(),
+            ended: &now.to_rfc3339(),
+            writer,
+            sections: &note.sections,
+            jobs: &listed,
+            rows: &rows,
+        });
+        atomic_write(&file, super::coverage::redact_secrets(&text).as_bytes())?;
+        index.leader_sessions = number;
+        self.save_index(&index)?;
+
+        let day = day_path(&date);
+        let day_file = self.root.join(&day);
+        let mut paths = vec![path.clone()];
+        let previous_day = fs::read_to_string(&day_file).ok();
+        if let Some(text) = render_day(
+            &date,
+            &session_rows(&self.root, None),
+            previous_day.as_deref(),
+        ) {
+            fs::create_dir_all(day_file.parent().context("missing bulletin directory")?)?;
+            atomic_write(&day_file, text.as_bytes())?;
+            paths.push(day);
+        }
+        self.commit_paths(
+            writer,
+            &format!("Leader session {number}"),
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
+        Ok(path)
+    }
 }
 
 #[cfg(test)]
@@ -1143,6 +1531,229 @@ mod tests {
         Ok(())
     }
 
+    /// Writes a finished job record to the room's `jobs/` folder.
+    fn job_file(vault: &Vault, id: &str, account: &str, started: &str, run: Option<&str>) {
+        let jobs = vault.root().parent().expect("room").join("jobs");
+        fs::create_dir_all(&jobs).expect("jobs folder");
+        let mut record = json!({
+            "id": id,
+            "agent": "claude",
+            "account": account,
+            "task": format!("Task of {id}"),
+            "started": started,
+            "finished": started,
+            "status": "done",
+            "pid": 0,
+        });
+        if let Some(run) = run {
+            record["parent_session"] = json!(run);
+        }
+        fs::write(jobs.join(format!("{id}.json")), record.to_string()).expect("job record");
+    }
+
+    fn sections(done: &str) -> LeaderSections {
+        LeaderSections {
+            asked: Some("Fix the parser.".into()),
+            done: Some(done.into()),
+            ..LeaderSections::default()
+        }
+    }
+
+    fn listed(vault: &Vault, path: &str) -> Vec<String> {
+        Note::parse(&read(vault, path))
+            .list("jobs")
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn overlapping_leaders_each_get_only_their_jobs() -> Result<()> {
+        let fx = fixture();
+        // Two leaders run at the same time and dispatch interleaved jobs.
+        job_file(
+            &fx.vault,
+            "a1",
+            "claude2",
+            "2026-12-07T09:00:00Z",
+            Some("run-a"),
+        );
+        job_file(
+            &fx.vault,
+            "b1",
+            "codex",
+            "2026-12-07T09:01:00Z",
+            Some("run-b"),
+        );
+        job_file(
+            &fx.vault,
+            "a2",
+            "claude3",
+            "2026-12-07T09:02:00Z",
+            Some("run-a"),
+        );
+        job_file(&fx.vault, "x1", "claude2", "2026-12-07T09:03:00Z", None);
+        fx.vault.record_job(&JobNote {
+            id: "a1",
+            ..job("Done: Landed a1.\nLeft: nothing", "merged", None, 1)
+        })?;
+
+        let now = time("2026-12-07T10:00:00+01:00");
+        let a = LeaderNote {
+            leader: "claude",
+            run: Some("run-a"),
+            started: None,
+            sections: sections("Fixed the parser. Two jobs."),
+        };
+        let first = fx.vault.leader_note_at(&a, now)?;
+        assert_eq!(first, "sessions/2026-12/Session 1 (2026-12-07).md");
+        let b = LeaderNote {
+            leader: "codex",
+            run: Some("run-b"),
+            ..a.clone()
+        };
+        let second = fx.vault.leader_note_at(&b, now)?;
+        assert_eq!(second, "sessions/2026-12/Session 2 (2026-12-07).md");
+        assert_eq!(listed(&fx.vault, &first), ["a1", "a2"]);
+        assert_eq!(listed(&fx.vault, &second), ["b1"]);
+
+        let note = read(&fx.vault, &first);
+        let parsed = Note::parse(&note);
+        assert_eq!(parsed.field("type"), Some("session"));
+        assert_eq!(parsed.field("number"), Some("1"));
+        assert_eq!(parsed.field("leader"), Some("claude"));
+        assert_eq!(parsed.field("run"), Some("run-a"));
+        assert_eq!(parsed.field("writer"), Some("claude"));
+        assert_eq!(parsed.summary(), Some("Fixed the parser."));
+        assert!(note.contains("## What the person asked\nFix the parser.\n"));
+        assert!(!note.contains("## Decisions"));
+        let jobs = get_region(&note, "jobs").expect("jobs");
+        assert!(
+            jobs.contains("- [[Job a1 (2026-12-07)]] claude2: merged. Landed a1."),
+            "{jobs}"
+        );
+        assert!(jobs.contains("- Job `a2` claude3: done"), "{jobs}");
+        assert!(!jobs.contains("b1") && !jobs.contains("x1"), "{jobs}");
+
+        // A later note of run-a lists only what run-a dispatched since its previous note.
+        job_file(
+            &fx.vault,
+            "a3",
+            "claude2",
+            "2026-12-07T09:30:00Z",
+            Some("run-a"),
+        );
+        let third = fx
+            .vault
+            .leader_note_at(&a, time("2026-12-07T11:00:00+01:00"))?;
+        assert_eq!(listed(&fx.vault, &third), ["a3"]);
+        assert_eq!(
+            Note::parse(&read(&fx.vault, &third)).field("started"),
+            Some("2026-12-07T10:00:00+01:00")
+        );
+
+        // The day page lists the leader sessions next to the jobs; agent pages do not.
+        let day = read(&fx.vault, "bulletin/2026-12-07.md");
+        assert!(
+            day.contains("[[Session 2 (2026-12-07)]] codex: leader session. Fixed the parser."),
+            "{day}"
+        );
+        assert!(day.contains("[[Job a1 (2026-12-07)]]"), "{day}");
+        assert!(!read(&fx.vault, "agents/claude2.md").contains("Session"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_leader_without_a_run_gets_the_window_of_unparented_jobs() -> Result<()> {
+        let fx = fixture();
+        job_file(&fx.vault, "old", "claude2", "2026-12-01T09:00:00Z", None);
+        job_file(&fx.vault, "x1", "claude2", "2026-12-07T08:00:00Z", None);
+        job_file(
+            &fx.vault,
+            "a1",
+            "claude2",
+            "2026-12-07T08:30:00Z",
+            Some("run-a"),
+        );
+        let note = LeaderNote {
+            leader: "agy",
+            run: None,
+            started: None,
+            sections: sections("Did it."),
+        };
+        let first = fx
+            .vault
+            .leader_note_at(&note, time("2026-12-07T10:00:00+01:00"))?;
+        assert_eq!(listed(&fx.vault, &first), ["x1"]);
+        assert_eq!(
+            Note::parse(&read(&fx.vault, &first))
+                .field("run")
+                .unwrap_or_default(),
+            ""
+        );
+        job_file(&fx.vault, "x2", "claude2", "2026-12-07T09:30:00Z", None);
+        let second = fx
+            .vault
+            .leader_note_at(&note, time("2026-12-07T11:00:00+01:00"))?;
+        assert_eq!(listed(&fx.vault, &second), ["x2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn exit_without_a_note_writes_a_skeleton() -> Result<()> {
+        let fx = fixture();
+        job_file(
+            &fx.vault,
+            "a1",
+            "claude2",
+            "2026-12-07T09:00:00Z",
+            Some("run-a"),
+        );
+        let started = Some(time("2026-12-07T08:55:00+00:00").to_utc());
+        let now = time("2026-12-07T10:30:00+01:00");
+        let path = fx
+            .vault
+            .leader_exit_at("claude", "run-a", started, now)?
+            .expect("skeleton");
+        let note = read(&fx.vault, &path);
+        let parsed = Note::parse(&note);
+        assert_eq!(parsed.field("writer"), Some("roomia"));
+        assert_eq!(parsed.summary(), Some(NO_SUMMARY));
+        assert_eq!(parsed.field("started"), Some("2026-12-07T09:55:00+01:00"));
+        assert_eq!(parsed.list("jobs"), ["a1"]);
+        assert!(!note.contains("## What the person asked"));
+        assert!(note.contains("## Jobs in this session"));
+        // Nothing new since: a second exit writes nothing.
+        assert_eq!(
+            fx.vault.leader_exit_at("claude", "run-a", started, now)?,
+            None
+        );
+
+        // A run that wrote its note and dispatched nothing after it gets no skeleton.
+        let written = LeaderNote {
+            leader: "codex",
+            run: Some("run-b"),
+            started: None,
+            sections: sections("Did it."),
+        };
+        fx.vault.leader_note_at(&written, now)?;
+        assert_eq!(fx.vault.leader_exit_at("codex", "run-b", None, now)?, None);
+        // One dispatched after the note does get one.
+        job_file(
+            &fx.vault,
+            "b2",
+            "codex",
+            "2026-12-07T09:45:00Z",
+            Some("run-b"),
+        );
+        let late = fx
+            .vault
+            .leader_exit_at("codex", "run-b", None, now)?
+            .expect("skeleton");
+        assert_eq!(listed(&fx.vault, &late), ["b2"]);
+        Ok(())
+    }
+
     #[test]
     fn pages_owned_by_someone_else_are_left_alone() {
         let rows = [SessionRow {
@@ -1152,6 +1763,7 @@ mod tests {
             outcome: "done".into(),
             summary: String::new(),
             started: "2026-12-07T10:00:00+01:00".into(),
+            leader: false,
         }];
         assert_eq!(
             render_day("2026-12-07", &rows, Some("My own page.\n")),

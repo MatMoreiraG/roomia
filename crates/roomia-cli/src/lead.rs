@@ -20,7 +20,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use roomia_core::{instances::LEADER_VAR, leaders, quota, statusline};
+use roomia_core::{
+    instances::LEADER_VAR,
+    leaders, quota,
+    room::Room,
+    statusline,
+    vault::{LeaderNote, LeaderSections, Vault},
+};
 use serde_json::{Value, json};
 
 use crate::{account, providers};
@@ -366,8 +372,69 @@ fn run_recorded(
     if let Some(path) = path {
         let _ = fs::remove_file(path);
     }
+    write_skeleton(room, lead, &run, record.started);
     let status = status.with_context(|| format!("waiting for {}", lead.service))?;
     Ok(signals::exit_code(status))
+}
+
+/// `roomia session note`: the leader's session note in the room's vault. The leader and the
+/// run's start come from the running leader's record when `ROOMIA_LEADER_RUN` names one in this
+/// room, else from `ROOMIA_LEADER`. Without a run id the note lists the jobs with no
+/// `parent_session` since the previous note. Returns the note's path.
+pub fn session_note(room: &Room, sections: LeaderSections) -> Result<String> {
+    ensure!(
+        env::var_os("ROOMIA_JOB").is_none(),
+        "only the leader writes session notes; a job reports in its final reply"
+    );
+    ensure!(
+        !sections.is_empty(),
+        "give at least one section (--asked, --done, --went-wrong, --learned, --decisions, --left)"
+    );
+    let vault = Vault::at(room.path(), &room.workspace());
+    ensure!(
+        vault.exists(),
+        "this room has no vault yet; `roomia vault init` creates it"
+    );
+    let run = env::var(leaders::RUN_VAR)
+        .ok()
+        .filter(|run| !run.trim().is_empty());
+    let record = run.as_deref().and_then(|run| {
+        leaders::all_in(&leaders::directory().ok()?)
+            .into_iter()
+            .find(|found| found.record.room == room.path() && found.record.run == run)
+            .map(|found| found.record)
+    });
+    let leader = record
+        .as_ref()
+        .map(|record| record.account.clone())
+        .or_else(|| {
+            env::var(LEADER_VAR)
+                .ok()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .unwrap_or_else(|| "leader".to_owned());
+    let path = vault.leader_note(&LeaderNote {
+        leader: &leader,
+        run: run.as_deref(),
+        started: record.map(|record| record.started),
+        sections,
+    })?;
+    Ok(vault.root().join(path).display().to_string())
+}
+
+/// On exit: a skeleton session note when the run left none (`Vault::leader_exit`). Only warns on
+/// failure, since the leader's CLI has already finished.
+fn write_skeleton(room: &Path, lead: &Lead, run: &str, started: chrono::DateTime<chrono::Utc>) {
+    let Ok(room) = Room::open(room) else {
+        return;
+    };
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return;
+    }
+    if let Err(error) = vault.leader_exit(&lead.name, run, Some(started)) {
+        eprintln!("roomia: could not write the leader session note: {error:#}");
+    }
 }
 
 /// The parent's signal handling while the CLI runs.

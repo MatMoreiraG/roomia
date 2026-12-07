@@ -22,6 +22,13 @@ pub struct VaultIndex {
     pub vault_head: Option<String>,
     #[serde(default)]
     pub cache: Cache,
+    /// The number of the room's latest leader session note (`Session N (date)`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub leader_sessions: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
