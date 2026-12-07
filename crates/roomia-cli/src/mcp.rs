@@ -44,7 +44,7 @@ use crate::{
     instances::{refresh_accounts, refresh_quotas},
     lesson_log, manual, open_command,
     providers::claude_code::job_channel,
-    route_task, shell_quote,
+    route_task, shell_quote, vault,
 };
 
 mod elicitation;
@@ -733,6 +733,24 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             json!({"setting": {"type": "string", "description": "Such as room.chairs or routing.claude.weight."}, "value": {"description": "The new value: a number, boolean, string or array."}, "reason": {"type": "string", "description": "Why, in one line. Kept in the change log."}}),
             &["setting", "value", "reason"],
         ),
+        tool(
+            "session_note",
+            "Leader only. Write this leader session's note in the room's vault: what happened since the previous note. Roomia adds the number, dates, leader, run and the jobs this run dispatched. Give at least one section. Returns the note's path.",
+            json!({"asked": {"type": "string", "description": "What the person asked."}, "done": {"type": "string", "description": "What was done and why."}, "went_wrong": {"type": "string", "description": "What went wrong, the leader's own mistakes included."}, "learned": {"type": "string", "description": "What was learned."}, "decisions": {"type": "string", "description": "Decisions taken, with the alternative rejected."}, "left": {"type": "string", "description": "What is left pending."}}),
+            &[],
+        ),
+        tool(
+            "vault_find",
+            "Find the vault notes a term names or contains (a note, path, alias or word). Returns at most 600 bytes of pointers.",
+            json!({"term": {"type": "string", "description": "What to look up."}}),
+            &["term"],
+        ),
+        tool(
+            "vault_log",
+            "List the sessions in the vault's log, newest first, optionally filtered.",
+            json!({"agent": {"type": "string", "description": "Agent id, account or leader of the session."}, "about": {"type": "string", "description": "A note name or any form of it (path, alias, term)."}, "outcome": string, "since": {"type": "string", "description": "YYYY-MM-DD; sessions started on or after it."}}),
+            &[],
+        ),
     ]
 }
 
@@ -1351,6 +1369,49 @@ fn call_tool(
                 "changed": change,
                 "log": room.path().join(roomia_core::profile::leader::LOG),
             }))
+        }
+        "session_note" => {
+            ensure!(
+                env::var_os("ROOMIA_ROLE").is_none(),
+                "only the room's leader writes session notes"
+            );
+            let section = |key: &str| -> Result<Option<String>> {
+                args.get(key)
+                    .map(|_| string(key).map(str::to_owned))
+                    .transpose()
+            };
+            let sections = roomia_core::vault::LeaderSections {
+                asked: section("asked")?,
+                done: section("done")?,
+                went_wrong: section("went_wrong")?,
+                learned: section("learned")?,
+                decisions: section("decisions")?,
+                left: section("left")?,
+            };
+            Ok(json!({"path": crate::lead::session_note(room, sections)?}))
+        }
+        "vault_find" => Ok(json!(vault::find(room, string("term")?)?)),
+        "vault_log" => {
+            let option = |key: &str| -> Result<Option<String>> {
+                args.get(key)
+                    .map(|_| string(key).map(str::to_owned))
+                    .transpose()
+            };
+            let (agent, about, outcome, since) = (
+                option("agent")?,
+                option("about")?,
+                option("outcome")?,
+                option("since")?,
+            );
+            Ok(json!(vault::log(
+                room,
+                &roomia_core::vault::retrieve::LogFilter {
+                    agent: agent.as_deref(),
+                    about: about.as_deref(),
+                    outcome: outcome.as_deref(),
+                    since: since.as_deref(),
+                },
+            )?))
         }
         _ => bail!("Unknown tool: {name}"),
     }
