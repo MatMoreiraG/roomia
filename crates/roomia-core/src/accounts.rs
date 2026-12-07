@@ -9,6 +9,8 @@ use std::{
 
 use crate::{names::Names, profile::AccountDir};
 
+/// One registered account: its service, config directory, how it signs in, its aliases and its
+/// preference order.
 pub struct Account {
     pub name: String,
     pub service: String,
@@ -27,6 +29,8 @@ pub struct Account {
 /// CLI's primary; a registered account of one of these services leads in its own directory.
 pub const LEAD_SERVICES: [&str; 5] = ["claude", "codex", "opencode", "copilot", "agy"];
 
+/// Provider sign-in variables (subscription tokens and API keys) that roomia removes from a
+/// built-in call so another account's sign-in does not leak.
 pub const AUTH_VARS: &[&str] = &[
     "CLAUDE_CODE_OAUTH_TOKEN",
     "ANTHROPIC_API_KEY",
@@ -38,10 +42,12 @@ fn config_root() -> Result<PathBuf> {
     crate::quota::config_root().context("HOME is not set")
 }
 
+/// The path of the account registry, accounts.json in the roomia config folder.
 pub fn store() -> Result<PathBuf> {
     Ok(config_root()?.join("accounts.json"))
 }
 
+/// The registry as a JSON object keyed by account id, empty when the file does not exist yet.
 pub fn raw() -> Result<Map<String, Value>> {
     raw_in(&store()?)
 }
@@ -85,6 +91,7 @@ fn all_in(path: &Path) -> Vec<Account> {
     }
 }
 
+/// Builds an account from one registry entry, or None when its service or directory is missing.
 pub fn decode(name: String, value: &Value) -> Option<Account> {
     Some(Account {
         name,
@@ -114,6 +121,7 @@ pub fn find(name: &str) -> Result<Option<Account>> {
         .transpose()
 }
 
+/// The resolved path, or the path as given when it cannot be resolved.
 pub fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }

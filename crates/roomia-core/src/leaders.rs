@@ -91,6 +91,7 @@ pub struct Found {
     pub liveness: Liveness,
 }
 
+/// The folder under the state directory where leader records are kept.
 pub fn directory() -> Result<PathBuf> {
     Ok(state::base_path()?.join("leaders"))
 }
@@ -360,6 +361,7 @@ pub enum Ended {
     },
 }
 
+/// A process still carrying a leader's run id after the leader exited.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftoverProcess {
     pub pid: u32,
@@ -770,6 +772,7 @@ pub struct SessionSupport {
 }
 
 impl SessionSupport {
+    /// The support facts for a program `roomia lead` cannot start.
     pub const NONE: Self = Self {
         sets_session_id: false,
         resume_by_id: false,
