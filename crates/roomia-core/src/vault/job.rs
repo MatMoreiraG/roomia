@@ -10,7 +10,8 @@ use chrono::{DateTime, FixedOffset, Local};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CODE_WRITER, NewNote, NoteActor, Stamp, Vault, atomic_write, ensure_titled, filing_fields,
+    CODE_WRITER, NewNote, NoteActor, Stamp, Vault, atomic_write, coverage, ensure_titled,
+    filing_fields,
     note::{Frontmatter, Note, NoteType, Value},
     output, project_git, session, text,
 };
@@ -271,12 +272,12 @@ impl Vault {
         let link = previous
             .as_deref()
             .and_then(|entry| entry.lines().find(|line| line.starts_with("Notes: [[")));
-        let entry = job.entry(link);
+        let entry = coverage::redact_secrets(&job.entry(link));
         atomic_write(&log_file, entry.as_bytes())?;
-        let day_text = job.day_line(
+        let day_text = coverage::redact_secrets(&job.day_line(
             &time.format("%H:%M").to_string(),
             read_optional(&day_file)?.as_deref(),
-        );
+        ));
         atomic_write(&day_file, day_text.as_bytes())?;
         let mut paths = vec![log.clone(), day];
         paths.extend(self.write_session(job, &date)?);
@@ -310,7 +311,12 @@ impl Vault {
             "the session note {note} belongs to another writer"
         );
         fs::create_dir_all(note_file.parent().context("missing session directory")?)?;
-        let text = session::render_session(job, &report, date, previous.as_deref());
+        let text = coverage::redact_secrets(&session::render_session(
+            job,
+            &report,
+            date,
+            previous.as_deref(),
+        ));
         atomic_write(&note_file, text.as_bytes())?;
         let mut paths = vec![note];
 
@@ -353,7 +359,7 @@ impl Vault {
         let queue = self.change_draft(job.id)?;
         let (pending, skipped) = self.pending_and_skipped(job.account, job.id, job.checked)?;
         let filed = match read_optional(&draft)? {
-            Some(raw) if !linked => self.file_draft(job, date, &raw)?,
+            Some(raw) if !linked => self.file_draft(job, date, &coverage::redact_secrets(&raw))?,
             _ => None,
         };
         let mut linked_entry = filed.as_ref().map(|filed| {
@@ -375,7 +381,8 @@ impl Vault {
         if !paths.is_empty() {
             let saved = (|| {
                 for (path, note) in &pending {
-                    atomic_write(&self.root.join(path), note.after.as_bytes())?;
+                    let after = coverage::redact_secrets(&note.after);
+                    atomic_write(&self.root.join(path), after.as_bytes())?;
                 }
                 if let Some(linked_entry) = &linked_entry {
                     atomic_write(&self.root.join(log), linked_entry.as_bytes())?;
@@ -413,6 +420,21 @@ impl Vault {
         if let Some(dir) = draft.parent() {
             let _ = fs::remove_dir(dir);
         }
+        // The linker runs over the notes this ingest wrote; a newly filed note adds forms
+        // that can link older notes, so then it covers every note (a second commit).
+        let mut scope: Vec<String> = pending.keys().cloned().collect();
+        if let Some(filed) = &filed {
+            scope.push(filed.clone());
+        }
+        scope.push(session::session_path(job.id, date));
+        self.link_locked(
+            if filed.is_some() {
+                None
+            } else {
+                Some(scope.as_slice())
+            },
+            true,
+        )?;
         Ok(())
     }
 

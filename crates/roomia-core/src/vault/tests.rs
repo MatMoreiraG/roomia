@@ -1,3 +1,4 @@
+use chrono::{DateTime, FixedOffset};
 use tempfile::TempDir;
 
 use super::{
@@ -1479,4 +1480,168 @@ fn lint_never_writes_and_skips_drafts() {
         user_before
     );
     assert!(!fixture.room.join("vault-index.json").exists());
+}
+
+fn ingest_job<'a>(id: &'a str, account: &'a str, reply: &'a str) -> JobNote<'a> {
+    JobNote {
+        id,
+        agent: "claude",
+        account,
+        model: None,
+        effort: None,
+        role: None,
+        status: "merged",
+        seconds: 1,
+        plan: None,
+        merge_commit: None,
+        at: DateTime::parse_from_rfc3339("2026-12-07T10:00:00+01:00").unwrap(),
+        reply,
+        changes: &[],
+        checked: None,
+        ingest: true,
+        task: "Write a note.",
+        error: None,
+        violation: None,
+        workspace_warning: None,
+        merge: None,
+        chair: None,
+        parent_session: None,
+        plan_task: None,
+        tokens: None,
+        attempt: 1,
+        started: DateTime::parse_from_rfc3339("2026-12-07T09:59:00+01:00").unwrap(),
+        finished: DateTime::parse_from_rfc3339("2026-12-07T10:00:00+01:00").unwrap(),
+        report: true,
+    }
+}
+
+#[test]
+fn ingest_files_the_draft_then_relinks_older_notes_in_a_link_commit() -> Result<()> {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    fixture.write_note(
+        "knowledge/older.md",
+        &format!(
+            "---\ntype: how\nsummary: Older note\nwriter: codex\nstatus: active\nchecked: {head}\n---\n\
+             The merge queue runs one job at a time.\n"
+        ),
+    );
+    fixture.vault.commit("codex", "Seed the vault")?;
+
+    fixture.vault.prepare_draft("t14a")?;
+    fs::write(
+        fixture.vault.root().join(".drafts/t14a/note.md"),
+        "---\ntype: concept\ntitle: Merge queue\nsummary: Runs finished jobs merges one at a time.\n\
+         paths: auto\n---\nThe queue itself.\n",
+    )?;
+    fixture
+        .vault
+        .record_job(&ingest_job("t14a", "codex", "Done: Wrote the note."))?;
+
+    let older = fs::read_to_string(fixture.vault.root().join("knowledge/older.md"))?;
+    assert!(older.contains("[[Merge queue"), "{older}");
+
+    // The link commit is a separate `roomia` commit carrying the Roomia-Kind: link trailer.
+    let log = output(
+        fixture.vault.vault_git().args([
+            "log",
+            "-3",
+            "--format=%an%x01%s%x01%(trailers:key=Roomia-Kind,valueonly)",
+        ]),
+    )
+    .context("git log")?;
+    let log = String::from_utf8(log)?;
+    let mut lines = log.lines();
+    let link_commit = lines.next().context("link commit")?;
+    assert!(link_commit.starts_with("roomia\u{1}"), "{link_commit}");
+    assert!(link_commit.contains("Link vault notes"), "{link_commit}");
+    assert!(link_commit.ends_with("\u{1}link"), "{link_commit}");
+    let filed_commit = lines.next().context("file commit")?;
+    assert!(filed_commit.starts_with("codex\u{1}"), "{filed_commit}");
+
+    // last_writers skips the link commit: the note keeps its prose writer.
+    fixture.listed("src/lib.rs");
+    let index = fixture.index();
+    assert_eq!(
+        index.notes["knowledge/older.md"].last_writer.as_deref(),
+        Some("codex")
+    );
+    Ok(())
+}
+
+#[test]
+fn ingest_redacts_secret_lines_before_they_are_committed() -> Result<()> {
+    let fixture = Fixture::git();
+    fixture.vault.prepare_draft("t14b")?;
+    fs::write(
+        fixture.vault.root().join(".drafts/t14b/note.md"),
+        "---\ntype: trap\nsummary: Key handling\npaths: auto\n---\n\
+         The key is sk-abcdefghijklmnopqrstuvwxyz0123456789.\n",
+    )?;
+    let reply = "Done: noted.\nToken ghp_abcdefghijklmnopqrstuvwxyz0123456789 here.";
+    fixture
+        .vault
+        .record_job(&ingest_job("t14b", "codex", reply))?;
+
+    let note = fs::read_to_string(fixture.vault.root().join("knowledge/key-handling.md"))?;
+    assert!(note.contains("[redacted: api-key]"), "{note}");
+    assert!(!note.contains("sk-abc"), "{note}");
+    let session = fs::read_to_string(
+        fixture
+            .vault
+            .root()
+            .join("sessions/2026-12/Job t14b (2026-12-07).md"),
+    )?;
+    assert!(session.contains("[redacted: github-token]"), "{session}");
+    assert!(!session.contains("ghp_"), "{session}");
+    let log = fs::read_to_string(fixture.vault.root().join("log/jobs/2026-12/t14b.md"))?;
+    assert!(!log.contains("ghp_"), "{log}");
+    Ok(())
+}
+
+#[test]
+fn vault_link_reports_then_applies_and_last_writers_skips_the_commit() -> Result<()> {
+    let fixture = Fixture::git();
+    let head = fixture.git_ok(&["rev-parse", "HEAD"]);
+    fixture.write_note(
+        "knowledge/merge-queue.md",
+        &format!(
+            "---\ntype: how\nsummary: Merge queue\nwriter: codex\nstatus: active\nchecked: {head}\n---\n\
+             The queue.\n"
+        ),
+    );
+    fixture.write_note(
+        "knowledge/mentions.md",
+        &format!(
+            "---\ntype: how\nsummary: Mentions\nwriter: codex\nstatus: active\nchecked: {head}\n---\n\
+             All about merge-queue today.\n"
+        ),
+    );
+    fixture.vault.commit("codex", "Seed the vault")?;
+
+    let dry = fixture.vault.link(None, false)?;
+    assert_eq!(dry.changed, ["knowledge/mentions.md"], "{dry:?}");
+    assert_eq!(dry.added, 1);
+    let before = fs::read_to_string(fixture.vault.root().join("knowledge/mentions.md"))?;
+    assert!(!before.contains("[["), "{before}");
+
+    let applied = fixture.vault.link(None, true)?;
+    assert_eq!(applied.changed, ["knowledge/mentions.md"]);
+    let after = fs::read_to_string(fixture.vault.root().join("knowledge/mentions.md"))?;
+    assert!(after.contains("[[merge-queue]]"), "{after}");
+    let log = output(fixture.vault.vault_git().args(["log", "-1", "--format=%B"]))
+        .context("git log")?;
+    let log = String::from_utf8(log)?;
+    assert!(log.contains("Roomia-Kind: link"), "{log}");
+
+    // Idempotent, and last_writers keeps the prose writer of the relinked note.
+    let again = fixture.vault.link(None, true)?;
+    assert!(again.changed.is_empty(), "{again:?}");
+    fixture.listed("src/lib.rs");
+    let index = fixture.index();
+    assert_eq!(
+        index.notes["knowledge/mentions.md"].last_writer.as_deref(),
+        Some("codex")
+    );
+    Ok(())
 }

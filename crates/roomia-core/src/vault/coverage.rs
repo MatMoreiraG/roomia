@@ -10,7 +10,7 @@
 //!   does not hold, such as external crates.
 //! - [`scan_secrets`] finds likely secrets and reports only their kind and line.
 
-// The module is private and its callers (CLI `coverage`, ingest redaction) arrive in T14.
+// Ingest redaction and the CLI `coverage` command use this module; `fact_check` waits for lint.
 #![allow(dead_code)]
 
 use std::{
@@ -171,6 +171,31 @@ fn looks_like_path(run: &str) -> bool {
         .filter(|part| part.len() >= 2 && !part.bytes().any(|b| b.is_ascii_digit()))
         .count()
         >= 2
+}
+
+/// Replaces every line [`scan_secrets`] flags with `[redacted: <kind>]`, keeping the line
+/// count; the secret itself is never kept. Used at ingest before anything is committed.
+pub fn redact_secrets(text: &str) -> String {
+    let mut kinds: BTreeMap<usize, BTreeSet<SecretKind>> = BTreeMap::new();
+    for finding in scan_secrets(text) {
+        kinds.entry(finding.line).or_default().insert(finding.kind);
+    }
+    if kinds.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        match kinds.get(&(index + 1)) {
+            Some(kinds) => {
+                let names: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
+                out.push_str("[redacted: ");
+                out.push_str(&names.join(", "));
+                out.push_str("]\n");
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -766,6 +791,18 @@ mod tests {
         );
         let shown = format!("{found:?}");
         assert!(!shown.contains("abcdefghijkl") && !shown.contains("9f86d081"));
+    }
+
+    #[test]
+    fn redact_secrets_replaces_flagged_lines_and_keeps_the_rest() {
+        let text = "fine\nkey = sk-abcdefghijklmnopqrstuvwxyz0123456789\nnext\n";
+        assert_eq!(
+            redact_secrets(text),
+            "fine\n[redacted: api-key]\nnext\n"
+        );
+        assert_eq!(redact_secrets("no secrets\n"), "no secrets\n");
+        // A line without a trailing newline stays one line.
+        assert_eq!(redact_secrets("a\nghp_abcdefghijklmnopqrstuvwxyz0123456789"), "a\n[redacted: github-token]");
     }
 
     #[test]

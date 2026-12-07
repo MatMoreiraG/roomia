@@ -645,13 +645,13 @@ fn a_job_can_comment_and_confirm_at_landing() -> Result<()> {
     assert_eq!(note.writer(), Some("leader"));
     assert_eq!(note.status(), Some("active"));
     assert_eq!(note.checked(), job["merge"]["to"].as_str());
+    // The linker may turn "(job ID)" into a wikilink to the session note, so the assertions
+    // check the parts around it.
+    assert!(note.body.contains(&format!("{writer} (")));
+    assert!(note.body.contains("Check a second caller."));
     assert!(
         note.body
-            .contains(&format!("{writer} (job {id}): Check a second caller."))
-    );
-    assert!(
-        note.body
-            .contains(&format!("confirmed by {writer} in job {id}"))
+            .contains(&format!("confirmed by {writer} in "))
     );
     let decision = Note::parse(&fs::read_to_string(
         project.vault().join("decisions/use-alpha.md"),
@@ -697,6 +697,60 @@ fn vault_inventory_dumps_commands_and_tools() -> Result<()> {
         dump["files"]
             .as_array()
             .is_some_and(|f| f.iter().any(|f| f["path"] == "src/lib.rs"))
+    );
+    Ok(())
+}
+
+#[test]
+fn vault_link_dry_runs_then_applies_with_a_link_commit() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init"])?;
+    project.stdout(".", &["note", "new", "trap", "Merge queue helper"])?;
+    fs::write(
+        project.vault().join("knowledge/mentions.md"),
+        "---\ntype: how\nsummary: Mentions\nwriter: codex\nstatus: active\nchecked: \
+         0000000000000000000000000000000000000000\n---\nSee merge-queue-helper for details.\n",
+    )?;
+
+    let dry = project.stdout(".", &["vault", "link"])?;
+    assert!(dry.contains("knowledge/mentions.md"), "{dry}");
+    assert!(
+        !fs::read_to_string(project.vault().join("knowledge/mentions.md"))?
+            .contains("[[")
+    );
+
+    let applied = project.stdout(".", &["vault", "link", "--apply"])?;
+    assert!(applied.contains("Linked"), "{applied}");
+    let linked = fs::read_to_string(project.vault().join("knowledge/mentions.md"))?;
+    assert!(linked.contains("[[merge-queue-helper]]"), "{linked}");
+    let head = project.git(&["-C", ".roomia/vault", "log", "-1", "--format=%B"])?;
+    assert!(head.contains("Roomia-Kind: link"), "{head}");
+
+    let again = project.stdout(".", &["vault", "link"])?;
+    assert!(again.contains("Nothing to link"), "{again}");
+    Ok(())
+}
+
+#[test]
+fn vault_coverage_reports_and_strict_fails_below_the_minimum() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init"])?;
+    project.stdout(".", &["vault", "inventory"])?;
+
+    let said = project.stdout(".", &["vault", "coverage"])?;
+    assert!(said.contains("Vault coverage:"), "{said}");
+    assert!(said.contains("file:"), "{said}");
+    assert!(said.contains("missing"), "{said}");
+
+    let only = project.stdout(".", &["vault", "coverage", "--only", "src"])?;
+    assert!(only.contains("file:"), "{only}");
+    assert!(!only.contains("command:"), "{only}");
+
+    // src/lib.rs has no file note, so coverage is below the minimum.
+    let strict = project.roomia(".", &["vault", "coverage", "--strict"])?;
+    assert!(!strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&strict.stdout).contains("Vault coverage:")
     );
     Ok(())
 }

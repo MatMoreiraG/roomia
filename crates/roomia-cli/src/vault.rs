@@ -12,8 +12,8 @@ use roomia_core::{
     leaders,
     room::Room,
     vault::{
-        NewNote, NoteActor, NoteChange, Vault, install_block, lint::LintReport, metrics,
-        note::NoteType,
+        NewNote, NoteActor, NoteChange, Vault, install_block, inventory, lint::LintReport,
+        metrics, note::NoteType,
     },
 };
 
@@ -238,6 +238,91 @@ fn walk_clap(
         });
         walk_clap(sub, &full, out);
     }
+}
+
+/// The lines `roomia vault link` prints. Without `apply` nothing is written; with it the
+/// links are committed as `roomia` with the `Roomia-Kind: link` trailer.
+pub fn link(room: &Room, apply: bool) -> Result<String> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok("This room has no vault yet; `roomia vault init` creates it.\n".to_owned());
+    }
+    let run = vault.link(None, apply)?;
+    if run.changed.is_empty() {
+        return Ok("Nothing to link.\n".to_owned());
+    }
+    let mut out = if apply {
+        format!(
+            "Linked {} mentions in {} notes:\n",
+            run.added,
+            run.changed.len()
+        )
+    } else {
+        format!(
+            "{} notes would gain {} links (dry run; --apply writes them):\n",
+            run.changed.len(),
+            run.added
+        )
+    };
+    for path in &run.changed {
+        let _ = writeln!(out, "- {path}");
+    }
+    Ok(out)
+}
+
+/// The lines `roomia vault coverage` prints, and whether `--strict` should exit non-zero.
+/// `only` limits the count to files and modules under that workspace path.
+pub fn coverage(room: &Room, only: Option<&str>) -> Result<(String, bool)> {
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return Ok((
+            "This room has no vault yet; `roomia vault init` creates it.\n".to_owned(),
+            false,
+        ));
+    }
+    let mut found = inventory::load(&room.path().join("vault-inventory.json"))
+        .context("run `roomia vault inventory` first")?;
+    if let Some(prefix) = only.map(str::trim).filter(|only| !only.is_empty()) {
+        let prefix = prefix.trim_matches('/');
+        let under = |path: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+        found.files.retain(|file| under(&file.path));
+        found.modules.retain(|module| under(&module.path));
+        found.commands.clear();
+        found.settings.clear();
+        found.screens.clear();
+        found.programs.clear();
+        found.agents.clear();
+    }
+    let report = vault.coverage(&found)?;
+    let min = vault.min_coverage();
+    let mut out = format!(
+        "Vault coverage: {} expected, {} covered ({:.0}%), {} missing\n",
+        report.expected(),
+        report.covered(),
+        report.ratio() * 100.0,
+        report.missing()
+    );
+    for kind in &report.kinds {
+        let _ = writeln!(
+            out,
+            "{}: {} expected, {} written, {} brief, {} stub, {} missing ({:.0}% covered)",
+            kind.kind.name(),
+            kind.expected,
+            kind.written,
+            kind.brief,
+            kind.stub,
+            kind.missing.len(),
+            kind.ratio() * 100.0
+        );
+        for name in kind.missing.iter().take(20) {
+            let _ = writeln!(out, "  missing {name}");
+        }
+        if kind.missing.len() > 20 {
+            let _ = writeln!(out, "  ... and {} more", kind.missing.len() - 20);
+        }
+    }
+    let _ = writeln!(out, "minimum covered: {:.0}%", min * 100.0);
+    Ok((out, !report.meets(min)))
 }
 
 /// The lines `roomia vault lint` prints, and whether `--strict` should exit non-zero.

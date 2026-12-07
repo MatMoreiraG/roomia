@@ -40,6 +40,7 @@ mod template;
 mod write;
 
 pub use install::install_block;
+pub use link::LinkRun;
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
 pub use write::{NoteActor, NoteChange};
 
@@ -250,7 +251,7 @@ impl Vault {
         if staged.success() && self.head().is_some() {
             return Ok(());
         }
-        run(self.commit_command(author, message).arg("--allow-empty"))
+        run(self.commit_command(author, message, None).arg("--allow-empty"))
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
@@ -259,17 +260,31 @@ impl Vault {
         Ok(UnlockOnDrop(file))
     }
 
-    fn commit_command(&self, author: &str, message: &str) -> Command {
+    fn commit_command(&self, author: &str, message: &str, trailer: Option<&str>) -> Command {
         let mut command = self.vault_git();
         command
             .env("GIT_AUTHOR_NAME", author)
             .env("GIT_AUTHOR_EMAIL", format!("{author}@roomia.invalid"))
             .args(["commit", "--quiet", "--no-verify", "-m", message]);
+        if let Some(kind) = trailer {
+            command.arg("-m").arg(format!("Roomia-Kind: {kind}"));
+        }
         command
     }
 
     /// Commit only the files written by this operation, even if other edits are staged.
     fn commit_paths(&self, author: &str, message: &str, paths: &[&str]) -> Result<()> {
+        self.commit_paths_kind(author, message, paths, None)
+    }
+
+    /// [`Vault::commit_paths`] with a `Roomia-Kind: KIND` trailer on the commit.
+    fn commit_paths_kind(
+        &self,
+        author: &str,
+        message: &str,
+        paths: &[&str],
+        kind: Option<&str>,
+    ) -> Result<()> {
         run(self
             .vault_git()
             .args(["add", "--intent-to-add", "--"])
@@ -283,7 +298,7 @@ impl Vault {
             return Ok(());
         }
         run(self
-            .commit_command(author, message)
+            .commit_command(author, message, kind)
             .args(["--only", "--"])
             .args(paths))
     }
@@ -530,12 +545,14 @@ impl Vault {
         self.save_index(&index)
     }
 
-    /// The author of the last vault commit that touched each file.
+    /// The author of the last vault commit that touched each file. Commits carrying the
+    /// `Roomia-Kind: link` trailer (the linker's own commits) are skipped, so a relinked note
+    /// keeps the writer of its prose.
     fn last_writers(&self) -> HashMap<String, String> {
         let mut writers = HashMap::new();
         let Some(out) = output(self.vault_git().args([
             "log",
-            "--format=%x01%an",
+            "--format=%x01%an%x02%(trailers:key=Roomia-Kind,valueonly)",
             "--name-only",
             "--no-renames",
             "--",
@@ -544,10 +561,13 @@ impl Vault {
             return writers;
         };
         let mut author = String::new();
+        let mut link_commit = false;
         for line in String::from_utf8_lossy(&out).lines() {
-            if let Some(name) = line.strip_prefix('\u{1}') {
+            if let Some(rest) = line.strip_prefix('\u{1}') {
+                let (name, kind) = rest.split_once('\u{2}').unwrap_or((rest, ""));
                 name.clone_into(&mut author);
-            } else if !line.is_empty() {
+                link_commit = kind.split(',').any(|kind| kind.trim() == "link");
+            } else if !line.is_empty() && !link_commit {
                 writers
                     .entry(line.to_owned())
                     .or_insert_with(|| author.clone());

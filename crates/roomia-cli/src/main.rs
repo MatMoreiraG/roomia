@@ -559,6 +559,23 @@ enum VaultAction {
     /// Write `vault-inventory.json` in the room: files, modules, commands, MCP tools, settings,
     /// screens and programs of the workspace.
     Inventory,
+    /// Link mentions of note names into `[[wikilinks]]` with the vault's term table. Without
+    /// `--apply` nothing is written.
+    Link {
+        /// Write the links and commit them as `roomia`.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Compare `vault-inventory.json` with the notes: missing, stub, brief and written per
+    /// kind. `--strict` exits non-zero below `[vault] min_coverage` or with missing notes.
+    Coverage {
+        /// Limit the count to files and modules under PATH.
+        #[arg(long, value_name = "PATH")]
+        only: Option<String>,
+        /// Exit non-zero when coverage is below `[vault] min_coverage` or anything is missing.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1794,6 +1811,14 @@ fn run(
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
                 VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
+                VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
+                VaultAction::Coverage { only, strict } => {
+                    let (text, failed) = vault::coverage(&room, only.as_deref())?;
+                    print!("{text}");
+                    if strict && failed {
+                        std::process::exit(1);
+                    }
+                }
                 VaultAction::Lint { strict } => {
                     let (text, failed) = vault::lint(&room)?;
                     print!("{text}");

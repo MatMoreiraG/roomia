@@ -7,7 +7,7 @@
 //! never changed, and user notes are never edited at all. Links written by a run are protected on
 //! the next run, so `link(link(x)) == link(x)`.
 
-// Nothing outside the tests calls the linker until ingest and `roomia vault link` use it (T14).
+// Ingest and `roomia vault link` drive the linker; the lint dry run and scaffold arrive later.
 #![allow(dead_code)]
 
 use std::{
@@ -15,9 +15,13 @@ use std::{
     ops::Range,
 };
 
+use anyhow::Result;
 use serde::Deserialize;
 
-use super::note::{Note, frontmatter_range};
+use super::{
+    CODE_WRITER, Vault, atomic_write, list_notes,
+    note::{Note, frontmatter_range},
+};
 
 /// The vault file that lists linker exceptions.
 pub(crate) const EXCEPTIONS_FILE: &str = "exceptions.md";
@@ -589,6 +593,88 @@ pub(crate) fn apply(text: &str, plan: &LinkPlan) -> String {
 /// `apply(text, plan(...))`.
 pub(crate) fn link(terms: &Terms, path: &str, text: &str) -> String {
     apply(text, &plan(terms, path, text))
+}
+
+/// What one linker run changed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LinkRun {
+    /// Vault-relative paths that gained links, in vault order.
+    pub changed: Vec<String>,
+    /// Links added across every changed note.
+    pub added: usize,
+}
+
+impl Vault {
+    /// The term table over every note (user notes included, `exceptions.md` aside) and the
+    /// note texts it was built from.
+    fn link_terms(&self) -> Result<(Terms, Vec<(String, String)>)> {
+        let mut files = Vec::new();
+        list_notes(&self.root, &self.root, &mut files);
+        files.sort();
+        let mut notes = Vec::with_capacity(files.len());
+        for rel in files {
+            if let Ok(text) = std::fs::read_to_string(self.root.join(&rel)) {
+                notes.push((rel, text));
+            }
+        }
+        let exceptions = std::fs::read_to_string(self.root.join(EXCEPTIONS_FILE))
+            .map(|text| Exceptions::parse(&text))
+            .unwrap_or_default();
+        let targets = notes
+            .iter()
+            .filter(|(rel, _)| rel != EXCEPTIONS_FILE)
+            .map(|(rel, text)| Target::from_note(rel, &Note::parse(text)))
+            .collect();
+        Ok((term_table(targets, &exceptions), notes))
+    }
+
+    /// Runs the linker without taking the vault lock; the caller holds it. `only` limits the
+    /// run to those vault-relative paths, `None` covers every note. With `write` the edits are
+    /// saved and committed as `roomia` with the `Roomia-Kind: link` trailer; without it only
+    /// the would-be changes are counted (`roomia vault link` without `--apply`).
+    pub(crate) fn link_locked(
+        &self,
+        only: Option<&[String]>,
+        write: bool,
+    ) -> Result<LinkRun> {
+        let (terms, notes) = self.link_terms()?;
+        let wanted: Option<BTreeSet<&str>> =
+            only.map(|paths| paths.iter().map(String::as_str).collect());
+        let mut run = LinkRun::default();
+        let mut edits = Vec::new();
+        for (rel, text) in &notes {
+            if wanted
+                .as_ref()
+                .is_some_and(|wanted| !wanted.contains(rel.as_str()))
+            {
+                continue;
+            }
+            let planned = plan(&terms, rel, text);
+            if planned.is_empty() {
+                continue;
+            }
+            run.added += planned.len();
+            run.changed.push(rel.clone());
+            edits.push((rel.clone(), apply(text, &planned)));
+        }
+        if write && !edits.is_empty() {
+            for (rel, text) in &edits {
+                atomic_write(&self.root.join(rel), text.as_bytes())?;
+            }
+            let paths: Vec<&str> = edits.iter().map(|(rel, _)| rel.as_str()).collect();
+            self.commit_paths_kind(CODE_WRITER, "Link vault notes", &paths, Some("link"))?;
+        }
+        Ok(run)
+    }
+
+    /// [`Vault::link_locked`] under the vault lock; does nothing without a vault.
+    pub fn link(&self, only: Option<&[String]>, write: bool) -> Result<LinkRun> {
+        if !self.exists() {
+            return Ok(LinkRun::default());
+        }
+        let _lock = self.lock()?;
+        self.link_locked(only, write)
+    }
 }
 
 /// Finds forms in one unprotected run, longest form first at each token start.
