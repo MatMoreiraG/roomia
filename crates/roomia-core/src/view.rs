@@ -490,6 +490,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::jobs::Job;
 
     #[test]
     fn builds_room_views_in_both_modes() -> Result<()> {
@@ -835,6 +836,56 @@ mod tests {
             results,
             [(Some(1), "late-finish".into()), (Some(2), "other".into())]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dismissed_latest_assignment_leaves_visible_and_chair_results() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs_dir = room_path.join("jobs");
+        fs::create_dir_all(&jobs_dir)?;
+        fs::write(room_path.join("sessions.json"), "{}")?;
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 1\n"),
+        )?;
+        let room = Room::open(&room_path)?;
+        let now = Utc::now();
+        let at = |minutes| now - TimeDelta::minutes(minutes);
+        let records = [
+            // Started earlier but finished last: the chair's latest result.
+            json!({
+                "id": "later", "status": "done", "chair": 1, "agent": "codex",
+                "task": "later", "started": at(45), "finished": at(10), "pid": 0,
+                "seen_at": at(1),
+            }),
+            // The chair's latest assignment, finished and dismissed: no card, no line.
+            json!({
+                "id": "dismissed", "status": "failed", "chair": 1, "agent": "codex",
+                "task": "dismissed", "started": at(30), "finished": at(20),
+                "dismissed": at(5), "pid": 0, "seen_at": at(1),
+            }),
+        ];
+        for record in &records {
+            fs::write(
+                jobs_dir.join(format!("{}.json", record["id"].as_str().unwrap())),
+                serde_json::to_vec(record)?,
+            )?;
+        }
+
+        let records = Jobs::new(&room);
+        let names = Names::load();
+        let ids = |jobs: Vec<Job>| -> Result<Vec<String>> {
+            jobs.into_iter()
+                .map(|job| records.view_job(&room, job, &names, &history_options(now)))
+                .map(|job| Ok(job.id))
+                .collect()
+        };
+        let snapshot = records.snapshot(now)?;
+        assert!(!ids(snapshot.visible)?.contains(&"dismissed".into()));
+        assert_eq!(ids(snapshot.chair_results)?, ["later"]);
         Ok(())
     }
 

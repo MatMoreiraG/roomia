@@ -2678,7 +2678,10 @@ impl Jobs {
         let assignments = Self::assignments(&jobs);
         let hidden: HashSet<_> = jobs
             .iter()
-            .filter(|job| !assignments.shows(&job.id, job.chair, job.status, job.handoff))
+            .filter(|job| {
+                !assignments.shows(&job.id, job.chair, job.status, job.handoff)
+                    || (job.dismissed.is_some() && !job.status.pending())
+            })
             .map(|job| job.id.clone())
             .collect();
         jobs.retain(|job| !hidden.contains(&job.id));
