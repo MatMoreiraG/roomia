@@ -52,6 +52,7 @@ use instances::InstanceLogin;
     version = env!("ROOMIA_CLI_VERSION")
 )]
 struct Cli {
+    /// Room folder to use instead of the nearest one.
     #[arg(long, global = true)]
     room: Option<PathBuf>,
     #[command(subcommand)]
@@ -90,12 +91,14 @@ enum Action {
         /// Read room jobs and leader quota without the Claude Code stdin hook.
         #[arg(long)]
         standalone: bool,
+        /// Print the status line without color.
         #[arg(long)]
         no_color: bool,
     },
     /// Create a room here from a profile (the default profile without NAME), or re-initialize
     /// an existing room.
     Init {
+        /// Workspace folder the room works on; defaults to the room folder.
         #[arg(long)]
         workspace: Option<PathBuf>,
         /// Hide this room from room listings by default.
@@ -126,6 +129,7 @@ enum Action {
     },
     /// Show agent roles and allowed actions.
     Agents {
+        /// Print the manual card for an agent, or all cards when no name is given.
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         manual: Option<String>,
     },
@@ -135,7 +139,12 @@ enum Action {
         action: LessonAction,
     },
     /// Add a lesson to this room's log.
-    Lesson { agent: String, lesson: String },
+    Lesson {
+        /// Agent the lesson is about.
+        agent: String,
+        /// Lesson text.
+        lesson: String,
+    },
     /// Add and manage extra accounts of a service (claude2, codex2, ...).
     Account {
         #[command(subcommand)]
@@ -143,38 +152,52 @@ enum Action {
     },
     /// Log in to the provider for an isolated instance.
     Login {
+        /// Agent or account to log in.
         agent: String,
+        /// Confirm that the account is yours (needed when not in a terminal).
         #[arg(long)]
         yes: bool,
     },
     /// Trust a workspace or list trusted workspaces.
     Trust {
+        /// Workspace to trust; defaults to the room workspace or the current folder.
         #[arg(conflicts_with = "list")]
         path: Option<PathBuf>,
+        /// List trusted workspaces instead of adding one.
         #[arg(long)]
         list: bool,
     },
     /// Remove a workspace from the trust list.
-    Untrust { path: Option<PathBuf> },
+    Untrust {
+        /// Workspace to remove; defaults to the room workspace or the current folder.
+        path: Option<PathBuf>,
+    },
     /// Show or set quota caps for delegated calls.
     Limits {
         #[command(subcommand)]
         action: Option<LimitsAction>,
     },
+    /// Start a delegated agent call and print its reply.
     Call {
+        /// Agent or account to call; auto picks one.
         #[arg(value_parser = parse_agent_name)]
         agent: String,
+        /// Task text passed to the agent.
         #[arg(allow_hyphen_values = true)]
         task: String,
+        /// Model to use instead of the agent's configured model.
         #[arg(long)]
         model: Option<String>,
         /// Use a model missing from the provider cache. Room-configured model lists still apply.
         #[arg(long)]
         allow_unknown_model: bool,
+        /// Role for the call, within the agent's allowed roles.
         #[arg(long)]
         role: Option<String>,
+        /// Effort level for the call (low, medium, high, xhigh or max).
         #[arg(long)]
         effort: Option<String>,
+        /// Expected duration in minutes, used for quota sizing.
         #[arg(long, value_name = "MINUTES")]
         estimate: Option<f64>,
         /// Override the 5 h sizing prediction. The cap still applies.
@@ -189,6 +212,7 @@ enum Action {
         /// Stop the call after this long without CLI output.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
+        /// Return at once and run the call in the background.
         #[arg(long)]
         background: bool,
         /// Resume the latest session or the session of a specific job.
@@ -212,14 +236,19 @@ enum Action {
     },
     /// Show recorded model usage in this room.
     Cost {
+        /// Only include entries from this long ago, such as 24h.
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
         since: Option<Duration>,
+        /// Group the table by job or by agent.
         #[arg(long, value_enum, default_value = "job")]
         by: cost::By,
     },
+    /// Show which agent routing would pick for a task.
     Route {
+        /// Task text to route.
         #[arg(allow_hyphen_values = true)]
         task: String,
+        /// Routing tier to require: junior or senior.
         #[arg(long)]
         tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
@@ -245,13 +274,17 @@ enum Action {
         #[command(subcommand)]
         action: NoteAction,
     },
+    /// Run queued backlog jobs in this room.
     #[cfg(target_os = "linux")]
     Worker {
+        /// Run one job and exit instead of waiting for more.
         #[arg(long)]
         once: bool,
+        /// Stop after this many hours.
         #[arg(long, value_name = "H")]
         max_hours: Option<f64>,
     },
+    /// Add, approve or list backlog jobs.
     Backlog {
         #[command(subcommand)]
         command: BacklogAction,
@@ -263,13 +296,16 @@ enum Action {
     },
     /// List occupied chairs, finished markers, and queued jobs.
     Jobs {
+        /// Print the jobs as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Inspect a job, cancel it, or wait for its result.
     Job {
+        /// Job id, or `cancel` or `wait`.
         #[arg(value_name = "CHAIR|ID|cancel|wait")]
         id: String,
+        /// Id of the job to cancel or wait for.
         #[arg(value_name = "CHAIR|ID", required_if_eq_any([("id", "cancel"), ("id", "wait")]))]
         target: Option<String>,
         /// More jobs to wait for (wait only).
@@ -282,8 +318,12 @@ enum Action {
         #[arg(long, value_enum, value_name = "first|all")]
         until: Option<WaitUntil>,
     },
+    /// Run a job in this process (internal).
     #[command(hide = true)]
-    JobRun { id: String },
+    JobRun {
+        /// Job id to run.
+        id: String,
+    },
     /// Propose test commands for the workspace.
     Tests {
         #[command(subcommand)]
@@ -311,7 +351,9 @@ enum Action {
         #[command(subcommand)]
         action: MergeAction,
     },
+    /// Show quota readings for the accounts.
     Quota {
+        /// Only this agent or account; all accounts when omitted.
         agent: Option<String>,
         /// Make a minimal paid call on each Claude account whose reading is 30 minutes old or more.
         #[arg(long)]
@@ -327,6 +369,7 @@ enum Action {
         #[arg(long)]
         leader: Option<String>,
     },
+    /// Serve the room's MCP tools on stdin and stdout.
     Mcp {
         #[command(flatten)]
         channel: providers::claude_code::job_channel::Flags,
@@ -337,6 +380,7 @@ enum Action {
     /// one jobs use. agy takes MCP servers only from a file: until roomia is there, this prints the
     /// block to add.
     Lead {
+        /// Account to start the leader session for (claude, codex, opencode, copilot, agy or an extra account).
         account: String,
         /// Turn off background job notices for this leader session.
         #[arg(long)]
@@ -352,9 +396,12 @@ enum Action {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Print or run an interactive session for an agent.
     Open {
+        /// Agent or account to open.
         #[arg(value_parser = parse_agent_name)]
         agent: String,
+        /// Run the session in this terminal.
         #[arg(long, hide = true)]
         run: bool,
     },
@@ -399,16 +446,24 @@ enum ProfileAction {
 enum LessonAction {
     /// Add a lesson, using the latest completed job unless given an ID.
     Add {
+        /// Agent the lesson is about.
         agent: String,
+        /// Lesson text.
         text: String,
+        /// Job to attach the lesson to; the latest completed job when omitted.
         #[arg(long)]
         job: Option<String>,
     },
     /// Read the log next to the current card and archive it if over the limit.
-    Review { agent: String },
+    Review {
+        /// Agent whose lesson log to review.
+        agent: String,
+    },
     /// Write a lesson into the agent's room notes.
     Promote {
+        /// Agent whose notes get the lesson.
         agent: String,
+        /// Lesson text.
         text: String,
         /// Write to the user's notes shared by all rooms.
         #[arg(long)]
@@ -437,10 +492,13 @@ enum PlanAction {
     /// Split GOAL over PATHS (files or folders): tasks with disjoint paths run together,
     /// overlapping ones in order. No model call and nothing is dispatched.
     Propose {
+        /// Goal to split into tasks.
         #[arg(allow_hyphen_values = true)]
         goal: String,
+        /// Files or folders the tasks must not share.
         #[arg(required = true)]
         paths: Vec<String>,
+        /// Routing tier for the tasks: junior or senior.
         #[arg(long)]
         tier: Option<Tier>,
         /// Kind of work (review, explain, ...): only agents listing it in `routes` are eligible.
@@ -453,6 +511,7 @@ enum PlanAction {
     /// Start the plan's ready tasks in the background, each in its own checkout. Run again once
     /// earlier tasks land to start the ones ordered after them.
     Dispatch {
+        /// Plan id to dispatch.
         id: String,
         /// Only these task numbers (repeatable).
         #[arg(long = "task", value_name = "N")]
@@ -462,7 +521,10 @@ enum PlanAction {
         agents: Vec<(usize, String)>,
     },
     /// Show where each task of a plan stands, with one summary line.
-    Status { id: String },
+    Status {
+        /// Plan id to show.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -499,6 +561,7 @@ enum NoteAction {
         /// One of how, trap, decision, rule or issue.
         #[arg(value_name = "TYPE")]
         kind: String,
+        /// One-line summary of the note.
         summary: String,
         /// Workspace paths, optionally followed by #needle.
         #[arg(long, num_args = 1.., value_name = "PATH")]
@@ -508,18 +571,34 @@ enum NoteAction {
         scope: Option<String>,
     },
     /// Add a stamped comment to a note.
-    Comment { slug: String, text: String },
+    Comment {
+        /// Note slug.
+        slug: String,
+        /// Comment text.
+        text: String,
+    },
     /// Confirm that a note still holds at the current project commit.
-    Ok { slug: String },
+    Ok {
+        /// Note slug.
+        slug: String,
+    },
     /// Mark a note wrong or outdated.
     Mark {
+        /// Note slug.
         slug: String,
+        /// New status for the note.
         status: String,
+        /// Why the note is marked.
         #[arg(long)]
         reason: Option<String>,
     },
     /// Accept or reject a decision or rule, or close an issue (leader only).
-    Status { slug: String, status: String },
+    Status {
+        /// Note slug.
+        slug: String,
+        /// New status for the note.
+        status: String,
+    },
 }
 
 fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
@@ -536,7 +615,10 @@ fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
 #[derive(Subcommand)]
 enum MergeAction {
     /// Re-queue a parked or blocked merge.
-    Retry { id: String },
+    Retry {
+        /// Job id whose merge to retry.
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -548,11 +630,15 @@ enum EstimatesAction {
 
 #[derive(Subcommand)]
 enum LimitsAction {
+    /// Set the 5 h and weekly caps for an account.
     Set {
+        /// Account to set limits for.
         #[arg(value_parser = parse_agent_name)]
         account: String,
+        /// 5 h usage cap in percent.
         #[arg(long, value_name = "CAP")]
         five_hour: u8,
+        /// Weekly usage cap in percent.
         #[arg(long, value_name = "CAP")]
         weekly: u8,
         /// From this 5 h usage a leader's call waits for approval in the Roomia app. Kept when
@@ -562,14 +648,19 @@ enum LimitsAction {
         /// The weekly ask level, as --five-hour-ask.
         #[arg(long, value_name = "ASK", conflicts_with = "room")]
         weekly_ask: Option<u8>,
+        /// Write the caps as a room override instead of the general budgets file.
         #[arg(long)]
         room: bool,
+        /// With --room: when the override expires, as RFC 3339 or local YYYY-MM-DDTHH:MM.
         #[arg(long, requires = "room", value_name = "DATETIME")]
         until: Option<String>,
     },
+    /// Remove the room's override for an account.
     Clear {
+        /// Account whose room override to remove.
         #[arg(value_parser = parse_agent_name)]
         account: String,
+        /// Remove the room override (required).
         #[arg(long, required = true)]
         room: bool,
     },
@@ -577,29 +668,47 @@ enum LimitsAction {
 
 #[derive(Subcommand)]
 enum HandoffAction {
-    Gemini { task: String },
+    /// Print a task block to paste into Gemini.
+    Gemini {
+        /// Task text to put in the handoff.
+        task: String,
+    },
 }
 
 #[derive(Subcommand)]
 enum LeaderSwitchAction {
-    Request { account: String },
+    /// Ask to switch the room's leader to an account.
+    Request {
+        /// Account to switch the leader to.
+        account: String,
+    },
+    /// Print the pending switch request as JSON.
     Status,
+    /// Cancel the pending switch request.
     Cancel,
 }
 
 #[derive(Subcommand)]
 enum BacklogAction {
+    /// List queued jobs and whether they are approved.
     List,
+    /// Approve a queued job so the worker may run it.
     Approve {
+        /// Backlog file name to approve.
         file: String,
     },
+    /// Add a job to the backlog.
     Add {
+        /// Task text to queue.
         #[arg(allow_hyphen_values = true)]
         task: String,
+        /// Agent to run it; auto when omitted.
         #[arg(long)]
         agent: Option<String>,
+        /// Command to check the result.
         #[arg(long, allow_hyphen_values = true)]
         verify: Option<String>,
+        /// Queue it again after it finishes.
         #[arg(long)]
         repeat: bool,
     },
@@ -607,6 +716,7 @@ enum BacklogAction {
     /// from the workspace root). The draft goes to deliverables/docs/ and is checked by
     /// scripts/check-doc.sh.
     AddDoc {
+        /// Module paths (such as src/lib.rs) to write a documentation task for.
         #[arg(required = true)]
         modules: Vec<String>,
     },
@@ -623,9 +733,12 @@ enum LocalAction {
 enum AccountAction {
     /// Create an isolated config directory for a new account and log in.
     Add {
+        /// Service to add an account for, such as claude or codex.
         service: String,
+        /// Account name; derived from the service when omitted.
         #[arg(long)]
         name: Option<String>,
+        /// Label shown for the account.
         #[arg(long)]
         label: Option<String>,
         /// Confirm that the account is yours (needed when not in a terminal).
@@ -640,20 +753,31 @@ enum AccountAction {
     },
     /// List extra accounts.
     List {
+        /// Print the accounts as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Run the login again for an account.
-    Login { name: String },
+    Login {
+        /// Account to log in.
+        name: String,
+    },
     /// Remove an account and its config directory.
-    Remove { name: String },
+    Remove {
+        /// Account to remove.
+        name: String,
+    },
     /// Use an existing config directory as an account.
     Link {
+        /// Account name to link.
         name: String,
+        /// Service the directory belongs to.
         #[arg(requires = "dir")]
         service: Option<String>,
+        /// Config directory to use.
         #[arg(requires = "service")]
         dir: Option<PathBuf>,
+        /// Confirm that the account is yours.
         #[arg(long)]
         yes: bool,
     },
@@ -661,7 +785,9 @@ enum AccountAction {
     /// interactive session runs in), so a leader there is known as NAME. `~/.claude-NAME` and
     /// `~/.codex-NAME` are recognised without this.
     Alias {
+        /// Account the directory belongs to.
         name: String,
+        /// Config directory to recognise.
         dir: PathBuf,
         /// Forget the alias instead.
         #[arg(long)]
@@ -670,13 +796,19 @@ enum AccountAction {
     /// Set your preference among extra accounts: the primary (claude, codex) always comes first,
     /// then NAMES in order, then the rest by name. Among equals, routing picks the earlier.
     Order {
+        /// Account names in the order to prefer.
         #[arg(required = true)]
         names: Vec<String>,
     },
     /// Show account NAME (its id or current name, the primary included: claude, codex) as NEW in
     /// every room. Jobs and costs keep the id, so history stays with the account. NEW equal to
     /// the id goes back to the id.
-    Rename { name: String, new: String },
+    Rename {
+        /// Account name or id to rename.
+        name: String,
+        /// New name; the id restores it.
+        new: String,
+    },
 }
 
 fn parse_agent_name(name: &str) -> Result<String, String> {
