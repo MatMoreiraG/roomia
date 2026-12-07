@@ -1015,11 +1015,15 @@ mod tests {
     fn clipboard_helpers_can_outlive_a_verified_leader() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let helper = dir.path().join("wl-copy");
-        let staged_helper = dir.path().join("wl-copy.new");
-        fs::copy("/bin/sh", &staged_helper).unwrap();
-        fs::rename(staged_helper, &helper).unwrap();
         let mut clipboards = [None, Some("--primary")].map(|selection| {
+            let helper_dir = dir
+                .path()
+                .join(if selection.is_some() { "primary" } else { "regular" });
+            fs::create_dir(&helper_dir).unwrap();
+            let helper = helper_dir.join("wl-copy");
+            let staged_helper = helper_dir.join("wl-copy.new");
+            fs::copy("/bin/sh", &staged_helper).unwrap();
+            fs::rename(staged_helper, &helper).unwrap();
             let clipboard = Command::new(&helper)
                 .args(["-c", "read -r line", "wl-copy"])
                 .args(selection)
