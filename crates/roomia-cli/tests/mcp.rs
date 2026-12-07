@@ -7961,7 +7961,7 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     );
 
     // Models are checked against `agent --list-models`; the override lets an unknown one through.
-    let unknown = call(&["cursor", "Write", "--model", "nope"])?;
+    let unknown = call(&["cursor", "Write", "--model", "nope", "--model-reason", "test"])?;
     assert!(!unknown.status.success());
     assert!(
         stderr(&unknown).contains("unsupported model \"nope\" (allowed: auto, composer-2.5)"),
@@ -7973,6 +7973,8 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
         "Write",
         "--model",
         "nope",
+        "--model-reason",
+        "test",
         "--allow-unknown-model",
     ])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
@@ -8198,14 +8200,14 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     );
 
     // Models are checked against `devin models`; the override lets an unknown one through.
-    let unknown = call(&["devin", "Write", "--model", "nope"])?;
+    let unknown = call(&["devin", "Write", "--model", "nope", "--model-reason", "test"])?;
     assert!(!unknown.status.success());
     assert!(
         stderr(&unknown).contains("unsupported model \"nope\""),
         "{}",
         stderr(&unknown)
     );
-    let allowed = call(&["devin", "Write", "--model", "nope", "--allow-unknown-model"])?;
+    let allowed = call(&["devin", "Write", "--model", "nope", "--model-reason", "test", "--allow-unknown-model"])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
     // No effort setting.
