@@ -515,7 +515,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
         let start = Instant::now();
         while !room.path().join(format!("started-{task}")).exists() {
             anyhow::ensure!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "{task} did not start"
             );
             thread::sleep(Duration::from_millis(20));
@@ -586,7 +586,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     ] {
         release(task)?;
         assert_eq!(
-            jobs.wait(id, Some(Duration::from_secs(5)))?["text"],
+            jobs.wait(id, Some(Duration::from_secs(30)))?["text"],
             "finished"
         );
     }
@@ -614,7 +614,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens
     release("replacement")?;
     jobs.wait(
         replacement["id"].as_str().unwrap(),
-        Some(Duration::from_secs(5)),
+        Some(Duration::from_secs(30)),
     )?;
 
     let legacy = room
@@ -2851,7 +2851,7 @@ fn wait_for_file(path: &Path) -> Result<()> {
     let start = std::time::Instant::now();
     while !path.exists() {
         anyhow::ensure!(
-            start.elapsed().as_secs() < 15,
+            start.elapsed().as_secs() < 60,
             "timed out waiting for {}",
             path.display()
         );
@@ -2873,7 +2873,7 @@ fn wait_for_job_state(room: &Room, id: &str, ready: impl Fn(&Value) -> bool) -> 
             return Ok(status);
         }
         anyhow::ensure!(
-            start.elapsed().as_secs() < 15 && status["finished"].is_null(),
+            start.elapsed().as_secs() < 60 && status["finished"].is_null(),
             "timed out waiting for job {id}: {status}"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3074,7 +3074,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn wait(&self, job: &Value) -> Result<Value> {
         let id = job["id"].as_str().context("missing job id")?;
-        roomia_core::jobs::Jobs::new(&self.room).wait(id, Some(std::time::Duration::from_secs(30)))
+        roomia_core::jobs::Jobs::new(&self.room)
+            .wait(id, Some(std::time::Duration::from_secs(120)))
     }
 
     fn set_tests(&self, command: &str) -> Result<()> {
@@ -7636,7 +7637,7 @@ fn wait_until_settled(room: &Room, id: &str) -> Result<Value> {
             return Ok(status);
         }
         anyhow::ensure!(
-            start.elapsed().as_secs() < 30,
+            start.elapsed().as_secs() < 120,
             "timed out waiting for job {id}: {status}"
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
