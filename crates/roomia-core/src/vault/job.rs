@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     CODE_WRITER, NewNote, NoteActor, Stamp, Vault, atomic_write, ensure_titled, filing_fields,
     note::{Frontmatter, Note, NoteType, Value},
-    output, project_git, text,
+    output, project_git, session, text,
 };
 use crate::{jobs, workspace_diff::Paths};
 
@@ -68,11 +68,33 @@ pub(crate) struct JobNote<'a> {
     pub seconds: i64,
     pub plan: Option<&'a str>,
     pub merge_commit: Option<&'a str>,
+    /// When the job was first recorded; its session note is filed under this date.
     pub at: DateTime<FixedOffset>,
+    /// The full final reply (`jobs/<id>.md`).
     pub reply: &'a str,
     pub changes: &'a [ChangedPath],
     pub checked: Option<&'a str>,
     pub ingest: bool,
+    /// The task as given to the agent.
+    pub task: &'a str,
+    pub error: Option<&'a str>,
+    pub violation: Option<&'a str>,
+    pub workspace_warning: Option<&'a str>,
+    /// The merge outcome in one line (`state: reason`), when the job went through the queue.
+    pub merge: Option<&'a str>,
+    pub chair: Option<usize>,
+    /// The leader run that started the job.
+    pub parent_session: Option<&'a str>,
+    pub plan_task: Option<usize>,
+    /// Input (with cached) and output tokens from `costs.log`.
+    pub tokens: Option<(u64, u64)>,
+    /// 1 for the first run; each merge retry adds one.
+    pub attempt: u32,
+    pub started: DateTime<FixedOffset>,
+    /// When this attempt finished.
+    pub finished: DateTime<FixedOffset>,
+    /// False when the call asked for no report (`report: off`).
+    pub report: bool,
 }
 
 impl Vault {
@@ -256,16 +278,67 @@ impl Vault {
             read_optional(&day_file)?.as_deref(),
         );
         atomic_write(&day_file, day_text.as_bytes())?;
+        let mut paths = vec![log.clone(), day];
+        paths.extend(self.write_session(job, &date)?);
         self.commit_paths(
             CODE_WRITER,
             &format!("Record job {}", job.id),
-            &[&log, &day],
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
         )?;
 
         if job.ingest {
             self.ingest(job, &date, &log, &entry, link.is_some())?;
         }
         Ok(())
+    }
+
+    /// Writes the job's session note (`sessions/`), its day page (`bulletin/`) and its agent
+    /// page (`agents/`), and returns their paths inside the vault. Nothing is committed.
+    fn write_session(&self, job: &JobNote<'_>, date: &str) -> Result<Vec<String>> {
+        let report = if job.report {
+            session::parse_report(job.reply)
+        } else {
+            session::Report::off(job.reply)
+        };
+        let note = session::session_path(job.id, date);
+        let note_file = self.root.join(&note);
+        let previous = read_optional(&note_file)?;
+        ensure!(
+            previous
+                .as_deref()
+                .is_none_or(|text| Note::parse(text).writer() == Some(CODE_WRITER)),
+            "the session note {note} belongs to another writer"
+        );
+        fs::create_dir_all(note_file.parent().context("missing session directory")?)?;
+        let text = session::render_session(job, &report, date, previous.as_deref());
+        atomic_write(&note_file, text.as_bytes())?;
+        let mut paths = vec![note];
+
+        let all = session::session_rows(&self.root, None);
+        let day = session::day_path(date);
+        let agent = session::agent_path(job.account);
+        for (path, text) in [
+            (
+                day.clone(),
+                session::render_day(date, &all, read_optional(&self.root.join(&day))?.as_deref()),
+            ),
+            (
+                agent.clone(),
+                session::render_agent(
+                    job,
+                    date,
+                    &all,
+                    read_optional(&self.root.join(&agent))?.as_deref(),
+                ),
+            ),
+        ] {
+            let Some(text) = text else { continue };
+            let file = self.root.join(&path);
+            fs::create_dir_all(file.parent().context("missing page directory")?)?;
+            atomic_write(&file, text.as_bytes())?;
+            paths.push(path);
+        }
+        Ok(paths)
     }
 
     fn ingest(
@@ -399,6 +472,13 @@ impl Vault {
 }
 
 impl JobNote<'_> {
+    /// The reply's first line, which the legacy `log/` entry and day line show.
+    fn first_line(&self) -> &str {
+        self.reply.lines().next().unwrap_or_default()
+    }
+
+    /// The legacy `log/jobs/` entry, kept beside the session note until the vault migration
+    /// (T22) moves `log/` away: the app and the CLI tests still read it.
     fn entry(&self, notes: Option<&str>) -> String {
         let mut front = Frontmatter::default();
         let seconds = self.seconds.to_string();
@@ -422,7 +502,7 @@ impl JobNote<'_> {
             .map(|change| change.path.clone())
             .collect();
         front.set("paths", Value::List(paths));
-        let mut body = format!("Reply: {}\n", self.reply);
+        let mut body = format!("Reply: {}\n", self.first_line());
         if let Some(notes) = notes {
             body.push_str(notes);
             body.push('\n');
@@ -436,7 +516,12 @@ impl JobNote<'_> {
 
     fn day_line(&self, time: &str, previous: Option<&str>) -> String {
         let prefix = format!("- {time} {} ", self.id);
-        let line = format!("{prefix}{}: {}, {}\n", self.agent, self.status, self.reply);
+        let line = format!(
+            "{prefix}{}: {}, {}\n",
+            self.agent,
+            self.status,
+            self.first_line()
+        );
         let mut day = String::new();
         let mut written = false;
         for old in previous.unwrap_or_default().split_inclusive('\n') {
