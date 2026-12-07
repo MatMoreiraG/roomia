@@ -17,14 +17,26 @@
 //! code files are named by a slug of their summary and never renamed afterwards.
 
 mod audit;
+mod config;
+mod coverage;
+mod garden;
+mod generated;
 pub mod index;
+mod inventory;
 pub mod install;
 mod job;
+mod link;
 pub mod lint;
 pub mod metrics;
 pub mod note;
+mod outbox;
 pub mod retrieve;
+mod route;
+mod scaffold;
+mod schema;
+mod session;
 pub mod stale;
+mod template;
 mod write;
 
 pub use install::install_block;
