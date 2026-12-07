@@ -64,7 +64,7 @@ use stale::{Project, Renames, Staleness};
 /// The folders of a new vault, below its root: one per note kind ([`schema::Kind::folder`]),
 /// then templates, the person's own notes, drafts and the trash. The old `knowledge/`,
 /// `open/` and `log/` are made when something is first filed there.
-pub const FOLDERS: [&str; 16] = [
+pub const FOLDERS: [&str; 20] = [
     "modules",
     "files",
     "commands",
@@ -77,6 +77,11 @@ pub const FOLDERS: [&str; 16] = [
     "problems",
     "sessions",
     "bulletin",
+    // Legacy folders: old note types still file here until the vault migration (T22).
+    "knowledge",
+    "open",
+    "log",
+    "log/jobs",
     schema::TEMPLATES_FOLDER,
     schema::USER_FOLDER,
     ".drafts",
