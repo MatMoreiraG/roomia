@@ -12,6 +12,7 @@ use anyhow::Result;
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
+const LOOKUP_EVENT: &str = "vault_lookup";
 pub const METRICS_FILE: &str = "vault-metrics.jsonl";
 /// Threshold above which stale pointer share triggers a warning (30%).
 pub const STALE_THRESHOLD_PCT: usize = 30;
@@ -49,6 +50,10 @@ pub struct VaultStats {
     pub no_draft: usize,
     pub struggle_jobs: usize,
     pub struggle_empty_drafts: usize,
+    /// Lookups per job, in first-seen order, as `(job, lookups, hits)`.
+    pub lookups: Vec<(String, usize, usize)>,
+    /// Jobs with a metric line and no lookup.
+    pub jobs_without_lookups: Vec<String>,
 }
 
 impl VaultStats {
@@ -81,6 +86,30 @@ impl VaultStats {
     }
 }
 
+/// One lookup (`vault find` or `vault notes`) made inside a job, as a line in the metrics file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LookupEvent {
+    pub event: String,
+    pub job: String,
+    pub term: String,
+    pub hit: bool,
+    pub at: DateTime<FixedOffset>,
+}
+
+/// Logs `{job, term, hit}` for a lookup a job made.
+pub fn record_lookup(room: &Path, job: &str, term: &str, hit: bool) -> Result<()> {
+    append_record(
+        room,
+        &LookupEvent {
+            event: LOOKUP_EVENT.to_owned(),
+            job: job.to_owned(),
+            term: term.to_owned(),
+            hit,
+            at: chrono::Local::now().fixed_offset(),
+        },
+    )
+}
+
 /// Appends one metric record to `<room>/vault-metrics.jsonl`.
 pub fn append_metric(room: &Path, metric: &JobMetric) -> Result<()> {
     append_record(room, metric)
@@ -104,6 +133,7 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
         Err(error) => return Err(error.into()),
     };
     let mut stats = VaultStats::default();
+    let mut jobs = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -113,7 +143,20 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
         if record["event"] == "vault_edit_quarantined" {
             continue;
         }
+        if record["event"] == LOOKUP_EVENT {
+            let lookup: LookupEvent = serde_json::from_value(record)?;
+            let hit = usize::from(lookup.hit);
+            match stats.lookups.iter_mut().find(|row| row.0 == lookup.job) {
+                Some(row) => {
+                    row.1 += 1;
+                    row.2 += hit;
+                }
+                None => stats.lookups.push((lookup.job, 1, hit)),
+            }
+            continue;
+        }
         let metric: JobMetric = serde_json::from_value(record)?;
+        jobs.push(metric.job.clone());
         stats.jobs += 1;
         stats.lines += metric.lines;
         stats.tokens += metric.tokens;
@@ -134,16 +177,21 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
             }
         }
     }
+    stats.jobs_without_lookups = jobs
+        .into_iter()
+        .filter(|job| !stats.lookups.iter().any(|row| &row.0 == job))
+        .collect();
     Ok(stats)
 }
 
 /// Formats `stats` for `roomia vault stats`.
 pub fn format_stats(stats: &VaultStats) -> String {
-    if stats.jobs == 0 {
+    if stats.jobs == 0 && stats.lookups.is_empty() {
         return "No vault metrics recorded yet.\n".to_owned();
     }
-    let avg_lines = stats.lines as f64 / stats.jobs as f64;
-    let avg_tokens = stats.tokens as f64 / stats.jobs as f64;
+    let jobs = stats.jobs.max(1) as f64;
+    let avg_lines = stats.lines as f64 / jobs;
+    let avg_tokens = stats.tokens as f64 / jobs;
     let stale_pct = stats.stale_share() * 100.0;
     let miss_pct = stats.miss_rate() * 100.0;
 
@@ -174,6 +222,21 @@ pub fn format_stats(stats: &VaultStats) -> String {
         "  Struggling jobs: {} ({} empty drafts)",
         stats.struggle_jobs, stats.struggle_empty_drafts
     );
+    let _ = writeln!(out, "  Lookups per job:");
+    for (job, count, hits) in &stats.lookups {
+        let _ = writeln!(out, "    {job}: {count} ({hits} hit)");
+    }
+    if stats.lookups.is_empty() {
+        let _ = writeln!(out, "    none");
+    }
+    if !stats.jobs_without_lookups.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Jobs with no lookups: {} ({})",
+            stats.jobs_without_lookups.len(),
+            stats.jobs_without_lookups.join(", ")
+        );
+    }
     let _ = writeln!(out, "Thresholds:");
     if stats.misses_above_threshold() {
         let _ = writeln!(
