@@ -14,6 +14,7 @@
 # - Not allowed: `profile` / `[profile]` (belongs in room.toml), an agent's `config_dir`
 #   (accounts come from `roomia account`), and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
 
+# One line shown by `roomia profile list`; free text, no unit.
 description = "roomia's defaults: every installed agent, four chairs, a checkout per writing job"
 
 # The agents in the room. Each one must be installed, or the room refuses to start; built-in
@@ -29,4 +30,5 @@ description = "roomia's defaults: every installed agent, four chairs, a checkout
 # leader_may_change = ["room.chairs"]
 
 [routing.opencode]
+# Model used for OpenCode calls, as provider/model; no unit.
 model = "opencode/deepseek-v4.1-flash-free"
