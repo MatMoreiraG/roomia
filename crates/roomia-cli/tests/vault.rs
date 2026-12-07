@@ -136,10 +136,13 @@ impl Project {
             r#"#!/bin/sh
 set -eu
 for arg do prompt=$arg; done
-draft=$(printf '%s\n' "$prompt" | sed -n 's/^Draft: \(.*\) (fill only if you learned something; empty is normal)$/\1/p')
+# The report replaces the Draft line and the footer; the draft itself is still prepared.
+if printf '%s\n' "$prompt" | grep '^Draft: ' >/dev/null; then exit 13; fi
+draft="$ROOMIA_JOB_ROOM/vault/.drafts/$ROOMIA_JOB/note.md"
 case "$prompt" in
-    *no-vault*) test -z "$draft" ;;
-    *) test "$draft" = "$ROOMIA_JOB_ROOM/vault/.drafts/$ROOMIA_JOB/note.md"
+    *no-vault*) printf '%s\n' "$prompt" | grep -F 'Reply in at most 5 lines' >/dev/null ;;
+    *) printf '%s\n' "$prompt" | grep -F 'Your final reply is your report' >/dev/null
+       if printf '%s\n' "$prompt" | grep -F 'Reply in at most' >/dev/null; then exit 14; fi
        grep -Fx 'paths: auto' "$draft" >/dev/null
        grep -Fx '<!-- Only what the next agent cannot see in the code. Empty is fine. -->' "$draft" >/dev/null ;;
 esac

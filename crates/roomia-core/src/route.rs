@@ -402,6 +402,7 @@ impl Settings {
         PromptOptions {
             notes: agent.notes.unwrap_or(room.prompt.notes),
             reply_lines: agent.reply_lines.unwrap_or(room.prompt.reply_lines),
+            report: room.prompt.report,
         }
     }
 

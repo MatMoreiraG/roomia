@@ -136,6 +136,19 @@ impl FromStr for Notes {
 pub struct PromptOptions {
     pub notes: Notes,
     pub reply_lines: usize,
+    /// The call wants the final reply to be a report (`call_agent` `report`, `roomia call
+    /// --no-report`). False for replies a program parses: the prompt keeps the old footer and
+    /// the session note is filed with `report: off`. Job files written before it read as true.
+    #[serde(default = "report_default", skip_serializing_if = "is_true")]
+    pub report: bool,
+}
+
+fn report_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Default for PromptOptions {
@@ -143,6 +156,41 @@ impl Default for PromptOptions {
         Self {
             notes: Notes::Pointer,
             reply_lines: 5,
+            report: true,
+        }
+    }
+}
+
+/// Which report the prompt asks for when the report replaces the footer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportForm {
+    /// Five labels, at most `reply_lines + 3` lines.
+    Long,
+    /// Two lines, for jobs estimated under `report_after_minutes` (or with no estimate).
+    Short,
+}
+
+impl ReportForm {
+    /// The prompt's closing text that asks for the report (vault plan §4.2). It replaces the
+    /// verification line and the `Reply in at most N lines` footer; the Draft line is gone too.
+    pub fn suffix(self, reply_lines: usize) -> String {
+        match self {
+            Self::Short => "Your final reply is your report, in two lines: `Done: ...` and `Left: ...` (\"nothing\" is fine). Add `Went wrong:` or `Learned: name: fact` only if there is one. If the task asks for an answer in a set format, give it first.".into(),
+            Self::Long => {
+                let lines = if reply_lines == 0 {
+                    String::new()
+                } else {
+                    format!(" at most {} lines,", reply_lines + 3)
+                };
+                format!(
+                    "Your final reply is your report. Roomia files it as this job's note in the project log, and the leader reads it. If the task asks for an answer in a set format, give that answer first, then the report. Write plain sentences,{lines} and leave out a label with nothing under it. Name files, commands and concepts exactly as in the code; roomia links them.\n\
+                     Done: what you changed or found, and why. Name each file.\n\
+                     Went wrong: errors, dead ends, your own mistakes, and any verification step you could not run, with what blocked it.\n\
+                     Learned: one line per fact the code does not show, as `name: fact`. If a vault note is wrong, `name: wrong: what is true`.\n\
+                     Decisions: a choice you made and the alternative you rejected.\n\
+                     Left: what is unfinished or should be checked; \"nothing\" if nothing."
+                )
+            }
         }
     }
 }
@@ -626,6 +674,16 @@ impl RoomPolicy {
 
     pub fn requires_short_report(&self, estimate_minutes: Option<f64>) -> bool {
         estimate_minutes.is_some_and(|minutes| minutes >= self.report_after_minutes as f64)
+    }
+
+    /// The long report for jobs that require a short report (despite the name, the "short
+    /// report" of the Draft era is the long form here); the two-line form otherwise.
+    pub fn report_form(&self, estimate_minutes: Option<f64>) -> ReportForm {
+        if self.requires_short_report(estimate_minutes) {
+            ReportForm::Long
+        } else {
+            ReportForm::Short
+        }
     }
 }
 

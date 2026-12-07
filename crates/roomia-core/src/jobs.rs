@@ -234,6 +234,10 @@ struct JobVault {
     had_draft: bool,
     #[serde(default)]
     metrics_logged: bool,
+    /// The prompt did not ask for a report (`report: false`, `[vault] report = false`): the
+    /// session note is filed with `report: off`, not parsed for one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    report_off: bool,
     /// Merge retries so far; the session note's attempt number is this plus one.
     #[serde(default, skip_serializing_if = "is_zero")]
     retries: u32,
@@ -1119,6 +1123,7 @@ impl Jobs {
         task: &str,
         checkout_base: Option<&str>,
         draft: bool,
+        report: bool,
     ) -> Result<Option<PreparedVault>> {
         if !vault.exists() {
             return Ok(None);
@@ -1171,6 +1176,7 @@ impl Jobs {
             pointer_tokens: pointers.tokens,
             pointer_stale: pointers.stale,
             had_draft: draft,
+            report_off: !report,
             metrics_logged: false,
             retries: 0,
         });
@@ -1360,7 +1366,7 @@ impl Jobs {
             attempt: run.retries + 1,
             started: local(job.started),
             finished: local(finished),
-            report: true,
+            report: !run.report_off,
         })?;
         if log_metrics {
             let lines = run.pointer_lines;
@@ -4183,6 +4189,7 @@ mod tests {
             pointer_tokens: 0,
             pointer_stale: 0,
             had_draft: false,
+            report_off: false,
             metrics_logged: true,
             retries: 0,
         });

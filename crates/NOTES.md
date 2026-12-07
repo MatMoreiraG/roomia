@@ -513,8 +513,16 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   replaced), status defaulting to `active`, `proposed` or `open`. The name is the summary's first
   six words in lowercase (accents dropped); a taken name, even a user's file, gets `-2`, `-3`...
   Files are created with `create_new` and never renamed.
-- **Job history and drafts** (`vault/job.rs`): writing calls in rooms with a vault get one
-  prompt line pointing to `.drafts/<id>/note.md`. On completion, Roomia commits the job facts
+- **The report** (`call_policy::ReportForm`, `adapter.rs` `report_form`): in a room with a
+  vault, a call's prompt ends with the report suffix: the final reply is the job's report
+  (`Done`, `Went wrong`, `Learned`, `Decisions`, `Left`, at most `reply_lines + 3` lines), or the
+  two-line form when `requires_short_report(estimate)` is false. It replaces the Draft line, the
+  verification line and the `Reply in at most N lines` footer. `call_agent` `report: false`,
+  `roomia call --no-report` (kept in the job's `prompt.report`) or `[vault] report = false` in
+  room.toml keep the old Draft line and footer, and the session note is filed with
+  `report: off`. Rooms without a vault always get the old footer.
+- **Job history and drafts** (`vault/job.rs`): writing calls in rooms with a vault get a draft
+  at `.drafts/<id>/note.md`; only report-off calls are told about it. On completion, Roomia commits the job facts
   in `log/jobs/YYYY-MM/<id>.md` and adds one line to the local day's log. A merge retry updates
   the same entry. Landing files a filled draft and links it from the job note in one commit
   authored by the job's account. The shared checkout files drafts at job end. A retained checkout
@@ -832,7 +840,7 @@ Use `job_result {id, full: true}` for the full text and warnings, or read the jo
 
 ## Call prompts
 
-Set `notes` and `reply_lines` under `[calls]` in `room.toml` or per agent in `routing.toml`. The default `notes = "pointer"` adds paths to the board, minutes, and deliverables. Set `[calls].notes_path` to a file relative to the workspace. Without that setting, Roomia uses the first existing file among `NOTES.md`, `crates/NOTES.md`, and `AGENTS.md`. If no notes file is available, the pointer omits it. Use `"brief"` to append the board’s Now and Decisions sections, or `"none"` to skip notes. The default `reply_lines = 5` asks for a short reply with details in files. Set it to zero to omit that instruction.
+Set `notes` and `reply_lines` under `[calls]` in `room.toml` or per agent in `routing.toml`. The default `notes = "pointer"` adds paths to the board, minutes, and deliverables. Set `[calls].notes_path` to a file relative to the workspace. Without that setting, Roomia uses the first existing file among `NOTES.md`, `crates/NOTES.md`, and `AGENTS.md`. If no notes file is available, the pointer omits it. Use `"brief"` to append the board’s Now and Decisions sections, or `"none"` to skip notes. The default `reply_lines = 5` asks for a short reply with details in files. Set it to zero to omit that instruction. In a room with a vault the report suffix replaces this footer (see Room vault, The report).
 
 ## Call sessions and cost
 

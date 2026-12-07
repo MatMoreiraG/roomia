@@ -194,6 +194,9 @@ pub struct Options {
     pub override_quota_prediction: bool,
     pub worktree: Option<bool>,
     pub read_only: bool,
+    /// The reply is for a program to parse (`call_agent` `report: false`, `--no-report`): the
+    /// prompt keeps the reply footer instead of asking for the report.
+    pub no_report: bool,
     pub timeout: Option<Duration>,
     pub background: Option<bool>,
     pub tier: Option<Tier>,
@@ -412,6 +415,8 @@ pub fn config(
     if let Some(continuation) = &options.continuation {
         sessions.continuation = continuation.clone();
     }
+    let mut prompt = settings.call_prompt(agent, policy);
+    prompt.report &= !options.no_report;
     let config = Config {
         model,
         args: settings.args(agent).to_vec(),
@@ -423,7 +428,7 @@ pub fn config(
         timeout: options.timeout.unwrap_or(timeout),
         hard_timeout,
         sessions,
-        prompt: settings.call_prompt(agent, policy),
+        prompt,
         ..Config::default()
     };
     let mode = match options.background {
@@ -1439,9 +1444,32 @@ mod tests {
             decoded.config.prompt,
             PromptOptions {
                 notes: Notes::None,
-                reply_lines: 0
+                reply_lines: 0,
+                report: true,
             }
         );
+        // `report: false` / `--no-report` survives the job file of a background call.
+        let no_report = Options {
+            no_report: true,
+            ..Options::default()
+        };
+        let (config, _) = super::config(
+            "codex",
+            "codex",
+            &no_report,
+            &settings,
+            &policy,
+            &empty_defaults,
+        );
+        assert!(!config.prompt.report);
+        let attempt = Attempt {
+            account_dir: None,
+            agent: Agent::Codex,
+            config,
+            limit_only: false,
+            model_warning: None,
+        };
+        assert!(!Attempt::from_json(&attempt.to_json())?.config.prompt.report);
         Ok(())
     }
 
@@ -1557,7 +1585,8 @@ reply_lines = 6
             room.prompt,
             PromptOptions {
                 notes: Notes::Brief,
-                reply_lines: 3
+                reply_lines: 3,
+                report: true,
             }
         );
         assert_eq!(mode, Mode::Auto);
@@ -1576,7 +1605,8 @@ reply_lines = 6
             local.prompt,
             PromptOptions {
                 notes: Notes::Brief,
-                reply_lines: 6
+                reply_lines: 6,
+                report: true,
             }
         );
         let timeout = parse_duration("90s")?;

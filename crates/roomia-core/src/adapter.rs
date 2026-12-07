@@ -23,7 +23,7 @@ use crate::{
     activity,
     call_policy::{
         Continue, DEFAULT_HARD_TIMEOUT, DEFAULT_TIMEOUT, Notes, OnMaxContext, PromptOptions,
-        RoomPolicy, SessionOptions,
+        ReportForm, RoomPolicy, SessionOptions,
     },
     jobs::{self, Jobs},
     merge_queue::{self, MergeOutcome, PendingMerge},
@@ -955,11 +955,15 @@ fn run_call(
     };
     let task = prompt;
     let run_room = isolated_room.as_ref().unwrap_or(room);
+    let project = room.workspace();
+    let vault = Vault::at(room.path(), &project);
+    let report = report_form(&config, &policy, &vault);
     let mut prompt = workspace_prompt(
         run_room,
         prompt,
         config.prompt,
         policy.notes_path.as_deref(),
+        report.is_some(),
     )?;
     if config.read_only {
         prompt
@@ -1052,8 +1056,6 @@ fn run_call(
         .as_ref()
         .map(|workspace| workspace.start(room, &job))
         .transpose()?;
-    let project = room.workspace();
-    let vault = Vault::at(room.path(), &project);
     let mut prompt = prompt;
     if let Some(prepared) = jobs.prepare_vault(
         &job,
@@ -1061,12 +1063,15 @@ fn run_call(
         task,
         worktree.map(Worktree::base),
         scope != roles::EditScope::ReadOnly,
+        report.is_some(),
     )? {
         if !prepared.pointers.block.is_empty() {
             prompt.to_mut().push_str("\n\n");
             prompt.to_mut().push_str(&prepared.pointers.block);
         }
-        if let Some(draft) = prepared.draft {
+        if report.is_none()
+            && let Some(draft) = prepared.draft
+        {
             let sep = if prepared.pointers.block.is_empty() {
                 "\n\n"
             } else {
@@ -1084,6 +1089,13 @@ fn run_call(
                 .to_mut()
                 .push_str(&format!("{sep}Draft: {} ({ask})", draft.display()));
         }
+    }
+    if let Some(form) = report {
+        // The report replaces the Draft line, the verification line and the footer.
+        prompt.to_mut().push_str("\n\n");
+        prompt
+            .to_mut()
+            .push_str(&form.suffix(config.prompt.reply_lines));
     }
     jobs::update_cli(|cli| *cli = Default::default());
     let started = Instant::now();
@@ -1728,11 +1740,20 @@ pub(crate) fn role_command_with(
     )
 }
 
+/// The report this call's final reply should be, or `None` when the prompt keeps the old
+/// verification line and footer: the call passed `report: false` (`--no-report`), the room has
+/// no vault to file it in, or room.toml sets `[vault] report = false`.
+fn report_form(config: &Config, policy: &RoomPolicy, vault: &Vault) -> Option<ReportForm> {
+    (config.prompt.report && vault.exists() && vault.report())
+        .then(|| policy.report_form(config.estimate))
+}
+
 fn workspace_prompt<'a>(
     room: &Room,
     prompt: &'a str,
     options: PromptOptions,
     notes_path: Option<&Path>,
+    report: bool,
 ) -> Result<Cow<'a, str>> {
     let mut prompt = Cow::Borrowed(prompt);
     match options.notes {
@@ -1776,6 +1797,10 @@ fn workspace_prompt<'a>(
             }
         }
         Notes::None => {}
+    }
+    // With the report on, the report suffix (added after the vault pointers) asks for both.
+    if report {
+        return Ok(prompt);
     }
     if options.notes != Notes::None || options.reply_lines > 0 {
         prompt.to_mut().push_str(
@@ -2336,7 +2361,7 @@ mod tests {
             "# Board\n\n## Now (today)\nCurrent work.\n### Detail\nMore.\n\n## Next\nLater.\n\n## Decisions\nAgreed.\n\n## Rules\nOther.\n",
         )?;
         let default =
-            |notes| workspace_prompt(&room, "Do the task", PromptOptions::default(), notes);
+            |notes| workspace_prompt(&room, "Do the task", PromptOptions::default(), notes, false);
         assert!(!default(None)?.contains("for project notes"));
         fs::write(dir.path().join("AGENTS.md"), "")?;
         assert!(default(None)?.contains("AGENTS.md for project notes"));
@@ -2364,8 +2389,10 @@ mod tests {
             PromptOptions {
                 notes: Notes::Brief,
                 reply_lines: 2,
+                report: true,
             },
             None,
+            false,
         )?;
         assert!(brief.contains("## Now (today)\nCurrent work.\n### Detail\nMore."));
         assert!(brief.contains("## Decisions\nAgreed."));
@@ -2378,10 +2405,168 @@ mod tests {
             PromptOptions {
                 notes: Notes::None,
                 reply_lines: 0,
+                report: true,
             },
             None,
+            false,
         )?;
         assert_eq!(none, "Do the task");
+        Ok(())
+    }
+
+    /// One call through `call` with a fake agent that replies `reply`. Returns the prompt it got,
+    /// with the temporary directory shown as `$TMP`, and the job's session note if one was filed.
+    fn fake_call(
+        vault: bool,
+        room_toml: &str,
+        prompt: PromptOptions,
+        estimate: Option<f64>,
+        reply: &str,
+    ) -> Result<(String, Option<String>)> {
+        // No workspace repository: the shared checkout needs none and the call stays simple.
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path().join(".roomia"))?;
+        fs::write(room.path().join("room.toml"), room_toml)?;
+        let workspace = room.workspace();
+        if vault {
+            Vault::init(room.path(), &workspace)?;
+        }
+        let config = Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(false),
+            estimate,
+            prompt,
+            ..Config::default()
+        };
+        let mut seen = String::new();
+        call("codex", &room, &config, "Do the task", |_, _, _, _, prompt| {
+            seen = prompt.to_owned();
+            turn(Some("sess-report"), Some(reply), Usage::default())
+        })?;
+        let notes = room.path().join("vault/sessions");
+        let note = fs::read_dir(&notes)
+            .ok()
+            .and_then(|mut months| months.next())
+            .and_then(|month| fs::read_dir(month.ok()?.path()).ok()?.next())
+            .map(|note| fs::read_to_string(note?.path()))
+            .transpose()?;
+        let tmp = temp.path().to_str().context("temp path")?;
+        Ok((seen.replace(tmp, "$TMP"), note))
+    }
+
+    /// Everything the prompt adds after the task and the notes line.
+    fn ending(prompt: &str) -> &str {
+        let notes = prompt.find(" for minutes. Put deliverables in ").unwrap();
+        let rest = &prompt[notes..];
+        &rest[rest.find("\n\n").map_or(rest.len(), |end| end + 2)..]
+    }
+
+    const FULL_REPORT: &str = "Done: changed `a.rs` to fix the parser.\nLeft: nothing\n";
+
+    #[test]
+    fn report_suffix_replaces_the_draft_line_and_footer() -> Result<()> {
+        let room_toml = "[calls]\nreport_after_minutes = 5\n";
+        let reply_lines = |lines| PromptOptions {
+            reply_lines: lines,
+            ..PromptOptions::default()
+        };
+
+        // Long form: an estimate at or past `report_after_minutes`. `{n}` is reply_lines + 3.
+        let (long, note) = fake_call(true, room_toml, reply_lines(5), Some(10.0), FULL_REPORT)?;
+        assert_eq!(
+            ending(&long),
+            "Your final reply is your report. Roomia files it as this job's note in the project log, and the leader reads it. If the task asks for an answer in a set format, give that answer first, then the report. Write plain sentences, at most 8 lines, and leave out a label with nothing under it. Name files, commands and concepts exactly as in the code; roomia links them.\n\
+             Done: what you changed or found, and why. Name each file.\n\
+             Went wrong: errors, dead ends, your own mistakes, and any verification step you could not run, with what blocked it.\n\
+             Learned: one line per fact the code does not show, as `name: fact`. If a vault note is wrong, `name: wrong: what is true`.\n\
+             Decisions: a choice you made and the alternative you rejected.\n\
+             Left: what is unfinished or should be checked; \"nothing\" if nothing.",
+            "{long}"
+        );
+        // A fake agent's report gives a `report: full` session note.
+        let note = note.context("session note")?;
+        assert_eq!(
+            crate::vault::note::Note::parse(&note).field("report"),
+            Some("full"),
+            "{note}"
+        );
+        // With reply_lines = 0 the sentence about at most {n} lines is dropped.
+        let (unbounded, _) = fake_call(true, room_toml, reply_lines(0), Some(10.0), "x")?;
+        assert!(
+            ending(&unbounded).starts_with(
+                "Your final reply is your report. Roomia files it as this job's note in the project log, and the leader reads it. If the task asks for an answer in a set format, give that answer first, then the report. Write plain sentences, and leave out a label"
+            ),
+            "{unbounded}"
+        );
+
+        // Short form: an estimate under `report_after_minutes`, or none.
+        for estimate in [Some(4.9), None] {
+            let (short, _) = fake_call(true, room_toml, reply_lines(5), estimate, "x")?;
+            assert_eq!(
+                ending(&short),
+                "Your final reply is your report, in two lines: `Done: ...` and `Left: ...` (\"nothing\" is fine). Add `Went wrong:` or `Learned: name: fact` only if there is one. If the task asks for an answer in a set format, give it first.",
+                "{short}"
+            );
+        }
+
+        // Neither form keeps the Draft line, the verification line or the footer.
+        for prompt in [&long, &unbounded] {
+            assert!(!prompt.contains("Draft: "), "{prompt}");
+            assert!(!prompt.contains("verification step requested"), "{prompt}");
+            assert!(!prompt.contains("Reply in at most"), "{prompt}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn report_off_keeps_the_draft_line_and_footer() -> Result<()> {
+        let old = |draft: &str| {
+            format!(
+                "If you cannot run a verification step requested in the task, name it in your reply and say what blocked it.\n\n\
+                 Reply in at most 5 lines; put details in files.{draft}"
+            )
+        };
+        let draft = |id: &str| {
+            format!(
+                "\n\nDraft: $TMP/.roomia/vault/.drafts/{id}/note.md (fill only if you learned something; empty is normal)"
+            )
+        };
+        let job_id = |note: &Option<String>| -> Result<String> {
+            let note = note.as_deref().context("session note")?;
+            Ok(crate::vault::note::Note::parse(note)
+                .field("job")
+                .context("job field")?
+                .to_owned())
+        };
+
+        // `report: false` (`call_agent` `report`, `roomia call --no-report`).
+        let off = PromptOptions {
+            report: false,
+            ..PromptOptions::default()
+        };
+        let (prompt, note) = fake_call(true, "", off, None, FULL_REPORT)?;
+        assert_eq!(ending(&prompt), old(&draft(&job_id(&note)?)), "{prompt}");
+        let note = note.unwrap();
+        assert_eq!(
+            crate::vault::note::Note::parse(&note).field("report"),
+            Some("off"),
+            "{note}"
+        );
+
+        // `[vault] report = false` in room.toml.
+        let (prompt, note) = fake_call(
+            true,
+            "[vault]\nreport = false\n",
+            PromptOptions::default(),
+            None,
+            FULL_REPORT,
+        )?;
+        assert_eq!(ending(&prompt), old(&draft(&job_id(&note)?)), "{prompt}");
+
+        // A room without a vault: nothing files the report, so the prompt is today's.
+        let (prompt, note) = fake_call(false, "", PromptOptions::default(), None, FULL_REPORT)?;
+        assert_eq!(ending(&prompt), old(""), "{prompt}");
+        assert!(note.is_none());
         Ok(())
     }
 

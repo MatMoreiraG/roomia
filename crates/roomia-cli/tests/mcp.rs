@@ -3538,6 +3538,74 @@ fn a_room_that_turns_worktrees_off_gets_no_estimate_and_shares_the_checkout() ->
 }
 
 #[test]
+fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
+    // The vault keeps its own Git repository; the fixture PATH has only the fake tools.
+    std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
+    fs::write(room.path().join("routing.toml"), "[codex]\nsandbox = 'off'\n")?;
+    let last_prompt = dir.path().join("last-prompt");
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+for prompt do :; done
+printf '%s' "$prompt" > '{}'
+echo '{{"type":"thread.started","thread_id":"fixture"}}'
+echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Done: nothing to change.\nLeft: nothing"}}}}'
+echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}'
+"#,
+            last_prompt.display()
+        ),
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[
+            request(1, "tools/list", json!({})),
+            tool(
+                2,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Answer","report":"no"}),
+            ),
+        ],
+        false,
+    )?;
+    let call = replies[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "call_agent")
+        .unwrap();
+    assert_eq!(call["inputSchema"]["properties"]["report"]["type"], "boolean");
+    assert_eq!(replies[1]["result"]["isError"], true);
+    assert!(content(&replies[1]).contains("report must be a boolean"));
+
+    let footer = "Reply in at most 5 lines; put details in files.";
+    let report = "Your final reply is your report, in two lines: `Done: ...` and `Left: ...`";
+    for (args, expect_report) in [
+        (json!({}), true),
+        (json!({"report": true}), true),
+        (json!({"report": false}), false),
+    ] {
+        let mut call = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Answer"});
+        call.as_object_mut()
+            .unwrap()
+            .extend(args.as_object().unwrap().clone());
+        let reply = transcript(&room, dir.path(), &[tool(1, "call_agent", call)], false)?;
+        assert_eq!(data(&reply[0])["text"], "Done: nothing to change.\nLeft: nothing");
+        let prompt = fs::read_to_string(&last_prompt)?;
+        assert_eq!(prompt.contains(report), expect_report, "{args}: {prompt}");
+        assert_eq!(prompt.contains(footer), !expect_report, "{args}: {prompt}");
+    }
+    Ok(())
+}
+
+#[test]
 fn turned_off_and_read_only_calls_stay_in_the_room_checkout() -> Result<()> {
     for enabled in [false, true] {
         let fixture = WorktreeFixture::new(enabled, "required")?;

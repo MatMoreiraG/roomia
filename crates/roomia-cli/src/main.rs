@@ -213,6 +213,10 @@ enum Action {
         /// Use a separate Git worktree for a writing call. Pass false to use the room checkout.
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         worktree: Option<bool>,
+        /// Do not ask for the report: the reply is for a program to parse. The prompt keeps the
+        /// reply footer and the job's session note is filed with `report: off`.
+        #[arg(long)]
+        no_report: bool,
         /// Stop the call after this long without CLI output.
         #[arg(long, value_name = "DURATION", value_parser = parse_cli_timeout)]
         timeout: Option<Duration>,
@@ -1527,6 +1531,7 @@ fn run(
             override_quota_prediction,
             read_only,
             worktree,
+            no_report,
             timeout,
             background,
             continuation,
@@ -1575,6 +1580,7 @@ fn run(
                     override_quota_prediction,
                     read_only,
                     worktree,
+                    no_report,
                     timeout,
                     background: background.then_some(true),
                     continuation,
