@@ -10,7 +10,7 @@ use chrono::{DateTime, FixedOffset, Local};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CODE_WRITER, NoteActor, Stamp, Vault, atomic_write, filing_fields,
+    CODE_WRITER, NewNote, NoteActor, Stamp, Vault, atomic_write, ensure_titled, filing_fields,
     note::{Frontmatter, Note, NoteType, Value},
     output, project_git, text,
 };
@@ -103,6 +103,35 @@ impl Vault {
         paths: Option<Vec<String>>,
         scope: Option<&str>,
     ) -> Result<Option<PathBuf>> {
+        self.new_note_with(
+            actor,
+            &NewNote {
+                kind,
+                summary,
+                paths,
+                scope,
+                title: None,
+                aliases: Vec::new(),
+            },
+        )
+    }
+
+    /// [`Vault::new_note`] with a title (the name of the thing a concept, command, setting,
+    /// screen or program note is about) and aliases.
+    pub fn new_note_with(
+        &self,
+        actor: NoteActor<'_>,
+        new: &NewNote<'_>,
+    ) -> Result<Option<PathBuf>> {
+        let NewNote {
+            kind,
+            summary,
+            ref paths,
+            scope,
+            title,
+            ref aliases,
+        } = *new;
+        let paths = paths.clone();
         if !self.exists() {
             return Ok(None);
         }
@@ -133,11 +162,23 @@ impl Vault {
         } else if job.is_some() {
             front.set("paths", Value::Text("auto".into()));
         }
+        if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+            front.set("title", Value::Text(title.into()));
+        }
+        let aliases: Vec<String> = aliases
+            .iter()
+            .map(|alias| alias.trim().to_owned())
+            .filter(|alias| !alias.is_empty())
+            .collect();
+        if !aliases.is_empty() {
+            front.set("aliases", Value::List(aliases));
+        }
         let mut note = Note {
             frontmatter: Some(front),
             body: String::new(),
         };
-        filing_fields(&note)?;
+        let (filed, filed_summary) = filing_fields(&note)?;
+        ensure_titled(&note, filed, filed_summary)?;
         if let Some(id) = job {
             let draft = self.draft(id)?;
             let previous =

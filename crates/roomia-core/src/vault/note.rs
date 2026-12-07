@@ -7,6 +7,8 @@
 
 use std::{fmt::Write as _, ops::Range};
 
+use super::schema::Kind;
+
 /// The longest summary a note may carry, in characters.
 pub const SUMMARY_CHARS: usize = 120;
 /// The most `keys` a note may carry.
@@ -129,7 +131,12 @@ impl Frontmatter {
     }
 }
 
-/// The note types an agent or the leader can file, and where each one goes.
+/// The type names an agent or the leader can file a note under, and where each one goes.
+///
+/// The first five are the old types: they keep their old folders and summary slugs until
+/// `roomia vault migrate` moves them, but read as the new kinds ([`NoteType::kind`]). The others
+/// are the hand-filed new kinds; they go to their kind's folder under a name from
+/// [`super::schema::title_for`]. `tool` parses as [`NoteType::Command`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteType {
     How,
@@ -137,18 +144,34 @@ pub enum NoteType {
     Decision,
     Rule,
     Issue,
+    Problem,
+    Concept,
+    Command,
+    Setting,
+    Screen,
+    Program,
 }
 
 impl NoteType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 11] = [
         Self::How,
         Self::Trap,
         Self::Decision,
         Self::Rule,
         Self::Issue,
+        Self::Problem,
+        Self::Concept,
+        Self::Command,
+        Self::Setting,
+        Self::Screen,
+        Self::Program,
     ];
 
+    /// A type name; `tool` is the old name of `command`.
     pub fn parse(name: &str) -> Option<Self> {
+        if name == "tool" {
+            return Some(Self::Command);
+        }
         Self::ALL.into_iter().find(|kind| kind.name() == name)
     }
 
@@ -159,7 +182,30 @@ impl NoteType {
             Self::Decision => "decision",
             Self::Rule => "rule",
             Self::Issue => "issue",
+            other => other.kind().name(),
         }
+    }
+
+    /// The kind a note of this type is, old names mapped as [`super::schema::legacy`] says.
+    pub fn kind(self) -> Kind {
+        match self {
+            Self::How => Kind::Concept,
+            Self::Trap | Self::Issue | Self::Problem => Kind::Problem,
+            Self::Decision | Self::Rule => Kind::Decision,
+            Self::Concept => Kind::Concept,
+            Self::Command => Kind::Command,
+            Self::Setting => Kind::Setting,
+            Self::Screen => Kind::Screen,
+            Self::Program => Kind::Program,
+        }
+    }
+
+    /// An old type, filed in its old folder under a slug of its summary.
+    pub fn is_legacy(self) -> bool {
+        matches!(
+            self,
+            Self::How | Self::Trap | Self::Decision | Self::Rule | Self::Issue
+        )
     }
 
     /// The vault folder a note of this type is filed in.
@@ -168,15 +214,18 @@ impl NoteType {
             Self::How | Self::Trap => "knowledge",
             Self::Decision | Self::Rule => "decisions",
             Self::Issue => "open",
+            other => other.kind().folder(),
         }
     }
 
-    /// The status a new note gets when it does not set one: decisions wait for the leader.
+    /// The status a new note gets when it does not set one: decisions wait for the leader and
+    /// wiki notes start as stubs.
     pub fn initial_status(self) -> &'static str {
         match self {
             Self::How | Self::Trap => "active",
             Self::Decision | Self::Rule => "proposed",
             Self::Issue => "open",
+            other => other.kind().initial_status().unwrap_or("active"),
         }
     }
 }
@@ -224,6 +273,16 @@ impl Note {
 
     pub fn note_type(&self) -> Option<&str> {
         self.field("type")
+    }
+
+    /// The note's kind; old types read as the new kinds (an old `trap` is a problem).
+    pub fn kind(&self) -> Option<Kind> {
+        Kind::parse(self.note_type()?)
+    }
+
+    /// Other names of the note, which the linker matches as well as its title.
+    pub fn aliases(&self) -> Vec<&str> {
+        self.list("aliases")
     }
 
     pub fn summary(&self) -> Option<&str> {
