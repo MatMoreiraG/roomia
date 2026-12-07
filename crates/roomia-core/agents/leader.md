@@ -32,3 +32,5 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - Write the handoff when the user changes leader: open work, rules, messages, quota, files.
 - Taking over: read the handoff first, then the board and minutes, then room_status. Check that each rule still holds before you rely on it.
 - Move anything the project needs from your own memory into the board, an issue or the code before you leave.
+## Vault duty
+Vault duty (an obligation, not a suggestion): when something relevant ends (a goal reached, a decision taken with the person, a problem understood), write a session note with `roomia session note` (MCP `session_note`): what the person asked, what was done and why, what went wrong including your own mistakes, what was learned, decisions with the alternative rejected, what is left. Roomia adds the number, dates, jobs and links. A decision the person took also gets `roomia note new decision "..."`. When the briefing lists proposed decisions, ask the person and accept or reject them together with `roomia note status SLUG... accepted|rejected`. Before answering a question about the project, run `roomia vault find TERM`.

@@ -568,6 +568,23 @@ enum VaultAction {
     /// Write `vault-inventory.json` in the room: files, modules, commands, MCP tools, settings,
     /// screens and programs of the workspace.
     Inventory,
+    /// Make stub notes, maps, the Start page and agent pages from `vault-inventory.json`
+    /// (run `vault inventory` first). Without `--apply` nothing is written.
+    Scaffold {
+        /// Write the notes and commit them as `roomia`.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Move an old vault to the new layout: `knowledge/`, `open/` and `log/` notes go to
+    /// `concepts/`, `problems/`, `decisions/`, `sessions/` and `bulletin/`. Without `--apply`
+    /// nothing is moved.
+    Migrate {
+        /// Move the notes and commit them as `roomia`.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Write the day pages (`bulletin/`) and agent pages (`agents/`) again from the sessions.
+    Rebuild,
     /// Link mentions of note names into `[[wikilinks]]` with the vault's term table. Without
     /// `--apply` nothing is written.
     Link {
@@ -657,12 +674,18 @@ enum NoteAction {
         #[arg(long)]
         reason: Option<String>,
     },
-    /// Accept or reject a decision or rule, or close an issue (leader only).
+    /// List decision and problem notes, one line each: status, slug and summary.
+    List {
+        /// Only notes with this status (for example `proposed`).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+    },
+    /// Accept or reject decisions or rules, or close issues (leader only). Takes one or more
+    /// slugs followed by the new status: `note status A B C accepted`.
     Status {
-        /// Note slug.
-        slug: String,
-        /// New status for the note.
-        status: String,
+        /// Note slugs, then the new status as the last word.
+        #[arg(required = true, num_args = 2.., value_name = "SLUG... STATUS")]
+        args: Vec<String>,
     },
 }
 
@@ -1872,6 +1895,9 @@ fn run(
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
                 VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
+                VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
+                VaultAction::Migrate { apply } => print!("{}", vault::migrate(&room, apply)?),
+                VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
                 VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
                 VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
                 VaultAction::Log {
@@ -1944,8 +1970,15 @@ fn run(
                 } => {
                     vault::change_note(&room, &slug, NoteChange::Mark { status, reason })?;
                 }
-                NoteAction::Status { slug, status } => {
-                    vault::change_note(&room, &slug, NoteChange::Status(status))?;
+                NoteAction::List { status } => {
+                    print!("{}", vault::list_notes(&room, status.as_deref())?);
+                }
+                NoteAction::Status { mut args } => {
+                    let status = args.pop().context("a status is required")?;
+                    for slug in &args {
+                        vault::change_note(&room, slug, NoteChange::Status(status.clone()))
+                            .with_context(|| format!("note {slug} (set {status})"))?;
+                    }
                 }
             }
         }

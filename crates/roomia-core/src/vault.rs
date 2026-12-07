@@ -42,6 +42,7 @@ mod write;
 pub use install::install_block;
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
 pub use link::LinkRun;
+pub use scaffold::{MigrateReport, RebuildReport};
 pub use session::{LeaderJob, LeaderNote, LeaderSections, NO_SUMMARY};
 pub use write::{NoteActor, NoteChange};
 

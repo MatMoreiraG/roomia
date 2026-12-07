@@ -15,10 +15,10 @@ const END: &str = "<!-- roomia:end -->";
 /// The block written into each instruction file. `{vault_path}` is replaced by the vault's
 /// absolute path.
 const BLOCK: &str = r#"<!-- roomia:begin -->
-## Room memory
-Shared notes for every agent in this room: `{vault_path}` (markdown, `[[links]]`), like a MEMORY.md. Your task prompt lists the notes that match your files; open one only if it matters. Before editing elsewhere, run `roomia vault notes PATH`.
-Learned something the code does not show (a trap, a reason, a failed attempt)? Write it in the draft named in your prompt: 1-5 lines, guesses marked, files linked not pasted. An empty draft is normal. No draft in your prompt: `roomia note new TYPE "summary"`.
-Never edit another agent's note. Comment with `roomia note comment SLUG "text"`; if a note flagged `maybe outdated` still holds, `roomia note ok SLUG`. No secrets or personal data.
+## Room memory (vault)
+`{vault_path}` is this project's wiki and log, shared by every agent: one note per file, command, setting, concept, decision and problem, and one note per job. Treat it as your memory of the project.
+Before you change something or answer a question about it, look it up: `roomia vault find TERM` (a few lines per hit), `cat {vault_path}/files/NAME.md`, or `grep -ril TERM {vault_path}`. Notes marked [unverified] or out of date can be wrong; the code wins.
+Do not edit vault files. Roomia files your final reply as the job's note. No secrets or personal data.
 <!-- roomia:end -->
 "#;
 
@@ -144,7 +144,7 @@ mod tests {
             let text = read(&dir, name);
             assert!(text.contains(BEGIN));
             assert!(text.contains(END));
-            assert!(text.contains("## Room memory"));
+            assert!(text.contains("## Room memory (vault)"));
             assert!(text.contains(&vault.display().to_string()));
         }
         Ok(())
@@ -173,7 +173,7 @@ mod tests {
         assert!(text.starts_with("Before\n"));
         assert!(text.ends_with("After\n"));
         assert!(!text.contains("old words"));
-        assert!(text.contains("## Room memory"));
+        assert!(text.contains("## Room memory (vault)"));
         assert_eq!(text.matches(BEGIN).count(), 1);
         Ok(())
     }

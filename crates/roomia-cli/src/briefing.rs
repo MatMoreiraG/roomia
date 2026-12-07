@@ -211,6 +211,15 @@ pub fn brief(room: &Room, client: Option<&str>) -> Result<(Posture, String)> {
     let setup = setup(room, client, &rules, false)?;
     let now = Utc::now();
     let posture = posture::assess(&setup, &rules, now);
-    let text = posture::briefing(&setup, &posture, &rules, now);
+    let mut text = posture::briefing(&setup, &posture, &rules, now);
+    let vault = roomia_core::vault::Vault::at(room.path(), &room.workspace());
+    if let Ok(proposed) = vault.proposed_decisions_count()
+        && proposed > 0
+    {
+        text.push_str(&format!(
+            "\nVault: {proposed} proposed decision{} waiting; ask the person, then `roomia note status SLUG... accepted|rejected` (list: `roomia note list --status proposed`).",
+            if proposed == 1 { "" } else { "s" }
+        ));
+    }
     Ok((posture, text))
 }
