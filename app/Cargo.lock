@@ -4234,9 +4234,11 @@ dependencies = [
  "chrono",
  "gix-glob",
  "nix 0.30.1",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "toml 1.2.3+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
 ]

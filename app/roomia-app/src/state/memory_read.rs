@@ -9,22 +9,41 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     room::Room,
-    vault::{NoteActor, Vault},
+    vault::{NoteActor, Vault, note::Note, stale::Staleness},
 };
 
-use super::memory::{MemoryNote, Snapshot};
+use super::memory::{MemoryNote, Snapshot, is_log_path};
+
+/// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
+const ROOT_MAPS: [&str; 2] = ["Start.md", "Guide.md"];
 
 static NEW_NOTE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
-    let notes = vault
+    let mut notes: Vec<MemoryNote> = vault
         .all_notes(include_logs)
         .map_err(|error| format!("{error:#}"))?
         .into_iter()
         .map(MemoryNote::from)
+        .filter(|note| include_logs || !is_log_path(&note.path))
         .collect();
+    if vault.exists() {
+        for name in ROOT_MAPS {
+            if notes.iter().any(|note| note.path == name) {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(vault.root().join(name)) {
+                notes.push(MemoryNote {
+                    path: name.to_owned(),
+                    note: Note::parse(&text),
+                    state: Staleness::Unknown,
+                });
+            }
+        }
+        notes.sort_by(|a, b| a.path.cmp(&b.path));
+    }
     Ok(Snapshot {
         vault_root: vault.root().to_owned(),
         notes,
@@ -232,5 +251,57 @@ mod tests {
             Ok(false)
         );
         assert!(root.join("knowledge/empty.md").exists());
+    }
+
+    #[test]
+    fn reads_start_map_and_controls_sessions_and_bulletin_with_include_logs() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_project, room_path) = test_room(temp.path());
+        let room = Room::open(&room_path).unwrap();
+        let vault = Vault::init(&room_path, &room.workspace()).unwrap();
+        fs::create_dir_all(vault.root().join("sessions/2026-12")).unwrap();
+        fs::write(
+            vault
+                .root()
+                .join("sessions/2026-12/Job ab12c (2026-12-06).md"),
+            "---\ntype: session\njob: ab12c\naccount: claude2\noutcome: merged\nsummary: Did it\n---\nBody\n",
+        )
+        .unwrap();
+        fs::create_dir_all(vault.root().join("bulletin")).unwrap();
+        fs::write(
+            vault.root().join("bulletin/2026-12-06.md"),
+            "---\ntype: day\nsummary: Day log\n---\n",
+        )
+        .unwrap();
+
+        let without_logs = read(&room_path, false).unwrap();
+        assert!(without_logs.notes.iter().any(|note| note.path == "Start.md"));
+        assert!(
+            !without_logs
+                .notes
+                .iter()
+                .any(|note| note.path.starts_with("sessions/"))
+        );
+        assert!(
+            !without_logs
+                .notes
+                .iter()
+                .any(|note| note.path.starts_with("bulletin/"))
+        );
+
+        let with_logs = read(&room_path, true).unwrap();
+        assert!(with_logs.notes.iter().any(|note| note.path == "Start.md"));
+        assert!(
+            with_logs
+                .notes
+                .iter()
+                .any(|note| note.path == "sessions/2026-12/Job ab12c (2026-12-06).md")
+        );
+        assert!(
+            with_logs
+                .notes
+                .iter()
+                .any(|note| note.path == "bulletin/2026-12-06.md")
+        );
     }
 }

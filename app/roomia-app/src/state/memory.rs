@@ -2,18 +2,46 @@
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
     time::Instant,
 };
 
-use roomia_core::vault::{Listed, note::Note, stale::Staleness};
+use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness};
 
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use crate::theme::Color;
 
-pub const FOLDERS: [&str; 5] = ["knowledge", "decisions", "open", "log", "user"];
+/// Vault folders in display order, covering both the new layout and legacy folders.
+pub const FOLDERS: [&str; 16] = [
+    "modules",
+    "files",
+    "commands",
+    "settings",
+    "screens",
+    "programs",
+    "agents",
+    "concepts",
+    "decisions",
+    "problems",
+    "sessions",
+    "bulletin",
+    "knowledge",
+    "open",
+    "log",
+    "user",
+];
+
+/// Entry map opened by default when present in the vault.
+pub const START_NOTE: &str = "Start.md";
+/// Maximum job sessions pinned under "Recent sessions" in the sidebar.
+pub const RECENT_JOBS: usize = 10;
+
+/// Whether `path` belongs to the chronological log/session/bulletin folders.
+pub fn is_log_path(path: &str) -> bool {
+    path.starts_with("log/") || path.starts_with("sessions/") || path.starts_with("bulletin/")
+}
 
 /// The layout seed: the same vault always opens to the same picture.
 const GRAPH_SEED: u64 = 0x5eed_9a7f;
@@ -293,6 +321,96 @@ fn folder_group(path: &str) -> usize {
         .unwrap_or(FOLDERS.len())
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryView {
+    #[default]
+    Notes,
+    Bulletin,
+    Graph,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavTarget {
+    Note(String),
+    Bulletin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeTone {
+    Good,
+    Warn,
+    Bad,
+    Neutral,
+}
+
+/// Colour category for a job or session outcome.
+pub fn outcome_tone(outcome: &str) -> OutcomeTone {
+    let lower = outcome.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "leader" {
+        return OutcomeTone::Neutral;
+    }
+    if matches!(lower.as_str(), "merged" | "done" | "ok" | "passed") {
+        OutcomeTone::Good
+    } else if matches!(lower.as_str(), "failed" | "error" | "killed")
+        || lower.starts_with("failed")
+    {
+        OutcomeTone::Bad
+    } else if matches!(
+        lower.as_str(),
+        "blocked" | "timeout" | "quota" | "quota stop" | "cancelled" | "canceled" | "stopped"
+    ) || lower.starts_with("blocked")
+        || lower.contains("quota")
+        || lower.contains("timeout")
+    {
+        OutcomeTone::Warn
+    } else {
+        OutcomeTone::Neutral
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BulletinFilter {
+    pub agent: Option<String>,
+    pub outcome: Option<String>,
+    pub about: String,
+}
+
+impl BulletinFilter {
+    pub fn is_active(&self) -> bool {
+        self.agent.is_some() || self.outcome.is_some() || !self.about.trim().is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.agent = None;
+        self.outcome = None;
+        self.about.clear();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulletinEntry {
+    pub index: usize,
+    pub path: String,
+    pub date: String,
+    pub sort_key: String,
+    pub agent: String,
+    pub outcome: String,
+    pub summary: String,
+    pub is_leader: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentSessions {
+    pub leader: Option<BulletinEntry>,
+    pub jobs: Vec<BulletinEntry>,
+}
+
+impl RecentSessions {
+    pub fn is_empty(&self) -> bool {
+        self.leader.is_none() && self.jobs.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Editor {
     pub path: String,
@@ -300,18 +418,48 @@ pub struct Editor {
     pub is_new: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MemoryTab {
     room: Option<PathBuf>,
     snapshot: Option<Result<Snapshot, String>>,
     selected: Option<String>,
     pub search: String,
-    pub show_graph: bool,
+    pub view: MemoryView,
+    /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
     pub show_logs: bool,
+    /// Graph-only toggle to include or hide log/session/bulletin nodes.
+    pub graph_show_logs: bool,
+    pub bulletin_filter: BulletinFilter,
+    /// Whether the Bulletin "about" filter input owns the shared search focus handle.
+    pub about_focused: bool,
+    history: Vec<NavTarget>,
+    graph_indices: Vec<usize>,
     pub editor: Option<Editor>,
     pub saving: bool,
     pub error: Option<String>,
     pub graph: GraphState,
+}
+
+impl Default for MemoryTab {
+    fn default() -> Self {
+        Self {
+            room: None,
+            snapshot: None,
+            selected: None,
+            search: String::new(),
+            view: MemoryView::Notes,
+            show_logs: true,
+            graph_show_logs: true,
+            bulletin_filter: BulletinFilter::default(),
+            about_focused: false,
+            history: Vec::new(),
+            graph_indices: Vec::new(),
+            editor: None,
+            saving: false,
+            error: None,
+            graph: GraphState::default(),
+        }
+    }
 }
 
 impl MemoryTab {
@@ -323,8 +471,13 @@ impl MemoryTab {
         self.snapshot = None;
         self.selected = None;
         self.search.clear();
-        self.show_graph = false;
-        self.show_logs = false;
+        self.view = MemoryView::Notes;
+        self.show_logs = true;
+        self.graph_show_logs = true;
+        self.bulletin_filter.clear();
+        self.about_focused = false;
+        self.history.clear();
+        self.graph_indices.clear();
         self.editor = None;
         self.saving = false;
         self.error = None;
@@ -342,11 +495,52 @@ impl MemoryTab {
         if self.selected.as_ref().is_none_or(|path| {
             !notes.is_some_and(|notes| notes.iter().any(|note| &note.path == path))
         }) {
-            self.selected = notes.and_then(|notes| notes.first().map(|note| note.path.clone()));
+            self.selected = notes.and_then(|notes| default_selection(notes));
         }
-        self.graph.set_notes(notes.map_or(&[], Vec::as_slice));
         self.snapshot = Some(snapshot);
+        self.sync_graph();
         true
+    }
+
+    pub fn set_view(&mut self, view: MemoryView) {
+        self.view = view;
+        if view != MemoryView::Graph {
+            self.graph.hide();
+        }
+        if view != MemoryView::Bulletin {
+            self.about_focused = false;
+        }
+    }
+
+    pub fn toggle_graph_logs(&mut self) {
+        self.graph_show_logs = !self.graph_show_logs;
+        self.sync_graph();
+    }
+
+    fn sync_graph(&mut self) {
+        let show_logs = self.graph_show_logs;
+        let (indices, filtered): (Vec<usize>, Vec<MemoryNote>) = self
+            .notes()
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| show_logs || !is_log_path(&note.path))
+            .map(|(index, note)| (index, note.clone()))
+            .unzip();
+        self.graph_indices = indices;
+        self.graph.set_notes(&filtered);
+    }
+
+    pub fn graph_notes(&self) -> Vec<MemoryNote> {
+        let notes = self.notes();
+        self.graph_indices
+            .iter()
+            .filter_map(|&index| notes.get(index).cloned())
+            .collect()
+    }
+
+    pub fn graph_note(&self, node: usize) -> Option<&MemoryNote> {
+        let index = *self.graph_indices.get(node)?;
+        self.notes().get(index)
     }
 
     pub fn snapshot(&self) -> Option<&Result<Snapshot, String>> {
@@ -370,7 +564,62 @@ impl MemoryTab {
             self.selected = Some(path.to_owned());
             self.editor = None;
             self.error = None;
+            if self.view != MemoryView::Notes {
+                self.set_view(MemoryView::Notes);
+            }
         }
+    }
+
+    /// Opens `path` in place, recording the previous note or Bulletin view for [`Self::go_back`].
+    pub fn open_link(&mut self, path: &str) -> bool {
+        if !self.notes().iter().any(|note| note.path == path) {
+            return false;
+        }
+        let previous = match self.view {
+            MemoryView::Bulletin => Some(NavTarget::Bulletin),
+            MemoryView::Notes | MemoryView::Graph => self
+                .selected
+                .as_deref()
+                .filter(|current| *current != path)
+                .map(|current| NavTarget::Note(current.to_owned())),
+        };
+        if let Some(target) = previous
+            && self.history.last() != Some(&target)
+        {
+            self.history.push(target);
+        }
+        self.selected = Some(path.to_owned());
+        self.editor = None;
+        self.error = None;
+        self.set_view(MemoryView::Notes);
+        true
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub fn go_back(&mut self) -> bool {
+        while let Some(target) = self.history.pop() {
+            match target {
+                NavTarget::Bulletin => {
+                    self.editor = None;
+                    self.error = None;
+                    self.set_view(MemoryView::Bulletin);
+                    return true;
+                }
+                NavTarget::Note(path) => {
+                    if self.notes().iter().any(|note| note.path == path) {
+                        self.selected = Some(path);
+                        self.editor = None;
+                        self.error = None;
+                        self.set_view(MemoryView::Notes);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     pub fn selected_path(&self) -> Option<&str> {
@@ -381,8 +630,49 @@ impl MemoryTab {
         search(self.notes(), &self.search)
     }
 
+    pub fn root_notes(&self) -> Vec<usize> {
+        self.notes()
+            .iter()
+            .enumerate()
+            .filter(|(_, note)| !note.path.contains('/'))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     pub fn tree(&self) -> Vec<Folder> {
         build_tree(self.notes())
+    }
+
+    pub fn recent_sessions(&self) -> RecentSessions {
+        recent_sessions(self.notes())
+    }
+
+    pub fn all_bulletin_entries(&self) -> Vec<BulletinEntry> {
+        bulletin_entries(self.notes(), &BulletinFilter::default())
+    }
+
+    pub fn bulletin_entries(&self) -> Vec<BulletinEntry> {
+        bulletin_entries(self.notes(), &self.bulletin_filter)
+    }
+
+    pub fn bulletin_agents(&self) -> Vec<String> {
+        let mut agents: BTreeSet<String> = BTreeSet::new();
+        for entry in self.all_bulletin_entries() {
+            if !entry.agent.is_empty() {
+                agents.insert(entry.agent);
+            }
+        }
+        agents.into_iter().collect()
+    }
+
+    pub fn bulletin_outcomes(&self) -> Vec<String> {
+        let mut outcomes: BTreeSet<String> = BTreeSet::new();
+        for entry in self.all_bulletin_entries() {
+            if !entry.outcome.is_empty() {
+                outcomes.insert(entry.outcome);
+            }
+        }
+        outcomes.into_iter().collect()
     }
 
     pub fn backlinks(&self) -> Vec<usize> {
@@ -407,6 +697,7 @@ impl MemoryTab {
     pub fn begin_edit(&mut self, path: String, text: String, is_new: bool) {
         self.editor = Some(Editor { path, text, is_new });
         self.error = None;
+        self.set_view(MemoryView::Notes);
     }
 
     pub fn open_new_note(&mut self, path: String) {
@@ -417,6 +708,7 @@ impl MemoryTab {
             is_new: true,
         });
         self.error = None;
+        self.set_view(MemoryView::Notes);
     }
 
     pub fn finish_save(&mut self, result: Result<(), String>) {
@@ -444,6 +736,271 @@ impl MemoryTab {
     }
 }
 
+/// Opens on `Start.md` when present, falling back to the first note.
+pub fn default_selection(notes: &[MemoryNote]) -> Option<String> {
+    notes
+        .iter()
+        .find(|note| note.path == START_NOTE)
+        .or_else(|| notes.first())
+        .map(|note| note.path.clone())
+}
+
+pub fn is_proposed(note: &MemoryNote) -> bool {
+    note.note.status() == Some("proposed")
+}
+
+/// Collective note prose whose `verified_by` field is empty (stubs and removed notes excluded).
+pub fn is_unverified(note: &MemoryNote) -> bool {
+    let Some(front) = &note.note.frontmatter else {
+        return false;
+    };
+    let collective = note
+        .note
+        .kind()
+        .is_some_and(|kind| kind.ownership() == Ownership::Collective);
+    if !collective && front.get("verified_by").is_none() {
+        return false;
+    }
+    if matches!(note.note.status(), Some("stub" | "removed")) {
+        return false;
+    }
+    note.note.list("verified_by").is_empty()
+}
+
+pub fn is_session_note(note: &MemoryNote) -> bool {
+    note.note.note_type() == Some("session")
+        || note.path.starts_with("sessions/")
+        || note.path.starts_with("log/jobs/")
+}
+
+pub fn is_leader_session(note: &MemoryNote) -> bool {
+    if !is_session_note(note) || note.note.field("job").is_some() {
+        return false;
+    }
+    note.note.field("leader").is_some()
+        || note.note.field("number").is_some()
+        || Path::new(&note.path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.starts_with("Session "))
+}
+
+fn date_from_path(path: &str) -> Option<&str> {
+    let open = path.rfind('(')?;
+    let rest = &path[open + 1..];
+    let close = rest.find(')')?;
+    let candidate = &rest[..close];
+    is_iso_date(candidate).then_some(candidate)
+}
+
+fn is_iso_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn session_date(note: &MemoryNote) -> String {
+    if let Some(started) = note.note.field("started").and_then(|text| text.get(..10))
+        && is_iso_date(started)
+    {
+        return started.to_owned();
+    }
+    if let Some(created) = note.note.created().and_then(|text| text.get(..10))
+        && is_iso_date(created)
+    {
+        return created.to_owned();
+    }
+    date_from_path(&note.path).unwrap_or_default().to_owned()
+}
+
+fn session_sort_key(note: &MemoryNote, date: &str) -> String {
+    let timestamp = note
+        .note
+        .field("started")
+        .map(|started| {
+            chrono::DateTime::parse_from_rfc3339(started)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Utc)
+                        .format("%Y-%m-%dT%H:%M:%S%.9fZ")
+                        .to_string()
+                })
+                .unwrap_or_else(|_| started.to_owned())
+        })
+        .unwrap_or_else(|| date.to_owned());
+    let number = note
+        .note
+        .field("number")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(|n| format!("{n:010}"))
+        .unwrap_or_default();
+    format!("{timestamp}|{number}|{}", note.path)
+}
+
+fn session_summary(note: &MemoryNote) -> String {
+    note.note
+        .summary()
+        .map(str::to_owned)
+        .or_else(|| {
+            note.note
+                .body
+                .lines()
+                .map(|line| line.trim().trim_start_matches('#').trim())
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            Path::new(&note.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&note.path)
+                .to_owned()
+        })
+}
+
+fn bulletin_entry(index: usize, note: &MemoryNote) -> BulletinEntry {
+    let is_leader = is_leader_session(note);
+    let date = session_date(note);
+    let sort_key = session_sort_key(note, &date);
+    let agent = if is_leader {
+        note.note
+            .field("leader")
+            .or_else(|| note.note.field("account"))
+            .or_else(|| note.note.writer())
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        note.note
+            .field("account")
+            .or_else(|| note.note.field("agent"))
+            .or_else(|| note.note.list("authors").into_iter().next())
+            .or_else(|| note.note.writer())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let outcome = if is_leader {
+        note.note.field("outcome").unwrap_or("leader").to_owned()
+    } else {
+        note.note
+            .field("outcome")
+            .or_else(|| note.note.status())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    BulletinEntry {
+        index,
+        path: note.path.clone(),
+        date,
+        sort_key,
+        agent,
+        outcome,
+        summary: session_summary(note),
+        is_leader,
+    }
+}
+
+/// Newest leader session and up to [`RECENT_JOBS`] newest job sessions.
+pub fn recent_sessions(notes: &[MemoryNote]) -> RecentSessions {
+    let mut leader: Option<BulletinEntry> = None;
+    let mut jobs: Vec<BulletinEntry> = Vec::new();
+    for (index, note) in notes.iter().enumerate() {
+        if !is_session_note(note) {
+            continue;
+        }
+        let entry = bulletin_entry(index, note);
+        if entry.is_leader {
+            if leader
+                .as_ref()
+                .is_none_or(|current| entry.sort_key > current.sort_key)
+            {
+                leader = Some(entry);
+            }
+        } else {
+            jobs.push(entry);
+        }
+    }
+    jobs.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
+    jobs.truncate(RECENT_JOBS);
+    RecentSessions { leader, jobs }
+}
+
+/// Session entries in newest-first order, filtered by `filter`.
+pub fn bulletin_entries(notes: &[MemoryNote], filter: &BulletinFilter) -> Vec<BulletinEntry> {
+    let agent_filter = filter
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let outcome_filter = filter
+        .outcome
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
+    let about_raw = filter.about.trim();
+    let about_lower = about_raw.to_ascii_lowercase();
+    let about_target = (!about_raw.is_empty()).then(|| resolve_link(notes, about_raw)).flatten();
+
+    let mut entries: Vec<BulletinEntry> = notes
+        .iter()
+        .enumerate()
+        .filter(|(_, note)| is_session_note(note))
+        .map(|(index, note)| (note, bulletin_entry(index, note)))
+        .filter(|(note, entry)| {
+            if let Some(wanted) = &agent_filter {
+                let matches_agent = entry.agent.eq_ignore_ascii_case(wanted)
+                    || note
+                        .note
+                        .field("agent")
+                        .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+                    || note
+                        .note
+                        .field("account")
+                        .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+                    || note
+                        .note
+                        .field("leader")
+                        .is_some_and(|value| value.eq_ignore_ascii_case(wanted));
+                if !matches_agent {
+                    return false;
+                }
+            }
+            if let Some(wanted) = &outcome_filter
+                && !entry.outcome.eq_ignore_ascii_case(wanted)
+            {
+                return false;
+            }
+            if !about_lower.is_empty() {
+                let text_match = entry.summary.to_ascii_lowercase().contains(&about_lower)
+                    || entry.path.to_ascii_lowercase().contains(&about_lower)
+                    || note.note.body.to_ascii_lowercase().contains(&about_lower)
+                    || note
+                        .note
+                        .paths()
+                        .iter()
+                        .any(|path| path.to_ascii_lowercase().contains(&about_lower));
+                let link_match = about_target.is_some_and(|target| {
+                    note.note
+                        .links()
+                        .iter()
+                        .any(|link| resolve_link(notes, link) == Some(target))
+                });
+                if !text_match && !link_match {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(_, entry)| entry)
+        .collect();
+    entries.sort_by(|a, b| b.sort_key.cmp(&a.sort_key));
+    entries
+}
+
 pub fn build_tree(notes: &[MemoryNote]) -> Vec<Folder> {
     let mut roots: Vec<Folder> = FOLDERS
         .iter()
@@ -454,14 +1011,25 @@ pub fn build_tree(notes: &[MemoryNote]) -> Vec<Folder> {
         })
         .collect();
     for (index, note) in notes.iter().enumerate() {
+        if !note.path.contains('/') {
+            continue;
+        }
         let mut parts = note.path.split('/').peekable();
         let Some(root_name) = parts.next() else {
             continue;
         };
-        let Some(root) = roots.iter_mut().find(|folder| folder.name == root_name) else {
-            continue;
-        };
-        let mut folder = root;
+        let root_position = roots
+            .iter()
+            .position(|folder| folder.name == root_name)
+            .unwrap_or_else(|| {
+                roots.push(Folder {
+                    name: root_name.to_owned(),
+                    folders: Vec::new(),
+                    notes: Vec::new(),
+                });
+                roots.len() - 1
+            });
+        let mut folder = &mut roots[root_position];
         while let Some(part) = parts.next() {
             if parts.peek().is_none() {
                 folder.notes.push(index);
@@ -482,6 +1050,7 @@ pub fn build_tree(notes: &[MemoryNote]) -> Vec<Folder> {
             }
         }
     }
+    roots.retain(|folder| !folder.notes.is_empty() || !folder.folders.is_empty());
     roots
 }
 
@@ -503,6 +1072,11 @@ pub fn search(notes: &[MemoryNote], query: &str) -> Vec<usize> {
         .collect()
 }
 
+fn md_stem(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.strip_suffix(".md").unwrap_or(name)
+}
+
 pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
     let target = target
         .split(['|', '#'])
@@ -518,17 +1092,22 @@ pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
     } else {
         format!("{target}.md")
     };
+    let stem = md_stem(target);
     notes
         .iter()
         .position(|note| note.path == target || note.path == with_extension)
         .or_else(|| {
-            let basename = Path::new(target).file_stem()?.to_str()?;
             notes.iter().position(|note| {
-                Path::new(&note.path)
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    == Some(basename)
+                note.note
+                    .aliases()
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(target))
             })
+        })
+        .or_else(|| {
+            notes
+                .iter()
+                .position(|note| md_stem(&note.path) == stem)
         })
         .or_else(|| {
             notes.iter().position(|note| {
@@ -586,14 +1165,13 @@ pub fn is_thick_border(note: &MemoryNote) -> bool {
 pub fn graph_edges(notes: &[MemoryNote]) -> Vec<(usize, usize)> {
     let mut by_path: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
     let mut by_stem: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
+    let mut by_alias: HashMap<String, usize> = HashMap::new();
     let mut by_summary: HashMap<String, usize> = HashMap::with_capacity(notes.len());
     for (index, note) in notes.iter().enumerate() {
         by_path.entry(note.path.as_str()).or_insert(index);
-        if let Some(stem) = Path::new(&note.path)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-        {
-            by_stem.entry(stem).or_insert(index);
+        by_stem.entry(md_stem(&note.path)).or_insert(index);
+        for alias in note.note.aliases() {
+            by_alias.entry(alias.to_ascii_lowercase()).or_insert(index);
         }
         if let Some(summary) = note.note.summary() {
             by_summary
@@ -621,12 +1199,11 @@ pub fn graph_edges(notes: &[MemoryNote]) -> Vec<(usize, usize)> {
             .flatten()
             .min()
             .copied();
+        let lower = target.to_ascii_lowercase();
         exact
-            .or_else(|| {
-                let stem = Path::new(target).file_stem()?.to_str()?;
-                by_stem.get(stem).copied()
-            })
-            .or_else(|| by_summary.get(&target.to_ascii_lowercase()).copied())
+            .or_else(|| by_alias.get(&lower).copied())
+            .or_else(|| by_stem.get(md_stem(target)).copied())
+            .or_else(|| by_summary.get(&lower).copied())
     };
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
@@ -658,6 +1235,8 @@ pub(crate) mod tests {
     #[test]
     fn builds_folder_tree_with_nested_log_notes() {
         let notes = vec![
+            note("Start.md", "body", ""),
+            note("sessions/2026-12/Job ab12c (2026-12-06).md", "body", ""),
             note("knowledge/how.md", "body", ""),
             note("log/jobs/2026-01/job.md", "body", ""),
             note("user/note.md", "body", ""),
@@ -667,11 +1246,13 @@ pub(crate) mod tests {
             tree.iter()
                 .map(|folder| folder.name.as_str())
                 .collect::<Vec<_>>(),
-            ["knowledge", "decisions", "open", "log", "user"]
+            ["sessions", "knowledge", "log", "user"]
         );
-        assert_eq!(tree[0].notes, [0]);
-        assert_eq!(tree[3].folders[0].name, "jobs");
-        assert_eq!(tree[4].notes, [2]);
+        assert_eq!(tree[0].folders[0].name, "2026-12");
+        assert_eq!(tree[0].folders[0].notes, [1]);
+        assert_eq!(tree[1].notes, [2]);
+        assert_eq!(tree[2].folders[0].name, "jobs");
+        assert_eq!(tree[3].notes, [4]);
     }
 
     #[test]
@@ -749,7 +1330,14 @@ pub(crate) mod tests {
         assert_eq!(graph.edges, [(0, 1), (0, 2), (1, 0)]);
         assert_eq!(graph.degree, [3, 2, 1]);
         assert_eq!(graph.neighbours, [vec![1, 2], vec![0], vec![0]]);
-        assert_eq!(graph.groups, [0, 1, FOLDERS.len()]);
+        assert_eq!(
+            graph.groups,
+            [
+                folder_group("knowledge/a.md"),
+                folder_group("decisions/b.md"),
+                FOLDERS.len()
+            ]
+        );
         assert_eq!(graph.recent, [false, true, false]);
         assert_eq!(graph.input.group_count, FOLDERS.len() + 1);
         graph.hover = Some(2);
@@ -837,5 +1425,257 @@ pub(crate) mod tests {
 
         tab.begin_edit("user/old.md".into(), "text".into(), false);
         assert_eq!(tab.close_editor(), None);
+    }
+
+    fn snapshot(notes: Vec<MemoryNote>) -> Snapshot {
+        Snapshot {
+            vault_root: PathBuf::from("/tmp/vault"),
+            notes,
+            obsidian_installed: false,
+        }
+    }
+
+    #[test]
+    fn defaults_to_showing_logs_and_opens_on_start_md() {
+        let mut tab = MemoryTab::default();
+        assert!(tab.show_logs);
+        assert!(tab.graph_show_logs);
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        assert!(tab.show_logs);
+        assert!(tab.graph_show_logs);
+
+        let notes = vec![
+            note("Start.md", "# Start", "type: map"),
+            note("agents/claude2.md", "Agent", "type: agent"),
+            note("files/a.rs.md", "File", "type: file"),
+        ];
+        assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        assert_eq!(tab.selected_path(), Some("Start.md"));
+
+        // When Start.md is absent, fall back to the first note.
+        let mut no_start = MemoryTab::default();
+        no_start.show_room(room);
+        let other = vec![
+            note("agents/claude2.md", "Agent", "type: agent"),
+            note("files/a.rs.md", "File", "type: file"),
+        ];
+        assert!(no_start.set_snapshot(room, Ok(snapshot(other))));
+        assert_eq!(no_start.selected_path(), Some("agents/claude2.md"));
+    }
+
+    #[test]
+    fn graph_log_toggle_filters_only_the_graph() {
+        let mut tab = MemoryTab::default();
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        let notes = vec![
+            note("Start.md", "Start", "type: map"),
+            note("files/vault.rs.md", "Vault", "type: file"),
+            note(
+                "sessions/2026-12/Job ab12c (2026-12-06).md",
+                "Done",
+                "type: session\njob: ab12c\naccount: claude2\noutcome: merged\nstarted: 2026-12-06T12:00:00Z",
+            ),
+            note("bulletin/2026-12-06.md", "Day", "type: day"),
+        ];
+        tab.set_snapshot(room, Ok(snapshot(notes)));
+        assert_eq!(tab.graph_notes().len(), 4);
+        assert_eq!(tab.bulletin_entries().len(), 1);
+
+        tab.toggle_graph_logs();
+        assert!(!tab.graph_show_logs);
+        assert!(tab.show_logs);
+        assert_eq!(tab.graph_notes().len(), 2);
+        assert_eq!(tab.bulletin_entries().len(), 1);
+        assert_eq!(tab.recent_sessions().jobs.len(), 1);
+    }
+
+    #[test]
+    fn recent_sessions_pins_latest_leader_and_ten_newest_jobs() {
+        let mut notes = vec![
+            note(
+                "sessions/2026-12/Session 13 (2026-12-05).md",
+                "Old leader",
+                "type: session\nnumber: 13\nleader: claude2\nstarted: 2026-12-05T10:00:00Z\nsummary: Older session",
+            ),
+            note(
+                "sessions/2026-12/Session 14 (2026-12-06).md",
+                "Current leader",
+                "type: session\nnumber: 14\nleader: claude2\nstarted: 2026-12-06T10:00:00Z\nsummary: Current session",
+            ),
+        ];
+        for i in 1..=12 {
+            notes.push(note(
+                &format!("sessions/2026-12/Job j{i:02} (2026-12-06).md"),
+                "body",
+                &format!(
+                    "type: session\njob: j{i:02}\naccount: codex\noutcome: merged\nstarted: 2026-12-06T{i:02}:00:00Z\nsummary: Job {i}"
+                ),
+            ));
+        }
+        let recent = recent_sessions(&notes);
+        assert_eq!(
+            recent.leader.as_ref().map(|entry| entry.summary.as_str()),
+            Some("Current session")
+        );
+        assert_eq!(recent.jobs.len(), 10);
+        assert_eq!(recent.jobs[0].summary, "Job 12");
+        assert_eq!(recent.jobs[9].summary, "Job 3");
+        assert_eq!(outcome_tone("merged"), OutcomeTone::Good);
+        assert_eq!(outcome_tone("failed"), OutcomeTone::Bad);
+        assert_eq!(outcome_tone("blocked"), OutcomeTone::Warn);
+        assert_eq!(outcome_tone("timeout"), OutcomeTone::Warn);
+    }
+
+    #[test]
+    fn bulletin_filters_by_agent_outcome_and_about_newest_first() {
+        let notes = vec![
+            note(
+                "files/merge_queue.rs.md",
+                "Queue logic",
+                "type: file\naliases: [crates/roomia-core/src/merge_queue.rs]",
+            ),
+            note(
+                "sessions/2026-12/Job a1 (2026-12-05).md",
+                "Fixed [[merge_queue.rs]] deadlock.",
+                "type: session\njob: a1\nagent: claude\naccount: claude2\noutcome: merged\nstarted: 2026-12-05T09:00:00Z\nsummary: Fixed deadlock",
+            ),
+            note(
+                "sessions/2026-12/Job b2 (2026-12-06).md",
+                "Tests failed on sandbox.",
+                "type: session\njob: b2\nagent: codex\naccount: codex1\noutcome: failed\nstarted: 2026-12-06T11:30:00Z\nsummary: Sandbox check failed",
+            ),
+            note(
+                "sessions/2026-12/Job c3 (2026-12-06).md",
+                "Blocked on merge_queue conflict.",
+                "type: session\njob: c3\nagent: claude\naccount: claude2\noutcome: blocked\nstarted: 2026-12-06T14:00:00Z\nsummary: Merge conflict",
+            ),
+        ];
+
+        let all = bulletin_entries(&notes, &BulletinFilter::default());
+        assert_eq!(
+            all.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(),
+            ["Merge conflict", "Sandbox check failed", "Fixed deadlock"]
+        );
+
+        let by_agent = bulletin_entries(
+            &notes,
+            &BulletinFilter {
+                agent: Some("claude2".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_agent.len(), 2);
+        assert_eq!(by_agent[0].summary, "Merge conflict");
+        assert_eq!(by_agent[1].summary, "Fixed deadlock");
+
+        let by_outcome = bulletin_entries(
+            &notes,
+            &BulletinFilter {
+                outcome: Some("failed".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_outcome.len(), 1);
+        assert_eq!(by_outcome[0].summary, "Sandbox check failed");
+
+        // "about" matches both text and wikilink targets resolved by alias.
+        let by_about = bulletin_entries(
+            &notes,
+            &BulletinFilter {
+                about: "crates/roomia-core/src/merge_queue.rs".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_about.len(), 1);
+        assert_eq!(by_about[0].summary, "Fixed deadlock");
+
+        let combined = bulletin_entries(
+            &notes,
+            &BulletinFilter {
+                agent: Some("claude2".into()),
+                outcome: Some("blocked".into()),
+                about: "merge_queue".into(),
+            },
+        );
+        assert_eq!(combined.len(), 1);
+        assert_eq!(combined[0].summary, "Merge conflict");
+    }
+
+    #[test]
+    fn in_place_links_and_back_navigation_return_through_notes_and_bulletin() {
+        let mut tab = MemoryTab::default();
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        let notes = vec![
+            note("Start.md", "[[files/a.rs.md]]", "type: map"),
+            note("files/a.rs.md", "A", "type: file"),
+            note(
+                "sessions/2026-12/Job j1 (2026-12-06).md",
+                "Touched [[files/a.rs.md]]",
+                "type: session\njob: j1\naccount: claude2\noutcome: merged",
+            ),
+        ];
+        tab.set_snapshot(room, Ok(snapshot(notes)));
+        tab.set_view(MemoryView::Bulletin);
+        tab.bulletin_filter.agent = Some("claude2".into());
+
+        assert!(tab.open_link("sessions/2026-12/Job j1 (2026-12-06).md"));
+        assert_eq!(tab.view, MemoryView::Notes);
+        assert_eq!(
+            tab.selected_path(),
+            Some("sessions/2026-12/Job j1 (2026-12-06).md")
+        );
+        assert!(tab.can_go_back());
+
+        assert!(tab.open_link("files/a.rs.md"));
+        assert_eq!(tab.selected_path(), Some("files/a.rs.md"));
+
+        assert!(tab.go_back());
+        assert_eq!(tab.view, MemoryView::Notes);
+        assert_eq!(
+            tab.selected_path(),
+            Some("sessions/2026-12/Job j1 (2026-12-06).md")
+        );
+
+        assert!(tab.go_back());
+        assert_eq!(tab.view, MemoryView::Bulletin);
+        assert_eq!(tab.bulletin_filter.agent.as_deref(), Some("claude2"));
+        assert!(!tab.can_go_back());
+    }
+
+    #[test]
+    fn identifies_unverified_and_proposed_badges() {
+        let unverified = note(
+            "files/vault.rs.md",
+            "body",
+            "type: file\nstatus: written\nverified_by: []",
+        );
+        let verified = note(
+            "files/vault.rs.md",
+            "body",
+            "type: file\nstatus: written\nverified_by: [claude2]",
+        );
+        let stub = note(
+            "files/stub.rs.md",
+            "body",
+            "type: file\nstatus: stub\nverified_by: []",
+        );
+        let proposed = note(
+            "decisions/use-report.md",
+            "body",
+            "type: decision\nstatus: proposed",
+        );
+        let user_note = note("user/scratch.md", "plain text", "");
+
+        assert!(is_unverified(&unverified));
+        assert!(!is_proposed(&unverified));
+        assert!(!is_unverified(&verified));
+        assert!(!is_unverified(&stub));
+        assert!(is_proposed(&proposed));
+        assert!(!is_unverified(&proposed));
+        assert!(!is_unverified(&user_note));
+        assert!(!is_proposed(&user_note));
     }
 }

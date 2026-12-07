@@ -25,8 +25,9 @@ use crate::{
     state::{
         graph_sim::Vec2,
         memory::{
-            self, Drag, Folder, GraphState, MemoryNote, Viewport, is_faded, is_thick_border,
-            resolve_link, writer_color,
+            self, BulletinEntry, Drag, Folder, GraphState, MemoryNote, MemoryView, OutcomeTone,
+            RecentSessions, Viewport, is_faded, is_proposed, is_thick_border, is_unverified,
+            outcome_tone, resolve_link, writer_color,
         },
     },
     theme::Color,
@@ -37,14 +38,15 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let graph = self.memory.show_graph;
+        let view = self.memory.view;
+        let graph = view == MemoryView::Graph;
         // The graph view advances the physics and camera, so it is built before the borrows
         // below.
         let graph_view = graph.then(|| self.memory_graph_view(cx));
         let search = &self.memory.search;
         let visible = self.memory.visible_indices();
         let tree = self.memory.tree();
-        let show_logs = self.memory.show_logs;
+        let graph_show_logs = self.memory.graph_show_logs;
         let editor = self.memory.editor.as_ref();
 
         let heading = div()
@@ -63,32 +65,51 @@ impl RoomiaApp {
                     .child("Memory"),
             )
             .child(
-                button(
-                    &theme,
-                    "memory-graph",
-                    if graph { "Notes" } else { "Graph" },
-                    graph,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.memory.show_graph = !this.memory.show_graph;
-                    if !this.memory.show_graph {
-                        this.memory.graph.hide();
-                    }
-                    cx.notify();
-                })),
+                button(&theme, "memory-view-notes", "Notes", view == MemoryView::Notes).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.memory.set_view(MemoryView::Notes);
+                        cx.notify();
+                    }),
+                ),
             )
             .child(
                 button(
                     &theme,
-                    "memory-logs",
-                    if show_logs { "Hide log" } else { "Show log" },
-                    false,
+                    "memory-view-bulletin",
+                    "Bulletin",
+                    view == MemoryView::Bulletin,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.memory.show_logs = !this.memory.show_logs;
-                    this.read_memory(cx);
+                    this.memory.set_view(MemoryView::Bulletin);
+                    cx.notify();
                 })),
             )
+            .child(
+                button(&theme, "memory-view-graph", "Graph", graph).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.memory.set_view(MemoryView::Graph);
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(graph, |el| {
+                el.child(
+                    button(
+                        &theme,
+                        "memory-logs",
+                        if graph_show_logs {
+                            "Hide log"
+                        } else {
+                            "Show log"
+                        },
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.memory.toggle_graph_logs();
+                        cx.notify();
+                    })),
+                )
+            })
             .child(self.obsidian_button(cx))
             .child(if self.memory.saving || editor.is_some() {
                 button(&theme, "memory-new", "New note", false)
@@ -110,11 +131,15 @@ impl RoomiaApp {
             });
 
         let search_box = self.memory_search(search, cx);
+        let recent = self.memory.recent_sessions();
+        let recent_view = (!recent.is_empty()).then(|| self.memory_recent_sessions(&recent, cx));
         let tree_view = self.memory_tree_view(&tree, &visible, cx);
         let center = if let Some(graph_view) = graph_view {
             graph_view
         } else if editor.is_some() {
             self.memory_editor_view(cx)
+        } else if view == MemoryView::Bulletin {
+            self.memory_bulletin_view(cx)
         } else {
             self.memory_note_view(cx)
         };
@@ -133,6 +158,7 @@ impl RoomiaApp {
                     .border_r_1()
                     .border_color(hsla(c.line))
                     .child(search_box)
+                    .when_some(recent_view, |el, panel| el.child(panel))
                     .child(tree_view),
             )
             .child(center);
@@ -198,9 +224,13 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
+        let focused =
+            self.memory_input == super::MemoryInput::Search && !self.memory.about_focused;
         div()
             .id("memory-search")
-            .track_focus(&self.memory_search_focus)
+            .when(!self.memory.about_focused, |el| {
+                el.track_focus(&self.memory_search_focus)
+            })
             .flex_none()
             .m(px(s.pad_small))
             .px(px(s.pad_small))
@@ -208,11 +238,7 @@ impl RoomiaApp {
             .flex()
             .items_center()
             .border_1()
-            .border_color(hsla(if self.memory_input == super::MemoryInput::Search {
-                c.accent
-            } else {
-                c.line
-            }))
+            .border_color(hsla(if focused { c.accent } else { c.line }))
             .rounded(px(theme.radii.button))
             .text_size(px(s.text_small))
             .text_color(hsla(if search.is_empty() { c.faint } else { c.text }))
@@ -224,13 +250,135 @@ impl RoomiaApp {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    this.memory.about_focused = false;
                     this.memory_input = super::MemoryInput::Search;
                     this.memory_cursor = this.memory.search.chars().count();
                     this.memory_search_focus.focus(window, cx);
+                    cx.notify();
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 this.memory_input_key(event, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn memory_recent_sessions(
+        &self,
+        recent: &RecentSessions,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let selected_path = self.memory.selected_path();
+        let mut items: Vec<AnyElement> = Vec::new();
+        if let Some(leader) = &recent.leader {
+            items.push(self.recent_session_row(
+                "memory-recent-leader",
+                0,
+                leader,
+                c.accent,
+                selected_path == Some(leader.path.as_str()),
+                cx,
+            ));
+        }
+        for (i, job) in recent.jobs.iter().enumerate() {
+            let dot = outcome_color(outcome_tone(&job.outcome), &theme);
+            items.push(self.recent_session_row(
+                "memory-recent-job",
+                i as u64,
+                job,
+                dot,
+                selected_path == Some(job.path.as_str()),
+                cx,
+            ));
+        }
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .pb(px(s.small))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .text_size(px(s.text_small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.muted))
+                    .child("Recent sessions"),
+            )
+            .child(
+                div()
+                    .id("memory-recent-sessions")
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    fn recent_session_row(
+        &self,
+        id_prefix: &'static str,
+        id_index: u64,
+        entry: &BulletinEntry,
+        dot_color: Color,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let path = entry.path.clone();
+        let label = if entry.summary.is_empty() {
+            Path::new(&entry.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&entry.path)
+                .to_owned()
+        } else {
+            entry.summary.clone()
+        };
+        div()
+            .id(ElementId::NamedInteger(id_prefix.into(), id_index))
+            .h(px(s.row_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.small))
+            .px(px(s.pad_small))
+            .rounded(px(theme.radii.row))
+            .cursor_pointer()
+            .text_size(px(s.text_small))
+            .text_color(hsla(if selected { c.text } else { c.faint }))
+            .when(selected, |el| el.bg(hsla(c.raised)))
+            .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(s.status_dot))
+                    .rounded_full()
+                    .bg(hsla(dot_color)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.memory.open_link(&path);
+                this.memory_input = super::MemoryInput::None;
+                cx.notify();
             }))
             .into_any_element()
     }
@@ -243,6 +391,11 @@ impl RoomiaApp {
     ) -> AnyElement {
         let mut rows = Vec::new();
         let visible = visible_mask(visible, self.memory.notes().len());
+        for index in self.memory.root_notes() {
+            if is_visible(&visible, index) {
+                rows.push(TreeRow::Note(index, 0));
+            }
+        }
         for folder in tree {
             flatten_folder(folder, 0, &visible, &mut rows);
         }
@@ -266,6 +419,11 @@ impl RoomiaApp {
         let c = &theme.colors;
         let visible = visible_mask(&self.memory.visible_indices(), self.memory.notes().len());
         let mut rows = Vec::new();
+        for index in self.memory.root_notes() {
+            if is_visible(&visible, index) {
+                rows.push(TreeRow::Note(index, 0));
+            }
+        }
         for folder in self.memory.tree() {
             flatten_folder(&folder, 0, &visible, &mut rows);
         }
@@ -325,6 +483,292 @@ impl RoomiaApp {
             .collect()
     }
 
+    fn memory_bulletin_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let all_entries = self.memory.all_bulletin_entries();
+        let entries = self.memory.bulletin_entries();
+        let agents = self.memory.bulletin_agents();
+        let outcomes = self.memory.bulletin_outcomes();
+        let filter = &self.memory.bulletin_filter;
+        let about = filter.about.clone();
+        let about_focused =
+            self.memory_input == super::MemoryInput::Search && self.memory.about_focused;
+
+        let about_input = div()
+            .id("memory-bulletin-about")
+            .when(self.memory.about_focused, |el| {
+                el.track_focus(&self.memory_search_focus)
+            })
+            .flex_1()
+            .min_w(px(160.0))
+            .px(px(s.pad_small))
+            .h(px(s.button + s.small))
+            .flex()
+            .items_center()
+            .border_1()
+            .border_color(hsla(if about_focused { c.accent } else { c.line }))
+            .rounded(px(theme.radii.button))
+            .text_size(px(s.text_small))
+            .text_color(hsla(if about.is_empty() { c.faint } else { c.text }))
+            .child(if about.is_empty() {
+                "Filter about (file, concept, term)…".to_owned()
+            } else {
+                about
+            })
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.memory.about_focused = true;
+                    this.memory_input = super::MemoryInput::Search;
+                    this.memory_cursor = this.memory.bulletin_filter.about.chars().count();
+                    this.memory_search_focus.focus(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                this.memory_input_key(event, cx);
+            }));
+
+        let agent_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.tiny))
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .pr(px(s.tiny))
+                    .child("Agent:"),
+            )
+            .child(
+                button(
+                    &theme,
+                    "memory-bulletin-agent-all",
+                    "All",
+                    filter.agent.is_none(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.memory.bulletin_filter.agent = None;
+                    cx.notify();
+                })),
+            )
+            .children(agents.into_iter().enumerate().map(|(i, agent)| {
+                let active = filter
+                    .agent
+                    .as_deref()
+                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(&agent));
+                let target = agent.clone();
+                button(
+                    &theme,
+                    ElementId::NamedInteger("memory-bulletin-agent".into(), i as u64),
+                    agent,
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if active {
+                        this.memory.bulletin_filter.agent = None;
+                    } else {
+                        this.memory.bulletin_filter.agent = Some(target.clone());
+                    }
+                    cx.notify();
+                }))
+            }));
+
+        let outcome_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.tiny))
+            .child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .pr(px(s.tiny))
+                    .child("Outcome:"),
+            )
+            .child(
+                button(
+                    &theme,
+                    "memory-bulletin-outcome-all",
+                    "All",
+                    filter.outcome.is_none(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.memory.bulletin_filter.outcome = None;
+                    cx.notify();
+                })),
+            )
+            .children(outcomes.into_iter().enumerate().map(|(i, outcome)| {
+                let active = filter
+                    .outcome
+                    .as_deref()
+                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(&outcome));
+                let target = outcome.clone();
+                button(
+                    &theme,
+                    ElementId::NamedInteger("memory-bulletin-outcome".into(), i as u64),
+                    outcome,
+                    active,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if active {
+                        this.memory.bulletin_filter.outcome = None;
+                    } else {
+                        this.memory.bulletin_filter.outcome = Some(target.clone());
+                    }
+                    cx.notify();
+                }))
+            }));
+
+        let filters_bar = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.small))
+                    .child(about_input)
+                    .when(filter.is_active(), |el| {
+                        el.child(
+                            button(&theme, "memory-bulletin-clear", "Clear", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.memory.bulletin_filter.clear();
+                                    this.memory_cursor = 0;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    }),
+            )
+            .child(agent_chips)
+            .child(outcome_chips);
+
+        let content = if all_entries.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(note_message(&theme, "No sessions recorded yet."))
+                .into_any_element()
+        } else if entries.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(note_message(&theme, "No sessions match these filters."))
+                .into_any_element()
+        } else {
+            let notes = self.memory.notes();
+            div()
+                .id("memory-bulletin-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .children(entries.into_iter().map(|entry| {
+                    let path = entry.path.clone();
+                    let tone = if entry.is_leader {
+                        c.accent
+                    } else {
+                        outcome_color(outcome_tone(&entry.outcome), &theme)
+                    };
+                    let outcome_label = if entry.outcome.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        entry.outcome.clone()
+                    };
+                    let summary_el = linked_inline(
+                        &entry.summary,
+                        entry.index,
+                        notes,
+                        &theme,
+                        cx,
+                    );
+                    div()
+                        .id(ElementId::NamedInteger(
+                            "memory-bulletin-row".into(),
+                            entry.index as u64,
+                        ))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(s.pad_small))
+                        .px(px(s.pad))
+                        .py(px(s.pad_small))
+                        .border_b_1()
+                        .border_color(hsla(c.line_soft))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(86.0))
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.faint))
+                                .child(entry.date),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(90.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.muted))
+                                .child(if entry.agent.is_empty() {
+                                    "—".to_owned()
+                                } else {
+                                    entry.agent
+                                }),
+                        )
+                        .child(pill(
+                            &theme,
+                            outcome_label,
+                            tone,
+                            tone.alpha(theme.opacity.pill_soft),
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(s.text_small))
+                                .text_color(hsla(c.text))
+                                .child(summary_el),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.memory.open_link(&path);
+                            this.memory_input = super::MemoryInput::None;
+                            cx.notify();
+                        }))
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(filters_bar)
+            .child(content)
+            .into_any_element()
+    }
+
     fn memory_note_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -341,10 +785,13 @@ impl RoomiaApp {
         };
         let note = selected.clone();
         let title = note_title(&note);
+        let can_back = self.memory.can_go_back();
         let backlinks = self.memory.backlinks();
         let metadata = note_chips(&note, &theme);
         let state_label = note.state.label();
         let state_color = staleness_color(note.state, &theme);
+        let show_unverified = is_unverified(&note);
+        let show_proposed = is_proposed(&note);
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -393,7 +840,7 @@ impl RoomiaApp {
                             .hover(|style| style.text_color(hsla(c.text)))
                             .child(note_title(backlink))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.memory.select(&path);
+                                this.memory.open_link(&path);
                                 this.memory_input = super::MemoryInput::None;
                                 cx.notify();
                             }))
@@ -415,9 +862,28 @@ impl RoomiaApp {
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(s.text_title))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
+                    .flex()
+                    .items_center()
+                    .gap(px(s.pad_small))
+                    .when(can_back, |el| {
+                        el.child(
+                            button(&theme, "memory-back", "← Back", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.memory.go_back();
+                                    this.memory_input = super::MemoryInput::None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(s.text_title))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    ),
             )
             .child(
                 div()
@@ -430,7 +896,23 @@ impl RoomiaApp {
                         state_label,
                         state_color,
                         state_color.alpha(theme.opacity.pill_soft),
-                    )),
+                    ))
+                    .when(show_unverified, |el| {
+                        el.child(pill(
+                            &theme,
+                            "unverified",
+                            c.warn,
+                            c.warn.alpha(theme.opacity.pill_soft),
+                        ))
+                    })
+                    .when(show_proposed, |el| {
+                        el.child(pill(
+                            &theme,
+                            "proposed",
+                            c.accent,
+                            c.accent.alpha(theme.opacity.pill_soft),
+                        ))
+                    }),
             )
             .child(actions)
             .child(
@@ -572,7 +1054,8 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        if self.memory.notes().is_empty() {
+        let notes = self.memory.graph_notes();
+        if notes.is_empty() {
             self.memory.graph.hide();
             return div()
                 .flex_1()
@@ -584,9 +1067,8 @@ impl RoomiaApp {
         }
         self.memory.graph.show();
         let wants_frame = self.memory.graph.advance(Instant::now());
-        let notes = self.memory.notes();
         let graph_state = &self.memory.graph;
-        let scene = build_scene(graph_state, notes, self.memory.selected_path(), &theme);
+        let scene = build_scene(graph_state, &notes, self.memory.selected_path(), &theme);
         let viewport = graph_state.viewport.clone();
         let graph = canvas(
             move |bounds, _, _| {
@@ -846,7 +1328,7 @@ impl RoomiaApp {
 
     /// Opens the note after the double-click time, unless a second click came first.
     fn graph_click(&mut self, node: usize, cx: &mut Context<Self>) {
-        let Some(path) = self.memory.notes().get(node).map(|note| note.path.clone()) else {
+        let Some(path) = self.memory.graph_note(node).map(|note| note.path.clone()) else {
             return;
         };
         self.memory.graph.click += 1;
@@ -854,13 +1336,11 @@ impl RoomiaApp {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DOUBLE_CLICK).await;
             let _ = this.update(cx, |app, cx| {
-                if app.memory.graph.click != token || !app.memory.show_graph {
+                if app.memory.graph.click != token || app.memory.view != MemoryView::Graph {
                     return;
                 }
                 app.memory.select(&path);
                 app.memory_input = super::MemoryInput::None;
-                app.memory.show_graph = false;
-                app.memory.graph.hide();
                 cx.notify();
             });
         })
@@ -891,10 +1371,17 @@ impl RoomiaApp {
         );
         match self.memory_input {
             super::MemoryInput::Search => {
-                let mut chars: Vec<char> = self.memory.search.chars().collect();
-                edit_chars(&mut chars, &mut self.memory_cursor, &keystroke.key, typed);
-                self.memory.search = chars.into_iter().collect();
-                self.memory_scroll = gpui::UniformListScrollHandle::new();
+                if self.memory.about_focused && self.memory.view == MemoryView::Bulletin {
+                    let mut chars: Vec<char> =
+                        self.memory.bulletin_filter.about.chars().collect();
+                    edit_chars(&mut chars, &mut self.memory_cursor, &keystroke.key, typed);
+                    self.memory.bulletin_filter.about = chars.into_iter().collect();
+                } else {
+                    let mut chars: Vec<char> = self.memory.search.chars().collect();
+                    edit_chars(&mut chars, &mut self.memory_cursor, &keystroke.key, typed);
+                    self.memory.search = chars.into_iter().collect();
+                    self.memory_scroll = gpui::UniformListScrollHandle::new();
+                }
                 cx.notify();
             }
             super::MemoryInput::Editor => {
@@ -1073,7 +1560,7 @@ fn flatten_folder(folder: &Folder, depth: usize, visible: &[bool], rows: &mut Ve
         .folders
         .iter()
         .any(|child| folder_has_visible(child, visible));
-    if note_count > 0 || child_has_visible || depth == 0 {
+    if note_count > 0 || child_has_visible {
         rows.push(TreeRow::Folder(folder.name.clone(), depth));
     }
     for &index in &folder.notes {
@@ -1116,11 +1603,15 @@ fn note_title(note: &MemoryNote) -> String {
 }
 
 fn note_chips(note: &MemoryNote, theme: &crate::theme::Theme) -> Vec<AnyElement> {
-    const FIELDS: [&str; 12] = [
+    const FIELDS: [&str; 16] = [
         "type",
         "summary",
         "status",
         "writer",
+        "account",
+        "outcome",
+        "model",
+        "verified_by",
         "created",
         "checked",
         "job",
@@ -1156,6 +1647,83 @@ fn note_chips(note: &MemoryNote, theme: &crate::theme::Theme) -> Vec<AnyElement>
         .collect()
 }
 
+fn linked_inline(
+    text: &str,
+    row_id: usize,
+    notes: &[MemoryNote],
+    theme: &crate::theme::Theme,
+    cx: &mut Context<RoomiaApp>,
+) -> AnyElement {
+    let c = &theme.colors;
+    let mut parts = Vec::new();
+    let mut remaining = text;
+    let mut link_index = 0usize;
+    while let Some(start) = remaining.find("[[") {
+        if start > 0 {
+            parts.push(
+                div()
+                    .child(remaining[..start].to_owned())
+                    .into_any_element(),
+            );
+        }
+        let after = &remaining[start + 2..];
+        let Some(end) = after.find("]]") else {
+            parts.push(
+                div()
+                    .child(remaining[start..].to_owned())
+                    .into_any_element(),
+            );
+            remaining = "";
+            break;
+        };
+        let target = &after[..end];
+        let display = target
+            .split_once('|')
+            .map(|(_, label)| label)
+            .unwrap_or_else(|| target.split('#').next().unwrap_or(target));
+        let resolved = resolve_link(notes, target).and_then(|index| notes.get(index));
+        if let Some(resolved) = resolved {
+            let path = resolved.path.clone();
+            let id = link_index;
+            link_index += 1;
+            parts.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "memory-bulletin-link-{row_id}-{id}-{path}"
+                    )))
+                    .cursor_pointer()
+                    .text_color(hsla(c.accent_2))
+                    .hover(|style| style.text_color(hsla(c.text)))
+                    .child(display.to_owned())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.memory.open_link(&path);
+                        this.memory_input = super::MemoryInput::None;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        } else {
+            parts.push(
+                div()
+                    .text_color(hsla(c.faint))
+                    .child(display.to_owned())
+                    .into_any_element(),
+            );
+        }
+        remaining = &after[end + 2..];
+    }
+    if !remaining.is_empty() {
+        parts.push(div().child(remaining.to_owned()).into_any_element());
+    }
+    div()
+        .flex()
+        .flex_wrap()
+        .children(parts)
+        .into_any_element()
+}
+
 fn linked_body(
     body: &str,
     notes: &[MemoryNote],
@@ -1165,7 +1733,7 @@ fn linked_body(
     let s = &theme.sizes;
     let c = &theme.colors;
     let mut fenced = false;
-    let lines = body.lines().map(|line| {
+    let lines = body.lines().enumerate().map(|(line_idx, line)| {
         let mut parts = Vec::new();
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
@@ -1186,6 +1754,7 @@ fn linked_body(
                 .child(line.to_owned());
         }
         let mut remaining = line;
+        let mut link_idx = 0usize;
         while let Some(start) = remaining.find("[[") {
             if start > 0 {
                 parts.push(
@@ -1212,17 +1781,19 @@ fn linked_body(
             let resolved = resolve_link(notes, target).and_then(|index| notes.get(index));
             if let Some(resolved) = resolved {
                 let path = resolved.path.clone();
+                let current_link = link_idx;
+                link_idx += 1;
                 parts.push(
                     div()
                         .id(SharedString::from(format!(
-                            "memory-wikilink-{start}-{path}"
+                            "memory-wikilink-{line_idx}-{current_link}-{path}"
                         )))
                         .cursor_pointer()
                         .text_color(hsla(c.accent_2))
                         .hover(|style| style.text_color(hsla(c.text)))
                         .child(display.to_owned())
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.memory.select(&path);
+                            this.memory.open_link(&path);
                             this.memory_input = super::MemoryInput::None;
                             cx.notify();
                         }))
@@ -1773,6 +2344,15 @@ fn staleness_color(state: Staleness, theme: &crate::theme::Theme) -> Color {
         Staleness::Drift => theme.colors.muted,
         Staleness::Unknown => theme.colors.faint,
         Staleness::MaybeOutdated | Staleness::AnchorLost => theme.colors.warn,
+    }
+}
+
+fn outcome_color(tone: OutcomeTone, theme: &crate::theme::Theme) -> Color {
+    match tone {
+        OutcomeTone::Good => theme.colors.good,
+        OutcomeTone::Warn => theme.colors.warn,
+        OutcomeTone::Bad => theme.colors.bad,
+        OutcomeTone::Neutral => theme.colors.faint,
     }
 }
 
