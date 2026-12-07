@@ -143,6 +143,7 @@ fn sort(samples: &mut [Sample]) {
     samples.sort_by(|a, b| a.dispatched.cmp(&b.dispatched).then(a.id.cmp(&b.id)));
 }
 
+/// A way to predict a job's duration, for the report's comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Algo {
     /// Median of the agent's last 10 jobs in the same role (`statusline::medians`).
@@ -169,6 +170,7 @@ pub enum Algo {
     Chosen,
 }
 
+/// Every algorithm the report ranks, in the order they are first shown.
 pub const ALGOS: [Algo; 13] = [
     Algo::Current,
     Algo::Global,
@@ -194,6 +196,7 @@ fn uses_estimate(algo: Algo) -> bool {
 }
 
 impl Algo {
+    /// The algorithm's short name for the report's table.
     pub fn name(self) -> String {
         match self {
             Self::Current => "current (agent+role, last 10)".into(),
@@ -397,6 +400,7 @@ pub fn predictions(samples: &[Sample]) -> Vec<BTreeMap<Algo, f64>> {
         .collect()
 }
 
+/// Error summary for one algorithm: sample count, bias, spread and how often it was close.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stats {
     pub n: usize,
@@ -407,6 +411,7 @@ pub struct Stats {
     pub within_2x: f64,
 }
 
+/// Summarises logged prediction errors, or `None` when there are none.
 pub fn stats(errors: &[f64]) -> Option<Stats> {
     let n = errors.len();
     if n == 0 {
@@ -603,6 +608,7 @@ pub fn report(samples: &[Sample], dropped: &BTreeMap<&'static str, usize>) -> St
     out
 }
 
+/// Loads the room's finished jobs and returns the whole backtest report.
 pub fn run(room: &Path) -> String {
     let (samples, dropped) = load(room);
     report(&samples, &dropped)
