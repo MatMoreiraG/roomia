@@ -362,11 +362,7 @@ pub fn setup(
             )?;
         }
     }
-    let questions = setup::room_questions().into_iter().chain(
-        setup::model_agents(agents.as_deref(), &installed)
-            .into_iter()
-            .map(|agent| setup::model_question(&agent)),
-    );
+    let questions = setup::room_questions();
     let mut answers = Vec::new();
     for question in questions {
         let default = question.default_text();

@@ -85,7 +85,7 @@ pub struct Settings {
 
 /// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
 /// rows.
-pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add a one-line `--reason`; otherwise it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default.";
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add `--model-reason` (MCP `model_reason`) and waits up to 60 s for approval in the Roomia app (approved automatically if unanswered, cancelled if denied); without `model_reason` it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default.";
 
 /// The default model and effort of one account. A field left out is not compared.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -778,6 +778,15 @@ fn float_field(key: &str) -> Option<&'static FloatField> {
     FLOAT_FIELDS.iter().find(|field| field.key == key)
 }
 
+fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("call_defaults.")?;
+    let (account, field) = rest.split_once('.')?;
+    (!account.trim().is_empty()
+        && !account.contains('.')
+        && matches!(field, "model" | "effort"))
+    .then_some((account, field))
+}
+
 fn is_known_key(key: &str) -> bool {
     field(key).is_some() || float_field(key).is_some() || key == "statusline.default_models"
 }
@@ -908,6 +917,10 @@ impl SettingsFile {
             check_value(field, &value).map_err(SaveError::Invalid)?;
         } else if let Some(field) = float_field(key) {
             check_float_value(field, &value).map_err(SaveError::Invalid)?;
+        } else if parse_call_default_key(key).is_some() {
+            if !value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                return Err(SaveError::Invalid(format!("{key} must be text")));
+            }
         } else {
             return Err(SaveError::Invalid(format!("no setting {key}")));
         }
@@ -918,7 +931,10 @@ impl SettingsFile {
 
     /// Removes one key from the file so its default applies again, and saves.
     pub fn unset(&mut self, key: &str) -> Result<(), SaveError> {
-        if field(key).is_none() && float_field(key).is_none() {
+        if field(key).is_none()
+            && float_field(key).is_none()
+            && parse_call_default_key(key).is_none()
+        {
             return Err(SaveError::Invalid(format!("no setting {key}")));
         }
         if get(&self.root, key).is_none() {
@@ -1264,6 +1280,31 @@ mod tests {
         let (_dir, path) = file(r#"{"call_defaults": {"codex": {"effort": 3}}}"#);
         let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
         assert!(error.contains("call_defaults.codex.effort must be text"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let mut file = SettingsFile::load(&path).unwrap();
+        file.set("call_defaults.claude2.model", json!("sonnet"))
+            .unwrap();
+        file.set("call_defaults.claude2.effort", json!("high"))
+            .unwrap();
+        assert_eq!(
+            file.settings().call_defaults["claude2"],
+            CallDefault {
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+            }
+        );
+        assert!(file.set("call_defaults.claude2.model", json!("")).is_err());
+        assert!(file.set("call_defaults.claude2.other", json!("x")).is_err());
+        file.unset("call_defaults.claude2.model").unwrap();
+        assert_eq!(file.settings().call_defaults["claude2"].model, None);
+        assert_eq!(
+            file.settings().call_defaults["claude2"].effort.as_deref(),
+            Some("high")
+        );
+        file.unset("call_defaults.claude2.effort").unwrap();
+        assert!(file.settings().call_defaults.is_empty());
     }
 
     #[test]

@@ -9,7 +9,7 @@
 #   [limits.AGENT] (active only in trusted rooms), [lessons], [statusline], [on_finish],
 #   [posture], [sandbox], [protect] and [roles] (only `operator`: whether called agents may get
 #   the operator role). room.toml in a new room lists every key with its default.
-# - [routing.AGENT] tables take the routing.toml keys of that agent (model, effort, weight,
+# - [routing.AGENT] tables take the routing.toml keys of that agent (effort, weight,
 #   tiers, routes, chairs, role, ...). A registered account such as claude2 needs no adapter.
 # - Not allowed: `profile` / `[profile]` (belongs in room.toml), an agent's `config_dir`
 #   (accounts come from `roomia account`), and legacy `routing.AGENT.limits` (use `[limits.AGENT]`).
@@ -28,7 +28,3 @@ description = "roomia's defaults: every installed agent, four chairs, a checkout
 # [tests], workspace.path and posture.leader are never offered to the leader even when set in a
 # profile.
 # leader_may_change = ["room.chairs"]
-
-[routing.opencode]
-# Model used for OpenCode calls, as provider/model; no unit.
-model = "opencode/deepseek-v4.1-flash-free"

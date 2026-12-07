@@ -29,7 +29,7 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 # role is the highest role a call gets without asking: viewer, contributor or operator.
 # A call that asks for more waits for the user's approval in the Roomia app.
 # Agents inherit calls settings from room.toml unless overridden here.
-# An omitted model or effort uses the provider default unless noted.
+# An omitted model or effort uses the account's call_defaults in settings.json, else the provider default.
 # Set models = ["model-a", "model-b"] in an agent table to restrict its model choices.
 # An omitted icon uses the provider's built-in status line icon.
 # An omitted chairs setting adds no cap for the agent.
@@ -64,7 +64,6 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 [cursor]
 # Cursor CLI (`agent`). Routing uses it only while `agent status` says it is logged in.
 # Quota comes from `agent usage` (read by `roomia quota`); until it is read, it is unknown.
-# model = "auto"       # an id from `agent --list-models`
 # role = "operator"  # needs operator: the CLI cannot turn its shell off
 # args = []
 # workspace = "exclusive"
@@ -76,7 +75,6 @@ pub(crate) const DEFAULT_CONFIG: &str = r#"# Higher weights are preferred. Quota
 [devin]
 # Devin CLI (`devin`), headless calls only. Routing uses it only while `devin auth status` says it is logged in.
 # Quota comes from devin's `/usage` screen (read by `roomia quota`); until it is read, it is unknown.
-# model = "adaptive"    # a family slug, alias or model UID from `devin models`
 # role = "operator"  # needs operator: the CLI cannot turn its shell off
 # args = []
 # workspace = "exclusive"
@@ -201,7 +199,6 @@ struct Strength {
     routes: Vec<String>,
     enabled: bool,
     weight: i64,
-    model: Option<String>,
     models: Option<Vec<String>>,
     calls: Overrides,
     args: Vec<String>,
@@ -244,7 +241,6 @@ impl Default for Settings {
                         routes: Vec::new(),
                         enabled: true,
                         weight,
-                        model: None,
                         models: None,
                         calls: Overrides::default(),
                         args: Vec::new(),
@@ -347,15 +343,20 @@ impl Settings {
         &self.0["copilot"].copilot
     }
 
-    pub fn model(&self, agent: &str) -> Option<&str> {
-        self.configured_model(agent).or_else(|| {
-            (self.adapter(agent) == Some("local")).then_some(crate::adapters::local::DEFAULT_MODEL)
-        })
-    }
-
-    /// The model set in routing.toml, before any adapter default.
-    pub fn configured_model(&self, agent: &str) -> Option<&str> {
-        self.0.get(agent)?.model.as_deref()
+    /// The account's default model from `call_defaults` (in `settings.json`), falling back to
+    /// the local adapter's built-in default model.
+    pub fn default_model<'a>(
+        &self,
+        agent: &str,
+        call_defaults: &'a BTreeMap<String, crate::settings::CallDefault>,
+    ) -> Option<&'a str> {
+        call_defaults
+            .get(agent)
+            .and_then(|entry| entry.model.as_deref())
+            .or_else(|| {
+                (self.adapter(agent) == Some("local"))
+                    .then_some(crate::adapters::local::DEFAULT_MODEL)
+            })
     }
 
     pub fn models(&self, agent: &str) -> Option<&[String]> {
@@ -634,7 +635,9 @@ impl Settings {
                         "icon must be nonempty and contain no control characters"
                     );
                 }
-                strength.model = field(&mut table, "model")?;
+                // Legacy `routing.<agent>.model` was replaced by per-account `call_defaults` in
+                // settings.json; ignore it so old routing.toml files still load without error.
+                let _ = table.remove("model");
                 strength.models = field::<Vec<String>>(&mut table, "models")?;
                 if let Some(models) = &mut strength.models {
                     ensure!(
@@ -929,6 +932,30 @@ pub fn route(
     now: DateTime<Utc>,
     local_available: impl Fn() -> bool,
 ) -> Result<Decision> {
+    route_with_defaults(
+        task,
+        tier,
+        kind,
+        quotas,
+        settings,
+        &BTreeMap::new(),
+        now,
+        local_available,
+    )
+}
+
+/// Rank the eligible agents, reading per-account default models from `call_defaults`.
+#[allow(clippy::too_many_arguments)]
+pub fn route_with_defaults(
+    task: &str,
+    tier: Option<Tier>,
+    kind: Option<&str>,
+    quotas: &[Quota],
+    settings: &Settings,
+    call_defaults: &BTreeMap<String, crate::settings::CallDefault>,
+    now: DateTime<Utc>,
+    local_available: impl Fn() -> bool,
+) -> Result<Decision> {
     if let Some(kind) = kind {
         ensure!(valid_kind(kind), "invalid kind {kind:?}");
     }
@@ -951,7 +978,7 @@ pub fn route(
             if strength.adapter == "local" && !local_available() {
                 return None;
             }
-            let configured_model = settings.model(&quota.agent);
+            let configured_model = settings.default_model(&quota.agent, call_defaults);
             let quota = quota.for_model(configured_model);
             if let Err(error) = quota.check_caps(Default::default(), now) {
                 limited.push(error);
@@ -1009,7 +1036,7 @@ pub fn route(
             let preferred = pace.is_some_and(|pace| large && pace > strength.copilot.pace_credits);
             Some(Candidate {
                 agent: quota.agent.clone(),
-                model: settings.model(&quota.agent).map(str::to_owned),
+                model: configured_model.map(str::to_owned),
                 weight: strength.weight,
                 headroom_per_day: headroom,
                 five_hour,
@@ -1018,7 +1045,7 @@ pub fn route(
                 free: crate::posture::is_free(
                     &strength.adapter,
                     quota.plan.as_deref(),
-                    settings.model(&quota.agent),
+                    configured_model,
                 ),
                 pace_credits_per_day: pace,
                 preferred,
@@ -1274,11 +1301,23 @@ effort = "max"
         let opencode = paid.ranked.iter().find(|c| c.agent == "opencode").unwrap();
         assert!(!opencode.free);
         assert!(!paid.reason.contains("unlimited"), "{}", paid.reason);
-        let settings = Settings::parse(
-            "[agy]\nweight = 2\n[claude]\nweight = 10\ntiers = ['junior', 'senior']\n\
-             [opencode]\nmodel = 'opencode/deepseek-v4.1-flash-free'",
+        let free_defaults = BTreeMap::from([(
+            "opencode".to_owned(),
+            crate::settings::CallDefault {
+                model: Some("opencode/deepseek-v4.1-flash-free".into()),
+                effort: None,
+            },
+        )]);
+        let decision = route_with_defaults(
+            "Format files",
+            None,
+            None,
+            &quotas,
+            &settings,
+            &free_defaults,
+            now,
+            || true,
         )?;
-        let decision = route("Format files", None, None, &quotas, &settings, now, || true)?;
         assert_eq!(decision.agent, "opencode");
         assert!(decision.reason.contains("free"));
         let ranking: Vec<_> = decision
@@ -1651,16 +1690,18 @@ effort = "max"
     }
 
     #[test]
-    fn loads_defaults_and_preserves_room_overrides() -> Result<()> {
+    fn loads_defaults_preserves_room_overrides_and_ignores_legacy_model() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        assert_eq!(Settings::load(dir.path())?.model("opencode"), None);
+        let empty = BTreeMap::new();
+        assert_eq!(Settings::load(dir.path())?.default_model("opencode", &empty), None);
         Room::init(dir.path())?;
         let settings = Settings::load(dir.path())?;
+        assert_eq!(settings.default_model("codex", &empty), None);
         assert_eq!(
-            settings.model("opencode"),
-            Some("opencode/deepseek-v4.1-flash-free")
+            settings.default_model("local", &empty),
+            Some(crate::adapters::local::DEFAULT_MODEL)
         );
-        assert_eq!(settings.model("codex"), None);
+        // Old routing.toml files that still contain `model` load cleanly and ignore the key.
         fs::write(
             dir.path().join("routing.toml"),
             r#"
@@ -1673,30 +1714,25 @@ tiers = [
     'senior',
 ]
 weight = 5
-model = 'example/claude' # Model override
+model = 'example/claude' # Legacy key, ignored
 "#,
         )?;
         Room::init(dir.path())?;
         let settings = Settings::load(dir.path())?;
         assert!(!settings.0["opencode"].enabled);
-        assert_eq!(settings.model("opencode"), None);
-        assert_eq!(settings.model("claude"), Some("example/claude"));
+        assert_eq!(settings.default_model("claude", &empty), None);
         assert_eq!(settings.0["claude"].weight, 5);
         assert_eq!(settings.0["claude"].tiers, [Tier::Junior, Tier::Senior]);
         assert_eq!(settings.0["codex"], Settings::default().0["codex"]);
 
         fs::remove_file(dir.path().join("routing.toml"))?;
         Room::open(dir.path())?.ensure_routing_config()?;
-        // A recreated routing.toml keeps OpenCode on its free model, the one change from the defaults.
-        let mut expected = Settings::default().0;
-        expected.get_mut("opencode").unwrap().model =
-            Some(crate::adapters::opencode::DEFAULT_FREE_MODEL.to_owned());
-        assert_eq!(Settings::load(dir.path())?.0, expected);
+        assert_eq!(Settings::load(dir.path())?.0, Settings::default().0);
         Ok(())
     }
 
     #[test]
-    fn agy_routing_uses_the_configured_model_family_or_lowest() -> Result<()> {
+    fn agy_routing_uses_the_call_defaults_model_family_or_lowest() -> Result<()> {
         let now: DateTime<Utc> = "2026-12-06T03:10:00Z".parse()?;
         let quotas = [
             Quota {
@@ -1736,16 +1772,23 @@ model = 'example/claude' # Model override
             },
         ];
 
+        let settings = Settings::parse("[agy]\nweight = 5\n[codex]\nweight = 1")?;
+
         // Gemini model uses 5 h Gemini (3% used): agy is eligible and wins by weight.
-        let gemini_settings = Settings::parse(
-            "[agy]\nweight = 5\nmodel = 'gemini-4-carbon-high'\n[codex]\nweight = 1",
-        )?;
-        let decision = route(
+        let gemini_defaults = BTreeMap::from([(
+            "agy".to_owned(),
+            crate::settings::CallDefault {
+                model: Some("gemini-4-carbon-high".into()),
+                effort: None,
+            },
+        )]);
+        let decision = route_with_defaults(
             "Design a cache",
             None,
             None,
             &quotas,
-            &gemini_settings,
+            &settings,
+            &gemini_defaults,
             now,
             || true,
         )?;
@@ -1757,28 +1800,32 @@ model = 'example/claude' # Model override
         );
 
         // Claude model uses 5 h Claude (92% >= 90%): agy is skipped.
-        let claude_settings = Settings::parse(
-            "[agy]\nweight = 5\nmodel = 'claude-opus-5-5-high'\n[codex]\nweight = 1",
-        )?;
-        let decision = route(
+        let claude_defaults = BTreeMap::from([(
+            "agy".to_owned(),
+            crate::settings::CallDefault {
+                model: Some("claude-opus-5-5-high".into()),
+                effort: None,
+            },
+        )]);
+        let decision = route_with_defaults(
             "Design a cache",
             None,
             None,
             &quotas,
-            &claude_settings,
+            &settings,
+            &claude_defaults,
             now,
             || true,
         )?;
         assert_eq!(decision.agent, "codex");
 
         // Unknown/omitted model falls back to the lowest family (5 h Claude at 92%): agy is skipped.
-        let default_settings = Settings::parse("[agy]\nweight = 5\n[codex]\nweight = 1")?;
         let decision = route(
             "Design a cache",
             None,
             None,
             &quotas,
-            &default_settings,
+            &settings,
             now,
             || true,
         )?;

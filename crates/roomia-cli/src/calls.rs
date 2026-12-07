@@ -187,6 +187,7 @@ fn lighter_role_note<'a>(
 #[derive(Default)]
 pub struct Options {
     pub model: Option<String>,
+    pub model_reason: Option<String>,
     pub allow_unknown_model: bool,
     pub effort: Option<String>,
     pub estimate: Option<f64>,
@@ -203,11 +204,24 @@ pub struct Options {
     /// ask level it files an approval request for the app and waits up to 60 s for the answer.
     /// Any other call at the ask level is refused without a request.
     pub interactive: bool,
+    /// Optional override of the `call_defaults` approval wait window (tests only).
+    pub call_default_wait: Option<chrono::TimeDelta>,
     pub decision: Option<Value>,
     pub continuation: Option<Continue>,
     pub role: Option<String>,
     pub plan: Option<PlanMembership>,
     pub paths: Vec<String>,
+}
+
+/// Normalize a `model_reason`: trim, keep at most two lines and 300 characters.
+pub fn clean_model_reason(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lines = trimmed.lines().take(2).collect::<Vec<_>>().join("\n");
+    let cleaned: String = lines.chars().take(300).collect();
+    (!cleaned.trim().is_empty()).then_some(cleaned)
 }
 
 pub enum PlanMembership {
@@ -376,14 +390,23 @@ pub fn validate_estimate(minutes: f64) -> Result<f64> {
 
 pub fn config(
     agent: &str,
+    account: &str,
     options: &Options,
     settings: &Settings,
     policy: &RoomPolicy,
+    call_defaults: &std::collections::BTreeMap<String, roomia_core::settings::CallDefault>,
 ) -> (Config, Mode) {
-    let model = options
-        .model
-        .clone()
-        .or_else(|| settings.model(agent).map(str::to_owned));
+    let model = options.model.clone().or_else(|| {
+        call_defaults
+            .get(account)
+            .and_then(|entry| entry.model.clone())
+            .or_else(|| settings.default_model(agent, call_defaults).map(str::to_owned))
+    });
+    let default_effort = call_defaults
+        .get(account)
+        .and_then(|entry| entry.effort.as_deref())
+        .and_then(|value| value.parse::<Effort>().ok())
+        .or_else(|| settings.effort(agent));
     let (timeout, hard_timeout, mode) = settings.call_limits(agent, policy);
     let mut sessions = settings.call_sessions(agent, policy);
     if let Some(continuation) = &options.continuation {
@@ -392,7 +415,7 @@ pub fn config(
     let config = Config {
         model,
         args: settings.args(agent).to_vec(),
-        effort: settings.effort(agent),
+        effort: default_effort,
         estimate: options.estimate,
         override_quota_prediction: options.override_quota_prediction,
         worktree: options.worktree,
@@ -482,44 +505,39 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
     let mut ordinary = 0;
-    let check_model = options.mcp && policy.leader.require_model_reason;
-    let reason = options
-        .decision
-        .as_ref()
-        .and_then(|note| note["reason"].as_str());
+    let model_reason = options
+        .model_reason
+        .as_deref()
+        .and_then(clean_model_reason);
     let call_defaults = roomia_core::settings::SettingsFile::load_default()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
     for (index, instance) in agents.iter().enumerate() {
-        let (mut config, mode) = config(instance.name(), &options, &settings, &policy);
-        instance.configure(&mut config);
-        if check_model
-            && reason.is_none()
-            && let Some(model) = options.model.as_deref()
-            && let Some(default) = settings.configured_model(instance.name())
-            && model != default
-        {
-            if index != 0 {
-                continue;
-            }
-            anyhow::bail!(
-                "{} defaults to {default} in routing.toml. To call {model}, add a `reason` with one or two lines explaining why this model is needed.",
-                instance.name(),
-            );
-        }
-        // The reason is kept with the job in its decision note.
-        if let Err(error) = roomia_core::call_policy::check_call_default(
+        let (mut config, mode) = config(
             instance.name(),
-            call_defaults.get(instance.name()),
+            instance.account_name(),
+            &options,
+            &settings,
+            &policy,
+            &call_defaults,
+        );
+        instance.configure(&mut config);
+        // Only `model_reason` satisfies the per-account `call_defaults` check; `reason` does not.
+        let call_default_diff = match roomia_core::call_policy::check_call_default(
+            instance.account_name(),
+            call_defaults.get(instance.account_name()),
             options.model.as_deref(),
             options.effort.as_deref(),
-            reason,
+            model_reason.as_deref(),
         ) {
-            if index != 0 {
-                continue;
+            Ok(diff) => diff,
+            Err(error) => {
+                if index != 0 {
+                    continue;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let mut prepare = || -> Result<_> {
             let choices = Choices::load(instance, &settings);
             let model_warning = choices.model_warning(
@@ -633,6 +651,12 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             approve_role(room, instance, grant.role, ceiling, task, &options)?;
             config.role_approved = true;
         }
+        if index == 0
+            && let Some(diff) = &call_default_diff
+            && let Some(reason) = model_reason.as_deref()
+        {
+            approve_call_default(room, instance, diff, reason, task, &options)?;
+        }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
         {
@@ -743,6 +767,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let submission = Submission {
         plan_task,
         outside_plan_reason,
+        model_reason,
         paths: options.paths,
         max_unread: options.mcp.then_some(policy.leader.max_unread),
         decision: options.decision,
@@ -772,15 +797,6 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         )
     };
     let mut result = result;
-    if check_model
-        && let Ok(value) = result.as_mut()
-        && let Some(agent) = value["agent"].as_str()
-        && settings.configured_model(agent).is_none()
-    {
-        value["model_hint"] =
-            format!("Set `model` under `[{agent}]` in routing.toml to define its default model.")
-                .into();
-    }
     if background
         && let Ok(value) = result.as_mut()
         && let Some(note) = busy_agent_note(room, &jobs, &first_name, value)
@@ -826,6 +842,7 @@ fn approve_at_ask(
             detail: ask.details.clone(),
             percent: ask.percent,
             role: None,
+            reason: None,
             task,
         },
     )?;
@@ -871,6 +888,7 @@ fn approve_role(
             detail,
             percent: None,
             role: Some(role.name()),
+            reason: None,
             task,
         },
     )?;
@@ -880,6 +898,51 @@ fn approve_role(
              approval in the Roomia app.",
             instance.name(),
             call_approval::WAIT.num_seconds()
+        );
+    }
+    let state = call_approval::wait(room.path(), &request)?;
+    match call_approval::refusal(&request, state) {
+        Some(refused) => Err(refused.into()),
+        None => Ok(()),
+    }
+}
+
+/// An override of an account's `call_defaults` with a `model_reason` opens an approval card in the
+/// app for up to 60 s. No answer approves automatically; an explicit denial cancels the call.
+fn approve_call_default(
+    room: &Room,
+    instance: &Instance,
+    diff: &roomia_core::call_policy::CallDefaultDiff,
+    model_reason: &str,
+    task: &str,
+    options: &Options,
+) -> Result<()> {
+    if !options.interactive {
+        return Ok(());
+    }
+    let detail = diff.detail();
+    let wait = options.call_default_wait.unwrap_or(call_approval::WAIT);
+    let request = call_approval::file_with_wait(
+        room.path(),
+        call_approval::New {
+            kind: call_approval::Kind::CallDefault,
+            agent: instance.name(),
+            account: instance.account_name(),
+            detail: detail.clone(),
+            percent: None,
+            role: None,
+            reason: Some(model_reason),
+            task,
+        },
+        wait,
+    )?;
+    if !options.mcp {
+        eprintln!(
+            "{} overrides {}'s call_defaults ({detail}). Waiting up to {} s for approval in the \
+             Roomia app (approved automatically if unanswered).",
+            instance.name(),
+            instance.account_name(),
+            wait.num_seconds()
         );
     }
     let state = call_approval::wait(room.path(), &request)?;
@@ -1354,9 +1417,10 @@ mod tests {
         let settings = Settings::load(dir.path())?;
         let policy = RoomPolicy::default();
         let options = Options::default();
-        let (defaults, _) = config("agy", &options, &settings, &policy);
+        let empty_defaults = std::collections::BTreeMap::new();
+        let (defaults, _) = config("agy", "agy", &options, &settings, &policy, &empty_defaults);
         assert_eq!(defaults.effort, None);
-        let (agent, _) = config("codex", &options, &settings, &policy);
+        let (agent, _) = config("codex", "codex", &options, &settings, &policy, &empty_defaults);
         assert_eq!(agent.effort, Some(Effort::Medium));
         let choices = Choices::load(&Instance::resolve(&room, &settings, "codex")?, &settings);
         let mut config = agent;
@@ -1397,7 +1461,9 @@ mod tests {
         let settings = Settings::load(dir.path())?;
         let room = RoomPolicy::load(dir.path())?;
         let options = Options::default();
-        let session = |agent| config(agent, &options, &settings, &room).0.sessions;
+        let empty_defaults = std::collections::BTreeMap::new();
+        let session =
+            |agent| config(agent, agent, &options, &settings, &room, &empty_defaults).0.sessions;
         assert_eq!(session("agy"), room.sessions);
         assert_eq!(
             session("claude"),
@@ -1417,12 +1483,14 @@ mod tests {
         );
         let (config, _) = config(
             "codex",
+            "codex",
             &Options {
                 continuation: Some(Continue::Latest(true)),
                 ..Options::default()
             },
             &settings,
             &room,
+            &empty_defaults,
         );
         let attempt = Attempt {
             account_dir: None,
@@ -1443,9 +1511,11 @@ mod tests {
     #[test]
     fn resolves_limits_in_call_agent_room_default_order() -> Result<()> {
         let dir = tempfile::tempdir()?;
+        let empty_defaults = std::collections::BTreeMap::new();
         let config_for =
             |agent, model: Option<&str>, timeout, background| -> Result<(Config, Mode)> {
                 Ok(config(
+                    agent,
                     agent,
                     &Options {
                         model: model.map(str::to_owned),
@@ -1455,6 +1525,7 @@ mod tests {
                     },
                     &Settings::load(dir.path())?,
                     &RoomPolicy::load(dir.path())?,
+                    &empty_defaults,
                 ))
             };
         let (defaults, mode) = config_for("codex", None, None, None)?;
@@ -1518,6 +1589,115 @@ reply_lines = 6
         );
         fs::write(dir.path().join("room.toml"), "[mcp]\nmax_block = 'bad'")?;
         assert!(format!("{:#}", RoomPolicy::load(dir.path()).err().unwrap()).contains("room.toml"));
+        Ok(())
+    }
+
+    #[test]
+    fn call_default_approval_auto_approves_on_timeout_and_refuses_on_deny() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let settings = Settings::load(room.path())?;
+        let instance = Instance::resolve(&room, &settings, "codex")?;
+        let default = roomia_core::settings::CallDefault {
+            model: Some("sonnet".into()),
+            effort: None,
+        };
+        // Refusal without model_reason.
+        let err = roomia_core::call_policy::check_call_default(
+            instance.account_name(),
+            Some(&default),
+            Some("opus"),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "codex defaults to sonnet in call_defaults. To call opus, add a model_reason with one or two lines explaining why this model is needed."
+        );
+        // Accepted with model_reason: approved automatically on short test timeout.
+        let diff = roomia_core::call_policy::check_call_default(
+            instance.account_name(),
+            Some(&default),
+            Some("opus"),
+            None,
+            Some("Needs deeper reasoning"),
+        )?
+        .unwrap();
+        let short_options = Options {
+            interactive: true,
+            call_default_wait: Some(chrono::TimeDelta::milliseconds(80)),
+            ..Options::default()
+        };
+        approve_call_default(
+            &room,
+            &instance,
+            &diff,
+            "Needs deeper reasoning",
+            "Design the scheduler",
+            &short_options,
+        )?;
+        // Explicit deny cancels the call.
+        let room_path = room.path().to_owned();
+        let denier = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let pending = call_approval::pending(&room_path, Utc::now());
+                if let Some(req) = pending
+                    .into_iter()
+                    .find(|req| req.kind == call_approval::Kind::CallDefault)
+                {
+                    let _ = call_approval::answer(
+                        &room_path,
+                        &req.id,
+                        call_approval::Answer::Deny,
+                        "test",
+                    );
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let deny_options = Options {
+            interactive: true,
+            call_default_wait: Some(chrono::TimeDelta::seconds(5)),
+            ..Options::default()
+        };
+        let denied = approve_call_default(
+            &room,
+            &instance,
+            &diff,
+            "Needs deeper reasoning",
+            "Design the scheduler",
+            &deny_options,
+        )
+        .unwrap_err();
+        denier.join().unwrap();
+        assert!(format!("{denied:#}").contains("DENIED"), "{denied:#}");
+        // Only-effort default compares only effort.
+        let only_effort = roomia_core::settings::CallDefault {
+            model: None,
+            effort: Some("high".into()),
+        };
+        assert!(
+            roomia_core::call_policy::check_call_default(
+                "codex",
+                Some(&only_effort),
+                Some("opus"),
+                Some("high"),
+                None,
+            )?
+            .is_none()
+        );
+        assert!(
+            roomia_core::call_policy::check_call_default(
+                "codex",
+                Some(&only_effort),
+                Some("opus"),
+                Some("low"),
+                None,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

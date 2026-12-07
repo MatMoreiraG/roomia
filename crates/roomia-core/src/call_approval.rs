@@ -45,6 +45,9 @@ pub enum Kind {
     QuotaAsk,
     /// The call asks for a role above the agent's highest role.
     Role,
+    /// The call overrides the account's default model or effort (`call_defaults`).
+    /// No answer within the wait window approves automatically; explicit deny cancels the call.
+    CallDefault,
     /// A kind this build does not know, written by a newer roomia.
     #[serde(other)]
     Other,
@@ -79,6 +82,8 @@ pub struct New<'a> {
     pub percent: Option<f32>,
     /// The role the call asks for, for [`Kind::Role`].
     pub role: Option<&'a str>,
+    /// Why the leader needs this override, for [`Kind::CallDefault`].
+    pub reason: Option<&'a str>,
     pub task: &'a str,
 }
 
@@ -93,6 +98,8 @@ pub struct Request {
     pub percent: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The task's first line, shortened.
     #[serde(default)]
     pub task: String,
@@ -107,7 +114,7 @@ pub struct Request {
 }
 
 impl Request {
-    fn new(new: New, now: DateTime<Utc>) -> Self {
+    fn new(new: New, now: DateTime<Utc>, wait: TimeDelta) -> Self {
         Self {
             id: new_run_id(),
             kind: new.kind,
@@ -116,9 +123,10 @@ impl Request {
             detail: new.detail,
             percent: new.percent,
             role: new.role.map(str::to_owned),
+            reason: new.reason.map(str::to_owned),
             task: first_line(new.task),
             created: now,
-            expires: now + WAIT,
+            expires: now + wait,
             state: State::Pending,
             answered_by: None,
             answered_at: None,
@@ -178,7 +186,14 @@ impl std::fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// The refusal for a request that ended in `state`, or `None` when it was approved.
+/// For [`Kind::CallDefault`], expiry (no answer in 60 s) counts as approved automatically; only
+/// an explicit denial refuses the call.
 pub fn refusal(request: &Request, state: State) -> Option<Refused> {
+    if state == State::Approved
+        || (request.kind == Kind::CallDefault && matches!(state, State::Expired | State::Pending))
+    {
+        return None;
+    }
     let outcome = match state {
         State::Approved => return None,
         State::Denied => "the user DENIED it in the Roomia app".to_owned(),
@@ -204,6 +219,13 @@ pub fn refusal(request: &Request, state: State) -> Option<Refused> {
                 request.detail
             ),
             "Choose a role within the agent's highest role, or another agent.",
+        ),
+        Kind::CallDefault => (
+            format!(
+                "it overrode account {}'s call_defaults ({})",
+                request.account, request.detail
+            ),
+            "Call again with the account's default model and effort, or choose another account.",
         ),
         Kind::Other => (request.detail.clone(), "Choose another agent or account."),
     };
@@ -254,10 +276,15 @@ fn write(room: &Path, request: &Request) -> Result<()> {
 
 /// Files a pending request and returns it. Old requests are removed first.
 pub fn file(room: &Path, new: New) -> Result<Request> {
+    file_with_wait(room, new, WAIT)
+}
+
+/// Files a pending request with an explicit wait window (used by tests for short timeouts).
+pub fn file_with_wait(room: &Path, new: New, wait: TimeDelta) -> Result<Request> {
     let _lock = lock(room)?;
     let now = Utc::now();
     prune(room, now);
-    let request = Request::new(new, now);
+    let request = Request::new(new, now, wait);
     write(room, &request)?;
     Ok(request)
 }
@@ -374,6 +401,7 @@ mod tests {
             detail: "reached: 5 h 72% (ask 70, cap 85)".into(),
             percent: Some(72.0),
             role: None,
+            reason: None,
             task: "Fix the parser\nmore lines",
         }
     }
@@ -386,13 +414,46 @@ mod tests {
             detail: "above opencode's highest role, contributor".into(),
             percent: None,
             role: Some("operator"),
+            reason: None,
             task: "Run the tests",
         }
     }
 
+    fn call_default_request() -> New<'static> {
+        New {
+            kind: Kind::CallDefault,
+            agent: "claude2",
+            account: "claude2",
+            detail: "model opus (default sonnet)".into(),
+            percent: None,
+            role: None,
+            reason: Some("Needs deeper architectural reasoning."),
+            task: "Review the concurrency design",
+        }
+    }
+
+    #[test]
+    fn a_call_default_request_auto_approves_on_timeout_and_refuses_on_deny() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = dir.path();
+        let request = file_with_wait(room, call_default_request(), TimeDelta::milliseconds(80))?;
+        let value = serde_json::to_value(&request)?;
+        assert_eq!(value["kind"], "call-default");
+        assert_eq!(value["reason"], "Needs deeper architectural reasoning.");
+        let state = wait(room, &request)?;
+        assert_eq!(state, State::Expired);
+        assert!(refusal(&request, state).is_none());
+        assert!(refusal(&request, State::Approved).is_none());
+        let denied = refusal(&request, State::Denied).unwrap().to_string();
+        assert!(denied.contains("DENIED"), "{denied}");
+        assert!(denied.contains("model opus (default sonnet)"), "{denied}");
+        assert!(denied.contains("claude2"), "{denied}");
+        Ok(())
+    }
+
     #[test]
     fn a_role_request_says_which_role_and_never_suggests_one_by_itself() -> Result<()> {
-        let request = Request::new(role_request(), Utc::now());
+        let request = Request::new(role_request(), Utc::now(), WAIT);
         let value = serde_json::to_value(&request)?;
         assert_eq!(value["kind"], "role");
         assert_eq!(value["role"], "operator");
@@ -405,7 +466,7 @@ mod tests {
         let silent = refusal(&request, State::Expired).unwrap().to_string();
         assert!(silent.contains("NOBODY ANSWERED"), "{silent}");
         // A quota request leaves the role out of the file.
-        let quota = serde_json::to_value(Request::new(new(), Utc::now()))?;
+        let quota = serde_json::to_value(Request::new(new(), Utc::now(), WAIT))?;
         assert!(quota.get("role").is_none());
         Ok(())
     }
@@ -417,7 +478,7 @@ mod tests {
     #[test]
     fn a_pending_request_moves_once_to_approved_denied_or_expired() {
         let now = time("2026-12-06T12:00:00Z");
-        let request = Request::new(new(), now);
+        let request = Request::new(new(), now, WAIT);
         assert_eq!(request.state, State::Pending);
         assert_eq!(request.expires - request.created, WAIT);
         assert_eq!(request.task, "Fix the parser");
@@ -445,7 +506,7 @@ mod tests {
     #[test]
     fn a_request_past_its_deadline_reads_as_expired_and_takes_no_answer() {
         let now = time("2026-12-06T12:00:00Z");
-        let mut request = Request::new(new(), now);
+        let mut request = Request::new(new(), now, WAIT);
         assert_eq!(
             request.state_at(now + TimeDelta::seconds(59)),
             State::Pending
@@ -460,7 +521,7 @@ mod tests {
 
     #[test]
     fn the_refusal_says_whether_the_user_denied_or_nobody_answered() {
-        let request = Request::new(new(), Utc::now());
+        let request = Request::new(new(), Utc::now(), WAIT);
         assert!(refusal(&request, State::Approved).is_none());
         let denied = refusal(&request, State::Denied).unwrap().to_string();
         assert!(denied.contains("the user DENIED it"), "{denied}");
@@ -547,8 +608,8 @@ mod tests {
         let room = dir.path();
         let now = Utc::now();
         // Still marked pending, but its call is gone and its deadline passed.
-        let stale = Request::new(new(), now - TimeDelta::minutes(5));
-        let old = Request::new(new(), now - TimeDelta::days(2));
+        let stale = Request::new(new(), now - TimeDelta::minutes(5), WAIT);
+        let old = Request::new(new(), now - TimeDelta::days(2), WAIT);
         fs::create_dir_all(room.join(DIR))?;
         write(room, &stale)?;
         write(room, &old)?;
@@ -563,7 +624,7 @@ mod tests {
 
     #[test]
     fn an_unknown_kind_still_reads() -> Result<()> {
-        let mut value = serde_json::to_value(Request::new(new(), Utc::now()))?;
+        let mut value = serde_json::to_value(Request::new(new(), Utc::now(), WAIT))?;
         assert_eq!(value["kind"], "quota-ask");
         assert_eq!(value["state"], "pending");
         value["kind"] = "role-elevation".into();

@@ -230,17 +230,49 @@ fn data(reply: &Value) -> Value {
     serde_json::from_str(content(reply)).unwrap()
 }
 
+fn write_call_defaults(fixture: &Path, value: Value) -> Result<()> {
+    let dir = fixture.join(".config/roomia");
+    fs::create_dir_all(&dir)?;
+    fs::write(
+        dir.join("settings.json"),
+        serde_json::to_string_pretty(&json!({"call_defaults": value}))?,
+    )?;
+    Ok(())
+}
+
+fn answer_call_default_request(
+    room: &Path,
+    answer: call_approval::Answer,
+) -> std::thread::JoinHandle<Result<call_approval::Request>> {
+    let room = room.to_owned();
+    std::thread::spawn(move || {
+        for _ in 0..400 {
+            let pending = call_approval::pending(&room, Utc::now());
+            if let Some(request) = pending
+                .into_iter()
+                .find(|request| request.kind == call_approval::Kind::CallDefault)
+            {
+                call_approval::answer(&room, &request.id, answer, "test")?;
+                return Ok(request);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        anyhow::bail!("timed out waiting for call_default approval request")
+    })
+}
+
 #[test]
-fn leader_model_override_needs_a_reason_when_routing_has_a_default() -> Result<()> {
+fn leader_model_override_needs_model_reason_and_approval_from_call_defaults() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
     let routing = room.path().join("routing.toml");
-    let models = "[codex]\nmodels = ['default-model', 'other-model']\n";
-    fs::write(&routing, format!("{models}model = 'default-model'\n"))?;
+    // Legacy `model` in routing.toml is ignored; `call_defaults` in settings.json is the only default.
     fs::write(
-        room.path().join("room.toml"),
-        "[statusline.default_models]\ncodex = 'other-model'\n",
+        &routing,
+        "[codex]\nsandbox = 'off'\nmodels = ['default-model', 'other-model']\nmodel = 'ignored-legacy'\n",
     )?;
+    write_call_defaults(dir.path(), json!({"codex": {"model": "default-model"}}))?;
     let fake = dir.path().join("codex");
     fs::write(
         &fake,
@@ -258,8 +290,10 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         "plan",
         json!({"goal":"Review the patch","paths":["a","b","c","d"],"max_tasks":4}),
     )?);
+    // `reason` alone (used for plan/delegation) does NOT satisfy call_defaults: must refuse.
     let mut args = json!({
         "agent":"codex", "task":"Review the patch", "model":"other-model",
+        "reason": "standalone: plan reason should not satisfy call_defaults",
         "plan":{"id":plan["id"],"task":1},
     });
     for agent in ["codex", "auto"] {
@@ -268,45 +302,54 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         assert_eq!(refusal["result"]["isError"], true);
         let text = content(&refusal);
         assert!(
-            text.contains("codex defaults to default-model in routing.toml"),
-            "{text}"
-        );
-        assert!(
-            text.contains(
-                "add a `reason` with one or two lines explaining why this model is needed"
-            ),
+            text.contains("codex defaults to default-model in call_defaults. To call other-model, add a model_reason with one or two lines explaining why this model is needed."),
             "{text}"
         );
     }
     assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
 
+    // With `model_reason`, explicit Deny cancels the call without creating a job.
     args["agent"] = "codex".into();
-    let reason = "The patch crosses two crates.\nUse the model with more context.";
-    args["reason"] = reason.into();
-    let started = data(&mcp("call_agent", args.clone())?);
-    let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
-    assert_eq!(status["decision"]["reason"], reason);
+    let model_reason = "The patch crosses two crates.\nUse the model with more context.";
+    args["model_reason"] = model_reason.into();
+    let denier = answer_call_default_request(room.path(), call_approval::Answer::Deny);
+    let denied = mcp("call_agent", args.clone())?;
+    let req = denier.join().unwrap()?;
+    assert_eq!(req.account, "codex");
+    assert_eq!(req.detail, "model other-model (default default-model)");
+    assert_eq!(req.reason.as_deref(), Some(model_reason));
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(content(&denied).contains("DENIED"), "{}", content(&denied));
+    assert!(roomia_core::jobs::Jobs::new(&room).overview()?.is_empty());
 
-    args.as_object_mut().unwrap().remove("reason");
+    // With `model_reason` and Approve, the call runs and records `model_reason` on the job.
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
+    let started = data(&mcp("call_agent", args.clone())?);
+    approver.join().unwrap()?;
+    let status = data(&mcp("job_status", json!({"id": started["id"]}))?);
+    assert_eq!(status["model_reason"], model_reason);
+
+    // Matching the default passes without `model_reason` and without an approval request.
+    args.as_object_mut().unwrap().remove("model_reason");
     args["model"] = "default-model".into();
     args["plan"]["task"] = 2.into();
     data(&mcp("call_agent", args.clone())?);
+
+    // Only-effort default: model is unchecked, effort mismatch needs model_reason.
+    write_call_defaults(dir.path(), json!({"codex": {"effort": "high"}}))?;
     args["model"] = "other-model".into();
+    args["effort"] = "high".into();
     args["plan"]["task"] = 3.into();
-    fs::write(
-        room.path().join("room.toml"),
-        "[leader]\nrequire_model_reason = false\n",
-    )?;
     data(&mcp("call_agent", args.clone())?);
 
-    fs::write(room.path().join("room.toml"), "")?;
-    fs::write(&routing, models)?;
+    args["effort"] = "low".into();
     args["plan"]["task"] = 4.into();
-    let reply = data(&mcp("call_agent", args)?);
-    let warning = reply["model_hint"].as_str().unwrap();
+    let effort_refusal = mcp("call_agent", args.clone())?;
+    assert_eq!(effort_refusal["result"]["isError"], true);
     assert!(
-        warning.contains("Set `model` under `[codex]` in routing.toml"),
-        "{warning}"
+        content(&effort_refusal).contains("codex defaults to effort high in call_defaults"),
+        "{}",
+        content(&effort_refusal)
     );
     Ok(())
 }
@@ -1251,16 +1294,15 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     assert!(output.contains("codex: ~200k tok"), "{output}");
 
     trust_fixture(&room, dir.path())?;
-    fs::write(
-        room.path().join("routing.toml"),
-        "[opencode]\nmodel = 'example/model-free'\nsandbox = 'off'\n",
-    )?;
+    fs::write(room.path().join("routing.toml"), "[opencode]\nsandbox = 'off'\n")?;
+    write_call_defaults(dir.path(), json!({"opencode": {"model": "example/model-free"}}))?;
     let opencode = dir.path().join("opencode");
     fs::write(
         &opencode,
         "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"text\",\"sessionID\":\"s\",\"part\":{\"text\":\"done\"}}'\n",
     )?;
     fs::set_permissions(&opencode, fs::Permissions::from_mode(0o700))?;
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let replies = transcript(
         &room,
         dir.path(),
@@ -1274,11 +1316,13 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
                 4,
                 "call_agent",
                 json!({"plan":"none","agent":"opencode","task":"Format files","model":"example/paid",
+                       "model_reason": "Compare against the paid model.",
                        "session_hours": 3, "reason": "standalone: This formatting comparison needs the paid model."}),
             ),
         ],
         false,
     )?;
+    approver.join().unwrap()?;
     let configured = data(&replies[0]);
     let overridden = data(&replies[1]);
     let configured = configured["cost_estimate"].as_str().unwrap();
@@ -1318,7 +1362,11 @@ fn routes_and_retries_junior_calls_with_scripted_agents() -> Result<()> {
     trust_fixture(&room, dir.path())?;
     fs::write(
         room.path().join("routing.toml"),
-        "[opencode]\nsandbox = 'off'\nmodel = \"example/open\"\n[codex]\nmodel = \"example/codex\"\n",
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    write_call_defaults(
+        dir.path(),
+        json!({"opencode": {"model": "example/open"}, "codex": {"model": "example/codex"}}),
     )?;
     for (name, script) in [
         (
@@ -1354,6 +1402,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
     assert_eq!(route["ranked"][1]["agent"], "codex");
     assert_eq!(data(&response[1])["agent"], "codex");
     assert!(room.recent_minutes(20)?.is_empty());
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     let response = transcript(
         &room,
         dir.path(),
@@ -1367,11 +1416,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
                 2,
                 "call_agent",
                 json!({"plan":"none","agent":"auto","tier":"junior","task":"Design a cache","model":"example/explicit",
+                       "model_reason": "Exercise the same explicit model on both attempts.",
                        "reason":"standalone: Exercise the same explicit model on both attempts."}),
             ),
         ],
         false,
     )?;
+    approver.join().unwrap()?;
     for reply in &response {
         assert_eq!(data(reply)["session_id"], "fallback-thread");
         assert_eq!(data(reply)["agent"], "codex");
@@ -1427,11 +1478,13 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         String::from_utf8_lossy(&turn.stderr)
     );
     assert_eq!(String::from_utf8(turn.stdout)?.trim(), "Done");
+    let approver = answer_call_default_request(room.path(), call_approval::Answer::Approve);
     assert!(
         cli(&[
             "call",
             "--plan=none",
             "--reason=standalone: fixture work.",
+            "--model-reason=Testing CLI model override.",
             "codex",
             "Format files",
             "--model",
@@ -1440,12 +1493,14 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":30000,"output_to
         .status
         .success()
     );
+    approver.join().unwrap()?;
     assert!(fs::read_to_string(room.path().join("codex-args"))?.contains("-m\nexample/cli\n"));
 
     fs::write(
         room.path().join("routing.toml"),
         "[opencode]\nsandbox = 'off'\n",
     )?;
+    write_call_defaults(dir.path(), json!({}))?;
     assert!(
         cli(&[
             "call",
@@ -4587,9 +4642,10 @@ fn concurrent_instances_keep_separate_locks_sessions_and_costs() -> Result<()> {
     }
     fs::write(
         room.path().join("routing.toml"),
-        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nmodel = 'second-model'\nsandbox = 'off'\n\
+        "[codex2]\nadapter = 'codex'\nconfig_dir = '~/codex2'\nsandbox = 'off'\n\
          [codex3]\nadapter = 'codex'\nconfig_dir = '~/codex3'\nsandbox = 'off'\n",
     )?;
+    write_call_defaults(home, json!({"codex2": {"model": "second-model"}}))?;
     let fake = home.join("codex");
     fs::write(
         &fake,
@@ -5743,8 +5799,9 @@ printf '%s\n' "$payload"
     // With weekly cap = 5 on agy, Claude (10% used) is refused while Gemini (3% used) is eligible.
     fs::write(
         room.path().join("routing.toml"),
-        "[agy]\nweight = 10\nmodel = 'gemini-4-carbon-high'\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
+        "[agy]\nweight = 10\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
     )?;
+    write_call_defaults(home, json!({"agy": {"model": "gemini-4-carbon-high"}}))?;
     let output = cli(&room, home)
         .args(["route", "--tier", "senior", "review this"])
         .output()?;
@@ -5752,10 +5809,7 @@ printf '%s\n' "$payload"
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.starts_with("agy:"), "{stdout}");
 
-    fs::write(
-        room.path().join("routing.toml"),
-        "[agy]\nweight = 10\nmodel = 'claude-opus-5-5-high'\nlimits = { weekly = 5 }\n[codex]\nweight = 1\n",
-    )?;
+    write_call_defaults(home, json!({"agy": {"model": "claude-opus-5-5-high"}}))?;
     let output = cli(&room, home)
         .args(["route", "--tier", "senior", "review this"])
         .output()?;
@@ -7000,8 +7054,9 @@ fn job_result_and_room_lessons_use_the_agents_cost_history() -> Result<()> {
     let other = Room::init(home.join("other"))?;
     fs::write(
         room.path().join("routing.toml"),
-        "[codex]\nmodel = 'fixture'\nmodels = ['fixture']\neffort = 'high'\n",
+        "[codex]\nmodels = ['fixture']\neffort = 'high'\n",
     )?;
+    write_call_defaults(home, json!({"codex": {"model": "fixture"}}))?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -7875,11 +7930,8 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     );
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
-    // Writing: --force and the routing model, in the workspace.
-    fs::write(
-        room.path().join("routing.toml"),
-        "[cursor]\nmodel = 'composer-2.5'\n",
-    )?;
+    // Writing: --force and the call_defaults model, in the workspace.
+    write_call_defaults(root.path(), json!({"cursor": {"model": "composer-2.5"}}))?;
     let write = call(&["cursor", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");
@@ -8115,11 +8167,8 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     );
     assert!(first.ends_with("write=blocked\n"), "{first}");
 
-    // Writing: --permission-mode smart and the routing model, in the workspace.
-    fs::write(
-        room.path().join("routing.toml"),
-        "[devin]\nmodel = 'swe-2-high'\n",
-    )?;
+    // Writing: --permission-mode smart and the call_defaults model, in the workspace.
+    write_call_defaults(root.path(), json!({"devin": {"model": "swe-2-high"}}))?;
     let write = call(&["devin", "Write the file"])?;
     assert!(write.status.success(), "{}", stderr(&write));
     assert_eq!(fs::read_to_string(project.join("pwned.txt"))?, "written\n");

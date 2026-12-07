@@ -18,7 +18,7 @@ use roomia_core::{
     quota::Budgets,
     roles,
     room::Room,
-    route::{Decision, Settings, Tier, register_instance, route, unlink_instance},
+    route::{Decision, Settings, Tier, register_instance, unlink_instance},
     trust,
     view::{Mode as ViewMode, Options as ViewOptions, RoomView, RoomsIndex},
     worker,
@@ -185,9 +185,13 @@ enum Action {
         /// Task text passed to the agent.
         #[arg(allow_hyphen_values = true)]
         task: String,
-        /// Model to use instead of the agent's configured model.
+        /// Model to use instead of the account's default model.
         #[arg(long)]
         model: Option<String>,
+        /// One or two lines explaining why a model or effort different from the account's
+        /// call_defaults is needed. Kept with the job.
+        #[arg(long)]
+        model_reason: Option<String>,
         /// Use a model missing from the provider cache. Room-configured model lists still apply.
         #[arg(long)]
         allow_unknown_model: bool,
@@ -224,7 +228,7 @@ enum Action {
         /// Required. Use PLAN_ID:TASK or none. See roomia plan dispatch for ready tasks.
         #[arg(long, value_name = "PLAN_ID:TASK|none")]
         plan: Option<String>,
-        /// Explain the delegation or model. With --plan none, start with `standalone: <why>`,
+        /// Explain the delegation. With --plan none, start with `standalone: <why>`,
         /// `follow-up: <job id>` or `outside this goal: <goal name>`.
         #[arg(long)]
         reason: Option<String>,
@@ -429,7 +433,7 @@ enum ProfileAction {
     Reset,
     /// Leader: change a setting the room's profile marks in leader_may_change. Logged.
     Set {
-        /// The setting, such as room.chairs or routing.claude.model.
+        /// The setting, such as room.chairs or routing.claude.weight.
         setting: String,
         /// The new value as TOML (3, true, "10m"); a bare word is a string.
         value: String,
@@ -853,9 +857,19 @@ fn route_task(
             })
         })
         .collect();
-    let decision = route(task, tier, kind, &quotas, settings, Utc::now(), || {
-        Local::default().available(room)
-    });
+    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
+    let decision = roomia_core::route::route_with_defaults(
+        task,
+        tier,
+        kind,
+        &quotas,
+        settings,
+        &call_defaults,
+        Utc::now(),
+        || Local::default().available(room),
+    );
     let hint = quotas.iter().find_map(|quota| {
         let is_agy = installed
             .iter()
@@ -1485,6 +1499,7 @@ fn run(
             agent,
             task,
             model,
+            model_reason,
             allow_unknown_model,
             role,
             effort,
@@ -1532,6 +1547,7 @@ fn run(
                 &task,
                 calls::Options {
                     model,
+                    model_reason,
                     allow_unknown_model,
                     role,
                     effort,
@@ -1853,11 +1869,20 @@ fn run(
                         vec![agent.to_owned()]
                     };
                     let policy = RoomPolicy::load(room.path())?;
+                    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+                        .map(|file| file.settings().call_defaults.clone())
+                        .unwrap_or_default();
                     let mut names = names.into_iter().peekable();
                     while let Some(name) = names.next() {
                         let instance = core_instances::Instance::resolve(&room, &settings, &name)?;
-                        let (mut config, _) =
-                            calls::config(&name, &Default::default(), &settings, &policy);
+                        let (mut config, _) = calls::config(
+                            &name,
+                            instance.account_name(),
+                            &Default::default(),
+                            &settings,
+                            &policy,
+                            &call_defaults,
+                        );
                         instance.configure(&mut config);
                         instance.bind_login(&mut config)?;
                         let adapter = instance.adapter().adapter(config);

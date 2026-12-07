@@ -386,16 +386,9 @@ impl Room {
 }
 
 /// The routing.toml of a new room (and of one whose routing.toml went missing): the commented
-/// defaults with OpenCode on its free model, so OpenCode never falls to a paid default.
+/// defaults.
 pub(crate) fn default_routing() -> String {
-    crate::route::DEFAULT_CONFIG.replacen(
-        "[opencode]\n",
-        &format!(
-            "[opencode]\nmodel = \"{}\"\n",
-            crate::adapters::opencode::DEFAULT_FREE_MODEL
-        ),
-        1,
-    )
+    crate::route::DEFAULT_CONFIG.to_owned()
 }
 
 /// The folder that relative `workspace.path` entries are resolved from: the project folder
@@ -563,17 +556,12 @@ mod tests {
 
     use super::*;
 
-    /// W4: a routing.toml recreated by ensure_routing_config keeps OpenCode on its free model.
+    /// W4: a routing.toml recreated by ensure_routing_config matches the initial template.
     #[test]
-    fn recreated_routing_keeps_the_free_opencode_model() -> Result<()> {
+    fn recreated_routing_matches_the_default_template() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let room = Room::init(dir.path())?;
         let made = fs::read_to_string(dir.path().join("routing.toml"))?;
-        let model = format!(
-            "model = \"{}\"",
-            crate::adapters::opencode::DEFAULT_FREE_MODEL
-        );
-        assert!(made.contains(&model), "{made}");
         fs::remove_file(dir.path().join("routing.toml"))?;
         let path = room.ensure_routing_config()?;
         assert_eq!(fs::read_to_string(path)?, made);

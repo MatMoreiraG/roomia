@@ -1,6 +1,6 @@
 //! The 'leader may change' checkbox (#67, part 2).
 //!
-//! A profile marks settings with `leader_may_change = ["room.chairs", "routing.claude.model"]`.
+//! A profile marks settings with `leader_may_change = ["room.chairs", "routing.claude.weight"]`.
 //! The leader may change a marked setting at any time ([`change`]): roomia writes the new value
 //! to the room file every reader uses (room.toml, or routing.toml for `routing.AGENT.KEY`),
 //! checks the file with the room's readers, and appends what, when, why and by whom to the
@@ -104,7 +104,7 @@ pub(crate) fn target(setting: &str) -> Result<(RoomFile, Vec<String>)> {
     let parts: Vec<String> = setting.split('.').map(str::to_owned).collect();
     ensure!(
         parts.iter().all(|part| !part.is_empty()) && parts.len() >= 2,
-        "{setting:?} is not a setting: name one such as room.chairs or routing.claude.model"
+        "{setting:?} is not a setting: name one such as room.chairs or routing.claude.weight"
     );
     if parts[0] == "routing" {
         ensure!(
@@ -391,7 +391,7 @@ mod tests {
             "leader.max_unread",
             "roles.senior.max_time",
             "merge.test_timeout",
-            "routing.claude.model",
+            "routing.claude.effort",
             "routing.codex.weight",
             "routing.codex.enabled",
         ] {
@@ -469,8 +469,8 @@ mod tests {
     #[test]
     fn target_names_the_file() -> Result<()> {
         assert_eq!(
-            target("routing.claude.model")?,
-            (RoomFile::Routing, vec!["claude".into(), "model".into()])
+            target("routing.claude.effort")?,
+            (RoomFile::Routing, vec!["claude".into(), "effort".into()])
         );
         assert_eq!(target("room.chairs")?.0, RoomFile::Room);
         for bad in ["chairs", "room.", "routing.claude", "nope.x", ""] {

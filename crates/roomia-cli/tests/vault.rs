@@ -119,10 +119,16 @@ impl Project {
     fn start_agent(&self, draft: &str, options: &[&str]) -> Result<Value> {
         let home = self.dir.path().join("home");
         fs::create_dir_all(home.join("vault-chair"))?;
+        let config_dir = home.join("config/roomia");
+        fs::create_dir_all(&config_dir)?;
+        fs::write(
+            config_dir.join("settings.json"),
+            r#"{"call_defaults": {"vault-chair": {"model": "fixture-model"}}}"#,
+        )?;
         fs::write(
             self.path().join(".roomia/routing.toml"),
             "[vault-chair]\nadapter = 'codex'\nconfig_dir = '~/vault-chair'\nrole = 'junior'\n\
-             sandbox = 'off'\nmodel = 'fixture-model'\n",
+             sandbox = 'off'\n",
         )?;
         let fake = home.join("codex");
         fs::write(

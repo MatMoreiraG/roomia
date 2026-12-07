@@ -7,7 +7,6 @@ use crate::{
     call_policy::{DEFAULT_TIMEOUT, field},
     estimates::{Estimates, Limit, limit},
     jobs::{JobSummary, Status},
-    route::Settings,
     settings::{self, SettingsFile},
 };
 
@@ -90,6 +89,7 @@ impl Default for Config {
 impl Config {
     pub fn load(home: Option<&Path>, room: &Path) -> Self {
         let mut config = Self::default();
+        let mut call_defaults = None;
         if let Some(home) = home {
             let dir = settings::config_dir_for(home);
             if let Ok(text) = fs::read_to_string(dir.join("config.toml")) {
@@ -102,19 +102,17 @@ impl Config {
                 if let Some(table) = file.section_toml("statusline") {
                     let _ = config.apply_fields(table);
                 }
+                call_defaults = Some(file.settings().call_defaults.clone());
             }
         }
         if let Ok(text) = fs::read_to_string(room.join("room.toml")) {
             let _ = config.apply(&text, false);
         }
-        // An agent's `model` in routing.toml is its default; `[statusline.default_models]` wins.
-        if let Ok(settings) = Settings::load(room) {
-            for agent in settings.agents() {
-                if let Some(model) = settings.configured_model(agent) {
-                    config
-                        .default_models
-                        .entry(agent.to_owned())
-                        .or_insert_with(|| model.to_owned());
+        // An account's `call_defaults.<account>.model` is its default; `[statusline.default_models]` wins.
+        if let Some(call_defaults) = call_defaults {
+            for (account, entry) in call_defaults {
+                if let Some(model) = entry.model {
+                    config.default_models.entry(account).or_insert(model);
                 }
             }
         }
@@ -609,19 +607,22 @@ mod tests {
     }
 
     #[test]
-    fn routing_models_are_the_defaults_unless_the_statusline_table_overrides() -> anyhow::Result<()>
-    {
+    fn call_defaults_models_are_the_defaults_unless_the_statusline_table_overrides()
+    -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
         let room = tempfile::tempdir()?;
+        let config_dir = home.path().join(".config/roomia");
+        fs::create_dir_all(&config_dir)?;
         fs::write(
-            room.path().join("routing.toml"),
-            "[opencode]\nmodel = 'opencode/deepseek-v4.1-flash-free'\n[claude3]\nadapter = 'claude'\nmodel = 'claude-sonnet-5-5'\n[codex]\ntiers = ['senior']\n",
+            config_dir.join(settings::FILE_NAME),
+            r#"{"call_defaults": {"opencode": {"model": "opencode/deepseek-v4.1-flash-free"}, "claude3": {"model": "claude-sonnet-5-5"}}}"#,
         )?;
         fs::write(
             room.path().join("room.toml"),
             "[statusline.default_models]\nclaude3 = 'claude-opus-5-5'\n",
         )?;
-        let config = Config::load(None, room.path());
-        // routing.toml gives the default, so the same model is hidden.
+        let config = Config::load(Some(home.path()), room.path());
+        // call_defaults gives the default, so the same model is hidden.
         assert_eq!(
             config.shown_model("opencode", Some("opencode/deepseek-v4.1-flash-free")),
             None
@@ -631,7 +632,7 @@ mod tests {
             config.shown_model("opencode", Some("other")).as_deref(),
             Some("other")
         );
-        // The statusline table wins over routing.toml.
+        // The statusline table wins over call_defaults.
         assert_eq!(config.shown_model("claude3", Some("claude-opus-5-5")), None);
         assert_eq!(
             config
@@ -639,7 +640,7 @@ mod tests {
                 .as_deref(),
             Some("claude-sonnet-5-5")
         );
-        // No model in routing.toml means no default: any explicit model shows.
+        // No model in call_defaults means no default: any explicit model shows.
         assert_eq!(
             config.shown_model("codex", Some("gpt-6.2-sol")).as_deref(),
             Some("gpt-6.2-sol")

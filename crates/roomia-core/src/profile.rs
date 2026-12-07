@@ -701,10 +701,6 @@ mod tests {
         );
         assert!(rendered.room.starts_with(roles::ROOM_DEFAULTS));
         assert_eq!(room_profile(&rendered.room)?.as_deref(), Some(STANDARD));
-        assert!(
-            STANDARD_TEXT.contains(crate::adapters::opencode::DEFAULT_FREE_MODEL),
-            "the standard profile keeps the OpenCode default model"
-        );
         Ok(())
     }
 
@@ -724,11 +720,10 @@ worktrees = false
 [roles]
 operator = false
 [routing.claude]
-model = "opus"
 weight = 5
 tiers = ["junior", "senior"]
 [routing.claude2]
-model = "sonnet"
+weight = 3
 "#,
         )?;
         assert_eq!(profile.description.as_deref(), Some("small"));
@@ -744,9 +739,9 @@ model = "sonnet"
         assert!(!roles::Policy::from_table(toml::from_str(&rendered.room)?, true)?.operator);
         assert_eq!(room_profile(&rendered.room)?.as_deref(), Some("test"));
         let settings = Settings::parse_at(&rendered.routing, dir.path())?;
-        assert_eq!(settings.model("claude"), Some("opus"));
+        assert_eq!(settings.ranking("claude").map(|(_, _, w)| w), Some(5));
         assert_eq!(settings.adapter("claude2"), Some("claude"));
-        assert_eq!(settings.model("claude2"), Some("sonnet"));
+        assert_eq!(settings.ranking("claude2").map(|(_, _, w)| w), Some(3));
         assert_eq!(
             settings.config_dir("claude2"),
             Some(login.canonicalize()?.as_path())
@@ -853,7 +848,7 @@ weekly_cap = 80
             ("agents = []\n", "at least one"),
             ("agents = [\"codex\", \"codex\"]\n", "twice"),
             (
-                "agents = [\"codex\"]\n[routing.claude]\nmodel = \"opus\"\n",
+                "agents = [\"codex\"]\n[routing.claude]\nweight = 5\n",
                 "missing from agents",
             ),
             (

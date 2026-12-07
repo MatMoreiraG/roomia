@@ -355,6 +355,7 @@ pub(crate) mod tests {
             agent: "codex2".into(),
             account: Some("work".into()),
             model: Some("gpt-9".into()),
+            model_reason: None,
             effort: None,
             role: None,
             status,

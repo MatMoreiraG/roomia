@@ -179,6 +179,8 @@ pub(crate) struct Job {
     plan_task: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outside_plan_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_reason: Option<String>,
     /// The leader run (`ROOMIA_LEADER_RUN`) that started the job, when there was one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parent_session: Option<String>,
@@ -290,6 +292,7 @@ impl Job {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            model_reason: None,
             parent_session: None,
             paths: Vec::new(),
             vault: None,
@@ -734,6 +737,7 @@ pub(crate) struct JobSnapshot {
 pub struct Submission {
     pub plan_task: Option<TaskRef>,
     pub outside_plan_reason: Option<String>,
+    pub model_reason: Option<String>,
     pub paths: Vec<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
@@ -1684,6 +1688,7 @@ impl Jobs {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            model_reason: None,
             parent_session: None,
             paths: Vec::new(),
             vault: None,
@@ -1785,6 +1790,7 @@ impl Jobs {
         job.paths = submission.paths;
         job.decision = submission.decision;
         job.outside_plan_reason = submission.outside_plan_reason;
+        job.model_reason = submission.model_reason;
         if let Some(link) = link {
             let task = &link.plan.tasks[link.task_index];
             job.plan_id = Some(link.plan.id.clone());
@@ -2690,6 +2696,7 @@ impl Jobs {
             agent: job.agent,
             account: job.account.map(|id| names.show(&id).to_owned()),
             model: job.model,
+            model_reason: job.model_reason,
             effort: job.effort,
             role: job.role,
             status: job.status,
@@ -3441,6 +3448,7 @@ impl Jobs {
             "overrun": job.overrun, "decision": job.decision,
             "plan_id": job.plan_id, "plan_task": job.plan_task,
             "outside_plan_reason": job.outside_plan_reason,
+            "model_reason": job.model_reason,
             "parent_session": job.parent_session,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),

@@ -592,11 +592,12 @@ fn tools(room: &Room) -> Vec<Value> {
             {"type": "string", "enum": ["none"]}
         ]
     });
-    let call_reason = json!({"type": "string", "description": "With plan none, start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Several jobs sharing one goal belong in `plan` with linked calls. For a linked call, explain the delegation or model choice when needed. Kept with the job."});
+    let call_reason = json!({"type": "string", "description": "With plan none, start with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Several jobs sharing one goal belong in `plan` with linked calls. Kept with the job."});
+    let model_reason = json!({"type": "string", "description": "One or two lines explaining why a model or effort different from the account's call_defaults is needed. Opens a 60 s approval card in the Roomia app (approved automatically if unanswered, cancelled if denied). Kept with the job."});
     let mut call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
-        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}}),
+        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}}),
         &["task", "plan"],
     );
     call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
@@ -729,7 +730,7 @@ fn tools(room: &Room) -> Vec<Value> {
         tool(
             "profile_change",
             "Leader only. Change a room setting that the room's profile marks 'leader may change' (room_status profile.leader_may_change). The change is logged with what, when, why and who, and the room still follows its profile. A fixed setting is refused with the reason; quota, trust and commit or push permission are never changeable.",
-            json!({"setting": {"type": "string", "description": "Such as room.chairs or routing.claude.model."}, "value": {"description": "The new value: a number, boolean, string or array."}, "reason": {"type": "string", "description": "Why, in one line. Kept in the change log."}}),
+            json!({"setting": {"type": "string", "description": "Such as room.chairs or routing.claude.weight."}, "value": {"description": "The new value: a number, boolean, string or array."}, "reason": {"type": "string", "description": "Why, in one line. Kept in the change log."}}),
             &["setting", "value", "reason"],
         ),
     ]
@@ -821,6 +822,10 @@ fn call_tool(
             let model = args
                 .get("model")
                 .map(|_| string("model").map(str::to_owned))
+                .transpose()?;
+            let model_reason = args
+                .get("model_reason")
+                .map(|_| string("model_reason").map(str::to_owned))
                 .transpose()?;
             let effort = args
                 .get("effort")
@@ -932,6 +937,7 @@ fn call_tool(
                 task,
                 calls::Options {
                     model,
+                    model_reason,
                     allow_unknown_model,
                     role,
                     effort,
@@ -945,6 +951,7 @@ fn call_tool(
                     background,
                     mcp: true,
                     interactive: true,
+                    call_default_wait: None,
                     decision,
                     continuation,
                     plan: Some(plan),
@@ -957,6 +964,9 @@ fn call_tool(
                     && let Some(agent) = result["agent"].as_str()
                 {
                     let settings = Settings::load(room.path()).ok();
+                    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+                        .map(|file| file.settings().call_defaults.clone())
+                        .unwrap_or_default();
                     let free = args["model"].as_str().and_then(|model| {
                         (settings.as_ref()?.adapter(agent) == Some("opencode"))
                             .then(|| posture::is_free("opencode", None, Some(model)))
@@ -967,7 +977,7 @@ fn call_tool(
                         free,
                         model: args["model"]
                             .as_str()
-                            .or_else(|| settings.as_ref()?.model(agent)),
+                            .or_else(|| settings.as_ref()?.default_model(agent, &call_defaults)),
                         effort: estimated_effort.or_else(|| settings.as_ref()?.effort(agent)),
                     };
                     result["cost_estimate"] =

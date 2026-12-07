@@ -659,7 +659,9 @@ impl MiscTab {
                     .context("HOME or XDG_CONFIG_HOME is required")?
                     .join("budgets.toml"),
             ),
-            Self::Routing => room.map(|room| room.join("routing.toml")),
+            Self::Routing => room
+                .map(|room| room.join("routing.toml"))
+                .or_else(settings::path),
             Self::Accounts => Some(accounts::store()?),
             Self::Trust => Some(trust::path()?),
         })
@@ -675,6 +677,21 @@ const BUDGET_FIELDS: &[Row] = &[
     row("five_hour_cap", "5 h cap", RowKind::Whole, CAP_HELP),
     row("weekly_ask", "Weekly ask", RowKind::Whole, ASK_HELP),
     row("weekly_cap", "Weekly cap", RowKind::Whole, CAP_HELP),
+];
+
+const CALL_DEFAULT_FIELDS: &[Row] = &[
+    row(
+        "call_defaults.model",
+        "Default model",
+        RowKind::Text,
+        "Default model for this account in settings.json (empty: no default). Calling another model needs model_reason and approval.",
+    ),
+    row(
+        "call_defaults.effort",
+        "Default effort",
+        RowKind::Text,
+        "Default effort for this account in settings.json (empty: no default). Calling another effort needs model_reason and approval.",
+    ),
 ];
 
 const ROUTING_FIELDS: &[Row] = &[
@@ -696,7 +713,6 @@ const ROUTING_FIELDS: &[Row] = &[
         RowKind::Whole,
         "Higher weights rank first.",
     ),
-    row("model", "Model", RowKind::Text, "Default model for calls."),
     row(
         "sandbox",
         "Sandbox",
@@ -869,7 +885,10 @@ pub struct MiscEditable {
 
 enum MiscFile {
     Budgets(Box<BudgetsFile>),
-    Routing { room: PathBuf, seen: Seen },
+    Routing {
+        room: Option<(PathBuf, Seen)>,
+        settings_file: Option<Box<settings::SettingsFile>>,
+    },
 }
 
 pub struct MiscGroup {
@@ -910,6 +929,11 @@ impl MiscSource {
             if let Ok(path) = accounts::store() {
                 watch(path);
             }
+            if self.tab == MiscTab::Routing
+                && let Some(settings_path) = settings::path()
+            {
+                watch(settings_path);
+            }
             if let Some(room) = &room {
                 watch(room.join("room.toml"));
                 if self.tab == MiscTab::Budgets {
@@ -931,11 +955,7 @@ impl MiscSource {
                     room.as_deref(),
                 )
                 .map(MiscData::Editable),
-                MiscTab::Routing => read_routing(
-                    room.as_deref()
-                        .context("No room selected in the main window.")?,
-                )
-                .map(MiscData::Editable),
+                MiscTab::Routing => read_routing(room.as_deref()).map(MiscData::Editable),
                 MiscTab::Accounts => read_accounts().map(MiscData::Entries),
                 MiscTab::Trust => Ok(MiscData::Entries(
                     trust::entries()?
@@ -1070,89 +1090,162 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
     })
 }
 
-fn read_routing(room: &Path) -> anyhow::Result<MiscEditable> {
-    let seen = Seen::read(room)?;
-    let table: toml::Table = toml::from_str(seen.routing_text()).context("reading routing.toml")?;
-    let settings = route::Settings::parse_at(seen.routing_text(), room)?;
-    let profile = profile::room_profile(seen.room_text())?
-        .map(|name| Profile::load(&name))
-        .transpose()?;
-    let difference = profile
+fn read_routing(room: Option<&Path>) -> anyhow::Result<MiscEditable> {
+    let registered: Vec<String> = accounts::all()
+        .into_iter()
+        .map(|account| account.name)
+        .collect();
+    read_routing_with(room, settings::path().as_deref(), &registered)
+}
+
+fn read_routing_with(
+    room: Option<&Path>,
+    settings_path: Option<&Path>,
+    registered_accounts: &[String],
+) -> anyhow::Result<MiscEditable> {
+    let settings_file = settings_path
+        .map(settings::SettingsFile::load)
+        .transpose()?
+        .map(Box::new);
+    let call_defaults = settings_file
         .as_ref()
-        .map(|profile| custom::compare(room, profile, account_dir))
-        .transpose()?;
-    let mut agents: BTreeSet<_> = settings.agents().map(str::to_owned).collect();
-    let mut markers = BTreeMap::new();
-    if let Some(difference) = difference {
-        for (changes, marker) in [
-            (difference.custom, "(custom)"),
-            (difference.leader, "(leader)"),
-        ] {
-            for setting in changes {
-                if setting
-                    .path
-                    .first()
-                    .is_some_and(|section| section == "routing")
-                {
-                    agents.insert(setting.path[1].clone());
-                    markers.insert(setting.name(), marker);
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
+
+    let (seen, table, routing_settings, markers, mut accounts) = if let Some(room) = room {
+        let seen = Seen::read(room)?;
+        let table: toml::Table =
+            toml::from_str(seen.routing_text()).context("reading routing.toml")?;
+        let routing_settings = route::Settings::parse_at(seen.routing_text(), room)?;
+        let profile = profile::room_profile(seen.room_text())?
+            .map(|name| Profile::load(&name))
+            .transpose()?;
+        let difference = profile
+            .as_ref()
+            .map(|profile| custom::compare(room, profile, account_dir))
+            .transpose()?;
+        let mut accounts: BTreeSet<_> = routing_settings.agents().map(str::to_owned).collect();
+        let mut markers = BTreeMap::new();
+        if let Some(difference) = difference {
+            for (changes, marker) in [
+                (difference.custom, "(custom)"),
+                (difference.leader, "(leader)"),
+            ] {
+                for setting in changes {
+                    if setting
+                        .path
+                        .first()
+                        .is_some_and(|section| section == "routing")
+                    {
+                        accounts.insert(setting.path[1].clone());
+                        markers.insert(setting.name(), marker);
+                    }
                 }
             }
         }
+        (
+            Some((room.to_owned(), seen)),
+            Some(table),
+            Some(routing_settings),
+            markers,
+            accounts,
+        )
+    } else {
+        let defaults = route::Settings::default();
+        let accounts: BTreeSet<_> = defaults.agents().map(str::to_owned).collect();
+        (None, None, None, BTreeMap::new(), accounts)
+    };
+
+    for account in registered_accounts {
+        accounts.insert(account.clone());
     }
-    let groups = agents
+    for account in call_defaults.keys() {
+        accounts.insert(account.clone());
+    }
+
+    let groups = accounts
         .into_iter()
         .map(|name| {
-            let adapter = settings.adapter(&name);
-            let fields = table.get(&name).and_then(toml::Value::as_table);
-            let rows = routing_fields(adapter.unwrap_or(&name))
+            let entry = call_defaults.get(&name);
+            let mut rows: Vec<MiscRow> = CALL_DEFAULT_FIELDS
+                .iter()
+                .copied()
                 .map(|field| {
-                    let key = format!("routing.{name}.{}", field.key);
-                    let marker = markers.get(&key).copied();
-                    let raw = fields.and_then(|fields| match field.key.split_once('.') {
-                        Some((parent, child)) => fields.get(parent)?.get(child),
-                        None => fields.get(field.key),
-                    });
-                    let value = match (field.key, raw) {
-                        ("adapter", _) => adapter.unwrap_or_default().to_owned(),
-                        ("config_dir", _) => settings
-                            .config_dir(&name)
-                            .map_or_else(String::new, |dir| dir.display().to_string()),
-                        ("models" | "args", Some(raw)) => raw.to_string(),
-                        ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
-                        (_, Some(raw)) => room_value(Some(raw)),
-                        ("tiers", None) => {
-                            settings
-                                .ranking(&name)
-                                .map_or_else(String::new, |(tiers, _, _)| {
-                                    tiers
-                                        .iter()
-                                        .map(|tier| tier.name())
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                })
-                        }
-                        ("enabled", None) => settings
-                            .ranking(&name)
-                            .is_some_and(|(_, enabled, _)| enabled)
-                            .to_string(),
-                        ("weight", None) => settings
-                            .ranking(&name)
-                            .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
+                    let sub = field
+                        .key
+                        .strip_prefix("call_defaults.")
+                        .unwrap_or(field.key);
+                    let key = format!("call_defaults.{name}.{sub}");
+                    let value = match sub {
+                        "model" => entry.and_then(|d| d.model.clone()).unwrap_or_default(),
+                        "effort" => entry.and_then(|d| d.effort.clone()).unwrap_or_default(),
                         _ => String::new(),
                     };
                     MiscRow {
                         field,
                         key,
-                        marker,
                         value,
+                        marker: None,
                         note: None,
-                        editable: adapter.is_some()
-                            && !matches!(field.key, "adapter" | "config_dir"),
+                        editable: settings_file.is_some(),
                     }
                 })
-                .filter(|row| adapter.is_some() || row.marker.is_some())
                 .collect();
+
+            if let Some(settings) = &routing_settings {
+                let adapter = settings.adapter(&name);
+                let fields = table
+                    .as_ref()
+                    .and_then(|table| table.get(&name))
+                    .and_then(toml::Value::as_table);
+                rows.extend(
+                    routing_fields(adapter.unwrap_or(&name))
+                        .map(|field| {
+                            let key = format!("routing.{name}.{}", field.key);
+                            let marker = markers.get(&key).copied();
+                            let raw = fields.and_then(|fields| match field.key.split_once('.') {
+                                Some((parent, child)) => fields.get(parent)?.get(child),
+                                None => fields.get(field.key),
+                            });
+                            let value = match (field.key, raw) {
+                                ("adapter", _) => adapter.unwrap_or_default().to_owned(),
+                                ("config_dir", _) => settings
+                                    .config_dir(&name)
+                                    .map_or_else(String::new, |dir| dir.display().to_string()),
+                                ("models" | "args", Some(raw)) => raw.to_string(),
+                                ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
+                                (_, Some(raw)) => room_value(Some(raw)),
+                                ("tiers", None) => settings
+                                    .ranking(&name)
+                                    .map_or_else(String::new, |(tiers, _, _)| {
+                                        tiers
+                                            .iter()
+                                            .map(|tier| tier.name())
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    }),
+                                ("enabled", None) => settings
+                                    .ranking(&name)
+                                    .is_some_and(|(_, enabled, _)| enabled)
+                                    .to_string(),
+                                ("weight", None) => settings
+                                    .ranking(&name)
+                                    .map_or_else(String::new, |(_, _, weight)| weight.to_string()),
+                                _ => String::new(),
+                            };
+                            MiscRow {
+                                field,
+                                key,
+                                marker,
+                                value,
+                                note: None,
+                                editable: adapter.is_some()
+                                    && !matches!(field.key, "adapter" | "config_dir"),
+                            }
+                        })
+                        .filter(|row| adapter.is_some() || row.marker.is_some()),
+                );
+            }
             MiscGroup {
                 name,
                 note: None,
@@ -1162,8 +1255,8 @@ fn read_routing(room: &Path) -> anyhow::Result<MiscEditable> {
         .collect();
     Ok(MiscEditable {
         file: MiscFile::Routing {
-            room: room.to_owned(),
-            seen,
+            room: seen,
+            settings_file,
         },
         groups,
     })
@@ -1216,7 +1309,32 @@ impl MiscAction {
                 };
                 self.save_budget(&mut file)
             }
-            MiscFile::Routing { room, seen } => {
+            MiscFile::Routing {
+                room,
+                settings_file,
+            } => {
+                if self.key.starts_with("call_defaults.") {
+                    let file = settings_file
+                        .as_deref()
+                        .context("HOME or XDG_CONFIG_HOME is required to save settings.json")?;
+                    let mut file = if keep_mine {
+                        settings::SettingsFile::load(file.path())?
+                    } else {
+                        file.clone()
+                    };
+                    if let Some(value) = &self.value {
+                        let text = value
+                            .as_str()
+                            .context("Default model and effort must be text.")?;
+                        file.set(&self.key, serde_json::Value::String(text.to_owned()))?;
+                    } else {
+                        file.unset(&self.key)?;
+                    }
+                    return Ok(());
+                }
+                let (room, seen) = room
+                    .as_ref()
+                    .context("No room selected in the main window.")?;
                 let fresh;
                 let seen = if keep_mine {
                     fresh = Seen::read(room)?;
@@ -1292,6 +1410,7 @@ mod tests {
         let codex = keys("codex");
         assert_eq!(codex.len(), routing_fields("codex").count());
         assert!(codex.contains("limits.five_hour") && codex.contains("sandbox"));
+        assert!(!codex.contains("model"));
         assert!(!codex.contains("plan"));
         assert!(keys("copilot").contains("plan"));
         assert!(keys("local").contains("backend"));
@@ -1323,7 +1442,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a,b", "two words"]
         );
-        assert_eq!(routing("model", "")?.value, None);
+        assert_eq!(routing("effort", "")?.value, None);
         assert!(budget_percent("weekly_cap", Some(-1)).is_err());
         assert!(budget_percent("weekly_cap", Some(256)).is_err());
         Ok(())
@@ -1370,11 +1489,11 @@ mod tests {
             key: "routing.codex.weight".into(),
             value: Some(toml::Value::Integer(13)),
         };
-        let page = read_routing(dir.path())?;
+        let page = read_routing_with(Some(dir.path()), None, &[])?;
         action.run(&page, false)?;
         let error = action.run(&page, false).unwrap_err();
         assert!(custom::changed_on_disk(&error), "{error:#}");
-        let fresh = read_routing(dir.path())?;
+        let fresh = read_routing_with(Some(dir.path()), None, &[])?;
         let row = fresh
             .groups
             .iter()
@@ -1383,6 +1502,82 @@ mod tests {
             .unwrap();
         assert_eq!(row.marker, Some("(custom)"));
         assert_eq!(row.value, "13");
+        Ok(())
+    }
+
+    #[test]
+    fn routing_editor_shows_one_chip_per_account_and_writes_call_defaults() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let settings_path = dir.path().join("settings.json");
+        let registered = vec!["claude2".to_owned(), "claude3".to_owned()];
+        let page = read_routing_with(None, Some(&settings_path), &registered)?;
+        let chips: Vec<&str> = page.groups.iter().map(|group| group.name.as_str()).collect();
+        for account in ["claude", "claude2", "claude3", "codex", "agy"] {
+            assert!(chips.contains(&account), "missing chip for {account}: {chips:?}");
+        }
+        let claude2 = page
+            .groups
+            .iter()
+            .find(|group| group.name == "claude2")
+            .unwrap();
+        let model_row = claude2
+            .rows
+            .iter()
+            .find(|row| row.key == "call_defaults.claude2.model")
+            .unwrap();
+        let effort_row = claude2
+            .rows
+            .iter()
+            .find(|row| row.key == "call_defaults.claude2.effort")
+            .unwrap();
+        assert!(model_row.editable && effort_row.editable);
+        assert_eq!(model_row.value, "");
+        assert_eq!(effort_row.value, "");
+
+        let set_model = MiscAction::from_text(
+            MiscTab::Routing,
+            &model_row.key,
+            model_row.field,
+            "sonnet",
+        )?;
+        set_model.run(&page, false)?;
+        // Second save against the same snapshot sees the disk change.
+        let stale = set_model.run(&page, false).unwrap_err();
+        assert!(custom::changed_on_disk(&stale), "{stale:#}");
+
+        let page = read_routing_with(None, Some(&settings_path), &registered)?;
+        let set_effort = MiscAction::from_text(
+            MiscTab::Routing,
+            &effort_row.key,
+            effort_row.field,
+            "high",
+        )?;
+        set_effort.run(&page, false)?;
+
+        let saved = settings::SettingsFile::load(&settings_path)?;
+        assert_eq!(
+            saved.settings().call_defaults["claude2"],
+            settings::CallDefault {
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+            }
+        );
+
+        // Clearing a field with empty text unsets it.
+        let page = read_routing_with(None, Some(&settings_path), &registered)?;
+        let clear_model = MiscAction::from_text(
+            MiscTab::Routing,
+            "call_defaults.claude2.model",
+            model_row.field,
+            "",
+        )?;
+        clear_model.run(&page, false)?;
+        let saved = settings::SettingsFile::load(&settings_path)?;
+        assert_eq!(saved.settings().call_defaults["claude2"].model, None);
+        assert_eq!(
+            saved.settings().call_defaults["claude2"].effort.as_deref(),
+            Some("high")
+        );
         Ok(())
     }
 

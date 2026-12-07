@@ -224,6 +224,7 @@ mod tests {
                 detail: "reached: 5 h 72% (ask 70, cap 85)".into(),
                 percent: Some(72.0),
                 role: None,
+                reason: None,
                 task: "Fix it",
             },
         )
@@ -242,5 +243,29 @@ mod tests {
             State::Denied
         );
         assert!(read(&rooms, Utc::now()).is_empty());
+
+        let override_req = call_approval::file(
+            &room,
+            New {
+                kind: Kind::CallDefault,
+                agent: "claude2",
+                account: "claude2",
+                detail: "model opus (default sonnet)".into(),
+                percent: None,
+                role: None,
+                reason: Some("Needs deeper architectural reasoning."),
+                task: "Design the queue",
+            },
+        )
+        .unwrap();
+        let found = read(&rooms, Utc::now());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].request.id, override_req.id);
+        assert_eq!(found[0].account, "claude2");
+        assert_eq!(found[0].request.detail, "model opus (default sonnet)");
+        assert_eq!(
+            found[0].request.reason.as_deref(),
+            Some("Needs deeper architectural reasoning.")
+        );
     }
 }

@@ -20,6 +20,9 @@ use crate::account;
 /// Installed accounts, plus the leader's own even when the room never calls it.
 fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
     let settings = Settings::load(room.path())?;
+    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
     let instances = instances::quota_instances(room.path(), &settings, None)?;
     let budgets = Budgets::load(Some(room.path()));
     let names = Names::load();
@@ -43,7 +46,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         let free = posture::is_free(
             instance.adapter().name(),
             None,
-            settings.model(instance.name()),
+            settings.default_model(instance.account_name(), &call_defaults),
         );
         if let Some((account, _)) = accounts.iter_mut().find(|(_, other)| *other == key) {
             account.agents.push(instance.name().to_owned());
@@ -132,6 +135,9 @@ pub fn estimate(
     let (setup, costs) = estimate_inputs(room, client)?;
     let names = Names::load();
     let settings = Settings::load(room.path())?;
+    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
     Ok(action_cost::estimate(
         &setup,
         &costs,
@@ -139,7 +145,7 @@ pub fn estimate(
             agent,
             name: names.show(agent),
             free: None,
-            model: settings.model(agent),
+            model: settings.default_model(agent, &call_defaults),
             effort: settings.effort(agent),
         }),
         task,

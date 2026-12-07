@@ -148,7 +148,7 @@ fn init_with_a_profile_writes_its_settings_and_the_default_comes_from_config() -
     fixture.profile(
         "small",
         "description = \"two chairs\"\nagents = [\"codex\"]\n[room]\nchairs = 2\n\
-         [routing.codex]\nmodel = \"gpt-test\"\n",
+         [routing.codex]\nweight = 7\n",
     )?;
     fs::write(
         fixture.home().join(".config/roomia/config.toml"),
@@ -163,9 +163,9 @@ fn init_with_a_profile_writes_its_settings_and_the_default_comes_from_config() -
     assert!(config.contains("[room]\nchairs = 2\n"), "{config}");
     let routing = fs::read_to_string(room.join("routing.toml"))?;
     let settings = Settings::parse_at(&routing, &room)?;
-    assert_eq!(settings.model("codex"), Some("gpt-test"));
+    assert_eq!(settings.ranking("codex").map(|(_, _, w)| w), Some(7));
     assert_eq!(table(&routing, "claude"), ["enabled = false"]);
-    assert!(table(&routing, "codex").contains(&"model = \"gpt-test\"".to_owned()));
+    assert!(table(&routing, "codex").contains(&"weight = 7".to_owned()));
     // The room comes up: the check passes and `agents` shows the profile's settings.
     let agents = fixture.roomia(&["agents"])?;
     assert!(agents.status.success(), "{}", stderr(&agents));
@@ -332,7 +332,7 @@ fn profile_list_and_show() -> Result<()> {
     fixture.profile("copy", &shown)?;
     let copy = fixture.roomia(&["profile", "show", "copy"])?;
     assert!(copy.status.success(), "{}", stderr(&copy));
-    assert!(stdout(&copy).contains("[routing.opencode]"));
+    assert!(stdout(&copy).contains("description = "));
 
     let broken = fixture.roomia(&["profile", "show", "broken"])?;
     assert!(!broken.status.success());
@@ -418,8 +418,6 @@ fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() ->
         "",         // leader.max_unread
         "",         // its checkbox
         "",         // merge.sandbox_tests, no checkbox
-        "gpt-test", // codex model
-        "y",        // leader may change it
         "n",        // not the default
     ]
     .join("\n");
@@ -441,16 +439,12 @@ fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() ->
     );
     let text = fs::read_to_string(fixture.config().join("profiles/team.toml"))?;
     assert!(
-        text.contains("leader_may_change = [\"room.chairs\", \"routing.codex.model\"]"),
+        text.contains("leader_may_change = [\"room.chairs\"]"),
         "{text}"
     );
     assert!(text.contains("agents = [\"codex\"]"), "{text}");
     assert!(text.contains("chairs = 3"), "{text}");
     assert!(text.contains("timeout = \"5m\""), "{text}");
-    assert!(
-        text.contains("[routing.codex]\nmodel = \"gpt-test\""),
-        "{text}"
-    );
     assert!(!fixture.config().join("config.toml").exists());
     assert!(!fixture.config().join("settings.json").exists());
 

@@ -183,7 +183,10 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         .as_ref()
         .and_then(|rules| policy.capabilities(&rules.default_role).ok())
         .map_or(Effort::Max, |capabilities| capabilities.max_effort);
-    let model = settings.model(agent.name());
+    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
+    let model = settings.default_model(agent.account_name(), &call_defaults);
     Ok(json!({
         "agent": name, "label": settings.label(name), "card": card,
         "quota": quota_state(&quota),

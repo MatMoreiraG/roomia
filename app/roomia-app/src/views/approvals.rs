@@ -104,6 +104,10 @@ impl RoomiaApp {
                 "It asks for the {} role, above this agent's highest role.",
                 request.role.as_deref().unwrap_or("unknown")
             ),
+            (Kind::CallDefault, _) => format!(
+                "This overrides account {}'s default model or effort.",
+                pending.account
+            ),
             (Kind::Other, _) => format!("This uses account {}.", pending.account),
         };
         let others = self.approvals.count().saturating_sub(1);
@@ -142,12 +146,22 @@ impl RoomiaApp {
             .child(who)
             .child(why)
             .child(mono(request.detail.clone()))
+            .when_some(request.reason.clone(), |el, reason| {
+                el.child(
+                    div()
+                        .text_size(px(s.text_label))
+                        .text_color(hsla(c.text))
+                        .child(reason),
+                )
+            })
             .when(!request.task.is_empty(), |el| {
                 el.child(mono(request.task.clone()))
             })
-            .child(format!(
-                "{left} s left. With no answer the call is refused."
-            ))
+            .child(if request.kind == Kind::CallDefault {
+                format!("{left} s left. With no answer the call is approved automatically.")
+            } else {
+                format!("{left} s left. With no answer the call is refused.")
+            })
             .when(others > 0, |el| {
                 el.child(
                     div()

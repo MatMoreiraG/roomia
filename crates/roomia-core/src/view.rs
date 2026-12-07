@@ -109,6 +109,8 @@ pub struct JobView {
     pub agent: String,
     pub account: Option<String>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reason: Option<String>,
     pub effort: Option<Effort>,
     pub role: Option<String>,
     pub status: Status,

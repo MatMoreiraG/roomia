@@ -48,7 +48,7 @@ pub const FILE: &str = "profile-custom.toml";
 /// One setting whose room value differs from the profile's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setting {
-    /// The keys from the top: `["room", "chairs"]` or `["routing", "claude", "model"]`.
+    /// The keys from the top: `["room", "chairs"]` or `["routing", "claude", "weight"]`.
     pub path: Vec<String>,
     /// The profile's value; `None` when the profile does not set it.
     pub profile: Option<toml::Value>,
@@ -437,7 +437,7 @@ pub fn changed_on_disk(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SaveError>() == Some(&SaveError::ChangedOnDisk)
 }
 
-/// The user sets one room setting (`room.chairs`, `routing.claude.model`) to `value`. The name
+/// The user sets one room setting (`room.chairs`, `routing.claude.weight`) to `value`. The name
 /// must be a room setting and the new file must pass the room's readers, so an unknown key or a
 /// bad value writes nothing. Logged with the reason 'set in Settings'.
 pub fn set_one(

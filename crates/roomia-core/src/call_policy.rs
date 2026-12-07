@@ -20,37 +20,76 @@ pub const DEFAULT_WORKTREES: bool = true;
 /// The only prefixes a plan-none call may use to say why it is outside a plan.
 pub const OUTSIDE_PLAN_PREFIXES: [&str; 3] = ["standalone:", "follow-up:", "outside this goal:"];
 
+/// What differs between a call's requested model/effort and the account's `call_defaults`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallDefaultDiff {
+    pub default_model: Option<String>,
+    pub requested_model: Option<String>,
+    pub default_effort: Option<String>,
+    pub requested_effort: Option<String>,
+}
+
+impl CallDefaultDiff {
+    /// Human-readable summary of requested vs default model/effort (for the approval card and logs).
+    pub fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if let (Some(want), Some(got)) = (&self.default_model, &self.requested_model) {
+            parts.push(format!("model {got} (default {want})"));
+        }
+        if let (Some(want), Some(got)) = (&self.default_effort, &self.requested_effort) {
+            parts.push(format!("effort {got} (default {want})"));
+        }
+        parts.join(", ")
+    }
+}
+
 /// Compare a call's model and effort with the account's default (`call_defaults` in
-/// settings.json). No default, or a field the default leaves out, accepts anything. A difference
-/// needs a one-line `reason`; without one the call is refused, naming what differs and the default.
+/// settings.json). No default, or a field the default leaves out, accepts anything and returns
+/// `Ok(None)`. A difference without a `model_reason` is refused; with a `model_reason`, returns
+/// `Ok(Some(diff))` so the caller can ask for approval in the app.
 pub fn check_call_default(
     account: &str,
     default: Option<&crate::settings::CallDefault>,
     model: Option<&str>,
     effort: Option<&str>,
-    reason: Option<&str>,
-) -> Result<()> {
+    model_reason: Option<&str>,
+) -> Result<Option<CallDefaultDiff>> {
     let Some(default) = default else {
-        return Ok(());
+        return Ok(None);
     };
-    let differs = |field: &str, want: &Option<String>, got: Option<&str>| {
-        let want = want.as_deref()?;
-        let got = got?;
-        (!want.eq_ignore_ascii_case(got)).then(|| format!("{field} {got} (default {want})"))
-    };
-    let differing = [
-        differs("model", &default.model, model),
-        differs("effort", &default.effort, effort),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    ensure!(
-        differing.is_empty() || reason.is_some_and(|reason| !reason.trim().is_empty()),
-        "{account} has a default model and effort, and this call differs: {}. Add `--reason \"<one line>\"` (MCP `reason`) to say why, or call again with the default.",
-        differing.join(", ")
-    );
-    Ok(())
+    let model_diff = default
+        .model
+        .as_deref()
+        .zip(model)
+        .filter(|(want, got)| !want.eq_ignore_ascii_case(got));
+    let effort_diff = default
+        .effort
+        .as_deref()
+        .zip(effort)
+        .filter(|(want, got)| !want.eq_ignore_ascii_case(got));
+    if model_diff.is_none() && effort_diff.is_none() {
+        return Ok(None);
+    }
+    if !model_reason.is_some_and(|reason| !reason.trim().is_empty()) {
+        match (model_diff, effort_diff) {
+            (Some((want, got)), None) => bail!(
+                "{account} defaults to {want} in call_defaults. To call {got}, add a model_reason with one or two lines explaining why this model is needed."
+            ),
+            (None, Some((want, got))) => bail!(
+                "{account} defaults to effort {want} in call_defaults. To call with effort {got}, add a model_reason with one or two lines explaining why this effort is needed."
+            ),
+            (Some((want_model, got_model)), Some((want_effort, got_effort))) => bail!(
+                "{account} defaults to {want_model} (effort {want_effort}) in call_defaults. To call {got_model} (effort {got_effort}), add a model_reason with one or two lines explaining why this model and effort are needed."
+            ),
+            (None, None) => unreachable!(),
+        }
+    }
+    Ok(Some(CallDefaultDiff {
+        default_model: model_diff.map(|(want, _)| want.to_owned()),
+        requested_model: model_diff.map(|(_, got)| got.to_owned()),
+        default_effort: effort_diff.map(|(want, _)| want.to_owned()),
+        requested_effort: effort_diff.map(|(_, got)| got.to_owned()),
+    }))
 }
 
 /// Check a plan-none reason: a known prefix (case-insensitive) followed by text. Batches of jobs
@@ -659,33 +698,47 @@ mod tests {
     }
 
     #[test]
-    fn call_default_passes_refuses_and_takes_a_reason() {
+    fn call_default_passes_refuses_and_takes_a_model_reason() {
         let both = default_of(Some("sonnet"), Some("high"));
-        let check = |default: Option<&crate::settings::CallDefault>, model, effort, reason| {
-            check_call_default("claude2", default, model, effort, reason)
+        let check = |default: Option<&crate::settings::CallDefault>, model, effort, model_reason| {
+            check_call_default("claude2", default, model, effort, model_reason)
         };
-        // Same pair passes; no default passes.
-        assert!(check(Some(&both), Some("sonnet"), Some("high"), None).is_ok());
-        assert!(check(None, Some("opus"), Some("max"), None).is_ok());
-        // A difference without a reason is refused and names what differs and the default.
+        // Same pair passes; omitted fields pass; no default passes.
+        assert_eq!(check(Some(&both), Some("sonnet"), Some("high"), None).unwrap(), None);
+        assert_eq!(check(Some(&both), None, None, None).unwrap(), None);
+        assert_eq!(check(None, Some("opus"), Some("max"), None).unwrap(), None);
+        // A model difference without a model_reason is refused with the exact text.
         let message = format!(
             "{:#}",
             check(Some(&both), Some("opus"), Some("high"), None).unwrap_err()
         );
-        assert!(message.contains("model opus (default sonnet)"), "{message}");
-        assert!(!message.contains("effort high"), "{message}");
-        assert!(message.contains("--reason") && message.contains("default"), "{message}");
+        assert_eq!(
+            message,
+            "claude2 defaults to sonnet in call_defaults. To call opus, add a model_reason with one or two lines explaining why this model is needed."
+        );
         assert!(check(Some(&both), Some("opus"), Some("high"), Some("  ")).is_err());
-        // With a reason it passes.
-        assert!(check(Some(&both), Some("opus"), Some("low"), Some("needs depth")).is_ok());
+        // With a model_reason it returns the diff for approval.
+        let diff = check(Some(&both), Some("opus"), Some("low"), Some("needs depth"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff.detail(), "model opus (default sonnet), effort low (default high)");
         // One field set compares only that field.
         let only_effort = default_of(None, Some("high"));
-        assert!(check(Some(&only_effort), Some("opus"), Some("high"), None).is_ok());
+        assert_eq!(check(Some(&only_effort), Some("opus"), Some("high"), None).unwrap(), None);
         let message = format!(
             "{:#}",
             check(Some(&only_effort), Some("opus"), Some("low"), None).unwrap_err()
         );
-        assert!(message.contains("effort low (default high)"), "{message}");
+        assert!(
+            message.contains("claude2 defaults to effort high in call_defaults")
+                && message.contains("effort low")
+                && message.contains("model_reason"),
+            "{message}"
+        );
+        let diff = check(Some(&only_effort), Some("opus"), Some("low"), Some("quick pass"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff.detail(), "effort low (default high)");
     }
 
     #[test]

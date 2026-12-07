@@ -366,6 +366,7 @@ mod tests {
             agent: "codex".into(),
             account: None,
             model: None,
+            model_reason: None,
             effort: None,
             role: None,
             status,

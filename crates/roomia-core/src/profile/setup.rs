@@ -94,32 +94,6 @@ pub fn room_questions() -> Vec<Question> {
     ]
 }
 
-/// The model question of `agent`; only OpenCode has a pre-selected model (the free one).
-pub fn model_question(agent: &str) -> Question {
-    let default = (agent == "opencode")
-        .then(|| toml::Value::String(crate::adapters::opencode::DEFAULT_FREE_MODEL.to_owned()));
-    question(
-        &format!("routing.{agent}.model"),
-        &format!("Default model of {agent} (empty: the provider's default)"),
-        default,
-    )
-}
-
-/// The agents whose model is asked: the chosen ones, or with every agent the installed ones
-/// and OpenCode, whose free model the standard profile sets.
-pub fn model_agents(agents: Option<&[String]>, installed: &[String]) -> Vec<String> {
-    match agents {
-        Some(agents) => agents.to_vec(),
-        None => {
-            let mut agents = installed.to_vec();
-            if !agents.iter().any(|agent| agent == "opencode") {
-                agents.push("opencode".into());
-            }
-            agents
-        }
-    }
-}
-
 /// Reads the agents answer: names separated by commas or spaces, or `all` for every built-in.
 pub fn parse_agents(text: &str) -> Result<Option<Vec<String>>> {
     let names: Vec<String> = text
@@ -300,7 +274,6 @@ mod tests {
     fn accepting_every_default_gives_a_valid_profile_like_standard() -> Result<()> {
         let answers = room_questions()
             .into_iter()
-            .chain([model_question("opencode"), model_question("claude")])
             .filter_map(|question| {
                 Some(Answer {
                     value: question.default?,
@@ -318,11 +291,7 @@ mod tests {
         let profile = Profile::parse("mine", Source::Builtin, &text)?;
         assert!(profile.leader_may_change.is_empty());
         assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
-        assert!(
-            text.contains(crate::adapters::opencode::DEFAULT_FREE_MODEL),
-            "{text}"
-        );
-        assert!(!text.contains("[routing.claude]"), "no model asked: {text}");
+        assert!(!text.contains("[routing.claude]"), "no routing overrides asked: {text}");
         Ok(())
     }
 
@@ -338,8 +307,8 @@ mod tests {
                     leader_may_change: true,
                 },
                 Answer {
-                    setting: "routing.codex.model".into(),
-                    value: toml::Value::String("gpt-test".into()),
+                    setting: "routing.codex.weight".into(),
+                    value: toml::Value::Integer(4),
                     leader_may_change: true,
                 },
             ],
@@ -348,7 +317,7 @@ mod tests {
         let profile = Profile::parse("mine", Source::Builtin, &text)?;
         assert_eq!(
             profile.leader_may_change,
-            ["room.chairs", "routing.codex.model"]
+            ["room.chairs", "routing.codex.weight"]
         );
         assert!(check_answer("room.chairs", &toml::Value::Integer(0)).is_err());
         assert!(check_answer("calls.timeout", &toml::Value::String("soon".into())).is_err());
