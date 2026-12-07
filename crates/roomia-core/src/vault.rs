@@ -224,6 +224,11 @@ impl Vault {
         }
         write_new(&vault.root.join("index.md"), INDEX_NOTE)?;
         write_new(&vault.root.join(".gitignore"), GITIGNORE)?;
+        write_new(&vault.root.join("Guide.md"), template::GUIDE)?;
+        write_new(&vault.root.join("Start.md"), &template::start_page())?;
+        for (name, text) in template::template_files() {
+            write_new(&vault.root.join(schema::TEMPLATES_FOLDER).join(name), &text)?;
+        }
         if !vault.root.join(".git").exists() {
             vault.git(&["init", "--quiet", "--initial-branch=main"])?;
         }
@@ -802,7 +807,11 @@ fn list_notes(root: &Path, dir: &Path, out: &mut Vec<String>) {
         let Some(rel) = rel.to_str().map(|rel| rel.replace('\\', "/")) else {
             continue;
         };
-        if entry.file_name().to_string_lossy().starts_with('.') || rel == "log" || rel == "index.md"
+        if entry.file_name().to_string_lossy().starts_with('.')
+            || matches!(
+                rel.as_str(),
+                "log" | "index.md" | "Guide.md" | "Start.md" | schema::TEMPLATES_FOLDER
+            )
         {
             continue;
         }
