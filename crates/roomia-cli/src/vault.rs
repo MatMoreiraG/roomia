@@ -12,8 +12,13 @@ use roomia_core::{
     leaders,
     room::Room,
     vault::{
-        NewNote, NoteActor, NoteChange, Vault, install_block, inventory, lint::LintReport, metrics,
-        note::NoteType, retrieve,
+        NewNote, NoteActor, NoteChange, Vault,
+        garden::{self, Batch, GardenAuthor, GardenRun},
+        install_block, inventory,
+        lint::LintReport,
+        metrics,
+        note::NoteType,
+        retrieve,
     },
 };
 
@@ -55,7 +60,9 @@ pub fn scaffold(room: &Room, apply: bool) -> Result<String> {
     let found = roomia_core::vault::inventory::load(&path)?;
     let report = roomia_core::scaffold::scaffold(&vault, &found, apply)?;
     if !apply {
-        return Ok("Nothing written; run `roomia vault scaffold --apply` to write the notes.\n".into());
+        return Ok(
+            "Nothing written; run `roomia vault scaffold --apply` to write the notes.\n".into(),
+        );
     }
     Ok(format!(
         "Scaffold: {} created, {} refreshed, {} removed, {} renamed, {} left to their writers, {} maps{}.\n",
@@ -65,7 +72,11 @@ pub fn scaffold(room: &Room, apply: bool) -> Result<String> {
         report.renamed,
         report.suppressed,
         report.maps,
-        if report.committed { ", committed" } else { ", nothing to commit" }
+        if report.committed {
+            ", committed"
+        } else {
+            ", nothing to commit"
+        }
     ))
 }
 
@@ -108,7 +119,11 @@ pub fn rebuild(room: &Room) -> Result<String> {
         "Rebuilt {} day pages and {} agent pages{}.\n",
         report.days,
         report.agents,
-        if report.committed { ", committed" } else { ", nothing changed" }
+        if report.committed {
+            ", committed"
+        } else {
+            ", nothing changed"
+        }
     ))
 }
 
@@ -367,6 +382,343 @@ pub fn link(room: &Room, apply: bool) -> Result<String> {
     }
     Ok(out)
 }
+
+/// What one garden call returned.
+struct GardenCall {
+    agent: String,
+    account: String,
+    model: Option<String>,
+    job: Option<String>,
+    tokens: u64,
+    text: String,
+}
+
+/// Runs one read-only garden job on `agent` (`auto` routes it by `kind = "vault"`) and waits
+/// for its reply.
+fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Result<GardenCall> {
+    let result = crate::calls::call(
+        room,
+        agent,
+        packet,
+        crate::calls::Options {
+            kind: (agent == "auto").then(|| garden::ROUTE_KIND.to_owned()),
+            read_only: true,
+            no_report: true,
+            background: Some(false),
+            interactive: false,
+            plan: Some(crate::calls::PlanMembership::Outside(format!(
+                "standalone: vault garden batch {}",
+                batch.id
+            ))),
+            ..Default::default()
+        },
+    )?;
+    let field = |name: &str| result[name].as_str().map(str::to_owned);
+    let tokens = ["input_tokens", "output_tokens"]
+        .iter()
+        .filter_map(|name| result[*name].as_u64())
+        .sum();
+    Ok(GardenCall {
+        agent: field("agent").unwrap_or_else(|| agent.to_owned()),
+        account: field("account")
+            .or_else(|| field("agent"))
+            .unwrap_or_else(|| agent.to_owned()),
+        model: field("model"),
+        job: field("id"),
+        tokens,
+        text: field("text").unwrap_or_default(),
+    })
+}
+
+/// The day's garden spending and limit, for the budget check before each call.
+struct Budget {
+    date: String,
+    spent: u64,
+    limit: u64,
+}
+
+impl Budget {
+    fn allows(&self, estimate: u64) -> bool {
+        self.spent.saturating_add(estimate) <= self.limit
+    }
+}
+
+/// Calls a gardener for `batch`, files its reply and logs the run. Returns the run, or `None`
+/// when the day's budget does not cover the batch. A call that fails is logged with its error
+/// and counts as every note failing.
+fn garden_attempt(
+    room: &Room,
+    vault: &Vault,
+    found: &inventory::Inventory,
+    batch: &Batch,
+    agent: &str,
+    attempt: u32,
+    budget: &mut Budget,
+) -> Result<Option<GardenRun>> {
+    let packet = vault.garden_packet(batch, found)?;
+    let estimate = garden::estimate_tokens(&packet, batch.items.len());
+    if !budget.allows(estimate) {
+        return Ok(None);
+    }
+    let notes: Vec<String> = batch.items.iter().map(|item| item.note.clone()).collect();
+    let mut run = GardenRun {
+        date: budget.date.clone(),
+        batch: batch.id.clone(),
+        attempt,
+        notes: notes.clone(),
+        ..GardenRun::default()
+    };
+    match call_gardener(room, agent, &packet, batch) {
+        Ok(call) => {
+            run.agent = call.agent;
+            run.account = call.account;
+            run.model = call.model;
+            run.job = call.job;
+            run.tokens = if call.tokens == 0 {
+                estimate
+            } else {
+                call.tokens
+            };
+            let by = GardenAuthor {
+                account: &run.account,
+                job: run.job.as_deref(),
+            };
+            match vault.garden_ingest(batch, &call.text, &by, found) {
+                Ok(done) => {
+                    for warning in &done.warnings {
+                        eprintln!("Warning: {warning}");
+                    }
+                    run.filed = done.filed;
+                    run.removed = done.removed;
+                    run.rejected = done.rejected;
+                }
+                Err(error) => {
+                    run.error = Some(format!("{error:#}"));
+                    run.rejected = every_note(&notes, "the reply was not filed");
+                }
+            }
+        }
+        Err(error) => {
+            run.agent = agent.to_owned();
+            run.error = Some(format!("{error:#}"));
+            run.rejected = every_note(&notes, "the call failed");
+        }
+    }
+    run.at = chrono::Local::now().to_rfc3339();
+    budget.spent = budget.spent.saturating_add(run.tokens);
+    garden::record_run(room.path(), &run)?;
+    Ok(Some(run))
+}
+
+fn every_note(notes: &[String], reason: &str) -> Vec<garden::Rejection> {
+    notes
+        .iter()
+        .map(|note| garden::Rejection {
+            note: note.clone(),
+            reasons: vec![reason.to_owned()],
+        })
+        .collect()
+}
+
+/// A routing error no other batch would get past.
+fn stops_the_run(error: &str) -> bool {
+    error.contains("no agent lists routes")
+        || error.contains("no eligible installed agent for kind")
+        || error.contains(roomia_core::route::NO_AGENTS_INSTALLED)
+}
+
+fn run_line(out: &mut String, run: &GardenRun) {
+    let _ = write!(
+        out,
+        "{}{}: {} filed, {} not filed",
+        run.batch,
+        if run.attempt > 1 { " (retry)" } else { "" },
+        run.filed.len(),
+        run.rejected.len()
+    );
+    if !run.removed.is_empty() {
+        let _ = write!(out, ", {} stubs removed", run.removed.len());
+    }
+    let _ = writeln!(out, " · {} · {} tokens", run.agent, run.tokens);
+    if let Some(error) = &run.error {
+        let first = error.lines().next().unwrap_or_default();
+        let _ = writeln!(out, "  error: {first}");
+    }
+    for rejection in run.rejected.iter().take(8) {
+        let _ = writeln!(
+            out,
+            "  {}: {}",
+            rejection.note,
+            rejection.reasons.join("; ")
+        );
+    }
+}
+
+/// `roomia vault garden [--apply] [--only PATH] [--packet N]`: without `--apply`, the batches
+/// the stubs and queue make and the day's budget (or batch N's prompt); with it, one read-only `kind = "vault"` job per batch, in
+/// order, each reply validated and filed, failed notes retried once on another agent listing
+/// `routes = ["vault"]`, until the batches or `[vault] garden_daily_tokens` run out.
+pub fn garden(
+    room: &Room,
+    cwd: &Path,
+    apply: bool,
+    only: Option<&Path>,
+    packet: Option<usize>,
+) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    let found = inventory::load(&room.path().join(roomia_core::vault::INVENTORY_FILE))
+        .context("run `roomia vault inventory` and `roomia vault scaffold --apply` first")?;
+    let only = only
+        .map(|path| workspace_relative(&workspace, cwd, path))
+        .transpose()?;
+    let batches = vault.garden_plan(&found, only.as_deref())?;
+    if let Some(number) = packet {
+        let batch = number
+            .checked_sub(1)
+            .and_then(|index| batches.get(index))
+            .with_context(|| format!("no batch {number}: there are {}", batches.len()))?;
+        return vault.garden_packet(batch, &found);
+    }
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut budget = Budget {
+        spent: garden::spent_on(room.path(), &date),
+        date,
+        limit: vault.garden_daily_tokens(),
+    };
+    let settings = roomia_core::route::Settings::load(room.path())?;
+    let gardeners: Vec<String> = settings
+        .agents()
+        .filter(|agent| {
+            settings
+                .routes(agent)
+                .iter()
+                .any(|kind| kind == garden::ROUTE_KIND)
+                && settings
+                    .ranking(agent)
+                    .is_some_and(|(_, enabled, _)| enabled)
+        })
+        .map(str::to_owned)
+        .collect();
+    let notes: usize = batches.iter().map(|batch| batch.items.len()).sum();
+    let mut out = format!(
+        "Garden: {} batches, {notes} notes; today {} of {} tokens spent.\n",
+        batches.len(),
+        budget.spent,
+        budget.limit
+    );
+    if gardeners.is_empty() {
+        out.push_str("No agent lists routes = [\"vault\"] in routing.toml; add it to a free or cheap agent.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "Gardeners (routes = [\"vault\"]): {}",
+            gardeners.join(", ")
+        );
+    }
+    if !apply {
+        for batch in &batches {
+            let _ = writeln!(
+                out,
+                "- {}: {} notes, {} source lines",
+                batch.id,
+                batch.items.len(),
+                batch.lines()
+            );
+            for item in batch.items.iter().take(BATCH_LIST) {
+                let what = match (&item.reason, item.refresh) {
+                    (Some(reason), true) => format!("refresh: {reason}"),
+                    (Some(reason), false) => reason.clone(),
+                    (None, _) => "stub".to_owned(),
+                };
+                let outline = if item.outline { ", outline" } else { "" };
+                let _ = writeln!(
+                    out,
+                    "  {} ({}{outline}; {what})",
+                    item.note,
+                    item.kind.name()
+                );
+            }
+        }
+        if !batches.is_empty() {
+            out.push_str(
+                "Nothing sent; run `roomia vault garden --apply` to call the gardeners.\n",
+            );
+        }
+        return Ok(out);
+    }
+    ensure!(
+        !gardeners.is_empty(),
+        "no agent lists routes = [\"vault\"]; add it to a free or cheap agent in routing.toml"
+    );
+    ensure!(
+        budget.limit > 0,
+        "[vault] garden_daily_tokens is 0 in room.toml: gardening is off"
+    );
+    let (mut filed, mut failed) = (0, 0);
+    for batch in &batches {
+        eprintln!("Garden: {} ({} notes)...", batch.id, batch.items.len());
+        let Some(first) = garden_attempt(room, &vault, &found, batch, "auto", 1, &mut budget)?
+        else {
+            let _ = writeln!(
+                out,
+                "Stopped at {}: the daily budget is spent; run --apply again tomorrow.",
+                batch.id
+            );
+            break;
+        };
+        run_line(&mut out, &first);
+        filed += first.filed.len();
+        if first.error.as_deref().is_some_and(stops_the_run) {
+            failed += first.rejected.len();
+            break;
+        }
+        let retry: Vec<String> = first.rejected.iter().map(|r| r.note.clone()).collect();
+        if retry.is_empty() {
+            continue;
+        }
+        let other = gardeners
+            .iter()
+            .find(|agent| **agent != first.agent && **agent != first.account);
+        let Some(other) = other else {
+            let _ = writeln!(
+                out,
+                "  no other gardener for the retry; the notes stay as they are"
+            );
+            failed += retry.len();
+            continue;
+        };
+        let again = batch.only(&retry);
+        match garden_attempt(room, &vault, &found, &again, other, 2, &mut budget)? {
+            Some(second) => {
+                run_line(&mut out, &second);
+                filed += second.filed.len();
+                failed += second.rejected.len();
+            }
+            None => {
+                failed += retry.len();
+                let _ = writeln!(
+                    out,
+                    "Stopped before the retry of {}: the daily budget is spent.",
+                    batch.id
+                );
+                break;
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "Garden done: {filed} filed, {failed} left as they were; today {} of {} tokens spent. Log: {}",
+        budget.spent,
+        budget.limit,
+        room.path().join(garden::LOG_FILE).display()
+    );
+    Ok(out)
+}
+
+/// Notes listed per batch by `roomia vault garden` without `--apply`.
+const BATCH_LIST: usize = 10;
 
 /// Logs a lookup in the room's metrics when it runs inside a job (`ROOMIA_JOB`). A failed write
 /// never fails the lookup.

@@ -511,6 +511,31 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   last landing (`vault-marks.json`). The queue is `vault-queue.json` (`vault/garden.rs`,
   types in `route.rs`): one entry per note, priority 0 marked, 1 contradicted, 2 stale, 3
   facts, 4 stub. Each landing re-runs the full inventory (syn over the workspace).
+- **Garden** (`vault/garden.rs`, CLI `roomia vault garden [--apply] [--only PATH] [--packet N]`).
+  Every collective note that is a `stub` or queued is put in a batch: files by source folder
+  (≤3,000 source lines, ≤8 notes, the module note last), a file over 900 lines alone as an
+  outline (signatures, `//!` doc, bodies of items other files import, ≤2,000 lines), CLI
+  commands by top-level subcommand (small ones packed together), MCP tools together, settings by
+  file, concepts 10 at a time; queued batches first. Without `--apply` it lists the batches and
+  the day's budget; `--packet N` prints batch N's prompt. `--apply` runs one read-only call per
+  batch, in order, with `kind = "vault"` (only agents listing `routes = ["vault"]` in
+  routing.toml, refused at their ask level since no one waits), `--no-report`, plan `standalone:
+  vault garden batch ID`. The reply is `=== note: TITLE ===` blocks (`summary:` line, `## `
+  sections) or, for concepts, `=== verdict: TITLE | not a concept ===` / `alias-of: X`. A note is
+  filed only if its title is in the batch, the required sections are there and not empty, the
+  summary is one line ≤120 characters and not just the name, the words are within the kind's
+  bounds (file 60-500, 60-250 under 300 lines; module 80-500; command, setting, screen, program
+  40-300; concept 80-600; ≤200 per section; `Related` not counted), every inline-code name is in
+  the inventory or `git grep -F` finds it, and no secret. A filed note keeps its regions and
+  other region sections (*From sessions*), becomes `written`, `checked: HEAD`, `verified_by: []`,
+  `authors += account`, is committed as the account (`Roomia-Kind: garden`), linked and taken off
+  the queue. A failing note stays as it was with a `<!-- garden: not filed ... -->` line; the
+  failed notes are retried once on another `vault` agent. A verdict moves the concept stub to
+  `.trash/` (alias-of first adds its name and aliases to the other note). Each call is a line in
+  `vault-garden.jsonl` (tokens, filed, rejected with reasons); the day's sum stops the run at
+  `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). Left open: calls run
+  one at a time, not in parallel up to the free chairs; nothing starts a batch by itself when 8
+  notes of one folder are queued; refreshes send `git diff checked..HEAD` only when ≤300 lines.
 `roomia vault init` also installs the room-memory block (`vault/install.rs`) in `CLAUDE.md` and
 `AGENTS.md` (and an existing `GEMINI.md`), replacing it by its markers; `--no-instructions` skips it.
 - **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines

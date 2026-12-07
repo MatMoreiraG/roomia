@@ -1,0 +1,8 @@
+=== note: merge_queue.rs ===
+summary: Lands each finished job's checkout one at a time: merge, tests, then fast-forward.
+## Where it lives
+In `src/merge_queue.rs`.
+## What it does
+Lands jobs one at a time.
+## How it works
+`run_merge` merges and tests; `land_next` fast-forwards.

@@ -1,0 +1,777 @@
+use super::*;
+use crate::vault::{
+    inventory::{ImportedByEntry, ItemEntry, ItemKind, ModuleEntry, OutlineEntry},
+    route::PRIORITY_FACTS,
+};
+
+const GOOD: &str = include_str!("../fixtures/garden/good.txt");
+const MISSING_SECTION: &str = include_str!("../fixtures/garden/missing-section.txt");
+const INVENTED: &str = include_str!("../fixtures/garden/invented-identifier.txt");
+const WORD_COUNT: &str = include_str!("../fixtures/garden/word-count.txt");
+const ALIAS_OF: &str = include_str!("../fixtures/garden/alias-of.txt");
+
+fn item(name: &str) -> ItemEntry {
+    ItemEntry {
+        kind: ItemKind::Fn,
+        name: name.into(),
+        visibility: "pub".into(),
+        signature: format!("pub fn {name}()"),
+        doc: None,
+        start_line: 1,
+        end_line: 1,
+    }
+}
+
+fn file(path: &str, lines: usize, names: &[&str]) -> FileEntry {
+    FileEntry {
+        path: path.into(),
+        lines,
+        lang: "rust".into(),
+        defines: names.iter().map(|name| item(name)).collect(),
+        ..FileEntry::default()
+    }
+}
+
+fn inventory() -> Inventory {
+    Inventory {
+        files: vec![file(
+            "src/merge_queue.rs",
+            120,
+            &["run_merge", "land_next", "MergeQueue"],
+        )],
+        ..Inventory::default()
+    }
+}
+
+fn merge_item() -> BatchItem {
+    BatchItem {
+        note: "files/merge_queue.rs.md".into(),
+        title: "merge_queue.rs".into(),
+        kind: Kind::File,
+        source: Some("src/merge_queue.rs".into()),
+        lines: 120,
+        outline: false,
+        priority: PRIORITY_STUB + 1,
+        reason: None,
+        refresh: false,
+    }
+}
+
+fn concept_item(title: &str) -> BatchItem {
+    BatchItem {
+        note: format!("concepts/{title}.md"),
+        title: title.into(),
+        kind: Kind::Concept,
+        source: None,
+        lines: 0,
+        outline: false,
+        priority: PRIORITY_STUB,
+        reason: Some("candidate".into()),
+        refresh: false,
+    }
+}
+
+fn batch(items: Vec<BatchItem>) -> Batch {
+    Batch {
+        id: "src".into(),
+        group: "src".into(),
+        items,
+    }
+}
+
+/// The reasons the single note of `reply` gets.
+fn reasons(reply: &str) -> Vec<String> {
+    let parsed = parse_reply(reply);
+    assert_eq!(parsed.notes.len(), 1, "{parsed:?}");
+    validate(&merge_item(), &parsed.notes[0], &inventory(), &|_| false)
+}
+
+#[test]
+fn good_reply_parses_and_passes() {
+    let parsed = parse_reply(GOOD);
+    assert!(parsed.unreadable.is_empty(), "{:?}", parsed.unreadable);
+    assert!(parsed.verdicts.is_empty());
+    let note = &parsed.notes[0];
+    assert_eq!(note.title, "merge_queue.rs");
+    assert_eq!(
+        note.summary.as_deref(),
+        Some("Lands each finished job's checkout one at a time: merge, tests, then fast-forward.")
+    );
+    let names: Vec<&str> = note
+        .sections
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Where it lives",
+            "What it does",
+            "How it works",
+            "How to change it safely",
+            "Cautions",
+            "Related"
+        ]
+    );
+    // The fence around the whole reply is not part of the last section.
+    assert_eq!(note.sections[5].1, "The job runner starts the queue.");
+    assert_eq!(reasons(GOOD), Vec::<String>::new());
+}
+
+#[test]
+fn missing_section_is_rejected() {
+    assert_eq!(reasons(MISSING_SECTION), ["missing section How it works"]);
+}
+
+#[test]
+fn invented_identifier_is_rejected_unless_the_workspace_has_it() {
+    assert_eq!(
+        reasons(INVENTED),
+        ["mentions missing `merge_everything_now`"]
+    );
+    let parsed = parse_reply(INVENTED);
+    let found = validate(&merge_item(), &parsed.notes[0], &inventory(), &|name| {
+        name == "merge_everything_now"
+    });
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn word_count_out_of_range_is_rejected() {
+    let got = reasons(WORD_COUNT);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with("words (expected 60-250)"), "{got:?}");
+
+    // A large file allows more words, but no section over 200.
+    let long = format!(
+        "=== note: merge_queue.rs ===\nsummary: Lands each finished job one at a time.\n\
+         ## Where it lives\nIn the core crate.\n## What it does\n{}\n## How it works\nIt merges.\n",
+        "word ".repeat(201)
+    );
+    let parsed = parse_reply(&long);
+    let mut big = merge_item();
+    big.lines = 400;
+    let got = validate(&big, &parsed.notes[0], &inventory(), &|_| false);
+    assert_eq!(got, ["section What it does has 201 words (at most 200)"]);
+}
+
+#[test]
+fn summary_and_sections_are_checked() {
+    let reply = "=== note: MERGE_QUEUE.RS ===\nsummary: merge_queue.rs\nand more\n\
+                 ## Defines\n- x\n## Overview\ntext\n";
+    let parsed = parse_reply(reply);
+    let note = &parsed.notes[0];
+    assert!(batch(vec![merge_item()]).item(&note.title).is_some());
+    // A disambiguated name also matches by its bare name, unless two notes share it.
+    let mut audit = merge_item();
+    audit.title = "audit.rs (vault)".into();
+    let mut other = merge_item();
+    other.title = "core › lint.rs".into();
+    other.note = "files/other.md".into();
+    let both = batch(vec![audit, other]);
+    assert_eq!(
+        both.item("audit.rs").map(|i| i.title.as_str()),
+        Some("audit.rs (vault)")
+    );
+    assert_eq!(
+        both.item("lint.rs").map(|i| i.note.as_str()),
+        Some("files/other.md")
+    );
+    let mut twin = merge_item();
+    twin.title = "audit.rs (app)".into();
+    assert!(
+        batch(vec![merge_item(), twin.clone(), {
+            let mut a = twin;
+            a.title = "audit.rs (vault)".into();
+            a
+        }])
+        .item("audit.rs")
+        .is_none()
+    );
+    let got = validate(&merge_item(), note, &inventory(), &|_| false);
+    for expected in [
+        "the summary only repeats the name",
+        "the summary is more than one line",
+        "writes the generated section Defines",
+        "unknown section Overview",
+        "missing section Where it lives",
+    ] {
+        assert!(
+            got.iter().any(|reason| reason == expected),
+            "{expected}: {got:?}"
+        );
+    }
+}
+
+#[test]
+fn alias_of_verdict_is_parsed_and_judged() {
+    let parsed = parse_reply(ALIAS_OF);
+    assert!(parsed.notes.is_empty());
+    assert_eq!(
+        parsed.verdicts,
+        [
+            ReplyVerdict {
+                title: "Chair stub".into(),
+                verdict: Verdict::AliasOf("Chair".into()),
+            },
+            ReplyVerdict {
+                title: "Seat thing".into(),
+                verdict: Verdict::NotAConcept,
+            },
+        ]
+    );
+    let notes = vec![
+        (
+            "concepts/Chair.md".to_owned(),
+            "---\ntype: concept\nwriter: roomia\n---\nChair.\n".to_owned(),
+        ),
+        (
+            "concepts/Chair stub.md".to_owned(),
+            "---\ntype: concept\nwriter: roomia\n---\nStub.\n".to_owned(),
+        ),
+    ];
+    let batch = batch(vec![
+        concept_item("Chair stub"),
+        concept_item("Seat thing"),
+        concept_item("Lonely"),
+        merge_item(),
+    ]);
+    let reply = format!(
+        "{ALIAS_OF}=== verdict: merge_queue.rs | not a concept ===\n=== verdict: Lonely | alias-of: Nowhere ===\n"
+    );
+    let (judged, stray) = judge_reply(
+        &batch,
+        &parse_reply(&reply),
+        &inventory(),
+        &|_| false,
+        &notes,
+    );
+    assert!(stray.is_empty());
+    let outcome = |note: &str| {
+        judged
+            .iter()
+            .find(|(item, _)| item.note == note)
+            .map(|(_, outcome)| match outcome {
+                Outcome::Alias(target) => format!("alias {target}"),
+                Outcome::Remove => "remove".to_owned(),
+                Outcome::Reject(reasons) => reasons.join("; "),
+                Outcome::File => "file".to_owned(),
+            })
+            .unwrap_or_default()
+    };
+    assert_eq!(outcome("concepts/Chair stub.md"), "alias concepts/Chair.md");
+    assert_eq!(outcome("concepts/Seat thing.md"), "remove");
+    assert_eq!(
+        outcome("concepts/Lonely.md"),
+        "alias-of names no note: Nowhere"
+    );
+    assert_eq!(
+        outcome("files/merge_queue.rs.md"),
+        "a verdict is only for concept notes"
+    );
+}
+
+#[test]
+fn a_note_missing_from_the_reply_and_a_stray_block_are_reported() {
+    let batch = batch(vec![merge_item(), concept_item("Chair")]);
+    let reply = format!("{GOOD}\n=== note: other.rs ===\nsummary: x\n");
+    let (judged, stray) = judge_reply(&batch, &parse_reply(&reply), &inventory(), &|_| false, &[]);
+    assert_eq!(stray, ["other.rs"]);
+    assert!(matches!(judged[0].1, Outcome::File));
+    assert!(
+        matches!(&judged[1].1, Outcome::Reject(reasons) if reasons == &["missing from the reply"])
+    );
+}
+
+fn stub(kind: &str, extra: &str, status: &str) -> Note {
+    Note::parse(&format!(
+        "---\ntype: {kind}\nsummary: \"x: not described yet\"\nwriter: roomia\nstatus: {status}\n{extra}---\nx\n"
+    ))
+}
+
+#[test]
+fn batches_follow_folders_limits_outlines_and_the_queue() {
+    let mut files: Vec<FileEntry> = (0..10)
+        .map(|n| file(&format!("src/a/f{n}.rs"), 100, &[]))
+        .collect();
+    files.push(file("src/a/big.rs", 1_200, &[]));
+    files.push(file("src/b/one.rs", 2_000, &[]));
+    files.push(file("src/b/two.rs", 1_500 - 600, &[]));
+    files.push(file("src/b/three.rs", 900, &[]));
+    let inventory = Inventory {
+        files,
+        modules: vec![ModuleEntry {
+            path: "src/a".into(),
+            crate_name: None,
+            is_crate: false,
+            title: "a".into(),
+            files: Vec::new(),
+            submodules: Vec::new(),
+        }],
+        ..Inventory::default()
+    };
+    let mut notes: Vec<(String, Note)> = (0..10)
+        .map(|n| {
+            (
+                format!("files/f{n}.rs.md"),
+                stub("file", &format!("path: src/a/f{n}.rs\n"), "stub"),
+            )
+        })
+        .collect();
+    notes.push((
+        "files/big.rs.md".into(),
+        stub("file", "path: src/a/big.rs\n", "stub"),
+    ));
+    notes.push((
+        "modules/a.md".into(),
+        stub("module", "path: src/a\n", "stub"),
+    ));
+    for name in ["one", "two", "three"] {
+        notes.push((
+            format!("files/{name}.rs.md"),
+            stub("file", &format!("path: src/b/{name}.rs\n"), "stub"),
+        ));
+    }
+    // Written and not queued: nothing to do. Written and queued: a refresh.
+    notes.push((
+        "files/done.rs.md".into(),
+        stub("file", "path: src/a/f1.rs\n", "written"),
+    ));
+    notes.push((
+        "concepts/Chair.md".into(),
+        stub("concept", "sources: [src/b/one.rs]\n", "written"),
+    ));
+    // The person's own note is never gardened.
+    notes.push((
+        "files/mine.rs.md".into(),
+        Note::parse("---\ntype: file\nstatus: stub\npath: src/a/f2.rs\n---\nx\n"),
+    ));
+    // Small top-level commands share one batch; nine `roomia vault` ones need two.
+    for name in ["roomia cost", "roomia call"] {
+        notes.push((
+            format!("commands/{name}.md"),
+            stub("command", "surface: cli\n", "stub"),
+        ));
+    }
+    for n in 0..9 {
+        notes.push((
+            format!("commands/roomia vault c{n}.md"),
+            stub("command", "surface: cli\n", "stub"),
+        ));
+    }
+    let queue = vec![entry(
+        "concepts/Chair.md",
+        PRIORITY_FACTS,
+        "2 facts".into(),
+        None,
+        "t",
+    )];
+
+    let batches = plan_batches(&inventory, &notes, &queue, None);
+    let ids: Vec<&str> = batches.iter().map(|batch| batch.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "concepts",
+            "commands roomia call, cost",
+            "commands roomia vault #1",
+            "commands roomia vault #2",
+            "src/a #1",
+            "src/a #2",
+            "src/a/big.rs",
+            "src/b",
+            "src/b/one.rs"
+        ]
+    );
+    assert_eq!(batches[1].items.len(), 2);
+    assert!(batches[0].items[0].refresh);
+    assert_eq!(batches[0].items[0].reason.as_deref(), Some("2 facts"));
+    assert_eq!(batches[4].items.len(), BATCH_NOTES);
+    // The module note comes last in its folder.
+    let last = batches[5].items.last().expect("an item");
+    assert_eq!(last.kind, Kind::Module);
+    assert!(batches[6].items[0].outline);
+    // `one.rs` (2,000 lines) is over 900 lines: an outline batch of its own.
+    let b: Vec<&str> = batches[7]
+        .items
+        .iter()
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(b, ["three.rs", "two.rs"]);
+    assert!(batches.iter().all(|batch| batch.lines() <= BATCH_LINES));
+
+    let only = plan_batches(&inventory, &notes, &queue, Some("src/b/"));
+    let ids: Vec<&str> = only.iter().map(|batch| batch.id.as_str()).collect();
+    assert_eq!(ids, ["concepts", "src/b", "src/b/one.rs"]);
+}
+
+#[test]
+fn outline_keeps_signatures_and_bodies_other_files_import() {
+    let source: String = (1..=1_000).map(|n| format!("line {n}\n")).collect();
+    let entry = FileEntry {
+        path: "src/big.rs".into(),
+        lines: 1_000,
+        doc: Some("Big file.".into()),
+        outline: vec![
+            OutlineEntry {
+                kind: ItemKind::Fn,
+                name: "used".into(),
+                visibility: "pub".into(),
+                signature: "pub fn used()".into(),
+                doc: Some("Used elsewhere.".into()),
+                start_line: 10,
+                end_line: 12,
+            },
+            OutlineEntry {
+                kind: ItemKind::Fn,
+                name: "local".into(),
+                visibility: String::new(),
+                signature: "fn local()".into(),
+                doc: None,
+                start_line: 20,
+                end_line: 30,
+            },
+        ],
+        imported_by: vec![ImportedByEntry {
+            from_file: "src/other.rs".into(),
+            path: "crate::big::used".into(),
+            reexport: false,
+        }],
+        ..FileEntry::default()
+    };
+    let text = outline_text(&entry, &source);
+    assert!(text.starts_with("//! Big file."));
+    assert!(text.contains("L10-12 pub fn used() — Used elsewhere."));
+    assert!(text.contains("L20-30 fn local()"));
+    assert!(text.contains("Body of `used` (L10-12)"));
+    assert!(text.contains("line 10\nline 11\nline 12"));
+    assert!(!text.contains("line 20"));
+}
+
+#[test]
+fn queueing_keeps_the_most_urgent_entry_and_drops_missing_notes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let room = temp.path();
+    let vault = room.join("vault");
+    fs::create_dir_all(vault.join("files"))?;
+    fs::write(vault.join("files/a.rs.md"), "a")?;
+    fs::write(vault.join("files/b.rs.md"), "b")?;
+    let at = "2026-12-07T10:00:00+00:00";
+
+    let raised = queue_notes(
+        room,
+        &vault,
+        vec![
+            entry("files/a.rs.md", PRIORITY_STUB, "stub".into(), None, at),
+            entry(
+                "files/b.rs.md",
+                PRIORITY_FACTS,
+                "fact".into(),
+                Some("j1"),
+                at,
+            ),
+            entry("files/gone.rs.md", PRIORITY_STALE, "stale".into(), None, at),
+        ],
+    )?;
+    assert_eq!(raised, 3);
+    let queue = read_queue(room)?;
+    let paths: Vec<&str> = queue.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(paths, ["files/b.rs.md", "files/a.rs.md"]);
+
+    // A more urgent reason moves the note up; a less urgent one changes nothing.
+    let raised = queue_notes(
+        room,
+        &vault,
+        vec![
+            entry("files/a.rs.md", PRIORITY_MARKED, "marked".into(), None, at),
+            entry("files/b.rs.md", PRIORITY_STUB, "stub".into(), None, at),
+        ],
+    )?;
+    assert_eq!(raised, 1);
+    let queue = read_queue(room)?;
+    assert_eq!(queue[0].path, "files/a.rs.md");
+    assert_eq!(queue[0].priority, PRIORITY_MARKED);
+    assert_eq!(queue[1].priority, PRIORITY_FACTS);
+    assert_eq!(queue_notes(room, &vault, Vec::new())?, 0);
+    Ok(())
+}
+
+#[test]
+fn the_daily_budget_sums_the_log_by_day() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run = |date: &str, tokens| GardenRun {
+        date: date.into(),
+        tokens,
+        ..GardenRun::default()
+    };
+    record_run(temp.path(), &run("2026-12-07", 1_000))?;
+    record_run(temp.path(), &run("2026-12-07", 500))?;
+    record_run(temp.path(), &run("2026-12-06", 9_000))?;
+    assert_eq!(spent_on(temp.path(), "2026-12-07"), 1_500);
+    assert_eq!(spent_on(temp.path(), "2026-12-05"), 0);
+    assert_eq!(
+        estimate_tokens(&"x".repeat(4_000), 2),
+        1_000 + 2 * OUTPUT_TOKENS_PER_NOTE
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ingest, against a real vault
+// ---------------------------------------------------------------------------------------------
+
+const STUB: &str = "---
+type: file
+summary: \"merge_queue.rs: not described yet\"
+aliases: []
+writer: roomia
+authors: []
+created: 2026-12-07
+checked: abc
+status: stub
+verified_by: []
+path: src/merge_queue.rs
+lines: 120
+lang: rust
+---
+merge_queue.rs: not described yet
+
+## Where it lives
+
+## What it does
+
+## How it works
+
+## How to change it safely
+
+## Cautions
+
+## Defines
+
+<!-- roomia:gen defines -->
+- `run_merge`
+<!-- roomia:end defines -->
+
+## Imports
+
+<!-- roomia:gen imports -->
+<!-- roomia:end imports -->
+
+## Imported by
+
+<!-- roomia:gen imported-by -->
+<!-- roomia:end imported-by -->
+
+## Sessions
+
+<!-- roomia:gen sessions -->
+<!-- roomia:end sessions -->
+
+## From sessions
+
+<!-- roomia:gen From sessions -->
+- 2026-12-06 job x: merges hold the lock
+<!-- roomia:end From sessions -->
+
+## Related
+
+";
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    workspace: PathBuf,
+    room: PathBuf,
+    vault: Vault,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let base = Path::new("/var/tmp");
+        let dir = if base.is_dir() {
+            tempfile::Builder::new()
+                .prefix("roomia-garden-")
+                .tempdir_in(base)
+        } else {
+            tempfile::Builder::new().prefix("roomia-garden-").tempdir()
+        }
+        .expect("temporary folder");
+        let workspace = dir.path().canonicalize().expect("canonical folder");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room).expect("room");
+        fs::create_dir_all(workspace.join("src")).expect("src");
+        fs::write(workspace.join(".gitignore"), ".roomia/\n").expect("ignore");
+        fs::write(
+            workspace.join("src/merge_queue.rs"),
+            "pub struct MergeQueue;\npub fn run_merge() {}\npub fn land_next() {}\n",
+        )
+        .expect("source");
+        let git = |args: &[&str]| {
+            let out = crate::test_git(&workspace)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=t@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "-m", "Add the merge queue"]);
+        let vault = Vault::init(&room, &workspace).expect("vault");
+        Self {
+            _dir: dir,
+            workspace,
+            room,
+            vault,
+        }
+    }
+
+    fn put(&self, rel: &str, text: &str) {
+        let path = self.vault.root().join(rel);
+        fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+        fs::write(path, text).expect("note");
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.vault.root().join(rel)).expect("note")
+    }
+
+    fn last_author(&self) -> String {
+        let out = self
+            .vault
+            .vault_git()
+            .args(["log", "-1", "--format=%an %s"])
+            .output()
+            .expect("git log");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+}
+
+#[test]
+fn a_good_reply_is_filed_with_regions_kept_and_a_bad_one_annotated() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.put("files/merge_queue.rs.md", STUB);
+    fixture.vault.commit(CODE_WRITER, "Stubs")?;
+    fs::write(
+        fixture.room.join(QUEUE_FILE),
+        serde_json::to_string(&[entry(
+            "files/merge_queue.rs.md",
+            PRIORITY_STUB,
+            "stub".into(),
+            None,
+            "t",
+        )])?,
+    )?;
+    let batch = batch(vec![merge_item()]);
+    let by = GardenAuthor {
+        account: "opencode",
+        job: Some("j1"),
+    };
+
+    // The packet carries the format, the stub, the commit subjects and the source.
+    let packet = fixture.vault.garden_packet(&batch, &inventory())?;
+    for wanted in [
+        "=== note: TITLE ===",
+        "### 1. merge_queue.rs\nA file note",
+        "Current note:",
+        "merges hold the lock",
+        "Where it lives (required)",
+        "Length: 60-250 words",
+        "Add the merge queue",
+        "pub fn run_merge() {}",
+    ] {
+        assert!(packet.contains(wanted), "{wanted} not in\n{packet}");
+    }
+
+    let done = fixture
+        .vault
+        .garden_ingest(&batch, INVENTED, &by, &inventory())?;
+    assert_eq!(done.filed, Vec::<String>::new());
+    assert_eq!(
+        done.rejected[0].reasons,
+        ["mentions missing `merge_everything_now`"]
+    );
+    let text = fixture.read("files/merge_queue.rs.md");
+    assert!(text.contains("<!-- garden: not filed "), "{text}");
+    assert!(text.contains("status: stub"));
+    assert!(fixture.last_author().starts_with("roomia Garden src"));
+    assert_eq!(read_queue(&fixture.room)?.len(), 1);
+
+    let done = fixture
+        .vault
+        .garden_ingest(&batch, GOOD, &by, &inventory())?;
+    assert_eq!(done.filed, ["files/merge_queue.rs.md"]);
+    assert!(done.warnings.is_empty(), "{:?}", done.warnings);
+    let text = fixture.read("files/merge_queue.rs.md");
+    let note = Note::parse(&text);
+    assert_eq!(note.status(), Some("written"));
+    assert_eq!(note.list("authors"), ["opencode"]);
+    assert_eq!(note.list("verified_by"), Vec::<&str>::new());
+    assert_eq!(note.checked(), fixture.vault.project_head().as_deref());
+    assert!(!text.contains("<!-- garden:"), "{text}");
+    assert!(
+        note.body
+            .starts_with("Lands each finished job's checkout one at a time")
+    );
+    assert!(
+        text.contains("<!-- roomia:gen defines -->\n- `run_merge`\n<!-- roomia:end defines -->")
+    );
+    let from = text.find("## From sessions").expect("From sessions kept");
+    let related = text.find("## Related").expect("Related");
+    assert!(from < related, "{text}");
+    assert!(text.contains("## How it works\n\n`run_merge` takes the next job"));
+    assert!(
+        fixture
+            .last_author()
+            .starts_with("opencode Garden src (job j1)")
+            || fixture.last_author().starts_with("roomia Link")
+    );
+    assert!(read_queue(&fixture.room)?.is_empty());
+    let _ = &fixture.workspace;
+    Ok(())
+}
+
+#[test]
+fn an_alias_verdict_moves_the_stub_to_the_trash_and_names_the_note() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.put(
+        "concepts/Chair.md",
+        "---\ntype: concept\nsummary: A slot for one running job.\naliases: [seat]\nwriter: roomia\nstatus: written\n---\nA slot.\n",
+    );
+    fixture.put(
+        "concepts/Chair stub.md",
+        "---\ntype: concept\nsummary: \"Chair stub: not described yet\"\naliases: [chair slot]\nwriter: roomia\nstatus: stub\n---\nx\n",
+    );
+    fixture.vault.commit(CODE_WRITER, "Concepts")?;
+    let batch = batch(vec![concept_item("Chair stub")]);
+    let by = GardenAuthor {
+        account: "sonnet",
+        job: None,
+    };
+    let done = fixture
+        .vault
+        .garden_ingest(&batch, ALIAS_OF, &by, &Inventory::default())?;
+    assert_eq!(
+        done.aliased,
+        [(
+            "concepts/Chair stub.md".to_owned(),
+            "concepts/Chair.md".to_owned()
+        )]
+    );
+    assert_eq!(done.stray, ["Seat thing"]);
+    assert!(!fixture.vault.root().join("concepts/Chair stub.md").exists());
+    assert!(fixture.vault.root().join(".trash/Chair stub.md").exists());
+    let chair = Note::parse(&fixture.read("concepts/Chair.md"));
+    assert_eq!(chair.aliases(), ["seat", "Chair stub", "chair slot"]);
+    Ok(())
+}

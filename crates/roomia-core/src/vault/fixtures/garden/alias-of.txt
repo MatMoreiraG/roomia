@@ -1,0 +1,2 @@
+=== verdict: Chair stub | alias-of: Chair ===
+=== verdict: Seat thing | not a concept ===

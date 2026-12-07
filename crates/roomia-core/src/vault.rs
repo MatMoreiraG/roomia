@@ -19,7 +19,7 @@
 mod audit;
 mod config;
 mod coverage;
-mod garden;
+pub mod garden;
 mod generated;
 pub mod index;
 pub mod install;
