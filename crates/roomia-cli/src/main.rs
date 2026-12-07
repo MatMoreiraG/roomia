@@ -568,6 +568,23 @@ enum VaultAction {
     /// Write `vault-inventory.json` in the room: files, modules, commands, MCP tools, settings,
     /// screens and programs of the workspace.
     Inventory,
+    /// Make stub notes, maps, the Start page and agent pages from `vault-inventory.json`
+    /// (run `vault inventory` first). Without `--apply` nothing is written.
+    Scaffold {
+        /// Write the notes and commit them as `roomia`.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Move an old vault to the new layout: `knowledge/`, `open/` and `log/` notes go to
+    /// `concepts/`, `problems/`, `decisions/`, `sessions/` and `bulletin/`. Without `--apply`
+    /// nothing is moved.
+    Migrate {
+        /// Move the notes and commit them as `roomia`.
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Write the day pages (`bulletin/`) and agent pages (`agents/`) again from the sessions.
+    Rebuild,
     /// Link mentions of note names into `[[wikilinks]]` with the vault's term table. Without
     /// `--apply` nothing is written.
     Link {
@@ -1878,6 +1895,9 @@ fn run(
                 VaultAction::Notes { path } => print!("{}", vault::notes(&room, &cwd, &path)?),
                 VaultAction::Stats => print!("{}", vault::stats(&room)?),
                 VaultAction::Inventory => print!("{}", vault::inventory(&room, &Cli::command())?),
+                VaultAction::Scaffold { apply } => print!("{}", vault::scaffold(&room, apply)?),
+                VaultAction::Migrate { apply } => print!("{}", vault::migrate(&room, apply)?),
+                VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
                 VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
                 VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
                 VaultAction::Log {

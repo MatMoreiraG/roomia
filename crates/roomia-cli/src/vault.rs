@@ -42,6 +42,76 @@ pub fn init(room: &Room, instructions: bool) -> Result<String> {
     Ok(out)
 }
 
+/// `roomia vault scaffold [--apply]`: stubs, maps and agent pages from the saved inventory.
+pub fn scaffold(room: &Room, apply: bool) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    let path = room.path().join("vault-inventory.json");
+    ensure!(
+        path.is_file(),
+        "no inventory yet: run `roomia vault inventory` first"
+    );
+    let found = roomia_core::vault::inventory::load(&path)?;
+    let report = roomia_core::scaffold::scaffold(&vault, &found, apply)?;
+    if !apply {
+        return Ok("Nothing written; run `roomia vault scaffold --apply` to write the notes.\n".into());
+    }
+    Ok(format!(
+        "Scaffold: {} created, {} refreshed, {} removed, {} renamed, {} left to their writers, {} maps{}.\n",
+        report.created,
+        report.refreshed,
+        report.removed,
+        report.renamed,
+        report.suppressed,
+        report.maps,
+        if report.committed { ", committed" } else { ", nothing to commit" }
+    ))
+}
+
+/// `roomia vault migrate [--apply]`: move the old layout to the new one.
+pub fn migrate(room: &Room, apply: bool) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: nothing to migrate");
+    let report = vault.migrate(apply)?;
+    let mut out = String::new();
+    let verb = if apply { "Moved" } else { "Would move" };
+    for (from, to) in &report.moved {
+        let _ = writeln!(out, "{verb} {from} -> {to}");
+    }
+    for path in &report.skipped {
+        let _ = writeln!(out, "Left {path} (not written by roomia or an agent)");
+    }
+    let _ = writeln!(
+        out,
+        "{} notes, {} job logs as sessions, {} day pages{}.",
+        report.moved.len().saturating_sub(report.sessions),
+        report.sessions,
+        report.days,
+        match (apply, report.committed) {
+            (false, _) => "; run `roomia vault migrate --apply` to move them",
+            (true, true) => ", committed",
+            (true, false) => ", nothing to commit",
+        }
+    );
+    Ok(out)
+}
+
+/// `roomia vault rebuild`: write the day and agent pages again from the session notes.
+pub fn rebuild(room: &Room) -> Result<String> {
+    let workspace = room.workspace();
+    let vault = Vault::at(room.path(), &workspace);
+    ensure!(vault.exists(), "no vault yet: run `roomia vault init`");
+    let report = vault.rebuild()?;
+    Ok(format!(
+        "Rebuilt {} day pages and {} agent pages{}.\n",
+        report.days,
+        report.agents,
+        if report.committed { ", committed" } else { ", nothing changed" }
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn new_note(
     room: &Room,
