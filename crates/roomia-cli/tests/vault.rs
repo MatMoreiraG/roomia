@@ -490,7 +490,7 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
             .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
     );
     let authors = project.authors()?;
-    assert_eq!(authors, ["vault-chair", "roomia", "roomia"]);
+    assert_eq!(authors, ["vault-chair", "roomia", "roomia", "roomia"]);
     jobs.dismiss(&format!("id {id}"))?;
     assert_eq!(project.authors()?, authors);
     Ok(())
