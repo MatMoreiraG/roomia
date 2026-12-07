@@ -657,59 +657,42 @@ mod tests {
         );
         assert!(args.windows(2).any(|args| args == ["--tmpfs", "/tmp"]));
 
-        if nested_bwrap_works() {
+        if nested_bwrap_works(&wrapper, tmp_git_inner_bwrap) {
             // Codex's workspace-write mode runs its own bubblewrap with /tmp as a writable root
             // and mounts /dev/null on /tmp/.git. That needs a /tmp it may create files in.
-            let mut inner = Command::new(BWRAP);
-            inner.args([
-                "--unshare-user",
-                "--ro-bind",
-                "/",
-                "/",
-                "--dev",
-                "/dev",
-                "--bind",
-                "/tmp",
-                "/tmp",
-                "--ro-bind",
-                "/dev/null",
-                "/tmp/.git",
-                "--",
-                "/bin/true",
-            ]);
-            spawn(wrap(wrapper, inner), Duration::from_secs(5), |_| Ok(()))?
-                .ensure_success("nested bubblewrap with /tmp/.git")?;
+            spawn(
+                wrap(sandbox_outer(&wrapper), tmp_git_inner_bwrap()),
+                Duration::from_secs(5),
+                |_| Ok(()),
+            )?
+            .ensure_success("nested bubblewrap with /tmp/.git")?;
         }
         Ok(())
     }
 
-    /// Both tests above and below run bwrap inside bwrap, which some hosts (CI runners) refuse
-    /// even though a single level works.
-    fn nested_bwrap_works() -> bool {
-        let mut probe = Command::new(BWRAP);
-        probe.args([
-            "--unshare-user",
-            "--unshare-pid",
-            "--ro-bind",
-            "/",
-            "/",
-            "--dev",
-            "/dev",
-            "--proc",
-            "/proc",
-            "--",
-        ]);
-        probe.args([
-            BWRAP,
-            "--unshare-user",
-            "--ro-bind",
-            "/",
-            "/",
-            "--",
-            "/bin/true",
-        ]);
-        let works =
-            spawn(probe, Duration::from_secs(5), |_| Ok(())).is_ok_and(|o| o.status.success());
+    /// A fresh outer bwrap command carrying the room sandbox's mounts and environment, so a
+    /// `wrapper` built by [`sandbox_command`] can be spawned more than once.
+    fn sandbox_outer(wrapper: &Command) -> Command {
+        let mut outer = Command::new(BWRAP);
+        outer.args(wrapper.get_args()).envs(
+            wrapper
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        );
+        outer
+    }
+
+    /// The tests below run the provider's own bubblewrap inside the room sandbox, which some
+    /// hosts (CI runners, restricted kernels) refuse even though a single level works. Probe
+    /// with the same nested invocation the test needs, inside the same wrapper; when it cannot
+    /// run, the environment cannot support the provider's nested sandbox either.
+    fn nested_bwrap_works(wrapper: &Command, inner: impl FnOnce() -> Command) -> bool {
+        let works = spawn(
+            wrap(sandbox_outer(wrapper), inner()),
+            Duration::from_secs(5),
+            |_| Ok(()),
+        )
+        .is_ok_and(|out| out.status.success());
         if !works {
             eprintln!("skipping nested bubblewrap checks: this host refuses nesting");
         }
@@ -727,6 +710,29 @@ mod tests {
             })
             .map(|mount| mount[0])
             .next_back()
+    }
+
+    /// Codex's workspace-write mode runs its own bubblewrap with /tmp as a writable root and
+    /// mounts /dev/null on /tmp/.git, which bwrap must first create there.
+    fn tmp_git_inner_bwrap() -> Command {
+        let mut inner = Command::new(BWRAP);
+        inner.args([
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--bind",
+            "/tmp",
+            "/tmp",
+            "--ro-bind",
+            "/dev/null",
+            "/tmp/.git",
+            "--",
+            "/bin/true",
+        ]);
+        inner
     }
 
     /// What Codex's workspace-write sandbox does with each writable root: bind it writable and
@@ -836,16 +842,8 @@ mod tests {
         assert_eq!(mount_of(&wrapper, &room_dir), Some("--ro-bind".as_ref()));
         assert_eq!(mount_of(&wrapper, &worktree.path), Some("--bind".as_ref()));
 
-        if nested_bwrap_works() {
-            let outer = || {
-                let mut outer = Command::new(BWRAP);
-                outer.args(wrapper.get_args()).envs(
-                    wrapper
-                        .get_envs()
-                        .filter_map(|(key, value)| value.map(|value| (key, value))),
-                );
-                outer
-            };
+        if nested_bwrap_works(&wrapper, || codex_inner_bwrap(&worktree.path)) {
+            let outer = || sandbox_outer(&wrapper);
             // The failure the issue reports: a writable root on the read-only room.
             let error = spawn(
                 wrap(outer(), codex_inner_bwrap(&room_dir)),
