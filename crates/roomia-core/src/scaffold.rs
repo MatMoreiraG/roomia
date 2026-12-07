@@ -70,7 +70,7 @@ pub fn scaffold(vault: &Vault, inventory: &Inventory, apply: bool) -> Result<Rep
     }
     let mut notes = read_notes(vault.root())?;
     let items = build_items(inventory);
-    let ctx = Context::new(inventory, vault.root());
+    let ctx = Scan::new(inventory, vault.root());
     let mut writes: BTreeMap<String, String> = BTreeMap::new();
     let mut deletes: Vec<String> = Vec::new();
 
@@ -438,7 +438,7 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
         items.push(Item {
             kind: schema::Kind::Setting,
             subject: Subject::Setting(table),
-            title,
+            title: title.clone(),
             rel: String::new(),
             summary,
             status: "stub",
@@ -466,7 +466,7 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
         items.push(Item {
             kind: schema::Kind::Screen,
             subject: Subject::Screen(screen),
-            title,
+            title: title.clone(),
             rel: String::new(),
             summary: screen
                 .doc
@@ -487,7 +487,7 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
         items.push(Item {
             kind: schema::Kind::Program,
             subject: Subject::Program(program),
-            title,
+            title: title.clone(),
             rel: String::new(),
             summary: program
                 .summary
@@ -604,7 +604,7 @@ fn walk_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Everything region and session lookups need, computed once per run.
-struct Context {
+struct Scan {
     /// Workspace path -> file note title.
     file_titles: BTreeMap<String, String>,
     /// Module folder -> module note title.
@@ -613,7 +613,7 @@ struct Context {
     sessions: Vec<SessionRow>,
 }
 
-impl Context {
+impl Scan {
     fn new(inv: &Inventory, root: &Path) -> Self {
         let tracked: Vec<&str> = inv.files.iter().map(|f| f.path.as_str()).collect();
         let file_titles = schema::disambiguate(&tracked).titles;
@@ -726,7 +726,7 @@ fn capped_rows(rows: &[&SessionRow], cap: usize, about: &str) -> String {
     lines.join("\n")
 }
 
-fn sessions_for<'c>(item: &Item, ctx: &'c Context) -> Vec<&'c SessionRow> {
+fn sessions_for<'c>(item: &Item, ctx: &'c Scan) -> Vec<&'c SessionRow> {
     let mut matching: Vec<&SessionRow> = ctx
         .sessions
         .iter()
@@ -766,7 +766,7 @@ fn region_name(section: &str) -> String {
 }
 
 /// `(region name, body)` for every generated section of the item's kind.
-fn regions_for(item: &Item, ctx: &Context) -> Vec<(String, String)> {
+fn regions_for(item: &Item, ctx: &Scan) -> Vec<(String, String)> {
     let mut regions = Vec::new();
     for section in item.kind.sections().iter().filter(|s| s.generated) {
         let name = region_name(section.name);
@@ -1225,7 +1225,7 @@ fn free_rel(notes: &[NoteFile], writes: &BTreeMap<String, String>, wanted: &str)
 }
 
 /// The full text of a new stub (or agent page) note.
-fn render_stub(item: &Item, ctx: &Context, checked: &str) -> String {
+fn render_stub(item: &Item, ctx: &Scan, checked: &str) -> String {
     let created = Local::now().format("%Y-%m-%d").to_string();
     let mut front = Frontmatter::default();
     front.set("type", Value::Text(item.kind.name().into()));
@@ -1278,7 +1278,7 @@ fn render_stub(item: &Item, ctx: &Context, checked: &str) -> String {
 
 /// The text of a matched note with its code-owned properties and regions refreshed, or `None`
 /// when nothing would change.
-fn refresh_note(note: &NoteFile, item: &Item, ctx: &Context) -> Option<String> {
+fn refresh_note(note: &NoteFile, item: &Item, ctx: &Scan) -> Option<String> {
     let mut text = note.text.clone();
 
     for (key, value) in &item.properties {
@@ -1365,7 +1365,7 @@ fn write_maps(
     inv: &Inventory,
     notes: &[NoteFile],
     items: &[Item],
-    ctx: &Context,
+    ctx: &Scan,
     writes: &mut BTreeMap<String, String>,
 ) -> usize {
     let mut maps = 0;
@@ -1413,10 +1413,17 @@ fn write_maps(
             if expected == 0 {
                 continue;
             }
-            let have = notes
+            let on_disk = notes
                 .iter()
                 .filter(|note| note.note.kind() == Some(kind))
                 .count();
+            // Stubs written in this same run count, so a second run prints the same numbers.
+            let new_stubs = writes
+                .iter()
+                .filter(|(rel, _)| !notes.iter().any(|note| &note.rel == *rel))
+                .filter(|(_, text)| Note::parse(text).kind() == Some(kind))
+                .count();
+            let have = on_disk + new_stubs;
             counts.push_str(&format!(
                 "- {}: {expected} expected, {have} noted\n",
                 kind.name()
@@ -1644,7 +1651,6 @@ fn set_region(text: &str, name: &str, body: &str) -> String {
     let mut offset = start;
     let mut open: Option<usize> = None;
     for line in text[start..].split_inclusive('\n') {
-        let line_start = offset;
         offset += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
         if open.is_none() && trimmed == begin {
@@ -1668,7 +1674,6 @@ fn insert_block(text: &str, body_start_offset: usize, block: &str, nl: &str) -> 
     let double_nl = format!("{nl}{nl}");
     let mut offset = body_start_offset;
     for line in text[body_start_offset..].split_inclusive('\n') {
-        let line_start = offset;
         offset += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim_start();
         let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
@@ -1715,7 +1720,6 @@ fn upsert_region(text: &str, heading: Option<&str>, name: &str, body: &str) -> S
         let needle = format!("## {heading}");
         let mut offset = 0;
         for line in text.split_inclusive('\n') {
-            let line_start = offset;
             offset += line.len();
             if line.trim_end().trim_end_matches('#').trim() == needle {
                 let mut out = String::with_capacity(text.len() + block.len() + nl.len() * 2);
@@ -1892,7 +1896,8 @@ mod tests {
         );
         let second = scaffold(&fx.vault, &inv, true).expect("second scaffold");
         let after = snapshot(fx.vault.root());
-        assert_eq!(before, after, "second scaffold changed the vault");
+        let changed: Vec<_> = after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k.clone()).chain(before.keys().filter(|k| !after.contains_key(*k)).cloned()).collect();
+        assert!(changed.is_empty(), "second scaffold changed: {changed:?}");
         assert!(!second.committed, "{second:?}");
     }
 
@@ -1963,7 +1968,8 @@ mod tests {
         assert!(small.contains("status: brief"), "{small}");
         let big = fs::read_to_string(fx.vault.root().join("files/big.rs.md")).unwrap();
         assert!(big.contains("status: stub"), "{big}");
-        assert!(fx.vault.root().join("modules/src.md").is_file());
+        let mods: Vec<_> = fs::read_dir(fx.vault.root().join("modules")).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+        assert!(fx.vault.root().join("modules/ws › src.md").is_file(), "modules: {mods:?}");
         let start = fs::read_to_string(fx.vault.root().join("Start.md")).unwrap();
         assert!(start.contains("roomia:gen modules"), "{start}");
         assert!(start.contains("roomia:gen counts"));
