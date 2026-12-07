@@ -487,6 +487,9 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         .decision
         .as_ref()
         .and_then(|note| note["reason"].as_str());
+    let call_defaults = roomia_core::settings::SettingsFile::load_default()
+        .map(|file| file.settings().call_defaults.clone())
+        .unwrap_or_default();
     for (index, instance) in agents.iter().enumerate() {
         let (mut config, mode) = config(instance.name(), &options, &settings, &policy);
         instance.configure(&mut config);
@@ -503,6 +506,19 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 "{} defaults to {default} in routing.toml. To call {model}, add a `reason` with one or two lines explaining why this model is needed.",
                 instance.name(),
             );
+        }
+        // The reason is kept with the job in its decision note.
+        if let Err(error) = roomia_core::call_policy::check_call_default(
+            instance.name(),
+            call_defaults.get(instance.name()),
+            options.model.as_deref(),
+            options.effort.as_deref(),
+            reason,
+        ) {
+            if index != 0 {
+                continue;
+            }
+            return Err(error);
         }
         let mut prepare = || -> Result<_> {
             let choices = Choices::load(instance, &settings);

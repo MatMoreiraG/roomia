@@ -20,6 +20,39 @@ pub const DEFAULT_WORKTREES: bool = true;
 /// The only prefixes a plan-none call may use to say why it is outside a plan.
 pub const OUTSIDE_PLAN_PREFIXES: [&str; 3] = ["standalone:", "follow-up:", "outside this goal:"];
 
+/// Compare a call's model and effort with the account's default (`call_defaults` in
+/// settings.json). No default, or a field the default leaves out, accepts anything. A difference
+/// needs a one-line `reason`; without one the call is refused, naming what differs and the default.
+pub fn check_call_default(
+    account: &str,
+    default: Option<&crate::settings::CallDefault>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    reason: Option<&str>,
+) -> Result<()> {
+    let Some(default) = default else {
+        return Ok(());
+    };
+    let differs = |field: &str, want: &Option<String>, got: Option<&str>| {
+        let want = want.as_deref()?;
+        let got = got?;
+        (!want.eq_ignore_ascii_case(got)).then(|| format!("{field} {got} (default {want})"))
+    };
+    let differing = [
+        differs("model", &default.model, model),
+        differs("effort", &default.effort, effort),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    ensure!(
+        differing.is_empty() || reason.is_some_and(|reason| !reason.trim().is_empty()),
+        "{account} has a default model and effort, and this call differs: {}. Add `--reason \"<one line>\"` (MCP `reason`) to say why, or call again with the default.",
+        differing.join(", ")
+    );
+    Ok(())
+}
+
 /// Check a plan-none reason: a known prefix (case-insensitive) followed by text. Batches of jobs
 /// that share a goal belong in a plan, not in several outside calls with job-description reasons.
 pub fn validate_outside_plan_reason(reason: &str) -> Result<&str> {
@@ -617,6 +650,43 @@ pub(crate) fn sandbox_settings(root: &mut toml::Table) -> Result<(SandboxHome, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn default_of(model: Option<&str>, effort: Option<&str>) -> crate::settings::CallDefault {
+        crate::settings::CallDefault {
+            model: model.map(str::to_owned),
+            effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn call_default_passes_refuses_and_takes_a_reason() {
+        let both = default_of(Some("sonnet"), Some("high"));
+        let check = |default: Option<&crate::settings::CallDefault>, model, effort, reason| {
+            check_call_default("claude2", default, model, effort, reason)
+        };
+        // Same pair passes; no default passes.
+        assert!(check(Some(&both), Some("sonnet"), Some("high"), None).is_ok());
+        assert!(check(None, Some("opus"), Some("max"), None).is_ok());
+        // A difference without a reason is refused and names what differs and the default.
+        let message = format!(
+            "{:#}",
+            check(Some(&both), Some("opus"), Some("high"), None).unwrap_err()
+        );
+        assert!(message.contains("model opus (default sonnet)"), "{message}");
+        assert!(!message.contains("effort"), "{message}");
+        assert!(message.contains("--reason") && message.contains("default"), "{message}");
+        assert!(check(Some(&both), Some("opus"), Some("high"), Some("  ")).is_err());
+        // With a reason it passes.
+        assert!(check(Some(&both), Some("opus"), Some("low"), Some("needs depth")).is_ok());
+        // One field set compares only that field.
+        let only_effort = default_of(None, Some("high"));
+        assert!(check(Some(&only_effort), Some("opus"), Some("high"), None).is_ok());
+        let message = format!(
+            "{:#}",
+            check(Some(&only_effort), Some("opus"), Some("low"), None).unwrap_err()
+        );
+        assert!(message.contains("effort low (default high)"), "{message}");
+    }
 
     #[test]
     fn outside_plan_reasons_need_a_known_prefix_and_text() -> Result<()> {

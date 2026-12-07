@@ -11,6 +11,7 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - `kind: review` forces read-only, which blocks writing a report into the room, so a review that writes a report should not pass `kind`.
 - Check quota just before the call, not earlier. For a linked call, give a reason that says what you will do meanwhile.
 - Always pass model, effort, estimate and reason. Name the files and lines to read, and ask for the test counts (passed, failed, ignored).
+- An account may have a default model and effort set by the user. A call that differs from it is refused unless it carries a one-line `reason` saying why; the refusal names what differs and the default. Either add the reason or call again with the default.
 - Do not ask an agent to attack the sandbox. An offensive request may be blocked and rewording does not help. Ask for the defensive form: a review of the sandbox code and regression tests for escapes.
 - Never read, copy or ask for any CLI's stored credentials.
 ## While the job runs

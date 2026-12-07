@@ -76,8 +76,23 @@ pub struct Settings {
     pub posture: PostureSettings,
     /// Maximum running jobs per agent across all rooms.
     pub chairs: BTreeMap<String, usize>,
+    /// Per account: the model and effort its calls are expected to use. See
+    /// [`CALL_DEFAULTS_HELP`].
+    pub call_defaults: BTreeMap<String, CallDefault>,
     pub statusline: StatuslineSettings,
     pub on_finish: OnFinishSettings,
+}
+
+/// Help for `call_defaults`, in the style of [`FIELDS`]; the app shows it next to the per-account
+/// rows.
+pub const CALL_DEFAULTS_HELP: &str = "Set the model and effort a leader should use when it calls an account, by account name, such as `{\"claude2\": {\"model\": \"sonnet\", \"effort\": \"high\"}}`. A call that names a different model or effort must add a one-line `--reason`; otherwise it is refused. Set only one of the two to compare only that one. An account without an entry accepts any call, which is the default.";
+
+/// The default model and effort of one account. A field left out is not compared.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallDefault {
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1039,6 +1054,24 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
             }
         }
     }
+    if let Some(defaults) = root.get("call_defaults") {
+        let Some(table) = defaults.as_object() else {
+            return Err("call_defaults must be an object ({ ... })".into());
+        };
+        for (agent, value) in table {
+            let Some(entry) = value.as_object() else {
+                return Err(format!("call_defaults.{agent} must be an object"));
+            };
+            for (key, value) in entry {
+                if !matches!(key.as_str(), "model" | "effort") {
+                    return Err(format!("call_defaults.{agent}.{key} is not a setting"));
+                }
+                if !value.as_str().is_some_and(|text| !text.trim().is_empty()) {
+                    return Err(format!("call_defaults.{agent}.{key} must be text"));
+                }
+            }
+        }
+    }
     if let Some(models) = get(root, "statusline.default_models") {
         let Some(table) = models.as_object() else {
             return Err("statusline.default_models must be an object ({ ... })".into());
@@ -1053,7 +1086,7 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
     let mut unknown = Vec::new();
     for (key, value) in root {
-        if key == "chairs" || FIELDS.iter().any(|field| field.key == key) {
+        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key) {
             continue;
         }
         match value {
@@ -1218,6 +1251,22 @@ mod tests {
     }
 
     #[test]
+    fn call_defaults_load_per_account_with_one_or_both_fields() {
+        let (_dir, path) = file(
+            r#"{"call_defaults": {"claude2": {"model": "sonnet"}, "codex": {"model": "gpt", "effort": "high"}}}"#,
+        );
+        let loaded = SettingsFile::load(&path).unwrap();
+        let defaults = &loaded.settings().call_defaults;
+        assert_eq!(defaults["claude2"].model.as_deref(), Some("sonnet"));
+        assert_eq!(defaults["claude2"].effort, None);
+        assert_eq!(defaults["codex"].effort.as_deref(), Some("high"));
+        assert!(loaded.unknown().is_empty());
+        let (_dir, path) = file(r#"{"call_defaults": {"codex": {"effort": 3}}}"#);
+        let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
+        assert!(error.contains("call_defaults.codex.effort must be text"), "{error}");
+    }
+
+    #[test]
     fn a_missing_file_gives_the_defaults_and_a_save_creates_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("roomia").join(FILE_NAME);
@@ -1368,7 +1417,7 @@ mod tests {
         assert_eq!(parsed, Settings::default());
         assert!(unknown.is_empty(), "{unknown:?}");
         for (key, value) in root {
-            if key == "chairs" {
+            if key == "chairs" || key == "call_defaults" {
                 continue;
             }
             match value {
