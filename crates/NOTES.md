@@ -500,6 +500,17 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   makes the vault its own git repository with a first commit by `roomia`. Its git runs with
   `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, hooks off and its own author, so the
   user's git settings change nothing.
+- **After a landing** (`Vault::after_landing`, called from `record_vault_completion` once per
+  job: a checkout job when its merge lands, an in-place job when it stops; `JobVault.landed`
+  stops repeats). When the vault has a `Roomia-Kind: scaffold` commit and
+  `vault-inventory.json` exists, the inventory is collected again (commands kept: only
+  `roomia vault inventory` lists clap commands and MCP tools) and `scaffold::scaffold` runs, so
+  regions, stubs, removed and renamed notes follow the code; new stubs are queued. Notes
+  anchored at a landed path that `stale.rs` finds `maybe outdated`/`anchor lost` are queued
+  (`40 lines of src/a.rs changed`), and so are the person's or leader's `note mark`s since the
+  last landing (`vault-marks.json`). The queue is `vault-queue.json` (`vault/garden.rs`,
+  types in `route.rs`): one entry per note, priority 0 marked, 1 contradicted, 2 stale, 3
+  facts, 4 stub. Each landing re-runs the full inventory (syn over the workspace).
 `roomia vault init` also installs the room-memory block (`vault/install.rs`) in `CLAUDE.md` and
 `AGENTS.md` (and an existing `GEMINI.md`), replacing it by its markers; `--no-instructions` skips it.
 - **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines

@@ -32,7 +32,7 @@ use crate::{
     room::{Room, atomic_write, warn_corrupt},
     route::{Settings, valid_agent_name},
     state::UnlockOnDrop,
-    vault::{ChangedPath, JobNote, Vault, changed_paths},
+    vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
     view::{JobView, Options},
 };
 
@@ -241,6 +241,9 @@ struct JobVault {
     /// Merge retries so far; the session note's attempt number is this plus one.
     #[serde(default, skip_serializing_if = "is_zero")]
     retries: u32,
+    /// `Vault::after_landing` ran for this job's landed changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    landed: bool,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -1198,6 +1201,7 @@ impl Jobs {
             report_off: !report,
             metrics_logged: false,
             retries: 0,
+            landed: false,
         });
         self.save(&job)?;
         let draft = draft.then(|| vault.prepare_draft(id)).transpose()?;
@@ -1410,6 +1414,45 @@ impl Jobs {
             crate::vault::metrics::append_metric(room.path(), &metric)?;
             if let Some(run_mut) = job.vault.as_mut() {
                 run_mut.metrics_logged = true;
+                self.save(job)?;
+            }
+        }
+        // A checkout job lands when its merge does; a job working in the workspace itself has
+        // landed once it stopped.
+        let run = job.vault.as_ref().context("missing vault record")?;
+        let lands = landed.is_some() || (!run.checkout && !job.status.pending());
+        if lands && !run.landed {
+            let paths: Vec<String> = run
+                .changes
+                .iter()
+                .map(|change| change.path().to_owned())
+                .collect();
+            if !paths.is_empty() {
+                match vault.after_landing(&Landing {
+                    job: &job.id,
+                    paths: &paths,
+                    at,
+                }) {
+                    Ok(done) => {
+                        for warning in &done.warnings {
+                            eprintln!("Warning: vault after job {}: {warning}", job.id);
+                        }
+                        if done.commands_stale {
+                            eprintln!(
+                                "Note: job {} changed the CLI commands or MCP tools; run \
+                                 `roomia vault inventory` to refresh their notes.",
+                                job.id
+                            );
+                        }
+                    }
+                    Err(error) => eprintln!(
+                        "Warning: could not refresh the vault after job {}: {error:#}",
+                        job.id
+                    ),
+                }
+            }
+            if let Some(run_mut) = job.vault.as_mut() {
+                run_mut.landed = true;
                 self.save(job)?;
             }
         }
@@ -4211,6 +4254,7 @@ mod tests {
             report_off: false,
             metrics_logged: true,
             retries: 0,
+            landed: false,
         });
         jobs.save(&job)?;
         fs::write(
@@ -4251,6 +4295,114 @@ mod tests {
         );
         assert!(rows[2].starts_with("| 2 |") && rows[2].contains("| merged |"));
         assert!(note.contains("> Land it\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_landed_merge_queues_the_notes_it_made_stale_once() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let workspace = temp.path().canonicalize()?;
+        let git = |args: &[&str]| -> Result<String> {
+            let out = crate::test_git(&workspace)
+                .args(["-c", "user.name=Test", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .output()?;
+            ensure!(out.status.success(), "git {args:?} failed");
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        };
+        let mut body = String::new();
+        for number in 0..50 {
+            body.push_str(&format!("pub fn old_{number}() {{}}\n"));
+        }
+        fs::create_dir_all(workspace.join("src"))?;
+        fs::write(workspace.join("src/a.rs"), &body)?;
+        fs::write(workspace.join(".gitignore"), ".roomia/\n")?;
+        git(&["init", "--quiet", "--initial-branch=main"])?;
+        git(&["add", "--all"])?;
+        git(&["commit", "--quiet", "-m", "Start"])?;
+        let base = git(&["rev-parse", "HEAD"])?;
+        fs::create_dir_all(workspace.join(".roomia"))?;
+        let room = Room::init_with_workspace(workspace.join(".roomia"), Some(&workspace))
+            .context("room")?;
+        let vault = Vault::init(room.path(), &workspace).context("vault")?;
+        fs::write(
+            vault.root().join("knowledge/how-a-works.md"),
+            format!(
+                "---\ntype: how\nsummary: How a works\nwriter: claude2\ncreated: 2026-12-07\n\
+                 checked: {base}\npaths:\n  - src/a.rs\n---\nHow a works\n"
+            ),
+        )?;
+        // Committed as its writer, or the vault audit takes it back.
+        for args in [
+            &["add", "knowledge/how-a-works.md"][..],
+            &["commit", "--quiet", "-m", "Note"],
+        ] {
+            let done = crate::test_git(vault.root())
+                .args([
+                    "-c",
+                    "user.name=claude2",
+                    "-c",
+                    "user.email=c@example.invalid",
+                ])
+                .args([
+                    "-c",
+                    "commit.gpgSign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .status()?;
+            ensure!(done.success(), "vault git {args:?} failed");
+        }
+        for number in 0..40 {
+            body.push_str(&format!("pub fn new_{number}() {{}}\n"));
+        }
+        fs::write(workspace.join("src/a.rs"), &body)?;
+        git(&["commit", "--quiet", "-am", "Job work"])?;
+        let end = git(&["rev-parse", "HEAD"])?;
+
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::running("ld40a".into(), "claude", &Config::default(), "Grow a", 1);
+        job.status = Status::Done;
+        job.finished = Some(Utc::now());
+        job.merge = Some(json!({"state": "accepted", "from": base, "to": end}));
+        job.vault = Some(JobVault {
+            base: Some(base.clone()),
+            checkout: true,
+            changes: Vec::new(),
+            checked: None,
+            logged_at: None,
+            shown: Vec::new(),
+            pointer_lines: 0,
+            pointer_tokens: 0,
+            pointer_stale: 0,
+            had_draft: false,
+            report_off: false,
+            metrics_logged: true,
+            retries: 0,
+            landed: false,
+        });
+        jobs.save(&job)?;
+        fs::write(jobs.path(&job.id, "md")?, "Done: grew a.\nLeft: nothing\n")?;
+        jobs.record_vault_completion(&mut job)?;
+
+        assert!(job.vault.as_ref().is_some_and(|run| run.landed));
+        let queue_file = room.path().join("vault-queue.json");
+        let queue: Value = serde_json::from_slice(&fs::read(&queue_file).context("queue")?)?;
+        assert_eq!(queue[0]["path"], "knowledge/how-a-works.md", "{queue}");
+        assert_eq!(queue[0]["job"], "ld40a");
+        assert!(
+            queue[0]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("40 lines of src/a.rs changed")),
+            "{queue}"
+        );
+
+        // A later record of the same job does not run the landing again.
+        fs::remove_file(&queue_file)?;
+        jobs.record_vault_completion(&mut job)?;
+        assert!(!queue_file.exists());
         Ok(())
     }
 

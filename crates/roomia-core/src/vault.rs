@@ -40,8 +40,8 @@ mod template;
 mod write;
 
 pub use install::install_block;
-pub use link::LinkRun;
 pub(crate) use job::{ChangedPath, JobNote, active_draft, changed_paths};
+pub use link::LinkRun;
 pub use session::{LeaderJob, LeaderNote, LeaderSections, NO_SUMMARY};
 pub use write::{NoteActor, NoteChange};
 
@@ -123,6 +123,56 @@ pub struct Stamp<'a> {
     pub created: &'a str,
     /// The project commit where the note's anchors are true.
     pub checked: Option<&'a str>,
+}
+
+/// The inventory `roomia vault inventory` writes in the room folder.
+pub const INVENTORY_FILE: &str = "vault-inventory.json";
+
+/// A job whose changes landed in the project, for [`Vault::after_landing`].
+pub(crate) struct Landing<'a> {
+    pub job: &'a str,
+    /// Workspace paths the landing changed, added or removed.
+    pub paths: &'a [String],
+    pub at: chrono::DateTime<chrono::FixedOffset>,
+}
+
+/// What [`Vault::after_landing`] did.
+#[derive(Debug, Default)]
+pub(crate) struct Landed {
+    /// The scaffold run, when the vault is scaffolded and has an inventory.
+    pub scaffold: Option<crate::scaffold::Report>,
+    /// Notes found stale, by vault path.
+    pub stale: Vec<String>,
+    /// Queue entries that were new or moved up.
+    pub queued: usize,
+    /// `main.rs` or `mcp.rs` changed: the commands in the inventory are only refreshed by
+    /// `roomia vault inventory`.
+    pub commands_stale: bool,
+    /// Steps that failed without stopping the rest.
+    pub warnings: Vec<String>,
+}
+
+/// Paths whose change alters the CLI commands or MCP tools the inventory lists.
+fn reruns_commands(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    (name == "main.rs" && path.contains("roomia-cli/")) || name == "mcp.rs"
+}
+
+/// Notes a refresh can write: not the person's, not session, day, map or agent pages, not
+/// retired.
+fn queueable(rel: &str, note: &Note) -> bool {
+    !note.belongs_to_user()
+        && !rel.starts_with(&format!("{}/", schema::USER_FOLDER))
+        && !matches!(
+            note.kind(),
+            Some(
+                schema::Kind::Session | schema::Kind::Day | schema::Kind::Map | schema::Kind::Agent
+            )
+        )
+        && !matches!(
+            note.status(),
+            Some("removed" | "superseded" | "rejected" | "done" | "dropped")
+        )
 }
 
 /// What `roomia note new` asks to file.
@@ -252,7 +302,9 @@ impl Vault {
         if staged.success() && self.head().is_some() {
             return Ok(());
         }
-        run(self.commit_command(author, message, None).arg("--allow-empty"))
+        run(self
+            .commit_command(author, message, None)
+            .arg("--allow-empty"))
     }
 
     fn lock(&self) -> Result<UnlockOnDrop> {
@@ -476,6 +528,185 @@ impl Vault {
             self.save_index(&index)?;
         }
         Ok(listed)
+    }
+
+    /// Keeps the vault current after a job's changes landed in the project (§2.9). Called
+    /// next to `record_job`, once per landing.
+    ///
+    /// 1. When the vault was scaffolded and `<room>/vault-inventory.json` exists, the inventory
+    ///    is collected again (its commands kept: only the CLI can list them) and the scaffold
+    ///    runs: generated regions refreshed, new files stubbed, removed ones marked, renamed
+    ///    notes moved with the old name as an alias. New stubs are queued.
+    /// 2. Notes anchored at a landed path, renames followed, that `stale.rs` finds `maybe
+    ///    outdated` or `anchor lost` are queued as stale.
+    /// 3. Notes the person or the leader marked wrong or outdated since the last landing are
+    ///    queued first.
+    pub(crate) fn after_landing(&self, landing: &Landing<'_>) -> Result<Landed> {
+        let mut landed = Landed::default();
+        if !self.exists() {
+            return Ok(landed);
+        }
+        let room = self.root.parent().context("missing room directory")?;
+        let _lock = self.lock()?;
+        let at = landing.at.to_rfc3339();
+        let job = Some(landing.job);
+        let mut queued = Vec::new();
+
+        let inventory_file = room.join(INVENTORY_FILE);
+        if !landing.paths.is_empty() && inventory_file.is_file() && self.scaffolded() {
+            landed.commands_stale = landing.paths.iter().any(|path| reruns_commands(path));
+            let before = self.head();
+            match self.rescaffold(room, &inventory_file) {
+                Ok(report) => {
+                    if report.committed {
+                        for path in self.added_since(before.as_deref()) {
+                            let text =
+                                fs::read_to_string(self.root.join(&path)).unwrap_or_default();
+                            if Note::parse(&text).status() == Some("stub") {
+                                queued.push(garden::entry(
+                                    &path,
+                                    garden::PRIORITY_STUB,
+                                    format!("new stub after job {}", landing.job),
+                                    job,
+                                    &at,
+                                ));
+                            }
+                        }
+                    }
+                    landed.scaffold = Some(report);
+                }
+                Err(error) => landed
+                    .warnings
+                    .push(format!("could not refresh the scaffold: {error:#}")),
+            }
+        }
+
+        let project = Project::open(&self.workspace);
+        let mut index = self.load_index();
+        let before = serde_json::to_string(&index)?;
+        let notes = self.scan(&mut index)?;
+        let key = project.cache_key();
+        if index.cache.key != key {
+            index.cache.key.clone_from(&key);
+            index.cache.states.clear();
+        }
+        let mut memo = Renames::new();
+        for (rel, note) in &notes {
+            if !queueable(rel, note) {
+                continue;
+            }
+            let Some(entry) = index.notes.get_mut(rel) else {
+                continue;
+            };
+            if key.is_some() && !entry.anchors.is_empty() && entry.followed != key {
+                project.follow(entry, &mut memo);
+                entry.followed.clone_from(&key);
+            }
+            let entry = &index.notes[rel];
+            let touched = landing
+                .paths
+                .iter()
+                .filter_map(|path| index::normalize(path))
+                .any(|path| matches(&entry.anchors, &path).is_some());
+            if !touched || matches!(note.status(), Some("stub")) {
+                continue;
+            }
+            let state = cached_note_state(&mut index.cache, &project, rel, entry, &key);
+            if matches!(state, Staleness::MaybeOutdated | Staleness::AnchorLost) {
+                let why = project.describe(&index.notes[rel], state);
+                queued.push(garden::entry(
+                    rel,
+                    garden::PRIORITY_STALE,
+                    format!("{} since job {}: {why}", state.label(), landing.job),
+                    job,
+                    &at,
+                ));
+                landed.stale.push(rel.clone());
+            }
+        }
+        if serde_json::to_string(&index)? != before {
+            self.save_index(&index)?;
+        }
+
+        let seen = garden::marks_seen(room);
+        for (rel, note) in &notes {
+            if !matches!(note.status(), Some("wrong" | "outdated")) || note.belongs_to_user() {
+                continue;
+            }
+            let text = fs::read_to_string(self.root.join(rel)).unwrap_or_default();
+            if let Some((marked, said)) = garden::person_mark(&text)
+                && seen.is_none_or(|seen| marked > seen)
+            {
+                queued.push(garden::entry(
+                    rel,
+                    garden::PRIORITY_MARKED,
+                    write::single_line(said),
+                    None,
+                    &marked.to_rfc3339(),
+                ));
+            }
+        }
+        // Under the vault lock no mark can be written between the scan and now.
+        garden::set_marks_seen(room, chrono::Local::now().fixed_offset())?;
+        landed.queued = garden::queue_notes(room, &self.root, queued)?;
+        Ok(landed)
+    }
+
+    /// Collects the inventory again, keeping the saved commands, saves it when it changed and
+    /// runs the scaffold over it.
+    fn rescaffold(&self, room: &Path, file: &Path) -> Result<crate::scaffold::Report> {
+        let saved = inventory::load(file)?;
+        let mut fresh = inventory::collect(
+            &self.workspace,
+            &inventory::Options {
+                room: Some(room.to_owned()),
+                ..inventory::Options::default()
+            },
+        )?;
+        fresh.commands.clone_from(&saved.commands);
+        if fresh != saved {
+            inventory::save(file, &fresh)?;
+        }
+        crate::scaffold::scaffold(self, &fresh, true)
+    }
+
+    /// Whether a scaffold run has committed in the vault (`Roomia-Kind: scaffold`). Before
+    /// that, landings do not stub the whole project.
+    fn scaffolded(&self) -> bool {
+        output(self.vault_git().args([
+            "log",
+            "-1",
+            "--format=%H",
+            "--fixed-strings",
+            "--grep=Roomia-Kind: scaffold",
+        ]))
+        .is_some_and(|out| !out.trim_ascii().is_empty())
+    }
+
+    /// Vault files added since `base` (renamed notes included: renames are not paired).
+    fn added_since(&self, base: Option<&str>) -> Vec<String> {
+        let Some(base) = base else {
+            return Vec::new();
+        };
+        output(self.vault_git().args([
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            "-z",
+            base,
+            "HEAD",
+            "--",
+            ".",
+        ]))
+        .map(|out| {
+            out.split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| String::from_utf8_lossy(path).into_owned())
+                .filter(|path| path.ends_with(".md"))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Reads every note outside `log/` and the dot folders, and brings the index entries up to

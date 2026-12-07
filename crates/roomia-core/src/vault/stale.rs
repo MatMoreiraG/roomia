@@ -274,6 +274,55 @@ impl Project {
             .unwrap_or(Staleness::Fresh)
     }
 
+    /// Why the note is `state`, in words, from its worst anchor: `34 lines of src/a.rs
+    /// changed`, `src/a.rs#fn run changed`, `src/a.rs is gone`. For the refresh queue.
+    pub(super) fn describe(&self, entry: &Entry, state: Staleness) -> String {
+        let anchor = entry
+            .anchors
+            .iter()
+            .find(|anchor| self.anchor_state(entry, anchor) == state)
+            .or_else(|| entry.anchors.first());
+        let Some(anchor) = anchor else {
+            return state.label().to_owned();
+        };
+        let current = anchor.current_path();
+        let shown = match &anchor.needle {
+            Some(needle) => format!("{current}#{needle}"),
+            None if anchor.folder => format!("{current}/"),
+            None => current.to_owned(),
+        };
+        if state == Staleness::AnchorLost {
+            return format!("{shown} is gone");
+        }
+        let base = entry.checked.as_deref().and_then(|c| self.resolve(c));
+        match (&anchor.needle, base) {
+            (None, Some(base)) if self.repo.is_some() => {
+                match self.numstat(&base, &anchor.path, current) {
+                    Some(changed) if !anchor.folder => {
+                        format!("{changed} lines of {shown} changed")
+                    }
+                    Some(changed) => format!("{changed} lines under {shown} changed"),
+                    None => format!("{shown} changed"),
+                }
+            }
+            _ => format!("{shown} changed"),
+        }
+    }
+
+    /// The state of one anchor of `entry`, as [`Self::note_state`] reads it.
+    fn anchor_state(&self, entry: &Entry, anchor: &Anchor) -> Staleness {
+        match &self.repo {
+            Some(repo) => match entry.checked.as_deref().and_then(|c| self.resolve(c)) {
+                Some(base) => self.git_anchor(repo, anchor, &base),
+                None => Staleness::Unknown,
+            },
+            None => match entry.baseline.get(&anchor.raw) {
+                Some(baseline) => self.plain_anchor(anchor, baseline),
+                None => Staleness::Unknown,
+            },
+        }
+    }
+
     /// The anchor's content now, as a baseline for projects without git. `None` when it is gone.
     pub(super) fn measure(&self, anchor: &Anchor) -> Option<Baseline> {
         let path = self.workspace.join(&anchor.path);
@@ -567,5 +616,362 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
         {
             out.push(relative.to_string_lossy().into_owned());
         }
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use std::fmt::Write as _;
+
+    use chrono::Local;
+    use tempfile::TempDir;
+
+    use super::super::{
+        CODE_WRITER, INVENTORY_FILE, Landed, Landing, NoteActor, NoteChange, Vault, garden,
+        generated,
+        inventory::{self, Options},
+        note::replace_field,
+        route::QueueEntry,
+        text,
+    };
+    use super::*;
+
+    struct Fixture {
+        _dir: TempDir,
+        workspace: PathBuf,
+        room: PathBuf,
+        vault: Vault,
+    }
+
+    impl Fixture {
+        fn new(files: &[(&str, String)]) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("roomia-landing-")
+                .tempdir()
+                .expect("temporary folder");
+            let workspace = dir.path().canonicalize().expect("canonical folder");
+            let room = workspace.join(".roomia");
+            let fixture = Self {
+                vault: Vault::at(&room, &workspace),
+                room,
+                workspace,
+                _dir: dir,
+            };
+            fixture.write(".gitignore", ".roomia/\n");
+            for (rel, body) in files {
+                fixture.write(rel, body);
+            }
+            fixture.git(&["init", "--quiet", "--initial-branch=main"]);
+            fixture.commit("Start");
+            fs::create_dir_all(&fixture.room).expect("room");
+            Vault::init(&fixture.room, &fixture.workspace).expect("vault init");
+            fixture
+        }
+
+        fn write(&self, rel: &str, body: &str) {
+            let path = self.workspace.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+            fs::write(path, body).expect("write");
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = crate::test_git(&self.workspace)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text(&out.stdout)
+        }
+
+        fn commit(&self, message: &str) -> String {
+            self.git(&["add", "--all"]);
+            self.git(&["commit", "--quiet", "-m", message]);
+            self.git(&["rev-parse", "HEAD"])
+        }
+
+        fn note(&self, rel: &str) -> String {
+            fs::read_to_string(self.vault.root().join(rel)).expect("read note")
+        }
+
+        fn set_note(&self, rel: &str, body: &str) {
+            let path = self.vault.root().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+            fs::write(path, body).expect("write note");
+        }
+
+        fn land(&self, job: &str, paths: &[&str]) -> Landed {
+            let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+            self.vault
+                .after_landing(&Landing {
+                    job,
+                    paths: &paths,
+                    at: Local::now().fixed_offset(),
+                })
+                .expect("after landing")
+        }
+
+        fn queue(&self) -> Vec<QueueEntry> {
+            garden::read_queue(&self.room).expect("queue")
+        }
+
+        fn clear_queue(&self) {
+            fs::remove_file(self.room.join("vault-queue.json")).expect("clear queue");
+        }
+    }
+
+    fn functions(prefix: &str, count: usize) -> String {
+        let mut body = String::new();
+        for number in 0..count {
+            let _ = writeln!(body, "pub fn {prefix}_{number}() {{}}");
+        }
+        body
+    }
+
+    #[test]
+    fn a_landing_that_changes_40_lines_queues_the_note_and_updates_its_region() {
+        let big = format!("//! The big file.\n\n{}", functions("old", 50));
+        let small = format!("//! The small file.\n\n{}", functions("tiny", 30));
+        let manifest = "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let fixture = Fixture::new(&[
+            ("Cargo.toml", manifest.into()),
+            (
+                "src/lib.rs",
+                "//! The fixture crate.\n\npub mod big;\npub mod small;\n".into(),
+            ),
+            ("src/big.rs", big.clone()),
+            ("src/small.rs", small.clone()),
+        ]);
+        let found = inventory::collect(
+            &fixture.workspace,
+            &Options {
+                room: Some(fixture.room.clone()),
+                ..Options::default()
+            },
+        )
+        .expect("inventory");
+        inventory::save(&fixture.room.join(INVENTORY_FILE), &found).expect("save inventory");
+        assert!(!fixture.vault.scaffolded());
+        crate::scaffold::scaffold(&fixture.vault, &found, true).expect("scaffold");
+        assert!(fixture.vault.scaffolded());
+        // The gardener wrote both notes.
+        for rel in ["files/big.rs.md", "files/small.rs.md"] {
+            let written = replace_field(&fixture.note(rel), "status", Some("written"));
+            fixture.set_note(rel, &written);
+        }
+        fixture.vault.commit(CODE_WRITER, "Garden").expect("commit");
+
+        // The landed job: 40 new functions in big.rs, a two-line edit in small.rs, a new file.
+        fixture.write("src/big.rs", &format!("{big}{}", functions("added", 40)));
+        let edited = small
+            .replace("tiny_0()", "tiny_a()")
+            .replace("tiny_1()", "tiny_b()");
+        fixture.write("src/small.rs", &edited);
+        let fresh = format!("//! A new file.\n\n{}", functions("fresh", 60));
+        fixture.write("src/fresh.rs", &fresh);
+        fixture.write(
+            "src/lib.rs",
+            "//! The fixture crate.\n\npub mod big;\npub mod fresh;\npub mod small;\n",
+        );
+        fixture.commit("Job work");
+        let paths = ["src/big.rs", "src/small.rs", "src/fresh.rs", "src/lib.rs"];
+        let landed = fixture.land("j40ab", &paths);
+
+        assert!(landed.warnings.is_empty(), "{:?}", landed.warnings);
+        assert_eq!(landed.stale, ["files/big.rs.md"]);
+        let report = landed.scaffold.expect("scaffold ran");
+        assert!(report.committed && report.created >= 1, "{report:?}");
+
+        let note = fixture.note("files/big.rs.md");
+        let defines = generated::get_region(&note, "defines").expect("defines region");
+        assert!(defines.contains("added_39"), "{defines}");
+        assert!(note.contains("status: written"), "{note}");
+        assert!(
+            generated::get_region(&fixture.note("files/fresh.rs.md"), "defines")
+                .is_some_and(|region| region.contains("fresh_0"))
+        );
+
+        let queue = fixture.queue();
+        let big_entry = queue
+            .iter()
+            .find(|entry| entry.path == "files/big.rs.md")
+            .expect("queued");
+        assert_eq!(big_entry.priority, garden::PRIORITY_STALE);
+        assert!(
+            big_entry.reason.contains("40 lines of src/big.rs changed")
+                && big_entry.reason.contains("job j40ab"),
+            "{}",
+            big_entry.reason
+        );
+        assert_eq!(big_entry.job.as_deref(), Some("j40ab"));
+        let stub = queue
+            .iter()
+            .find(|entry| entry.path == "files/fresh.rs.md")
+            .expect("stub queued");
+        assert_eq!(stub.priority, garden::PRIORITY_STUB);
+        assert!(
+            !queue.iter().any(|entry| entry.path == "files/small.rs.md"),
+            "{queue:?}"
+        );
+
+        // Landing the same paths again changes no note: only Start.md, which lists the queue
+        // written after the first scaffold run, and then nothing at all.
+        let again = fixture.land("j40ab", &paths);
+        assert_eq!(again.queued, 0);
+        assert_eq!(fixture.queue(), queue);
+        if again.scaffold.expect("scaffold ran").committed {
+            let changed =
+                output(
+                    fixture
+                        .vault
+                        .vault_git()
+                        .args(["diff", "--name-only", "HEAD~1", "HEAD"]),
+                )
+                .map(|out| text(&out))
+                .unwrap_or_default();
+            assert_eq!(changed, "Start.md");
+        }
+        let third = fixture.land("j40ab", &paths);
+        assert!(!third.scaffold.expect("scaffold ran").committed);
+        assert_eq!(fixture.queue(), queue);
+    }
+
+    #[test]
+    fn without_a_scaffold_only_staleness_is_queued() {
+        let body = functions("old", 50);
+        let fixture = Fixture::new(&[("src/a.rs", body.clone())]);
+        let head = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.set_note(
+            "knowledge/how-a-works.md",
+            &format!(
+                "---\ntype: how\nsummary: How a works\nwriter: claude2\ncreated: 2026-12-07\n\
+                 checked: {head}\npaths:\n  - src/a.rs\n---\nHow a works\n"
+            ),
+        );
+        fixture.set_note(
+            "user/mine.md",
+            "---\nsummary: Mine\npaths:\n  - src/a.rs\n---\nMine\n",
+        );
+        fs::write(fixture.room.join(INVENTORY_FILE), "{}").expect("inventory");
+        fixture.write("src/a.rs", &format!("{body}{}", functions("new", 25)));
+        fixture.commit("Job work");
+
+        let landed = fixture.land("jstal", &["src/a.rs"]);
+        assert!(landed.scaffold.is_none());
+        assert_eq!(landed.stale, ["knowledge/how-a-works.md"]);
+        let queue = fixture.queue();
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert!(
+            queue[0]
+                .reason
+                .starts_with("maybe outdated since job jstal: 25 lines of src/a.rs changed"),
+            "{}",
+            queue[0].reason
+        );
+        assert!(
+            fs::read_dir(fixture.vault.root().join("files"))
+                .expect("files")
+                .next()
+                .is_none()
+        );
+
+        // A landing that does not touch the anchor queues nothing.
+        fixture.clear_queue();
+        let landed = fixture.land("jelse", &["README.md"]);
+        assert!(landed.stale.is_empty() && fixture.queue().is_empty());
+    }
+
+    #[test]
+    fn a_change_below_the_threshold_is_not_queued() {
+        let body = functions("old", 50);
+        let fixture = Fixture::new(&[("src/a.rs", body.clone())]);
+        let head = fixture.git(&["rev-parse", "HEAD"]);
+        fixture.set_note(
+            "knowledge/how-a-works.md",
+            &format!(
+                "---\ntype: how\nsummary: How a works\nwriter: claude2\ncreated: 2026-12-07\n\
+                 checked: {head}\npaths:\n  - src/a.rs\n---\nHow a works\n"
+            ),
+        );
+        fixture.write("src/a.rs", &format!("{body}{}", functions("new", 5)));
+        fixture.commit("Small change");
+        let landed = fixture.land("jsmal", &["src/a.rs"]);
+        assert!(landed.stale.is_empty() && fixture.queue().is_empty());
+    }
+
+    #[test]
+    fn a_mark_by_the_person_is_queued_first_and_once() {
+        let fixture = Fixture::new(&[("src/a.rs", functions("a", 5))]);
+        fixture.set_note(
+            "knowledge/merge-lock.md",
+            "---\ntype: how\nsummary: How the merge lock works\nwriter: claude2\n\
+             created: 2026-12-07\n---\nHow the merge lock works\n",
+        );
+        fixture.set_note(
+            "knowledge/queue-order.md",
+            "---\ntype: how\nsummary: Queue order\nwriter: codex\ncreated: 2026-12-07\n\
+             status: outdated\n---\nQueue order\n\n\
+             - 2026-12-07T09:00:00+00:00 claude2 (job j1): marked outdated: wrong order\n",
+        );
+        for (writer, rel) in [
+            ("claude2", "knowledge/merge-lock.md"),
+            ("codex", "knowledge/queue-order.md"),
+        ] {
+            fixture
+                .vault
+                .commit_paths(writer, "Note", &[rel])
+                .expect("commit");
+        }
+        fixture
+            .vault
+            .change_note(
+                NoteActor::User,
+                "merge-lock",
+                NoteChange::Mark {
+                    status: "wrong".into(),
+                    reason: Some("the lock is per room".into()),
+                },
+            )
+            .expect("mark");
+
+        fixture.land("jmark", &[]);
+        let queue = fixture.queue();
+        assert_eq!(queue.len(), 1, "{queue:?}");
+        assert_eq!(queue[0].path, "knowledge/merge-lock.md");
+        assert_eq!(queue[0].priority, garden::PRIORITY_MARKED);
+        assert_eq!(queue[0].reason, "marked wrong: the lock is per room");
+
+        // A batch took it off; the same mark is not queued again.
+        fixture.clear_queue();
+        fixture.land("jnext", &["src/a.rs"]);
+        assert!(fixture.queue().is_empty());
+    }
+
+    #[test]
+    fn person_marks_are_told_from_job_corrections() {
+        let text = [
+            "x",
+            "- 2026-12-07T09:00:00+00:00 claude2 (job j1): marked outdated: no",
+            "- 2026-12-07T10:00:00.5+01:00 user: marked wrong: yes",
+            "- 2026-12-07T11:00:00+00:00 user: a comment",
+        ]
+        .join("\n");
+        let (at, said) = garden::person_mark(&text).expect("mark");
+        assert_eq!(said, "marked wrong: yes");
+        assert_eq!(at.to_rfc3339(), "2026-12-07T10:00:00.500+01:00");
+        assert!(
+            garden::person_mark("- 2026-12-07T09:00:00+00:00 c (job j): marked wrong: x").is_none()
+        );
     }
 }
