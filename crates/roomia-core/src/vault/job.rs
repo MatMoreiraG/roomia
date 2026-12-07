@@ -420,15 +420,19 @@ impl Vault {
         if let Some(dir) = draft.parent() {
             let _ = fs::remove_dir(dir);
         }
+        // `Learned:` facts go to the notes they name, `wrong:` marks them, unknown terms wait
+        // in vault-candidates.json (§2.6).
+        let routed = self.route_facts(job, date)?;
         // The linker runs over the notes this ingest wrote; a newly filed note adds forms
         // that can link older notes, so then it covers every note (a second commit).
         let mut scope: Vec<String> = pending.keys().cloned().collect();
         if let Some(filed) = &filed {
             scope.push(filed.clone());
         }
+        scope.extend(routed.paths);
         scope.push(session::session_path(job.id, date));
         self.link_locked(
-            if filed.is_some() {
+            if filed.is_some() || routed.filed {
                 None
             } else {
                 Some(scope.as_slice())

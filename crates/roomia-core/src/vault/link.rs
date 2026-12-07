@@ -178,6 +178,22 @@ impl Terms {
         &self.targets
     }
 
+    /// The note a whole `name` stands for, as the linker would link it: `None` when no note
+    /// claims it, several do, or an exception blocks it.
+    pub(crate) fn resolve(&self, name: &str) -> Option<&Target> {
+        let name = name.trim();
+        let form = &self.forms[*self.by_folded.get(&fold(name))?];
+        let Resolution::Note(target) = form.resolution else {
+            return None;
+        };
+        (!form.exact || form.texts.contains(name)).then(|| &self.targets[target])
+    }
+
+    /// True when some note (or an exception) claims `name` as a form, linked or not.
+    pub(crate) fn claims(&self, name: &str) -> bool {
+        self.by_folded.contains_key(&fold(name.trim()))
+    }
+
     fn matches_at(&self, form: usize, text: &str, start: usize, end: usize) -> Option<usize> {
         let form = &self.forms[form];
         let rest = &text[start..end];
@@ -607,7 +623,7 @@ pub struct LinkRun {
 impl Vault {
     /// The term table over every note (user notes included, `exceptions.md` aside) and the
     /// note texts it was built from.
-    fn link_terms(&self) -> Result<(Terms, Vec<(String, String)>)> {
+    pub(super) fn link_terms(&self) -> Result<(Terms, Vec<(String, String)>)> {
         let mut files = Vec::new();
         list_notes(&self.root, &self.root, &mut files);
         files.sort();
@@ -632,11 +648,7 @@ impl Vault {
     /// run to those vault-relative paths, `None` covers every note. With `write` the edits are
     /// saved and committed as `roomia` with the `Roomia-Kind: link` trailer; without it only
     /// the would-be changes are counted (`roomia vault link` without `--apply`).
-    pub(crate) fn link_locked(
-        &self,
-        only: Option<&[String]>,
-        write: bool,
-    ) -> Result<LinkRun> {
+    pub(crate) fn link_locked(&self, only: Option<&[String]>, write: bool) -> Result<LinkRun> {
         let (terms, notes) = self.link_terms()?;
         let wanted: Option<BTreeSet<&str>> =
             only.map(|paths| paths.iter().map(String::as_str).collect());

@@ -478,11 +478,11 @@ fn agent_note_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn single_line(text: &str) -> String {
+pub(super) fn single_line(text: &str) -> String {
     text.trim().replace("\r\n", "\n").replace(['\n', '\r'], " ")
 }
 
-fn comment_line(actor: NoteActor<'_>, at: &DateTime<FixedOffset>, text: &str) -> String {
+pub(super) fn comment_line(actor: NoteActor<'_>, at: &DateTime<FixedOffset>, text: &str) -> String {
     let at = at.to_rfc3339_opts(SecondsFormat::Nanos, false);
     let writer = actor.writer();
     match actor.job() {
@@ -491,7 +491,7 @@ fn comment_line(actor: NoteActor<'_>, at: &DateTime<FixedOffset>, text: &str) ->
     }
 }
 
-fn append_comment(raw: &str, comment: &str) -> String {
+pub(super) fn append_comment(raw: &str, comment: &str) -> String {
     if raw.lines().any(|line| line == comment) {
         return raw.to_owned();
     }
