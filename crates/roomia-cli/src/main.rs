@@ -206,7 +206,10 @@ enum Action {
         reason: Option<String>,
     },
     /// Show how long jobs take per agent and role, and the margin learned from overruns.
-    Estimates,
+    Estimates {
+        #[command(subcommand)]
+        action: Option<EstimatesAction>,
+    },
     /// Show recorded model usage in this room.
     Cost {
         #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
@@ -534,6 +537,13 @@ fn parse_task_agent(value: &str) -> Result<(usize, String), String> {
 enum MergeAction {
     /// Re-queue a parked or blocked merge.
     Retry { id: String },
+}
+
+#[derive(Subcommand)]
+enum EstimatesAction {
+    /// Replay the room's finished jobs and rank ways to predict a job's duration by the spread
+    /// of their error. Only reports; the estimator is unchanged.
+    Backtest,
 }
 
 #[derive(Subcommand)]
@@ -1416,10 +1426,18 @@ fn run(
                 println!("{result}");
             }
         }
-        Action::Estimates => {
+        Action::Estimates { action: None } => {
             print!(
                 "{}",
                 roomia_core::estimates::table(Room::open(room_path)?.path())
+            );
+        }
+        Action::Estimates {
+            action: Some(EstimatesAction::Backtest),
+        } => {
+            print!(
+                "{}",
+                roomia_core::estimates_backtest::run(Room::open(room_path)?.path())
             );
         }
         Action::Cost { since, by } => {
