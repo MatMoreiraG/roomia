@@ -12,6 +12,7 @@ anyhow.workspace = true
 chrono.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+libc = "0.2"
 roomia-core.workspace = true
 roomia-term.workspace = true
 serde.workspace = true

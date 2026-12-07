@@ -11,6 +11,7 @@
 //! processes it starts are a room's leader, `roomia --room ROOM lead ACCOUNT` in a terminal, when
 //! the user clicks Start, and the roomia commands behind Refresh and Cancel.
 
+mod crash;
 mod state;
 mod theme;
 mod views;
@@ -155,6 +156,8 @@ fn main() -> ExitCode {
         .map(|file| file.settings().render.gpu.clone())
         .unwrap_or_else(|_| roomia_core::settings::Render::default().gpu);
     let gpu_choice = gpu::prepare(&preference);
+    // After `gpu::prepare`: it needs a single-threaded process, and this starts threads.
+    crash::init();
     let options = views::Options {
         theme_path: source.path().filter(|_| from_file).map(ToOwned::to_owned),
         room: args.room,
@@ -215,6 +218,7 @@ fn main() -> ExitCode {
         }
         cx.activate(true);
     });
+    crash::finish();
     ExitCode::SUCCESS
 }
 

@@ -216,6 +216,7 @@ impl RoomiaApp {
         if self.dropdown.open() != Some(TopCard::MergeQueue) {
             return;
         }
+        crate::crash::event("merge queue refresh");
         let Some(Details::Ready(details)) = self.shell.details() else {
             return;
         };

@@ -416,6 +416,7 @@ impl RoomiaApp {
     /// Reads the open job again when its row moved on (a running job finished).
     pub(super) fn refresh_open_job(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.jobs.load_if_needed() {
+            crate::crash::event("job finished");
             self.read_job_detail(id, cx);
         }
     }

@@ -4215,6 +4215,7 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui_platform",
+ "libc",
  "roomia-core",
  "roomia-term",
  "serde",

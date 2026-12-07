@@ -452,6 +452,8 @@ impl RoomiaApp {
     }
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
+        crate::crash::set_room(&path);
+        crate::crash::event("room reload");
         let read_path = path.clone();
         let Ok((own, revision, record, settings)) = this.read_with(cx, |app, _| {
             let record = app
