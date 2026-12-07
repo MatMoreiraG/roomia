@@ -1619,7 +1619,6 @@ fn region_block(name: &str, body: &str) -> String {
 fn body_start(text: &str) -> usize {
     let mut offset = 0;
     for (index, line) in text.split_inclusive('\n').enumerate() {
-        let line_start = offset;
         offset += line.len();
         if index == 0 {
             if line.trim_end() != "---" {
