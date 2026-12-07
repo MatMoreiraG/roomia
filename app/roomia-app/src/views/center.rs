@@ -25,6 +25,7 @@ use crate::{
         jobs::{duration, state_colors},
         leader::{SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
+        plan_label,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
@@ -827,11 +828,24 @@ impl RoomiaApp {
                         .child(
                             div()
                                 .flex_1()
+                                .flex()
                                 .min_w_0()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .child(choice.account.clone()),
+                                .child(choice.account.clone())
+                                .when_some(
+                                    plan_label::plan_label(&choice.account, Some(&choice.program)),
+                                    |el, plan| {
+                                        el.child(
+                                            div()
+                                                .ml(px(s.tiny))
+                                                .flex_none()
+                                                .text_color(hsla(c.faint))
+                                                .child(format!("· {plan}")),
+                                        )
+                                    },
+                                ),
                         )
                         .when(is_current, |el| {
                             el.child(
@@ -1224,10 +1238,23 @@ impl RoomiaApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .flex()
                                     .min_w_0()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(job.agent.clone()),
+                                    .child(job.agent.clone())
+                                    .when_some(
+                                        plan_label::plan_label(&job.agent, Some(&job.program)),
+                                        |el, plan| {
+                                            el.child(
+                                                div()
+                                                    .ml(px(s.tiny))
+                                                    .flex_none()
+                                                    .text_color(hsla(c.faint))
+                                                    .child(format!("· {plan}")),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 div()

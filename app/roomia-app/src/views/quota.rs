@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     state::{
-        quota_refresh,
+        plan_label, quota_refresh,
         room::{
             QuotaBlock, QuotaLevel, QuotaProgram, QuotaStatus, QuotaWindow, capitalize, clock,
             group_quotas,
@@ -270,6 +270,7 @@ impl RoomiaApp {
                         div()
                             .id("quota-name")
                             .flex_1()
+                            .flex()
                             .min_w(px(s.quota_account_width))
                             .overflow_hidden()
                             .text_ellipsis()
@@ -278,7 +279,16 @@ impl RoomiaApp {
                                 theme.clone(),
                                 self.fonts.ui.clone(),
                             ))
-                            .child(capitalize(&block.title)),
+                            .child(capitalize(&block.title))
+                            .when_some(plan_label::plan_label(&block.title, None), |el, plan| {
+                                el.child(
+                                    div()
+                                        .ml(px(s.tiny))
+                                        .flex_none()
+                                        .text_color(hsla(c.faint))
+                                        .child(format!("· {plan}")),
+                                )
+                            }),
                     )
                     .when_some(credits, |el, credits| {
                         el.child(

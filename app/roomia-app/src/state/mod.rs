@@ -16,6 +16,7 @@ pub mod line_input;
 pub mod memory;
 pub mod memory_read;
 pub mod merge;
+pub mod plan_label;
 pub mod quota_refresh;
 pub mod read;
 pub mod room;
