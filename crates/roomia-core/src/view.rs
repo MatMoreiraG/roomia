@@ -32,7 +32,10 @@ pub mod json;
 mod plans;
 mod watch;
 
-pub use crate::merge_queue::{MergeQueueView, ParkedMerge, QueueHead};
+pub use crate::{
+    merge_queue::{MergeQueueView, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes},
+    workspace::ChangedFile,
+};
 pub use index::{RoomEntry, RoomsIndex, RunningLeader};
 pub use plans::saved_plans;
 pub use watch::{WatchSet, index_watch_paths, watch_paths};
@@ -644,6 +647,18 @@ mod tests {
                 "parked": [{"id": "parked", "reason": "dirty checkout"}],
             })
         );
+        let queue = view.merge_queue.as_ref().unwrap();
+        assert_eq!(
+            queue.entries,
+            [QueuedMerge {
+                id: "testing".into(),
+                room: room.path().to_owned(),
+                state: QueuedState::Testing,
+                head: "candidate".into(),
+            }]
+        );
+        // The fixture workspace is not a Git checkout.
+        assert_eq!(queue.branch, None);
         let serialized = serde_json::to_value(&view)?;
         assert_eq!(serialized["profile"]["Ok"]["name"], "fixture");
         assert!(serialized.get("chair_results").is_none());

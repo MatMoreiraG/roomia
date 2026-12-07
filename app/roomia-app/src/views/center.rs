@@ -7,7 +7,7 @@ use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Window, canvas,
-    deferred, div, ease_in_out, fill, point, prelude::*, px, size,
+    deferred, div, ease_in_out, fill, point, prelude::*, pulsating_between, px, size,
 };
 
 use super::{
@@ -20,12 +20,11 @@ use super::{
 use crate::{
     state::{
         Details, agent_icon,
-        dropdown::{MenuRow, TopCard, merge_rows, plan_rows},
+        dropdown::{MenuRow, TopCard, merge_rows},
         icon_style,
         jobs::{duration, state_colors},
         leader::{SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
-        plans::plan_line,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
@@ -70,7 +69,6 @@ impl RoomiaApp {
             .top_cards
             .iter()
             .filter_map(|name| match name.as_str() {
-                "plan" => Some(TopCard::Plan),
                 "merge_queue" => Some(TopCard::MergeQueue),
                 _ => None,
             })
@@ -127,21 +125,11 @@ impl RoomiaApp {
             _ => None,
         };
         let (name, id) = match which {
-            TopCard::Plan => ("Plan", "top-card-plan"),
             TopCard::MergeQueue => ("Merge queue", "top-card-merge"),
             TopCard::SwitchLeader | TopCard::Setting(_) => ("Switch leader", "switch-leader-card"),
         };
-        let mut failed = 0;
         let (line, line_color, has_items) = match (which, details) {
             (_, None) => (String::new(), c.muted, false),
-            (TopCard::Plan, Some(details)) => match &details.plan {
-                Err(error) => (format!("unreadable: {error}"), c.bad, false),
-                Ok(plan) => {
-                    failed = plan.as_ref().map_or(0, |plan| plan.failed());
-                    let has_items = plan.as_ref().is_some_and(|plan| !plan.tasks.is_empty());
-                    (plan_line(plan.as_ref()), c.muted, has_items)
-                }
-            },
             (TopCard::MergeQueue, Some(details)) => {
                 let merge = &details.merge;
                 let color = if merge.error.is_some() {
@@ -179,14 +167,6 @@ impl RoomiaApp {
                     .text_color(hsla(line_color))
                     .child(line),
             )
-            .when(failed > 0, |el| {
-                el.child(pill(
-                    &theme,
-                    format!("{failed} failed"),
-                    c.bad,
-                    c.bad.alpha(theme.opacity.pill_soft),
-                ))
-            })
             .when(has_items, |el| {
                 el.child(
                     div()
@@ -226,7 +206,51 @@ impl RoomiaApp {
             // Escape reaches the dropdown, not the terminal under it.
             self.menu_focus.focus(window, cx);
         }
+        self.read_merge_diffs(cx);
         cx.notify();
+    }
+
+    /// While the Merge queue list is open: reads the changed files of each listed job not read
+    /// yet, off the UI thread, once per sealed head (`MergeDiffs`).
+    pub(super) fn read_merge_diffs(&mut self, cx: &mut Context<Self>) {
+        if self.dropdown.open() != Some(TopCard::MergeQueue) {
+            return;
+        }
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return;
+        };
+        self.merge_diffs.retain(&details.merge);
+        let wanted = self.merge_diffs.start(&details.merge);
+        if wanted.is_empty() {
+            return;
+        }
+        let room = details.room.clone();
+        cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_executor()
+                .spawn(async move {
+                    let room = roomia_core::room::Room::open(&room);
+                    wanted
+                        .into_iter()
+                        .map(|(id, head)| {
+                            let files = match &room {
+                                Ok(room) => roomia_core::view::job_changes(room, &id, &head)
+                                    .map_err(|error| format!("{error:#}")),
+                                Err(error) => Err(format!("{error:#}")),
+                            };
+                            (head, files)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                for (head, files) in read {
+                    app.merge_diffs.finish(&head, files);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn close_dropdown(&mut self, cx: &mut Context<Self>) {
@@ -266,19 +290,9 @@ impl RoomiaApp {
         let c = &theme.colors;
         let s = &theme.sizes;
         let (head, rows, foot) = match which {
-            TopCard::Plan => match &details.plan {
-                Ok(Some(plan)) => {
-                    let mut head = format!("{} · {} done", plan.title, plan.progress());
-                    if plan.failed() > 0 {
-                        head.push_str(&format!(" · {} failed", plan.failed()));
-                    }
-                    (head, plan_rows(plan, &theme), None)
-                }
-                _ => (plan_line(None), Vec::new(), None),
-            },
             TopCard::MergeQueue => (
                 details.merge.line(),
-                merge_rows(&details.merge, &theme),
+                merge_rows(&details.merge, &self.merge_diffs, &theme),
                 details.merge.other_rooms_line(),
             ),
             TopCard::SwitchLeader | TopCard::Setting(_) => {
@@ -328,13 +342,38 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// A task or queue entry: dot, number or id, title, who, state, and a note line when there
-    /// is one. A failed task is tinted with the bad colour.
+    /// A queue entry: dot, id, title, agent and model, state, then a note line (why it is
+    /// parked), its changes and one line per changed file. The dot of the entry under test
+    /// pulses.
     fn menu_row(&self, index: usize, row: &MenuRow) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
         let ellipsis = || div().overflow_hidden().whitespace_nowrap().text_ellipsis();
+        let dot = div()
+            .flex_none()
+            .size(px(s.status_dot))
+            .rounded_full()
+            .bg(hsla(row.color));
+        let dot = if row.pulse {
+            dot.with_animation(
+                ElementId::NamedInteger("merge-pulse".into(), index as u64),
+                Animation::new(Duration::from_millis(theme.motion.merge_pulse_ms))
+                    .repeat()
+                    .with_easing(pulsating_between(theme.opacity.free_chair, 1.0)),
+                |el, t| el.opacity(t),
+            )
+            .into_any_element()
+        } else {
+            dot.into_any_element()
+        };
+        let detail = |text: String| {
+            ellipsis()
+                .pl(px(s.status_dot + s.pad_small))
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+        };
         div()
             .flex()
             .flex_col()
@@ -343,9 +382,6 @@ impl RoomiaApp {
             .when(index > 0, |el| {
                 el.border_t_1().border_color(hsla(c.line_soft))
             })
-            .when(row.alert, |el| {
-                el.bg(hsla(c.bad.alpha(theme.opacity.pill_soft)))
-            })
             .child(
                 div()
                     .h(px(s.row_height))
@@ -353,13 +389,7 @@ impl RoomiaApp {
                     .items_center()
                     .gap(px(s.pad_small))
                     .text_size(px(s.text_label))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(s.status_dot))
-                            .rounded_full()
-                            .bg(hsla(row.color)),
-                    )
+                    .child(dot)
                     .child(
                         div()
                             .flex_none()
@@ -383,19 +413,16 @@ impl RoomiaApp {
                             .w(px(s.top_menu_state_width))
                             .text_size(px(s.text_small))
                             .text_color(hsla(row.color))
-                            .when(row.alert, |el| el.font_weight(FontWeight::BOLD))
                             .child(row.label),
                     ),
             )
-            .when_some(row.note.clone(), |el, note| {
-                el.child(
-                    ellipsis()
-                        .pl(px(s.status_dot + s.pad_small))
-                        .text_size(px(s.text_small))
-                        .text_color(hsla(if row.alert { c.bad } else { c.faint }))
-                        .child(note),
-                )
-            })
+            .when_some(row.note.clone(), |el, note| el.child(detail(note)))
+            .when_some(row.changes.clone(), |el, changes| el.child(detail(changes)))
+            .children(row.files.iter().map(|file| {
+                detail(file.clone())
+                    .font(self.fonts.mono.clone())
+                    .text_color(hsla(c.muted))
+            }))
     }
 
     fn pane_tint(&self) -> Color {

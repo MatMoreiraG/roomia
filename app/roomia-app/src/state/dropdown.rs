@@ -1,17 +1,13 @@
 //! The Leader tab's dropdowns: which one is open, and the rows each one lists. At most one is
 //! open at a time.
 
-use super::{
-    merge::{MergeSummary, QueueState},
-    plans::{PlanSummary, TaskState},
-};
+use super::merge::{Diff, MergeDiffs, MergeSummary, QueueState};
 use crate::theme::{Color, Theme};
 
 /// A dropdown: one of the Leader tab's cards, or a setting's choices in the Settings view (by
 /// its key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopCard {
-    Plan,
     MergeQueue,
     SwitchLeader,
     Setting(SettingCard),
@@ -53,67 +49,71 @@ impl Dropdown {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MenuRow {
     pub color: Color,
-    /// The task number or the job id, before the title.
+    /// The job id, before the title.
     pub lead: String,
     pub title: String,
     pub who: String,
     pub label: &'static str,
-    /// A second line: why a task failed or a merge is parked.
+    /// A second line: why a merge is parked.
     pub note: Option<String>,
-    /// A failed task: the row is tinted and its note uses the bad colour.
-    pub alert: bool,
+    /// A line about the job's changes (`3 files · +120 -8`) and one line per file after it.
+    pub changes: Option<String>,
+    pub files: Vec<String>,
+    /// The entry the queue works on now: its dot pulses.
+    pub pulse: bool,
 }
 
-/// The Plan dropdown: one row per task, in plan order.
-pub fn plan_rows(plan: &PlanSummary, theme: &Theme) -> Vec<MenuRow> {
-    plan.tasks
-        .iter()
-        .map(|task| MenuRow {
-            color: task.state.color(theme),
-            lead: format!("#{}", task.n),
-            title: task.paths.clone(),
-            who: task.who(),
-            label: task.state.label(),
-            note: task.note.clone(),
-            alert: task.state == TaskState::Failed,
-        })
-        .collect()
-}
-
-/// The Merge queue dropdown: this room's entries, the one being merged first.
-pub fn merge_rows(queue: &MergeSummary, theme: &Theme) -> Vec<MenuRow> {
+/// The Merge queue dropdown: this room's entries, the one under test first, each with its agent
+/// and model, and its changed files once they are read (`diffs`).
+pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Vec<MenuRow> {
     queue
         .entries
         .iter()
-        .map(|entry| MenuRow {
-            color: entry.state.color(theme),
-            lead: entry.id.clone(),
-            title: entry.title.clone(),
-            who: entry.agent.clone(),
-            label: entry.state.label(),
-            note: match &entry.state {
-                QueueState::Parked(reason) => Some(reason.clone()),
-                _ => None,
-            },
-            alert: false,
+        .map(|entry| {
+            let diff = entry.head.as_deref().and_then(|head| diffs.get(head));
+            MenuRow {
+                color: entry.state.color(theme),
+                lead: entry.id.clone(),
+                title: entry.title.clone(),
+                who: match (&entry.agent, &entry.model) {
+                    (agent, Some(model)) if !agent.is_empty() => format!("{agent} · {model}"),
+                    (agent, _) => agent.clone(),
+                },
+                label: entry.state.label(),
+                note: match &entry.state {
+                    QueueState::Parked(reason) => Some(reason.clone()),
+                    _ => None,
+                },
+                changes: match (diff, &entry.head) {
+                    (Some(diff), _) => Some(diff.summary()),
+                    (None, Some(_)) => None,
+                    (None, None) => Some("no sealed head yet".into()),
+                },
+                files: diff.map(Diff::file_lines).unwrap_or_default(),
+                pulse: entry.state.is_head(),
+            }
         })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use roomia_core::jobs::Status;
+    use std::path::Path;
+
+    use roomia_core::{
+        jobs::Status,
+        view::{ChangedFile, QueuedState},
+    };
+    use serde_json::json;
 
     use super::*;
-    use crate::state::{merge::MergeEntry, plans::tests as plan_tests};
+    use crate::state::merge::tests::{job, queue};
 
     #[test]
     fn one_list_at_a_time_and_none_without_items() {
         let mut dropdown = Dropdown::default();
-        dropdown.toggle(TopCard::Plan, false);
+        dropdown.toggle(TopCard::MergeQueue, false);
         assert_eq!(dropdown.open(), None);
-        dropdown.toggle(TopCard::Plan, true);
-        assert_eq!(dropdown.open(), Some(TopCard::Plan));
         dropdown.toggle(TopCard::MergeQueue, true);
         assert_eq!(dropdown.open(), Some(TopCard::MergeQueue));
         dropdown.toggle(TopCard::SwitchLeader, true);
@@ -121,15 +121,15 @@ mod tests {
         dropdown.toggle(TopCard::SwitchLeader, true);
         assert_eq!(dropdown.open(), None);
         assert!(!dropdown.close());
-        dropdown.toggle(TopCard::Plan, true);
+        dropdown.toggle(TopCard::SwitchLeader, true);
         // A click on a card with nothing to list still closes the open one.
         dropdown.toggle(TopCard::MergeQueue, false);
         assert_eq!(dropdown.open(), None);
-        dropdown.toggle(TopCard::Plan, true);
+        dropdown.toggle(TopCard::MergeQueue, true);
         assert!(dropdown.close());
         assert_eq!(dropdown.open(), None);
         // A setting's list is one more dropdown: it closes a card's and the other way round.
-        dropdown.toggle(TopCard::Plan, true);
+        dropdown.toggle(TopCard::MergeQueue, true);
         let startup = TopCard::Setting(SettingCard::Fixed("startup.tab"));
         let sidebar = TopCard::Setting(SettingCard::Fixed("layout.sidebar_side"));
         dropdown.toggle(startup, true);
@@ -139,65 +139,38 @@ mod tests {
     }
 
     #[test]
-    fn plan_rows_mark_failed_tasks() {
+    fn merge_rows_carry_model_changes_and_the_parked_reason() {
         let theme = Theme::default();
-        let tasks = vec![
-            plan_tests::task(1, Some("ok")),
-            plan_tests::task(2, Some("bad")),
-            plan_tests::task(3, None),
-        ];
-        let plan = PlanSummary::build(&plan_tests::plan("p", tasks), |id| {
-            Some(plan_tests::facts(if id == "ok" {
-                Status::Done
-            } else {
-                Status::Failed
-            }))
-        });
-        let rows = plan_rows(&plan, &theme);
-        let shown: Vec<_> = rows
-            .iter()
-            .map(|row| (row.lead.as_str(), row.label, row.alert))
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                ("#1", "done", false),
-                ("#2", "failed", true),
-                ("#3", "queued", false)
-            ]
+        let jobs = [job("a", Status::Merging), job("p", Status::Blocked)];
+        let summary = MergeSummary::build(
+            &Ok(queue(
+                &[("a", "/r", QueuedState::Testing)],
+                &[("p", json!("dirty checkout"))],
+            )),
+            Path::new("/r"),
+            &jobs,
         );
-        assert_eq!(rows[1].color, theme.colors.bad);
-        assert_eq!(rows[1].note.as_deref(), Some("failed"));
-        assert_eq!(rows[0].who, "work · m1");
-        assert_eq!(rows[2].who, "codex · m1");
-        assert_eq!(rows[0].title, "src/1.rs, docs");
-    }
-
-    #[test]
-    fn merge_rows_carry_the_parked_reason() {
-        let theme = Theme::default();
-        let queue = MergeSummary {
-            entries: vec![
-                MergeEntry {
-                    id: "a".into(),
-                    title: "Fix it".into(),
-                    agent: "work".into(),
-                    state: QueueState::Testing,
-                },
-                MergeEntry {
-                    id: "b".into(),
-                    title: "Park it".into(),
-                    agent: String::new(),
-                    state: QueueState::Parked("dirty checkout".into()),
-                },
-            ],
-            ..MergeSummary::default()
-        };
-        let rows = merge_rows(&queue, &theme);
-        assert_eq!(rows[0].label, "merging");
+        let mut diffs = MergeDiffs::default();
+        diffs.start(&summary);
+        diffs.finish(
+            "head-a",
+            Ok(vec![ChangedFile {
+                path: "src/a.rs".into(),
+                added: Some(4),
+                removed: Some(1),
+            }]),
+        );
+        let rows = merge_rows(&summary, &diffs, &theme);
+        assert_eq!(rows[0].label, "testing");
+        assert_eq!(rows[0].who, "work · gpt-9");
+        assert!(rows[0].pulse);
         assert_eq!(rows[0].note, None);
+        assert_eq!(rows[0].changes.as_deref(), Some("1 file · +4 -1"));
+        assert_eq!(rows[0].files, ["+4 -1  src/a.rs"]);
         assert_eq!(rows[1].note.as_deref(), Some("dirty checkout"));
         assert_eq!(rows[1].color, theme.colors.warn);
-        assert!(rows.iter().all(|row| !row.alert));
+        assert!(!rows[1].pulse);
+        assert_eq!(rows[1].changes.as_deref(), Some("reading the changes..."));
+        assert!(rows[1].files.is_empty());
     }
 }

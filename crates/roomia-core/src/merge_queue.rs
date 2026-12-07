@@ -212,6 +212,14 @@ pub struct MergeQueueView {
     pub length: usize,
     pub testing: Option<QueueHead>,
     pub parked: Vec<ParkedMerge>,
+    /// Every entry of the workspace queue, first in line first, for in-process readers (the
+    /// app's Merge queue card). Not part of the JSON output.
+    #[serde(skip)]
+    pub entries: Vec<QueuedMerge>,
+    /// The branch the queue lands on (the workspace checkout's branch, `main`), read from Git's
+    /// `HEAD` file without running Git. `None` when detached or unreadable.
+    #[serde(skip)]
+    pub branch: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -224,6 +232,40 @@ pub struct QueueHead {
 pub struct ParkedMerge {
     pub id: String,
     pub reason: Value,
+    /// The sealed job head the merge tried to land, when the outcome recorded it.
+    #[serde(skip)]
+    pub head: Option<String>,
+}
+
+/// One entry of the workspace merge queue as a reader sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedMerge {
+    pub id: String,
+    /// The room the job belongs to (canonical, as the merging process opened it).
+    pub room: PathBuf,
+    pub state: QueuedState,
+    /// The sealed job head.
+    pub head: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuedState {
+    /// Waiting for its turn.
+    Queued,
+    /// First in line, its candidate under test.
+    Testing,
+    /// Tests passed (or were not needed); moving the room branch.
+    Landing,
+}
+
+/// `git diff --numstat` of a sealed job head against the starting commit of the job's checkout,
+/// read-only. Run it off the UI thread: it starts Git.
+pub fn job_changes(
+    room: &Room,
+    id: &str,
+    head: &str,
+) -> Result<Vec<crate::workspace::ChangedFile>> {
+    crate::workspace::sealed_numstat(room, id, head)
 }
 
 /// Reports the workspace queue and the parked merges recorded in this room.
@@ -244,15 +286,31 @@ pub(crate) fn snapshot_with_parked(
     };
     let mut length = 0;
     let mut testing = None;
+    let mut entries = Vec::new();
     for path in queue.entries()? {
         if let Some(entry) = read_entry(&path)? {
             length += 1;
-            if entry.state == EntryState::Testing && valid_id(&entry.id) && holder_alive(&entry) {
+            if !valid_id(&entry.id) {
+                continue;
+            }
+            let alive = holder_alive(&entry);
+            if entry.state == EntryState::Testing && alive {
                 testing = Some(QueueHead {
-                    id: entry.id,
-                    room: entry.room,
+                    id: entry.id.clone(),
+                    room: entry.room.clone(),
                 });
             }
+            entries.push(QueuedMerge {
+                id: entry.id,
+                room: entry.room,
+                // A dead holder's entry waits for recovery by the next merge.
+                state: match entry.state {
+                    EntryState::Testing if alive => QueuedState::Testing,
+                    EntryState::Landing if alive => QueuedState::Landing,
+                    _ => QueuedState::Queued,
+                },
+                head: entry.head,
+            });
         }
     }
     Ok(MergeQueueView {
@@ -262,7 +320,27 @@ pub(crate) fn snapshot_with_parked(
             Some(parked) => parked,
             None => Jobs::new(room).parked_merges()?,
         },
+        entries,
+        branch: checkout_branch(&room.workspace()),
     })
+}
+
+/// The branch checked out in `workspace`, from `.git/HEAD` (or the `HEAD` of the Git directory
+/// a `.git` file points to), without running Git.
+fn checkout_branch(workspace: &Path) -> Option<String> {
+    let dot_git = workspace.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        let target = Path::new(text.strip_prefix("gitdir:")?.trim());
+        workspace.join(target)
+    };
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    head.trim()
+        .strip_prefix("ref: refs/heads/")
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) fn snapshot_dir(room: &Room) -> Result<PathBuf> {
@@ -1806,6 +1884,12 @@ mod tests {
                 assert_eq!(outcome.state, MergeState::TestsFailed);
                 jobs.finish_merge(id, false, outcome.reason)?;
                 assert_eq!(jobs.status(Some(&format!("id {id}")))?["status"], "blocked");
+                // A job the check gate blocks never enters the queue, so its record still names
+                // its chair; the retry frees it (issue 108).
+                let record = fx.room.path().join("jobs").join(format!("{id}.json"));
+                let mut job: Value = serde_json::from_slice(&fs::read(&record)?)?;
+                job["chair"] = json!(1);
+                fs::write(&record, serde_json::to_vec(&job)?)?;
                 fx.config("")?;
                 fs::write(fx.project.join("seed"), "unsaved leader edit\n")?;
                 // Start the retry before the original call saves its final result.
@@ -1814,7 +1898,9 @@ mod tests {
             |_| json!({"text": "stale runner reply"}),
         )?;
         let selector = format!("id {id}");
-        assert_eq!(jobs.status(Some(&selector))?["status"], "merging");
+        let retried = jobs.status(Some(&selector))?;
+        assert_eq!(retried["status"], "merging");
+        assert_eq!(retried["chair"], Value::Null);
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
         let parked = fx.process(&id, pending);
         assert_eq!(parked.state, MergeState::Parked);

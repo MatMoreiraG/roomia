@@ -191,6 +191,85 @@ pub(crate) fn job_checkout(room: &Room, id: &str) -> Option<PathBuf> {
     (record.is_file() && layout.path.is_dir()).then_some(layout.path)
 }
 
+/// One file a sealed job changes, from `git diff --numstat`. Binary files have no line counts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub added: Option<u64>,
+    pub removed: Option<u64>,
+}
+
+/// The files the sealed job head `head` changes against the starting commit of the job's
+/// checkout (`git diff --numstat base..head`). Read-only: no state folder is created and no
+/// lock is taken. The job's commits live in its private Git directory until it lands, so a
+/// job whose checkout was removed has nothing to read.
+pub(crate) fn sealed_numstat(room: &Room, id: &str, head: &str) -> Result<Vec<ChangedFile>> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
+        "invalid job id {id:?}"
+    );
+    ensure!(is_commit_id(head), "invalid job head {head:?}");
+    let directory = state::base_path()?
+        .join("worktrees")
+        .canonicalize()
+        .context("no job checkouts")?;
+    let project = room.workspace().canonicalize()?;
+    let layout = Layout::in_directory(room, id, project, &directory)?;
+    let record_path = layout.job_dir().join(RECORD);
+    ensure!(
+        fs::symlink_metadata(&record_path)
+            .with_context(|| format!("no checkout for job {id}"))?
+            .is_file(),
+        "worktree record {} must be a regular file",
+        record_path.display()
+    );
+    let record: Record<serde_json::Value> = serde_json::from_slice(&fs::read(&record_path)?)
+        .with_context(|| format!("invalid worktree record {}", record_path.display()))?;
+    let base = record.worktree["base"].as_str().unwrap_or_default();
+    ensure!(
+        record.version == RECORD_VERSION && is_commit_id(base),
+        "the worktree record of job {id} names no starting commit"
+    );
+    let range = format!("{base}..{head}");
+    let output = worktree_git(
+        &layout.common_git_dir,
+        [
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            &range,
+            "--",
+        ],
+    )?;
+    Ok(parse_numstat(&output.stdout))
+}
+
+/// `git diff --numstat -z --no-renames` output: `ADDED\tREMOVED\tPATH\0` per file, `-` for the
+/// counts of a binary file.
+fn parse_numstat(bytes: &[u8]) -> Vec<ChangedFile> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .filter_map(|record| {
+            let text = String::from_utf8_lossy(record);
+            let mut fields = text.splitn(3, '\t');
+            let added = fields.next()?.parse().ok();
+            let removed = fields.next()?.parse().ok();
+            Some(ChangedFile {
+                path: fields.next()?.trim_start_matches('\n').to_owned(),
+                added,
+                removed,
+            })
+        })
+        .collect()
+}
+
 fn shared_git(project: &Path) -> Result<(PathBuf, PathBuf)> {
     let shared_git_dir = PathBuf::from(git_text(
         project,
@@ -2937,6 +3016,41 @@ mod tests {
         );
         assert!(fs::metadata(project.join(hook))?.permissions().mode() & 0o111 != 0);
         assert_worktree_removed(&job);
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_numstat_counts_each_files_lines_against_the_base() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let job = Worktree::create(&room, "counted")?;
+        fs::write(job.path.join("new.txt"), "a\nb\n")?;
+        fs::write(job.path.join("blob.bin"), [0u8, 1, 2, 0])?;
+        let head = job.seal("counted", &[])?;
+        let mut files = sealed_numstat(&room, "counted", &head)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        let file = |path: &str, added, removed| ChangedFile {
+            path: path.into(),
+            added,
+            removed,
+        };
+        assert_eq!(
+            files,
+            [
+                file("blob.bin", None, None),
+                file("new.txt", Some(2), Some(0))
+            ]
+        );
+        assert!(sealed_numstat(&room, "missing", &head).is_err());
+        assert!(sealed_numstat(&room, "counted", "HEAD").is_err());
+        assert!(sealed_numstat(&room, "../counted", &head).is_err());
+        assert_eq!(
+            parse_numstat(b"1\t2\ta b.rs\0-\t-\timg.png\0"),
+            [
+                file("a b.rs", Some(1), Some(2)),
+                file("img.png", None, None)
+            ]
+        );
         Ok(())
     }
 

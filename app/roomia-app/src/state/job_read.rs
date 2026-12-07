@@ -3,7 +3,6 @@
 //! writes, no child processes. Cancelling runs the `roomia` binary and never edits job files.
 
 use std::{
-    collections::HashMap,
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -12,16 +11,9 @@ use std::{
 };
 
 use chrono::Utc;
-use roomia_core::{
-    adapter::capture,
-    room::Room,
-    view::{self, JobView},
-};
+use roomia_core::{adapter::capture, room::Room, view};
 
-use super::{
-    jobs::{History, JobDetail, JobRow},
-    plans::{JobFacts, PlanSummary},
-};
+use super::jobs::{JobDetail, JobRow};
 
 fn open(path: &Path) -> Result<Room, String> {
     if !path.exists() {
@@ -38,24 +30,6 @@ pub fn history(path: &Path) -> Result<Vec<JobRow>, String> {
     let room = open(path)?;
     let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
     Ok(jobs.iter().map(JobRow::from_view).collect())
-}
-
-/// The Jobs tab's read: every job, newest first, and the saved plans with their tasks' states
-/// taken from the same jobs. A plans folder that cannot be read leaves the list ungrouped.
-pub fn history_with_plans(path: &Path) -> Result<History, String> {
-    let room = open(path)?;
-    let jobs = view::job_history(&room, Utc::now()).map_err(|error| format!("{error:#}"))?;
-    let by_id: HashMap<&str, &JobView> = jobs.iter().map(|job| (job.id.as_str(), job)).collect();
-    let job = |id: &str| by_id.get(id).copied().map(JobFacts::of);
-    let plans = view::saved_plans(&room)
-        .unwrap_or_default()
-        .iter()
-        .map(|plan| PlanSummary::build(plan, job))
-        .collect();
-    Ok(History {
-        rows: jobs.iter().map(JobRow::from_view).collect(),
-        plans,
-    })
 }
 
 /// One job's record, its final reply when there is one, and its raw log's path. At most
@@ -121,7 +95,6 @@ mod tests {
     use std::{ffi::OsStr, fs};
 
     use super::*;
-    use crate::state::{jobs::group, plans::tests as plan_tests};
 
     #[test]
     fn cancel_passes_room_and_id_as_separate_arguments() {
@@ -181,17 +154,6 @@ mod tests {
         assert_eq!((new.reply, new.log), (None, None));
         assert!(detail(&room, "../old", 256 * 1024).is_err());
         assert!(history(&dir.path().join("gone")).is_err());
-
-        let read = history_with_plans(&room).unwrap();
-        assert!(read.plans.is_empty());
-        let mut plan = plan_tests::plan("p1", vec![plan_tests::task(1, Some("old"))]);
-        plan.tasks.push(plan_tests::task(2, None));
-        plan.save(&room).unwrap();
-        let read = history_with_plans(&room).unwrap();
-        assert_eq!(read.rows.len(), 2);
-        assert_eq!(read.plans.len(), 1);
-        assert_eq!(read.plans[0].progress(), "1/2");
-        assert_eq!(group(&read.rows, &read.plans).len(), 4);
     }
 
     #[test]

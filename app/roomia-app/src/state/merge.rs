@@ -1,12 +1,14 @@
-//! The Merge queue card with no GPUI types: the workspace queue as the selected room sees it, as
-//! one line and as the dropdown's entries. Built from core's read-only `RoomView`: the queue's
-//! length and head, the room's parked merges, and the room's jobs in the queue (status merging).
+//! The Merge queue card with no GPUI types: the jobs of the selected room on their way to the
+//! branch (the one under test, those waiting, the parked ones), as one line and as the
+//! dropdown's entries, and the cache of each job's changed files. Built from core's read-only
+//! `RoomView`: the workspace queue's entries, the room's parked merges and the room's jobs for
+//! titles, agents and models. Running jobs are not listed.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use roomia_core::{
     jobs::Status,
-    view::{JobView, MergeQueueView},
+    view::{ChangedFile, JobView, MergeQueueView, QueuedState},
 };
 use serde_json::Value;
 
@@ -17,6 +19,8 @@ use crate::theme::{Color, Theme};
 pub enum QueueState {
     /// First in the queue: its candidate is being tested.
     Testing,
+    /// First in the queue: tested (or nothing to test), moving the branch.
+    Landing,
     Waiting,
     /// Landing is not possible right now; the reason.
     Parked(String),
@@ -25,17 +29,23 @@ pub enum QueueState {
 impl QueueState {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Testing => "merging",
+            Self::Testing => "testing",
+            Self::Landing => "landing",
             Self::Waiting => "waiting",
             Self::Parked(_) => "parked",
         }
+    }
+
+    /// The entry the queue is working on now.
+    pub fn is_head(&self) -> bool {
+        matches!(self, Self::Testing | Self::Landing)
     }
 
     /// The merging and queued colours of the Chairs card; parked as a stopped result.
     pub fn color(&self, theme: &Theme) -> Color {
         let c = &theme.colors;
         match self {
-            Self::Testing => c.accent_3,
+            Self::Testing | Self::Landing => c.accent_3,
             Self::Waiting => c.muted,
             Self::Parked(_) => c.warn,
         }
@@ -48,17 +58,24 @@ pub struct MergeEntry {
     pub title: String,
     /// Empty when the job's record was not in the room's snapshot.
     pub agent: String,
+    /// The model the job ran on, when the record names one.
+    pub model: Option<String>,
     pub state: QueueState,
+    /// The sealed job head, when known: the key of its changed files.
+    pub head: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MergeSummary {
-    /// This room's jobs in the queue (the one under test first), then its parked merges.
+    /// This room's jobs on their way to the branch: the one under test first, then those
+    /// waiting in queue order, then the parked ones.
     pub entries: Vec<MergeEntry>,
     /// Entries of the workspace queue that belong to other rooms.
     pub other_rooms: usize,
     /// The entry under test belongs to another room.
     pub testing_elsewhere: bool,
+    /// The branch the queue lands on; `None` when it could not be read.
+    pub branch: Option<String>,
     /// The queue could not be read.
     pub error: Option<String>,
 }
@@ -74,42 +91,59 @@ impl MergeSummary {
                 };
             }
         };
-        let testing_here = queue
-            .testing
-            .as_ref()
-            .filter(|head| head.room.as_path() == room)
-            .map(|head| head.id.as_str());
-        let agent = |job: &JobView| job.account.clone().unwrap_or_else(|| job.agent.clone());
-        let mut entries: Vec<MergeEntry> = jobs
-            .iter()
-            .filter(|job| job.status == Status::Merging)
-            .map(|job| MergeEntry {
-                id: job.id.clone(),
-                title: title(&job.full_task),
-                agent: agent(job),
-                state: if testing_here == Some(job.id.as_str()) {
-                    QueueState::Testing
-                } else {
-                    QueueState::Waiting
-                },
-            })
-            .collect();
-        // Stable: the rest keep the snapshot's order.
-        entries.sort_by_key(|entry| entry.state != QueueState::Testing);
-        let queued_here = entries.len();
-        entries.extend(queue.parked.iter().map(|parked| {
-            let job = jobs.iter().find(|job| job.id == parked.id);
+        let canonical = room.canonicalize().ok();
+        let here = |other: &Path| other == room || canonical.as_deref() == Some(other);
+        let job = |id: &str| jobs.iter().find(|job| job.id == id);
+        let entry = |id: &str, state: QueueState, head: Option<String>| {
+            let job = job(id);
             MergeEntry {
-                id: parked.id.clone(),
-                title: job.map_or_else(|| parked.id.clone(), |job| title(&job.full_task)),
+                id: id.to_owned(),
+                title: job.map_or_else(|| id.to_owned(), |job| title(&job.full_task)),
                 agent: job.map(agent).unwrap_or_default(),
-                state: QueueState::Parked(reason(&parked.reason)),
+                model: job.and_then(|job| job.model.clone()),
+                state,
+                head,
             }
+        };
+        let mut entries = Vec::new();
+        let mut other_rooms = 0;
+        let mut testing_elsewhere = false;
+        // The queue's own entries decide what is on its way, so a job of this room is never
+        // counted as another room's, whatever the job list holds.
+        for (index, queued) in queue.entries.iter().enumerate() {
+            let state = match queued.state {
+                QueuedState::Testing if index == 0 => QueueState::Testing,
+                QueuedState::Landing if index == 0 => QueueState::Landing,
+                _ => QueueState::Waiting,
+            };
+            if here(&queued.room) {
+                entries.push(entry(&queued.id, state, Some(queued.head.clone())));
+            } else {
+                other_rooms += 1;
+                testing_elsewhere |= state.is_head();
+            }
+        }
+        // A merging job not (or no longer) in the queue: between entering the merge and its
+        // queue entry, or between leaving the queue and its outcome being recorded.
+        for job in jobs.iter().filter(|job| job.status == Status::Merging) {
+            if !entries.iter().any(|entry| entry.id == job.id) {
+                entries.push(entry(&job.id, QueueState::Waiting, None));
+            }
+        }
+        // Stable: the rest keep the queue's order.
+        entries.sort_by_key(|entry| !entry.state.is_head());
+        entries.extend(queue.parked.iter().map(|parked| {
+            entry(
+                &parked.id,
+                QueueState::Parked(reason(&parked.reason)),
+                parked.head.clone(),
+            )
         }));
         Self {
             entries,
-            other_rooms: queue.length.saturating_sub(queued_here),
-            testing_elsewhere: queue.testing.is_some() && testing_here.is_none(),
+            other_rooms,
+            testing_elsewhere,
+            branch: queue.branch.clone(),
             error: None,
         }
     }
@@ -121,10 +155,9 @@ impl MergeSummary {
             .count()
     }
 
-    pub fn testing(&self) -> Option<&MergeEntry> {
-        self.entries
-            .iter()
-            .find(|entry| entry.state == QueueState::Testing)
+    /// This room's entry the queue is working on.
+    pub fn head(&self) -> Option<&MergeEntry> {
+        self.entries.iter().find(|entry| entry.state.is_head())
     }
 
     /// Entries waiting for their turn, this room's and the others'.
@@ -145,6 +178,10 @@ impl MergeSummary {
         !self.entries.is_empty() || self.other_rooms > 0
     }
 
+    fn branch(&self) -> &str {
+        self.branch.as_deref().unwrap_or("the branch")
+    }
+
     /// The dropdown's closing line about entries that belong to other rooms, when there are any.
     pub fn other_rooms_line(&self) -> Option<String> {
         let what = match self.other_rooms {
@@ -153,22 +190,33 @@ impl MergeSummary {
             n => format!("{n} entries of other rooms"),
         };
         Some(if self.testing_elsewhere {
-            format!("{what}, one being merged")
+            format!("{what}, one under test")
         } else {
             what
         })
     }
 
-    /// The card's closed line: `merging Fix the panel · 2 waiting · 1 parked`, or `empty`.
+    /// The card's closed line: `codex2 testing "Fix the panel" -> main · 2 waiting · 1 parked`,
+    /// or `empty` when nothing is on its way and nothing is parked.
     pub fn line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("unreadable: {error}");
         }
         let mut parts = Vec::new();
-        if let Some(entry) = self.testing() {
-            parts.push(format!("merging {}", entry.title));
+        if let Some(entry) = self.head() {
+            let who = if entry.agent.is_empty() {
+                entry.id.as_str()
+            } else {
+                entry.agent.as_str()
+            };
+            parts.push(format!(
+                "{who} {} \"{}\" -> {}",
+                entry.state.label(),
+                entry.title,
+                self.branch()
+            ));
         } else if self.testing_elsewhere {
-            parts.push("merging a job of another room".to_owned());
+            parts.push(format!("another room's job testing -> {}", self.branch()));
         }
         let waiting = self.waiting();
         if waiting > 0 {
@@ -186,6 +234,10 @@ impl MergeSummary {
     }
 }
 
+fn agent(job: &JobView) -> String {
+    job.account.clone().unwrap_or_else(|| job.agent.clone())
+}
+
 /// A parked merge's reason as text: core stores it as a string, older records as an object.
 fn reason(value: &Value) -> String {
     match value {
@@ -199,22 +251,110 @@ fn reason(value: &Value) -> String {
     }
 }
 
+/// The changed files of one sealed job head.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Diff {
+    Loading,
+    Ready(Vec<ChangedFile>),
+    Failed(String),
+}
+
+impl Diff {
+    /// `3 files · +120 -8`; binary files count as files without lines.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Loading => "reading the changes...".into(),
+            Self::Failed(error) => format!("changes unreadable: {error}"),
+            Self::Ready(files) => {
+                let added: u64 = files.iter().filter_map(|file| file.added).sum();
+                let removed: u64 = files.iter().filter_map(|file| file.removed).sum();
+                let count = match files.len() {
+                    1 => "1 file".to_owned(),
+                    n => format!("{n} files"),
+                };
+                format!("{count} · +{added} -{removed}")
+            }
+        }
+    }
+
+    /// One line per file: `+12 -3  src/main.rs`, `binary  img.png`.
+    pub fn file_lines(&self) -> Vec<String> {
+        let Self::Ready(files) = self else {
+            return Vec::new();
+        };
+        files
+            .iter()
+            .map(|file| match (file.added, file.removed) {
+                (Some(added), Some(removed)) => format!("+{added} -{removed}  {}", file.path),
+                _ => format!("binary  {}", file.path),
+            })
+            .collect()
+    }
+}
+
+/// The changed files of the listed jobs, read only while the card is open and kept per sealed
+/// head: a head never changes, so it is read once.
+#[derive(Debug, Default)]
+pub struct MergeDiffs {
+    by_head: HashMap<String, Diff>,
+}
+
+impl MergeDiffs {
+    /// The `(job id, head)` pairs not read yet, now marked as loading.
+    pub fn start(&mut self, summary: &MergeSummary) -> Vec<(String, String)> {
+        let mut wanted = Vec::new();
+        for entry in &summary.entries {
+            if let Some(head) = &entry.head
+                && !self.by_head.contains_key(head)
+            {
+                self.by_head.insert(head.clone(), Diff::Loading);
+                wanted.push((entry.id.clone(), head.clone()));
+            }
+        }
+        wanted
+    }
+
+    pub fn finish(&mut self, head: &str, read: Result<Vec<ChangedFile>, String>) {
+        let diff = match read {
+            Ok(files) => Diff::Ready(files),
+            Err(error) => Diff::Failed(title(&error)),
+        };
+        self.by_head.insert(head.to_owned(), diff);
+    }
+
+    pub fn get(&self, head: &str) -> Option<&Diff> {
+        self.by_head.get(head)
+    }
+
+    /// Forgets heads no listed entry names any more (landed or gone).
+    pub fn retain(&mut self, summary: &MergeSummary) {
+        self.by_head.retain(|head, _| {
+            summary
+                .entries
+                .iter()
+                .any(|entry| entry.head.as_deref() == Some(head.as_str()))
+        });
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use chrono::Utc;
-    use roomia_core::view::{ParkedMerge, QueueHead};
+    use roomia_core::view::{ParkedMerge, QueueHead, QueuedMerge};
     use serde_json::json;
 
     use super::*;
 
-    fn job(id: &str, status: Status) -> JobView {
+    pub(crate) fn job(id: &str, status: Status) -> JobView {
         JobView {
             id: id.into(),
             chair: None,
             label: String::new(),
             agent: "codex2".into(),
             account: Some("work".into()),
-            model: None,
+            model: Some("gpt-9".into()),
             effort: None,
             role: None,
             status,
@@ -235,30 +375,44 @@ mod tests {
         }
     }
 
-    fn queue(
-        length: usize,
-        testing: Option<(&str, &str)>,
+    /// A queue of `(id, room, state)` entries, first in line first.
+    pub(crate) fn queue(
+        entries: &[(&str, &str, QueuedState)],
         parked: &[(&str, Value)],
     ) -> MergeQueueView {
         MergeQueueView {
-            length,
-            testing: testing.map(|(id, room)| QueueHead {
-                id: id.into(),
-                room: room.into(),
-            }),
+            length: entries.len(),
+            testing: entries
+                .iter()
+                .find(|(_, _, state)| *state == QueuedState::Testing)
+                .map(|(id, room, _)| QueueHead {
+                    id: (*id).into(),
+                    room: room.into(),
+                }),
             parked: parked
                 .iter()
                 .map(|(id, reason)| ParkedMerge {
                     id: (*id).into(),
                     reason: reason.clone(),
+                    head: Some(format!("head-{id}")),
                 })
                 .collect(),
+            entries: entries
+                .iter()
+                .map(|(id, room, state)| QueuedMerge {
+                    id: (*id).into(),
+                    room: PathBuf::from(room),
+                    state: *state,
+                    head: format!("head-{id}"),
+                })
+                .collect(),
+            branch: Some("main".into()),
         }
     }
 
     #[test]
     fn an_empty_queue_reads_empty_and_opens_nothing() {
-        let summary = MergeSummary::build(&Ok(queue(0, None, &[])), Path::new("/r"), &[]);
+        let summary = MergeSummary::build(&Ok(queue(&[], &[])), Path::new("/r"), &[]);
         assert_eq!(summary.line(), "empty");
         assert!(!summary.has_items());
         assert_eq!(summary.other_rooms_line(), None);
@@ -277,8 +431,11 @@ mod tests {
         ];
         let summary = MergeSummary::build(
             &Ok(queue(
-                3,
-                Some(("a", "/r")),
+                &[
+                    ("a", "/r", QueuedState::Testing),
+                    ("other", "/elsewhere", QueuedState::Queued),
+                    ("b", "/r", QueuedState::Queued),
+                ],
                 &[("p", json!("dirty checkout")), ("gone", Value::Null)],
             )),
             Path::new("/r"),
@@ -289,10 +446,11 @@ mod tests {
             .iter()
             .map(|entry| (entry.id.as_str(), entry.state.label()))
             .collect();
+        // The running job is not on its way to the branch.
         assert_eq!(
             shown,
             [
-                ("a", "merging"),
+                ("a", "testing"),
                 ("b", "waiting"),
                 ("p", "parked"),
                 ("gone", "parked")
@@ -300,16 +458,21 @@ mod tests {
         );
         assert_eq!(summary.entries[0].title, "Task a");
         assert_eq!(summary.entries[0].agent, "work");
+        assert_eq!(summary.entries[0].model.as_deref(), Some("gpt-9"));
+        assert_eq!(summary.entries[0].head.as_deref(), Some("head-a"));
         assert_eq!(
             summary.entries[2].state,
             QueueState::Parked("dirty checkout".into())
         );
+        assert_eq!(summary.entries[2].head.as_deref(), Some("head-p"));
         assert_eq!(summary.entries[3].title, "gone");
         assert_eq!(summary.entries[3].agent, "");
-        // One queue entry is another room's.
         assert_eq!(summary.other_rooms, 1);
         assert_eq!(summary.waiting(), 2);
-        assert_eq!(summary.line(), "merging Task a · 2 waiting · 2 parked");
+        assert_eq!(
+            summary.line(),
+            "work testing \"Task a\" -> main · 2 waiting · 2 parked"
+        );
         assert_eq!(
             summary.other_rooms_line().as_deref(),
             Some("1 entry of another room")
@@ -317,22 +480,88 @@ mod tests {
         assert!(summary.has_items());
     }
 
+    /// Issue 108: the queue's own entries say which room a job belongs to. A job of this room
+    /// missing from the job list is still named (by its id) and never counted as another
+    /// room's; a merging job not in the queue yet waits.
+    #[test]
+    fn this_rooms_entries_come_from_the_queue_not_the_job_list() {
+        let summary = MergeSummary::build(
+            &Ok(queue(&[("hidden", "/r", QueuedState::Landing)], &[])),
+            Path::new("/r"),
+            &[job("entering", Status::Merging)],
+        );
+        assert_eq!(summary.other_rooms, 0);
+        assert!(!summary.testing_elsewhere);
+        assert_eq!(summary.head().unwrap().id, "hidden");
+        assert_eq!(summary.entries[1].state, QueueState::Waiting);
+        assert_eq!(summary.entries[1].head, None);
+        assert_eq!(
+            summary.line(),
+            "hidden landing \"hidden\" -> main · 1 waiting"
+        );
+    }
+
     #[test]
     fn another_rooms_head_is_named_without_its_title() {
         let jobs = [job("mine", Status::Merging)];
-        let summary = MergeSummary::build(
-            &Ok(queue(2, Some(("theirs", "/other")), &[])),
-            Path::new("/r"),
-            &jobs,
+        let mut view = queue(
+            &[
+                ("theirs", "/other", QueuedState::Testing),
+                ("mine", "/r", QueuedState::Queued),
+            ],
+            &[],
         );
+        view.branch = None;
+        let summary = MergeSummary::build(&Ok(view), Path::new("/r"), &jobs);
         assert!(summary.testing_elsewhere);
         assert_eq!(summary.waiting(), 1);
-        assert_eq!(summary.line(), "merging a job of another room · 1 waiting");
+        assert_eq!(
+            summary.line(),
+            "another room's job testing -> the branch · 1 waiting"
+        );
         assert_eq!(
             summary.other_rooms_line().as_deref(),
-            Some("1 entry of another room, one being merged")
+            Some("1 entry of another room, one under test")
         );
         assert_eq!(reason(&json!({"reason": "branch moved"})), "branch moved");
         assert_eq!(reason(&json!(3)), "3");
+    }
+
+    #[test]
+    fn diffs_are_read_once_per_head_and_forgotten_when_gone() {
+        let jobs = [job("a", Status::Merging)];
+        let summary = MergeSummary::build(
+            &Ok(queue(&[("a", "/r", QueuedState::Testing)], &[])),
+            Path::new("/r"),
+            &jobs,
+        );
+        let mut diffs = MergeDiffs::default();
+        assert_eq!(diffs.start(&summary), [("a".into(), "head-a".into())]);
+        assert_eq!(diffs.get("head-a"), Some(&Diff::Loading));
+        // Already loading: not asked again.
+        assert!(diffs.start(&summary).is_empty());
+        let file = |path: &str, added, removed| ChangedFile {
+            path: path.into(),
+            added,
+            removed,
+        };
+        diffs.finish(
+            "head-a",
+            Ok(vec![
+                file("src/a.rs", Some(10), Some(2)),
+                file("logo.png", None, None),
+            ]),
+        );
+        let diff = diffs.get("head-a").unwrap();
+        assert_eq!(diff.summary(), "2 files · +10 -2");
+        assert_eq!(diff.file_lines(), ["+10 -2  src/a.rs", "binary  logo.png"]);
+        assert!(diffs.start(&summary).is_empty());
+        diffs.retain(&MergeSummary::default());
+        assert_eq!(diffs.get("head-a"), None);
+        diffs.finish("x", Err("no checkout\nmore".into()));
+        assert_eq!(
+            diffs.get("x").unwrap().summary(),
+            "changes unreadable: no checkout"
+        );
     }
 }

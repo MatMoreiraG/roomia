@@ -15,7 +15,7 @@ use roomia_core::{
     view::{AccountQuota, JobView, LeaderView, LocalView, RoomView},
 };
 
-use super::{merge::MergeSummary, plans::PlanSummary};
+use super::merge::MergeSummary;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomDetails {
@@ -44,8 +44,6 @@ pub struct RoomDetails {
     /// `read::room`.
     pub existing: Vec<super::existing::ExistingLeader>,
     pub last_session: Option<LastSession>,
-    /// The newest saved plan with its tasks' states; filled by `read::room`.
-    pub plan: Result<Option<PlanSummary>, String>,
     pub merge: MergeSummary,
 }
 
@@ -655,7 +653,6 @@ impl RoomDetails {
             lead_choices: Vec::new(),
             existing: Vec::new(),
             last_session: None,
-            plan: Ok(None),
             merge: MergeSummary::default(),
         }
     }

@@ -4,14 +4,13 @@
 //! (`view::local_view`), which only reads the power, lid and temperature state.
 
 use std::{
-    cell::Cell,
     fs::File,
     io::Read,
     path::Path,
     time::{Duration, Instant, SystemTime},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use roomia_core::{
     accounts, leaders,
     names::Names,
@@ -19,16 +18,7 @@ use roomia_core::{
     view::{self, Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
 
-use super::{
-    existing, leader,
-    leader_status::LeaderStatus,
-    plans::{JobFacts, PlanSummary, TaskState},
-    room::RoomDetails,
-    settings::RoomRead,
-};
-
-/// A plan with no running or queued task and no activity for this long is no longer current.
-const PLAN_STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+use super::{existing, leader, leader_status::LeaderStatus, room::RoomDetails, settings::RoomRead};
 
 /// Read the rooms index and measure how long it took.
 pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Duration) {
@@ -59,7 +49,6 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
     // A read-only view leaves this empty; the quota card shows the local agent from it.
     view.local = view::local_view(&room);
     let mut details = RoomDetails::from_view(&view, now, settings.near_cap_points);
-    details.plan = latest_plan(&room, now);
     // Registered accounts come from the accounts file only; none of their folders is opened.
     let names = Names::load();
     let registered: Vec<(String, String)> = accounts::all()
@@ -85,48 +74,6 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
     Ok(details)
 }
 
-/// The newest saved plan, with each dispatched task's job read on its own (no full history).
-fn latest_plan(room: &Room, now: DateTime<Utc>) -> Result<Option<PlanSummary>, String> {
-    let plans = view::saved_plans(room).map_err(|error| format!("{error:#}"))?;
-    let Some(plan) = plans.first() else {
-        return Ok(None);
-    };
-    // The plan file's time is the fallback; a job's latest timestamp is newer activity.
-    let activity = Cell::new(plan_file_time(room, &plan.id).unwrap_or(plan.created));
-    let job = |id: &str| {
-        let job = view::job_view(room, id, now).ok()?;
-        let at = job.finished.unwrap_or(job.started);
-        activity.set(activity.get().max(at));
-        Some(JobFacts::of(&job))
-    };
-    let summary = PlanSummary::build(plan, job);
-    if is_stale(&summary, activity.get(), now) {
-        return Ok(None);
-    }
-    Ok(Some(summary))
-}
-
-/// The modification time of a saved plan file, or `None` when it cannot be read.
-fn plan_file_time(room: &Room, id: &str) -> Option<DateTime<Utc>> {
-    let path = room.path().join("plans").join(format!("{id}.json"));
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    Some(modified.into())
-}
-
-/// A plan is stale when no task is running or queued and its last activity is over a day old.
-fn is_stale(plan: &PlanSummary, last_activity: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-    let active = plan
-        .tasks
-        .iter()
-        .any(|task| matches!(task.state, TaskState::Running | TaskState::Queued));
-    if active {
-        return false;
-    }
-    now.signed_duration_since(last_activity)
-        .to_std()
-        .is_ok_and(|age| age >= PLAN_STALE_AFTER)
-}
-
 /// Read the same file whose modification time we checked, even if a hook replaces its path.
 pub fn leader_status(path: &Path, started: SystemTime) -> Option<LeaderStatus> {
     let mut file = File::open(path).ok()?;
@@ -142,30 +89,7 @@ pub fn leader_status(path: &Path, started: SystemTime) -> Option<LeaderStatus> {
 mod tests {
     use std::{collections::BTreeMap, fs, path::PathBuf};
 
-    use roomia_core::jobs::Status;
-
     use super::*;
-    use crate::state::plans::tests::{facts, plan, task};
-
-    #[test]
-    fn an_old_quiet_plan_is_stale() {
-        let now = Utc::now();
-        let two_days_ago = now - chrono::Duration::days(2);
-        let quiet = PlanSummary::build(&plan("p1", vec![task(1, Some("j"))]), |_| {
-            Some(facts(Status::Done))
-        });
-        assert!(is_stale(&quiet, two_days_ago, now));
-
-        let running = PlanSummary::build(&plan("p2", vec![task(1, Some("j"))]), |_| {
-            Some(facts(Status::Running))
-        });
-        assert!(!is_stale(&running, two_days_ago, now));
-
-        let queued = PlanSummary::build(&plan("p3", vec![task(1, None)]), |_| None);
-        assert!(!is_stale(&queued, two_days_ago, now));
-
-        assert!(!is_stale(&quiet, now - chrono::Duration::hours(1), now));
-    }
 
     #[test]
     fn leader_status_waits_for_a_record_from_this_run() {
@@ -289,6 +213,153 @@ mod tests {
         let (entries, _) = rooms(false);
         assert!(entries.is_ok());
         assert_eq!((tree(dir.path()), tree(&home)), before);
+    }
+
+    /// This process's start time (`/proc/self/stat` field 22), as core records a runner's birth.
+    fn own_birth() -> u64 {
+        let stat = fs::read_to_string("/proc/self/stat").unwrap();
+        let fields: Vec<&str> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        fields[19].parse().unwrap()
+    }
+
+    /// Issue 108: a job in `merging`, under test at the head of the workspace queue, with a second
+    /// one waiting behind it, as the merge queue writes them. The card must name them.
+    #[test]
+    fn a_merging_job_shows_on_the_merge_queue_card() {
+        let dir = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::read::tests::a_merging_job_shows_on_the_merge_queue_card",
+            dir.path(),
+        ) {
+            return;
+        }
+        let workspace = dir.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs = room_path.join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(room_path.join("sessions.json"), "{}").unwrap();
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )
+        .unwrap();
+        let room = Room::open(&room_path).unwrap();
+        let (pid, birth) = (std::process::id(), own_birth());
+        let started = Utc::now() - chrono::Duration::minutes(10);
+        let merging = Utc::now() - chrono::Duration::minutes(2);
+        for (id, title) in [("m1", "Fix the panel"), ("m2", "Tidy the board")] {
+            let record = serde_json::json!({
+                "id": id, "status": "merging", "chair": null, "vacated_chairs": {"1": started},
+                "agent": "codex", "account": "codex", "model": "gpt-9", "task": title,
+                "started": started, "merge_started": merging, "pid": pid, "birth": birth,
+            });
+            fs::write(
+                jobs.join(format!("{id}.json")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        // The queue folder of the room's workspace, as the merge queue names it.
+        let queue = view::watch_paths(&room)
+            .dirs
+            .into_iter()
+            .find(|dir| dir.extension().is_some_and(|ext| ext == "queue"))
+            .unwrap();
+        fs::create_dir_all(&queue).unwrap();
+        for (seq, id, state) in [(1, "m1", "testing"), (2, "m2", "queued")] {
+            let entry = serde_json::json!({
+                "room": room.path(), "id": id, "pid": pid, "birth": birth, "state": state,
+                "head": "0123456789abcdef0123456789abcdef01234567",
+            });
+            fs::write(
+                queue.join(format!("{seq:020}-digest-{id}.json")),
+                serde_json::to_vec(&entry).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let details = room_details_or_panic(room.path());
+        let merge = &details.merge;
+        assert_eq!(merge.error, None);
+        assert_ne!(merge.line(), "empty", "{merge:?}");
+        assert_eq!(merge.head().map(|entry| entry.id.as_str()), Some("m1"));
+        assert_eq!(merge.waiting(), 1);
+    }
+
+    /// Issue 108, the input that hid the job: `roomia merge retry` of a job blocked in its chair
+    /// (by the check gate) put it back in `merging` still holding chair 1, and a later job used
+    /// chair 1 and left it. Core's visible list then dropped the merging job, so the card had
+    /// nothing of this room to name (seen live on job sxveh, 2026-12-07).
+    #[test]
+    fn a_retried_merge_that_kept_its_chair_shows_on_the_card() {
+        let dir = tempfile::tempdir().unwrap();
+        if isolated(
+            "state::read::tests::a_retried_merge_that_kept_its_chair_shows_on_the_card",
+            dir.path(),
+        ) {
+            return;
+        }
+        let workspace = dir.path().join("project");
+        let room_path = workspace.join(".roomia");
+        let jobs = room_path.join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        fs::write(room_path.join("sessions.json"), "{}").unwrap();
+        fs::write(
+            room_path.join("room.toml"),
+            format!("workspace = {workspace:?}\n[room]\nchairs = 2\n"),
+        )
+        .unwrap();
+        let room = Room::open(&room_path).unwrap();
+        let (pid, birth) = (std::process::id(), own_birth());
+        let at = |minutes| Utc::now() - chrono::Duration::minutes(minutes);
+        let records = [
+            serde_json::json!({
+                "id": "retry", "status": "merging", "chair": 1, "agent": "codex",
+                "account": "codex", "task": "Fix the panel", "started": at(20),
+                "merge_started": at(2), "pid": pid, "birth": birth,
+            }),
+            serde_json::json!({
+                "id": "later", "status": "done", "chair": null, "vacated_chairs": {"1": at(10)},
+                "agent": "codex", "task": "Later job", "started": at(9), "finished": at(5),
+                "pid": 0,
+            }),
+        ];
+        for record in &records {
+            fs::write(
+                jobs.join(format!("{}.json", record["id"].as_str().unwrap())),
+                serde_json::to_vec(record).unwrap(),
+            )
+            .unwrap();
+        }
+        let queue = view::watch_paths(&room)
+            .dirs
+            .into_iter()
+            .find(|dir| dir.extension().is_some_and(|ext| ext == "queue"))
+            .unwrap();
+        fs::create_dir_all(&queue).unwrap();
+        let entry = serde_json::json!({
+            "room": room.path(), "id": "retry", "pid": pid, "birth": birth, "state": "testing",
+            "head": "0123456789abcdef0123456789abcdef01234567",
+        });
+        fs::write(
+            queue.join(format!("{:020}-digest-retry.json", 7)),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+
+        let details = room_details_or_panic(room.path());
+        let merge = &details.merge;
+        assert_eq!(
+            merge.head().map(|entry| entry.title.as_str()),
+            Some("Fix the panel"),
+            "{merge:?}"
+        );
+        assert_eq!(merge.other_rooms, 0, "{merge:?}");
     }
 
     fn room_details_or_panic(path: &Path) -> RoomDetails {

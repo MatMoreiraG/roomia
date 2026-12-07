@@ -149,7 +149,7 @@ pub const APPEARANCE: &[Row] = &[
         "layout.top_cards",
         "Cards above the leader",
         RowKind::List,
-        "In order: plan, merge_queue, switch_leader (the pane-head menu). Left out is hidden.",
+        "In order: merge_queue, switch_leader (the pane-head menu). Left out is hidden.",
     ),
     row(
         "layout.quota_card",

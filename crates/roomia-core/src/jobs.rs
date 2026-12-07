@@ -585,6 +585,12 @@ impl<'a> ChairAssignments<'a> {
     }
 
     fn shows(&self, id: &str, chair: Option<usize>, status: Status, handoff: bool) -> bool {
+        // A merging job holds no chair (issue 108): one whose record still names a chair, such as
+        // a merge retried before retries freed it, stays listed even after a later job used and
+        // left that chair.
+        if status == Status::Merging {
+            return true;
+        }
         match chair {
             Some(chair) => self.current(chair) == Some(id),
             None => status.pending() || handoff,
@@ -2769,6 +2775,7 @@ impl Jobs {
             .map(|(job, merge)| crate::merge_queue::ParkedMerge {
                 id: job.id.clone(),
                 reason: merge["reason"].clone(),
+                head: merge["head"].as_str().map(str::to_owned),
             })
             .collect()
     }
@@ -3261,6 +3268,11 @@ impl Jobs {
         );
         let pending = PendingMerge::load(room, &id)?;
         let now = Utc::now();
+        // Like `enter_merge`: a merging job holds no chair. The chair is recorded as left at the
+        // job's own start, before the shift below, so a job seated there since keeps it.
+        if let Some(chair) = job.chair.take() {
+            job.vacated_chairs.insert(chair, job.started);
+        }
         if let Some(finished) = job.finished.take() {
             job.started += (now - finished).max(chrono::Duration::zero());
         }
@@ -4632,6 +4644,34 @@ mod tests {
         // A job that is not seated cannot enter the queue.
         assert!(jobs.enter_merge("next").is_ok());
         assert!(jobs.enter_merge("run2").is_err());
+        Ok(())
+    }
+
+    /// Issue 108: a merging record that still names its chair (a retry by an older roomia) was
+    /// hidden once a later job used and left that chair, so readers lost a job on its way to
+    /// the branch.
+    #[test]
+    fn a_merging_job_stays_listed_when_its_old_chair_was_reused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        seated(&jobs, "retry", 1)?;
+        let mut retry = jobs.read("retry")?;
+        retry.status = Status::Merging;
+        retry.merge_started = Some(Utc::now());
+        jobs.save(&retry)?;
+        seated(&jobs, "later", 1)?;
+        jobs.enter_merge("later")?;
+        let mut later = jobs.read("later")?;
+        later.status = Status::Done;
+        later.merge_started = None;
+        jobs.save(&later)?;
+        let ids: Vec<String> = Jobs::visible(jobs.records()?)
+            .into_iter()
+            .map(|job| job.id)
+            .collect();
+        assert!(ids.contains(&"retry".to_owned()), "{ids:?}");
         Ok(())
     }
 

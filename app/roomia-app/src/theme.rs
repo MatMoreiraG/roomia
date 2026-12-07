@@ -171,7 +171,9 @@ pub use crate::state::agent_icon::IconStyle;
 /// The room tabs `layout.tabs` can list.
 pub const TAB_NAMES: [&str; 3] = ["leader", "jobs", "memory"];
 /// The cards above the leader `layout.top_cards` can list.
-pub const TOP_CARD_NAMES: [&str; 3] = ["plan", "merge_queue", "switch_leader"];
+pub const TOP_CARD_NAMES: [&str; 2] = ["merge_queue", "switch_leader"];
+/// Card names older theme files may list; they are ignored.
+const RETIRED_TOP_CARDS: [&str; 1] = ["plan"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -318,9 +320,9 @@ pub struct Sizes {
     pub jobs_agent_width: f32,
     pub jobs_model_width: f32,
     pub jobs_duration_width: f32,
-    /// Height of the one line inside the closed Plan and Merge queue cards.
+    /// Height of the one line inside the closed Merge queue card.
     pub top_card_height: f32,
-    /// The tallest a Plan or Merge queue dropdown grows before it scrolls.
+    /// The tallest the Merge queue dropdown grows before it scrolls.
     pub top_menu_max_height: f32,
     /// Columns of a dropdown row: who ran it and its state; the title takes the rest.
     pub top_menu_who_width: f32,
@@ -423,6 +425,8 @@ pub struct Motion {
     pub chair_marquee: bool,
     pub chair_marquee_pause_ms: u64,
     pub chair_marquee_pixels_per_sec: f32,
+    /// One pulse of the Merge queue entry under test.
+    pub merge_pulse_ms: u64,
 }
 
 /// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
@@ -683,7 +687,7 @@ impl Sizes {
         self.card_head_height + 2.0 * self.card_border_width
     }
 
-    /// The closed Plan and Merge queue cards: one line and their border.
+    /// The closed Merge queue card: one line and its border.
     pub fn top_strip_height(&self) -> f32 {
         self.top_card_height + 2.0 * self.card_border_width
     }
@@ -780,6 +784,7 @@ impl Default for Motion {
             chair_marquee: true,
             chair_marquee_pause_ms: 700,
             chair_marquee_pixels_per_sec: 38.0,
+            merge_pulse_ms: 1600,
         }
     }
 }
@@ -802,6 +807,12 @@ impl Theme {
                 None => message,
             }
         })?;
+        // Cards roomia no longer has (the Plan card, issue 108) are left out, so an older file
+        // that lists them still loads.
+        theme
+            .layout
+            .top_cards
+            .retain(|name| !RETIRED_TOP_CARDS.contains(&name.as_str()));
         theme.check()?;
         // A [tints] table adds to or changes the default hues; it does not drop the others.
         for (program, color) in Self::default().tints {
@@ -859,6 +870,9 @@ impl Theme {
         }
         if s.chair_folder_chars == 0 {
             return Err("sizes.chair_folder_chars must be positive".into());
+        }
+        if self.motion.merge_pulse_ms == 0 {
+            return Err("motion.merge_pulse_ms must be positive".into());
         }
         let speed = self.motion.chair_marquee_pixels_per_sec;
         if !(speed.is_finite() && speed > 0.0) {
@@ -1095,7 +1109,12 @@ mod tests {
         let theme = Theme::parse(text).unwrap();
         assert_eq!(theme.layout.sidebar_side, Side::Right);
         assert_eq!(theme.tabs().collect::<Vec<_>>(), ["jobs", "leader"]);
-        assert!(!theme.layout.shows_card("plan"));
+        assert!(!theme.layout.shows_card("merge_queue"));
+        // A file written while the Plan card existed still loads; the name is dropped.
+        let old = Theme::parse("[layout]\ntop_cards = [\"plan\", \"merge_queue\"]\n").unwrap();
+        assert_eq!(old.layout.top_cards, ["merge_queue"]);
+        assert!(!old.layout.shows_card("plan"));
+        assert!(Theme::parse("[motion]\nmerge_pulse_ms = 0\n").is_err());
         assert!(!theme.layout.quota_card);
         assert!(theme.layout.sidebar_open);
         assert_eq!(theme.layout.jobs_panel, Side::Right);

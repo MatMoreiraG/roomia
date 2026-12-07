@@ -33,6 +33,7 @@ use crate::{
         jobs::JobsTab,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
         memory::MemoryTab,
+        merge::MergeDiffs,
         quota_refresh::Refresh,
         read,
         settings::{self as app_settings, RoomRead, SettingsSource, ms},
@@ -179,8 +180,10 @@ pub struct RoomiaApp {
     memory_editor_focus_pending: bool,
     memory_input: MemoryInput,
     memory_cursor: usize,
-    /// The Plan or Merge queue dropdown that is open, if any.
+    /// The Merge queue or Switch leader dropdown that is open, if any.
     dropdown: Dropdown,
+    /// The changed files of the jobs the open Merge queue list shows, per sealed head.
+    merge_diffs: MergeDiffs,
     /// Takes the keys while a dropdown is open, so Escape closes it.
     menu_focus: gpui::FocusHandle,
     quota_refresh: Refresh,
@@ -309,6 +312,7 @@ impl RoomiaApp {
             memory_input: MemoryInput::None,
             memory_cursor: 0,
             dropdown: Dropdown::default(),
+            merge_diffs: MergeDiffs::default(),
             menu_focus: cx.focus_handle(),
             quota_refresh: Refresh::default(),
             quota_refresh_task: None,
@@ -493,6 +497,7 @@ impl RoomiaApp {
                 changed = true;
             }
             if changed {
+                app.read_merge_diffs(cx);
                 cx.notify();
             }
         });
@@ -605,7 +610,7 @@ impl RoomiaApp {
         let read_path = path.clone();
         let rows = cx
             .background_executor()
-            .spawn(async move { job_read::history_with_plans(&read_path) })
+            .spawn(async move { job_read::history(&read_path) })
             .await;
         let _ = this.update(cx, |app, cx| {
             if app.jobs_read_revision != revision || app.shell.selected() != Some(path.as_path()) {
