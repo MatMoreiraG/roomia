@@ -72,6 +72,10 @@ impl Project {
 
     /// Runs `roomia --room ROOM ARGS` from `cwd` inside the project, with its own home.
     fn roomia(&self, cwd: &str, args: &[&str]) -> Result<Output> {
+        self.roomia_env(cwd, &[], args)
+    }
+
+    fn roomia_env(&self, cwd: &str, vars: &[(&str, &str)], args: &[&str]) -> Result<Output> {
         let path = self.path();
         let home = self.dir.path().join("home");
         fs::create_dir_all(&home)?;
@@ -88,6 +92,7 @@ impl Project {
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
+            .envs(vars.iter().copied())
             .arg("--room")
             .arg(path.join(".roomia"))
             .args(args)

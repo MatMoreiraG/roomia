@@ -270,6 +270,14 @@ pub fn link(room: &Room, apply: bool) -> Result<String> {
     Ok(out)
 }
 
+/// Logs a lookup in the room's metrics when it runs inside a job (`ROOMIA_JOB`). A failed write
+/// never fails the lookup.
+fn log_lookup(room: &Room, term: &str, hit: bool) {
+    if let Ok(job) = env::var("ROOMIA_JOB") {
+        let _ = metrics::record_lookup(room.path(), &job, term, hit);
+    }
+}
+
 /// What `roomia vault find TERM` prints: at most 600 bytes about the notes the term names or
 /// contains.
 pub fn find(room: &Room, term: &str) -> Result<String> {
@@ -278,6 +286,7 @@ pub fn find(room: &Room, term: &str) -> Result<String> {
         return Ok("This room has no vault yet; `roomia vault init` creates it.\n".to_owned());
     }
     let hits = vault.find(term)?;
+    log_lookup(room, term, !hits.is_empty());
     Ok(retrieve::format_find(term, &hits))
 }
 
@@ -451,6 +460,7 @@ pub fn notes(room: &Room, cwd: &Path, path: &Path) -> Result<String> {
     let query = workspace_relative(&workspace, cwd, path)?;
     let shown = if query.is_empty() { "." } else { &query };
     let found = vault.notes(&query)?;
+    log_lookup(room, shown, !found.is_empty());
     if found.is_empty() {
         return Ok(format!("No active notes for {shown}.\n"));
     }
