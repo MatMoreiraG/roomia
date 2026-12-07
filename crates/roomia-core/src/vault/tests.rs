@@ -1542,13 +1542,11 @@ fn ingest_files_the_draft_then_relinks_older_notes_in_a_link_commit() -> Result<
     assert!(older.contains("[[Merge queue"), "{older}");
 
     // The link commit is a separate `roomia` commit carrying the Roomia-Kind: link trailer.
-    let log = output(
-        fixture.vault.vault_git().args([
-            "log",
-            "-3",
-            "--format=%an%x01%s%x01%(trailers:key=Roomia-Kind,valueonly)",
-        ]),
-    )
+    let log = output(fixture.vault.vault_git().args([
+        "log",
+        "-3",
+        "--format=%an%x01%s%x01%(trailers:key=Roomia-Kind,valueonly)",
+    ]))
     .context("git log")?;
     let log = String::from_utf8(log)?;
     let mut lines = log.lines().filter(|line| !line.trim().is_empty());
@@ -1629,8 +1627,8 @@ fn vault_link_reports_then_applies_and_last_writers_skips_the_commit() -> Result
     assert_eq!(applied.changed, ["knowledge/mentions.md"]);
     let after = fs::read_to_string(fixture.vault.root().join("knowledge/mentions.md"))?;
     assert!(after.contains("[[merge-queue]]"), "{after}");
-    let log = output(fixture.vault.vault_git().args(["log", "-1", "--format=%B"]))
-        .context("git log")?;
+    let log =
+        output(fixture.vault.vault_git().args(["log", "-1", "--format=%B"])).context("git log")?;
     let log = String::from_utf8(log)?;
     assert!(log.contains("Roomia-Kind: link"), "{log}");
 
@@ -1642,6 +1640,154 @@ fn vault_link_reports_then_applies_and_last_writers_skips_the_commit() -> Result
     assert_eq!(
         index.notes["knowledge/mentions.md"].last_writer.as_deref(),
         Some("codex")
+    );
+    Ok(())
+}
+
+fn seed_merge_queue_note(fixture: &Fixture) -> Result<()> {
+    fixture.write_note(
+        "concepts/Merge queue.md",
+        "---\ntype: concept\nsummary: Lands finished jobs one at a time.\nwriter: roomia\n\
+         status: written\n---\nLands finished jobs one at a time.\n\n## What it is\n\nThe queue.\n\n\
+         ## Related\n\n- [[index]]\n",
+    );
+    fixture.vault.commit(CODE_WRITER, "Seed the vault")
+}
+
+fn read_json_file(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).expect("json file")).expect("valid json")
+}
+
+#[test]
+fn a_learned_fact_reaches_from_sessions_and_queues_the_note() -> Result<()> {
+    let fixture = Fixture::git();
+    seed_merge_queue_note(&fixture)?;
+    let reply = "Done: Fixed it.\nLearned: Merge queue: retries a conflict once before failing\n\
+                 Left: nothing";
+    fixture
+        .vault
+        .record_job(&ingest_job("t19a", "codex", reply))?;
+
+    let note = fs::read_to_string(fixture.vault.root().join("concepts/Merge queue.md"))?;
+    let region = super::generated::get_region(&note, "From sessions").context("region")?;
+    assert_eq!(
+        region, "- 2026-12-07 [[Job t19a (2026-12-07)]]: retries a conflict once before failing",
+        "{note}"
+    );
+    assert!(
+        note.find("## From sessions").context("heading")?
+            < note.find("## Related").context("related")?,
+        "{note}"
+    );
+    assert!(note.contains("status: written"), "{note}");
+    // Committed, so the audit leaves it alone.
+    let status =
+        output(fixture.vault.vault_git().args(["status", "--porcelain"])).context("git status")?;
+    let status = String::from_utf8(status)?;
+    assert!(!status.contains("Merge queue"), "{status}");
+
+    let queue = read_json_file(&fixture.room.join("vault-queue.json"));
+    assert_eq!(queue[0]["path"], "concepts/Merge queue.md", "{queue}");
+    assert_eq!(queue[0]["priority"], 3, "{queue}");
+    assert!(!fixture.room.join("vault-candidates.json").exists());
+    Ok(())
+}
+
+#[test]
+fn a_wrong_correction_marks_the_note_outdated_and_queues_it() -> Result<()> {
+    let fixture = Fixture::git();
+    seed_merge_queue_note(&fixture)?;
+    let reply = "Done: Checked.\nLearned: [[Merge queue]]: wrong: it lands two jobs at once now\n\
+                 Left: nothing";
+    fixture
+        .vault
+        .record_job(&ingest_job("t19b", "codex", reply))?;
+
+    let note = fs::read_to_string(fixture.vault.root().join("concepts/Merge queue.md"))?;
+    assert!(note.contains("status: outdated"), "{note}");
+    assert!(
+        note.contains("codex (job t19b): marked outdated: it lands two jobs at once now"),
+        "{note}"
+    );
+    assert!(
+        note.contains("[[Job t19b (2026-12-07)]]: wrong: it lands two jobs at once now"),
+        "{note}"
+    );
+    let queue = read_json_file(&fixture.room.join("vault-queue.json"));
+    assert_eq!(queue.as_array().map(Vec::len), Some(1), "{queue}");
+    assert_eq!(queue[0]["path"], "concepts/Merge queue.md");
+    assert_eq!(queue[0]["priority"], 1, "{queue}");
+    Ok(())
+}
+
+#[test]
+fn an_unknown_term_waits_as_a_candidate_until_a_second_session_names_it() -> Result<()> {
+    let fixture = Fixture::git();
+    let stub = fixture.vault.root().join("concepts/Quota window.md");
+    fixture.vault.record_job(&ingest_job(
+        "t19c",
+        "codex",
+        "Done: Read quota.\nLearned: Quota window: resets five hours after the first call\n\
+         Learned: this is a whole sentence, not a term: so it stays\nLeft: nothing",
+    ))?;
+    let candidates = read_json_file(&fixture.room.join("vault-candidates.json"));
+    assert_eq!(
+        candidates["quota window"]["name"], "Quota window",
+        "{candidates}"
+    );
+    assert_eq!(
+        candidates["quota window"]["sessions"],
+        serde_json::json!(["t19c"])
+    );
+    assert_eq!(
+        candidates.as_object().map(|map| map.len()),
+        Some(1),
+        "{candidates}"
+    );
+    assert!(!stub.exists());
+
+    // The same session again is not a second session.
+    fixture.vault.record_job(&ingest_job(
+        "t19c",
+        "codex",
+        "Done: Read quota.\nLearned: Quota window: resets five hours after the first call\nLeft: nothing",
+    ))?;
+    assert!(!stub.exists());
+
+    fixture.vault.record_job(&ingest_job(
+        "t19d",
+        "claude2",
+        "Done: Waited.\nLearned: quota window: the app shows it as a ring\nLeft: nothing",
+    ))?;
+    let note = fs::read_to_string(&stub)?;
+    assert!(note.contains("type: concept"), "{note}");
+    assert!(note.contains("status: stub"), "{note}");
+    assert!(note.contains("writer: roomia"), "{note}");
+    let region = super::generated::get_region(&note, "From sessions").context("region")?;
+    assert!(
+        region.contains("[[Job t19c (2026-12-07)]]: resets five hours"),
+        "{note}"
+    );
+    assert!(
+        region.contains("[[Job t19d (2026-12-07)]]: the app shows it as a ring"),
+        "{note}"
+    );
+    let candidates = read_json_file(&fixture.room.join("vault-candidates.json"));
+    assert!(candidates.get("quota window").is_none(), "{candidates}");
+    let queue = read_json_file(&fixture.room.join("vault-queue.json"));
+    assert_eq!(queue[0]["path"], "concepts/Quota window.md", "{queue}");
+    assert_eq!(queue[0]["priority"], 4, "{queue}");
+
+    // A third session now routes to the stub like any known note.
+    fixture.vault.record_job(&ingest_job(
+        "t19e",
+        "codex",
+        "Done: More.\nLearned: Quota window: is per account\nLeft: nothing",
+    ))?;
+    let note = fs::read_to_string(&stub)?;
+    assert!(
+        note.contains("[[Job t19e (2026-12-07)]]: is per account"),
+        "{note}"
     );
     Ok(())
 }
