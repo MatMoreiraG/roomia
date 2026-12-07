@@ -30,8 +30,11 @@ use crate::{
     room::{CostEntry, atomic_write},
 };
 
+/// The most paths one plan accepts.
 pub const MAX_PATHS: usize = 200;
+/// The most tasks one plan can split into.
 pub const MAX_TASKS: usize = 32;
+/// The longest goal text a plan accepts.
 pub const MAX_GOAL_CHARS: usize = 20_000;
 /// Entries visited per plan when sizing the paths; past it the size is a lower bound.
 const SIZE_BUDGET: usize = 20_000;
@@ -99,6 +102,7 @@ impl Area {
         Self(self.0[..depth.min(self.0.len())].to_vec())
     }
 
+    /// The path as written for people, with "." for the whole workspace.
     pub fn shown(&self) -> String {
         if self.0.is_empty() {
             ".".into()
@@ -238,6 +242,7 @@ pub struct Estimate {
 }
 
 impl Estimate {
+    /// One line for the plan summary: files, bytes, time, tokens and the basis.
     pub fn line(&self) -> String {
         let mut parts = vec![format!(
             "{}{} files, {}",
@@ -370,6 +375,7 @@ pub struct Inputs<'a> {
     pub now: DateTime<Utc>,
 }
 
+/// One task of a saved plan: its paths, order, chosen agent and prompt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub n: usize,
@@ -402,6 +408,7 @@ pub struct TaskRef {
     pub task: usize,
 }
 
+/// A saved split of a goal into ordered tasks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub id: String,
@@ -555,11 +562,13 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Plan {
+    /// The file a plan with this id is saved to, after checking the id.
     pub fn path(room: &Path, id: &str) -> Result<PathBuf> {
         ensure!(valid_id(id), "invalid plan id {id:?}");
         Ok(room.join(DIR).join(format!("{id}.json")))
     }
 
+    /// Writes the plan under the room's plans folder and returns its path.
     pub fn save(&self, room: &Path) -> Result<PathBuf> {
         let path = Self::path(room, &self.id)?;
         fs::create_dir_all(room.join(DIR))?;
@@ -567,6 +576,7 @@ impl Plan {
         Ok(path)
     }
 
+    /// Reads a saved plan by id, with a clear error when it is missing.
     pub fn load(room: &Path, id: &str) -> Result<Self> {
         let path = Self::path(room, id)?;
         let bytes = fs::read(&path).with_context(|| format!("no plan {id} in this room"))?;
@@ -585,6 +595,7 @@ impl Plan {
         Ok(file)
     }
 
+    /// How many stages the plan's tasks are spread over.
     pub fn stages(&self) -> usize {
         self.tasks.iter().map(|task| task.stage).max().unwrap_or(0)
     }
@@ -656,6 +667,7 @@ impl State {
         }
     }
 
+    /// Short text for this state, as shown beside a task.
     pub fn label(&self) -> String {
         match self {
             Self::Proposed => "proposed".into(),
