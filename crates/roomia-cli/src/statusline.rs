@@ -286,7 +286,7 @@ fn render(
     let mut entries = Vec::new();
     for (index, mut room) in rooms.into_iter().enumerate() {
         // Chairs, medians and estimates belong to each room.
-        let history = History::new(&room.jobs, now);
+        let durations = History::new(&room.jobs, now);
         let estimates = Estimates::load(&room.path);
         retain_chair_markers(&mut room.jobs);
         if let Some(since) = room.since {
@@ -300,7 +300,7 @@ fn render(
             let color = match job.status {
                 Status::Queued | Status::Waiting => 243,
                 Status::Running | Status::Handoff | Status::Merging => {
-                    if overdue(job, history.limit_for(job, &estimates), now) {
+                    if overdue(job, durations.limit_for(job, &estimates), now) {
                         214
                     } else {
                         75
