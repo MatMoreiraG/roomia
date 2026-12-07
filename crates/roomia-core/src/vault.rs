@@ -33,7 +33,7 @@ mod outbox;
 pub mod retrieve;
 mod route;
 mod scaffold;
-mod schema;
+pub mod schema;
 mod session;
 pub mod stale;
 mod template;
@@ -61,14 +61,24 @@ use index::{Anchor, Entry, VaultIndex};
 use note::{MAX_KEYS, Note, NoteType, SUMMARY_CHARS, Value};
 use stale::{Project, Renames, Staleness};
 
-/// The folders of a new vault, below its root.
-pub const FOLDERS: [&str; 8] = [
-    "knowledge",
+/// The folders of a new vault, below its root: one per note kind ([`schema::Kind::folder`]),
+/// then templates, the person's own notes, drafts and the trash. The old `knowledge/`,
+/// `open/` and `log/` are made when something is first filed there.
+pub const FOLDERS: [&str; 16] = [
+    "modules",
+    "files",
+    "commands",
+    "settings",
+    "screens",
+    "programs",
+    "agents",
+    "concepts",
     "decisions",
-    "open",
-    "log",
-    "log/jobs",
-    "user",
+    "problems",
+    "sessions",
+    "bulletin",
+    schema::TEMPLATES_FOLDER,
+    schema::USER_FOLDER,
     ".drafts",
     ".trash",
 ];
@@ -106,6 +116,21 @@ pub struct Stamp<'a> {
     pub created: &'a str,
     /// The project commit where the note's anchors are true.
     pub checked: Option<&'a str>,
+}
+
+/// What `roomia note new` asks to file.
+#[derive(Clone, Debug)]
+pub struct NewNote<'a> {
+    pub kind: NoteType,
+    pub summary: &'a str,
+    /// Workspace anchors; `None` leaves them to the job's changes.
+    pub paths: Option<Vec<String>>,
+    /// Rule scope (only `room`, only for rules).
+    pub scope: Option<&'a str>,
+    /// The name of what the note is about, for kinds not named by their summary.
+    pub title: Option<&'a str>,
+    /// Other names the linker should match.
+    pub aliases: Vec<String>,
 }
 
 /// A note `roomia vault notes PATH` lists.
@@ -253,12 +278,18 @@ impl Vault {
             .args(paths))
     }
 
-    /// Files a note by its type under a slug of its summary (`-2`, `-3`... when the name is
-    /// taken) and stamps the code fields. Returns its path inside the vault. Nothing is
-    /// committed: the caller commits once for everything it filed.
+    /// Files a note by its type and stamps the code fields. Old types go under a slug of their
+    /// summary (`-2`, `-3`... when the name is taken); new kinds go under
+    /// [`schema::title_for`] of their `title` field, or of the summary for decisions and
+    /// problems (` (2)`, ` (3)`... when taken). The `title` field itself is dropped: the file
+    /// name carries it. Returns its path inside the vault. Nothing is committed: the caller
+    /// commits once for everything it filed.
     fn file(&self, note: &Note, stamp: &Stamp) -> Result<String> {
         let (kind, summary) = filing_fields(note)?;
+        ensure_titled(note, kind, summary)?;
+        let title = note_title(note, kind, summary);
         let mut front = note.frontmatter.clone().unwrap_or_default();
+        front.remove("title");
         ensure!(!stamp.writer.trim().is_empty(), "the writer is empty");
         if front.text("status").is_none() {
             front.set("status", Value::Text(kind.initial_status().to_owned()));
@@ -292,7 +323,11 @@ impl Vault {
             "invalid vault folder {}",
             folder.display()
         );
-        let name = write::write_numbered(&folder, &slug(summary), filed.render().as_bytes())?;
+        let bytes = filed.render();
+        let name = match title {
+            Some(title) => write_titled(&folder, &title, bytes.as_bytes())?,
+            None => write::write_numbered(&folder, &slug(summary), bytes.as_bytes())?,
+        };
         let path = format!("{}/{name}", kind.folder());
         if let Err(error) = self.take_baseline(&path, &filed) {
             let _ = fs::remove_file(self.root.join(&path));
@@ -580,6 +615,60 @@ fn filing_fields(note: &Note) -> Result<(NoteType, &str)> {
         "a note takes at most {MAX_KEYS} keys"
     );
     Ok((kind, summary))
+}
+
+/// Fails when a note of a new kind has nothing to be named after.
+fn ensure_titled(note: &Note, kind: NoteType, summary: &str) -> Result<()> {
+    ensure!(
+        kind.is_legacy() || note_title(note, kind, summary).is_some_and(|title| !title.is_empty()),
+        "a {} note needs a title naming what it is about (--title)",
+        kind.name()
+    );
+    Ok(())
+}
+
+/// The file stem of a note of a new kind: its `title` field (the term, command or name), or for
+/// decisions and problems the summary, as [`schema::title_for`] writes it. `None` for old types,
+/// which are filed under a slug.
+fn note_title(note: &Note, kind: NoteType, summary: &str) -> Option<String> {
+    if kind.is_legacy() {
+        return None;
+    }
+    let kind = kind.kind();
+    let name = note
+        .field("title")
+        .or_else(|| kind.titled_by_summary().then_some(summary))?;
+    let source = if kind == schema::Kind::Command {
+        schema::Source::Command(name)
+    } else {
+        schema::Source::Name(name)
+    };
+    Some(schema::title_for(kind, &source))
+}
+
+/// Writes a new note named `title`, or `title (2)`, `title (3)`... when the name is taken.
+/// Returns the file name.
+fn write_titled(folder: &Path, title: &str, bytes: &[u8]) -> Result<String> {
+    for number in 1_u32.. {
+        let name = if number == 1 {
+            format!("{title}.md")
+        } else {
+            format!("{title} ({number}).md")
+        };
+        let path = folder.join(&name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(bytes) {
+                    let _ = fs::remove_file(path);
+                    return Err(error.into());
+                }
+                return Ok(name);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!("file number exhausted")
 }
 
 /// A file name for a summary: its first [`SLUG_WORDS`] words, lowercase, joined by `-`.

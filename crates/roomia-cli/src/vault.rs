@@ -12,7 +12,8 @@ use roomia_core::{
     leaders,
     room::Room,
     vault::{
-        NoteActor, NoteChange, Vault, install_block, lint::LintReport, metrics, note::NoteType,
+        NewNote, NoteActor, NoteChange, Vault, install_block, lint::LintReport, metrics,
+        note::NoteType,
     },
 };
 
@@ -41,6 +42,7 @@ pub fn init(room: &Room, instructions: bool) -> Result<String> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn new_note(
     room: &Room,
     cwd: &Path,
@@ -48,6 +50,8 @@ pub fn new_note(
     summary: &str,
     paths: Vec<String>,
     scope: Option<&str>,
+    title: Option<&str>,
+    aliases: Vec<String>,
 ) -> Result<Option<PathBuf>> {
     let workspace = room.workspace();
     let vault = Vault::at(room.path(), &workspace);
@@ -86,7 +90,17 @@ pub fn new_note(
             NoteActor::User => NoteActor::Leader("leader"),
             actor => actor,
         };
-        vault.new_note(actor, kind, summary, paths, scope)
+        vault.new_note_with(
+            actor,
+            &NewNote {
+                kind,
+                summary,
+                paths,
+                scope,
+                title,
+                aliases,
+            },
+        )
     })
 }
 

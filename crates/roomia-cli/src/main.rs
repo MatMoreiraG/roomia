@@ -558,7 +558,8 @@ enum VaultAction {
 enum NoteAction {
     /// Write a note to the vault, or fill the current job's draft.
     New {
-        /// One of how, trap, decision, rule or issue.
+        /// One of decision, problem, concept, command, setting, screen or program; the old
+        /// how, trap, rule, issue and tool are still accepted.
         #[arg(value_name = "TYPE")]
         kind: String,
         /// One-line summary of the note.
@@ -569,6 +570,14 @@ enum NoteAction {
         /// Rule scope (for example `room`).
         #[arg(long)]
         scope: Option<String>,
+        /// The name of what the note is about (the term, command as typed, `table (file)`,
+        /// screen label or program); required for every type but decision and problem, which
+        /// are named after their summary.
+        #[arg(long, value_name = "NAME")]
+        title: Option<String>,
+        /// Another name the linker should match; repeat for more.
+        #[arg(long = "alias", value_name = "NAME")]
+        aliases: Vec<String>,
     },
     /// Add a stamped comment to a note.
     Comment {
@@ -1784,10 +1793,19 @@ fn run(
                     summary,
                     paths,
                     scope,
+                    title,
+                    aliases,
                 } => {
-                    if let Some(path) =
-                        vault::new_note(&room, &cwd, &kind, &summary, paths, scope.as_deref())?
-                    {
+                    if let Some(path) = vault::new_note(
+                        &room,
+                        &cwd,
+                        &kind,
+                        &summary,
+                        paths,
+                        scope.as_deref(),
+                        title.as_deref(),
+                        aliases,
+                    )? {
                         println!("{}", path.display());
                     }
                 }
