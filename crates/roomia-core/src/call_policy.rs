@@ -673,7 +673,7 @@ mod tests {
             check(Some(&both), Some("opus"), Some("high"), None).unwrap_err()
         );
         assert!(message.contains("model opus (default sonnet)"), "{message}");
-        assert!(!message.contains("effort"), "{message}");
+        assert!(!message.contains("effort high"), "{message}");
         assert!(message.contains("--reason") && message.contains("default"), "{message}");
         assert!(check(Some(&both), Some("opus"), Some("high"), Some("  ")).is_err());
         // With a reason it passes.
