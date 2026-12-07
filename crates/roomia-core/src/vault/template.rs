@@ -164,7 +164,11 @@ mod tests {
             assert!(text.contains(&format!("type: {}\n", kind.name())));
             for name in kind.required_properties() {
                 if name != "writer" {
-                    assert!(text.contains(&format!("\n{name}:")), "{}: {name}", kind.name());
+                    assert!(
+                        text.contains(&format!("\n{name}:")),
+                        "{}: {name}",
+                        kind.name()
+                    );
                 }
             }
         }

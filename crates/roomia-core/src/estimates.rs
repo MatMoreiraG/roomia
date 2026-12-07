@@ -163,10 +163,11 @@ impl Estimates {
 
     /// Records `ratio` (actual / `limit.base_s`) in the series `limit` drew its factor from.
     pub fn record_for(&mut self, agent: &str, role: Option<&str>, limit: &Limit, ratio: f64) {
-        self.0
-            .entry(key(agent, role))
-            .or_default()
-            .push_to(limit.explicit, limit.scale.is_some(), ratio);
+        self.0.entry(key(agent, role)).or_default().push_to(
+            limit.explicit,
+            limit.scale.is_some(),
+            ratio,
+        );
     }
 
     /// Every agent/role key with its series, in sorted order.
@@ -544,13 +545,27 @@ mod tests {
         let values: Vec<_> = (0..12)
             .map(|i| {
                 let seconds = if i < 2 { 1800 } else { 120 + 30 * (i - 2) };
-                job(&format!("c{i}"), "codex", "high", Some(10.0), seconds, 1000 - i * 10)
+                job(
+                    &format!("c{i}"),
+                    "codex",
+                    "high",
+                    Some(10.0),
+                    seconds,
+                    1000 - i * 10,
+                )
             })
             .collect();
         let history = History::new(&summaries(&values), at(0));
         assert!((history.leader_factor("codex").unwrap() - 0.425).abs() < 1e-9);
         let found = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), Some(10.0), None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                Some(10.0),
+                None,
+            )
             .unwrap();
         assert!(found.explicit);
         assert_eq!(found.scale, Some(history.leader_factor("codex").unwrap()));
@@ -565,7 +580,14 @@ mod tests {
         table.record("codex", Some("operator"), true, 3.0);
         let series = table.series("codex", Some("operator"));
         let again = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), Some(10.0), series)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                Some(10.0),
+                series,
+            )
             .unwrap();
         assert_eq!(again.factor, 2.0);
         assert_eq!(again.margin_s, (found.base_s * 2.0).ceil());
@@ -589,7 +611,14 @@ mod tests {
         let agent = (0.5 * 200f64.ln() + 0.5 * 400f64.ln()).exp();
         let expected = (0.4 * 150f64.ln() + 0.6 * agent.ln()).exp();
         let found = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), None, None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                None,
+                None,
+            )
             .unwrap();
         assert!(!found.explicit && found.scale.is_none());
         assert!((found.base_s - expected).abs() < 1e-6, "{}", found.base_s);
@@ -612,15 +641,33 @@ mod tests {
         assert_eq!(history.blend("codex", Some("m"), Some("high")), None);
         // The bare estimate.
         let explicit = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), Some(10.0), None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                Some(10.0),
+                None,
+            )
             .unwrap();
         assert_eq!((explicit.base_s, explicit.scale), (600.0, None));
         // The agent's median in the role, else nothing (80% of the timeout downstream).
         let median = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), None, None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(median.base_s, 200.0);
-        assert!(history.limit("codex", Some("viewer"), None, None, None, None).is_none());
+        assert!(
+            history
+                .limit("codex", Some("viewer"), None, None, None, None)
+                .is_none()
+        );
     }
 
     #[test]

@@ -4479,8 +4479,8 @@ mod tests {
     }
 
     #[test]
-    fn done_after_orange_is_an_estimating_mistake_and_estimates_raise_the_next_margin()
-    -> Result<()> {
+    fn done_after_orange_is_an_estimating_mistake_and_estimates_raise_the_next_margin() -> Result<()>
+    {
         let temp = tempfile::tempdir()?;
         let room = Room::init(temp.path())?;
         let jobs = Jobs::new(&room);
