@@ -116,6 +116,8 @@ pub fn dir() -> Result<PathBuf> {
         .join("profiles"))
 }
 
+/// Where a profile's text came from: the built-in standard profile or a file in the profiles
+/// folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Builtin,
@@ -306,11 +308,14 @@ fn names_account(agent: &str, table: Option<&toml::Table>) -> bool {
 }
 
 impl Profile {
+    /// Reads and checks the profile named `name`, from the built-in standard text or the user's
+    /// profile folder.
     pub fn load(name: &str) -> Result<Self> {
         let (source, text) = read(name)?;
         Self::parse(name, source, &text)
     }
 
+    /// Checks profile text already at hand, with errors prefixed by the profile name.
     pub fn parse(name: &str, source: Source, text: &str) -> Result<Self> {
         Self::parse_text(name, source, text).with_context(|| format!("profile {name}"))
     }

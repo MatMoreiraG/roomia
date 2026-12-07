@@ -91,6 +91,7 @@ pub struct Found {
     pub liveness: Liveness,
 }
 
+/// The folder under the state directory where leader records are kept.
 pub fn directory() -> Result<PathBuf> {
     Ok(state::base_path()?.join("leaders"))
 }
@@ -360,6 +361,7 @@ pub enum Ended {
     },
 }
 
+/// A process still carrying a leader's run id after the leader exited.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeftoverProcess {
     pub pid: u32,
@@ -770,6 +772,7 @@ pub struct SessionSupport {
 }
 
 impl SessionSupport {
+    /// The support facts for a program `roomia lead` cannot start.
     pub const NONE: Self = Self {
         sets_session_id: false,
         resume_by_id: false,
@@ -1016,9 +1019,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
         let mut clipboards = [None, Some("--primary")].map(|selection| {
-            let helper_dir = dir
-                .path()
-                .join(if selection.is_some() { "primary" } else { "regular" });
+            let helper_dir = dir.path().join(if selection.is_some() {
+                "primary"
+            } else {
+                "regular"
+            });
             fs::create_dir(&helper_dir).unwrap();
             let helper = helper_dir.join("wl-copy");
             let staged_helper = helper_dir.join("wl-copy.new");

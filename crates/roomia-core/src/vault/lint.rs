@@ -15,7 +15,9 @@ use anyhow::Result;
 
 use super::{
     Vault,
-    note::{Note, frontmatter_range},
+    coverage::{Finding, native_kind, scan_secrets},
+    note::{Note, SUMMARY_CHARS, frontmatter_range},
+    schema::{Kind, Ownership},
 };
 
 /// What [`Vault::lint`] found. Lists are sorted; paths are relative to the vault root.
@@ -38,12 +40,33 @@ pub struct LintReport {
     pub components: usize,
     /// Every component but the largest, each a sorted list of note paths.
     pub smaller_components: Vec<Vec<String>>,
+    /// `(note, property)`: a property the note's kind requires and the note lacks. Only notes
+    /// whose `type` is one of the new kinds are checked (not the legacy names); sessions, days
+    /// and maps are written by code and skipped.
+    pub missing_properties: Vec<(String, String)>,
+    /// `(note, section)`: a hand-written section the kind requires and the note lacks.
+    pub missing_sections: Vec<(String, String)>,
+    /// `(note, status)`: a `status` the kind does not allow.
+    pub bad_status: Vec<(String, String)>,
+    /// Notes whose `summary` is over [`SUMMARY_CHARS`] characters.
+    pub long_summary: Vec<String>,
+    /// `(note, property)`: a `[[wikilink]]` in a property that is not quoted. YAML reads an
+    /// unquoted `[[x]]` as a nested list, so Obsidian and the parser lose the link.
+    pub unquoted_links: Vec<(String, String)>,
+    /// Likely secrets: the note and the finding (kind and line only, never the secret).
+    pub secrets: Vec<(String, Finding)>,
 }
 
 impl LintReport {
-    /// Whether `--strict` fails: any of checks 1-5 non-empty or not exactly one component.
+    /// Whether `--strict` fails: any check non-empty or not exactly one component.
     pub fn failed(&self) -> bool {
-        !self.broken_links.is_empty()
+        !self.missing_properties.is_empty()
+            || !self.missing_sections.is_empty()
+            || !self.bad_status.is_empty()
+            || !self.long_summary.is_empty()
+            || !self.unquoted_links.is_empty()
+            || !self.secrets.is_empty()
+            || !self.broken_links.is_empty()
             || !self.orphans.is_empty()
             || !self.uncited.is_empty()
             || !self.duplicates.is_empty()
@@ -66,9 +89,10 @@ impl Vault {
     pub fn lint(&self) -> Result<LintReport> {
         let _lock = self.exists().then(|| self.lock()).transpose()?;
         let mut files = Vec::new();
-        list_markdown(&self.root, &mut files);
+        list_markdown(&self.root, &self.root, &mut files);
         files.sort();
 
+        let mut extra = LintReport::default();
         let mut notes: BTreeMap<String, Scanned> = BTreeMap::new();
         for file in files {
             let Ok(text) = fs::read_to_string(&file) else {
@@ -86,6 +110,13 @@ impl Vault {
                 Some((_, start)) => &text[start..],
                 None => text.as_str(),
             };
+            let checks = check_note(&rel, &text, body);
+            extra.missing_properties.extend(checks.missing_properties);
+            extra.missing_sections.extend(checks.missing_sections);
+            extra.bad_status.extend(checks.bad_status);
+            extra.long_summary.extend(checks.long_summary);
+            extra.unquoted_links.extend(checks.unquoted_links);
+            extra.secrets.extend(checks.secrets);
             notes.insert(
                 rel,
                 Scanned {
@@ -159,12 +190,9 @@ impl Vault {
             {
                 idents.insert(stem);
             }
-            for field in [
-                scanned.note.field("title"),
-                scanned.note.field("summary"),
-            ]
-            .into_iter()
-            .flatten()
+            for field in [scanned.note.field("title"), scanned.note.field("summary")]
+                .into_iter()
+                .flatten()
             {
                 let name = field.trim().to_lowercase();
                 if !name.is_empty() {
@@ -230,9 +258,15 @@ impl Vault {
             components.push(component);
         }
         components.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a[0].cmp(&b[0])));
-        let mut smaller_components: Vec<Vec<String>> =
-            components.iter().skip(1).cloned().collect();
+        let mut smaller_components: Vec<Vec<String>> = components.iter().skip(1).cloned().collect();
         smaller_components.sort_by(|a, b| a[0].cmp(&b[0]));
+
+        extra.missing_properties.sort();
+        extra.missing_sections.sort();
+        extra.bad_status.sort();
+        extra.long_summary.sort();
+        extra.unquoted_links.sort();
+        extra.secrets.sort();
 
         Ok(LintReport {
             notes: notes.len(),
@@ -243,7 +277,220 @@ impl Vault {
             missing_summary,
             components: components.len(),
             smaller_components,
+            ..extra
         })
+    }
+}
+
+/// The per-note checks added for the new kinds; results are not sorted yet.
+fn check_note(rel: &str, text: &str, body: &str) -> LintReport {
+    let mut out = LintReport::default();
+    let note = Note::parse(text);
+    let own = |name: &str| (rel.to_owned(), name.to_owned());
+
+    if let Some((block, _)) = frontmatter_range(text) {
+        for key in unquoted_link_keys(&text[block]) {
+            out.unquoted_links.push(own(&key));
+        }
+    }
+    for finding in scan_secrets(text) {
+        out.secrets.push((rel.to_owned(), finding));
+    }
+    if note
+        .summary()
+        .is_some_and(|summary| summary.chars().count() > SUMMARY_CHARS)
+    {
+        out.long_summary.push(rel.to_owned());
+    }
+
+    let Some(kind) = native_kind(&note) else {
+        return out;
+    };
+    if matches!(kind, Kind::Session | Kind::Day | Kind::Map) {
+        return out;
+    }
+    let front = note.frontmatter.as_ref();
+    // Properties that may legitimately be empty: no aliases yet, no author kept yet, not yet
+    // verified.
+    let may_be_empty = ["aliases", "authors", "verified_by"];
+    for name in kind.required_properties() {
+        let present = front.and_then(|f| f.get(name)).is_some();
+        let filled = may_be_empty.contains(&name) || !note.list(name).is_empty();
+        if !present || !filled {
+            out.missing_properties.push(own(name));
+        }
+    }
+    if let Some(status) = note.status()
+        && !kind.statuses().is_empty()
+        && !kind.statuses().contains(&status)
+    {
+        out.bad_status.push(own(status));
+    }
+    if kind.ownership() != Ownership::Code {
+        let headings = headings(body);
+        for section in kind.sections().iter().filter(|s| !s.generated) {
+            if !headings.contains(&section.name.to_lowercase()) {
+                out.missing_sections.push(own(section.name));
+            }
+        }
+    }
+    out
+}
+
+/// The lower-cased heading texts of `body`, outside fenced code, without emphasis marks.
+fn headings(body: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut fenced = false;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+        } else if !fenced && trimmed.starts_with('#') {
+            let text = trimmed.trim_start_matches('#').trim();
+            let text = text.trim_matches(['*', '_', ' ']);
+            out.insert(text.to_lowercase());
+        }
+    }
+    out
+}
+
+/// The property keys whose values hold a `[[` outside quotes. List items (`- [[x]]`) count for
+/// the key above them.
+fn unquoted_link_keys(block: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut current = String::new();
+    for line in block.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let value = if let Some(item) = trimmed.strip_prefix("- ") {
+            item
+        } else if let Some((key, value)) = trimmed.split_once(':')
+            && !line.starts_with(char::is_whitespace)
+        {
+            current = key.trim().to_owned();
+            value
+        } else {
+            continue;
+        };
+        if has_bare_link(value) && !keys.contains(&current) {
+            keys.push(current.clone());
+        }
+    }
+    keys
+}
+
+/// Whether `value` holds `[[` outside single or double quotes.
+fn has_bare_link(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut quote = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match (quote, b) {
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            (None, b'#') if i == 0 || bytes[i - 1] == b' ' => return false,
+            (None, b'[') if bytes.get(i + 1) == Some(&b'[') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::coverage::SecretKind;
+
+    fn vault_with(notes: &[(&str, &str)]) -> (tempfile::TempDir, Vault) {
+        let dir = tempfile::tempdir().expect("temporary folder");
+        let workspace = dir.path().canonicalize().expect("canonical folder");
+        let room = workspace.join(".roomia");
+        fs::create_dir_all(&room).expect("room folder");
+        let vault = Vault::init(&room, &workspace).expect("vault init");
+        for (rel, text) in notes {
+            let path = vault.root.join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("folders");
+            fs::write(path, text).expect("write note");
+        }
+        (dir, vault)
+    }
+
+    const FILE_NOTE: &str = "---\ntype: file\nsummary: Lint checks\naliases: []\nwriter: roomia\n\
+        authors: []\ncreated: 2026-12-07\nchecked: abc123\nstatus: written\nverified_by: []\n\
+        path: src/lint.rs\nmodule: \"[[Vault]]\"\nlines: 10\nlang: rust\n---\nLint checks\n\n\
+        ## Where it lives\nHere.\n\n## What it does\nChecks.\n\n## How it works\nSlowly.\n\n\
+        ## How to change it safely\nCarefully.\n\n## Cautions\nNone.\n\n## Related\n[[Vault]]\n";
+
+    #[test]
+    fn complete_new_kind_note_passes_the_new_checks() {
+        let (_dir, vault) = vault_with(&[("files/Lint.md", FILE_NOTE)]);
+        let report = vault.lint().expect("lint");
+        assert!(report.missing_properties.is_empty(), "{:?}", report.missing_properties);
+        assert!(report.missing_sections.is_empty(), "{:?}", report.missing_sections);
+        assert!(report.bad_status.is_empty());
+        assert!(report.unquoted_links.is_empty());
+        assert!(report.secrets.is_empty());
+    }
+
+    #[test]
+    fn reports_missing_property_section_and_bad_status() {
+        let text = FILE_NOTE
+            .replace("lines: 10\n", "")
+            .replace("## Cautions\nNone.\n\n", "")
+            .replace("status: written", "status: finished");
+        let (_dir, vault) = vault_with(&[("files/Lint.md", &text)]);
+        let report = vault.lint().expect("lint");
+        assert_eq!(report.missing_properties, [("files/Lint.md".into(), "lines".into())]);
+        assert_eq!(report.missing_sections, [("files/Lint.md".into(), "Cautions".into())]);
+        assert_eq!(report.bad_status, [("files/Lint.md".into(), "finished".into())]);
+        assert!(report.failed());
+    }
+
+    #[test]
+    fn unquoted_wikilink_in_a_property_is_reported() {
+        let text = FILE_NOTE
+            .replace("module: \"[[Vault]]\"", "module: [[Vault]]")
+            .replace("authors: []", "authors:\n  - [[Someone]]\n  - \"[[Quoted]]\"");
+        let (_dir, vault) = vault_with(&[("files/Lint.md", &text)]);
+        let report = vault.lint().expect("lint");
+        assert_eq!(
+            report.unquoted_links,
+            [
+                ("files/Lint.md".into(), "authors".into()),
+                ("files/Lint.md".into(), "module".into())
+            ]
+        );
+        assert!(has_bare_link("[[a]]"));
+        assert!(!has_bare_link("\"[[a]]\""));
+        assert!(!has_bare_link("'[[a]]'"));
+        assert!(!has_bare_link("plain # [[comment]]"));
+    }
+
+    #[test]
+    fn long_summary_and_secret_are_reported_with_line_only() {
+        let summary = "s".repeat(121);
+        let text = FILE_NOTE
+            .replace("summary: Lint checks", &format!("summary: {summary}"))
+            .replace("Slowly.", "The key is sk-abcdefghijklmnopqrstuvwxyz0123.");
+        let (_dir, vault) = vault_with(&[("files/Lint.md", &text)]);
+        let report = vault.lint().expect("lint");
+        assert_eq!(report.long_summary, ["files/Lint.md"]);
+        assert_eq!(report.secrets.len(), 1);
+        assert_eq!(report.secrets[0].1.kind, SecretKind::ApiKey);
+        assert!(!format!("{report:?}").contains("abcdefghijkl"));
+    }
+
+    #[test]
+    fn legacy_types_are_not_held_to_the_new_schema() {
+        let (_dir, vault) = vault_with(&[(
+            "knowledge/a.md",
+            "---\ntype: how\nsummary: Old\nstatus: active\nwriter: codex\n---\nOld note.\n",
+        )]);
+        let report = vault.lint().expect("lint");
+        assert!(report.missing_properties.is_empty());
+        assert!(report.missing_sections.is_empty());
+        assert!(report.bad_status.is_empty());
     }
 }
 
@@ -324,8 +571,9 @@ fn scan_line(line: &str, targets: &mut Vec<String>, code: &mut Option<usize>) {
     }
 }
 
-/// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`).
-fn list_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`) and the
+/// top-level templates folder, whose files are templates, not notes.
+pub(super) fn list_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -335,10 +583,18 @@ fn list_markdown(dir: &Path, out: &mut Vec<PathBuf>) {
         };
         let path = entry.path();
         if kind.is_dir() {
-            if !entry.file_name().to_string_lossy().starts_with('.') {
-                list_markdown(&path, out);
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let templates = dir == root && name == super::schema::TEMPLATES_FOLDER;
+            if !name.starts_with('.') && !templates {
+                list_markdown(root, &path, out);
             }
         } else if kind.is_file()
+            && !(dir == root
+                && matches!(
+                    path.file_name().and_then(OsStr::to_str),
+                    Some("Guide.md" | "Start.md")
+                ))
             && path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))

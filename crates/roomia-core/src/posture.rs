@@ -23,6 +23,7 @@ use crate::{
     settings::{self, SettingsFile},
 };
 
+/// How much the leader should do itself, from its own quota.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -39,6 +40,7 @@ pub enum Mode {
 impl Mode {
     const ALL: [Self; 4] = [Self::Conserve, Self::Balanced, Self::Spend, Self::Unknown];
 
+    /// The mode's name as written in `[posture] mode` and shown in the briefing.
     pub fn name(self) -> &'static str {
         match self {
             Self::Conserve => "conserve",
@@ -108,6 +110,7 @@ impl Account {
     }
 }
 
+/// Everything posture reads: the accounts the room can call, the leader and its recent readings.
 #[derive(Clone, Debug, Default)]
 pub struct Setup {
     pub accounts: Vec<Account>,
@@ -125,6 +128,7 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// The account marked as the leader, if one of the setup's accounts is.
     pub fn leader(&self) -> Option<&Account> {
         self.accounts.iter().find(|account| account.leader)
     }
@@ -244,6 +248,7 @@ impl Rules {
         rules
     }
 
+    /// Applies a `[posture]` table from TOML text over the settings already loaded.
     pub fn apply(&mut self, text: &str) {
         let Ok(mut root) = toml::from_str::<toml::Table>(text) else {
             return;
@@ -299,6 +304,7 @@ impl Rules {
         }
     }
 
+    /// The advice text for `mode`, the user's own text when one is set, else the default.
     pub fn advice(&self, mode: Mode) -> &str {
         self.custom_advice(mode).unwrap_or(mode.advice())
     }
@@ -309,6 +315,7 @@ impl Rules {
     }
 }
 
+/// The leader's mode, why it holds, what to use first and what to avoid.
 #[derive(Clone, Debug, Serialize)]
 pub struct Posture {
     pub mode: Mode,
@@ -592,6 +599,7 @@ pub fn reminder(
     Some(format!("{lead} ({}): {advice}{end}", posture.reason))
 }
 
+/// A reset time in local time, shown as a clock time, a weekday or a date by how far off it is.
 pub fn reset_time(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let local = reset.with_timezone(&Local);
     if reset - now < TimeDelta::hours(20) {

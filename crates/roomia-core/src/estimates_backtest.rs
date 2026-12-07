@@ -56,9 +56,15 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
         .and_then(Value::as_str)
         .unwrap_or("");
     let quota = |error: &str| {
-        ["usage limit", "quota", "limit reached", "hit your", "rate limit"]
-            .iter()
-            .any(|needle| error.contains(needle))
+        [
+            "usage limit",
+            "quota",
+            "limit reached",
+            "hit your",
+            "rate limit",
+        ]
+        .iter()
+        .any(|needle| error.contains(needle))
     };
     match text("status").unwrap_or("") {
         "done" => {}
@@ -121,7 +127,11 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
 pub fn load(room: &Path) -> (Vec<Sample>, BTreeMap<&'static str, usize>) {
     let mut samples = Vec::new();
     let mut dropped = BTreeMap::new();
-    for entry in fs::read_dir(room.join("jobs")).into_iter().flatten().flatten() {
+    for entry in fs::read_dir(room.join("jobs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let path = entry.path();
         if path.extension().is_none_or(|ext| ext != "json") {
             continue;
@@ -143,6 +153,7 @@ fn sort(samples: &mut [Sample]) {
     samples.sort_by(|a, b| a.dispatched.cmp(&b.dispatched).then(a.id.cmp(&b.id)));
 }
 
+/// A way to predict a job's duration, for the report's comparison.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Algo {
     /// Median of the agent's last 10 jobs in the same role (`statusline::medians`).
@@ -169,6 +180,7 @@ pub enum Algo {
     Chosen,
 }
 
+/// Every algorithm the report ranks, in the order they are first shown.
 pub const ALGOS: [Algo; 13] = [
     Algo::Current,
     Algo::Global,
@@ -194,6 +206,7 @@ fn uses_estimate(algo: Algo) -> bool {
 }
 
 impl Algo {
+    /// The algorithm's short name for the report's table.
     pub fn name(self) -> String {
         match self {
             Self::Current => "current (agent+role, last 10)".into(),
@@ -306,9 +319,7 @@ impl Algo {
                 Some(weighted_median(weighted))
             }
             Self::LeaderEstimate => job.estimate_s,
-            Self::RoomiaBase => job
-                .estimate_s
-                .or_else(|| Self::Current.predict(job, prior)),
+            Self::RoomiaBase => job.estimate_s.or_else(|| Self::Current.predict(job, prior)),
         }
     }
 }
@@ -397,6 +408,7 @@ pub fn predictions(samples: &[Sample]) -> Vec<BTreeMap<Algo, f64>> {
         .collect()
 }
 
+/// Error summary for one algorithm: sample count, bias, spread and how often it was close.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stats {
     pub n: usize,
@@ -407,6 +419,7 @@ pub struct Stats {
     pub within_2x: f64,
 }
 
+/// Summarises logged prediction errors, or `None` when there are none.
 pub fn stats(errors: &[f64]) -> Option<Stats> {
     let n = errors.len();
     if n == 0 {
@@ -454,9 +467,18 @@ pub fn rank(mut rows: Vec<(Algo, Stats)>) -> Vec<(Algo, Stats)> {
     out
 }
 
-fn errors(samples: &[Sample], preds: &[BTreeMap<Algo, f64>], algo: Algo, rows: &[usize]) -> Vec<f64> {
+fn errors(
+    samples: &[Sample],
+    preds: &[BTreeMap<Algo, f64>],
+    algo: Algo,
+    rows: &[usize],
+) -> Vec<f64> {
     rows.iter()
-        .filter_map(|&i| preds[i].get(&algo).map(|p| (samples[i].duration_s / p).ln()))
+        .filter_map(|&i| {
+            preds[i]
+                .get(&algo)
+                .map(|p| (samples[i].duration_s / p).ln())
+        })
         .collect()
 }
 
@@ -566,7 +588,10 @@ pub fn report(samples: &[Sample], dropped: &BTreeMap<&'static str, usize>) -> St
     out.push_str(&text);
     for (label, top) in [
         ("common subset", &ranking),
-        ("common subset without the leader's estimate", &history_ranking),
+        (
+            "common subset without the leader's estimate",
+            &history_ranking,
+        ),
     ] {
         let top: Vec<Algo> = top.iter().copied().take(3).collect();
         out.push_str(&format!(
@@ -603,6 +628,7 @@ pub fn report(samples: &[Sample], dropped: &BTreeMap<&'static str, usize>) -> St
     out
 }
 
+/// Loads the room's finished jobs and returns the whole backtest report.
 pub fn run(room: &Path) -> String {
     let (samples, dropped) = load(room);
     report(&samples, &dropped)
@@ -649,20 +675,35 @@ mod tests {
         assert_eq!(classify(&blocked).unwrap_err(), "blocked: gate SIGKILLed");
         let mut delivered = record("x", "a", 0, 10, "blocked");
         delivered["partial_work"] = json!(true);
-        assert_eq!(classify(&delivered).unwrap_err(), "blocked though work was delivered");
+        assert_eq!(
+            classify(&delivered).unwrap_err(),
+            "blocked though work was delivered"
+        );
         let mut cancelled = record("x", "a", 0, 10, "failed");
         cancelled["error"] = json!("cancelled");
         assert_eq!(classify(&cancelled).unwrap_err(), "cancelled");
         let mut quota = record("x", "a", 0, 10, "failed");
         quota["error"] = json!("Codex: You've hit your usage limit");
         assert_eq!(classify(&quota).unwrap_err(), "quota-limited");
-        assert_eq!(classify(&record("x", "a", 0, 10, "limit_hit")).unwrap_err(), "quota-limited");
-        assert_eq!(classify(&record("x", "a", 0, 10, "timeout")).unwrap_err(), "timed out");
-        assert_eq!(classify(&record("x", "a", 0, 10, "failed")).unwrap_err(), "failed");
+        assert_eq!(
+            classify(&record("x", "a", 0, 10, "limit_hit")).unwrap_err(),
+            "quota-limited"
+        );
+        assert_eq!(
+            classify(&record("x", "a", 0, 10, "timeout")).unwrap_err(),
+            "timed out"
+        );
+        assert_eq!(
+            classify(&record("x", "a", 0, 10, "failed")).unwrap_err(),
+            "failed"
+        );
         let mut open = record("x", "a", 0, 10, "done");
         open["finished"] = Value::Null;
         assert_eq!(classify(&open).unwrap_err(), "no finish time");
-        assert_eq!(classify(&record("x", "a", 0, 0, "done")).unwrap_err(), "no real duration");
+        assert_eq!(
+            classify(&record("x", "a", 0, 0, "done")).unwrap_err(),
+            "no real duration"
+        );
         let done = classify(&record("x", "a", 0, 90, "done")).unwrap();
         assert_eq!((done.duration_s, done.estimate_s), (90.0, Some(120.0)));
     }
@@ -694,7 +735,10 @@ mod tests {
         fs::write(jobs.join("broken.json"), "{").unwrap();
         fs::write(jobs.join("d1.log"), "not a record").unwrap();
         let (samples, dropped) = load(room.path());
-        assert_eq!(samples.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["d1", "d2"]);
+        assert_eq!(
+            samples.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["d1", "d2"]
+        );
         assert_eq!(dropped.get("blocked"), Some(&1));
         assert_eq!(dropped.get("unreadable record"), Some(&1));
         assert!(run(room.path()).contains("1  blocked"));
@@ -748,10 +792,7 @@ mod tests {
         let mut bare = samples.clone();
         bare[4].estimate_s = None;
         let preds = predictions(&bare);
-        assert_eq!(
-            preds[4][&Algo::Chosen],
-            preds[4][&Algo::Hierarchical(3)]
-        );
+        assert_eq!(preds[4][&Algo::Chosen], preds[4][&Algo::Hierarchical(3)]);
     }
 
     #[test]
@@ -782,7 +823,8 @@ mod tests {
             let mut sample = classify(&value).unwrap();
             // duration = 2 * chars
             sample.duration_s = 2.0 * chars as f64;
-            sample.finished = sample.dispatched + chrono::Duration::seconds(sample.duration_s as i64);
+            sample.finished =
+                sample.dispatched + chrono::Duration::seconds(sample.duration_s as i64);
             samples.push(sample);
         }
         let pred = predictions(&samples)[3][&Algo::Regression];

@@ -40,6 +40,7 @@ pub use index::{RoomEntry, RoomsIndex, RunningLeader};
 pub use plans::saved_plans;
 pub use watch::{WatchSet, index_watch_paths, watch_paths};
 
+/// Whether a view only reads disk state or also reconciles it and runs live probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Mode {
     /// Use disk state without writing, starting child processes or opening sockets.
@@ -48,6 +49,7 @@ pub enum Mode {
     Refresh,
 }
 
+/// How a view is built: its mode, reference time and log bytes read per running job.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Options {
     pub mode: Mode,
@@ -57,6 +59,7 @@ pub struct Options {
     pub progress_bytes: usize,
 }
 
+/// A snapshot of one room, from its paths and chairs to jobs, quotas and live runtime.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RoomView {
     pub room: PathBuf,
@@ -88,6 +91,7 @@ pub struct RoomView {
     pub worker: Option<WorkerView>,
 }
 
+/// An account or instance a read-only view could not resolve, with the reason.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AccountIssue {
     /// The account or instance, as the user named it.
@@ -95,12 +99,14 @@ pub struct AccountIssue {
     pub error: String,
 }
 
+/// How many chairs the room has and how many are busy.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Chairs {
     pub total: usize,
     pub busy: usize,
 }
 
+/// One job as readers see it, with its chair, agent, status, times and progress.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct JobView {
     pub id: String,
@@ -159,6 +165,7 @@ pub struct UsageChange {
 }
 
 impl JobView {
+    /// The job's elapsed seconds at `now`, as the status line counts them.
     pub fn elapsed(&self, now: DateTime<Utc>) -> i64 {
         crate::jobs::elapsed(
             self.status,
@@ -170,6 +177,7 @@ impl JobView {
     }
 }
 
+/// The room's profile name and label, and the settings that differ or changed by the leader.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ProfileView {
     pub name: String,
@@ -180,6 +188,7 @@ pub struct ProfileView {
     pub changed_by_leader: Vec<String>,
 }
 
+/// One account's quota and the agents that share it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct AccountQuota {
     pub account: String,
@@ -194,6 +203,7 @@ pub struct AccountQuota {
 }
 
 impl AccountQuota {
+    /// Builds the view from an account quota group, showing each id under its user-visible name.
     pub fn with_names(group: instances::AccountQuota, names: &Names) -> Self {
         Self {
             account: names.show(&group.quota.agent).to_owned(),
@@ -209,6 +219,7 @@ impl AccountQuota {
     }
 }
 
+/// The room's configured leader: its account, adapter and where the choice came from.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LeaderView {
     pub account: String,
@@ -216,11 +227,13 @@ pub struct LeaderView {
     pub source: LeaderSource,
 }
 
+/// How the room's leader was chosen; today only from configuration.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum LeaderSource {
     Configured,
 }
 
+/// Readiness, busy state and server status of the local model.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LocalView {
     pub ready: bool,
@@ -230,6 +243,7 @@ pub struct LocalView {
     pub server_online: bool,
 }
 
+/// Whether the background worker is running and how many jobs it has queued.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct WorkerView {
     pub running: bool,
@@ -249,6 +263,7 @@ impl From<LocalStatus> for LocalView {
 }
 
 impl RoomView {
+    /// Builds the room snapshot in the requested mode, failing in refresh mode when a file or account cannot be read.
     pub fn build(room: &Room, options: &Options) -> Result<Self> {
         let Options { mode, now, .. } = *options;
         let path = room.path();
@@ -421,6 +436,7 @@ fn project_name(workspace: &Path) -> String {
         .into_owned()
 }
 
+/// The room's profile view, or `None` when it has no profile; a failure is returned as text.
 pub fn profile_view(room: &Room, mode: Mode) -> Option<Result<ProfileView, String>> {
     match profile_view_inner(room, mode) {
         Ok(profile) => profile.map(Ok),
@@ -455,6 +471,7 @@ fn profile_view_inner(room: &Room, mode: Mode) -> Result<Option<ProfileView>> {
     }))
 }
 
+/// The local model status in refresh mode and the background worker status.
 pub fn runtime(
     room: &Room,
     agents: &[Instance],

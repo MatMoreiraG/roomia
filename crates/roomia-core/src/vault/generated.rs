@@ -553,8 +553,7 @@ fn parse_marker_line(content: &str) -> Option<Marker<'_>> {
 
 fn is_malformed_marker_line(content: &str) -> bool {
     let trimmed = content.trim();
-    trimmed.starts_with("<!--")
-        && (trimmed.contains(BEGIN_PREFIX) || trimmed.contains(END_PREFIX))
+    trimmed.starts_with("<!--") && (trimmed.contains(BEGIN_PREFIX) || trimmed.contains(END_PREFIX))
 }
 
 fn update_fence(content: &str, fence: &mut Option<(char, usize)>) -> bool {
@@ -820,7 +819,10 @@ Manages marked blocks.
             set_region(&once, "defines", "## Defines\n\n- `set_region`"),
             once
         );
-        assert_eq!(get_region(&once, "defines"), Some("## Defines\n\n- `set_region`"));
+        assert_eq!(
+            get_region(&once, "defines"),
+            Some("## Defines\n\n- `set_region`")
+        );
         // Removing restores the note byte-for-byte.
         assert_eq!(remove_region(&once, "defines"), note);
         assert_eq!(strip_regions(&once), note);
@@ -868,7 +870,10 @@ Prose about a trap.
         assert_eq!(get_region(&ab, "imports"), Some(""));
         assert_eq!(set_region(&ab, "imports", ""), ab);
         assert_eq!(strip_regions(&ab), note);
-        assert_eq!(remove_region(&remove_region(&ab, "imports"), "defines"), note);
+        assert_eq!(
+            remove_region(&remove_region(&ab, "imports"), "defines"),
+            note
+        );
     }
 
     #[test]
@@ -1007,7 +1012,12 @@ valid
         assert_eq!(parsed.regions.len(), 1);
         assert_eq!(parsed.regions[0].name, "ok");
         assert_eq!(parsed.damaged.len(), 2);
-        assert!(parsed.damaged.iter().all(|d| d.kind == DamageKind::Malformed));
+        assert!(
+            parsed
+                .damaged
+                .iter()
+                .all(|d| d.kind == DamageKind::Malformed)
+        );
     }
 
     #[test]
@@ -1033,7 +1043,8 @@ valid
         assert!(!is_region_only_edit(&inserted, &front_edit));
 
         // Damaged unclosed marker trying to mask prose edit is rejected.
-        let disguised = "---\nwriter: codex\n---\n<!-- roomia:gen x -->\nChanged prose.\n## Related\n- [[a]]\n";
+        let disguised =
+            "---\nwriter: codex\n---\n<!-- roomia:gen x -->\nChanged prose.\n## Related\n- [[a]]\n";
         assert!(!is_region_only_edit(base, disguised));
 
         // Merging two lines when removing a region is rejected.

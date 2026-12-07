@@ -287,6 +287,62 @@ fn init_lays_out_the_vault_with_its_own_git() {
     assert_eq!(fixture.vault.head(), head);
 }
 
+/// Every file under `root` (not `.git`) with its text, sorted.
+fn snapshot(root: &Path) -> Vec<(PathBuf, String)> {
+    fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+        for entry in fs::read_dir(dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|name| name == ".git") {
+                continue;
+            }
+            if path.is_dir() {
+                walk(&path, out);
+            } else {
+                out.push((path.clone(), fs::read_to_string(&path).unwrap_or_default()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out);
+    out.sort();
+    out
+}
+
+#[test]
+fn init_twice_gives_the_same_files() {
+    let fixture = Fixture::plain();
+    let root = fixture.vault.root();
+    assert!(root.join("Guide.md").is_file());
+    assert!(root.join("Start.md").is_file());
+    for kind in schema::Kind::ALL {
+        if kind != schema::Kind::Map {
+            let name = format!("{}.md", kind.name());
+            assert!(root.join(schema::TEMPLATES_FOLDER).join(name).is_file());
+        }
+    }
+    let before = snapshot(root);
+    let head = fixture.vault.head();
+    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
+    assert_eq!(snapshot(root), before);
+    assert_eq!(fixture.vault.head(), head);
+}
+
+#[test]
+fn an_edited_template_is_not_overwritten() {
+    let fixture = Fixture::plain();
+    let path = fixture.vault.root().join("templates/concept.md");
+    fs::write(&path, "---\ntype: concept\n---\nMy own template.\n").expect("edit");
+    fs::remove_file(fixture.vault.root().join("templates/day.md")).expect("remove");
+    Vault::init(&fixture.room, &fixture.workspace).expect("init again");
+    assert!(
+        fs::read_to_string(&path)
+            .expect("template")
+            .contains("My own template.")
+    );
+    // What is missing comes back.
+    assert!(fixture.vault.root().join("templates/day.md").is_file());
+}
+
 #[test]
 fn slugs_take_six_words() {
     assert_eq!(

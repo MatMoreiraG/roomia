@@ -27,7 +27,9 @@ use crate::{
     statusline::{Medians, medians},
 };
 
+/// How many recent ratios each series keeps; older ones are dropped.
 pub const WINDOW: usize = 10;
+/// The highest overrun factor or leader factor allowed.
 pub const MAX_FACTOR: f64 = 4.0;
 /// A leader factor or the blend needs at least this many earlier clean jobs.
 pub const MIN_JOBS: usize = 3;
@@ -36,6 +38,7 @@ pub const BLEND_K: f64 = 3.0;
 /// Bounds of the leader factor: an estimate is never cut below a tenth nor raised past
 /// [`MAX_FACTOR`] times.
 pub const LEADER_FACTOR_FLOOR: f64 = 0.1;
+/// The highest leader factor, the same cap as [`MAX_FACTOR`].
 pub const LEADER_FACTOR_CEIL: f64 = MAX_FACTOR;
 const FILE: &str = "estimates.json";
 
@@ -53,6 +56,7 @@ pub struct Series {
     pub scaled: Vec<f64>,
 }
 
+/// The estimates file: one [`Series`] per agent and role key.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Estimates(BTreeMap<String, Series>);
@@ -92,6 +96,7 @@ pub fn factor(ratios: &[f64]) -> f64 {
 }
 
 impl Series {
+    /// The p80 overrun factor of the explicit ratios, or of the median ratios when `explicit` is false.
     pub fn factor(&self, explicit: bool) -> f64 {
         factor(if explicit {
             &self.explicit
@@ -109,6 +114,7 @@ impl Series {
         }
     }
 
+    /// Adds a ratio to the median or explicit series, capped at [`MAX_FACTOR`] and trimmed to [`WINDOW`].
     pub fn push(&mut self, explicit: bool, ratio: f64) {
         self.push_to(explicit, false, ratio);
     }
@@ -137,14 +143,17 @@ impl Estimates {
             .unwrap_or_default()
     }
 
+    /// Writes the series to estimates.json in the room, replacing any earlier file.
     pub fn save(&self, room: &Path) -> Result<()> {
         atomic_write(&room.join(FILE), &serde_json::to_vec_pretty(self)?)
     }
 
+    /// The series recorded for this agent and role, if any.
     pub fn series(&self, agent: &str, role: Option<&str>) -> Option<&Series> {
         self.0.get(&key(agent, role))
     }
 
+    /// Adds an actual/limit ratio to this agent and role's median or explicit series.
     pub fn record(&mut self, agent: &str, role: Option<&str>, explicit: bool, ratio: f64) {
         self.0
             .entry(key(agent, role))
@@ -154,12 +163,14 @@ impl Estimates {
 
     /// Records `ratio` (actual / `limit.base_s`) in the series `limit` drew its factor from.
     pub fn record_for(&mut self, agent: &str, role: Option<&str>, limit: &Limit, ratio: f64) {
-        self.0
-            .entry(key(agent, role))
-            .or_default()
-            .push_to(limit.explicit, limit.scale.is_some(), ratio);
+        self.0.entry(key(agent, role)).or_default().push_to(
+            limit.explicit,
+            limit.scale.is_some(),
+            ratio,
+        );
     }
 
+    /// Every agent/role key with its series, in sorted order.
     pub fn rows(&self) -> impl Iterator<Item = (&str, &Series)> {
         self.0.iter().map(|(key, series)| (key.as_str(), series))
     }
@@ -291,6 +302,7 @@ pub struct History {
 }
 
 impl History {
+    /// Builds the history from the room's jobs: the clean ones up to `now`, oldest finish first.
     pub fn new(jobs: &[JobSummary], now: DateTime<Utc>) -> Self {
         let mut clean: Vec<(DateTime<Utc>, Clean)> = jobs
             .iter()
@@ -533,13 +545,27 @@ mod tests {
         let values: Vec<_> = (0..12)
             .map(|i| {
                 let seconds = if i < 2 { 1800 } else { 120 + 30 * (i - 2) };
-                job(&format!("c{i}"), "codex", "high", Some(10.0), seconds, 1000 - i * 10)
+                job(
+                    &format!("c{i}"),
+                    "codex",
+                    "high",
+                    Some(10.0),
+                    seconds,
+                    1000 - i * 10,
+                )
             })
             .collect();
         let history = History::new(&summaries(&values), at(0));
         assert!((history.leader_factor("codex").unwrap() - 0.425).abs() < 1e-9);
         let found = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), Some(10.0), None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                Some(10.0),
+                None,
+            )
             .unwrap();
         assert!(found.explicit);
         assert_eq!(found.scale, Some(history.leader_factor("codex").unwrap()));
@@ -554,7 +580,14 @@ mod tests {
         table.record("codex", Some("operator"), true, 3.0);
         let series = table.series("codex", Some("operator"));
         let again = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), Some(10.0), series)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                Some(10.0),
+                series,
+            )
             .unwrap();
         assert_eq!(again.factor, 2.0);
         assert_eq!(again.margin_s, (found.base_s * 2.0).ceil());
@@ -578,7 +611,14 @@ mod tests {
         let agent = (0.5 * 200f64.ln() + 0.5 * 400f64.ln()).exp();
         let expected = (0.4 * 150f64.ln() + 0.6 * agent.ln()).exp();
         let found = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), None, None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                None,
+                None,
+            )
             .unwrap();
         assert!(!found.explicit && found.scale.is_none());
         assert!((found.base_s - expected).abs() < 1e-6, "{}", found.base_s);
@@ -601,15 +641,33 @@ mod tests {
         assert_eq!(history.blend("codex", Some("m"), Some("high")), None);
         // The bare estimate.
         let explicit = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), Some(10.0), None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                Some(10.0),
+                None,
+            )
             .unwrap();
         assert_eq!((explicit.base_s, explicit.scale), (600.0, None));
         // The agent's median in the role, else nothing (80% of the timeout downstream).
         let median = history
-            .limit("codex", Some("operator"), Some("m"), Some("high"), None, None)
+            .limit(
+                "codex",
+                Some("operator"),
+                Some("m"),
+                Some("high"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(median.base_s, 200.0);
-        assert!(history.limit("codex", Some("viewer"), None, None, None, None).is_none());
+        assert!(
+            history
+                .limit("codex", Some("viewer"), None, None, None, None)
+                .is_none()
+        );
     }
 
     #[test]

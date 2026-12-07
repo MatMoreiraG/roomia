@@ -142,6 +142,8 @@ pub fn run_in(room: &Room, dir: Option<&Path>, base: Option<&str>) -> Result<Che
     ))
 }
 
+/// Turns a test runner outcome into a check run: passed, skipped with the runner's reason, or
+/// failed with a digest of the failures.
 pub fn from_outcome(outcome: &TestOutcome, error_lines: usize) -> CheckRun {
     match outcome.state {
         TestState::Passed | TestState::PassedOnRetry => CheckRun::Passed {
@@ -393,6 +395,7 @@ pub struct Limits {
     pub budget: Option<u64>,
 }
 
+/// How the check gate ended: the check passed, it was skipped, or it blocked the job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateState {
@@ -420,6 +423,7 @@ pub struct GateOutcome {
 }
 
 impl GateOutcome {
+    /// The outcome as JSON, the form roomia stores on the job result.
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or_default()
     }

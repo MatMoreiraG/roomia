@@ -1102,7 +1102,8 @@ fn check(root: &Map<String, Value>) -> Result<(Settings, Vec<String>), String> {
         serde_json::from_value(Value::Object(root.clone())).map_err(|error| error.to_string())?;
     let mut unknown = Vec::new();
     for (key, value) in root {
-        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key) {
+        if key == "chairs" || key == "call_defaults" || FIELDS.iter().any(|field| field.key == key)
+        {
             continue;
         }
         match value {
