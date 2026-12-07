@@ -1619,6 +1619,7 @@ fn region_block(name: &str, body: &str) -> String {
 fn body_start(text: &str) -> usize {
     let mut offset = 0;
     for (index, line) in text.split_inclusive('\n').enumerate() {
+        let line_start = offset;
         offset += line.len();
         if index == 0 {
             if line.trim_end() != "---" {
@@ -1651,6 +1652,7 @@ fn set_region(text: &str, name: &str, body: &str) -> String {
     let mut offset = start;
     let mut open: Option<usize> = None;
     for line in text[start..].split_inclusive('\n') {
+        let line_start = offset;
         offset += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
         if open.is_none() && trimmed == begin {
@@ -1674,6 +1676,7 @@ fn insert_block(text: &str, body_start_offset: usize, block: &str, nl: &str) -> 
     let double_nl = format!("{nl}{nl}");
     let mut offset = body_start_offset;
     for line in text[body_start_offset..].split_inclusive('\n') {
+        let line_start = offset;
         offset += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim_start();
         let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
