@@ -25,7 +25,7 @@ use chrono::Local;
 use crate::{
     room::atomic_write,
     vault::{
-        CODE_WRITER, Vault,
+        CODE_WRITER, REBUILD_WRITER, Vault,
         inventory::{self, Inventory},
         note::{Frontmatter, Note, Value},
         output, project_git, schema, text,
@@ -1060,7 +1060,7 @@ fn anchor_key(anchor: &str) -> String {
 /// Whether code may refresh this note's regions and properties: only `writer: roomia` notes.
 /// Anything else — the person's notes, an agent's, a legacy note — suppresses the item instead.
 fn code_owned(note: &NoteFile) -> bool {
-    note.note.writer() == Some(CODE_WRITER)
+    crate::vault::is_code_writer(note.note.writer())
 }
 
 /// Kinds the scaffold manages end to end; their unmatched roomia notes are marked `removed`.
@@ -1231,7 +1231,8 @@ fn render_stub(item: &Item, ctx: &Scan, checked: &str) -> String {
     front.set("type", Value::Text(item.kind.name().into()));
     front.set("summary", Value::Text(item.summary.clone()));
     front.set("aliases", Value::List(item.aliases.clone()));
-    front.set("writer", Value::Text(CODE_WRITER.into()));
+    front.set("writer", Value::Text(REBUILD_WRITER.into()));
+    front.set("tags", Value::List(vec![REBUILD_WRITER.into()]));
     front.set("authors", Value::List(Vec::new()));
     front.set("created", Value::Text(created));
     front.set("checked", Value::Text(checked.to_owned()));
@@ -1953,6 +1954,31 @@ mod tests {
         assert!(!fx.vault.root().join("files/util.rs.md").exists());
         assert!(fx.vault.root().join("files/lib.rs.md").is_file());
         assert_eq!(fs::read_to_string(&user).unwrap(), user_text);
+    }
+
+    #[test]
+    fn scaffolded_stubs_are_marked_rebuild_and_lint_clean() {
+        let fx = fixture(&[("src/lib.rs", "//! The fixture crate.\n")]);
+        let inv = inventory_of(&fx);
+        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        let text = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
+        let note = Note::parse(&text);
+        assert_eq!(note.writer(), Some(REBUILD_WRITER), "{text}");
+        assert_eq!(note.list("tags"), vec!["rebuild"], "{text}");
+        assert!(crate::vault::is_code_writer(note.writer()));
+        let report = fx.vault.lint().expect("lint");
+        assert!(
+            report.missing_properties.is_empty()
+                && report.bad_status.is_empty()
+                && report.missing_sections.is_empty()
+                && report.broken_links.is_empty()
+                && report.secrets.is_empty(),
+            "{report:?}"
+        );
+        // A second run still refreshes the stub: it stays code-owned.
+        scaffold(&fx.vault, &inv, true).expect("rescaffold");
+        let again = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
+        assert_eq!(Note::parse(&again).writer(), Some(REBUILD_WRITER));
     }
 
     #[test]

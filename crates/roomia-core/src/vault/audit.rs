@@ -187,7 +187,9 @@ impl Vault {
             return Ok(false);
         };
         let before_note = Note::parse(before_str);
-        if before_note.writer() == Some(author) {
+        if before_note.writer() == Some(author)
+            || (author == CODE_WRITER && super::is_code_writer(before_note.writer()))
+        {
             return Ok(true);
         }
 
