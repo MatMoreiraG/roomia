@@ -602,6 +602,25 @@ enum VaultAction {
         #[arg(long)]
         strict: bool,
     },
+    /// Write the prose of stub and queued notes with cheap agents: batches by source folder
+    /// (at most 3,000 source lines and 8 notes; large files as outlines), one read-only job per
+    /// batch routed to the agents listing `routes = ["vault"]`, each reply validated before it
+    /// is filed and failed notes retried once on another agent, within `[vault]
+    /// garden_daily_tokens`. Without `--apply` only the batches are shown.
+    Garden {
+        /// Show the batches and the day's budget; nothing is sent (the default).
+        #[arg(long, conflicts_with = "apply")]
+        plan: bool,
+        /// Call the gardeners and file their notes.
+        #[arg(long)]
+        apply: bool,
+        /// Only notes whose source is under PATH (a file or folder of the workspace).
+        #[arg(long, value_name = "PATH")]
+        only: Option<PathBuf>,
+        /// Print the prompt batch N (1 is the first listed) would send; nothing is sent.
+        #[arg(long, value_name = "N", conflicts_with = "apply")]
+        packet: Option<usize>,
+    },
     /// Look a term up in the vault: up to 5 notes with path, type, status, staleness, markers,
     /// summary and the start of their first section, at most 600 bytes. Notes the term names
     /// come first, then notes containing it.
@@ -1900,6 +1919,15 @@ fn run(
                 VaultAction::Rebuild => print!("{}", vault::rebuild(&room)?),
                 VaultAction::Link { apply } => print!("{}", vault::link(&room, apply)?),
                 VaultAction::Find { term } => print!("{}", vault::find(&room, &term.join(" "))?),
+                VaultAction::Garden {
+                    plan: _,
+                    apply,
+                    only,
+                    packet,
+                } => print!(
+                    "{}",
+                    vault::garden(&room, &cwd, apply, only.as_deref(), packet)?
+                ),
                 VaultAction::Log {
                     agent,
                     about,

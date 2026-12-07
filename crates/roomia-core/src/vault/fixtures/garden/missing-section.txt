@@ -1,0 +1,12 @@
+=== note: merge_queue.rs ===
+summary: Lands each finished job's checkout one at a time: merge, tests, then fast-forward.
+## Where it lives
+`src/merge_queue.rs` sits next to the job code in the core crate.
+## What it does
+It keeps the finished jobs in order and lands them one after another, so two jobs never move
+the main branch at the same time. `MergeQueue` holds the waiting jobs, and `run_merge` takes
+the next one, merges its branch into a scratch checkout and runs the tests there. When they
+pass, `land_next` fast-forwards the main branch and wakes the next job.
+## How to change it safely
+Keep the single lock around the whole landing; two landings at once would race on the branch.
+Run the merge tests after any change.

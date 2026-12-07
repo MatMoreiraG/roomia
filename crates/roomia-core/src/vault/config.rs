@@ -31,6 +31,16 @@ impl Vault {
             .and_then(|vault| vault.get("report")?.as_bool())
             .unwrap_or(true)
     }
+
+    /// `[vault] garden_daily_tokens` in `<room>/room.toml`: the tokens garden jobs may spend in
+    /// one local day ([`super::garden::DEFAULT_DAILY_TOKENS`] when unset, unreadable or not a
+    /// whole number of at least 0; 0 stops gardening).
+    pub fn garden_daily_tokens(&self) -> u64 {
+        self.settings()
+            .and_then(|vault| vault.get("garden_daily_tokens")?.as_integer())
+            .and_then(|tokens| u64::try_from(tokens).ok())
+            .unwrap_or(super::garden::DEFAULT_DAILY_TOKENS)
+    }
 }
 
 #[cfg(test)]
@@ -52,6 +62,34 @@ mod tests {
         assert_eq!(vault.min_coverage(), 0.95);
         std::fs::write(room.join("room.toml"), "[vault]\nreport = \"no\"\n")?;
         assert!(vault.report());
+        Ok(())
+    }
+
+    #[test]
+    fn garden_daily_tokens_defaults_and_reads_the_vault_table() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join("room");
+        std::fs::create_dir_all(&room)?;
+        let vault = Vault::at(&room, temp.path());
+        let default = crate::vault::garden::DEFAULT_DAILY_TOKENS;
+        assert_eq!(vault.garden_daily_tokens(), default);
+        std::fs::write(
+            room.join("room.toml"),
+            "[vault]\ngarden_daily_tokens = 50000\n",
+        )?;
+        assert_eq!(vault.garden_daily_tokens(), 50_000);
+        std::fs::write(room.join("room.toml"), "[vault]\ngarden_daily_tokens = 0\n")?;
+        assert_eq!(vault.garden_daily_tokens(), 0);
+        std::fs::write(
+            room.join("room.toml"),
+            "[vault]\ngarden_daily_tokens = -5\n",
+        )?;
+        assert_eq!(vault.garden_daily_tokens(), default);
+        std::fs::write(
+            room.join("room.toml"),
+            "[vault]\ngarden_daily_tokens = \"lots\"\n",
+        )?;
+        assert_eq!(vault.garden_daily_tokens(), default);
         Ok(())
     }
 }
