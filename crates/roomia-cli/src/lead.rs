@@ -129,13 +129,19 @@ fn base_command(lead: &Lead) -> Command {
     cmd
 }
 
-fn mcp_server(lead: &Lead, room: &Path, exe: &Path) -> McpServer {
+/// `run` is this leader run's id; `None` for an entry that outlives the run (Claude's channel
+/// entry, agy's config file).
+fn mcp_server(lead: &Lead, room: &Path, exe: &Path, run: Option<&str>) -> McpServer {
+    let mut env = json!({LEADER_VAR: lead.name});
+    if let Some(run) = run {
+        env[leaders::RUN_VAR] = json!(run);
+    }
     let room_text = room.display().to_string();
     McpServer {
         exe: exe.display().to_string(),
         args: json!(["--room", room_text, "mcp"]),
         room: room_text,
-        env: json!({LEADER_VAR: lead.name}),
+        env,
     }
 }
 
@@ -189,13 +195,14 @@ pub fn command(
     extra: &[String],
     job_notifications: bool,
     session: &SessionArgs,
+    run: &str,
 ) -> Result<Launch> {
     let service = lead.service.as_str();
     let mut cmd = base_command(lead);
     cmd.args(&session.subcommand);
     let with_session: Vec<String> = session.args.iter().chain(extra).cloned().collect();
     let extra = with_session.as_slice();
-    let server = mcp_server(lead, room, exe);
+    let server = mcp_server(lead, room, exe, Some(run));
     match service {
         "claude" => {
             providers::claude_code::lead::configure(
@@ -253,9 +260,10 @@ pub fn run(
     let job_notifications = lead.service == "claude"
         && providers::claude_code::job_channel::prepare(
             &base_command(&lead),
-            &mcp_server(&lead, &room, &exe),
+            &mcp_server(&lead, &room, &exe, None),
             wanted,
         );
+    let run = leaders::new_run_id();
     match command(
         &lead,
         &room,
@@ -264,6 +272,7 @@ pub fn run(
         extra,
         job_notifications,
         &session,
+        &run,
     )? {
         Launch::Run(cmd) => {
             let store = match lead.service.as_str() {
@@ -271,7 +280,7 @@ pub fn run(
                 "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
                 _ => None,
             };
-            let code = run_recorded(cmd, &lead, &room, &session, resume, store)?;
+            let code = run_recorded(cmd, &lead, &room, &session, resume, store, &run)?;
             std::process::exit(code)
         }
         Launch::Setup(text) => {
@@ -297,13 +306,14 @@ fn run_recorded(
     session: &SessionArgs,
     resume: Option<&Resume>,
     session_store: Option<PathBuf>,
+    run: &str,
 ) -> Result<i32> {
+    let run = run.to_owned();
     let workspace = env::current_dir().context("could not find the leader's starting folder")?;
     let dir = leaders::directory();
     if let Ok(dir) = &dir {
         leaders::sweep(dir);
     }
-    let run = leaders::new_run_id();
     cmd.env(leaders::RUN_VAR, &run);
     signals::install();
     let mut child = cmd

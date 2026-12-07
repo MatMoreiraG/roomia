@@ -2,7 +2,7 @@
 
 use std::{path::Path, process::Command};
 
-use roomia_core::instances::LEADER_VAR;
+use roomia_core::{instances::LEADER_VAR, leaders::RUN_VAR};
 use serde_json::json;
 
 use anyhow::Result;
@@ -12,11 +12,13 @@ use crate::lead::{Lead, McpServer, Resume, SessionArgs};
 pub(crate) fn configure(cmd: &mut Command, server: &McpServer, lead: &Lead) {
     // JSON strings and arrays of strings are valid TOML values. Codex passes MCP servers
     // only a few of its variables, so the leader's name goes in the server's `env`.
+    let run = server.env[RUN_VAR].as_str().unwrap_or_default();
     for setting in [
         format!("mcp_servers.roomia.command={}", json!(server.exe)),
         format!("mcp_servers.roomia.args={}", server.args),
         "mcp_servers.roomia.tool_timeout_sec=660".to_owned(),
         format!("mcp_servers.roomia.env.{LEADER_VAR}={}", json!(lead.name)),
+        format!("mcp_servers.roomia.env.{RUN_VAR}={}", json!(run)),
     ] {
         cmd.arg("-c").arg(setting);
     }
@@ -80,6 +82,7 @@ mod tests {
             &[],
             false,
             &crate::lead::SessionArgs::default(),
+            "run1",
         ));
         assert_eq!(
             args(&cmd),
@@ -92,6 +95,8 @@ mod tests {
                 "mcp_servers.roomia.tool_timeout_sec=660",
                 "-c",
                 "mcp_servers.roomia.env.ROOMIA_LEADER=\"codex2\"",
+                "-c",
+                "mcp_servers.roomia.env.ROOMIA_LEADER_RUN=\"run1\"",
             ]
         );
         assert_eq!(

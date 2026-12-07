@@ -179,6 +179,9 @@ pub(crate) struct Job {
     plan_task: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outside_plan_reason: Option<String>,
+    /// The leader run (`ROOMIA_LEADER_RUN`) that started the job, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_session: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,6 +290,7 @@ impl Job {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            parent_session: None,
             paths: Vec::new(),
             vault: None,
             result: None,
@@ -1674,6 +1678,7 @@ impl Jobs {
             plan_id: None,
             plan_task: None,
             outside_plan_reason: None,
+            parent_session: None,
             paths: Vec::new(),
             vault: None,
             result: None,
@@ -1854,6 +1859,7 @@ impl Jobs {
         let mut job = Job::queued(id, agent, config, task, child.id());
         job.background = Some(true);
         job.plan = Some(plan);
+        job.parent_session = non_empty(env::var(crate::leaders::RUN_VAR).ok());
         Self::apply_submission(&mut job, submission, link.as_ref());
         let job = match self.seat_submission(room.path(), &job, capacity, &settings, link) {
             Ok(job) => job,
@@ -3423,6 +3429,7 @@ impl Jobs {
             "overrun": job.overrun, "decision": job.decision,
             "plan_id": job.plan_id, "plan_task": job.plan_task,
             "outside_plan_reason": job.outside_plan_reason,
+            "parent_session": job.parent_session,
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         });
@@ -3431,6 +3438,10 @@ impl Jobs {
         }
         Ok(view)
     }
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
 }
 
 /// Seconds a job has run: a waiting job shows zero and the merge queue wait does not count.
@@ -4068,6 +4079,34 @@ fn interrupt(_job: &Job) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_session_is_stored_shown_and_optional_in_old_files() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs(temp.path().join("jobs"));
+        let config = Config::default();
+        let mut job = Job::running("fixture".into(), "claude", &config, "task", u32::MAX);
+        let value = serde_json::to_value(&job)?;
+        assert!(value.get("parent_session").is_none());
+        assert_eq!(jobs.view(&job, 0)?["parent_session"], Value::Null);
+
+        job.parent_session = non_empty(Some("run-1".into()));
+        let value = serde_json::to_value(&job)?;
+        assert_eq!(value["parent_session"], "run-1");
+        let back: Job = serde_json::from_value(value.clone())?;
+        assert_eq!(back.parent_session.as_deref(), Some("run-1"));
+        assert_eq!(jobs.view(&job, 0)?["parent_session"], "run-1");
+
+        // A job file written before the field existed still loads.
+        let mut old = value;
+        old.as_object_mut().unwrap().remove("parent_session");
+        let old: Job = serde_json::from_value(old)?;
+        assert_eq!(old.parent_session, None);
+        // An unset or empty variable leaves the job without a parent.
+        assert_eq!(non_empty(None), None);
+        assert_eq!(non_empty(Some(String::new())), None);
+        Ok(())
+    }
 
     #[test]
     fn snapshot_matches_reconciled_jobs_without_saving() -> Result<()> {
