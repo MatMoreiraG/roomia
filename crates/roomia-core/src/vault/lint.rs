@@ -20,6 +20,9 @@ use super::{
     schema::{Kind, Ownership},
 };
 
+/// The text a stub's summary carries until someone describes the subject.
+const PLACEHOLDER_SUMMARY: &str = "not described yet";
+
 /// What [`Vault::lint`] found. Lists are sorted; paths are relative to the vault root.
 #[derive(Debug, Default)]
 pub struct LintReport {
@@ -181,6 +184,13 @@ impl Vault {
         }
 
         let mut holders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Summaries a map carries: notes may share them with the map on purpose.
+        let map_summaries: BTreeSet<String> = notes
+            .values()
+            .filter(|scanned| scanned.note.note_type() == Some("map"))
+            .filter_map(|scanned| scanned.note.field("summary"))
+            .map(|summary| summary.trim().to_lowercase())
+            .collect();
         for (rel, scanned) in &notes {
             let mut idents = BTreeSet::new();
             if let Some(stem) = Path::new(rel)
@@ -190,12 +200,20 @@ impl Vault {
             {
                 idents.insert(stem);
             }
-            for field in [scanned.note.field("title"), scanned.note.field("summary")]
-                .into_iter()
-                .flatten()
-            {
-                let name = field.trim().to_lowercase();
+            if let Some(title) = scanned.note.field("title") {
+                let name = title.trim().to_lowercase();
                 if !name.is_empty() {
+                    idents.insert(name);
+                }
+            }
+            // A placeholder summary (`x: not described yet`) says nothing, so sharing it is not
+            // a duplicate; a summary shared with a map is deliberate.
+            if let Some(summary) = scanned.note.field("summary") {
+                let name = summary.trim().to_lowercase();
+                if !name.is_empty()
+                    && !name.contains(PLACEHOLDER_SUMMARY)
+                    && !map_summaries.contains(&name)
+                {
                     idents.insert(name);
                 }
             }
@@ -485,6 +503,39 @@ mod tests {
         assert!(!has_bare_link("\"[[a]]\""));
         assert!(!has_bare_link("'[[a]]'"));
         assert!(!has_bare_link("plain # [[comment]]"));
+    }
+
+    #[test]
+    fn placeholder_and_map_summaries_are_not_duplicates() {
+        let stub = |name: &str| {
+            FILE_NOTE
+                .replace("summary: Lint checks", &format!("summary: \"{name}: not described yet\""))
+                .replace("Lint checks\n\n##", "x\n\n##")
+        };
+        let map = "---\ntype: map\nsummary: Files named a.rs.\nwriter: roomia\n---\n# a.rs\n";
+        let shares = FILE_NOTE.replace("summary: Lint checks", "summary: Files named a.rs.");
+        let (_dir, vault) = vault_with(&[
+            ("files/One.md", &stub(".gitignore")),
+            ("files/Two.md", &stub(".gitignore")),
+            ("files/a.rs.md", map),
+            ("files/Three.md", &shares),
+        ]);
+        let report = vault.lint().expect("lint");
+        assert!(report.duplicates.is_empty(), "{:?}", report.duplicates);
+    }
+
+    #[test]
+    fn real_shared_summaries_are_still_duplicates() {
+        let (_dir, vault) = vault_with(&[
+            ("files/One.md", FILE_NOTE),
+            ("files/Two.md", FILE_NOTE),
+        ]);
+        let report = vault.lint().expect("lint");
+        assert!(
+            report.duplicates.iter().any(|(name, _)| name == "lint checks"),
+            "{:?}",
+            report.duplicates
+        );
     }
 
     #[test]

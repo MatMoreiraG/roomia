@@ -161,6 +161,45 @@ pub fn scaffold(vault: &Vault, inventory: &Inventory, apply: bool) -> Result<Rep
         report.renamed += 1;
     }
 
+    // Final note names: every link to a file note must use the name the note really has, so
+    // fix them before any region is rendered. A matched note keeps its own name; an unmatched
+    // item gets a free path (never one a note, a pending write or a map already holds).
+    let mut ctx = ctx;
+    let mut taken_rels: BTreeSet<String> = notes
+        .iter()
+        .map(|note| note.rel.clone())
+        .chain(writes.keys().cloned())
+        .collect();
+    for bare in schema::disambiguate(
+        &inventory
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .ambiguous
+    .keys()
+    {
+        taken_rels.insert(format!("{}/{bare}.md", schema::Kind::File.folder()));
+    }
+    let mut stub_rels: BTreeMap<usize, String> = BTreeMap::new();
+    for (item_index, item) in items.iter().enumerate() {
+        let Subject::File(file) = &item.subject else {
+            continue;
+        };
+        let title = match item_note.get(&item_index) {
+            Some(&note_index) => stem(&notes[note_index].rel).to_owned(),
+            None => {
+                let rel = unused_rel(&taken_rels, &item.rel);
+                taken_rels.insert(rel.clone());
+                let title = stem(&rel).to_owned();
+                stub_rels.insert(item_index, rel);
+                title
+            }
+        };
+        ctx.file_titles.insert(file.path.clone(), title);
+    }
+
     // Refresh matched notes code owns; count the rest as suppressed.
     for (item_index, item) in items.iter().enumerate() {
         let Some(&note_index) = item_note.get(&item_index) else {
@@ -183,7 +222,9 @@ pub fn scaffold(vault: &Vault, inventory: &Inventory, apply: bool) -> Result<Rep
         if item_note.contains_key(&item_index) {
             continue;
         }
-        let rel = free_rel(&notes, &writes, &item.rel);
+        let rel = stub_rels
+            .remove(&item_index)
+            .unwrap_or_else(|| free_rel(&notes, &writes, &item.rel));
         let text = render_stub(item, &ctx, &checked);
         writes.insert(rel, text);
         report.created += 1;
@@ -946,6 +987,12 @@ fn match_score(item: &Item, note: &NoteFile) -> u8 {
     {
         return 0;
     }
+    // A note with a `type` code does not know (`job`, `map`, ...) belongs to something else
+    // even when it carries a `path:`/`paths:` of a file (job logs do). Only untyped notes,
+    // the person's own, can claim an item without being of its kind.
+    if note.note.kind().is_none() && note.note.note_type().is_some_and(|t| !t.trim().is_empty()) {
+        return 0;
+    }
     let mut score = 0u8;
     let bump = |score: &mut u8, value: u8| *score = (*score).max(value);
 
@@ -1213,11 +1260,16 @@ fn removal_line(workspace: &Path, note: &NoteFile, notes: &[NoteFile]) -> String
 // ---------------------------------------------------------------------------
 
 fn free_rel(notes: &[NoteFile], writes: &BTreeMap<String, String>, wanted: &str) -> String {
-    let taken: BTreeSet<&str> = notes
+    let taken: BTreeSet<String> = notes
         .iter()
-        .map(|note| note.rel.as_str())
-        .chain(writes.keys().map(String::as_str))
+        .map(|note| note.rel.clone())
+        .chain(writes.keys().cloned())
         .collect();
+    unused_rel(&taken, wanted)
+}
+
+/// `wanted`, or the first ` (2)`, ` (3)`... variant of it that is not in `taken`.
+fn unused_rel(taken: &BTreeSet<String>, wanted: &str) -> String {
     if !taken.contains(wanted) {
         return wanted.to_owned();
     }
@@ -1231,7 +1283,7 @@ fn free_rel(notes: &[NoteFile], writes: &BTreeMap<String, String>, wanted: &str)
         } else {
             format!("{folder}/{stem} ({number}).md")
         };
-        if !taken.contains(rel.as_str()) {
+        if !taken.contains(&rel) {
             return rel;
         }
     }
@@ -1518,10 +1570,19 @@ fn write_maps(
 
     // Disambiguation notes: a bare file name shared by several tracked files lists each note.
     let tracked: Vec<&str> = inv.files.iter().map(|f| f.path.as_str()).collect();
-    for (bare, titles) in schema::disambiguate(&tracked).ambiguous {
+    for (bare, _) in schema::disambiguate(&tracked).ambiguous {
+        // The final names of the notes, which may differ from the computed titles.
+        let mut titles: Vec<&str> = inv
+            .files
+            .iter()
+            .filter(|file| schema::clean_title(file_name(&file.path)) == bare)
+            .filter_map(|file| ctx.file_titles.get(&file.path).map(String::as_str))
+            .collect();
+        titles.sort_unstable();
+        titles.dedup();
         let rel = format!("{}/{}.md", schema::Kind::File.folder(), bare);
         let mut body = format!("# {bare}\n\nFiles named `{bare}`:\n");
-        for title in &titles {
+        for title in titles {
             body.push_str(&format!("- [[{title}]]\n"));
         }
         let text =
@@ -2003,6 +2064,65 @@ mod tests {
         scaffold(&fx.vault, &inv, true).expect("rescaffold");
         let again = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
         assert_eq!(Note::parse(&again).writer(), Some(REBUILD_WRITER));
+    }
+
+    #[test]
+    fn every_file_gets_its_own_note_and_links_use_final_names() {
+        let fx = fixture(&[
+            ("a/merge.rs", "//! A merge.\n"),
+            ("b/merge.rs", "//! B merge.\n"),
+            ("c/lone.rs", "//! Lone.\n\nuse crate::merge;\n"),
+            ("NOTES.md", "# Notes\n"),
+            ("crates/NOTES.md", "# Crate notes\n"),
+        ]);
+        // A job log carries `path:` of a file but is not a file note: it must not claim it.
+        let log = fx.vault.root().join("log/jobs/2026-12/abc12.md");
+        fs::create_dir_all(log.parent().unwrap()).expect("log folder");
+        fs::write(
+            &log,
+            "---\ntype: job\nwriter: roomia\npaths: [a/merge.rs]\npath: a/merge.rs\n---\nA job.\n",
+        )
+        .expect("job log");
+        // A stale note already sits on the name the second merge.rs would take.
+        let inv = inventory_of(&fx);
+        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        scaffold(&fx.vault, &inv, true).expect("rescaffold");
+
+        let root = fx.vault.root();
+        let mut stems = BTreeSet::new();
+        for file in &inv.files {
+            let found: Vec<_> = snapshot(root)
+                .into_iter()
+                .filter(|(rel, bytes)| {
+                    rel.starts_with("files/")
+                        && String::from_utf8_lossy(bytes)
+                            .contains(&format!("path: {}\n", file.path))
+                })
+                .collect();
+            assert_eq!(found.len(), 1, "{}: {:?}", file.path, found.iter().map(|f| &f.0).collect::<Vec<_>>());
+            assert!(stems.insert(found[0].0.clone()), "duplicate name {}", found[0].0);
+        }
+        let report = fx.vault.lint().expect("lint");
+        assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
+    }
+
+    #[test]
+    fn links_follow_a_note_that_kept_an_older_name() {
+        let fx = fixture(&[
+            ("a/merge.rs", "//! A merge.\n"),
+            ("b/merge.rs", "//! B merge.\n"),
+            ("c/user.rs", "//! User.\n\nuse crate::merge;\n"),
+        ]);
+        let inv = inventory_of(&fx);
+        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        // Rename a note on disk; its `path:` still claims the file.
+        let from = fx.vault.root().join("files/merge.rs (a).md");
+        assert!(from.is_file(), "{:?}", snapshot(fx.vault.root()).keys().collect::<Vec<_>>());
+        fs::rename(&from, fx.vault.root().join("files/Old name.md")).expect("rename note");
+        scaffold(&fx.vault, &inv, true).expect("rescaffold");
+        let report = fx.vault.lint().expect("lint");
+        assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
+        assert!(!fx.vault.root().join("files/merge.rs (a).md").exists());
     }
 
     #[test]
