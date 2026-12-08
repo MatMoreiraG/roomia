@@ -863,3 +863,34 @@ fn a_review_logs_the_score_commits_verified_by_and_requeues_a_weak_note() -> Res
     assert_eq!(scores, [("m1".to_owned(), 2, 5.5)]);
     Ok(())
 }
+
+#[test]
+fn the_guide_and_the_rules_state_the_validator_limits() {
+    let guide = guide_excerpt();
+    assert!(guide.contains(&format!("at most {SECTION_WORDS} words")));
+    assert!(RULES.contains(&format!("more than {SECTION_WORDS} words")));
+    for (kind, lines) in [
+        (Kind::File, 0),
+        (Kind::File, SMALL_FILE_LINES),
+        (Kind::Module, 0),
+        (Kind::Command, 0),
+        (Kind::Concept, 0),
+    ] {
+        let (min, max) = word_bounds(kind, lines).expect("bounds");
+        let range = format!("{min}-{max}");
+        assert!(guide.contains(&range), "Guide lacks {range}");
+        assert!(RULES.contains(&range), "rules lack {range}");
+    }
+    assert_eq!(
+        word_bounds(Kind::File, SMALL_FILE_LINES - 1),
+        Some((60, 250))
+    );
+    assert!(guide.contains("under 300 lines") && SMALL_FILE_LINES == 300);
+    for kind in [Kind::File, Kind::Module] {
+        for name in required_sections(kind) {
+            assert!(guide.contains(name), "Guide lacks section {name}");
+            assert!(RULES.contains(name), "rules lack section {name}");
+        }
+    }
+    assert!(RULES.contains("Never copy long literals"));
+}

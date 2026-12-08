@@ -28,6 +28,8 @@ Names come from code. A file note is named after the file, a command note after 
 
 Every note starts with properties. `type`, `summary`, `writer`, `created` and `checked` are on all of them, and each type adds its own, such as `path` for files or `date` and `sources` for decisions. The line right after the properties is the summary in plain words. Sections that make no sense for a note are left out. A section between `<!-- roomia:gen NAME -->` and `<!-- roomia:end NAME -->` is filled by code; do not edit between the markers.
 
+Sizes and sections of the notes about code. A section has at most 200 words. A note has, in all and not counting `Related`: file 60-500 words (60-250 when the file is under 300 lines), module 80-500, command, setting, screen and program 40-300, concept 80-600. A file note needs Where it lives, What it does and How it works. A module note needs What it is and How it is organised. Never copy long literals (colour tables, hashes, long strings) into a note; say what they are for.
+
 Every mention of a thing that has a note is a link, every time. Roomia adds the links, so write names exactly as they appear in the code. Write short plain sentences and say what you checked.
 
 Who writes what. Code writes the generated parts and the notes about sessions, days and agents. The notes about the code (files, modules, commands, settings, screens, programs, concepts) have `writer: roomia`; their prose changes only through ingest, never by editing the file. Decisions, problems and sessions belong to their writer, and others add a comment with `roomia note comment`. Your own notes under `user/` are yours alone.

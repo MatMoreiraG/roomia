@@ -629,7 +629,20 @@ the note. Do not guess names; leave a name out rather than invent one.
 Imports, Imported by, Sessions, Files, Sub-modules, Options, Keys); code fills them.
 - The summary is one line of at most 120 characters that says what the thing does, not just \
 its name.
-- Keep to the word counts given for each note; no section over 200 words.
+- Limits are checked and a note over a limit is thrown away whole. No section may have more \
+than 200 words. The total for the note is given under each note (a file note under 300 lines: \
+60-250 words; any other file note: 60-500; module: 80-500; command, setting, screen, program: \
+40-300; concept: 80-600). Aim for two thirds of the maximum and count before you reply.
+- Use only the section names listed under the note, spelled as listed, each at most once, and \
+write every section marked (required). A file note has Where it lives, What it does and How it \
+works. A module note has What it is and How it is organised; it has no How it works. Example \
+for a file note: `## Where it lives`, `## What it does`, `## How it works`; for a module note: \
+`## What it is`, `## How it is organised`. If a section would pass 200 words, cut detail, do \
+not add a section.
+- Never copy long literals into a note: no colour tables, hex or hash values, long strings, \
+URLs with ids, byte arrays or constants with long names. Say what they are for in words. A \
+long run of letters and digits near a word like key or token is taken for a secret and the \
+note is rejected.
 - No secrets, tokens, passwords or personal data.";
 
 /// The reply format, shown in every packet.
@@ -656,6 +669,7 @@ fn guide_excerpt() -> String {
         .filter(|paragraph| {
             paragraph.starts_with("Names come from code")
                 || paragraph.starts_with("Every note starts with properties")
+                || paragraph.starts_with("Sizes and sections")
                 || paragraph.starts_with("Every mention of a thing")
         })
         .collect::<Vec<_>>()
@@ -889,7 +903,7 @@ impl Vault {
         if let Some((min, max)) = word_bounds(item.kind, item.lines) {
             let _ = writeln!(
                 out,
-                "Length: {min}-{max} words in all (Related not counted), at most {SECTION_WORDS} per section."
+                "Length: {min}-{max} words in all (Related not counted), at most {SECTION_WORDS} per section. Use exactly these section names and no others."
             );
         }
         if let Some(reason) = &item.reason {
