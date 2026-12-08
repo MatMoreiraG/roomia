@@ -27,6 +27,42 @@ use crate::{
 /// the worktree with [`Worktree::load`].
 const RECORD: &str = "worktree.json";
 const RECORD_VERSION: u32 = 1;
+/// The folder at the root of a job checkout where the agent may leave full vault notes
+/// (`<Title>.md`). Excluded from Git, harvested into the vault drafts before every seal.
+pub(crate) const OUTBOX: &str = ".roomia-outbox";
+
+/// Creates the outbox folder in the checkout at `path` and lists it in the file Git names for
+/// `info/exclude` there (in a worktree `.git` is a file, so the path comes from `--git-path`).
+fn prepare_outbox(path: &Path) -> Result<()> {
+    let exclude = path.join(git_text(
+        path,
+        &["rev-parse", "--git-path", "info/exclude"],
+    )?);
+    if let Some(parent) = exclude.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = match fs::read_to_string(&exclude) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).context("could not read the Git exclude file"),
+    };
+    let line = format!("/{OUTBOX}/");
+    if !existing.lines().any(|known| known.trim() == line) {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&exclude)
+            .with_context(|| format!("could not open {}", exclude.display()))?;
+        let sep = if existing.is_empty() || existing.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        writeln!(file, "{sep}{line}")?;
+    }
+    fs::create_dir_all(path.join(OUTBOX))?;
+    Ok(())
+}
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Worktree {
@@ -370,6 +406,7 @@ impl Worktree {
                 ],
             )?;
             let git_dir = PathBuf::from(git_text(&path, &["rev-parse", "--absolute-git-dir"])?);
+            prepare_outbox(&path)?;
             let worktree = Self {
                 path: path.clone(),
                 id: id.into(),
@@ -1343,6 +1380,7 @@ impl Worktree {
 
     fn remove(&self) -> Result<()> {
         ensure_no_nested_git(&self.path)?;
+        self.drop_empty_outbox();
         // Git can remove ignored files as part of an ordinary worktree removal.
         ensure!(
             status(&self.path, true)?.is_empty(),
@@ -1358,6 +1396,13 @@ impl Worktree {
             ],
         )?;
         Ok(())
+    }
+
+    /// Removes the checkout's outbox when it is empty (the harvest left it so), so the
+    /// ignored folder does not count as a file left in the worktree. A folder still holding
+    /// notes stays, and keeps the worktree.
+    fn drop_empty_outbox(&self) {
+        let _ = fs::remove_dir(self.path.join(OUTBOX));
     }
 
     fn remove_state(&self) -> Result<()> {
@@ -1400,6 +1445,7 @@ impl Worktree {
         }
         // Roomia runs Git in the checkout here, so repeat the tamper checks first.
         self.verified_head()?;
+        self.drop_empty_outbox();
         Ok(if status(&self.path, true)?.is_empty() {
             LeftoverState::Merged
         } else {
@@ -3162,6 +3208,8 @@ mod tests {
         let nested = job.path.join("subdir/.git");
         fs::create_dir(nested.parent().unwrap())?;
         fs::write(&nested, "user data")?;
+        // The empty outbox is the only ignored entry; cleanup drops it before its own check.
+        job.drop_empty_outbox();
         assert!(status(&job.path, true)?.is_empty());
         let warning = job.finish(&room, "nested-git")?.unwrap();
         assert!(warning.contains("nested Git metadata"), "{warning}");
@@ -3474,6 +3522,47 @@ mod tests {
         job.land(&room, &candidate)?;
         assert_eq!(room_head(&project)?, head);
         assert!(job.cleanup().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_outbox_is_excluded_through_git_path_and_harvested_before_the_seal() -> Result<()> {
+        let (_dir, project) = worktree_project()?;
+        let room = Room::init(&project)?;
+        let vault = crate::vault::Vault::init(room.path(), &project)?;
+        let job = Worktree::create(&room, "outbox")?;
+        assert!(
+            job.path.join(".git").is_file(),
+            "a worktree has a .git file"
+        );
+        assert!(job.path.join(OUTBOX).is_dir());
+        let exclude = job.path.join(git_text(
+            &job.path,
+            &["rev-parse", "--git-path", "info/exclude"],
+        )?);
+        let listed = fs::read_to_string(&exclude)?;
+        assert_eq!(listed.matches("/.roomia-outbox/").count(), 1, "{listed}");
+        // Preparing again does not repeat the line.
+        prepare_outbox(&job.path)?;
+        assert_eq!(fs::read_to_string(&exclude)?, listed);
+
+        // Even unharvested, the excluded outbox never reaches the job commit.
+        fs::write(job.path.join(OUTBOX).join("seed.md"), "note")?;
+        fs::write(job.path.join("work"), "job work")?;
+        let head = job.seal("outbox", &[])?;
+        let tree = git_text(&job.path, &["ls-tree", "-r", "--name-only", &head])?;
+        assert!(tree.lines().any(|path| path == "work"), "{tree}");
+        assert!(!tree.contains(OUTBOX), "{tree}");
+
+        // Harvested before the next seal: moved into the drafts, the checkout outbox empty.
+        fs::write(job.path.join(OUTBOX).join("other.md"), "note")?;
+        let taken = vault.harvest_outbox("outbox", &job.path)?;
+        assert_eq!(taken, ["other.md", "seed.md"]);
+        assert_eq!(fs::read_dir(job.path.join(OUTBOX))?.count(), 0);
+        assert!(vault.root().join(".drafts/outbox/outbox/seed.md").is_file());
+        let head = job.seal("outbox", &[])?;
+        let tree = git_text(&job.path, &["ls-tree", "-r", "--name-only", &head])?;
+        assert!(!tree.contains(OUTBOX), "{tree}");
         Ok(())
     }
 

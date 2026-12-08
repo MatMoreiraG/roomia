@@ -1391,6 +1391,21 @@ impl Jobs {
             finished: local(finished),
             report: !run.report_off,
         })?;
+        // Notes a checkout job left in its outbox are filed once its work has landed.
+        if run.checkout && landed.is_some() {
+            match vault.ingest_outbox(&job.id, job.account.as_deref().unwrap_or(&job.agent)) {
+                Ok(Some(done)) => {
+                    for warning in &done.warnings {
+                        eprintln!("Warning: vault outbox of job {}: {warning}", job.id);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!(
+                    "Warning: could not file the outbox of job {}: {error:#}",
+                    job.id
+                ),
+            }
+        }
         if log_metrics {
             let lines = run.pointer_lines;
             let stale = run.pointer_stale;
