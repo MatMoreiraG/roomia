@@ -2031,6 +2031,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// Baseline timing for `set_snapshot` (which includes one `sync_graph`) and a second
+    /// `sync_graph` (via `toggle_graph_logs`) on 5k and 50k mixed-folder notes.
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml set_snapshot_sync_graph_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn set_snapshot_sync_graph_cost() {
+        const MIX: [&str; 20] = [
+            "modules", "modules", "modules", "modules", "modules", "modules", "files", "files",
+            "files", "files", "files", "files", "concepts", "concepts", "problems", "problems",
+            "decisions", "decisions", "sessions", "sessions",
+        ];
+        for n in [5_000usize, 50_000] {
+            let mut state = 0x1234_5678_u64;
+            let mut next = move |below: usize| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) as usize) % below.max(1)
+            };
+            let path = |i: usize| format!("{}/n-{i}", MIX[i % MIX.len()]);
+            let notes: Vec<MemoryNote> = (0..n)
+                .map(|i| {
+                    let links: Vec<String> = if i == 0 {
+                        Vec::new()
+                    } else {
+                        (0..3).map(|_| format!("[[{}]]", path(next(i)))).collect()
+                    };
+                    note(&format!("{}.md", path(i)), &links.join(" "), "writer: one")
+                })
+                .collect();
+            let room = Path::new("/tmp/room");
+            let mut tab = MemoryTab::default();
+            tab.show_room(room);
+            let start = Instant::now();
+            assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+            let first = start.elapsed();
+            let start = Instant::now();
+            tab.toggle_graph_logs();
+            let again = start.elapsed();
+            println!(
+                "set_snapshot_sync_graph_cost n={n}: set_snapshot(+sync_graph) {:.1} ms, sync_graph again (toggle logs, fewer notes) {:.1} ms",
+                first.as_secs_f64() * 1e3,
+                again.as_secs_f64() * 1e3
+            );
+        }
+    }
+
     #[test]
     fn defaults_to_showing_logs_and_opens_on_start_md() {
         let mut tab = MemoryTab::default();
