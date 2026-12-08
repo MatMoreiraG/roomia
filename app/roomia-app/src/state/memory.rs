@@ -237,6 +237,14 @@ impl GraphState {
         wanted
     }
 
+    /// Takes the latest physics positions without touching the camera (the sidebar preview fits
+    /// its own box). Returns whether the physics is still moving.
+    pub fn poll(&mut self) -> bool {
+        self.runner
+            .as_ref()
+            .is_some_and(|runner| runner.latest(&mut self.frame))
+    }
+
     /// The positions for the current notes, empty until the physics has caught up with them.
     pub fn positions(&self) -> &[Vec2] {
         let current = self
@@ -327,6 +335,45 @@ pub enum MemoryView {
     Notes,
     Bulletin,
     Graph,
+}
+
+/// What the sidebar's "Room vault" card previews. The arrow on the card steps through these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VaultPreview {
+    #[default]
+    Graph,
+    LastNote,
+}
+
+impl VaultPreview {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Graph => Self::LastNote,
+            Self::LastNote => Self::Graph,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Graph => "Graph",
+            Self::LastNote => "Last note",
+        }
+    }
+}
+
+/// The note written or checked last (its newest `created` or `checked` stamp), if any carries one.
+pub fn newest_note(notes: &[MemoryNote]) -> Option<&MemoryNote> {
+    notes
+        .iter()
+        .filter_map(|note| {
+            let stamp = [note.note.created(), note.note.checked()]
+                .into_iter()
+                .flatten()
+                .max()?;
+            Some((stamp, note))
+        })
+        .max_by(|a, b| a.0.cmp(b.0).then_with(|| b.1.path.cmp(&a.1.path)))
+        .map(|(_, note)| note)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -438,6 +485,10 @@ pub struct MemoryTab {
     pub saving: bool,
     pub error: Option<String>,
     pub graph: GraphState,
+    /// The sidebar card's mode. A preference of the app: it survives a change of room.
+    pub preview: VaultPreview,
+    /// Whether the sidebar card is running the graph physics.
+    preview_live: bool,
 }
 
 impl Default for MemoryTab {
@@ -458,11 +509,35 @@ impl Default for MemoryTab {
             saving: false,
             error: None,
             graph: GraphState::default(),
+            preview: VaultPreview::default(),
+            preview_live: false,
         }
     }
 }
 
 impl MemoryTab {
+    /// The arrow on the sidebar card: the next mode.
+    pub fn cycle_preview(&mut self) {
+        self.preview = self.preview.next();
+    }
+
+    /// Keeps the card's graph alive while it is on screen. Returns whether the physics is still
+    /// moving (another frame is wanted). The Memory tab's own Graph view drives the physics itself.
+    pub fn sync_preview(&mut self, on_screen: bool) -> bool {
+        if on_screen && self.preview == VaultPreview::Graph {
+            self.graph.show();
+            self.preview_live = true;
+            return self.graph.poll();
+        }
+        if self.preview_live {
+            self.preview_live = false;
+            if self.view != MemoryView::Graph {
+                self.graph.hide();
+            }
+        }
+        false
+    }
+
     pub fn show_room(&mut self, room: &Path) {
         if self.room.as_deref() == Some(room) {
             return;
@@ -1402,6 +1477,34 @@ pub(crate) mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn the_vault_card_mode_switches_and_survives_a_room_change() {
+        let mut tab = MemoryTab::default();
+        assert_eq!(tab.preview, VaultPreview::Graph);
+        tab.cycle_preview();
+        assert_eq!(tab.preview, VaultPreview::LastNote);
+        tab.show_room(Path::new("/tmp/other-room"));
+        assert_eq!(tab.preview, VaultPreview::LastNote);
+        tab.cycle_preview();
+        assert_eq!(tab.preview, VaultPreview::Graph);
+        // Only the graph mode keeps the physics running.
+        assert!(!tab.sync_preview(false));
+        tab.cycle_preview();
+        assert!(!tab.sync_preview(true));
+        assert!(!tab.preview_live);
+    }
+
+    #[test]
+    fn the_last_note_is_the_newest_stamped_one() {
+        let notes = vec![
+            note("a.md", "", "created: 2026-12-01"),
+            note("b.md", "", "created: 2026-11-01\nchecked: 2026-12-07"),
+            note("c.md", "", ""),
+        ];
+        assert_eq!(newest_note(&notes).map(|n| n.path.as_str()), Some("b.md"));
+        assert!(newest_note(&notes[2..]).is_none());
     }
 
     #[test]

@@ -668,7 +668,7 @@ impl Default for Sizes {
             quota_card_height: 336.0,
             quota_card_min_height: 112.0,
             quota_max_height_fraction: 0.55,
-            memory_card_height: 134.0,
+            memory_card_height: 161.0,
             quota_account_width: 64.0,
             quota_text: text_small,
             quota_line_height: text_small + 4.0,
