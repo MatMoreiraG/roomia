@@ -10,6 +10,8 @@ use std::{
 
 use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness};
 
+use gpui::SharedString;
+
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use crate::theme::Color;
 
@@ -128,6 +130,342 @@ pub struct GraphState {
     last_tick: Option<Instant>,
     /// Bumped by every click, so a single click that turns out to be a double does nothing.
     pub click: u64,
+    /// What each node draws, worked out once per note list instead of every frame.
+    pub info: Vec<NodeInfo>,
+    /// Every writer in the graph, for the legend.
+    pub writers: BTreeSet<String>,
+    /// Indices into `edges` touching each node.
+    pub incident: Vec<Vec<u32>>,
+    by_path: HashMap<String, usize>,
+    /// Where the nodes are, indexed; rebuilt only when the positions change.
+    pub space: Space,
+    space_stamp: Option<(u64, u64)>,
+}
+
+/// The per-note facts the graph draws with, so a frame never touches the notes themselves.
+#[derive(Clone, Debug, Default)]
+pub struct NodeInfo {
+    /// The file name without `.md`: the label.
+    pub stem: SharedString,
+    /// The summary or first line: the hovered label.
+    pub title: SharedString,
+    pub writer: Option<SharedString>,
+    pub faded: bool,
+    pub thick: bool,
+}
+
+/// Graphs with at least this many nodes keep a grid of their positions, so a frame only looks
+/// at what is on screen. Smaller ones look at every node, as before.
+pub const GRID_MIN: usize = 2_000;
+
+/// Positions as a frame needs them, derived when they change instead of every frame.
+#[derive(Debug, Default)]
+pub struct Space {
+    /// Per folder group: world centre, root mean square spread, node count.
+    pub groups: Vec<(Vec2, f32, usize)>,
+    /// The smallest and largest world coordinates of the nodes.
+    pub bounds: (Vec2, Vec2),
+    grid: Option<Grid>,
+    /// Cluster levels built for these positions so far, by level.
+    clusters: std::cell::RefCell<Vec<(i32, Rc<Clusters>)>>,
+}
+
+/// The nodes merged by world cell (`2^level` world units a side) for a far view of a big
+/// graph, with the links between cells once each. Built once per layout and level, so a far
+/// frame walks the cells on screen instead of every node and link.
+#[derive(Debug)]
+pub struct Clusters {
+    cell: f32,
+    /// `(row, column)` per cluster, sorted.
+    keys: Vec<(i32, i32)>,
+    pub points: Vec<Cluster>,
+    /// Per cluster, `link_start[c]..link_start[c + 1]` in `links`: the other cluster and the
+    /// first linked node on this side (for the colour).
+    link_start: Vec<u32>,
+    links: Vec<(u32, u32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Cluster {
+    /// Mean world position of its nodes.
+    pub at: Vec2,
+    pub count: u32,
+    /// Its best linked node, which gives it its colour and size.
+    pub best: usize,
+}
+
+impl Clusters {
+    fn build(points: &[Vec2], degree: &[u32], edges: &[(usize, usize)], cell: f32) -> Self {
+        let key = |p: Vec2| ((p[1] / cell).floor() as i32, (p[0] / cell).floor() as i32);
+        let mut keyed: Vec<((i32, i32), u32)> = points
+            .iter()
+            .enumerate()
+            .map(|(index, p)| (key(*p), index as u32))
+            .collect();
+        keyed.sort_unstable();
+        let mut keys = Vec::new();
+        let mut clusters: Vec<Cluster> = Vec::new();
+        let mut sums: Vec<[f64; 2]> = Vec::new();
+        let mut of_node = vec![0u32; points.len()];
+        let links_of = |index: usize| degree.get(index).copied().unwrap_or(0);
+        for &(k, index) in &keyed {
+            let index = index as usize;
+            if keys.last() != Some(&k) {
+                keys.push(k);
+                clusters.push(Cluster {
+                    at: [0.0, 0.0],
+                    count: 0,
+                    best: index,
+                });
+                sums.push([0.0, 0.0]);
+            }
+            let c = clusters.len() - 1;
+            let cluster = &mut clusters[c];
+            cluster.count += 1;
+            if links_of(index) > links_of(cluster.best) {
+                cluster.best = index;
+            }
+            sums[c][0] += f64::from(points[index][0]);
+            sums[c][1] += f64::from(points[index][1]);
+            of_node[index] = c as u32;
+        }
+        for (cluster, sum) in clusters.iter_mut().zip(&sums) {
+            let n = f64::from(cluster.count);
+            cluster.at = [(sum[0] / n) as f32, (sum[1] / n) as f32];
+        }
+        // Links between clusters, once per pair, in both directions.
+        let mut pairs: Vec<(u32, u32, u32, u32)> = edges
+            .iter()
+            .filter_map(|&(from, to)| {
+                let (a, b) = (*of_node.get(from)?, *of_node.get(to)?);
+                (a != b).then_some(if a < b {
+                    (a, b, from as u32, to as u32)
+                } else {
+                    (b, a, to as u32, from as u32)
+                })
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs.dedup_by_key(|pair| (pair.0, pair.1));
+        let mut link_start = vec![0u32; clusters.len() + 1];
+        for &(a, b, ..) in &pairs {
+            link_start[a as usize + 1] += 1;
+            link_start[b as usize + 1] += 1;
+        }
+        for c in 0..clusters.len() {
+            link_start[c + 1] += link_start[c];
+        }
+        let mut fill = link_start.clone();
+        let mut links = vec![(0u32, 0u32); pairs.len() * 2];
+        for &(a, b, node_a, node_b) in &pairs {
+            links[fill[a as usize] as usize] = (b, node_a);
+            fill[a as usize] += 1;
+            links[fill[b as usize] as usize] = (a, node_b);
+            fill[b as usize] += 1;
+        }
+        Self {
+            cell,
+            keys,
+            points: clusters,
+            link_start,
+            links,
+        }
+    }
+
+    /// Clusters whose cell overlaps the world rectangle `lo`..`hi`.
+    pub fn near(&self, lo: Vec2, hi: Vec2, mut each: impl FnMut(usize)) {
+        let (r0, r1) = (
+            (lo[1] / self.cell).floor() as i32,
+            (hi[1] / self.cell).floor() as i32,
+        );
+        let (c0, c1) = (
+            (lo[0] / self.cell).floor() as i32,
+            (hi[0] / self.cell).floor() as i32,
+        );
+        let first = self.keys.partition_point(|k| *k < (r0, i32::MIN));
+        let last = self.keys.partition_point(|k| *k <= (r1, i32::MAX));
+        let mut at = first;
+        while at < last {
+            let row = self.keys[at].0;
+            let start = at + self.keys[at..last].partition_point(|k| *k < (row, c0));
+            let end = at + self.keys[at..last].partition_point(|k| *k <= (row, c1));
+            (start..end).for_each(&mut each);
+            at += self.keys[at..last].partition_point(|k| k.0 <= row);
+        }
+    }
+
+    /// The clusters linked to `cluster`, each with a node of the link on this side.
+    pub fn links(&self, cluster: usize) -> &[(u32, u32)] {
+        let start = self.link_start[cluster] as usize;
+        let end = self.link_start[cluster + 1] as usize;
+        &self.links[start..end]
+    }
+}
+
+/// A uniform bucket grid over the world positions (a counting sort: `start` per cell indexes
+/// `items`).
+#[derive(Debug)]
+struct Grid {
+    origin: Vec2,
+    cell: f32,
+    cols: usize,
+    rows: usize,
+    start: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Grid {
+    fn build(points: &[Vec2]) -> Self {
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in points {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
+        // About four nodes per cell, at most 1024 cells a side.
+        let cell = (span[0] * span[1] / (points.len() as f32 / 4.0).max(1.0))
+            .sqrt()
+            .max(span[0].max(span[1]) / 1024.0)
+            .max(1e-3);
+        let cols = ((span[0] / cell) as usize + 1).min(1025);
+        let rows = ((span[1] / cell) as usize + 1).min(1025);
+        let mut grid = Self {
+            origin: lo,
+            cell,
+            cols,
+            rows,
+            start: vec![0; cols * rows + 1],
+            items: vec![0; points.len()],
+        };
+        let cells: Vec<usize> = points.iter().map(|p| grid.cell_of(*p)).collect();
+        for &c in &cells {
+            grid.start[c + 1] += 1;
+        }
+        for c in 0..cols * rows {
+            grid.start[c + 1] += grid.start[c];
+        }
+        let mut fill = grid.start.clone();
+        for (index, &c) in cells.iter().enumerate() {
+            grid.items[fill[c] as usize] = index as u32;
+            fill[c] += 1;
+        }
+        grid
+    }
+
+    fn column(&self, x: f32) -> usize {
+        (((x - self.origin[0]) / self.cell).max(0.0) as usize).min(self.cols - 1)
+    }
+
+    fn row(&self, y: f32) -> usize {
+        (((y - self.origin[1]) / self.cell).max(0.0) as usize).min(self.rows - 1)
+    }
+
+    fn cell_of(&self, p: Vec2) -> usize {
+        self.row(p[1]) * self.cols + self.column(p[0])
+    }
+
+    /// Every node in the cells overlapping the world rectangle `lo`..`hi`: a superset of the
+    /// nodes inside it.
+    fn near(&self, lo: Vec2, hi: Vec2, mut each: impl FnMut(usize)) {
+        if hi[0] < self.origin[0]
+            || hi[1] < self.origin[1]
+            || lo[0] > self.origin[0] + self.cell * self.cols as f32
+            || lo[1] > self.origin[1] + self.cell * self.rows as f32
+        {
+            return;
+        }
+        let (c0, c1) = (self.column(lo[0]), self.column(hi[0]));
+        let (r0, r1) = (self.row(lo[1]), self.row(hi[1]));
+        for row in r0..=r1 {
+            let first = self.start[row * self.cols + c0] as usize;
+            let last = self.start[row * self.cols + c1 + 1] as usize;
+            for &item in &self.items[first..last] {
+                each(item as usize);
+            }
+        }
+    }
+}
+
+impl Space {
+    fn build(points: &[Vec2], groups: &[usize], group_count: usize) -> Self {
+        let mut sums = vec![[0.0f64; 3]; group_count.max(1)];
+        let last = sums.len() - 1;
+        let group_of = |index: usize| groups.get(index).copied().unwrap_or(0).min(last);
+        for (index, p) in points.iter().enumerate() {
+            let group = group_of(index);
+            sums[group][0] += f64::from(p[0]);
+            sums[group][1] += f64::from(p[1]);
+            sums[group][2] += 1.0;
+        }
+        let centers: Vec<Vec2> = sums
+            .iter()
+            .map(|s| {
+                let n = s[2].max(1.0);
+                [(s[0] / n) as f32, (s[1] / n) as f32]
+            })
+            .collect();
+        let mut spread = vec![0.0f64; sums.len()];
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for (index, p) in points.iter().enumerate() {
+            let group = group_of(index);
+            let c = centers[group];
+            spread[group] += f64::from((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2));
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        Self {
+            bounds: (lo, hi),
+            groups: sums
+                .iter()
+                .zip(centers)
+                .zip(spread)
+                .map(|((s, center), spread)| {
+                    let rms = (spread / s[2].max(1.0)).sqrt() as f32;
+                    (center, rms, s[2] as usize)
+                })
+                .collect(),
+            grid: (points.len() >= GRID_MIN).then(|| Grid::build(points)),
+            clusters: Default::default(),
+        }
+    }
+
+    /// About how many nodes lie in the world rectangle `lo`..`hi` (counted by whole grid
+    /// cells, so a little over), or `None` when not indexed. Costs the cells, not the nodes.
+    pub fn count_near(&self, lo: Vec2, hi: Vec2) -> Option<usize> {
+        let grid = self.grid.as_ref()?;
+        if hi[0] < grid.origin[0]
+            || hi[1] < grid.origin[1]
+            || lo[0] > grid.origin[0] + grid.cell * grid.cols as f32
+            || lo[1] > grid.origin[1] + grid.cell * grid.rows as f32
+        {
+            return Some(0);
+        }
+        let (c0, c1) = (grid.column(lo[0]), grid.column(hi[0]));
+        let (r0, r1) = (grid.row(lo[1]), grid.row(hi[1]));
+        Some(
+            (r0..=r1)
+                .map(|row| {
+                    (grid.start[row * grid.cols + c1 + 1] - grid.start[row * grid.cols + c0])
+                        as usize
+                })
+                .sum(),
+        )
+    }
+
+    /// Whether the nodes are indexed (big graphs).
+    pub fn indexed(&self) -> bool {
+        self.grid.is_some()
+    }
+
+    /// Calls `each` for the nodes that may lie in the world rectangle `lo`..`hi`; `None`
+    /// when the nodes are not indexed (small graphs), and the caller scans them all.
+    pub fn near(&self, lo: Vec2, hi: Vec2, each: impl FnMut(usize)) -> Option<()> {
+        self.grid.as_ref().map(|grid| grid.near(lo, hi, each))
+    }
 }
 
 impl GraphState {
@@ -148,6 +486,38 @@ impl GraphState {
             list.sort_unstable();
             list.dedup();
         }
+        self.incident = vec![Vec::new(); notes.len()];
+        for (index, &(from, to)) in self.edges.iter().enumerate() {
+            self.incident[from].push(index as u32);
+            if to != from {
+                self.incident[to].push(index as u32);
+            }
+        }
+        self.info = notes
+            .iter()
+            .map(|note| NodeInfo {
+                stem: Path::new(&note.path)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or(&note.path)
+                    .to_owned()
+                    .into(),
+                title: note_title(note).into(),
+                writer: note.note.writer().map(|writer| writer.to_owned().into()),
+                faded: is_faded(note),
+                thick: is_thick_border(note),
+            })
+            .collect();
+        self.writers = notes
+            .iter()
+            .map(|note| note.note.writer().unwrap_or("user").to_owned())
+            .collect();
+        self.by_path = notes
+            .iter()
+            .enumerate()
+            .map(|(index, note)| (note.path.clone(), index))
+            .collect();
+        self.space_stamp = None;
         self.groups = notes.iter().map(|note| folder_group(&note.path)).collect();
         let today = chrono::Utc::now().date_naive();
         self.recent = notes
@@ -192,7 +562,7 @@ impl GraphState {
                 self.runner = Some(SimRunner::start(
                     self.input.clone(),
                     GRAPH_SEED,
-                    Params::default(),
+                    Params::for_nodes(self.input.keys.len()),
                 ));
             }
         }
@@ -210,10 +580,7 @@ impl GraphState {
     /// Takes the latest positions and advances the camera. Returns whether another frame is
     /// wanted (the physics is awake, the camera is moving or the size changed).
     pub fn advance(&mut self, now: Instant) -> bool {
-        let awake = self
-            .runner
-            .as_ref()
-            .is_some_and(|runner| runner.latest(&mut self.frame));
+        let awake = self.poll();
         let viewport = self.viewport.get();
         let resized = viewport.size != self.seen_viewport.size;
         if resized {
@@ -240,9 +607,47 @@ impl GraphState {
     /// Takes the latest physics positions without touching the camera (the sidebar preview fits
     /// its own box). Returns whether the physics is still moving.
     pub fn poll(&mut self) -> bool {
-        self.runner
+        let awake = self
+            .runner
             .as_ref()
-            .is_some_and(|runner| runner.latest(&mut self.frame))
+            .is_some_and(|runner| runner.latest(&mut self.frame));
+        let stamp = (self.frame.generation, self.frame.version);
+        if self.space_stamp != Some(stamp) {
+            self.space_stamp = Some(stamp);
+            self.space = Space::build(self.positions(), &self.groups, self.input.group_count);
+        }
+        awake
+    }
+
+    /// The clusters with cells `2^level` world units wide for the current positions, built on
+    /// first use and kept until the positions change.
+    pub fn clusters(&self, level: i32) -> Rc<Clusters> {
+        let mut cache = self.space.clusters.borrow_mut();
+        if let Some((_, clusters)) = cache.iter().find(|(at, _)| *at == level) {
+            return clusters.clone();
+        }
+        let built = Rc::new(Clusters::build(
+            self.positions(),
+            &self.degree,
+            &self.edges,
+            2f32.powi(level),
+        ));
+        // A zoom moves through levels one by one; a few are enough.
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((level, built.clone()));
+        built
+    }
+
+    /// How many notes the graph has.
+    pub fn len(&self) -> usize {
+        self.info.len()
+    }
+
+    /// The node of the note at `path`.
+    pub fn index_of(&self, path: &str) -> Option<usize> {
+        self.by_path.get(path).copied()
     }
 
     /// The positions for the current notes, empty until the physics has caught up with them.
@@ -288,14 +693,30 @@ impl GraphState {
     /// The node under a point of the graph (pixels from its top left), if any.
     pub fn node_at(&self, at: Vec2) -> Option<usize> {
         let slack = 4.0;
+        let positions = self.positions();
         let mut best: Option<(usize, f32)> = None;
-        for (index, world) in self.positions().iter().enumerate() {
+        let mut check = |index: usize| {
+            let Some(world) = positions.get(index) else {
+                return;
+            };
             let screen = self.camera.to_screen(*world);
             let radius = self.radius(self.degree.get(index).copied().unwrap_or(0)) + slack;
             let d2 = (screen[0] - at[0]).powi(2) + (screen[1] - at[1]).powi(2);
-            if d2 <= radius * radius && best.is_none_or(|(_, best)| d2 < best) {
+            // Ties go to the lower index, as a scan in order would give.
+            if d2 <= radius * radius
+                && best.is_none_or(|(i, best)| d2 < best || (d2 == best && index < i))
+            {
                 best = Some((index, d2));
             }
+        };
+        // No node is wider than the largest radius, so only cells that close can hold it.
+        let zoom = self.camera.zoom.max(1e-3);
+        let reach = (node_radius(u32::MAX, zoom) + slack) / zoom;
+        let world = self.camera.to_world(at);
+        let lo = [world[0] - reach, world[1] - reach];
+        let hi = [world[0] + reach, world[1] + reach];
+        if self.space.near(lo, hi, &mut check).is_none() {
+            (0..positions.len()).for_each(check);
         }
         best.map(|(index, _)| index)
     }
@@ -605,6 +1026,7 @@ impl MemoryTab {
         self.graph.set_notes(&filtered);
     }
 
+    #[cfg(test)]
     pub fn graph_notes(&self) -> Vec<MemoryNote> {
         let notes = self.notes();
         self.graph_indices
@@ -1223,6 +1645,28 @@ pub fn writer_color(writer: Option<&str>, palette: &[Color]) -> Color {
     }
 }
 
+/// A note's display title: its summary, else its first non-empty line, else its file name.
+pub fn note_title(note: &MemoryNote) -> String {
+    note.note
+        .summary()
+        .map(str::to_owned)
+        .or_else(|| {
+            note.note
+                .body
+                .lines()
+                .map(|line| line.trim().trim_start_matches('#').trim())
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| {
+            Path::new(&note.path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or(&note.path)
+                .to_owned()
+        })
+}
+
 pub fn is_faded(note: &MemoryNote) -> bool {
     matches!(note.state, Staleness::MaybeOutdated | Staleness::AnchorLost)
         || matches!(
@@ -1452,6 +1896,55 @@ pub(crate) mod tests {
     /// `n` notes spread over the folders, each linking to a few earlier ones. Built in memory
     /// for tests and timings; nothing is written to a vault.
     pub(crate) fn synthetic_notes(n: usize, seed: u64) -> Vec<MemoryNote> {
+        synthetic_notes_named(n, seed, |index| format!("n-{index}"))
+    }
+
+    /// Like [`synthetic_notes`], with names as long and varied as real ones ("Graph labels
+    /// fade 412"), for timing text.
+    pub(crate) fn synthetic_notes_worded(n: usize, seed: u64) -> Vec<MemoryNote> {
+        const WORDS: [&str; 24] = [
+            "Graph",
+            "labels",
+            "fade",
+            "Memory",
+            "tab",
+            "vault",
+            "crash",
+            "report",
+            "Leader",
+            "keeps",
+            "going",
+            "plan",
+            "sidebar",
+            "preview",
+            "quota",
+            "refresh",
+            "Job",
+            "merge",
+            "approvals",
+            "terminal",
+            "Zoom",
+            "physics",
+            "sleep",
+            "budget",
+        ];
+        synthetic_notes_named(n, seed, |index| {
+            let mut words = Vec::new();
+            let mut rest = index.wrapping_mul(2_654_435_761);
+            for _ in 0..3 + index % 3 {
+                words.push(WORDS[rest % WORDS.len()]);
+                rest /= WORDS.len();
+                rest += index;
+            }
+            format!("{} {index}", words.join(" "))
+        })
+    }
+
+    fn synthetic_notes_named(
+        n: usize,
+        seed: u64,
+        name: impl Fn(usize) -> String,
+    ) -> Vec<MemoryNote> {
         let mut state = seed;
         let mut next = move |below: usize| {
             state = state
@@ -1459,7 +1952,7 @@ pub(crate) mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             ((state >> 33) as usize) % below.max(1)
         };
-        let path = |index: usize| format!("{}/n-{index}", FOLDERS[index % 4]);
+        let path = |index: usize| format!("{}/{}", FOLDERS[index % 4], name(index));
         (0..n)
             .map(|index| {
                 let links: Vec<String> = if index == 0 {
@@ -1592,6 +2085,77 @@ pub(crate) mod tests {
         assert_eq!(tab.graph_notes().len(), 2);
         assert_eq!(tab.bulletin_entries().len(), 1);
         assert_eq!(tab.recent_sessions().jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_position_grid_finds_every_node_in_a_rectangle() {
+        let mut state = 7_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 2000.0 - 1000.0
+        };
+        // Clustered and spread points, with duplicates.
+        let mut points: Vec<Vec2> = (0..GRID_MIN * 2).map(|_| [next(), next() * 0.3]).collect();
+        points.extend(std::iter::repeat_n([12.5, -3.0], 50));
+        let space = Space::build(&points, &vec![0; points.len()], 1);
+        assert!(space.indexed());
+        for (lo, hi) in [
+            ([-50.0, -50.0], [80.0, 20.0]),
+            ([-2000.0, -2000.0], [2000.0, 2000.0]),
+            ([900.0, 250.0], [1500.0, 900.0]),
+            ([5000.0, 5000.0], [6000.0, 6000.0]),
+        ] {
+            let mut found = Vec::new();
+            space.near(lo, hi, |index| found.push(index)).unwrap();
+            found.sort_unstable();
+            let found: HashSet<usize> = found.into_iter().collect();
+            for (index, p) in points.iter().enumerate() {
+                let inside = p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1];
+                assert!(!inside || found.contains(&index), "missed {index} at {p:?}");
+            }
+        }
+        // Folder stats: one group, its centre is the mean.
+        let mean = points.iter().fold([0.0f64; 2], |sum, p| {
+            [sum[0] + f64::from(p[0]), sum[1] + f64::from(p[1])]
+        });
+        let n = points.len() as f64;
+        let (center, _, count) = space.groups[0];
+        assert_eq!(count, points.len());
+        assert!((f64::from(center[0]) - mean[0] / n).abs() < 1e-2);
+        // Small graphs are not indexed.
+        assert!(!Space::build(&points[..10], &[0; 10], 1).indexed());
+
+        // Clusters: every node in exactly one, found by a rectangle, links once per pair.
+        let edges: Vec<(usize, usize)> = (1..points.len()).map(|i| (i, i / 2)).collect();
+        let degree = vec![1; points.len()];
+        let clusters = Clusters::build(&points, &degree, &edges, 64.0);
+        let total: u32 = clusters.points.iter().map(|cluster| cluster.count).sum();
+        assert_eq!(total as usize, points.len());
+        let mut all = Vec::new();
+        clusters.near([-5000.0, -5000.0], [5000.0, 5000.0], |k| all.push(k));
+        assert_eq!(all, (0..clusters.points.len()).collect::<Vec<_>>());
+        let mut some = Vec::new();
+        clusters.near([0.0, 0.0], [130.0, 60.0], |k| some.push(k));
+        for (k, cluster) in clusters.points.iter().enumerate() {
+            let inside = cluster.at[0] >= 0.0
+                && cluster.at[0] < 128.0
+                && cluster.at[1] >= 0.0
+                && cluster.at[1] < 64.0;
+            assert!(
+                !inside || some.contains(&k),
+                "cluster {k} at {:?}",
+                cluster.at
+            );
+        }
+        for k in 0..clusters.points.len() {
+            for &(other, _) in clusters.links(k) {
+                assert_ne!(other as usize, k);
+                let back = clusters.links(other as usize);
+                assert_eq!(back.iter().filter(|(o, _)| *o as usize == k).count(), 1);
+            }
+        }
     }
 
     #[test]

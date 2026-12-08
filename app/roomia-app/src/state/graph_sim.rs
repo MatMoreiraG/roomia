@@ -49,6 +49,23 @@ pub struct Params {
     pub max_speed: f32,
 }
 
+/// Above this many nodes the layout cools about three times faster and then stays frozen
+/// until it is woken (drag, new data, resize): a tick costs tens of milliseconds there, and a
+/// long settle would keep the view redrawing every node for many seconds.
+pub const FREEZE_LIMIT: usize = 10_000;
+
+impl Params {
+    /// The default tuning, cooling faster for graphs above [`FREEZE_LIMIT`] nodes.
+    pub fn for_nodes(nodes: usize) -> Self {
+        let mut params = Self::default();
+        if nodes > FREEZE_LIMIT {
+            params.alpha_decay = 1.0 - 0.001_f32.powf(1.0 / 100.0);
+            params.sleep_energy *= 4.0;
+        }
+        params
+    }
+}
+
 impl Default for Params {
     fn default() -> Self {
         Self {
@@ -603,6 +620,8 @@ pub struct Frame {
     pub steps: u64,
     /// Counts `set_graph` calls, so a frame is matched with the graph it belongs to.
     pub generation: u64,
+    /// Counts publishes, so a reader copies the positions only when they changed.
+    pub version: u64,
 }
 
 enum Command {
@@ -700,10 +719,15 @@ impl SimRunner {
         self.send(Command::Pause(paused), !paused);
     }
 
-    /// Copies the latest frame into `into` and returns whether more frames are coming.
+    /// Copies the latest frame into `into` and returns whether more frames are coming. The
+    /// positions are copied only when they changed since `into` was last filled, so an idle
+    /// graph costs nothing per frame however many nodes it has.
     pub fn latest(&self, into: &mut Frame) -> bool {
         let frame = self.lock();
-        into.positions.clone_from(&frame.positions);
+        if into.version != frame.version || into.positions.len() != frame.positions.len() {
+            into.positions.clone_from(&frame.positions);
+            into.version = frame.version;
+        }
         into.awake = frame.awake;
         into.steps = frame.steps;
         into.generation = frame.generation;
@@ -756,6 +780,7 @@ impl Worker {
     fn publish(&self, frame: &Mutex<Frame>) {
         let mut shared = frame.lock().unwrap_or_else(|poison| poison.into_inner());
         shared.positions.clone_from(&self.sim.pos);
+        shared.version += 1;
         shared.awake = !self.idle();
         shared.steps = self.sim.steps();
         shared.generation = self.generation;
@@ -1335,12 +1360,12 @@ mod tests {
         assert_eq!(camera.center, [1000.0, 1000.0]);
     }
 
-    /// Prints the cost of one tick at 100, 1,000 and 5,000 notes. Run with
-    /// `cargo test --release -p roomia-app sim_step_cost -- --ignored --nocapture`.
+    /// Prints the cost of one tick at 300, 5,000 and 50,000 notes. Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml sim_step_cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "timing; run by hand in release"]
     fn sim_step_cost() {
-        for n in [100, 1000, 5000] {
+        for n in [300, 5_000, 50_000] {
             let input = synthetic(n, 5, 1);
             let mut sim = GraphSim::new(&input, 1, Params::default());
             let started = Instant::now();
