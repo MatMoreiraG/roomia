@@ -1,0 +1,1223 @@
+//! The graph scene: what is on screen for a frame, built from the graph state and painted.
+
+use std::{path::Path, time::Duration};
+
+use gpui::{
+    Bounds, BoxShadow, ContentMask, Corners, FillOptions, FillRule, FontWeight, PathBuilder,
+    PathStyle, Pixels, Point, SharedString, TextAlign, Window, fill, point, px, size,
+};
+
+use super::widgets::hsla;
+use crate::{
+    state::{
+        graph_sim::Vec2,
+        memory::{self, Drag, GraphState, MemoryNote, writer_color},
+    },
+    theme::Color,
+};
+
+/// More nodes than this on screen: straight edges, no drop shadows on nodes.
+const CURVED_EDGE_LIMIT: usize = 1500;
+const SHADOW_LIMIT: usize = 800;
+/// More nodes than this on screen: each screen cell of nodes draws one plain point (no ring,
+/// shadow or label), and links are drawn once per pair of cells. The hovered node, its
+/// neighbours and the selected one still draw in full on top.
+pub(super) const POINT_LIMIT: usize = 4_000;
+/// About how many screen cells the points use at most.
+const POINT_CELLS: f32 = 12_000.0;
+/// At most this many links in point mode.
+pub(super) const POINT_EDGES: usize = 12_000;
+/// From this zoom every label on screen shows in full, up to `LABEL_LIMIT` of them.
+const LABEL_ZOOM: f32 = 1.15;
+/// The hard cap on labels per frame. Past it the hovered node, its neighbours, the selected
+/// note and then the best linked notes win, and the last ones fade out.
+const LABEL_LIMIT: usize = 300;
+/// Below `LABEL_ZOOM` labels fade in over this much zoom, the best linked first, instead of
+/// all appearing at once.
+const LABEL_FADE: f32 = 0.2;
+/// Label sizes snap to this step (pixels), so a zoom reuses a handful of shaped sizes and
+/// rasterized glyphs instead of making new ones every frame.
+const LABEL_SIZE_STEP: f32 = 0.5;
+
+/// One link as drawn: a curve from `from` to `to` that narrows from `start_width` to
+/// `end_width`, bowed sideways by `bow` times its length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct EdgeShape {
+    pub(super) from: Vec2,
+    pub(super) to: Vec2,
+    pub(super) start_width: f32,
+    pub(super) end_width: f32,
+    pub(super) bow: f32,
+}
+
+/// Links of one colour, painted as one path.
+#[derive(Debug)]
+pub(super) struct EdgeBatch {
+    pub(super) color: Color,
+    edges: Vec<EdgeShape>,
+}
+
+#[derive(Debug)]
+struct NodeDraw {
+    at: Vec2,
+    radius: f32,
+    fill: Color,
+    ring: Color,
+    ring_width: f32,
+    glow: Option<Color>,
+    shadow: Option<Color>,
+}
+
+#[derive(Debug)]
+struct LabelDraw {
+    text: SharedString,
+    /// Top centre.
+    at: Vec2,
+    color: Color,
+    size: f32,
+    bold: bool,
+    backing: Option<Color>,
+}
+
+/// A soft disc behind a folder's notes.
+#[derive(Debug)]
+struct Halo {
+    at: Vec2,
+    radius: f32,
+    color: Color,
+}
+
+/// Everything one frame of the graph draws, in pixels from the graph's top left, back to front.
+#[derive(Debug, Default)]
+pub(super) struct Scene {
+    halos: Vec<Halo>,
+    folders: Vec<LabelDraw>,
+    edges: Vec<EdgeBatch>,
+    nodes: Vec<NodeDraw>,
+    labels: Vec<LabelDraw>,
+}
+
+pub(super) fn push_edge(batches: &mut Vec<EdgeBatch>, color: Color, edge: EdgeShape) {
+    match batches.iter_mut().find(|batch| batch.color == color) {
+        Some(batch) => batch.edges.push(edge),
+        None => batches.push(EdgeBatch {
+            color,
+            edges: vec![edge],
+        }),
+    }
+}
+
+pub(super) fn note_stem(note: &MemoryNote) -> &str {
+    Path::new(&note.path)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(&note.path)
+}
+
+/// Lays out one frame: culls what is off screen, picks the level of detail, and colours
+/// everything for the hover and selection. Pure, so its cost can be measured in tests.
+///
+/// Its cost follows what is on screen, not the whole graph: big graphs find the visible nodes
+/// through the position grid and their links through each node's own list, and a crowded
+/// view turns into binned points with a bounded number of links and labels.
+pub(super) fn build_scene(
+    graph: &GraphState,
+    selected: Option<usize>,
+    theme: &crate::theme::Theme,
+) -> Scene {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let positions = graph.positions();
+    let n = graph.len();
+    if positions.len() != n || n == 0 {
+        return Scene::default();
+    }
+    let camera = graph.camera;
+    let zoom = camera.zoom;
+    let size = camera.viewport;
+    // The held node sits under the pointer now, not one physics tick later.
+    let held = match graph.drag {
+        Drag::Node {
+            node, grab, last, ..
+        } if node < n => Some((node, [last[0] + grab[0] * zoom, last[1] + grab[1] * zoom])),
+        _ => None,
+    };
+    let at = |index: usize| -> Vec2 {
+        match held {
+            Some((node, point)) if node == index => point,
+            _ => camera.to_screen(positions[index]),
+        }
+    };
+    let degree = |index: usize| graph.degree.get(index).copied().unwrap_or(0);
+    let radius = |index: usize| graph.radius(degree(index));
+    let inside = |p: Vec2, margin: f32| {
+        p[0] >= -margin && p[1] >= -margin && p[0] <= size[0] + margin && p[1] <= size[1] + margin
+    };
+
+    // A crowded view of a big graph draws clusters (point mode): the grid says how crowded
+    // without looking at the nodes.
+    let reach = memory::node_radius(u32::MAX, zoom) + 2.0;
+    let lo = camera.to_world([-reach, -reach]);
+    let hi = camera.to_world([size[0] + reach, size[1] + reach]);
+    let indexed = graph.space.indexed();
+    let points = graph
+        .space
+        .count_near(lo, hi)
+        .is_some_and(|count| count > POINT_LIMIT);
+    let hover = graph.hover;
+
+    // The nodes drawn one by one: every one on screen (in index order for small graphs, in
+    // grid order for big ones, with a mask to ask about any node), or in point mode only the
+    // hovered neighbourhood and the selected note.
+    let mut visible: Vec<usize> = Vec::new();
+    let mut mask = vec![false; if indexed && !points { n } else { 0 }];
+    {
+        let mut consider = |index: usize| {
+            if index >= n || !inside(at(index), radius(index) + 2.0) {
+                return;
+            }
+            if let Some(seen) = mask.get_mut(index) {
+                if *seen {
+                    return;
+                }
+                *seen = true;
+            } else if points && visible.contains(&index) {
+                return;
+            }
+            visible.push(index);
+        };
+        if points {
+            if let Some(hover) = hover {
+                consider(hover);
+                for &next in graph
+                    .neighbours
+                    .get(hover)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                {
+                    consider(next);
+                }
+            }
+            selected.into_iter().for_each(&mut consider);
+        } else if graph.space.near(lo, hi, &mut consider).is_none() {
+            (0..n).for_each(consider);
+        } else if let Some((node, _)) = held {
+            consider(node);
+        }
+    }
+    let shown = |index: usize| mask.get(index).copied().unwrap_or(false);
+    let visible_count = visible.len();
+    let curved = !points && visible_count <= CURVED_EDGE_LIMIT && zoom >= 0.2;
+    let color = |index: usize| writer_color(graph.info[index].writer.as_deref(), &c.writers);
+    let base = theme.backdrop(c.base);
+
+    // Folder halos and names, from where each folder's notes are (kept per physics frame).
+    // In steps, so the shaped folder names are reused while zooming.
+    let folder_alpha = (((2.2 - zoom) / 1.4).clamp(0.0, 1.0) * 16.0).round() / 16.0 * 0.9;
+    let mut halos = Vec::new();
+    let mut folders = Vec::new();
+    for (group, &(world, rms, count)) in graph.space.groups.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let center = camera.to_screen(world);
+        let rms = rms * zoom;
+        let reach = rms * 1.25 + 24.0 * zoom.min(1.5);
+        if !inside(center, reach) {
+            continue;
+        }
+        halos.push(Halo {
+            at: center,
+            radius: reach,
+            color: c.raised.alpha(0.55),
+        });
+        if folder_alpha > 0.01 {
+            folders.push(LabelDraw {
+                text: memory::FOLDERS
+                    .get(group)
+                    .copied()
+                    .unwrap_or("other")
+                    .into(),
+                at: [center[0], center[1] - rms - s.text_title * 2.0],
+                color: c.muted.fade(folder_alpha),
+                size: s.text_title,
+                bold: true,
+                backing: None,
+            });
+        }
+    }
+
+    // The links worth a look: every one in a small graph, else those touching a visible
+    // node, each once; in point mode only the hovered node's (the rest go cluster to cluster).
+    let mut candidates: Vec<usize> = Vec::new();
+    if points {
+        if let Some(hover) = hover {
+            let own = graph.incident.get(hover).map(Vec::as_slice).unwrap_or(&[]);
+            candidates.extend(own.iter().map(|&edge| edge as usize));
+        }
+    } else if indexed {
+        for &node in &visible {
+            for &edge in graph.incident.get(node).map(Vec::as_slice).unwrap_or(&[]) {
+                let (from, to) = graph.edges[edge as usize];
+                let other = if from == node { to } else { from };
+                if from == node || !shown(other) {
+                    candidates.push(edge as usize);
+                }
+            }
+        }
+    } else {
+        candidates.extend(0..graph.edges.len());
+    }
+
+    // Point mode: the cluster level whose cells are about `POINT_CELLS` to the screen, and the
+    // clusters on screen (in cluster order, so a binary search finds them).
+    let mut clusters = None;
+    let mut shown_clusters: Vec<usize> = Vec::new();
+    if points {
+        let cell = (size[0] * size[1] / POINT_CELLS).sqrt().max(3.0);
+        let level = (cell / zoom).log2().ceil() as i32;
+        let level_clusters = graph.clusters(level);
+        level_clusters.near(lo, hi, |cluster| shown_clusters.push(cluster));
+        clusters = Some((level_clusters, 2f32.powi(level) * zoom));
+    }
+
+    // Links, dimmed under a hover except the hovered node's own, which are drawn last.
+    let width = (1.1 * zoom).clamp(0.6, 3.2);
+    let (mut dim, mut normal, mut lit) = (Vec::new(), Vec::new(), Vec::new());
+    let mut add_link = |from: usize, a: Vec2, b: Vec2, touches: bool| {
+        let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let margin = length * 0.15 + 4.0;
+        if a[0].max(b[0]) < -margin
+            || a[1].max(b[1]) < -margin
+            || a[0].min(b[0]) > size[0] + margin
+            || a[1].min(b[1]) > size[1] + margin
+        {
+            return;
+        }
+        if !curved && length < 1.5 {
+            return;
+        }
+        let shape = EdgeShape {
+            from: a,
+            to: b,
+            start_width: if curved { width * 1.7 } else { width },
+            end_width: if curved { width * 0.45 } else { width },
+            bow: if curved { 0.12 } else { 0.0 },
+        };
+        if touches {
+            push_edge(&mut lit, color(from).alpha(0.9), shape);
+        } else if hover.is_some() {
+            push_edge(&mut dim, c.line_soft.alpha(0.08), shape);
+        } else {
+            push_edge(&mut normal, color(from).alpha(0.32), shape);
+        }
+    };
+    for edge in candidates {
+        let (from, to) = graph.edges[edge];
+        let touches = hover.is_some_and(|hover| hover == from || hover == to);
+        add_link(from, at(from), at(to), touches);
+    }
+    if let Some((clusters, _)) = &clusters {
+        let mut drawn = 0;
+        'links: for &cluster in &shown_clusters {
+            for &(other, node) in clusters.links(cluster) {
+                let other = other as usize;
+                if cluster < other || shown_clusters.binary_search(&other).is_err() {
+                    if drawn >= POINT_EDGES {
+                        break 'links;
+                    }
+                    drawn += 1;
+                    let a = camera.to_screen(clusters.points[cluster].at);
+                    let b = camera.to_screen(clusters.points[other].at);
+                    add_link(node as usize, a, b, false);
+                }
+            }
+        }
+    }
+    let mut edges = dim;
+    edges.append(&mut normal);
+    edges.append(&mut lit);
+
+    // One node drawn in full: ring, glow and shadow as the view allows.
+    let shadows = !points && visible_count <= SHADOW_LIMIT;
+    let full_node = |index: usize| -> NodeDraw {
+        let info = &graph.info[index];
+        let dimmed = hover.is_some() && !graph.lit(index);
+        let hovered = hover == Some(index);
+        let mut fill = color(index);
+        if info.faded {
+            fill = fill.fade(theme.opacity.missing);
+        }
+        if dimmed {
+            fill = fill.fade(0.22);
+        }
+        let chosen = selected == Some(index);
+        let r = radius(index) * if hovered { 1.25 } else { 1.0 };
+        let recent = graph.recent.get(index).copied().unwrap_or(false);
+        NodeDraw {
+            at: at(index),
+            radius: r,
+            fill: if info.thick { fill.fade(0.45) } else { fill },
+            ring: if chosen {
+                c.accent
+            } else if info.thick {
+                fill
+            } else {
+                base
+            },
+            ring_width: if chosen || info.thick {
+                (r * 0.28).clamp(1.2, 3.0)
+            } else {
+                (r * 0.16).clamp(0.6, 1.4)
+            },
+            glow: if hovered {
+                Some(color(index).alpha(0.75))
+            } else if recent && !dimmed && shadows {
+                Some(color(index).alpha(0.45))
+            } else {
+                None
+            },
+            shadow: (shadows && !dimmed && r > 2.5).then_some(c.shadow),
+        }
+    };
+
+    // Nodes back to front: dimmed first, then by links, so hubs and the lit ones sit on top.
+    // The index breaks ties, so big graphs (visible in grid order) draw the same every frame.
+    let key = |index: usize| (graph.lit(index), hover == Some(index), degree(index), index);
+    let mut nodes = Vec::new();
+    if let Some((clusters, cell)) = &clusters {
+        let mut order = shown_clusters.clone();
+        order.sort_by_key(|&cluster| (degree(clusters.points[cluster].best), cluster));
+        nodes.reserve(order.len() + visible.len());
+        for cluster in order {
+            let point = clusters.points[cluster];
+            let mut fill = color(point.best);
+            if graph.info[point.best].faded {
+                fill = fill.fade(theme.opacity.missing);
+            }
+            if hover.is_some() {
+                fill = fill.fade(0.22);
+            }
+            nodes.push(NodeDraw {
+                at: camera.to_screen(point.at),
+                radius: radius(point.best).min(cell * 0.6).max(1.6),
+                fill,
+                ring: base,
+                ring_width: 0.0,
+                glow: None,
+                shadow: None,
+            });
+        }
+    }
+    // In point mode `visible` is only the hovered neighbourhood and the selected note, which
+    // keep their full look on top.
+    let mut order = visible.clone();
+    order.sort_by_key(|&index| key(index));
+    nodes.reserve(order.len());
+    nodes.extend(order.into_iter().map(full_node));
+
+    // Labels: at most `LABEL_LIMIT`, by priority (hovered, its neighbours, the selected note,
+    // then links), fading in with zoom (hubs first) and out at the end of the budget.
+    let label_size = (s.text_small * zoom.powf(0.2).clamp(0.9, 1.25) / LABEL_SIZE_STEP).round()
+        * LABEL_SIZE_STEP;
+    let first_label_zoom = LABEL_ZOOM - 0.1 - LABEL_FADE;
+    let all_labels = zoom > first_label_zoom;
+    // In point mode the best linked note of each cluster on screen may get a label too.
+    let mut pool = visible;
+    if let Some((clusters, _)) = &clusters
+        && all_labels
+    {
+        pool.extend(
+            shown_clusters
+                .iter()
+                .map(|&cluster| clusters.points[cluster].best),
+        );
+        pool.sort_unstable();
+        pool.dedup();
+        pool.retain(|&index| inside(at(index), radius(index) + 2.0));
+    }
+    // (class, links, tie break, node); higher sorts first.
+    let mut picks: Vec<(u8, u32, usize, usize)> = pool
+        .iter()
+        .copied()
+        .filter_map(|index| {
+            let lit = graph.lit(index);
+            let chosen = selected == Some(index);
+            if !(lit || all_labels) {
+                return None;
+            }
+            let class = 4 * u8::from(hover == Some(index)) + 2 * u8::from(lit) + u8::from(chosen);
+            Some((class, degree(index), usize::MAX - index, index))
+        })
+        .collect();
+    let candidates = picks.len();
+    if picks.len() > LABEL_LIMIT {
+        picks.select_nth_unstable_by(LABEL_LIMIT - 1, |a, b| b.cmp(a));
+        picks.truncate(LABEL_LIMIT);
+    }
+    picks.sort_unstable_by(|a, b| b.cmp(a));
+    let lit_count = picks.iter().filter(|pick| pick.0 >= 2).count();
+    let plain = (picks.len() - lit_count).max(1) as f32;
+    let mut labels = Vec::with_capacity(picks.len());
+    for (rank, &(class, _, _, index)) in picks.iter().enumerate().rev() {
+        let lit_here = class >= 2;
+        let mut alpha = 1.0;
+        if !lit_here {
+            let q = (rank - lit_count) as f32 / plain;
+            let start = LABEL_ZOOM - 0.1 - LABEL_FADE * (1.0 - q);
+            alpha *= ((zoom - start) / 0.1).clamp(0.0, 1.0);
+            if candidates > LABEL_LIMIT {
+                alpha *= ((LABEL_LIMIT - rank) as f32 / 40.0).clamp(0.0, 1.0);
+            }
+            // A few steps of fade, so shaped lines are reused while it changes.
+            alpha = (alpha * 8.0).round() / 8.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+        }
+        let info = &graph.info[index];
+        let hovered = hover == Some(index);
+        let quiet = hover.is_some() && !lit_here;
+        let p = at(index);
+        labels.push(LabelDraw {
+            text: if hovered {
+                info.title.clone()
+            } else {
+                info.stem.clone()
+            },
+            at: [
+                p[0],
+                p[1] + radius(index) * if hovered { 1.25 } else { 1.0 } + 3.0,
+            ],
+            color: if quiet {
+                c.faint.fade(0.4 * alpha)
+            } else {
+                c.text.fade(alpha)
+            },
+            size: label_size,
+            bold: hovered,
+            backing: (!quiet).then_some(base.alpha(0.72 * alpha)),
+        });
+    }
+
+    Scene {
+        halos,
+        folders,
+        edges,
+        nodes,
+        labels,
+    }
+}
+
+/// Adds one tapered, bowed link to a fill path. `origin` is the graph's window position.
+fn add_edge(path: &mut PathBuilder, edge: &EdgeShape, origin: Point<Pixels>) {
+    let at = |p: Vec2| origin + point(px(p[0]), px(p[1]));
+    let d = [edge.to[0] - edge.from[0], edge.to[1] - edge.from[1]];
+    let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    if length < 0.01 {
+        return;
+    }
+    let normal = [-d[1] / length, d[0] / length];
+    let (w0, w1) = (edge.start_width * 0.5, edge.end_width * 0.5);
+    if edge.bow == 0.0 {
+        path.move_to(at([
+            edge.from[0] + normal[0] * w0,
+            edge.from[1] + normal[1] * w0,
+        ]));
+        path.line_to(at([
+            edge.to[0] + normal[0] * w1,
+            edge.to[1] + normal[1] * w1,
+        ]));
+        path.line_to(at([
+            edge.to[0] - normal[0] * w1,
+            edge.to[1] - normal[1] * w1,
+        ]));
+        path.line_to(at([
+            edge.from[0] - normal[0] * w0,
+            edge.from[1] - normal[1] * w0,
+        ]));
+        path.close();
+        return;
+    }
+    let bend = edge.bow * length;
+    let ctrl = [
+        (edge.from[0] + edge.to[0]) * 0.5 + normal[0] * bend,
+        (edge.from[1] + edge.to[1]) * 0.5 + normal[1] * bend,
+    ];
+    let unit_normal = |a: Vec2, b: Vec2| {
+        let t = [b[0] - a[0], b[1] - a[1]];
+        let l = (t[0] * t[0] + t[1] * t[1]).sqrt().max(1e-4);
+        [-t[1] / l, t[0] / l]
+    };
+    let n0 = unit_normal(edge.from, ctrl);
+    let n1 = unit_normal(ctrl, edge.to);
+    let wc = (w0 + w1) * 0.5;
+    path.move_to(at([edge.from[0] + n0[0] * w0, edge.from[1] + n0[1] * w0]));
+    path.curve_to(
+        at([edge.to[0] + n1[0] * w1, edge.to[1] + n1[1] * w1]),
+        at([ctrl[0] + normal[0] * wc, ctrl[1] + normal[1] * wc]),
+    );
+    path.line_to(at([edge.to[0] - n1[0] * w1, edge.to[1] - n1[1] * w1]));
+    path.curve_to(
+        at([edge.from[0] - n0[0] * w0, edge.from[1] - n0[1] * w0]),
+        at([ctrl[0] - normal[0] * wc, ctrl[1] - normal[1] * wc]),
+    );
+    path.close();
+}
+
+/// The links of one batch as a single filled path (non-zero, so crossings stay solid).
+pub(super) fn edge_path(batch: &EdgeBatch, origin: Point<Pixels>) -> Option<gpui::Path> {
+    let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::NonZero,
+    }));
+    for edge in &batch.edges {
+        add_edge(&mut path, edge, origin);
+    }
+    path.build().ok()
+}
+
+pub(super) fn disc(origin: Point<Pixels>, center: Vec2, radius: f32) -> Bounds<Pixels> {
+    Bounds {
+        origin: origin + point(px(center[0] - radius), px(center[1] - radius)),
+        size: size(px(radius * 2.0), px(radius * 2.0)),
+    }
+}
+
+/// Paints a scene with GPUI's GPU primitives: shadows for halos, glows and depth, analytic
+/// anti-aliased fill paths for the links, rounded quads for the nodes, shaped text for labels.
+pub(super) fn paint_scene(
+    scene: &Scene,
+    bounds: Bounds<Pixels>,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    let origin = bounds.origin;
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for halo in &scene.halos {
+            let area = disc(origin, halo.at, halo.radius);
+            window.paint_drop_shadows(
+                area,
+                Corners::all(px(halo.radius)),
+                &[BoxShadow::new(px(0.0), px(0.0), hsla(halo.color))
+                    .blur_radius(px(halo.radius * 0.6))],
+            );
+        }
+        for label in &scene.folders {
+            paint_label(label, origin, window, cx);
+        }
+        for batch in &scene.edges {
+            if let Some(path) = edge_path(batch, origin) {
+                window.paint_path(path, hsla(batch.color));
+            }
+        }
+        for node in &scene.nodes {
+            let area = disc(origin, node.at, node.radius);
+            let round = Corners::all(px(node.radius));
+            if let Some(shadow) = node.shadow {
+                window.paint_drop_shadows(
+                    area,
+                    round,
+                    &[
+                        BoxShadow::new(px(0.0), px(node.radius * 0.3 + 0.5), hsla(shadow))
+                            .blur_radius(px(node.radius * 0.7 + 1.0)),
+                    ],
+                );
+            }
+            if let Some(glow) = node.glow {
+                window.paint_drop_shadows(
+                    area,
+                    round,
+                    &[BoxShadow::new(px(0.0), px(0.0), hsla(glow))
+                        .blur_radius(px(node.radius * 1.4 + 4.0))
+                        .spread_radius(px(node.radius * 0.25))],
+                );
+            }
+            window.paint_quad(
+                fill(area, hsla(node.fill))
+                    .corner_radii(px(node.radius))
+                    .border_widths(px(node.ring_width))
+                    .border_color(hsla(node.ring)),
+            );
+        }
+        for label in &scene.labels {
+            paint_label(label, origin, window, cx);
+        }
+    });
+    LABEL_LINES.with_borrow_mut(LabelLines::end_frame);
+}
+
+/// With `ROOMIA_GRAPH_TIMING` set, prints the mean scene build and paint time (UI thread,
+/// recording only; the GPU work is not in it) and the label cache's hits every 120 frames.
+pub(super) fn frame_timing(built: Duration, painted: Duration, scene: &Scene) {
+    thread_local! {
+        static ON: bool = std::env::var_os("ROOMIA_GRAPH_TIMING").is_some();
+        static SUM: std::cell::Cell<(u32, Duration, Duration)> =
+            const { std::cell::Cell::new((0, Duration::ZERO, Duration::ZERO)) };
+    }
+    if !ON.with(|on| *on) {
+        return;
+    }
+    let (frames, build, paint) = SUM.get();
+    let (frames, build, paint) = (frames + 1, build + built, paint + painted);
+    if frames < 120 {
+        SUM.set((frames, build, paint));
+        return;
+    }
+    SUM.set((0, Duration::ZERO, Duration::ZERO));
+    let (hits, misses, kept) = LABEL_LINES.with_borrow_mut(|lines| {
+        let counts = (lines.hits, lines.misses, lines.lines.len());
+        (lines.hits, lines.misses) = (0, 0);
+        counts
+    });
+    eprintln!(
+        "graph: build {:.2} ms, paint {:.2} ms per frame; {} nodes, {} labels; \
+         label lines {hits} reused, {misses} shaped, {kept} kept",
+        build.as_secs_f64() * 1000.0 / f64::from(frames),
+        paint.as_secs_f64() * 1000.0 / f64::from(frames),
+        scene.nodes.len(),
+        scene.labels.len(),
+    );
+}
+
+/// What a shaped label line depends on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LabelKey {
+    text: SharedString,
+    font: gpui::Font,
+    size: u32,
+    /// `0xRRGGBB` and the alpha's bits: a shaped line carries its colour.
+    color: (u32, u32),
+}
+
+/// Shaped label lines kept across frames. GPUI's own line cache only keeps the last frame's
+/// lines; this one keeps a label shaped while it stays on screen or comes back soon, so
+/// panning and zooming (with sizes snapped to `LABEL_SIZE_STEP`) shape almost nothing.
+#[derive(Default)]
+struct LabelLines {
+    frame: u64,
+    lines: std::collections::HashMap<LabelKey, (gpui::ShapedLine, u64)>,
+    hits: u64,
+    misses: u64,
+}
+
+/// Lines kept before old ones are dropped.
+const LABEL_LINES_KEEP: usize = 4 * LABEL_LIMIT;
+
+impl LabelLines {
+    fn line(
+        &mut self,
+        key: LabelKey,
+        shape: impl FnOnce(&LabelKey) -> gpui::ShapedLine,
+    ) -> gpui::ShapedLine {
+        let frame = self.frame;
+        if let Some((line, used)) = self.lines.get_mut(&key) {
+            *used = frame;
+            self.hits += 1;
+            return line.clone();
+        }
+        self.misses += 1;
+        let line = shape(&key);
+        self.lines.insert(key, (line.clone(), frame));
+        line
+    }
+
+    fn end_frame(&mut self) {
+        if self.lines.len() > LABEL_LINES_KEEP {
+            let frame = self.frame;
+            // Keep what was used in the last second or so, else only this frame's.
+            self.lines.retain(|_, (_, used)| frame - *used < 60);
+            if self.lines.len() > 2 * LABEL_LINES_KEEP {
+                self.lines.retain(|_, (_, used)| *used == frame);
+            }
+        }
+        self.frame += 1;
+    }
+}
+
+thread_local! {
+    /// The paint runs on the UI thread only; one cache serves every graph view.
+    static LABEL_LINES: std::cell::RefCell<LabelLines> = std::cell::RefCell::default();
+}
+
+fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx: &mut gpui::App) {
+    let style = window.text_style();
+    let mut font = style.font();
+    if label.bold {
+        font.weight = FontWeight::SEMIBOLD;
+    }
+    let key = LabelKey {
+        text: label.text.clone(),
+        font,
+        size: label.size.to_bits(),
+        color: (label.color.rgb_u32(), label.color.a.to_bits()),
+    };
+    let line = LABEL_LINES.with_borrow_mut(|lines| {
+        lines.line(key, |key| {
+            let mut run = style.to_run(key.text.len());
+            run.font = key.font.clone();
+            run.color = hsla(label.color);
+            window
+                .text_system()
+                .shape_line(key.text.clone(), px(label.size), &[run], None)
+        })
+    });
+    let width = f32::from(line.width());
+    let height = label.size * 1.3;
+    let left = label.at[0] - width * 0.5;
+    if let Some(backing) = label.backing {
+        let pad = label.size * 0.35;
+        window.paint_quad(
+            fill(
+                Bounds {
+                    origin: origin + point(px(left - pad), px(label.at[1])),
+                    size: size(px(width + pad * 2.0), px(height)),
+                },
+                hsla(backing),
+            )
+            .corner_radii(px(height * 0.5)),
+        );
+    }
+    let _ = line.paint(
+        origin + point(px(left), px(label.at[1])),
+        px(height),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
+    use crate::state::memory::{Viewport, note_title};
+    use std::time::Instant;
+
+    /// Shows the graph for `notes` in an 1200 by 800 view and waits until the physics sleeps.
+    fn settled(notes: &[MemoryNote]) -> GraphState {
+        let mut graph = GraphState::default();
+        graph.set_notes(notes);
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [1200.0, 800.0],
+        });
+        graph.show();
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while graph.advance(Instant::now()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        settle_camera(&mut graph);
+        graph
+    }
+
+    /// Runs the camera on a made-up 60 Hz clock until it stops moving.
+    fn settle_camera(graph: &mut GraphState) {
+        let mut at = Instant::now();
+        for _ in 0..600 {
+            at += Duration::from_millis(16);
+            if !graph.advance(at) {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_draws_every_note_in_view_and_labels_the_hovered_one() {
+        let notes = synthetic_notes(60, 3);
+        let theme = crate::theme::Theme::default();
+        let mut graph = settled(&notes);
+        assert_eq!(graph.positions().len(), 60);
+        let scene = build_scene(&graph, None, &theme);
+        // Fit all keeps every note on screen.
+        assert_eq!(scene.nodes.len(), 60);
+        let links: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
+        assert_eq!(links, graph.edges.len());
+        for batch in &scene.edges {
+            assert!(edge_path(batch, Point::default()).is_some());
+        }
+
+        let hovered = graph
+            .degree
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, d)| **d)
+            .unwrap()
+            .0;
+        graph.hover = Some(hovered);
+        let lit = build_scene(&graph, None, &theme);
+        let title = note_title(&notes[hovered]);
+        assert!(lit.labels.iter().any(|label| label.text.as_ref() == title));
+        // The hovered note is drawn last, on top.
+        let top = lit.nodes.last().unwrap().at;
+        let at = graph.camera.to_screen(graph.positions()[hovered]);
+        assert!((top[0] - at[0]).abs() < 0.01 && (top[1] - at[1]).abs() < 0.01);
+    }
+
+    /// The graph for `notes` where the physics first placed it (not settled), fitted to an
+    /// 1200 by 800 view, physics paused: fast enough for thousands of notes in a debug test.
+    fn placed(notes: &[MemoryNote]) -> GraphState {
+        let mut graph = GraphState::default();
+        graph.set_notes(notes);
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [1200.0, 800.0],
+        });
+        graph.show();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while graph.positions().len() != notes.len() && Instant::now() < deadline {
+            graph.advance(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        graph.hide();
+        graph.poll();
+        graph.camera.fit();
+        settle_camera(&mut graph);
+        graph
+    }
+
+    fn label_alpha(scene: &Scene, theme: &crate::theme::Theme) -> Vec<f32> {
+        let full = theme.colors.text.a;
+        scene
+            .labels
+            .iter()
+            .map(|label| label.color.a / full)
+            .collect()
+    }
+
+    #[test]
+    fn labels_fade_in_by_links_and_show_in_full_once_zoomed_in() {
+        let notes = synthetic_notes(60, 3);
+        let theme = crate::theme::Theme::default();
+        let mut graph = placed(&notes);
+        let center = [600.0, 400.0];
+        let zoom_to = |graph: &mut GraphState, zoom: f32| {
+            graph.camera.zoom_at(center, zoom / graph.camera.zoom);
+            settle_camera(graph);
+        };
+        // Far out: no names.
+        zoom_to(&mut graph, 0.5);
+        assert!(build_scene(&graph, None, &theme).labels.is_empty());
+        // Halfway through the fade: some names, the best linked first.
+        zoom_to(&mut graph, LABEL_ZOOM - 0.1 - LABEL_FADE * 0.5);
+        let scene = build_scene(&graph, None, &theme);
+        let visible = scene.nodes.len();
+        assert!(!scene.labels.is_empty() && scene.labels.len() < visible);
+        let degree_of = |text: &str| {
+            let index = graph
+                .info
+                .iter()
+                .position(|info| info.stem.as_ref() == text)
+                .unwrap();
+            graph.degree[index]
+        };
+        let shown_min = scene
+            .labels
+            .iter()
+            .map(|l| degree_of(&l.text))
+            .min()
+            .unwrap();
+        let hidden_max = graph
+            .info
+            .iter()
+            .enumerate()
+            .filter(|(index, info)| {
+                let p = graph.camera.to_screen(graph.positions()[*index]);
+                (0.0..1200.0).contains(&p[0])
+                    && (0.0..800.0).contains(&p[1])
+                    && !scene.labels.iter().any(|l| l.text == info.stem)
+            })
+            .map(|(index, _)| graph.degree[index])
+            .max()
+            .unwrap_or(0);
+        assert!(shown_min >= hidden_max, "{shown_min} < {hidden_max}");
+        // Zoomed in: every visible name, in full, as before.
+        zoom_to(&mut graph, LABEL_ZOOM);
+        let scene = build_scene(&graph, None, &theme);
+        assert_eq!(scene.labels.len(), scene.nodes.len());
+        assert!(
+            label_alpha(&scene, &theme)
+                .iter()
+                .all(|a| (a - 1.0).abs() < 1e-4)
+        );
+        // Sizes snap, so a zoom reuses shaped lines.
+        for label in &scene.labels {
+            assert_eq!(label.size % LABEL_SIZE_STEP, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_crowded_view_draws_points_within_budgets_and_keeps_the_hover_on_top() {
+        let notes = synthetic_notes(POINT_LIMIT * 2, 5);
+        let theme = crate::theme::Theme::default();
+        let mut graph = placed(&notes);
+        let scene = build_scene(&graph, None, &theme);
+        let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
+        assert!(
+            scene.nodes.len() < notes.len(),
+            "not binned: {}",
+            scene.nodes.len()
+        );
+        assert!(scene.nodes.len() as f32 <= POINT_CELLS * 1.2);
+        assert!(
+            scene
+                .nodes
+                .iter()
+                .all(|node| node.shadow.is_none() && node.ring_width == 0.0)
+        );
+        assert!(edges <= POINT_EDGES);
+        assert!(scene.labels.len() <= LABEL_LIMIT);
+
+        let hub = (0..notes.len())
+            .max_by_key(|&index| graph.degree[index])
+            .unwrap();
+        graph.hover = Some(hub);
+        let scene = build_scene(&graph, Some(hub), &theme);
+        let top = scene.nodes.last().unwrap();
+        let at = graph.camera.to_screen(graph.positions()[hub]);
+        assert!((top.at[0] - at[0]).abs() < 0.01 && (top.at[1] - at[1]).abs() < 0.01);
+        assert!(top.ring_width > 0.0, "the hovered node keeps its full look");
+        assert!(
+            scene
+                .labels
+                .iter()
+                .any(|label| label.text == graph.info[hub].title)
+        );
+
+        // Zoomed in on a corner: only what is on screen, drawn in full, labels capped.
+        graph.hover = None;
+        graph.camera.zoom_at([600.0, 400.0], 6.0);
+        settle_camera(&mut graph);
+        let scene = build_scene(&graph, None, &theme);
+        assert!(scene.nodes.len() < POINT_LIMIT);
+        assert!(scene.labels.len() <= LABEL_LIMIT);
+        let brute = (0..notes.len())
+            .filter(|&index| {
+                let p = graph.camera.to_screen(graph.positions()[index]);
+                let r = graph.radius(graph.degree[index]) + 2.0;
+                p[0] >= -r && p[1] >= -r && p[0] <= 1200.0 + r && p[1] <= 800.0 + r
+            })
+            .count();
+        assert_eq!(
+            scene.nodes.len(),
+            brute,
+            "the grid finds exactly the visible nodes"
+        );
+    }
+
+    /// The platform's text shaper (cosmic-text on Linux) and a UI font, as the paint uses them,
+    /// for timing label shaping without a window. `None` when no font can be resolved.
+    fn bench_text() -> Option<(std::sync::Arc<dyn gpui::PlatformTextSystem>, gpui::FontId)> {
+        let text = gpui_platform::current_platform(true).text_system();
+        let theme = crate::theme::Theme::default();
+        let installed: Vec<String> = text.all_font_names();
+        let family = theme
+            .fonts
+            .ui
+            .iter()
+            .find(|family| {
+                installed
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(family))
+            })
+            .cloned()
+            .or_else(|| installed.first().cloned())?;
+        let id = text.font_id(&gpui::font(SharedString::from(family))).ok()?;
+        Some((text, id))
+    }
+
+    /// Zooms in around the middle until no more than `LABEL_LIMIT` notes are on screen and the
+    /// zoom is past `LABEL_ZOOM`: the view where every name shows.
+    fn zoom_to_labels(graph: &mut GraphState, theme: &crate::theme::Theme) {
+        for _ in 0..80 {
+            let scene = build_scene(graph, None, theme);
+            if graph.camera.zoom >= LABEL_ZOOM && scene.nodes.len() <= LABEL_LIMIT {
+                return;
+            }
+            graph.camera.zoom_at([600.0, 400.0], 1.15);
+            settle_camera(graph);
+        }
+    }
+
+    /// One frame's cost on the UI thread, in ms: what the view does before the scene
+    /// (`prep`), the scene, the link paths and the label shaping. `zooming` gives the labels a
+    /// new size every frame, as a wheel zoom does; GPUI's own line cache only keeps the last
+    /// frame's layouts, keyed by size, so every label is shaped again then.
+    #[derive(Default)]
+    struct FrameCost {
+        prep: f64,
+        scene: f64,
+        paths: f64,
+        shape: f64,
+        raster: f64,
+        first: f64,
+        nodes: usize,
+        labels: usize,
+        shaped: usize,
+        rastered: usize,
+    }
+
+    fn frame_cost(
+        graph: &mut GraphState,
+        notes: &[MemoryNote],
+        theme: &crate::theme::Theme,
+        text: Option<&(std::sync::Arc<dyn gpui::PlatformTextSystem>, gpui::FontId)>,
+        zooming: bool,
+    ) -> FrameCost {
+        let rounds = 20;
+        let mut cost = FrameCost::default();
+        let mut seen = std::collections::HashSet::new();
+        let mut atlas = std::collections::HashSet::new();
+        let mut glyphs = Vec::new();
+        let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+        for round in 0..=rounds {
+            if zooming {
+                // A slow wheel zoom in: a new zoom, so a new label size, every frame.
+                graph.camera.zoom_at([600.0, 400.0], 1.01);
+                settle_camera(graph);
+            }
+            let started = Instant::now();
+            // What `memory_graph_view` does every frame before the scene.
+            let writers = graph.writers.clone();
+            assert!(!writers.is_empty());
+            let selected = graph.index_of(&notes[0].path);
+            cost.prep += ms(started);
+            let started = Instant::now();
+            let scene = build_scene(graph, selected, theme);
+            cost.scene += ms(started);
+            let started = Instant::now();
+            for batch in &scene.edges {
+                let _ = edge_path(batch, Point::default());
+            }
+            cost.paths += ms(started);
+            cost.nodes = scene.nodes.len();
+            cost.labels = scene.labels.len() + scene.folders.len();
+            let started = Instant::now();
+            if let Some((system, font)) = text {
+                // `LabelLines`: a line shaped once is kept while it is used.
+                for label in scene.labels.iter().chain(&scene.folders) {
+                    let key = (
+                        label.text.clone(),
+                        label.size.to_bits(),
+                        label.bold,
+                        label.color.rgb_u32(),
+                        label.color.a.to_bits(),
+                    );
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let runs = [gpui::FontRun {
+                        len: label.text.len(),
+                        font_id: *font,
+                    }];
+                    let layout = system.layout_line(&label.text, px(label.size), &runs);
+                    assert!(layout.len == label.text.len());
+                    cost.shaped += 1;
+                    for run in &layout.runs {
+                        for glyph in &run.glyphs {
+                            let x = f32::from(glyph.position.x);
+                            glyphs.push(gpui::RenderGlyphParams {
+                                font_id: run.font_id,
+                                glyph_id: glyph.id,
+                                font_size: px(label.size),
+                                subpixel_variant: point((x.fract() * 4.0) as u8, 0),
+                                scale_factor: 1.0,
+                                is_emoji: false,
+                                subpixel_rendering: false,
+                                dilation: 0,
+                            });
+                        }
+                    }
+                }
+            }
+            cost.shape += ms(started);
+            // The glyph atlas keeps every glyph ever drawn, keyed by size: a new size rasterizes
+            // each glyph again.
+            let started = Instant::now();
+            if let Some((system, _)) = text {
+                for params in glyphs.drain(..) {
+                    if atlas.contains(&params) {
+                        continue;
+                    }
+                    if let Ok(bounds) = system.glyph_raster_bounds(&params)
+                        && bounds.size.width.0 > 0
+                    {
+                        let _ = system.rasterize_glyph(&params, bounds);
+                        cost.rastered += 1;
+                    }
+                    atlas.insert(params);
+                }
+            }
+            cost.raster += ms(started);
+            if round == 0 {
+                // A warm-up frame, so the steady state is timed; it is reported as `first`
+                // (it builds the cluster level and shapes every label).
+                let first = (cost.prep + cost.scene + cost.paths + cost.shape + cost.raster)
+                    * f64::from(rounds);
+                cost = FrameCost {
+                    first,
+                    ..FrameCost::default()
+                };
+            }
+        }
+        cost.shaped /= rounds as usize;
+        cost.rastered /= rounds as usize;
+        cost
+    }
+
+    /// Frame cost on the UI thread for 300, 5,000 and 50,000 notes, on the overview, zoomed in
+    /// until every name shows, and while zooming there. Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml graph_frame_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run by hand in release"]
+    fn graph_frame_cost() {
+        let theme = crate::theme::Theme::default();
+        let text = bench_text();
+        if text.is_none() {
+            println!("no font found: label shaping not timed");
+        }
+        for n in [300, 5_000, 50_000] {
+            let notes = synthetic_notes_worded(n, 7);
+            let started = Instant::now();
+            let mut graph = settled(&notes);
+            let settle = started.elapsed();
+            let report = |what: &str, cost: FrameCost| {
+                println!(
+                    "  {what:<9} prep {:>6.2}  scene {:>6.2}  paths {:>6.2}  shape {:>6.2}  \
+                     raster {:>6.2}  = {:>6.2} ms, first {:>6.2} ms  ({} nodes, {} labels, \
+                     {} shaped, {} glyphs rasterized)",
+                    cost.prep,
+                    cost.scene,
+                    cost.paths,
+                    cost.shape,
+                    cost.raster,
+                    cost.prep + cost.scene + cost.paths + cost.shape + cost.raster,
+                    cost.first,
+                    cost.nodes,
+                    cost.labels,
+                    cost.shaped,
+                    cost.rastered,
+                );
+            };
+            println!(
+                "{n} notes, {} links: settled in {:.1} s",
+                graph.edges.len(),
+                settle.as_secs_f64()
+            );
+            report(
+                "overview",
+                frame_cost(&mut graph, &notes, &theme, text.as_ref(), false),
+            );
+            zoom_to_labels(&mut graph, &theme);
+            println!("  (zoom {:.2})", graph.camera.zoom);
+            report(
+                "zoomed",
+                frame_cost(&mut graph, &notes, &theme, text.as_ref(), false),
+            );
+            report(
+                "zooming",
+                frame_cost(&mut graph, &notes, &theme, text.as_ref(), true),
+            );
+        }
+    }
+}
