@@ -786,7 +786,7 @@ pub fn outline_text(file: &FileEntry, source: &str) -> String {
 
 impl Vault {
     /// Every note in the vault as `(vault path, text)`, templates, Guide and Start left out.
-    fn note_texts(&self) -> Vec<(String, String)> {
+    pub(super) fn note_texts(&self) -> Vec<(String, String)> {
         let mut files: Vec<PathBuf> = Vec::new();
         list_markdown(&self.root, &self.root, &mut files);
         let mut notes: Vec<(String, String)> = files

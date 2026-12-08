@@ -972,6 +972,12 @@ fn run_call(
     }
     if worktree.is_some() {
         prompt.to_mut().push_str("\n\nThis checkout is reserved for your chair. Work here and put any deliverables here. Roomia saves and merges your changes after the call.");
+        if vault.exists() && !config.read_only {
+            prompt.to_mut().push_str(&format!(
+                " Optional: to rewrite a vault note in full, put it in {}/<note name>.md; it is checked and filed after the merge.",
+                crate::workspace::OUTBOX
+            ));
+        }
     }
     if options.max_context > 0
         && previous()
@@ -1330,6 +1336,7 @@ fn run_call(
     if let Some(worktree) = worktree {
         let mut turn = result?;
         let paths = jobs.declared_paths(&job);
+        harvest_outbox(&vault, &job, worktree);
         let mut head = worktree.seal(&job, &paths).context(WorktreeSealFailed)?;
         if policy.check.enabled
             && let Some(started) = worktree_before.as_ref()
@@ -1380,6 +1387,14 @@ fn run_call(
         });
     }
     result.map(|turn| (turn, None))
+}
+
+/// Moves the notes the agent left in the checkout's outbox into the vault drafts right before
+/// a seal (see `vault/outbox.rs`). A failure only warns: the outbox stays excluded from Git.
+fn harvest_outbox(vault: &Vault, job: &str, worktree: &Worktree) {
+    if let Err(error) = vault.harvest_outbox(job, &worktree.path) {
+        eprintln!("Warning: could not harvest the outbox of job {job}: {error:#}");
+    }
 }
 
 /// What the check gate needs from the call that just finished in a job checkout.
@@ -1472,6 +1487,7 @@ fn check_gate(
             };
             let next = fix_round(call, run, &session, totals, prompt)?;
             let paths = call.jobs.declared_paths(call.job);
+            harvest_outbox(call.vault, call.job, call.worktree);
             let head = call
                 .worktree
                 .seal(call.job, &paths)

@@ -536,6 +536,19 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `[vault] garden_daily_tokens` (default 300,000; 0 turns gardening off). Left open: calls run
   one at a time, not in parallel up to the free chairs; nothing starts a batch by itself when 8
   notes of one folder are queued; refreshes send `git diff checked..HEAD` only when ≤300 lines.
+- **Outbox** (`vault/outbox.rs`, T29). `Worktree::create` makes `<checkout>/.roomia-outbox/` and
+  adds `/.roomia-outbox/` to the file `git rev-parse --git-path info/exclude` names (a worktree's
+  `.git` is a file; the line lands in the job's private common Git dir). Right before both
+  `seal()` calls in `adapter.rs` (first seal and each check-gate fix round) `harvest_outbox` moves
+  `<Title>.md` files (regular, ≤64 KiB, ≤20) to `<room>/vault/.drafts/<id>/outbox/` and removes
+  anything else, so the outbox is empty at seal time even if the exclude line was removed. When the
+  job's merge has landed, `record_vault_completion` (`jobs.rs`) calls `ingest_outbox`: each title
+  must name a gardened vault note (matched like a garden reply title); the note becomes a
+  `=== note: ===` block (frontmatter `summary` → summary line, a leading `# ` title dropped) and
+  goes through `garden_ingest` as the job's account. The outcome is `.drafts/<id>/outbox.json`
+  and the drafts outbox is removed, so a note is filed once. Cleanup drops the empty outbox
+  before its `status --ignored` check; one still holding notes keeps the worktree. Left open: the
+  outbox only rewrites existing notes (no new notes), and a job that never lands keeps its drafts.
 `roomia vault init` also installs the room-memory block (`vault/install.rs`) in `CLAUDE.md` and
 `AGENTS.md` (and an existing `GEMINI.md`), replacing it by its markers; `--no-instructions` skips it.
 - **Notes** (`vault/note.rs`): markdown with an optional `---` block of flat `key: value` lines
