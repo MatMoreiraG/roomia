@@ -1,0 +1,9 @@
+[
+  {"title": "Cursor", "aliases": [], "kind": "concept", "path": "concepts/Cursor.md"},
+  {"title": "View", "aliases": [], "kind": "concept", "path": "concepts/View.md"},
+  {"title": "view.rs (tests)", "aliases": ["view"], "kind": "file", "path": "files/view.rs (tests).md", "paths": ["crates/roomia-core/tests/view.rs"]},
+  {"title": "view.rs (src)", "aliases": ["view"], "kind": "file", "path": "files/view.rs (src).md", "paths": ["crates/roomia-core/src/view.rs"]},
+  {"title": "grid.rs", "aliases": ["grid"], "kind": "file", "path": "files/grid.rs.md", "paths": ["app/term/src/grid.rs"]},
+  {"title": "fonts.rs", "aliases": ["fonts"], "kind": "file", "path": "files/fonts.rs.md", "paths": ["app/term/src/fonts.rs"]},
+  {"title": "cells.rs (tests)", "aliases": ["cells"], "kind": "file", "path": "files/cells.rs (tests).md", "paths": ["app/term/tests/cells.rs"]}
+]

@@ -20,7 +20,7 @@ use serde::Deserialize;
 
 use super::{
     CODE_WRITER, Vault, atomic_write, list_notes,
-    note::{Note, frontmatter_range},
+    note::{Note, frontmatter_range, wikilinks},
 };
 
 /// The vault file that lists linker exceptions.
@@ -272,8 +272,15 @@ pub(crate) fn term_table(targets: Vec<Target>, exceptions: &Exceptions) -> Terms
                     .copied()
                     .filter(|&owner| targets[owner].disambiguation)
                     .collect();
+                let concepts: Vec<usize> = owners
+                    .iter()
+                    .copied()
+                    .filter(|&owner| targets[owner].kind == "concept")
+                    .collect();
                 if let [page] = pages[..] {
                     Resolution::Note(page)
+                } else if let [concept] = concepts[..] {
+                    Resolution::Note(concept)
                 } else {
                     terms.ambiguous.push(Ambiguous {
                         form: claims[0].text.clone(),
@@ -341,6 +348,17 @@ fn claims(targets: &[Target]) -> Vec<Claim> {
         };
         push(target.title.clone(), false);
         for alias in &target.aliases {
+            if target.kind == "file" && !code_like(alias) {
+                // Test-folder file notes never own a generic alias; a bare lower-case stem
+                // (`view`, `grid`) matches only as inline code, never as plain English.
+                if in_test_folder(target) {
+                    continue;
+                }
+                if alias.chars().all(|c| is_token_char(c) && !c.is_uppercase()) {
+                    push(alias.clone(), true);
+                    continue;
+                }
+            }
             push(alias.clone(), false);
         }
         match target.kind.as_str() {
@@ -382,6 +400,22 @@ fn claims(targets: &[Target]) -> Vec<Claim> {
         }
     }
     claims
+}
+
+/// True when a file note describes a file under a test folder.
+fn in_test_folder(target: &Target) -> bool {
+    target.paths.iter().any(|path| {
+        normalize(path)
+            .split('/')
+            .any(|part| matches!(part, "tests" | "test" | "fixtures"))
+    })
+}
+
+/// The note title a `[[folder/title#heading|label]]` link points at.
+fn link_title(link: &str) -> &str {
+    // A table cell escapes the pipe as `\|`.
+    let name = link.split(['|', '#']).next().unwrap_or(link);
+    stem(name.trim().trim_end_matches('\\').trim())
 }
 
 fn forces_exact(target: &Target) -> bool {
@@ -567,6 +601,12 @@ pub(crate) fn plan(terms: &Terms, path: &str, text: &str) -> LinkPlan {
     }
 
     found.sort_by_key(|(range, _)| range.start);
+    // Only the first mention of a note is linked; notes the text already links count as seen.
+    let mut seen: BTreeSet<String> = wikilinks(text)
+        .into_iter()
+        .map(|link| link_title(&link).to_owned())
+        .collect();
+    found.retain(|&(_, target)| seen.insert(terms.targets[target].title.clone()));
     let edits = found
         .into_iter()
         .map(|(range, target)| {
@@ -1236,7 +1276,7 @@ mod tests {
             linked,
             format!(
                 "{NOTE}| File | Role |\n|---|:-:|\n| [[vault-lint.rs\\|lint.rs]] | the \
-                 [[Chair\\|chair]] |\n\nAfter: [[vault-lint.rs|lint.rs]]\n"
+                 [[Chair\\|chair]] |\n\nAfter: lint.rs\n"
             )
         );
         assert_eq!(link(&terms, "knowledge/t.md", &linked), linked);
@@ -1251,9 +1291,15 @@ mod tests {
         assert_eq!(
             link(&terms, "knowledge/s.md", &text),
             format!(
-                "{NOTE}Set [[merge (room.toml)|merge.sandbox_tests]] in [[merge (room.toml)|[merge]]]; \
+                "{NOTE}Set [[merge (room.toml)|merge.sandbox_tests]] in `[merge]`; \
                  [merge] and merge stay.\n"
             )
+        );
+        // Without an earlier mention the code form is the first one and links.
+        let text = format!("{NOTE}Use `[merge]`; [merge] and merge stay.\n");
+        assert_eq!(
+            link(&terms, "knowledge/s.md", &text),
+            format!("{NOTE}Use [[merge (room.toml)|[merge]]]; [merge] and merge stay.\n")
         );
     }
 
@@ -1296,7 +1342,7 @@ mod tests {
         assert_eq!(
             link(&terms, "knowledge/m.md", &text),
             format!(
-                "{NOTE}See [[vault-lint.rs|vault::lint]], [[vault-lint.rs|crate::vault::lint]] \
+                "{NOTE}See [[vault-lint.rs|vault::lint]], crate::vault::lint \
                  and crate::vault; mod.rs is shared.\n"
             )
         );
@@ -1344,5 +1390,36 @@ mod tests {
             ]
         );
         assert_eq!(plan.len(), 2);
+    }
+
+    /// T30 pilot cases: first mention only, shared and test-folder aliases, no self links.
+    #[test]
+    fn pilot_cases() {
+        let dir = format!("{FIXTURES}/pilot");
+        let read = |name: &str| fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let targets: Vec<Target> = serde_json::from_str(&read("notes.json")).unwrap();
+        let terms = term_table(targets, &Exceptions::default());
+        for (case, path) in [
+            ("first-mention", "knowledge/first-mention.md"),
+            ("ambiguous-alias", "knowledge/ambiguous-alias.md"),
+            ("own-note", "files/grid.rs.md"),
+        ] {
+            let input = read(&format!("{case}.in.md"));
+            let once = link(&terms, path, &input);
+            assert_eq!(once, read(&format!("{case}.out.md")), "case {case}");
+            assert_eq!(link(&terms, path, &once), once, "idempotent {case}");
+        }
+    }
+
+    #[test]
+    fn concept_wins_and_test_notes_own_no_generic_alias() {
+        let dir = format!("{FIXTURES}/pilot");
+        let targets: Vec<Target> =
+            serde_json::from_str(&fs::read_to_string(format!("{dir}/notes.json")).unwrap())
+                .unwrap();
+        let terms = term_table(targets, &Exceptions::default());
+        assert_eq!(terms.resolve("view").map(|t| t.title.as_str()), Some("View"));
+        assert!(terms.resolve("cells").is_none());
+        assert!(terms.ambiguous().is_empty());
     }
 }
