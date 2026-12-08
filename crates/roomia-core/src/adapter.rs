@@ -2439,10 +2439,16 @@ mod tests {
             ..Config::default()
         };
         let mut seen = String::new();
-        call("codex", &room, &config, "Do the task", |_, _, _, _, prompt| {
-            seen = prompt.to_owned();
-            turn(Some("sess-report"), Some(reply), Usage::default())
-        })?;
+        call(
+            "codex",
+            &room,
+            &config,
+            "Do the task",
+            |_, _, _, _, prompt| {
+                seen = prompt.to_owned();
+                turn(Some("sess-report"), Some(reply), Usage::default())
+            },
+        )?;
         let notes = room.path().join("vault/sessions");
         let note = fs::read_dir(&notes)
             .ok()

@@ -1294,8 +1294,14 @@ fn route_compares_doing_it_yourself_with_delegating() -> Result<()> {
     assert!(output.contains("codex: ~200k tok"), "{output}");
 
     trust_fixture(&room, dir.path())?;
-    fs::write(room.path().join("routing.toml"), "[opencode]\nsandbox = 'off'\n")?;
-    write_call_defaults(dir.path(), json!({"opencode": {"model": "example/model-free"}}))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[opencode]\nsandbox = 'off'\n",
+    )?;
+    write_call_defaults(
+        dir.path(),
+        json!({"opencode": {"model": "example/model-free"}}),
+    )?;
     let opencode = dir.path().join("opencode");
     fs::write(
         &opencode,
@@ -3074,8 +3080,7 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 
     fn wait(&self, job: &Value) -> Result<Value> {
         let id = job["id"].as_str().context("missing job id")?;
-        roomia_core::jobs::Jobs::new(&self.room)
-            .wait(id, Some(std::time::Duration::from_secs(120)))
+        roomia_core::jobs::Jobs::new(&self.room).wait(id, Some(std::time::Duration::from_secs(120)))
     }
 
     fn set_tests(&self, command: &str) -> Result<()> {
@@ -3546,7 +3551,10 @@ fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<(
     roomia_core::vault::Vault::init(room.path(), &room.workspace())?;
     // The vault keeps its own Git repository; the fixture PATH has only the fake tools.
     std::os::unix::fs::symlink("/usr/bin/git", dir.path().join("git"))?;
-    fs::write(room.path().join("routing.toml"), "[codex]\nsandbox = 'off'\n")?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nsandbox = 'off'\n",
+    )?;
     let last_prompt = dir.path().join("last-prompt");
     let fake = dir.path().join("codex");
     fs::write(
@@ -3582,7 +3590,10 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
         .iter()
         .find(|tool| tool["name"] == "call_agent")
         .unwrap();
-    assert_eq!(call["inputSchema"]["properties"]["report"]["type"], "boolean");
+    assert_eq!(
+        call["inputSchema"]["properties"]["report"]["type"],
+        "boolean"
+    );
     assert_eq!(replies[1]["result"]["isError"], true);
     assert!(content(&replies[1]).contains("report must be a boolean"));
 
@@ -3593,12 +3604,16 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}
         (json!({"report": true}), true),
         (json!({"report": false}), false),
     ] {
-        let mut call = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Answer"});
+        let mut call =
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Answer"});
         call.as_object_mut()
             .unwrap()
             .extend(args.as_object().unwrap().clone());
         let reply = transcript(&room, dir.path(), &[tool(1, "call_agent", call)], false)?;
-        assert_eq!(data(&reply[0])["text"], "Done: nothing to change.\nLeft: nothing");
+        assert_eq!(
+            data(&reply[0])["text"],
+            "Done: nothing to change.\nLeft: nothing"
+        );
         let prompt = fs::read_to_string(&last_prompt)?;
         assert_eq!(prompt.contains(report), expect_report, "{args}: {prompt}");
         assert_eq!(prompt.contains(footer), !expect_report, "{args}: {prompt}");
@@ -8030,7 +8045,14 @@ fn cursor_reads_in_ask_mode_behind_a_read_only_sandbox_and_writes_with_force() -
     );
 
     // Models are checked against `agent --list-models`; the override lets an unknown one through.
-    let unknown = call(&["cursor", "Write", "--model", "nope", "--model-reason", "test"])?;
+    let unknown = call(&[
+        "cursor",
+        "Write",
+        "--model",
+        "nope",
+        "--model-reason",
+        "test",
+    ])?;
     assert!(!unknown.status.success());
     assert!(
         stderr(&unknown).contains("unsupported model \"nope\" (allowed: auto, composer-2.5)"),
@@ -8269,14 +8291,29 @@ fn devin_reads_in_normal_mode_behind_a_read_only_sandbox_and_writes_with_smart()
     );
 
     // Models are checked against `devin models`; the override lets an unknown one through.
-    let unknown = call(&["devin", "Write", "--model", "nope", "--model-reason", "test"])?;
+    let unknown = call(&[
+        "devin",
+        "Write",
+        "--model",
+        "nope",
+        "--model-reason",
+        "test",
+    ])?;
     assert!(!unknown.status.success());
     assert!(
         stderr(&unknown).contains("unsupported model \"nope\""),
         "{}",
         stderr(&unknown)
     );
-    let allowed = call(&["devin", "Write", "--model", "nope", "--model-reason", "test", "--allow-unknown-model"])?;
+    let allowed = call(&[
+        "devin",
+        "Write",
+        "--model",
+        "nope",
+        "--model-reason",
+        "test",
+        "--allow-unknown-model",
+    ])?;
     assert!(allowed.status.success(), "{}", stderr(&allowed));
     assert!(devin_calls(root.path())?[2].contains("--model\nnope\n"));
     // No effort setting.
@@ -8380,7 +8417,10 @@ fn devin_is_routed_only_while_logged_in() -> Result<()> {
 fn vault_tools_are_listed_and_round_trip() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
-    write_fixture_script(&dir.path().join("git"), "#!/bin/sh\nexec /usr/bin/git \"$@\"\n")?;
+    write_fixture_script(
+        &dir.path().join("git"),
+        "#!/bin/sh\nexec /usr/bin/git \"$@\"\n",
+    )?;
     assert!(
         cli(&room, dir.path())
             .args(["vault", "init"])

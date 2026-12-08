@@ -41,6 +41,22 @@ impl Vault {
             .and_then(|tokens| u64::try_from(tokens).ok())
             .unwrap_or(super::garden::DEFAULT_DAILY_TOKENS)
     }
+
+    /// `[vault] critical_paths` in `<room>/room.toml`: path prefixes whose notes a garden batch
+    /// always has reviewed. Empty when unset, unreadable or not a list; entries that are not
+    /// strings are skipped.
+    pub fn critical_paths(&self) -> Vec<String> {
+        self.settings()
+            .and_then(|vault| match vault.get("critical_paths")? {
+                toml::Value::Array(list) => Some(
+                    list.iter()
+                        .filter_map(|path| path.as_str().map(str::to_owned))
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +106,23 @@ mod tests {
             "[vault]\ngarden_daily_tokens = \"lots\"\n",
         )?;
         assert_eq!(vault.garden_daily_tokens(), default);
+        Ok(())
+    }
+
+    #[test]
+    fn critical_paths_default_empty_and_read_the_vault_table() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = temp.path().join("room");
+        std::fs::create_dir_all(&room)?;
+        let vault = Vault::at(&room, temp.path());
+        assert!(vault.critical_paths().is_empty());
+        std::fs::write(
+            room.join("room.toml"),
+            "[vault]\ncritical_paths = [\"files/core\", 3, \"concepts/\"]\n",
+        )?;
+        assert_eq!(vault.critical_paths(), ["files/core", "concepts/"]);
+        std::fs::write(room.join("room.toml"), "[vault]\ncritical_paths = \"x\"\n")?;
+        assert!(vault.critical_paths().is_empty());
         Ok(())
     }
 }

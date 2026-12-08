@@ -426,8 +426,16 @@ mod tests {
     fn complete_new_kind_note_passes_the_new_checks() {
         let (_dir, vault) = vault_with(&[("files/Lint.md", FILE_NOTE)]);
         let report = vault.lint().expect("lint");
-        assert!(report.missing_properties.is_empty(), "{:?}", report.missing_properties);
-        assert!(report.missing_sections.is_empty(), "{:?}", report.missing_sections);
+        assert!(
+            report.missing_properties.is_empty(),
+            "{:?}",
+            report.missing_properties
+        );
+        assert!(
+            report.missing_sections.is_empty(),
+            "{:?}",
+            report.missing_sections
+        );
         assert!(report.bad_status.is_empty());
         assert!(report.unquoted_links.is_empty());
         assert!(report.secrets.is_empty());
@@ -441,9 +449,18 @@ mod tests {
             .replace("status: written", "status: finished");
         let (_dir, vault) = vault_with(&[("files/Lint.md", &text)]);
         let report = vault.lint().expect("lint");
-        assert_eq!(report.missing_properties, [("files/Lint.md".into(), "lines".into())]);
-        assert_eq!(report.missing_sections, [("files/Lint.md".into(), "Cautions".into())]);
-        assert_eq!(report.bad_status, [("files/Lint.md".into(), "finished".into())]);
+        assert_eq!(
+            report.missing_properties,
+            [("files/Lint.md".into(), "lines".into())]
+        );
+        assert_eq!(
+            report.missing_sections,
+            [("files/Lint.md".into(), "Cautions".into())]
+        );
+        assert_eq!(
+            report.bad_status,
+            [("files/Lint.md".into(), "finished".into())]
+        );
         assert!(report.failed());
     }
 
@@ -451,7 +468,10 @@ mod tests {
     fn unquoted_wikilink_in_a_property_is_reported() {
         let text = FILE_NOTE
             .replace("module: \"[[Vault]]\"", "module: [[Vault]]")
-            .replace("authors: []", "authors:\n  - [[Someone]]\n  - \"[[Quoted]]\"");
+            .replace(
+                "authors: []",
+                "authors:\n  - [[Someone]]\n  - \"[[Quoted]]\"",
+            );
         let (_dir, vault) = vault_with(&[("files/Lint.md", &text)]);
         let report = vault.lint().expect("lint");
         assert_eq!(

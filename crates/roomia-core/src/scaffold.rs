@@ -208,7 +208,10 @@ pub fn scaffold(vault: &Vault, inventory: &Inventory, apply: bool) -> Result<Rep
             text = set_field(&text, "status", Value::Text("removed".into()));
             changed = true;
         }
-        if matches!(note.note.kind(), Some(schema::Kind::File | schema::Kind::Module)) {
+        if matches!(
+            note.note.kind(),
+            Some(schema::Kind::File | schema::Kind::Module)
+        ) {
             let line = removal_line(vault.workspace(), note, &notes);
             if !text.contains("\nRemoved in [[") && !text.trim_end().ends_with("Removed.") {
                 if !text.ends_with('\n') {
@@ -376,7 +379,10 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
     }
 
     for command in &inv.commands {
-        let title = schema::title_for(schema::Kind::Command, &schema::Source::Command(&command.name));
+        let title = schema::title_for(
+            schema::Kind::Command,
+            &schema::Source::Command(&command.name),
+        );
         let mut properties = vec![
             ("surface".into(), Value::Text(command.surface.clone())),
             (
@@ -389,13 +395,7 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
         }
         let mut anchor_paths = Vec::new();
         if let Some(source) = &command.source {
-            anchor_paths.push(
-                source
-                    .split('#')
-                    .next()
-                    .unwrap_or(source)
-                    .to_owned(),
-            );
+            anchor_paths.push(source.split('#').next().unwrap_or(source).to_owned());
         }
         let mut keys = vec![title.to_lowercase(), command.name.to_lowercase()];
         if let Some(source) = &command.source {
@@ -451,7 +451,11 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
             ],
             aliases: vec![table.table.clone()],
             anchor_paths: vec![table.source.clone()],
-            keys: vec![title.to_lowercase(), table.file.clone(), table.table.clone()],
+            keys: vec![
+                title.to_lowercase(),
+                table.file.clone(),
+                table.table.clone(),
+            ],
         });
     }
 
@@ -1106,8 +1110,7 @@ fn detect_renames(workspace: &Path, notes: &[NoteFile]) -> BTreeMap<String, Stri
                 .args(["rev-parse", "--verify", "--quiet"])
                 .arg(format!("{base}^{{commit}}")),
         )
-        .map(|out| text(&out))
-        else {
+        .map(|out| text(&out)) else {
             continue;
         };
         for (from, to) in git_renames(workspace, &commit) {
@@ -1121,7 +1124,14 @@ fn detect_renames(workspace: &Path, notes: &[NoteFile]) -> BTreeMap<String, Stri
 fn git_renames(workspace: &Path, base: &str) -> Vec<(String, String)> {
     let Some(out) = output(
         project_git(workspace)
-            .args(["diff", "--name-status", "-z", "-M", "--no-ext-diff", "--relative"])
+            .args([
+                "diff",
+                "--name-status",
+                "-z",
+                "-M",
+                "--no-ext-diff",
+                "--relative",
+            ])
             .arg(base)
             .args(["--", "."]),
     ) else {
@@ -1148,7 +1158,11 @@ fn git_renames(workspace: &Path, base: &str) -> Vec<(String, String)> {
 }
 
 /// The vault path a renamed file's note moves to, when free.
-fn rename_target(notes: &[NoteFile], item: &Item, writes: &BTreeMap<String, String>) -> Option<String> {
+fn rename_target(
+    notes: &[NoteFile],
+    item: &Item,
+    writes: &BTreeMap<String, String>,
+) -> Option<String> {
     let taken: BTreeSet<&str> = notes
         .iter()
         .map(|note| note.rel.as_str())
@@ -1268,7 +1282,11 @@ fn render_stub(item: &Item, ctx: &Scan, checked: &str) -> String {
             "The `{}` account (`{}`) in this room.\n",
             agent.adapter, agent.id
         );
-        body = body.replacen("## What it is\n\n", &format!("## What it is\n\n{prose}\n"), 1);
+        body = body.replacen(
+            "## What it is\n\n",
+            &format!("## What it is\n\n{prose}\n"),
+            1,
+        );
     }
     Note {
         frontmatter: Some(front),
@@ -1300,7 +1318,11 @@ fn refresh_note(note: &NoteFile, item: &Item, ctx: &Scan) -> Option<String> {
         }
     }
     text = set_field(&text, "aliases", Value::List(aliases));
-    if note.note.summary().is_none_or(|summary| summary.trim().is_empty()) {
+    if note
+        .note
+        .summary()
+        .is_none_or(|summary| summary.trim().is_empty())
+    {
         text = set_field(&text, "summary", Value::Text(item.summary.clone()));
     }
 
@@ -1349,12 +1371,9 @@ fn strip_removal(text: &str) -> String {
 }
 
 fn head_commit(workspace: &Path) -> String {
-    output(
-        project_git(workspace)
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"]),
-    )
-    .map(|out| text(&out))
-    .unwrap_or_default()
+    output(project_git(workspace).args(["rev-parse", "--verify", "--quiet", "HEAD"]))
+        .map(|out| text(&out))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -1376,13 +1395,11 @@ fn write_maps(
     let start_rel = "Start.md".to_owned();
     let start = notes.iter().find(|note| note.rel == start_rel);
     if start.is_none_or(|note| code_owned(note)) {
-        let mut text = start
-            .map(|note| note.text.clone())
-            .unwrap_or_else(|| {
-                "---\ntype: map\nsummary: Entry page of the vault.\nwriter: roomia\n---\n# Start\n\n\
+        let mut text = start.map(|note| note.text.clone()).unwrap_or_else(|| {
+            "---\ntype: map\nsummary: Entry page of the vault.\nwriter: roomia\n---\n# Start\n\n\
                  Read [[Guide]] first: it says how the vault is laid out and how to write in it.\n"
-                    .to_owned()
-            });
+                .to_owned()
+        });
         let crate_paths: BTreeSet<&str> = inv
             .modules
             .iter()
@@ -1465,7 +1482,11 @@ fn write_maps(
             ("Top modules", "modules", top),
             ("Coverage", "counts", counts.trim_end().to_owned()),
             ("Latest sessions", "sessions", sessions),
-            ("Open problems", "problems", titled(schema::Kind::Problem, "open")),
+            (
+                "Open problems",
+                "problems",
+                titled(schema::Kind::Problem, "open"),
+            ),
             (
                 "Proposed decisions",
                 "decisions",
@@ -1503,7 +1524,8 @@ fn write_maps(
         for title in &titles {
             body.push_str(&format!("- [[{title}]]\n"));
         }
-        let text = format!("---\ntype: map\nsummary: Files named {bare}.\nwriter: roomia\n---\n{body}");
+        let text =
+            format!("---\ntype: map\nsummary: Files named {bare}.\nwriter: roomia\n---\n{body}");
         match notes.iter().find(|note| note.rel == rel) {
             None => {
                 writes.insert(rel, text);
@@ -1576,7 +1598,9 @@ fn commit_vault(vault: &Vault) -> Result<bool> {
         "git add failed: {}",
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    let staged = vault_git(root).args(["diff", "--cached", "--quiet"]).status()?;
+    let staged = vault_git(root)
+        .args(["diff", "--cached", "--quiet"])
+        .status()?;
     if staged.success() {
         return Ok(false);
     }
@@ -1633,11 +1657,7 @@ fn body_start(text: &str) -> usize {
 }
 
 fn detect_newline(text: &str) -> &'static str {
-    if text.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    }
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
 /// Replaces the body of the first well-formed region `name`, or inserts the region before a
@@ -1680,8 +1700,7 @@ fn insert_block(text: &str, body_start_offset: usize, block: &str, nl: &str) -> 
         offset += line.len();
         let trimmed = line.trim_end_matches(['\r', '\n']).trim_start();
         let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
-        if (1..=2).contains(&hashes)
-            && trimmed[hashes..].trim_end_matches('#').trim() == "Related"
+        if (1..=2).contains(&hashes) && trimmed[hashes..].trim_end_matches('#').trim() == "Related"
         {
             let mut out = String::with_capacity(text.len() + block.len() + nl.len() * 3);
             let before = &text[..line_start];
@@ -1899,7 +1918,12 @@ mod tests {
         );
         let second = scaffold(&fx.vault, &inv, true).expect("second scaffold");
         let after = snapshot(fx.vault.root());
-        let changed: Vec<_> = after.iter().filter(|(k, v)| before.get(*k) != Some(*v)).map(|(k, _)| k.clone()).chain(before.keys().filter(|k| !after.contains_key(*k)).cloned()).collect();
+        let changed: Vec<_> = after
+            .iter()
+            .filter(|(k, v)| before.get(*k) != Some(*v))
+            .map(|(k, _)| k.clone())
+            .chain(before.keys().filter(|k| !after.contains_key(*k)).cloned())
+            .collect();
         assert!(changed.is_empty(), "second scaffold changed: {changed:?}");
         assert!(!second.committed, "{second:?}");
     }
@@ -1996,8 +2020,13 @@ mod tests {
         assert!(small.contains("status: brief"), "{small}");
         let big = fs::read_to_string(fx.vault.root().join("files/big.rs.md")).unwrap();
         assert!(big.contains("status: stub"), "{big}");
-        let mods: Vec<_> = fs::read_dir(fx.vault.root().join("modules")).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        assert!(fx.vault.root().join("modules/ws › src.md").is_file(), "modules: {mods:?}");
+        let mods: Vec<_> = fs::read_dir(fx.vault.root().join("modules"))
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(
+            fx.vault.root().join("modules/ws › src.md").is_file(),
+            "modules: {mods:?}"
+        );
         let start = fs::read_to_string(fx.vault.root().join("Start.md")).unwrap();
         assert!(start.contains("roomia:gen modules"), "{start}");
         assert!(start.contains("roomia:gen counts"));

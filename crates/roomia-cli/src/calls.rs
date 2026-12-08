@@ -403,7 +403,11 @@ pub fn config(
         call_defaults
             .get(account)
             .and_then(|entry| entry.model.clone())
-            .or_else(|| settings.default_model(agent, call_defaults).map(str::to_owned))
+            .or_else(|| {
+                settings
+                    .default_model(agent, call_defaults)
+                    .map(str::to_owned)
+            })
     });
     let default_effort = call_defaults
         .get(account)
@@ -510,10 +514,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let mut total = Duration::ZERO;
     let mut attempts = Vec::new();
     let mut ordinary = 0;
-    let model_reason = options
-        .model_reason
-        .as_deref()
-        .and_then(clean_model_reason);
+    let model_reason = options.model_reason.as_deref().and_then(clean_model_reason);
     let call_defaults = roomia_core::settings::SettingsFile::load_default()
         .map(|file| file.settings().call_defaults.clone())
         .unwrap_or_default();
@@ -1425,7 +1426,14 @@ mod tests {
         let empty_defaults = std::collections::BTreeMap::new();
         let (defaults, _) = config("agy", "agy", &options, &settings, &policy, &empty_defaults);
         assert_eq!(defaults.effort, None);
-        let (agent, _) = config("codex", "codex", &options, &settings, &policy, &empty_defaults);
+        let (agent, _) = config(
+            "codex",
+            "codex",
+            &options,
+            &settings,
+            &policy,
+            &empty_defaults,
+        );
         assert_eq!(agent.effort, Some(Effort::Medium));
         let choices = Choices::load(&Instance::resolve(&room, &settings, "codex")?, &settings);
         let mut config = agent;
@@ -1490,8 +1498,11 @@ mod tests {
         let room = RoomPolicy::load(dir.path())?;
         let options = Options::default();
         let empty_defaults = std::collections::BTreeMap::new();
-        let session =
-            |agent| config(agent, agent, &options, &settings, &room, &empty_defaults).0.sessions;
+        let session = |agent| {
+            config(agent, agent, &options, &settings, &room, &empty_defaults)
+                .0
+                .sessions
+        };
         assert_eq!(session("agy"), room.sessions);
         assert_eq!(
             session("claude"),

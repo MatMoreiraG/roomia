@@ -655,12 +655,17 @@ fn a_job_can_comment_and_confirm_at_landing() -> Result<()> {
     assert_eq!(note.checked(), job["merge"]["to"].as_str());
     // The linker may turn "(job ID)" into a wikilink to the session note, so the assertions
     // check the parts around it.
-    let named = |text: &str| note.body.contains(&format!("{writer} {text}")) || note.body.contains(&format!("[[{writer}]] {text}"));
+    let named = |text: &str| {
+        note.body.contains(&format!("{writer} {text}"))
+            || note.body.contains(&format!("[[{writer}]] {text}"))
+    };
     assert!(named("("), "{}", note.body);
     assert!(note.body.contains("Check a second caller."));
     assert!(
         note.body.contains(&format!("confirmed by {writer} in "))
-            || note.body.contains(&format!("confirmed by [[{writer}]] in ")),
+            || note
+                .body
+                .contains(&format!("confirmed by [[{writer}]] in ")),
         "{}",
         note.body
     );
@@ -725,10 +730,7 @@ fn vault_link_dry_runs_then_applies_with_a_link_commit() -> Result<()> {
 
     let dry = project.stdout(".", &["vault", "link"])?;
     assert!(dry.contains("knowledge/mentions.md"), "{dry}");
-    assert!(
-        !fs::read_to_string(project.vault().join("knowledge/mentions.md"))?
-            .contains("[[")
-    );
+    assert!(!fs::read_to_string(project.vault().join("knowledge/mentions.md"))?.contains("[["));
 
     let applied = project.stdout(".", &["vault", "link", "--apply"])?;
     assert!(applied.contains("Linked"), "{applied}");
@@ -760,9 +762,7 @@ fn vault_coverage_reports_and_strict_fails_below_the_minimum() -> Result<()> {
     // src/lib.rs has no file note, so coverage is below the minimum.
     let strict = project.roomia(".", &["vault", "coverage", "--strict"])?;
     assert!(!strict.status.success());
-    assert!(
-        String::from_utf8_lossy(&strict.stdout).contains("Vault coverage:")
-    );
+    assert!(String::from_utf8_lossy(&strict.stdout).contains("Vault coverage:"));
     Ok(())
 }
 

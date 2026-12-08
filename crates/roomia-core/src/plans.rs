@@ -168,10 +168,7 @@ mod tests {
             plan_label_in(&file, "claude2", None).as_deref(),
             Some("Max")
         );
-        assert_eq!(
-            plan_label_in(&file, "codex", None).as_deref(),
-            Some("Plus")
-        );
+        assert_eq!(plan_label_in(&file, "codex", None).as_deref(), Some("Plus"));
         assert_eq!(plan_label_in(&file, "claude", None).as_deref(), Some("Pro"));
         Ok(())
     }

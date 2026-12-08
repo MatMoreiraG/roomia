@@ -1093,7 +1093,9 @@ fn a_batch_accept_moves_three_proposed_decisions() -> Result<()> {
     for name in ["one", "two", "three"] {
         fixture.write_note(
             &format!("decisions/{name}.md"),
-            &format!("---\ntype: decision\nsummary: D {name}\nwriter: chair\nstatus: proposed\n---\nD.\n"),
+            &format!(
+                "---\ntype: decision\nsummary: D {name}\nwriter: chair\nstatus: proposed\n---\nD.\n"
+            ),
         );
     }
     vault.commit("chair", "File notes")?;

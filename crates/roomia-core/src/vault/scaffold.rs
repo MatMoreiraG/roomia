@@ -200,8 +200,12 @@ impl Vault {
             .context("could not run git in the vault")?;
         if !staged.success() {
             super::run(
-                self.commit_command(CODE_WRITER, "Migrate the vault to the new layout", Some("migrate"))
-                    .arg("--allow-empty"),
+                self.commit_command(
+                    CODE_WRITER,
+                    "Migrate the vault to the new layout",
+                    Some("migrate"),
+                )
+                .arg("--allow-empty"),
             )?;
             report.committed = true;
         }
@@ -298,8 +302,15 @@ impl Vault {
                 text,
             }));
         }
-        let wanted = schema::title_for(kind, &Source::Name(if summary.is_empty() { &stem } else { summary }));
-        let wanted = if wanted.is_empty() { stem.clone() } else { wanted };
+        let wanted = schema::title_for(
+            kind,
+            &Source::Name(if summary.is_empty() { &stem } else { summary }),
+        );
+        let wanted = if wanted.is_empty() {
+            stem.clone()
+        } else {
+            wanted
+        };
         let folder = kind.folder();
         let mut title = wanted.clone();
         let mut n = 2;
@@ -350,7 +361,10 @@ impl Vault {
         for (rel, text) in &days {
             let date = rel.trim_start_matches("log/").trim_end_matches(".md");
             for line in text.lines() {
-                let mut words = line.strip_prefix("- ").unwrap_or_default().split_whitespace();
+                let mut words = line
+                    .strip_prefix("- ")
+                    .unwrap_or_default()
+                    .split_whitespace();
                 if let (Some(time), Some(id)) = (words.next(), words.next())
                     && time.len() == 5
                     && time.as_bytes()[2] == b':'
@@ -409,7 +423,10 @@ impl Vault {
         let mut dates: BTreeSet<String> = rows.iter().map(|row| row.date.clone()).collect();
         let mut leader: BTreeMap<String, String> = BTreeMap::new();
         for (rel, text) in old_days {
-            let date = rel.trim_start_matches("log/").trim_end_matches(".md").to_owned();
+            let date = rel
+                .trim_start_matches("log/")
+                .trim_end_matches(".md")
+                .to_owned();
             if let Some(at) = text.find("## Leader") {
                 leader.insert(date.clone(), text[at..].trim_end().to_owned());
             }
@@ -449,7 +466,10 @@ impl Vault {
         let rows = session::session_rows(&self.root, None);
         // account -> (adapter, model, first date), from the job session notes.
         let mut accounts: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
-        for row in rows.iter().filter(|row| !row.leader && !row.account.is_empty()) {
+        for row in rows
+            .iter()
+            .filter(|row| !row.leader && !row.account.is_empty())
+        {
             let note = self.session_note(row);
             let adapter = note
                 .as_ref()
@@ -469,8 +489,14 @@ impl Vault {
             let path = session::agent_path(&account);
             let file = self.root.join(&path);
             let previous = fs::read_to_string(&file).ok();
-            let Some(text) = agent_page(&account, &adapter, model.as_deref(), &created, &rows, previous.as_deref())
-            else {
+            let Some(text) = agent_page(
+                &account,
+                &adapter,
+                model.as_deref(),
+                &created,
+                &rows,
+                previous.as_deref(),
+            ) else {
                 continue;
             };
             if previous.as_deref() != Some(text.as_str()) {
@@ -620,7 +646,10 @@ impl OldJob {
             ("outcome", self.note.field("status").unwrap_or_default()),
             ("seconds", self.note.field("seconds").unwrap_or_default()),
             ("plan", self.note.field("plan").unwrap_or_default()),
-            ("merge_commit", self.note.field("merge_commit").unwrap_or_default()),
+            (
+                "merge_commit",
+                self.note.field("merge_commit").unwrap_or_default(),
+            ),
             ("report", "missing"),
         ] {
             if !value.is_empty() {
@@ -644,7 +673,12 @@ impl OldJob {
             self.note.field("status").unwrap_or("unknown"),
             self.rel
         ));
-        for line in self.note.body.lines().filter(|line| line.starts_with("Notes:")) {
+        for line in self
+            .note
+            .body
+            .lines()
+            .filter(|line| line.starts_with("Notes:"))
+        {
             body.push_str(line);
             body.push('\n');
         }
@@ -678,13 +712,41 @@ mod tests {
         fs::create_dir_all(&workspace).unwrap();
         let vault = Vault::init(&room, &workspace).unwrap();
         let root = vault.root().to_owned();
-        write(&root, "knowledge/hold-no-lock.md", "---\ntype: trap\nsummary: Holding the lock across a merge hangs the queue\nwriter: codex\ncreated: 2026-11-01\nstatus: active\npaths:\n  - src/merge.rs\n---\nHolding the lock hangs.\n");
-        write(&root, "knowledge/queue-works.md", "---\ntype: how\nsummary: How the merge queue works\nwriter: codex\ncreated: 2026-11-02\nstatus: active\npaths:\n  - src/merge.rs\n---\nIt queues.\n");
-        write(&root, "open/flaky-test.md", "---\ntype: issue\nsummary: A flaky test in merge\nwriter: codex\ncreated: 2026-11-03\nstatus: open\npaths:\n  - src/merge.rs\n---\nFlaky.\n");
-        write(&root, "decisions/no-force.md", "---\ntype: rule\nsummary: Never force push\nwriter: roomia\ncreated: 2026-11-04\nstatus: active\n---\nNever.\n");
-        write(&root, "knowledge/mine.md", "---\ntype: how\nsummary: My own note\n---\nMine.\n");
-        write(&root, "log/jobs/2026-12/ab12c.md", "---\ntype: job\nwriter: roomia\nagent: codex\nmodel: gpt\nstatus: merged\nseconds: 12\npaths:\n  - src/merge.rs\n---\nReply: Fixed the merge lock.\n");
-        write(&root, "log/2026-12-07.md", "- 09:30 ab12c codex: merged, Fixed the merge lock.\n## Leader\nLeader asked for a fix.\n");
+        write(
+            &root,
+            "knowledge/hold-no-lock.md",
+            "---\ntype: trap\nsummary: Holding the lock across a merge hangs the queue\nwriter: codex\ncreated: 2026-11-01\nstatus: active\npaths:\n  - src/merge.rs\n---\nHolding the lock hangs.\n",
+        );
+        write(
+            &root,
+            "knowledge/queue-works.md",
+            "---\ntype: how\nsummary: How the merge queue works\nwriter: codex\ncreated: 2026-11-02\nstatus: active\npaths:\n  - src/merge.rs\n---\nIt queues.\n",
+        );
+        write(
+            &root,
+            "open/flaky-test.md",
+            "---\ntype: issue\nsummary: A flaky test in merge\nwriter: codex\ncreated: 2026-11-03\nstatus: open\npaths:\n  - src/merge.rs\n---\nFlaky.\n",
+        );
+        write(
+            &root,
+            "decisions/no-force.md",
+            "---\ntype: rule\nsummary: Never force push\nwriter: roomia\ncreated: 2026-11-04\nstatus: active\n---\nNever.\n",
+        );
+        write(
+            &root,
+            "knowledge/mine.md",
+            "---\ntype: how\nsummary: My own note\n---\nMine.\n",
+        );
+        write(
+            &root,
+            "log/jobs/2026-12/ab12c.md",
+            "---\ntype: job\nwriter: roomia\nagent: codex\nmodel: gpt\nstatus: merged\nseconds: 12\npaths:\n  - src/merge.rs\n---\nReply: Fixed the merge lock.\n",
+        );
+        write(
+            &root,
+            "log/2026-12-07.md",
+            "- 09:30 ab12c codex: merged, Fixed the merge lock.\n## Leader\nLeader asked for a fix.\n",
+        );
         write(&root, "log/now.md", "now\n");
         vault.commit(CODE_WRITER, "old layout").unwrap();
         (dir, vault)
@@ -695,7 +757,10 @@ mod tests {
         let (_dir, vault) = old_vault();
         let root = vault.root().to_owned();
         let dry = vault.migrate(false).unwrap();
-        assert!(root.join("knowledge/hold-no-lock.md").exists(), "dry run moves nothing");
+        assert!(
+            root.join("knowledge/hold-no-lock.md").exists(),
+            "dry run moves nothing"
+        );
         assert_eq!(dry.moved.len(), 5, "{dry:?}");
 
         let report = vault.migrate(true).unwrap();
@@ -713,7 +778,8 @@ mod tests {
         assert!(note.list("sources").contains(&"src/merge.rs"));
         let open = fs::read_to_string(root.join("problems/A flaky test in merge.md")).unwrap();
         assert_eq!(Note::parse(&open).status(), Some("open"));
-        let concept = fs::read_to_string(root.join("concepts/How the merge queue works.md")).unwrap();
+        let concept =
+            fs::read_to_string(root.join("concepts/How the merge queue works.md")).unwrap();
         assert_eq!(Note::parse(&concept).note_type(), Some("concept"));
         let rule = fs::read_to_string(root.join("decisions/no-force.md")).unwrap();
         let rule = Note::parse(&rule);
@@ -721,14 +787,18 @@ mod tests {
         assert_eq!(rule.scope(), Some("room"));
         assert_eq!(rule.status(), Some("accepted"));
 
-        assert!(root.join("knowledge/mine.md").exists(), "the person's note stays");
+        assert!(
+            root.join("knowledge/mine.md").exists(),
+            "the person's note stays"
+        );
         assert!(!root.join("knowledge/hold-no-lock.md").exists());
         assert!(!root.join("open/flaky-test.md").exists());
         assert!(!root.join("log/jobs").exists());
         assert!(!root.join("log/2026-12-07.md").exists());
         assert!(root.join("log/now.md").exists());
 
-        let session = fs::read_to_string(root.join("sessions/2026-12/Job ab12c (2026-12-07).md")).unwrap();
+        let session =
+            fs::read_to_string(root.join("sessions/2026-12/Job ab12c (2026-12-07).md")).unwrap();
         let session = Note::parse(&session);
         assert_eq!(session.kind(), Some(Kind::Session));
         assert_eq!(session.field("job"), Some("ab12c"));
@@ -754,7 +824,11 @@ mod tests {
         vault.commit(CODE_WRITER, "lose the pages").unwrap();
         let report = vault.rebuild().unwrap();
         assert_eq!((report.days, report.agents, report.committed), (1, 1, true));
-        assert!(fs::read_to_string(root.join("agents/codex.md")).unwrap().contains("[[Job ab12c"));
+        assert!(
+            fs::read_to_string(root.join("agents/codex.md"))
+                .unwrap()
+                .contains("[[Job ab12c")
+        );
         let again = vault.rebuild().unwrap();
         assert!(!again.committed, "{again:?}");
     }

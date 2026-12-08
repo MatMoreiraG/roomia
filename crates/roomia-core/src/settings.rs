@@ -781,10 +781,8 @@ fn float_field(key: &str) -> Option<&'static FloatField> {
 fn parse_call_default_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("call_defaults.")?;
     let (account, field) = rest.split_once('.')?;
-    (!account.trim().is_empty()
-        && !account.contains('.')
-        && matches!(field, "model" | "effort"))
-    .then_some((account, field))
+    (!account.trim().is_empty() && !account.contains('.') && matches!(field, "model" | "effort"))
+        .then_some((account, field))
 }
 
 fn is_known_key(key: &str) -> bool {
@@ -1280,7 +1278,10 @@ mod tests {
         assert!(loaded.unknown().is_empty());
         let (_dir, path) = file(r#"{"call_defaults": {"codex": {"effort": 3}}}"#);
         let error = format!("{:#}", SettingsFile::load(&path).unwrap_err());
-        assert!(error.contains("call_defaults.codex.effort must be text"), "{error}");
+        assert!(
+            error.contains("call_defaults.codex.effort must be text"),
+            "{error}"
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);

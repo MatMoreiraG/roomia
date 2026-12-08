@@ -291,7 +291,10 @@ mod tests {
         let profile = Profile::parse("mine", Source::Builtin, &text)?;
         assert!(profile.leader_may_change.is_empty());
         assert!(text.contains("[room]\nchairs = 4\n"), "{text}");
-        assert!(!text.contains("[routing.claude]"), "no routing overrides asked: {text}");
+        assert!(
+            !text.contains("[routing.claude]"),
+            "no routing overrides asked: {text}"
+        );
         Ok(())
     }
 

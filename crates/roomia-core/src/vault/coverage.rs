@@ -161,7 +161,12 @@ fn has_long_token(line: &str) -> bool {
                 && !looks_like_path(run)
                 && run.bytes().any(|b| b.is_ascii_digit())
                 && run.bytes().any(|b| b.is_ascii_alphabetic())
-                && run.bytes().filter(|b| matches!(b, b'/' | b'-' | b'_')).count() * 4 < run.len()
+                && run
+                    .bytes()
+                    .filter(|b| matches!(b, b'/' | b'-' | b'_'))
+                    .count()
+                    * 4
+                    < run.len()
         })
 }
 
@@ -433,9 +438,30 @@ pub struct FactIssue {
 
 /// Common standard-library names that are never in the inventory.
 const STD_NAMES: [&str; 24] = [
-    "Vec", "String", "Option", "Result", "HashMap", "HashSet", "BTreeMap", "BTreeSet", "PathBuf",
-    "OsStr", "OsString", "Box", "Arc", "Rc", "RefCell", "Mutex", "RwLock", "Default", "Debug",
-    "Clone", "PartialEq", "Serialize", "Deserialize", "VecDeque",
+    "Vec",
+    "String",
+    "Option",
+    "Result",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "PathBuf",
+    "OsStr",
+    "OsString",
+    "Box",
+    "Arc",
+    "Rc",
+    "RefCell",
+    "Mutex",
+    "RwLock",
+    "Default",
+    "Debug",
+    "Clone",
+    "PartialEq",
+    "Serialize",
+    "Deserialize",
+    "VecDeque",
 ];
 
 /// What the inventory knows, indexed for lookups.
@@ -494,11 +520,19 @@ impl<'a> Known<'a> {
         for table in &inv.settings {
             known.tables.insert(table.table.as_str());
             known.idents.extend(table.table.split('.'));
-            known.idents.extend(table.keys.iter().map(|key| key.name.as_str()));
+            known
+                .idents
+                .extend(table.keys.iter().map(|key| key.name.as_str()));
         }
-        known.idents.extend(inv.screens.iter().map(|s| s.name.as_str()));
-        known.idents.extend(inv.programs.iter().map(|p| p.name.as_str()));
-        known.idents.extend(inv.agents.iter().map(|a| a.id.as_str()));
+        known
+            .idents
+            .extend(inv.screens.iter().map(|s| s.name.as_str()));
+        known
+            .idents
+            .extend(inv.programs.iter().map(|p| p.name.as_str()));
+        known
+            .idents
+            .extend(inv.agents.iter().map(|a| a.id.as_str()));
         known
     }
 
@@ -506,9 +540,12 @@ impl<'a> Known<'a> {
         let path = path.trim_matches('/');
         let dir = format!("{path}/");
         let tail = format!("/{path}");
-        self.files
-            .iter()
-            .any(|f| *f == path || f.ends_with(&tail) || f.starts_with(&dir) || f.contains(&format!("/{dir}")))
+        self.files.iter().any(|f| {
+            *f == path
+                || f.ends_with(&tail)
+                || f.starts_with(&dir)
+                || f.contains(&format!("/{dir}"))
+        })
     }
 
     fn has_ident(&self, name: &str) -> bool {
@@ -641,7 +678,8 @@ fn judge(span: &str, known: &Known, probe: &dyn Fn(&str) -> bool) -> Option<Fact
             .iter()
             .filter(|(file, _)| **file == path || file.ends_with(&format!("/{path}")))
             .any(|(_, names)| names.contains(anchor));
-        return (!anchor.is_empty() && !found && !probe(anchor)).then_some(FactKind::MissingSection);
+        return (!anchor.is_empty() && !found && !probe(anchor))
+            .then_some(FactKind::MissingSection);
     }
     if is_path(name) {
         return (!known.has_path(name) && !probe(name)).then_some(FactKind::MissingIdentifier);
@@ -665,9 +703,9 @@ fn is_path(token: &str) -> bool {
         && !token.ends_with(".md")
         && !token.starts_with(['/', '~', '$', '<', '-'])
         && !token.contains(['*', '<', '>', '{', '=', ':'])
-        && Kind::ALL
-            .iter()
-            .all(|kind| kind.folder().is_empty() || !token.starts_with(&format!("{}/", kind.folder())))
+        && Kind::ALL.iter().all(|kind| {
+            kind.folder().is_empty() || !token.starts_with(&format!("{}/", kind.folder()))
+        })
         && token
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
@@ -754,7 +792,11 @@ mod tests {
             got,
             [
                 (FactKind::MissingIdentifier, 8, "run_audit()"),
-                (FactKind::MissingSection, 9, "crates/core/src/lint.rs#Nowhere"),
+                (
+                    FactKind::MissingSection,
+                    9,
+                    "crates/core/src/lint.rs#Nowhere"
+                ),
                 (FactKind::MissingSection, 10, "[ghost]"),
             ],
             "{issues:?}"
@@ -799,13 +841,13 @@ mod tests {
     #[test]
     fn redact_secrets_replaces_flagged_lines_and_keeps_the_rest() {
         let text = "fine\nkey = sk-abcdefghijklmnopqrstuvwxyz0123456789\nnext\n";
-        assert_eq!(
-            redact_secrets(text),
-            "fine\n[redacted: api-key]\nnext\n"
-        );
+        assert_eq!(redact_secrets(text), "fine\n[redacted: api-key]\nnext\n");
         assert_eq!(redact_secrets("no secrets\n"), "no secrets\n");
         // A line without a trailing newline stays one line.
-        assert_eq!(redact_secrets("a\nghp_abcdefghijklmnopqrstuvwxyz0123456789"), "a\n[redacted: github-token]");
+        assert_eq!(
+            redact_secrets("a\nghp_abcdefghijklmnopqrstuvwxyz0123456789"),
+            "a\n[redacted: github-token]"
+        );
     }
 
     #[test]
@@ -824,22 +866,43 @@ mod tests {
     fn coverage_counts_written_and_brief_but_not_stub() {
         let inv = inventory();
         let notes = vec![
-            ("files/Lint.md".to_owned(), note("file", "path: crates/core/src/lint.rs\nstatus: written\n")),
-            ("files/Cov.md".to_owned(), note("file", "path: crates/core/src/coverage.rs\nstatus: brief\n")),
-            ("files/Extra.md".to_owned(), note("file", "path: crates/core/src/extra.rs\nstatus: stub\n")),
-            ("settings/vault.md".to_owned(), note("setting", "status: removed\n")),
-            ("knowledge/old.md".to_owned(), note("how", "path: crates/core/src/extra.rs\nstatus: written\n")),
+            (
+                "files/Lint.md".to_owned(),
+                note("file", "path: crates/core/src/lint.rs\nstatus: written\n"),
+            ),
+            (
+                "files/Cov.md".to_owned(),
+                note("file", "path: crates/core/src/coverage.rs\nstatus: brief\n"),
+            ),
+            (
+                "files/Extra.md".to_owned(),
+                note("file", "path: crates/core/src/extra.rs\nstatus: stub\n"),
+            ),
+            (
+                "settings/vault.md".to_owned(),
+                note("setting", "status: removed\n"),
+            ),
+            (
+                "knowledge/old.md".to_owned(),
+                note("how", "path: crates/core/src/extra.rs\nstatus: written\n"),
+            ),
         ];
         let report = coverage(&inv, &notes);
         let files = &report.kinds[0];
         assert_eq!(files.kind, Kind::File);
-        assert_eq!((files.expected, files.written, files.brief, files.stub), (3, 1, 1, 1));
+        assert_eq!(
+            (files.expected, files.written, files.brief, files.stub),
+            (3, 1, 1, 1)
+        );
         assert!(files.missing.is_empty());
         assert!((files.ratio() - 2.0 / 3.0).abs() < 1e-9);
         let settings = &report.kinds[1];
         assert_eq!(settings.kind, Kind::Setting);
         assert_eq!(settings.missing, ["vault (room.toml)"]);
-        assert_eq!((report.expected(), report.covered(), report.missing()), (4, 2, 1));
+        assert_eq!(
+            (report.expected(), report.covered(), report.missing()),
+            (4, 2, 1)
+        );
         assert!(!report.meets(0.5));
     }
 
@@ -847,10 +910,25 @@ mod tests {
     fn coverage_meets_the_bar_when_nothing_is_missing() {
         let inv = inventory();
         let notes = vec![
-            ("a.md".to_owned(), note("file", "path: crates/core/src/lint.rs\nstatus: written\n")),
-            ("b.md".to_owned(), note("file", "path: crates/core/src/coverage.rs\nstatus: written\n")),
-            ("c.md".to_owned(), note("file", "path: crates/core/src/extra.rs\nstatus: brief\n")),
-            ("vault (room.toml).md".to_owned(), note("setting", "status: written\n")),
+            (
+                "a.md".to_owned(),
+                note("file", "path: crates/core/src/lint.rs\nstatus: written\n"),
+            ),
+            (
+                "b.md".to_owned(),
+                note(
+                    "file",
+                    "path: crates/core/src/coverage.rs\nstatus: written\n",
+                ),
+            ),
+            (
+                "c.md".to_owned(),
+                note("file", "path: crates/core/src/extra.rs\nstatus: brief\n"),
+            ),
+            (
+                "vault (room.toml).md".to_owned(),
+                note("setting", "status: written\n"),
+            ),
         ];
         let report = coverage(&inv, &notes);
         assert!(report.meets(0.95), "{report:?}");

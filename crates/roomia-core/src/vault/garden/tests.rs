@@ -788,14 +788,78 @@ fn review_scores_average_and_set_verified_by() {
     assert_eq!(verified_text(&verified, "claude2"), verified);
     assert!(parse_review("correct: 8\nclear: 7").is_none());
     assert!(parse_review("correct: 8\nclear: 7\ncomplete: 11").is_none());
-    assert!(parse_review("correct: 3\nclear: 4\ncomplete: 5").unwrap().score < REVIEW_REQUEUE);
+    assert!(
+        parse_review("correct: 3\nclear: 4\ncomplete: 5")
+            .unwrap()
+            .score
+            < REVIEW_REQUEUE
+    );
 }
 
 #[test]
 fn review_targets_take_every_critical_note() {
-    let filed = vec!["files/core/a.rs.md".to_owned(), "files/ui/b.rs.md".to_owned()];
+    let filed = vec![
+        "files/core/a.rs.md".to_owned(),
+        "files/ui/b.rs.md".to_owned(),
+    ];
     let critical = vec!["files/core".to_owned()];
-    let picked = review_targets(&filed, &critical);
+    let picked = pick_review_targets(&filed, &critical);
     assert!(picked.contains(&filed[0]));
-    assert_eq!(picked, review_targets(&filed, &critical));
+    assert_eq!(picked, pick_review_targets(&filed, &critical));
+}
+
+#[test]
+fn a_review_logs_the_score_commits_verified_by_and_requeues_a_weak_note() -> Result<()> {
+    let fixture = Fixture::new();
+    fixture.put("files/merge_queue.rs.md", STUB);
+    fixture.vault.commit(CODE_WRITER, "Stubs")?;
+    let by = ReviewAuthor {
+        reviewer: "claude2",
+        author: "opencode",
+        model: "m1",
+        job: Some("j9"),
+    };
+    let note = "files/merge_queue.rs.md";
+
+    // No readable scores: nothing is written.
+    assert_eq!(fixture.vault.garden_review(note, "looks fine", &by)?, None);
+    assert!(
+        !fixture
+            .room
+            .join(crate::vault::metrics::REVIEWS_FILE)
+            .exists()
+    );
+
+    // 8/10: logged, `verified_by` set and committed as the reviewer, not queued.
+    let good = "correct: 8\nclear: 8\ncomplete: 8\nsentence: Good.";
+    let done = fixture
+        .vault
+        .garden_review(note, good, &by)?
+        .expect("a review");
+    assert_eq!((done.verified, done.requeued), (true, false));
+    assert_eq!(
+        Note::parse(&fixture.read(note)).list("verified_by"),
+        ["claude2"]
+    );
+    let author = fixture.last_author();
+    assert!(
+        author.starts_with("claude2 Review files/merge_queue.rs.md (job j9)"),
+        "{author}"
+    );
+    assert!(read_queue(&fixture.room)?.is_empty());
+
+    // 3/10: logged, not verified again, and queued with the sentence.
+    let weak = "correct: 3\nclear: 3\ncomplete: 3\nsentence: Wrong.";
+    let done = fixture
+        .vault
+        .garden_review(note, weak, &by)?
+        .expect("a review");
+    assert_eq!((done.verified, done.requeued), (false, true));
+    let queue = read_queue(&fixture.room)?;
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].path, note);
+    assert!(queue[0].reason.contains("Wrong."), "{:?}", queue[0].reason);
+    let scores = crate::vault::metrics::model_scores(&fixture.room)?;
+    assert_eq!(scores, [("m1".to_owned(), 2, 5.5)]);
+    Ok(())
 }

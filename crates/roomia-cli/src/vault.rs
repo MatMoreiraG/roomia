@@ -430,6 +430,71 @@ fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Resul
     })
 }
 
+/// Queues one read-only `kind = "review"` job per note of `run` picked by
+/// [`Vault::review_targets`], waits for each reply and files it with [`Vault::garden_review`].
+/// A review that fails only warns: the notes stay as they are.
+fn review_run(room: &Room, vault: &Vault, run: &GardenRun, out: &mut String) {
+    for note in vault.review_targets(&run.filed) {
+        let reviewed = vault.review_packet(&note).and_then(|packet| {
+            let call = call_reviewer(room, &packet, &note)?;
+            let by = garden::ReviewAuthor {
+                reviewer: &call.account,
+                author: &run.account,
+                model: run.model.as_deref().unwrap_or(""),
+                job: call.job.as_deref(),
+            };
+            vault.garden_review(&note, &call.text, &by)
+        });
+        match reviewed {
+            Ok(Some(done)) => {
+                let _ = writeln!(
+                    out,
+                    "  review {note}: {:.1}/10{}{}",
+                    done.score,
+                    if done.verified { ", verified" } else { "" },
+                    if done.requeued { ", queued again" } else { "" },
+                );
+            }
+            Ok(None) => {
+                let _ = writeln!(out, "  review {note}: the reply had no readable scores");
+            }
+            Err(error) => {
+                let _ = writeln!(out, "  review {note}: not done: {error:#}");
+            }
+        }
+    }
+}
+
+/// Runs one read-only review job (`auto` routes it by `kind = "review"`) and waits for it.
+fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
+    let result = crate::calls::call(
+        room,
+        "auto",
+        packet,
+        crate::calls::Options {
+            kind: Some("review".to_owned()),
+            read_only: true,
+            no_report: true,
+            background: Some(false),
+            interactive: false,
+            plan: Some(crate::calls::PlanMembership::Outside(format!(
+                "standalone: vault garden review of {note}"
+            ))),
+            ..Default::default()
+        },
+    )?;
+    let field = |name: &str| result[name].as_str().map(str::to_owned);
+    let agent = field("agent").unwrap_or_else(|| "auto".to_owned());
+    Ok(GardenCall {
+        account: field("account").unwrap_or_else(|| agent.clone()),
+        agent,
+        model: field("model"),
+        job: field("id"),
+        tokens: 0,
+        text: field("text").unwrap_or_default(),
+    })
+}
+
 /// The day's garden spending and limit, for the budget check before each call.
 struct Budget {
     date: String,
@@ -669,6 +734,7 @@ pub fn garden(
             break;
         };
         run_line(&mut out, &first);
+        review_run(room, &vault, &first, &mut out);
         filed += first.filed.len();
         if first.error.as_deref().is_some_and(stops_the_run) {
             failed += first.rejected.len();
@@ -693,6 +759,7 @@ pub fn garden(
         match garden_attempt(room, &vault, &found, &again, other, 2, &mut budget)? {
             Some(second) => {
                 run_line(&mut out, &second);
+                review_run(room, &vault, &second, &mut out);
                 filed += second.filed.len();
                 failed += second.rejected.len();
             }

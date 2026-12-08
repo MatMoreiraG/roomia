@@ -758,11 +758,15 @@ mod tests {
     #[test]
     fn call_default_passes_refuses_and_takes_a_model_reason() {
         let both = default_of(Some("sonnet"), Some("high"));
-        let check = |default: Option<&crate::settings::CallDefault>, model, effort, model_reason| {
-            check_call_default("claude2", default, model, effort, model_reason)
-        };
+        let check =
+            |default: Option<&crate::settings::CallDefault>, model, effort, model_reason| {
+                check_call_default("claude2", default, model, effort, model_reason)
+            };
         // Same pair passes; omitted fields pass; no default passes.
-        assert_eq!(check(Some(&both), Some("sonnet"), Some("high"), None).unwrap(), None);
+        assert_eq!(
+            check(Some(&both), Some("sonnet"), Some("high"), None).unwrap(),
+            None
+        );
         assert_eq!(check(Some(&both), None, None, None).unwrap(), None);
         assert_eq!(check(None, Some("opus"), Some("max"), None).unwrap(), None);
         // A model difference without a model_reason is refused with the exact text.
@@ -779,10 +783,16 @@ mod tests {
         let diff = check(Some(&both), Some("opus"), Some("low"), Some("needs depth"))
             .unwrap()
             .unwrap();
-        assert_eq!(diff.detail(), "model opus (default sonnet), effort low (default high)");
+        assert_eq!(
+            diff.detail(),
+            "model opus (default sonnet), effort low (default high)"
+        );
         // One field set compares only that field.
         let only_effort = default_of(None, Some("high"));
-        assert_eq!(check(Some(&only_effort), Some("opus"), Some("high"), None).unwrap(), None);
+        assert_eq!(
+            check(Some(&only_effort), Some("opus"), Some("high"), None).unwrap(),
+            None
+        );
         let message = format!(
             "{:#}",
             check(Some(&only_effort), Some("opus"), Some("low"), None).unwrap_err()
@@ -793,9 +803,14 @@ mod tests {
                 && message.contains("model_reason"),
             "{message}"
         );
-        let diff = check(Some(&only_effort), Some("opus"), Some("low"), Some("quick pass"))
-            .unwrap()
-            .unwrap();
+        let diff = check(
+            Some(&only_effort),
+            Some("opus"),
+            Some("low"),
+            Some("quick pass"),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(diff.detail(), "effort low (default high)");
     }
 

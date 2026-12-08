@@ -1956,11 +1956,13 @@ pub const REVIEW_SAMPLE: u32 = 10;
 /// The notes of `filed` (a batch's filed notes) to review: every note under a critical path
 /// (a vault path prefix or the `source` folder a note covers) and a fixed one in
 /// [`REVIEW_SAMPLE`] of the rest, chosen by the note path so a rerun picks the same ones.
-pub fn review_targets(filed: &[String], critical: &[String]) -> Vec<String> {
+fn pick_review_targets(filed: &[String], critical: &[String]) -> Vec<String> {
     filed
         .iter()
         .filter(|note| {
-            critical.iter().any(|path| under(note, path.trim_end_matches('/')))
+            critical
+                .iter()
+                .any(|path| under(note, path.trim_end_matches('/')))
                 || note.bytes().fold(0u32, |hash, byte| {
                     hash.wrapping_mul(31).wrapping_add(u32::from(byte))
                 }) % REVIEW_SAMPLE
@@ -1968,6 +1970,27 @@ pub fn review_targets(filed: &[String], critical: &[String]) -> Vec<String> {
         })
         .cloned()
         .collect()
+}
+
+/// What a reviewer is told; the note follows.
+const REVIEW_RULES: &str = "You review one vault note against the source it describes. Read the note and the files \
+it names. Reply with exactly these lines and nothing else:\ncorrect: N\nclear: N\ncomplete: N\nsentence: ONE \
+SENTENCE naming the biggest problem (or what is good)\nEach N is 0 to 10: correct (the note matches the code), \
+clear (a newcomer follows it), complete (nothing important is missing).";
+
+impl Vault {
+    /// The notes of `filed` to review: those under `[vault] critical_paths` and a fixed sample
+    /// of the rest (see [`REVIEW_SAMPLE`]).
+    pub fn review_targets(&self, filed: &[String]) -> Vec<String> {
+        pick_review_targets(filed, &self.critical_paths())
+    }
+
+    /// The prompt of one review job for `note`.
+    pub fn review_packet(&self, note: &str) -> Result<String> {
+        let text = fs::read_to_string(self.root.join(note))
+            .with_context(|| format!("could not read {note}"))?;
+        Ok(format!("{REVIEW_RULES}\n\n=== {note} ===\n{text}\n"))
+    }
 }
 
 /// A parsed review reply.

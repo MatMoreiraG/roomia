@@ -1694,7 +1694,10 @@ effort = "max"
     fn loads_defaults_preserves_room_overrides_and_ignores_legacy_model() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let empty = BTreeMap::new();
-        assert_eq!(Settings::load(dir.path())?.default_model("opencode", &empty), None);
+        assert_eq!(
+            Settings::load(dir.path())?.default_model("opencode", &empty),
+            None
+        );
         Room::init(dir.path())?;
         let settings = Settings::load(dir.path())?;
         assert_eq!(settings.default_model("codex", &empty), None);

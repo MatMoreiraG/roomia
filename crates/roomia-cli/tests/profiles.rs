@@ -402,23 +402,23 @@ fn setup_asks_each_setting_with_its_checkbox_and_asks_again_on_a_bad_answer() ->
     let fixture = Fixture::new()?;
     fixture.install("codex")?;
     let answers = [
-        "team",     // name
-        "",         // description
-        "",         // agents: the installed codex
-        "0",        // chairs: refused, asked again
-        "3",        // chairs
-        "y",        // leader may change room.chairs
-        "",         // worktrees
-        "",         // its checkbox
-        "",         // calls.mode
-        "",         // its checkbox
-        "soon",     // calls.timeout: refused, asked again
-        "5m",       // calls.timeout
-        "",         // its checkbox
-        "",         // leader.max_unread
-        "",         // its checkbox
-        "",         // merge.sandbox_tests, no checkbox
-        "n",        // not the default
+        "team", // name
+        "",     // description
+        "",     // agents: the installed codex
+        "0",    // chairs: refused, asked again
+        "3",    // chairs
+        "y",    // leader may change room.chairs
+        "",     // worktrees
+        "",     // its checkbox
+        "",     // calls.mode
+        "",     // its checkbox
+        "soon", // calls.timeout: refused, asked again
+        "5m",   // calls.timeout
+        "",     // its checkbox
+        "",     // leader.max_unread
+        "",     // its checkbox
+        "",     // merge.sandbox_tests, no checkbox
+        "n",    // not the default
     ]
     .join("\n");
     let output = fixture.run(&["setup", "--ask"], &[], Some(&format!("{answers}\n")))?;
