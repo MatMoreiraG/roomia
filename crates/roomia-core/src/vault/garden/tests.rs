@@ -775,3 +775,27 @@ fn an_alias_verdict_moves_the_stub_to_the_trash_and_names_the_note() -> Result<(
     assert_eq!(chair.aliases(), ["seat", "Chair stub", "chair slot"]);
     Ok(())
 }
+
+#[test]
+fn review_scores_average_and_set_verified_by() {
+    let review = parse_review("correct: 8\nclear: 7\ncomplete: 9\nsentence: Solid.").unwrap();
+    assert_eq!(review.score, 8.0);
+    assert_eq!(review.sentence, "Solid.");
+    assert!(review.score >= REVIEW_VERIFIED);
+    let text = "---\nsummary: x\nverified_by: []\n---\nBody\n";
+    let verified = verified_text(text, "claude2");
+    assert!(verified.contains("claude2"), "{verified}");
+    assert_eq!(verified_text(&verified, "claude2"), verified);
+    assert!(parse_review("correct: 8\nclear: 7").is_none());
+    assert!(parse_review("correct: 8\nclear: 7\ncomplete: 11").is_none());
+    assert!(parse_review("correct: 3\nclear: 4\ncomplete: 5").unwrap().score < REVIEW_REQUEUE);
+}
+
+#[test]
+fn review_targets_take_every_critical_note() {
+    let filed = vec!["files/core/a.rs.md".to_owned(), "files/ui/b.rs.md".to_owned()];
+    let critical = vec!["files/core".to_owned()];
+    let picked = review_targets(&filed, &critical);
+    assert!(picked.contains(&filed[0]));
+    assert_eq!(picked, review_targets(&filed, &critical));
+}

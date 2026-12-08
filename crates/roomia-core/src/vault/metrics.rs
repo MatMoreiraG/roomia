@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 
 const LOOKUP_EVENT: &str = "vault_lookup";
 pub const METRICS_FILE: &str = "vault-metrics.jsonl";
+/// One line per review of a gardened note, in the room folder.
+pub const REVIEWS_FILE: &str = "vault-reviews.jsonl";
+/// A model whose average review score is below this is suggested for removal from
+/// `routes = ["vault"]`.
+pub const MODEL_SCORE_FLOOR: f64 = 6.0;
 /// Threshold above which stale pointer share triggers a warning (30%).
 pub const STALE_THRESHOLD_PCT: usize = 30;
 /// Threshold above which job miss rate triggers a warning (10%).
@@ -36,8 +41,63 @@ pub struct JobMetric {
     pub struggle: bool,
 }
 
+/// One line in `<room>/vault-reviews.jsonl`: a reviewer's score for a note and who wrote it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRecord {
+    pub note: String,
+    /// The account that wrote the reviewed prose.
+    pub author: String,
+    /// The model that wrote it; empty when unknown.
+    #[serde(default)]
+    pub model: String,
+    /// Mean of correct, clear and complete (0-10).
+    pub score: f64,
+    #[serde(default)]
+    pub sentence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<DateTime<FixedOffset>>,
+}
+
+/// Appends one review to `<room>/vault-reviews.jsonl`.
+pub fn record_review(room: &Path, review: &ReviewRecord) -> Result<()> {
+    let mut line = serde_json::to_string(review)?;
+    line.push('\n');
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(room.join(REVIEWS_FILE))?;
+    file.write_all(line.as_bytes())?;
+    Ok(())
+}
+
+/// Average review score per model, as `(model, reviews, average)` sorted by model name. A
+/// missing file gives no rows; reviews with no model group as `unknown`.
+pub fn model_scores(room: &Path) -> Result<Vec<(String, usize, f64)>> {
+    let text = match fs::read_to_string(room.join(REVIEWS_FILE)) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut sums: std::collections::BTreeMap<String, (usize, f64)> = Default::default();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let review: ReviewRecord = serde_json::from_str(line)?;
+        let model = if review.model.is_empty() {
+            "unknown".to_owned()
+        } else {
+            review.model
+        };
+        let row = sums.entry(model).or_default();
+        row.0 += 1;
+        row.1 += review.score;
+    }
+    Ok(sums
+        .into_iter()
+        .map(|(model, (count, sum))| (model, count, sum / count as f64))
+        .collect())
+}
+
 /// Aggregated metrics across all recorded jobs in a room.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct VaultStats {
     pub jobs: usize,
     pub lines: usize,
@@ -54,6 +114,8 @@ pub struct VaultStats {
     pub lookups: Vec<(String, usize, usize)>,
     /// Jobs with a metric line and no lookup.
     pub jobs_without_lookups: Vec<String>,
+    /// Review scores per model, as `(model, reviews, average)`.
+    pub model_scores: Vec<(String, usize, f64)>,
 }
 
 impl VaultStats {
@@ -129,7 +191,12 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
     let path = room.join(METRICS_FILE);
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(VaultStats::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(VaultStats {
+                model_scores: model_scores(room)?,
+                ..VaultStats::default()
+            });
+        }
         Err(error) => return Err(error.into()),
     };
     let mut stats = VaultStats::default();
@@ -177,6 +244,7 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
             }
         }
     }
+    stats.model_scores = model_scores(room)?;
     stats.jobs_without_lookups = jobs
         .into_iter()
         .filter(|job| !stats.lookups.iter().any(|row| &row.0 == job))
@@ -186,7 +254,7 @@ pub fn load_stats(room: &Path) -> Result<VaultStats> {
 
 /// Formats `stats` for `roomia vault stats`.
 pub fn format_stats(stats: &VaultStats) -> String {
-    if stats.jobs == 0 && stats.lookups.is_empty() {
+    if stats.jobs == 0 && stats.lookups.is_empty() && stats.model_scores.is_empty() {
         return "No vault metrics recorded yet.\n".to_owned();
     }
     let jobs = stats.jobs.max(1) as f64;
@@ -237,7 +305,22 @@ pub fn format_stats(stats: &VaultStats) -> String {
             stats.jobs_without_lookups.join(", ")
         );
     }
+    let _ = writeln!(out, "  Review scores per model:");
+    for (model, count, average) in &stats.model_scores {
+        let _ = writeln!(out, "    {model}: {average:.1} ({count} reviews)");
+    }
+    if stats.model_scores.is_empty() {
+        let _ = writeln!(out, "    none");
+    }
     let _ = writeln!(out, "Thresholds:");
+    for (model, _, average) in &stats.model_scores {
+        if *average < MODEL_SCORE_FLOOR {
+            let _ = writeln!(
+                out,
+                "  {model} averages {average:.1} (below {MODEL_SCORE_FLOOR}): consider removing it from routes = [\"vault\"]"
+            );
+        }
+    }
     if stats.misses_above_threshold() {
         let _ = writeln!(
             out,
@@ -262,4 +345,25 @@ pub fn format_stats(stats: &VaultStats) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REVIEWS: &str = include_str!("fixtures/reviews.jsonl");
+
+    #[test]
+    fn reviews_average_per_model() {
+        let room = tempfile::tempdir().unwrap();
+        fs::write(room.path().join(REVIEWS_FILE), REVIEWS).unwrap();
+        let rows = model_scores(room.path()).unwrap();
+        assert_eq!(
+            rows,
+            vec![("haiku".to_owned(), 1, 4.0), ("sonnet".to_owned(), 2, 8.0)]
+        );
+        let text = format_stats(&load_stats(room.path()).unwrap());
+        assert!(text.contains("sonnet: 8.0 (2 reviews)"), "{text}");
+        assert!(text.contains("haiku averages 4.0"), "{text}");
+    }
 }

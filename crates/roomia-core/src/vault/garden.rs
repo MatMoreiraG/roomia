@@ -1943,6 +1943,179 @@ impl Vault {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Reviews (§8.3)
+// ---------------------------------------------------------------------------------------------
+
+/// A review score at or above this sets `verified_by`.
+pub const REVIEW_VERIFIED: f64 = 7.0;
+/// A review score below this puts the note back on the queue with the reviewer's sentence.
+pub const REVIEW_REQUEUE: f64 = 5.0;
+/// Notes outside `critical_paths` are reviewed one in this many.
+pub const REVIEW_SAMPLE: u32 = 10;
+
+/// The notes of `filed` (a batch's filed notes) to review: every note under a critical path
+/// (a vault path prefix or the `source` folder a note covers) and a fixed one in
+/// [`REVIEW_SAMPLE`] of the rest, chosen by the note path so a rerun picks the same ones.
+pub fn review_targets(filed: &[String], critical: &[String]) -> Vec<String> {
+    filed
+        .iter()
+        .filter(|note| {
+            critical.iter().any(|path| under(note, path.trim_end_matches('/')))
+                || note.bytes().fold(0u32, |hash, byte| {
+                    hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+                }) % REVIEW_SAMPLE
+                    == 0
+        })
+        .cloned()
+        .collect()
+}
+
+/// A parsed review reply.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Review {
+    /// Mean of correct, clear and complete.
+    pub score: f64,
+    pub sentence: String,
+}
+
+/// Reads `correct: N`, `clear: N`, `complete: N` (0-10) and a `sentence: TEXT` line. `None`
+/// when a score is missing or over 10.
+pub fn parse_review(reply: &str) -> Option<Review> {
+    let mut scores: [Option<f64>; 3] = [None; 3];
+    let mut sentence = String::new();
+    for line in reply.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', ' ']);
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().trim_matches('*').to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "correct" | "clear" | "complete" => {
+                let number: f64 = value
+                    .split(['/', ' '])
+                    .next()?
+                    .trim_matches('*')
+                    .parse()
+                    .ok()?;
+                if !(0.0..=10.0).contains(&number) {
+                    return None;
+                }
+                let slot = ["correct", "clear", "complete"]
+                    .iter()
+                    .position(|name| *name == key)?;
+                scores[slot] = Some(number);
+            }
+            "sentence" if sentence.is_empty() => sentence = value.to_owned(),
+            _ => {}
+        }
+    }
+    let [Some(a), Some(b), Some(c)] = scores else {
+        return None;
+    };
+    Some(Review {
+        score: (a + b + c) / 3.0,
+        sentence,
+    })
+}
+
+/// `text` with `reviewer` added to `verified_by`.
+fn verified_text(text: &str, reviewer: &str) -> String {
+    let mut note = Note::parse(text);
+    let mut front = note.frontmatter.clone().unwrap_or_default();
+    let mut list: Vec<String> = front
+        .list("verified_by")
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if !list.iter().any(|name| name == reviewer) {
+        list.push(reviewer.to_owned());
+    }
+    front.set("verified_by", Value::List(list));
+    note.frontmatter = Some(front);
+    note.render()
+}
+
+/// Who reviewed a note and who wrote it.
+#[derive(Clone, Copy, Debug)]
+pub struct ReviewAuthor<'a> {
+    /// The reviewer's account: goes to `verified_by` and the commit author.
+    pub reviewer: &'a str,
+    /// The gardener's account and model, for `vault-reviews.jsonl`.
+    pub author: &'a str,
+    pub model: &'a str,
+    pub job: Option<&'a str>,
+}
+
+/// What [`Vault::garden_review`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reviewed {
+    pub score: f64,
+    /// The score was [`REVIEW_VERIFIED`] or more and `verified_by` was set.
+    pub verified: bool,
+    /// The score was under [`REVIEW_REQUEUE`] and the note went back on the queue.
+    pub requeued: bool,
+}
+
+impl Vault {
+    /// Files a reviewer's reply for `note`: logs the score with author and model in
+    /// `vault-reviews.jsonl`, sets `verified_by` for 7 or more (committed as the reviewer), and
+    /// re-queues the note with the reviewer's sentence for under 5. `None` when the reply has no
+    /// readable scores; nothing is written then.
+    pub fn garden_review(
+        &self,
+        note: &str,
+        reply: &str,
+        by: &ReviewAuthor<'_>,
+    ) -> Result<Option<Reviewed>> {
+        let Some(review) = parse_review(reply) else {
+            return Ok(None);
+        };
+        let _lock = self.lock()?;
+        let file = self.root.join(note);
+        let old = fs::read_to_string(&file).with_context(|| format!("could not read {note}"))?;
+        super::metrics::record_review(
+            self.room_dir(),
+            &super::metrics::ReviewRecord {
+                note: note.to_owned(),
+                author: by.author.to_owned(),
+                model: by.model.to_owned(),
+                score: review.score,
+                sentence: review.sentence.clone(),
+                at: Some(Local::now().fixed_offset()),
+            },
+        )?;
+        let verified = review.score >= REVIEW_VERIFIED;
+        if verified {
+            let text = verified_text(&old, by.reviewer);
+            if text != old {
+                atomic_write(&file, text.as_bytes())?;
+                let mut message = format!("Review {note}");
+                if let Some(job) = by.job {
+                    let _ = write!(message, " (job {job})");
+                }
+                self.commit_paths_kind(by.reviewer, &message, &[note], Some("garden"))?;
+            }
+        }
+        let requeued = review.score < REVIEW_REQUEUE;
+        if requeued {
+            let at = Local::now().to_rfc3339();
+            let reason = format!("review {:.1}/10: {}", review.score, review.sentence);
+            queue_notes(
+                self.room_dir(),
+                &self.root,
+                vec![entry(note, PRIORITY_STALE, reason, by.job, &at)],
+            )?;
+        }
+        Ok(Some(Reviewed {
+            score: review.score,
+            verified,
+            requeued,
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Log and daily budget
 // ---------------------------------------------------------------------------------------------
 

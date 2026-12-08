@@ -1,0 +1,3 @@
+{"note":"files/a.rs.md","author":"claude1","model":"sonnet","score":9.0,"sentence":"Accurate and clear."}
+{"note":"files/b.rs.md","author":"claude2","model":"sonnet","score":7.0,"sentence":"Good, misses one caller."}
+{"note":"files/c.rs.md","author":"agy1","model":"haiku","score":4.0,"sentence":"Wrong return type."}
