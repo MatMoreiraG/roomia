@@ -535,7 +535,8 @@ impl RoomiaApp {
                 cx.background_executor().timer(every).await;
                 let Ok((selected, include_logs)) = this.read_with(cx, |app, _| {
                     (
-                        (app.shown_tab() == Tab::Memory)
+                        // The sidebar's vault card reads the notes too.
+                        (app.shown_tab() == Tab::Memory || app.sidebar_open)
                             .then(|| app.shell.selected().map(Path::to_owned))
                             .flatten(),
                         app.memory.show_logs,
@@ -796,10 +797,12 @@ impl RoomiaApp {
         if work.read_jobs {
             self.read_jobs(cx);
         }
-        if work.read_memory {
-            self.read_memory(cx);
-        } else {
+        if !work.read_memory {
             self.memory_input = MemoryInput::None;
+        }
+        // The sidebar's vault card shows the room's notes whatever tab is open.
+        if work.read_memory || self.sidebar_open {
+            self.read_memory(cx);
         }
     }
 
@@ -1065,7 +1068,8 @@ impl Render for RoomiaApp {
                 Tab::Jobs => self.jobs_view(cx).into_any_element(),
                 Tab::Memory => self.memory_view(cx).into_any_element(),
             });
-        let sidebar = self.sidebar(cx);
+        let preview_moving = self.memory.sync_preview(self.sidebar_open);
+        let sidebar = self.sidebar(cx, preview_moving);
         let right = theme.layout.sidebar_side == crate::theme::Side::Right;
         div()
             .relative()

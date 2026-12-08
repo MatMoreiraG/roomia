@@ -11,10 +11,10 @@ use super::{
     RoomiaApp,
     widgets::{Icon, card, card_head, hsla, icon, tip},
 };
-use crate::theme::Side;
+use crate::{state::memory::VaultPreview, theme::Side};
 
 impl RoomiaApp {
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>, preview_moving: bool) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -149,14 +149,39 @@ impl RoomiaApp {
             .into_any_element()
         };
 
+        let mode = self.memory.preview;
+        let arrow = div()
+            .id("sidebar-memory-mode")
+            .flex_none()
+            .size(px(s.button))
+            .rounded(px(theme.radii.button))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_color(hsla(c.faint))
+            .hover(|style| style.bg(hsla(c.hover)).text_color(hsla(c.text)))
+            .child("›")
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The arrow switches the mode; it must not also open the Memory tab.
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.memory.cycle_preview();
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let preview = match mode {
+            VaultPreview::Graph => self.vault_preview_graph(preview_moving),
+            VaultPreview::LastNote => self.vault_preview_last_note(),
+        };
         let memory = card(
             &theme,
             c.neutral,
-            card_head(&theme, "Room vault", ""),
+            card_head(&theme, "Room vault", mode.label()).child(arrow),
             div()
-                .text_size(px(s.text_small))
-                .text_color(hsla(c.muted))
-                .child("Notes, backlinks and graph"),
+                .size_full()
+                .rounded(px(theme.radii.button))
+                .overflow_hidden()
+                .child(preview),
         )
         .id("sidebar-memory")
         .flex_none()

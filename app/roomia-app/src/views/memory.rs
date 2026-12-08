@@ -1196,6 +1196,149 @@ impl RoomiaApp {
             .into_any_element()
     }
 
+    /// The sidebar card's small graph: the same notes, links and writer colours as the Memory
+    /// tab's graph, fitted to its box and not interactive.
+    pub(super) fn vault_preview_graph(&self, moving: bool) -> AnyElement {
+        let theme = self.theme.clone();
+        let c = &theme.colors;
+        let notes = self.memory.graph_notes();
+        let graph = &self.memory.graph;
+        let positions = graph.positions();
+        if notes.is_empty() || positions.len() != notes.len() {
+            let text = match self.memory.snapshot() {
+                Some(Ok(_)) if notes.is_empty() => "No notes yet",
+                Some(Err(_)) => "Vault not readable",
+                _ => "Reading vault…",
+            };
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme.sizes.text_small))
+                .text_color(hsla(c.faint))
+                .child(text)
+                .into_any_element();
+        }
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in positions {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let nodes: Vec<(Vec2, f32, Color)> = notes
+            .iter()
+            .zip(positions)
+            .enumerate()
+            .map(|(index, (note, p))| {
+                let mut color = writer_color(note.note.writer(), &c.writers);
+                if is_faded(note) {
+                    color = color.fade(theme.opacity.missing);
+                }
+                let degree = graph.degree.get(index).copied().unwrap_or(0);
+                (*p, 1.6 + 0.5 * (degree as f32).sqrt().min(4.0), color)
+            })
+            .collect();
+        let edges = graph.edges.clone();
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                let margin = 5.0;
+                let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
+                let scale = ((w - 2.0 * margin) / span[0]).min((h - 2.0 * margin) / span[1]);
+                let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+                let at = |p: Vec2| [w * 0.5 + (p[0] - mid[0]) * scale, h * 0.5 + (p[1] - mid[1]) * scale];
+                let mut batches: Vec<EdgeBatch> = Vec::new();
+                for &(from, to) in &edges {
+                    push_edge(
+                        &mut batches,
+                        nodes[from].2.alpha(0.4),
+                        EdgeShape {
+                            from: at(nodes[from].0),
+                            to: at(nodes[to].0),
+                            start_width: 0.8,
+                            end_width: 0.8,
+                            bow: 0.0,
+                        },
+                    );
+                }
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for batch in &batches {
+                        if let Some(path) = edge_path(batch, bounds.origin) {
+                            window.paint_path(path, hsla(batch.color));
+                        }
+                    }
+                    for (p, radius, color) in &nodes {
+                        window.paint_quad(
+                            fill(disc(bounds.origin, at(*p), *radius), hsla(*color))
+                                .corner_radii(px(*radius)),
+                        );
+                    }
+                });
+                if moving && window.is_visible() {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+
+    /// The sidebar card's "Last note" mode: the title and summary of the newest note.
+    pub(super) fn vault_preview_last_note(&self) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let Some(note) = memory::newest_note(self.memory.notes()) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(s.text_small))
+                .text_color(hsla(c.faint))
+                .child("No notes yet")
+                .into_any_element();
+        };
+        let body = note
+            .note
+            .body
+            .lines()
+            .map(|line| line.trim().trim_start_matches('#').trim())
+            .find(|line| !line.is_empty() && *line != note_title(note))
+            .unwrap_or_default()
+            .to_owned();
+        let summary = note.note.summary().map(str::to_owned).unwrap_or(body);
+        div()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(s.tiny))
+            .child(
+                div()
+                    .flex_none()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(s.text_small))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(note_stem(note).to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(summary),
+            )
+            .into_any_element()
+    }
+
     /// A window point as a point of the graph, from its top left.
     fn graph_point(&self, position: Point<Pixels>) -> Vec2 {
         let viewport = self.memory.graph.viewport.get();
