@@ -292,6 +292,53 @@ impl Diff {
     }
 }
 
+/// How a piece of a changes line is coloured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiffKind {
+    Plain,
+    Added,
+    Removed,
+}
+
+/// Splits a changes line (`3 files · +120 -8`, `+12 -3  src/main.rs`) into spans: each `+N`
+/// is `Added`, each `-N` is `Removed`, the rest (spacing included) is `Plain`. The spans join
+/// back into the original text.
+pub fn diff_spans(text: &str) -> Vec<(&str, DiffKind)> {
+    let kind_of = |word: &str| {
+        let digits = |d: &str| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit());
+        match (word.strip_prefix('+'), word.strip_prefix('-')) {
+            (Some(d), _) if digits(d) => DiffKind::Added,
+            (_, Some(d)) if digits(d) => DiffKind::Removed,
+            _ => DiffKind::Plain,
+        }
+    };
+    let mut spans: Vec<(&str, DiffKind)> = Vec::new();
+    let mut at = 0;
+    for word in text.split(' ') {
+        let end = at + word.len();
+        let kind = kind_of(word);
+        if kind == DiffKind::Plain {
+            // Plain words and their spaces join the plain run before them.
+            let to = (end + 1).min(text.len());
+            match spans.last_mut() {
+                Some((run, DiffKind::Plain)) => {
+                    let from = at - run.len();
+                    *run = &text[from..to];
+                }
+                _ => spans.push((&text[at..to], kind)),
+            }
+        } else {
+            spans.push((&text[at..end], kind));
+            if end < text.len() {
+                spans.push((&text[end..end + 1], DiffKind::Plain));
+            }
+        }
+        at = end + 1;
+    }
+    spans.retain(|(run, _)| !run.is_empty());
+    spans
+}
+
 /// The changed files of the listed jobs, read only while the card is open and kept per sealed
 /// head: a head never changes, so it is read once.
 #[derive(Debug, Default)]
@@ -564,5 +611,29 @@ pub(crate) mod tests {
             diffs.get("x").unwrap().summary(),
             "changes unreadable: no checkout"
         );
+    }
+
+    #[test]
+    fn diff_spans_colour_added_and_removed_counts() {
+        use DiffKind::*;
+        assert_eq!(
+            diff_spans("+12 -3"),
+            [("+12", Added), (" ", Plain), ("-3", Removed)]
+        );
+        assert_eq!(
+            diff_spans("3 files · +120 -8"),
+            [
+                ("3 files · ", Plain),
+                ("+120", Added),
+                (" ", Plain),
+                ("-8", Removed)
+            ]
+        );
+        let line = "+12 -3  src/main.rs";
+        let spans = diff_spans(line);
+        assert_eq!(spans.iter().map(|s| s.0).collect::<String>(), line);
+        assert_eq!(spans.last(), Some(&("  src/main.rs", Plain)));
+        assert_eq!(diff_spans("binary  a-b.png").len(), 1);
+        assert!(diff_spans("reading the changes...").iter().all(|s| s.1 == Plain));
     }
 }

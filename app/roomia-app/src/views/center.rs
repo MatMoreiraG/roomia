@@ -23,6 +23,7 @@ use crate::{
         dropdown::{MenuRow, TopCard, merge_rows},
         icon_style,
         jobs::{duration, state_colors},
+        merge::{DiffKind, diff_spans},
         leader::{SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
         plan_label,
@@ -376,6 +377,18 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text)
         };
+        // A changes line with its `+N` green and its `-N` red.
+        let detail_diff = |text: &str| {
+            let spans = diff_spans(text).into_iter().map(|(run, kind)| {
+                let span = div().child(run.to_owned());
+                match kind {
+                    DiffKind::Added => span.text_color(hsla(c.diff_added)),
+                    DiffKind::Removed => span.text_color(hsla(c.diff_removed)),
+                    DiffKind::Plain => span,
+                }
+            });
+            detail(String::new()).flex().children(spans)
+        };
         div()
             .flex()
             .flex_col()
@@ -419,9 +432,11 @@ impl RoomiaApp {
                     ),
             )
             .when_some(row.note.clone(), |el, note| el.child(detail(note)))
-            .when_some(row.changes.clone(), |el, changes| el.child(detail(changes)))
+            .when_some(row.changes.as_deref(), |el, changes| {
+                el.child(detail_diff(changes))
+            })
             .children(row.files.iter().map(|file| {
-                detail(file.clone())
+                detail_diff(file)
                     .font(self.fonts.mono.clone())
                     .text_color(hsla(c.muted))
             }))

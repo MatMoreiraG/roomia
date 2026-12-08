@@ -245,6 +245,9 @@ pub struct Colors {
     pub quota_orange: Color,
     pub quota_red: Color,
     pub leader_status_red: Color,
+    /// Added (`+12`) and removed (`-3`) line counts in the Merge queue.
+    pub diff_added: Color,
+    pub diff_removed: Color,
     /// Solid colour under each card's tinted wash.
     pub card_base: Color,
     /// The dots of the canvas grid.
@@ -572,6 +575,8 @@ impl Default for Colors {
             quota_orange: Color::rgb(0xf0903c),
             quota_red: Color::rgb(0xe5484d),
             leader_status_red: Color::rgb(0xf07178),
+            diff_added: Color::rgb(0x3cc46b),
+            diff_removed: Color::rgb(0xe5484d),
             card_base: Color::rgb(0x17181a),
             canvas_dot: Color::rgba(0xf3f3f1, 0.055),
             region: Color::rgba(0x121315, 0.35),
