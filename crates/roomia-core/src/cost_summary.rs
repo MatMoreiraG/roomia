@@ -69,6 +69,14 @@ impl MedianComparison {
 
 /// Compare the last logged agent's costs for this job to that agent's earlier jobs.
 pub(crate) fn compare(costs: &[CostEntry], id: &str) -> Option<Comparison> {
+    compare_with_history(costs, id, |_| true)
+}
+
+pub(crate) fn compare_with_history(
+    costs: &[CostEntry],
+    id: &str,
+    include: impl Fn(&str) -> bool,
+) -> Option<Comparison> {
     let agent = costs
         .iter()
         .rev()
@@ -86,13 +94,18 @@ pub(crate) fn compare(costs: &[CostEntry], id: &str) -> Option<Comparison> {
     }
     let (finished, this) = jobs.remove(id)?;
     let mut earlier: Vec<_> = jobs
-        .into_values()
-        .filter(|(time, _)| *time < finished)
+        .into_iter()
+        .filter(|(_, (time, _))| *time < finished)
         .collect();
-    earlier.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
-    earlier.truncate(HISTORY);
+    earlier.sort_by_key(|(_, (time, _))| std::cmp::Reverse(*time));
+    let earlier: Vec<_> = earlier
+        .into_iter()
+        .filter(|(id, _)| include(id))
+        .take(HISTORY)
+        .map(|(_, (_, cost))| cost)
+        .collect();
     let median = |value: fn(&JobCost) -> f64| {
-        let mut values: Vec<f64> = earlier.iter().map(|(_, cost)| value(cost)).collect();
+        let mut values: Vec<f64> = earlier.iter().map(value).collect();
         values.sort_by(f64::total_cmp);
         let middle = values.len() / 2;
         if values.is_empty() {

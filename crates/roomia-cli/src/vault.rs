@@ -401,23 +401,40 @@ struct GardenCall {
 /// Runs one read-only garden job on `agent` (`auto` routes it by `kind = "vault"`) and waits
 /// for its reply.
 fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Result<GardenCall> {
-    let result = crate::calls::call(
+    call_garden_job(
+        room,
+        agent,
+        packet,
+        (agent == "auto").then_some(garden::ROUTE_KIND),
+        format!("{}{}", garden::BATCH_REASON_PREFIX, batch.id),
+    )
+}
+
+fn call_garden_job(
+    room: &Room,
+    agent: &str,
+    packet: &str,
+    kind: Option<&str>,
+    reason: String,
+) -> Result<GardenCall> {
+    let started = crate::calls::call(
         room,
         agent,
         packet,
         crate::calls::Options {
-            kind: (agent == "auto").then(|| garden::ROUTE_KIND.to_owned()),
+            kind: kind.map(str::to_owned),
             read_only: true,
             no_report: true,
-            background: Some(false),
+            background: Some(true),
             interactive: false,
-            plan: Some(crate::calls::PlanMembership::Outside(format!(
-                "standalone: vault garden batch {}",
-                batch.id
-            ))),
+            plan: Some(crate::calls::PlanMembership::Outside(reason)),
             ..Default::default()
         },
     )?;
+    let id = started["id"]
+        .as_str()
+        .context("garden job did not return an ID")?;
+    let result = Jobs::new(room).wait(&format!("id {id}"), None)?;
     let field = |name: &str| result[name].as_str().map(str::to_owned);
     let tokens = ["input_tokens", "output_tokens"]
         .iter()
@@ -429,7 +446,7 @@ fn call_gardener(room: &Room, agent: &str, packet: &str, batch: &Batch) -> Resul
             .or_else(|| field("agent"))
             .unwrap_or_else(|| agent.to_owned()),
         model: field("model"),
-        job: field("id"),
+        job: Some(id.to_owned()),
         tokens,
         text: field("text").unwrap_or_default(),
     })
@@ -472,32 +489,13 @@ fn review_run(room: &Room, vault: &Vault, run: &GardenRun, out: &mut String) {
 
 /// Runs one read-only review job (`auto` routes it by `kind = "review"`) and waits for it.
 fn call_reviewer(room: &Room, packet: &str, note: &str) -> Result<GardenCall> {
-    let result = crate::calls::call(
+    call_garden_job(
         room,
         "auto",
         packet,
-        crate::calls::Options {
-            kind: Some("review".to_owned()),
-            read_only: true,
-            no_report: true,
-            background: Some(false),
-            interactive: false,
-            plan: Some(crate::calls::PlanMembership::Outside(format!(
-                "standalone: vault garden review of {note}"
-            ))),
-            ..Default::default()
-        },
-    )?;
-    let field = |name: &str| result[name].as_str().map(str::to_owned);
-    let agent = field("agent").unwrap_or_else(|| "auto".to_owned());
-    Ok(GardenCall {
-        account: field("account").unwrap_or_else(|| agent.clone()),
-        agent,
-        model: field("model"),
-        job: field("id"),
-        tokens: 0,
-        text: field("text").unwrap_or_default(),
-    })
+        Some("review"),
+        format!("{}{note}", garden::REVIEW_REASON_PREFIX),
+    )
 }
 
 /// The day's garden spending and limit, for the budget check before each call.
