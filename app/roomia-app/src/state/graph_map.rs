@@ -39,6 +39,12 @@ const WEIGHT_STEP: f64 = 1.05;
 const SIMPLIFY_CELLS: f32 = 0.6;
 /// Share of a region's cells a single spawn rank can land in.
 const SPAWN_BAND: f32 = 0.12;
+/// Regions with strictly more than this many notes subdivide into nested sub-regions.
+pub const SUBREGION_MIN: usize = 1_500;
+/// Maximum number of sub-regions inside a subdivided region (top 12 clusters + `"misc"`).
+pub const MAX_SUBREGIONS: usize = 13;
+/// Golden angle in radians: π·(3 - √5) ≈ 2.3999632.
+const GOLDEN_ANGLE: f32 = 2.399_963_2;
 
 /// √3/2: horizontal step of the hexagonal lattice (0.87 in the plan).
 const H: f32 = 0.866_025_4;
@@ -353,9 +359,38 @@ fn build_sites(seed: u64, sites: &[Site], key: u64) -> BiomeMap {
         }
     }
 
+    let names: Vec<String> = live.iter().map(|site| site.name.clone()).collect();
+    let live_weights: Vec<f32> = live.iter().map(|site| site.weight()).collect();
+    finalize_map(
+        &grid,
+        owner,
+        &names,
+        &anchors,
+        &radii,
+        &live_weights,
+        reference,
+        key,
+    )
+}
+
+/// Derives per-region stats, chamfer cores, spawn ordering and simplified contours from an owner
+/// grid, producing a finished [`BiomeMap`].
+#[allow(clippy::too_many_arguments)]
+fn finalize_map(
+    grid: &Grid,
+    owner: Vec<u8>,
+    names: &[String],
+    anchors: &[Vec2],
+    radii: &[f32],
+    weights: &[f32],
+    reference: f32,
+    key: u64,
+) -> BiomeMap {
+    let size = grid.size;
+    let count = names.len();
     let depth = chamfer(&owner, size);
-    let mut regions = Vec::with_capacity(live.len());
-    let mut order = Vec::with_capacity(live.len());
+    let mut regions = Vec::with_capacity(count);
+    let mut order = Vec::with_capacity(count);
     let mut visited = vec![0_u8; size * size];
     // One pass over the grid for every region's cells, extent and deepest cell.
     struct Stats {
@@ -364,8 +399,7 @@ fn build_sites(seed: u64, sites: &[Site], key: u64) -> BiomeMap {
         best: (u32, f32, usize),
         members: Vec<u32>,
     }
-    let mut stats: Vec<Stats> = live
-        .iter()
+    let mut stats: Vec<Stats> = (0..count)
         .map(|_| Stats {
             min: [usize::MAX; 2],
             max: [0; 2],
@@ -388,8 +422,8 @@ fn build_sites(seed: u64, sites: &[Site], key: u64) -> BiomeMap {
             }
         }
     }
-    for ((id, site), stat) in live.iter().enumerate().zip(stats) {
-        let id = id as u8;
+    for (id, stat) in stats.into_iter().enumerate() {
+        let id_u8 = id as u8;
         let Stats {
             min,
             max,
@@ -397,7 +431,11 @@ fn build_sites(seed: u64, sites: &[Site], key: u64) -> BiomeMap {
             members,
         } = stat;
         let cells = members.len() as u32;
-        let core = grid.center(best.2);
+        let core = if best.2 < size * size {
+            grid.center(best.2)
+        } else {
+            anchors[id]
+        };
         // Squared distances are non-negative, so their bits sort like the values.
         let mut keyed: Vec<u64> = members
             .iter()
@@ -408,36 +446,460 @@ fn build_sites(seed: u64, sites: &[Site], key: u64) -> BiomeMap {
             .collect();
         keyed.sort_unstable();
         let members: Vec<u32> = keyed.into_iter().map(|key| key as u32).collect();
-        let contours = contours(&owner, size, id, (min, max), &mut visited)
+        let contours = contours(&owner, size, id_u8, (min, max), &mut visited)
             .into_iter()
             .map(|ring| ring.into_iter().map(|p| grid.world(p)).collect())
             .collect();
-        let weight = site.weight();
-        regions.push(Region {
-            name: site.name.clone(),
-            anchor: site.anchor,
-            radius: radii[id as usize],
-            core,
-            contours,
-            bbox: (
+        let bbox = if min[0] <= max[0] {
+            (
                 grid.world([min[0] as f32, min[1] as f32]),
                 grid.world([max[0] as f32 + 1.0, max[1] as f32 + 1.0]),
-            ),
+            )
+        } else {
+            (anchors[id], anchors[id])
+        };
+        let weight = weights.get(id).copied().unwrap_or(0.0);
+        regions.push(Region {
+            name: names[id].clone(),
+            anchor: anchors[id],
+            radius: radii[id],
+            core,
+            contours,
+            bbox,
             cells,
-            density: (weight / (MAX_GROWTH * reference)).max(1.0),
+            density: (weight / (MAX_GROWTH * reference.max(1e-6))).max(1.0),
         });
         order.push(members);
     }
 
     BiomeMap {
-        origin,
-        cell,
-        size: GRID,
+        origin: grid.origin,
+        cell: grid.cell,
+        size: size as u16,
         owner,
         regions,
         key,
         order,
     }
+}
+
+/// Deterministic label propagation on intra-region undirected edges.
+///
+/// Every node `i` starts with label `i`. For `rounds` rounds, nodes are visited in ascending
+/// index order `0..node_count` and adopt the most frequent label among their neighbours (ties
+/// broken by the smallest label; isolated nodes keep their own label).
+pub fn label_propagate(
+    node_count: usize,
+    intra_edges: &[(usize, usize)],
+    rounds: usize,
+) -> Vec<usize> {
+    if node_count == 0 {
+        return Vec::new();
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); node_count];
+    for &(a, b) in intra_edges {
+        if a < node_count && b < node_count && a != b {
+            adj[a].push(b);
+            adj[b].push(a);
+        }
+    }
+    for list in &mut adj {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let mut labels: Vec<usize> = (0..node_count).collect();
+    let mut next_labels: Vec<usize> = Vec::new();
+    let mut buf: Vec<usize> = Vec::new();
+    let pick_mode = |neighbors: &[usize], src: &[usize], buf: &mut Vec<usize>| -> usize {
+        buf.clear();
+        buf.extend(neighbors.iter().map(|&nbr| src[nbr]));
+        buf.sort_unstable();
+        let mut best_label = buf[0];
+        let mut best_count = 0usize;
+        let mut run_label = buf[0];
+        let mut run_count = 0usize;
+        for &lbl in buf.iter() {
+            if lbl == run_label {
+                run_count += 1;
+            } else {
+                if run_count > best_count {
+                    best_count = run_count;
+                    best_label = run_label;
+                }
+                run_label = lbl;
+                run_count = 1;
+            }
+        }
+        if run_count > best_count {
+            best_label = run_label;
+        }
+        best_label
+    };
+    for round in 0..rounds {
+        let mut changed = false;
+        if round == 0 {
+            // First round runs synchronously so every community seeds from its local minimum
+            // neighbour without an ascending index sweep cascading across a single bridge edge.
+            next_labels.resize(node_count, 0);
+            for i in 0..node_count {
+                let chosen = if adj[i].is_empty() {
+                    labels[i]
+                } else {
+                    pick_mode(&adj[i], &labels, &mut buf)
+                };
+                if chosen != labels[i] {
+                    changed = true;
+                }
+                next_labels[i] = chosen;
+            }
+            std::mem::swap(&mut labels, &mut next_labels);
+        } else {
+            // Subsequent rounds update in index order `0..node_count` to converge without
+            // bipartite/star 2-cycle oscillation.
+            for i in 0..node_count {
+                if adj[i].is_empty() {
+                    continue;
+                }
+                let best_label = pick_mode(&adj[i], &labels, &mut buf);
+                if best_label != labels[i] {
+                    labels[i] = best_label;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    labels
+}
+
+/// Consolidated sub-region assignment for a region's nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubregionPlan {
+    /// Sub-region id (`0..names.len()`) per node.
+    pub subregions: Vec<u8>,
+    /// Display name per sub-region (`"misc"` for the overflow bucket when > 12 clusters).
+    pub names: Vec<String>,
+    /// Total importance weight per sub-region.
+    pub weights: Vec<f32>,
+}
+
+/// Consolidates label-propagation clusters into at most [`MAX_SUBREGIONS`] sub-regions: the top
+/// 12 by total importance (ties broken deterministically by smallest label), plus a 13th `"misc"`
+/// bucket for any remaining clusters.
+///
+/// Each top sub-region is named from its highest-importance node in `node_names` (if provided and
+/// non-empty) or `"cluster-<label>"` otherwise, with deterministic deduplication.
+pub fn assign_subregions(
+    labels: &[usize],
+    importance: &[f32],
+    node_names: Option<&[&str]>,
+) -> SubregionPlan {
+    if labels.is_empty() {
+        return SubregionPlan {
+            subregions: Vec::new(),
+            names: Vec::new(),
+            weights: Vec::new(),
+        };
+    }
+    struct ClusterAcc {
+        total_imp: f64,
+        best_node: usize,
+        best_imp: f32,
+    }
+    let mut by_label: BTreeMap<usize, ClusterAcc> = BTreeMap::new();
+    for (node, &label) in labels.iter().enumerate() {
+        let imp = importance
+            .get(node)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .max(0.0);
+        by_label
+            .entry(label)
+            .and_modify(|acc| {
+                acc.total_imp += f64::from(imp);
+                if imp > acc.best_imp {
+                    acc.best_imp = imp;
+                    acc.best_node = node;
+                }
+            })
+            .or_insert(ClusterAcc {
+                total_imp: f64::from(imp),
+                best_node: node,
+                best_imp: imp,
+            });
+    }
+    let mut clusters: Vec<(usize, ClusterAcc)> = by_label.into_iter().collect();
+    clusters.sort_by(|(la, a), (lb, b)| b.total_imp.total_cmp(&a.total_imp).then_with(|| la.cmp(lb)));
+
+    let top_limit = MAX_SUBREGIONS - 1;
+    let has_misc = clusters.len() > top_limit;
+    let top_count = clusters.len().min(top_limit);
+    let sub_count = top_count + usize::from(has_misc);
+
+    let mut label_to_sub: BTreeMap<usize, u8> = BTreeMap::new();
+    let mut names = Vec::with_capacity(sub_count);
+    let mut weights = Vec::with_capacity(sub_count);
+    let mut used_names: BTreeMap<String, usize> = BTreeMap::new();
+    if has_misc {
+        // Reserve `"misc"` for the overflow bucket so top clusters never collide with it.
+        used_names.insert("misc".to_owned(), 1);
+    }
+
+    for (sub_id, (label, acc)) in clusters.iter().take(top_count).enumerate() {
+        label_to_sub.insert(*label, sub_id as u8);
+        let base = node_names
+            .and_then(|ns| ns.get(acc.best_node))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("cluster-{label}"));
+        let name = if let Some(seen) = used_names.get_mut(&base) {
+            *seen += 1;
+            let mut n = *seen;
+            loop {
+                let candidate = format!("{base}-{n}");
+                if !used_names.contains_key(&candidate) {
+                    used_names.insert(candidate.clone(), 1);
+                    break candidate;
+                }
+                n += 1;
+            }
+        } else {
+            used_names.insert(base.clone(), 1);
+            base
+        };
+        names.push(name);
+        weights.push(acc.total_imp as f32);
+    }
+
+    if has_misc {
+        let misc_id = top_count as u8;
+        let mut misc_weight = 0.0_f64;
+        for (label, acc) in clusters.iter().skip(top_count) {
+            label_to_sub.insert(*label, misc_id);
+            misc_weight += acc.total_imp;
+        }
+        names.push("misc".to_owned());
+        weights.push(misc_weight as f32);
+    }
+
+    let subregions = labels.iter().map(|label| label_to_sub[label]).collect();
+    SubregionPlan {
+        subregions,
+        names,
+        weights,
+    }
+}
+
+/// Builds a nested [`BiomeMap`] subdividing `parent_region` inside `parent`.
+///
+/// Sub-region anchors sit on a golden-angle spiral around `parent`'s core for `parent_region`,
+/// each strictly inside `parent_region`. Every grid cell where `parent.owner_at(p) != Some(parent_region)`
+/// stays [`OCEAN`], so every nested cell and contour lies strictly inside the parent region mask.
+pub fn subdivide(
+    parent: &BiomeMap,
+    parent_region: u8,
+    sub_names: &[String],
+    sub_weights: &[f32],
+    seed: u64,
+) -> BiomeMap {
+    let size = GRID as usize;
+    let empty = || BiomeMap {
+        origin: parent.origin,
+        cell: parent.cell,
+        size: GRID,
+        owner: vec![OCEAN; size * size],
+        regions: Vec::new(),
+        key: 0,
+        order: Vec::new(),
+    };
+    let Some(parent_reg) = parent.regions.get(parent_region as usize) else {
+        return empty();
+    };
+    let k = sub_names.len().min(OCEAN as usize);
+    if k == 0 || parent_reg.cells == 0 {
+        return empty();
+    }
+
+    let (lo, hi) = parent_reg.bbox;
+    let pad = parent.cell * 2.0;
+    let side = ((hi[0] - lo[0]).max(hi[1] - lo[1]) + 2.0 * pad).max(parent.cell * 4.0);
+    let cell = side / size as f32;
+    let origin = [
+        (lo[0] + hi[0]) * 0.5 - side * 0.5,
+        (lo[1] + hi[1]) * 0.5 - side * 0.5,
+    ];
+    let grid = Grid { size, origin, cell };
+
+    // Clip mask: require the cell's centre and all four corners to lie in `parent_region` so
+    // raw marching-squares midpoints stay strictly inside the parent mask. Fall back to centre
+    // only for degenerate tiny regions.
+    let half = 0.5 * cell;
+    let mut parent_mask = vec![false; size * size];
+    let mut mask_cells = Vec::new();
+    for (index, slot) in parent_mask.iter_mut().enumerate() {
+        let c = grid.center(index);
+        let inside_all = parent.inside(parent_region, c)
+            && parent.inside(parent_region, [c[0] - half, c[1] - half])
+            && parent.inside(parent_region, [c[0] + half, c[1] - half])
+            && parent.inside(parent_region, [c[0] - half, c[1] + half])
+            && parent.inside(parent_region, [c[0] + half, c[1] + half]);
+        if inside_all {
+            *slot = true;
+            mask_cells.push(index);
+        }
+    }
+    if mask_cells.len() < k {
+        mask_cells.clear();
+        for (index, slot) in parent_mask.iter_mut().enumerate() {
+            let inside = parent.inside(parent_region, grid.center(index));
+            *slot = inside;
+            if inside {
+                mask_cells.push(index);
+            }
+        }
+    }
+    if mask_cells.is_empty() {
+        return empty();
+    }
+
+    let eq_radius =
+        ((parent_reg.cells as f32 * parent.cell * parent.cell) / std::f32::consts::PI)
+            .sqrt()
+            .max(cell);
+    let core_idx = grid.index_of(parent_reg.core);
+    let core = if parent_mask[core_idx] && parent.inside(parent_region, parent_reg.core) {
+        parent_reg.core
+    } else {
+        grid.center(mask_cells[mask_cells.len() / 2])
+    };
+    let angle0 = unit(mix64(seed ^ u64::from(parent_region))) * std::f32::consts::TAU;
+
+    let mut anchors: Vec<Vec2> = Vec::with_capacity(k);
+    let mut seeds: Vec<usize> = Vec::with_capacity(k);
+    let step = (cell * 0.5).max(1e-3);
+    for i in 0..k {
+        let candidate = if i == 0 {
+            core
+        } else {
+            let theta = angle0 + i as f32 * GOLDEN_ANGLE;
+            let dir = [theta.cos(), theta.sin()];
+            let r_target = eq_radius * 0.65 * (i as f32 / k as f32).sqrt();
+            let mut r_edge = 0.0_f32;
+            let mut t = step;
+            while t <= side {
+                let p = [core[0] + dir[0] * t, core[1] + dir[1] * t];
+                if !parent.inside(parent_region, p) {
+                    break;
+                }
+                let idx = grid.index_of(p);
+                if !parent_mask[idx] {
+                    break;
+                }
+                r_edge = t;
+                t += step;
+            }
+            let r = r_target.min(r_edge * 0.72);
+            [core[0] + dir[0] * r, core[1] + dir[1] * r]
+        };
+        let mut seed_idx = grid.index_of(candidate);
+        let valid = parent_mask[seed_idx]
+            && parent.inside(parent_region, candidate)
+            && !seeds.contains(&seed_idx);
+        let anchor = if valid {
+            candidate
+        } else {
+            // Find the closest unoccupied cell in `parent_mask` to `candidate`.
+            if let Some(&fallback) = mask_cells
+                .iter()
+                .filter(|idx| !seeds.contains(idx))
+                .min_by(|&&a, &&b| {
+                    dist2(grid.center(a), candidate)
+                        .total_cmp(&dist2(grid.center(b), candidate))
+                        .then_with(|| a.cmp(&b))
+                })
+            {
+                seed_idx = fallback;
+                grid.center(fallback)
+            } else {
+                // Fewer mask cells than sub-regions: share `core`.
+                seed_idx = grid.index_of(core);
+                core
+            }
+        };
+        seeds.push(seed_idx);
+        anchors.push(anchor);
+    }
+
+    let buckets: Vec<i32> = (0..k)
+        .map(|i| bucket(sub_weights.get(i).copied().unwrap_or(1.0)))
+        .collect();
+    let weights: Vec<f32> = buckets.iter().map(|&b| unbucket(b)).collect();
+    let mut sorted_weights = weights.clone();
+    sorted_weights.sort_by(f32::total_cmp);
+    let reference = match sorted_weights.len() {
+        0 => 1.0,
+        n if n % 2 == 1 => sorted_weights[n / 2],
+        n => (sorted_weights[n / 2 - 1] + sorted_weights[n / 2]) / 2.0,
+    }
+    .max(1e-6);
+    let sub_r0 = (eq_radius / (k as f32).sqrt().max(1.0)).max(cell * 2.0);
+    let radii: Vec<f32> = weights
+        .iter()
+        .map(|&w| sub_r0 * (w / reference).clamp(0.4, MAX_GROWTH).sqrt())
+        .collect();
+
+    let warp_amp = 0.12 * sub_r0;
+    let warp_freq = 1.0 / (0.9 * sub_r0);
+    let sub_seed = seed ^ mix64(u64::from(parent_region) + 1);
+    let warped = warp_field_scaled(&grid, sub_seed, warp_amp, warp_freq);
+
+    let mut owner = vec![OCEAN; size * size];
+    for &index in &mask_cells {
+        let q = warped[index];
+        let mut best_id = 0u8;
+        let mut best_d = f32::MAX;
+        for (id, (anchor, radius)) in anchors.iter().zip(&radii).enumerate() {
+            let d = dist2(q, *anchor).sqrt() / radius;
+            if d < best_d {
+                best_d = d;
+                best_id = id as u8;
+            }
+        }
+        owner[index] = best_id;
+    }
+    for (id, &seed_idx) in seeds.iter().enumerate() {
+        if parent_mask[seed_idx] {
+            owner[seed_idx] = id as u8;
+        }
+    }
+    clean_fragments(&mut owner, size, &seeds);
+
+    let mut hash = Fnv::default();
+    hash.write(&seed.to_le_bytes());
+    hash.write(&parent.key.to_le_bytes());
+    hash.write(&[parent_region]);
+    for i in 0..k {
+        hash.write(sub_names[i].as_bytes());
+        hash.write(&[0]);
+        hash.write(&anchors[i][0].to_bits().to_le_bytes());
+        hash.write(&anchors[i][1].to_bits().to_le_bytes());
+        hash.write(&buckets[i].to_le_bytes());
+    }
+
+    finalize_map(
+        &grid,
+        owner,
+        &sub_names[..k],
+        &anchors,
+        &radii,
+        &weights,
+        reference,
+        hash.0,
+    )
 }
 
 impl BiomeMap {
@@ -539,17 +1001,19 @@ impl Grid {
 
 /// The warped position of every cell centre: fixed by the seed, whatever the weights.
 fn warp_field(grid: &Grid, seed: u64) -> Vec<Vec2> {
+    warp_field_scaled(grid, seed, WARP_AMP, WARP_FREQ)
+}
+
+/// Like [`warp_field`], with custom warp amplitude and frequency (used for nested sub-region maps).
+fn warp_field_scaled(grid: &Grid, seed: u64, amp: f32, freq: f32) -> Vec<Vec2> {
     let (h, s1, s2) = warp_seeds(seed);
     // The lattice values each octave reads, hashed once instead of four times per cell.
     let far = grid.cell * grid.size as f32;
     let octaves = |s: Vec2| {
-        let lo = [
-            grid.origin[0] * WARP_FREQ + s[0],
-            grid.origin[1] * WARP_FREQ + s[1],
-        ];
+        let lo = [grid.origin[0] * freq + s[0], grid.origin[1] * freq + s[1]];
         let hi = [
-            (grid.origin[0] + far) * WARP_FREQ + s[0],
-            (grid.origin[1] + far) * WARP_FREQ + s[1],
+            (grid.origin[0] + far) * freq + s[0],
+            (grid.origin[1] + far) * freq + s[1],
         ];
         (
             Lattice::new(h, lo, hi),
@@ -563,7 +1027,7 @@ fn warp_field(grid: &Grid, seed: u64) -> Vec<Vec2> {
     let knots = |axis: usize| -> Vec<[Knot; 4]> {
         (0..grid.size)
             .map(|i| {
-                let f = (grid.origin[axis] + (i as f32 + 0.5) * grid.cell) * WARP_FREQ;
+                let f = (grid.origin[axis] + (i as f32 + 0.5) * grid.cell) * freq;
                 let (a, b) = (f + s1[axis], f + s2[axis]);
                 [
                     knot(a),
@@ -584,8 +1048,8 @@ fn warp_field(grid: &Grid, seed: u64) -> Vec<Vec2> {
                     / 1.5
             };
             warped.push([
-                p[0] + WARP_AMP * fbm(&x1, &x2, 0),
-                p[1] + WARP_AMP * fbm(&y1, &y2, 2),
+                p[0] + amp * fbm(&x1, &x2, 0),
+                p[1] + amp * fbm(&y1, &y2, 2),
             ]);
         }
     }
@@ -1565,5 +2029,204 @@ mod tests {
                 std::hint::black_box(contours(&owner, size, id as u8, bounds, &mut visited));
             }
         });
+    }
+
+    #[test]
+    fn label_propagation_is_deterministic_and_recovers_clusters() {
+        // Three 5-node cliques bridged lightly, plus two isolated nodes (15 and 16).
+        let mut edges = Vec::new();
+        for cluster in 0..3 {
+            let base = cluster * 5;
+            for i in 0..5 {
+                for j in (i + 1)..5 {
+                    edges.push((base + i, base + j));
+                }
+            }
+        }
+        edges.push((4, 5));
+        edges.push((9, 10));
+        // Duplicate and reversed edges must not change the result.
+        let mut shuffled = edges.clone();
+        shuffled.reverse();
+        shuffled.push((5, 4));
+        shuffled.push((0, 0)); // self-loop ignored
+
+        let a = label_propagate(17, &edges, 10);
+        let b = label_propagate(17, &edges, 10);
+        let c = label_propagate(17, &shuffled, 10);
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        // Each clique converges to one label, distinct from the other cliques.
+        assert!(a[0..5].iter().all(|&l| l == a[0]));
+        assert!(a[5..10].iter().all(|&l| l == a[5]));
+        assert!(a[10..15].iter().all(|&l| l == a[10]));
+        assert_ne!(a[0], a[5]);
+        assert_ne!(a[5], a[10]);
+        assert_ne!(a[0], a[10]);
+        // Isolated nodes keep their own label.
+        assert_eq!(a[15], 15);
+        assert_eq!(a[16], 16);
+
+        // Tie-breaking picks the smallest label deterministically: node 0 connects to 1 and 2.
+        let tie1 = label_propagate(3, &[(0, 1), (0, 2)], 1);
+        assert_eq!(tie1, vec![1, 0, 0]);
+        let tie2 = label_propagate(3, &[(0, 1), (0, 2)], 2);
+        assert_eq!(tie2, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn assign_subregions_caps_at_max_subregions_and_assigns_every_node() {
+        // 60 distinct clusters (3 nodes each = 180 nodes) with varied importance.
+        let cluster_count = 60usize;
+        let mut labels = Vec::new();
+        let mut importance = Vec::new();
+        let mut names_owned = Vec::new();
+        for c in 0..cluster_count {
+            for k in 0..3 {
+                labels.push(c);
+                // Cluster `c` has total importance proportional to `c + 1`.
+                importance.push((c + 1) as f32 + k as f32 * 0.1);
+                names_owned.push(format!("note-{c}-{k}"));
+            }
+        }
+        let name_refs: Vec<&str> = names_owned.iter().map(String::as_str).collect();
+        let plan = assign_subregions(&labels, &importance, Some(&name_refs));
+        let plan2 = assign_subregions(&labels, &importance, Some(&name_refs));
+        assert_eq!(plan, plan2, "deterministic assignment");
+        assert_eq!(plan.names.len(), MAX_SUBREGIONS);
+        assert_eq!(plan.weights.len(), MAX_SUBREGIONS);
+        assert_eq!(plan.names.last().map(String::as_str), Some("misc"));
+        assert_eq!(plan.subregions.len(), labels.len());
+        // Every node belongs to exactly one valid sub-region in `0..sub_count`.
+        for &sub in &plan.subregions {
+            assert!((sub as usize) < plan.names.len());
+        }
+        // Top 12 clusters (59 down to 48) map to 0..12 in descending importance order;
+        // each named after its highest-importance node (`k == 2`).
+        for rank in 0..(MAX_SUBREGIONS - 1) {
+            let expected_cluster = cluster_count - 1 - rank;
+            assert_eq!(plan.names[rank], format!("note-{expected_cluster}-2"));
+            let start = expected_cluster * 3;
+            assert!(
+                plan.subregions[start..start + 3]
+                    .iter()
+                    .all(|&s| s == rank as u8)
+            );
+        }
+        // Clusters 0..48 all merge into `"misc"` (id 12).
+        let misc_id = (MAX_SUBREGIONS - 1) as u8;
+        for c in 0..(cluster_count - (MAX_SUBREGIONS - 1)) {
+            let start = c * 3;
+            assert!(
+                plan.subregions[start..start + 3]
+                    .iter()
+                    .all(|&s| s == misc_id)
+            );
+        }
+
+        // Fewer than 12 clusters: no `"misc"` bucket created.
+        // Cluster 1 has importance 5.0 (rank 0); clusters 0 and 2 tie at 3.0, so smallest label
+        // (0) wins rank 1 and cluster 2 gets rank 2.
+        let small = assign_subregions(&[0, 0, 1, 2], &[2.0, 1.0, 5.0, 3.0], None);
+        assert_eq!(small.names.len(), 3);
+        assert!(!small.names.iter().any(|n| n == "misc"));
+        assert_eq!(small.subregions, vec![1, 1, 0, 2]);
+    }
+
+    #[test]
+    fn subdivide_stays_strictly_inside_parent_mask_and_contours() {
+        let parent = build(&vault(7));
+        let sub_names: Vec<String> = (0..MAX_SUBREGIONS)
+            .map(|i| {
+                if i + 1 == MAX_SUBREGIONS {
+                    "misc".to_owned()
+                } else {
+                    format!("sub-{i}")
+                }
+            })
+            .collect();
+        let sub_weights: Vec<f32> = (0..MAX_SUBREGIONS)
+            .map(|i| 100.0 / (i as f32 + 1.0))
+            .collect();
+
+        // Check across several distinct parent regions.
+        for parent_id in [0u8, 1, 5, 10] {
+            let sub = subdivide(&parent, parent_id, &sub_names, &sub_weights, 42);
+            let sub2 = subdivide(&parent, parent_id, &sub_names, &sub_weights, 42);
+            assert_eq!(sub.key, sub2.key);
+            assert_eq!(sub.owners(), sub2.owners());
+            assert_eq!(sub.regions.len(), MAX_SUBREGIONS);
+
+            let size = sub.size as usize;
+            let grid = Grid {
+                size,
+                origin: sub.origin,
+                cell: sub.cell,
+            };
+
+            // (1) Every occupied cell center lies strictly inside `parent_id`.
+            let mut occupied = 0usize;
+            for (index, &own) in sub.owners().iter().enumerate() {
+                if own != OCEAN {
+                    occupied += 1;
+                    let center = grid.center(index);
+                    assert_eq!(
+                        parent.owner_at(center),
+                        Some(parent_id),
+                        "sub-cell {index} outside parent {parent_id}"
+                    );
+                }
+            }
+            assert!(occupied > 0);
+
+            // (2) Every sub-region has land, anchor strictly inside parent, core inside itself,
+            //     and every contour vertex inside the parent mask (or within half a parent cell).
+            let half_parent = parent.cell * 0.5;
+            let near_parent = |p: Vec2| {
+                if parent.owner_at(p) == Some(parent_id) {
+                    return true;
+                }
+                const OFFSETS: [[f32; 2]; 8] = [
+                    [1.0, 0.0],
+                    [-1.0, 0.0],
+                    [0.0, 1.0],
+                    [0.0, -1.0],
+                    [0.707, 0.707],
+                    [-0.707, 0.707],
+                    [0.707, -0.707],
+                    [-0.707, -0.707],
+                ];
+                OFFSETS.iter().any(|d| {
+                    parent.owner_at([p[0] + d[0] * half_parent, p[1] + d[1] * half_parent])
+                        == Some(parent_id)
+                })
+            };
+
+            for (sid, region) in sub.regions.iter().enumerate() {
+                let sid = sid as u8;
+                assert!(region.cells > 0, "sub-region {sid} has no cells");
+                assert_eq!(
+                    parent.owner_at(region.anchor),
+                    Some(parent_id),
+                    "anchor of sub-region {sid} outside parent {parent_id}"
+                );
+                assert_eq!(sub.owner_at(region.core), Some(sid));
+                assert_eq!(parent.owner_at(region.core), Some(parent_id));
+                assert!(!region.contours.is_empty());
+                for ring in &region.contours {
+                    assert!(ring.len() >= 3);
+                    for &vertex in ring {
+                        assert!(
+                            near_parent(vertex),
+                            "contour vertex {vertex:?} of sub-region {sid} outside parent {parent_id}"
+                        );
+                    }
+                }
+                // Spawn points land strictly inside both the sub-region and the parent region.
+                let spawned = sub.spawn(sid, 12345, 0.25);
+                assert_eq!(sub.owner_at(spawned), Some(sid));
+                assert_eq!(parent.owner_at(spawned), Some(parent_id));
+            }
+        }
     }
 }

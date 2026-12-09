@@ -206,6 +206,27 @@ pub fn region_slots(map: &BiomeMap, folders: &[&str], ranks: &[u32]) -> (Vec<u8>
     (regions, places)
 }
 
+/// Per-node place (`0.0` for the most important to `1.0` for the last) within its already-assigned
+/// region id (ignoring [`OCEAN`] or out-of-range ids, which receive `0.5`).
+pub fn assigned_slots(regions: &[u8], region_count: usize, ranks: &[u32]) -> Vec<f32> {
+    let mut members: Vec<Vec<(u32, usize)>> = vec![Vec::new(); region_count];
+    for (node, &region) in regions.iter().enumerate() {
+        if (region as usize) < region_count {
+            let rank = ranks.get(node).copied().unwrap_or(u32::MAX);
+            members[region as usize].push((rank, node));
+        }
+    }
+    let mut places = vec![0.5; regions.len()];
+    for list in &mut members {
+        list.sort_unstable();
+        let last = list.len().saturating_sub(1).max(1) as f32;
+        for (place, &(_, node)) in list.iter().enumerate() {
+            places[node] = place as f32 / last;
+        }
+    }
+    places
+}
+
 impl MapLevel {
     /// Sorts the notes into regions and places each region's best ones. Notes whose folder has
     /// no land are left out. Within a region the most important notes sit nearest the core,
@@ -219,28 +240,73 @@ impl MapLevel {
     /// mask treats every note as visible). `MapDot::node` keeps its original index into `notes`.
     pub fn build_visible(
         map: Arc<BiomeMap>,
-        notes: &[MapNote],
+        notes: &[MapNote<'_>],
         visible_mask: &[bool],
         built_for: (u64, u64),
         filter_rev: u64,
     ) -> Self {
-        let count = map.regions.len();
-        let mut members: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count];
-        let mut regions = vec![RegionNotes::default(); count];
         let mut last: Option<(&str, Option<u8>)> = None;
-        for (node, note) in notes.iter().enumerate() {
-            if !visible_mask.get(node).copied().unwrap_or(true) {
-                continue;
-            }
-            let region = match last {
+        Self::build_with_lookup(
+            map,
+            notes,
+            visible_mask,
+            built_for,
+            filter_rev,
+            |map, _node, note| match last {
                 Some((folder, region)) if folder == note.folder => region,
                 _ => {
                     let region = map.region(note.folder);
                     last = Some((note.folder, region));
                     region
                 }
+            },
+        )
+    }
+
+    /// Like [`Self::build_visible`], but uses an explicit region id per note (for nested
+    /// sub-region maps where clusters are assigned by label propagation rather than folder).
+    pub fn build_assigned(
+        map: Arc<BiomeMap>,
+        regions_of: &[u8],
+        notes: &[MapNote<'_>],
+        visible_mask: &[bool],
+        built_for: (u64, u64),
+        filter_rev: u64,
+    ) -> Self {
+        let count = map.regions.len();
+        Self::build_with_lookup(
+            map,
+            notes,
+            visible_mask,
+            built_for,
+            filter_rev,
+            |_map, node, _note| {
+                regions_of
+                    .get(node)
+                    .copied()
+                    .filter(|&id| (id as usize) < count)
+            },
+        )
+    }
+
+    fn build_with_lookup<'a>(
+        map: Arc<BiomeMap>,
+        notes: &[MapNote<'a>],
+        visible_mask: &[bool],
+        built_for: (u64, u64),
+        filter_rev: u64,
+        mut region_of: impl FnMut(&BiomeMap, usize, MapNote<'a>) -> Option<u8>,
+    ) -> Self {
+        let count = map.regions.len();
+        let mut members: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count];
+        let mut regions = vec![RegionNotes::default(); count];
+        for (node, &note) in notes.iter().enumerate() {
+            if !visible_mask.get(node).copied().unwrap_or(true) {
+                continue;
+            }
+            let Some(region) = region_of(&map, node, note) else {
+                continue;
             };
-            let Some(region) = region else { continue };
             let id = region as usize;
             members[id].push((note.rank, node));
             regions[id].notes += 1;
