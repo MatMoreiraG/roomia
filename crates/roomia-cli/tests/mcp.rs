@@ -2001,6 +2001,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             Err(error) => return Err(error.into()),
         }
     }
+    // The cancel confirms itself, so its job is already seen; the wait must not change that.
+    let seen_by_cancel = status(cancel_id)?["seen_at"].clone();
+    assert!(!seen_by_cancel.is_null());
     let finished = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "30s"])?;
     assert!(
         finished.status.success(),
@@ -2010,8 +2013,8 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     let summary: Value = serde_json::from_slice(&finished.stdout)?;
     assert_eq!(summary["id"], cancel_id);
     assert_eq!(summary["status"], "failed");
-    assert!(summary["seen_at"].is_null());
-    assert!(status(cancel_id)?["seen_at"].is_null());
+    assert_eq!(summary["seen_at"], seen_by_cancel);
+    assert_eq!(status(cancel_id)?["seen_at"], seen_by_cancel);
     let missing = cli(&["jobs", "--wait-finish", "nosuchjob"])?;
     assert_eq!(missing.status.code(), Some(1));
     let waited = cli(&["job", "wait", cancel_id])?;

@@ -156,15 +156,25 @@ pub fn serve(
         ..Connection::default()
     };
     let writer = Mutex::new(Ok(output));
-    let write = |response: Option<Value>| {
-        if let Some(response) = response {
-            let mut writer = writer.lock().unwrap();
-            if let Ok(output) = writer.as_mut()
-                && let Err(error) = write_response(output, &response)
-            {
-                *writer = Err(error);
-            }
+    // Returns whether the response reached the output; a failed write poisons the writer.
+    let send = |response: Option<Value>| -> bool {
+        let Some(response) = response else {
+            return true;
+        };
+        let mut writer = writer.lock().unwrap();
+        match writer.as_mut() {
+            Ok(output) => match write_response(output, &response) {
+                Ok(()) => true,
+                Err(error) => {
+                    *writer = Err(error);
+                    false
+                }
+            },
+            Err(_) => false,
         }
+    };
+    let write = |response: Option<Value>| {
+        send(response);
     };
     let read = thread::scope(|scope| -> Result<()> {
         let mut channel = None;
@@ -172,7 +182,7 @@ pub fn serve(
             while input.read_until(b'\n', &mut line)? != 0 {
                 match serde_json::from_slice::<Value>(&line) {
                     Ok(request) if request["method"] == "tools/call" => {
-                        let write = &write;
+                        let send = &send;
                         let connection = &connection;
                         let wait = (request["params"]["name"] == "job_wait")
                             .then(|| request["id"].to_string());
@@ -180,7 +190,7 @@ pub fn serve(
                             connection.waits.lock().unwrap().insert(id.clone(), false);
                         }
                         scope.spawn(move || {
-                            dispatch(room, request, connection, write);
+                            dispatch(room, request, connection, send);
                             if let Some(id) = wait {
                                 connection.waits.lock().unwrap().remove(&id);
                             }
@@ -212,7 +222,7 @@ pub fn serve(
                     {
                         connection.elicitation.response(reply);
                     }
-                    Ok(request) => dispatch(room, request, &connection, &write),
+                    Ok(request) => dispatch(room, request, &connection, &send),
                     Err(_) => write(Some(rpc_error(&Value::Null, -32700, "Parse error"))),
                 }
                 line.clear();
@@ -241,7 +251,16 @@ fn rpc_error(id: &Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl Fn(Option<Value>)) {
+fn dispatch(
+    room: &Room,
+    request: Value,
+    connection: &Connection,
+    send: &impl Fn(Option<Value>) -> bool,
+) {
+    let write = |response: Option<Value>| {
+        send(response);
+    };
+    let write = &write;
     let method = request["method"].as_str();
     let id = request.get("id");
     if request["jsonrpc"] != "2.0"
@@ -258,6 +277,8 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
     // Tools can run concurrently and request elicitation before they are ready to reply.
     let rpc_id = id.to_string();
     let mut active_wait = None;
+    // Job results this reply carries; they count as read only once the write succeeds.
+    let mut delivered: Vec<String> = Vec::new();
     let tool_reply = (method == "tools/call")
         .then(|| call_tool(room, params, connection, write, &rpc_id, &mut active_wait));
     let mut reported = connection.replies.lock().unwrap();
@@ -299,6 +320,22 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
             // A wait first finds jobs, then reads their results once the reply can be sent.
             if is_wait && let Ok(reply) = &mut reply {
                 complete_wait(&Jobs::new(room), reply);
+                delivered = reply["finished"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|job| job["id"].as_str().map(|id| format!("id {id}")))
+                    .collect();
+            }
+            if params["name"] == "job_result" {
+                delivered = match &reply {
+                    Ok(value) => value["id"].as_str().map(|id| format!("id {id}")),
+                    Err(_) => params["arguments"]
+                        .get("id")
+                        .and_then(|id| job_selector(id).ok()),
+                }
+                .into_iter()
+                .collect();
             }
             let is_status = params["name"] == "room_status";
             let reminder = if is_status {
@@ -322,7 +359,12 @@ fn dispatch(room: &Room, request: Value, connection: &Connection, write: &impl F
         }
         _ => return write(Some(rpc_error(id, -32601, "Method not found"))),
     };
-    write(Some(json!({"jsonrpc": "2.0", "id": id, "result": result})));
+    if send(Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))) {
+        let jobs = Jobs::new(room);
+        for selector in &delivered {
+            let _ = jobs.mark_selected_seen(selector);
+        }
+    }
 }
 
 const ON_FINISH: &str = "\nOn your next interaction, report unread finishes together. Use an active job_wait when needed. Ask agents to run outstanding checks.";
@@ -1071,7 +1113,7 @@ fn call_tool(
         ),
         "job_result" => {
             let full = flag("full")?;
-            let result = Jobs::new(room).result_with_note(
+            let result = Jobs::new(room).peek_result_with_note(
                 &job()?,
                 args.get("note").map(|_| string("note")).transpose()?,
             );
@@ -1531,6 +1573,115 @@ mod tests {
         );
     }
 
+    fn finished_fixture(room: &Room, id: &str) {
+        use std::fs;
+        let jobs = room.path().join("jobs");
+        fs::create_dir_all(&jobs).unwrap();
+        let now = Utc::now();
+        let record = json!({
+            "id": id, "agent": "codex", "status": "done", "background": true,
+            "started": now - chrono::TimeDelta::minutes(2), "finished": now,
+            "result": {"text": "done"}, "pid": 0, "chair": null, "model": null,
+            "effort": null, "role": null, "estimate": null, "timeout_seconds": null,
+            "hard_timeout_seconds": null, "seen_at": null, "violation": null,
+            "task": "t", "session": null, "error": null,
+        });
+        fs::write(jobs.join(format!("{id}.json")), record.to_string()).unwrap();
+        fs::write(jobs.join(format!("{id}.md")), "all done").unwrap();
+    }
+
+    fn unread(room: &Room) -> usize {
+        Jobs::new(room).overview_with_unread().unwrap().1.len()
+    }
+
+    fn ask(room: &Room, tool: &str, arguments: Value, delivered: bool) {
+        let connection = Connection::default();
+        let request = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        });
+        dispatch(room, request, &connection, &|_| delivered);
+    }
+
+    #[test]
+    fn a_result_is_seen_only_after_the_reply_is_written() {
+        crate::with_test_home(
+            "mcp::tests::a_result_is_seen_only_after_the_reply_is_written",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                finished_fixture(&room, "dlv1");
+                let written = std::cell::Cell::new(false);
+                let connection = Connection::default();
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "job_result", "arguments": {"id": "id dlv1"}},
+                });
+                dispatch(&room, request, &connection, &|reply| {
+                    // The result is built and being written, yet still unread.
+                    assert_eq!(unread(&room), 1);
+                    written.set(reply.is_some());
+                    true
+                });
+                assert!(written.get());
+                assert_eq!(unread(&room), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_result_unread() {
+        crate::with_test_home(
+            "mcp::tests::a_failed_write_leaves_the_result_unread",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                finished_fixture(&room, "dlv2");
+                finished_fixture(&room, "dlv3");
+                ask(&room, "job_result", json!({"id": "id dlv2"}), false);
+                ask(
+                    &room,
+                    "job_wait",
+                    json!({"ids": ["id dlv3"], "timeout_seconds": 0}),
+                    false,
+                );
+                assert_eq!(unread(&room), 2);
+                // A retry after the failure still delivers both.
+                ask(&room, "job_result", json!({"id": "id dlv2"}), true);
+                ask(
+                    &room,
+                    "job_wait",
+                    json!({"ids": ["id dlv3"], "timeout_seconds": 0}),
+                    true,
+                );
+                assert_eq!(unread(&room), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn a_closed_pipe_leaves_the_result_unread() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        crate::with_test_home(
+            "mcp::tests::a_closed_pipe_leaves_the_result_unread",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                finished_fixture(&room, "dlv4");
+                let input = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"job_result","arguments":{"id":"id dlv4"}}}
+"#;
+                let served = serve(&room, &input[..], Closed, false);
+                assert!(served.is_err());
+                assert_eq!(unread(&room), 1);
+            },
+        );
+    }
+
     #[test]
     fn calling_the_leaders_own_account_needs_a_reason() {
         let own = vec!["claude2".to_owned()];
@@ -1600,6 +1751,7 @@ mod tests {
                     if gated.recv().is_ok() {
                         first.send(reply.unwrap()).unwrap();
                     }
+                    true
                 });
             });
             let pending = (|| -> Result<_> {
@@ -1608,6 +1760,7 @@ mod tests {
                 scope.spawn(move || {
                     dispatch(room, request(2), connection, &|reply| {
                         written.send(reply.unwrap()).unwrap();
+                        true
                     });
                 });
                 Ok(replies.recv_timeout(Duration::from_millis(100)))

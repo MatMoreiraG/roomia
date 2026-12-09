@@ -41,6 +41,9 @@ const ID_SPACE: u32 = 32_u32.pow(5);
 const QUEUE_INTERVAL: Duration = Duration::from_millis(50);
 const OWED_IDS: usize = 3;
 const CANCELLED_ERROR: &str = "cancelled";
+/// How long a Gemini handoff waits for its result file before it counts as failed.
+pub(crate) const HANDOFF_TTL: chrono::Duration = chrono::Duration::hours(24);
+const HANDOFF_EXPIRED_ERROR: &str = "handoff expired: no result file within 24 hours";
 
 fn short_id(mut number: u32) -> String {
     let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -704,6 +707,9 @@ pub fn statusline_jobs(room: &Path) -> Vec<JobSummary> {
                 {
                     job.finished = Some(finished);
                     job.status = Status::Done;
+                } else if Utc::now() - job.started > HANDOFF_TTL {
+                    job.finished = Some(Utc::now());
+                    job.status = Status::Failed;
                 }
             } else if (job.status.seated() || job.status == Status::Queued)
                 && job
@@ -3309,17 +3315,35 @@ impl Jobs {
     }
 
     pub fn result(&self, id: &str) -> Result<Value> {
-        self.read_result(id, None, false)
+        self.read_result(id, None, false, true)
     }
 
     /// Recheck delivery under the jobs lock in case a concurrent request read the result.
+    /// Does not mark the job seen: the caller confirms with `mark_selected_seen` once the reply
+    /// is written.
     pub fn wait_result(&self, id: &str) -> Result<Option<Value>> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
         if job.seen_at.is_some() {
             return Ok(None);
         }
-        self.read_job_result(&mut job, None, false).map(Some)
+        self.read_job_result(&mut job, None, false, false).map(Some)
+    }
+
+    /// Mark the job a selector names as seen, after the reply that carried its result was
+    /// written to the leader.
+    pub fn mark_selected_seen(&self, selector: &str) -> Result<()> {
+        if std::env::var_os("ROOMIA_ROLE").is_some() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let id = self.resolve(selector)?;
+        let mut job = self.read(&id)?;
+        if !job.status.pending() && job.seen_at.is_none() {
+            job.seen_at = Some(Utc::now());
+            self.save(&job)?;
+        }
+        Ok(())
     }
 
     /// Mark finished jobs read once a reply has delivered them to the leader.
@@ -3356,15 +3380,27 @@ impl Jobs {
 
     /// Like `result`; a `note` from the leader is stored with the job's overrun, if it has one.
     pub fn result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
-        self.read_result(id, note, true)
+        self.read_result(id, note, true, true)
     }
 
-    fn read_result(&self, id: &str, note: Option<&str>, report_failure: bool) -> Result<Value> {
+    /// Like `result_with_note`, but leaves the job unread until `mark_selected_seen` confirms
+    /// the reply was written.
+    pub fn peek_result_with_note(&self, id: &str, note: Option<&str>) -> Result<Value> {
+        self.read_result(id, note, true, false)
+    }
+
+    fn read_result(
+        &self,
+        id: &str,
+        note: Option<&str>,
+        report_failure: bool,
+        mark: bool,
+    ) -> Result<Value> {
         let _lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
-        self.read_job_result(&mut job, note, report_failure)
+        self.read_job_result(&mut job, note, report_failure, mark)
     }
 
     fn read_job_result(
@@ -3372,6 +3408,7 @@ impl Jobs {
         job: &mut Job,
         note: Option<&str>,
         report_failure: bool,
+        mark: bool,
     ) -> Result<Value> {
         let id = &job.id;
         let mut result = match job.status {
@@ -3449,7 +3486,7 @@ impl Jobs {
             overrun["reason"]["note"] = note.chars().take(500).collect::<String>().into();
             dirty = true;
         }
-        if leader && job.seen_at.is_none() {
+        if mark && leader && job.seen_at.is_none() {
             job.seen_at = Some(Utc::now());
             dirty = true;
         }
@@ -3482,6 +3519,10 @@ impl Jobs {
     }
 
     pub fn cancel(&self, id: &str) -> Result<Value> {
+        self.cancel_for(id, std::env::var_os("ROOMIA_ROLE").is_none())
+    }
+
+    fn cancel_for(&self, id: &str, leader: bool) -> Result<Value> {
         let lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
@@ -3500,6 +3541,10 @@ impl Jobs {
         job.error = Some(CANCELLED_ERROR.into());
         job.mark_finished(Utc::now());
         job.plan = None;
+        // The reply to the cancel is the leader's confirmation: nothing is left to read.
+        if leader {
+            job.seen_at = Some(Utc::now());
+        }
         if was_running {
             self.note_overrun(&mut job);
         }
@@ -3785,6 +3830,13 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
     {
         job.status = Status::Done;
         job.finished = Some(finished);
+        job.stale = true;
+        changed = true;
+    }
+    if job.status == Status::Handoff && now - job.started > HANDOFF_TTL {
+        job.status = Status::Failed;
+        job.error = Some(HANDOFF_EXPIRED_ERROR.into());
+        job.mark_finished(now);
         job.stale = true;
         changed = true;
     }
@@ -4778,6 +4830,72 @@ mod tests {
         assert_eq!(jobs.overview_with_unread()?.1.len(), 1);
         jobs.mark_seen_for(&["old06".to_owned()], true)?;
         assert!(jobs.overview_with_unread()?.1.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelling_a_job_confirms_itself() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs(temp.path().join("jobs"));
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::running("canc1".into(), "codex", &Config::default(), "t", u32::MAX);
+        job.status = Status::Queued;
+        job.background = Some(true);
+        jobs.save(&job)?;
+        // A live runner holds the job's lock, or the refresh would call the job stale.
+        let runner = fs::File::create(jobs.0.join("canc1.run"))?;
+        runner.lock()?;
+        jobs.cancel_for("canc1", true)?;
+        let cancelled = jobs.read("canc1")?;
+        assert_eq!(cancelled.status, Status::Failed);
+        assert!(cancelled.seen_at.is_some());
+        assert!(jobs.overview_with_unread()?.1.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_handoff_without_a_reply_expires_after_its_ttl() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let jobs = Jobs(temp.path().join("jobs"));
+        fs::create_dir_all(&jobs.0)?;
+        let config = Config::default();
+        for (id, age, expected) in [
+            (
+                "hand1",
+                HANDOFF_TTL + chrono::TimeDelta::minutes(1),
+                Status::Failed,
+            ),
+            (
+                "hand2",
+                HANDOFF_TTL - chrono::TimeDelta::minutes(1),
+                Status::Handoff,
+            ),
+        ] {
+            let mut job = Job::running(id.into(), "gemini", &config, "t", u32::MAX);
+            job.status = Status::Handoff;
+            job.handoff = true;
+            job.chair = None;
+            job.started = Utc::now() - age;
+            jobs.save(&job)?;
+            let snapshot = jobs.snapshot(Utc::now())?;
+            let projected = snapshot
+                .visible
+                .iter()
+                .chain(&snapshot.unread)
+                .find(|job| job.id == id)
+                .context("missing projection")?;
+            assert_eq!(projected.status, expected, "{id}");
+            jobs.reconcile()?;
+            assert_eq!(jobs.read(id)?.status, expected, "{id}");
+        }
+        let expired = jobs.read("hand1")?;
+        assert!(
+            expired
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("expired"))
+        );
+        assert!(expired.finished.is_some());
         Ok(())
     }
 
