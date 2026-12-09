@@ -7,14 +7,14 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::{
     adapter::{
-        self, Adapter, CallMetrics, Config, MeasuredUsage, SessionRun, Turn, Usage, command,
-        json_lines, spawn, tokens, turn,
+        self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, SessionRun, Turn, Usage,
+        command, json_lines, spawn, tokens, turn,
     },
     quota::{Quota, claude_cache_dir, claude_info, read_claude_account, write_claude_cache},
     roles::{CARGO_VERIFICATION_COMMANDS, EditScope},
@@ -158,24 +158,16 @@ impl Adapter for Claude {
                     || state_dirs(&config.home),
                     || Ok(vec![cache_tmp_dir(&config.home)?]),
                 )?;
-                let mut requests = Requests::default();
-                let output = spawn(cmd, config.process_limits().for_cli(), |line| {
-                    let Ok(event) = serde_json::from_slice(line) else {
-                        return Ok(());
-                    };
-                    session.observe(&event, "session_id");
-                    requests.observe(&event);
+                let limits = config.process_limits().for_cli();
+                run_headless(cmd, limits, session, |session, event, measured| {
                     if session.bookkeeping_error.is_none() {
-                        session.bookkeeping_error = cache_rate_event(&cache, &event).err();
+                        session.bookkeeping_error = cache_rate_event(&cache, event).err();
                     }
-                    if let Some(measured) = requests.measurement() {
+                    if let Some(measured) = measured {
                         role.check_usage(measured.usage)?;
                     }
                     Ok(())
-                });
-                session.measured = requests.measurement();
-                let output = output?;
-                finish_output(&output, requests.rejected_five_hour)
+                })
             },
         )
         .map_err(crate::adapters::opencode::limit_first)
@@ -362,10 +354,12 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         }
     }
     let result = result.ok_or_else(|| anyhow::anyhow!("Claude did not return a result"))?;
-    ensure!(
-        result["is_error"].as_bool() != Some(true),
-        "Claude reported a failed turn"
-    );
+    if result["is_error"].as_bool() == Some(true) {
+        match result["result"].as_str().map(str::trim) {
+            Some(text) if !text.is_empty() => bail!("Claude reported a failed turn: {text}"),
+            _ => bail!("Claude reported a failed turn"),
+        }
+    }
     let mut reply = turn(
         session.as_deref().or_else(|| result["session_id"].as_str()),
         result_text(&result),
@@ -471,16 +465,53 @@ fn five_hour_limit_state(event: &Value) -> Option<Option<DateTime<Utc>>> {
     Some(Some(resets_at))
 }
 
+/// Run a headless Claude command and turn its stream into the reply. The `result` event ends the
+/// call: a CLI still running `RESULT_EXIT_GRACE` after it (a background task it started, say)
+/// is stopped and the job finishes with that result, not as a timeout (T45, job `eytp1`).
+/// `on_event` sees each event with the usage measured so far.
+fn run_headless(
+    cmd: Command,
+    limits: ProcessLimits,
+    session: &mut SessionRun,
+    mut on_event: impl FnMut(&mut SessionRun, &Value, Option<MeasuredUsage>) -> Result<()>,
+) -> Result<Turn> {
+    let mut requests = Requests::default();
+    let output = adapter::spawn_until_final(cmd, limits, |line| {
+        let Ok(event) = serde_json::from_slice::<Value>(line) else {
+            return Ok(false);
+        };
+        session.observe(&event, "session_id");
+        requests.observe(&event);
+        on_event(session, &event, requests.measurement())?;
+        Ok(event["type"] == "result")
+    });
+    session.measured = requests.measurement();
+    let (output, stopped) = output?;
+    finish_output(&output, requests.rejected_five_hour, stopped)
+}
+
+/// `stopped_after_result`: roomia stopped the CLI after its `result` event, so its exit status
+/// says nothing about the turn; the result event decides.
 fn finish_output(
     output: &adapter::Output,
     rejected_five_hour: Option<DateTime<Utc>>,
+    stopped_after_result: bool,
 ) -> Result<Turn> {
-    if !output.status.success()
-        && let Some(resets_at) = rejected_five_hour
-    {
+    let failed = if stopped_after_result {
+        let turn = parse(&output.stdout);
+        if turn.is_ok() {
+            return turn;
+        }
+        true
+    } else {
+        !output.status.success()
+    };
+    if failed && let Some(resets_at) = rejected_five_hour {
         return Err(QuotaRefused::five_hour(resets_at).into());
     }
-    output.ensure_success("Claude")?;
+    if !stopped_after_result {
+        output.ensure_success("Claude")?;
+    }
     parse(&output.stdout)
 }
 
@@ -949,8 +980,12 @@ mod tests {
             for event in json_lines(line.as_bytes()) {
                 requests.observe(&event);
             }
-            let error =
-                finish_output(&nonzero(line.as_bytes()), requests.rejected_five_hour).unwrap_err();
+            let error = finish_output(
+                &nonzero(line.as_bytes()),
+                requests.rejected_five_hour,
+                false,
+            )
+            .unwrap_err();
             assert!(error.is::<QuotaRefused>(), "{error:#}");
             assert!(
                 error.to_string().contains(&expected_msg),
@@ -989,6 +1024,7 @@ mod tests {
             let error = finish_output(
                 &nonzero(b"plain stderr failure\n"),
                 requests.rejected_five_hour,
+                false,
             )
             .unwrap_err();
             assert!(!error.is::<QuotaRefused>(), "{error:#}");
@@ -1049,6 +1085,107 @@ mod tests {
             failure["error"].as_str().unwrap().contains(&expected_msg),
             "{failure}"
         );
+        Ok(())
+    }
+
+    /// One job whose Claude CLI is the shell `script`, run through `run_headless` with an idle
+    /// limit of `idle` and an exit grace of `grace`. Returns the job's result, its log and how
+    /// long the CLI ran.
+    #[cfg(target_os = "linux")]
+    fn fake_claude_job(
+        script: &str,
+        idle: Duration,
+        grace: Duration,
+    ) -> Result<(Value, String, Duration)> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let jobs = crate::jobs::Jobs::new(&room);
+        let mut id = String::new();
+        let mut elapsed = Duration::ZERO;
+        let _ = jobs.run_sync(
+            "claude",
+            &Config::default(),
+            "fake job",
+            |job| {
+                id = job.to_owned();
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", script]);
+                let limits = ProcessLimits::from(Duration::from_secs(60))
+                    .with_grace(idle, grace)
+                    .for_cli();
+                let mut session = SessionRun::default();
+                let started = std::time::Instant::now();
+                let turn = run_headless(cmd, limits, &mut session, |_, _, _| Ok(()));
+                elapsed = started.elapsed();
+                turn
+            },
+            |turn| json!({"text": turn.text, "session_id": turn.session_id}),
+        );
+        let mut result = jobs.result_with_note(&id, None)?;
+        result["status"] = jobs.status(Some(&format!("id {id}")))?["status"].clone();
+        let log = fs::read_to_string(jobs.path(&id, "log")?).unwrap_or_default();
+        Ok((result, log, elapsed))
+    }
+
+    const STOPPED: &str = "stopped its process group and kept the result";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_result_ends_the_job_even_when_the_cli_lingers() -> Result<()> {
+        let short = Duration::from_millis(300);
+        let long = Duration::from_secs(20);
+        let init = r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"s-1"}'"#;
+        let success = r#"printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"The answer.","session_id":"s-1","usage":{"input_tokens":5,"output_tokens":2}}'"#;
+
+        // `result: success`, then a long sleep (a background build): done with the text, soon
+        // after the grace, not at the idle timeout.
+        let (result, log, elapsed) =
+            fake_claude_job(&format!("{init}; {success}; /bin/sleep 30"), long, short)?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(result["text"], "The answer.");
+        assert_eq!(result["session_id"], "s-1");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(log.matches(STOPPED).count(), 1, "{log}");
+
+        // The CLI exits but leaves a background child holding its output open.
+        let (result, log, elapsed) = fake_claude_job(
+            &format!("{init}; {success}; /bin/sleep 30 & exit 0"),
+            long,
+            short,
+        )?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(log.contains(STOPPED), "{log}");
+
+        // An idle limit shorter than the grace still finishes with the result, not `timeout`.
+        let (result, log, _) =
+            fake_claude_job(&format!("{init}; {success}; /bin/sleep 30"), short, long)?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert!(log.contains(STOPPED), "{log}");
+
+        // A failed result: `failed` with the result's error text.
+        let error = r#"printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: overloaded","session_id":"s-1"}'"#;
+        let (result, _, elapsed) =
+            fake_claude_job(&format!("{init}; {error}; /bin/sleep 30"), long, short)?;
+        assert_eq!(result["status"], "failed", "{result}");
+        assert!(
+            result["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("API Error: overloaded")),
+            "{result}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+
+        // A CLI that exits normally after its result: unchanged, and no stop line in the log.
+        let (result, log, _) = fake_claude_job(&format!("{init}; {success}"), long, short)?;
+        assert_eq!(result["status"], "done", "{result}");
+        assert_eq!(result["text"], "The answer.");
+        assert!(!log.contains(STOPPED), "{log}");
+
+        // No result and then silence: still a timeout.
+        let (result, log, _) = fake_claude_job(&format!("{init}; /bin/sleep 30"), short, short)?;
+        assert_eq!(result["status"], "timeout", "{result}");
+        assert!(!log.contains(STOPPED), "{log}");
         Ok(())
     }
 }

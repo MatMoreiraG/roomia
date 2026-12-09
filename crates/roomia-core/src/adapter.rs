@@ -419,6 +419,7 @@ impl Config {
             spent: Duration::ZERO,
             cli: false,
             log: true,
+            result_grace: RESULT_EXIT_GRACE,
         }
     }
 
@@ -1900,6 +1901,10 @@ enum Message {
     StderrDone(std::io::Result<()>),
 }
 
+/// How long a CLI may keep running after it printed its final event (Claude's `result`) before
+/// roomia stops its process group and finishes the job with that result (T45, job `eytp1`).
+pub(crate) const RESULT_EXIT_GRACE: Duration = Duration::from_secs(30);
+
 #[derive(Clone, Copy)]
 pub(crate) struct ProcessLimits {
     hard: Duration,
@@ -1907,6 +1912,8 @@ pub(crate) struct ProcessLimits {
     spent: Duration,
     cli: bool,
     log: bool,
+    /// Time allowed to exit after the final event; only `spawn_until_final` reads it.
+    result_grace: Duration,
 }
 
 impl From<Duration> for ProcessLimits {
@@ -1917,6 +1924,7 @@ impl From<Duration> for ProcessLimits {
             spent: Duration::ZERO,
             cli: false,
             log: true,
+            result_grace: RESULT_EXIT_GRACE,
         }
     }
 }
@@ -1928,6 +1936,16 @@ impl ProcessLimits {
 
     pub(crate) fn silent(self) -> Self {
         Self { log: false, ..self }
+    }
+
+    /// Short idle and exit-grace limits for tests of the end-of-job paths.
+    #[cfg(test)]
+    pub(crate) fn with_grace(self, idle: Duration, result_grace: Duration) -> Self {
+        Self {
+            idle: Some(idle),
+            result_grace,
+            ..self
+        }
     }
 
     pub(crate) fn remaining(self, elapsed: Duration) -> Result<Self> {
@@ -1973,12 +1991,39 @@ pub fn capture(cmd: Command, timeout: Duration) -> Result<Output> {
 }
 
 pub(crate) fn spawn_checked(
-    mut cmd: Command,
+    cmd: Command,
     limits: impl Into<ProcessLimits>,
     mut on_line: impl FnMut(&[u8]) -> Result<()>,
-    mut check: impl FnMut() -> Result<()>,
+    check: impl FnMut() -> Result<()>,
 ) -> Result<Output> {
-    let limits = limits.into();
+    spawn_watched(
+        cmd,
+        limits.into(),
+        |line| on_line(line).map(|()| false),
+        check,
+    )
+    .map(|(output, _)| output)
+}
+
+/// `spawn` for a CLI whose stream has a final event. `on_line` returns true on that event. From
+/// then on the process gets `result_grace` to exit; if it, or a background child it left in its
+/// process group, is still running, roomia stops the group and returns what was read, with
+/// `true`. The idle and hard limits no longer end the call with a timeout once the final event
+/// was seen. A call without a final event behaves as `spawn`.
+pub(crate) fn spawn_until_final(
+    cmd: Command,
+    limits: ProcessLimits,
+    on_line: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<(Output, bool)> {
+    spawn_watched(cmd, limits, on_line, || Ok(()))
+}
+
+fn spawn_watched(
+    mut cmd: Command,
+    limits: ProcessLimits,
+    mut on_line: impl FnMut(&[u8]) -> Result<bool>,
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<(Output, bool)> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2071,6 +2116,8 @@ pub(crate) fn spawn_checked(
             }
             on_line(line)
         };
+        // When the final event arrived: the process then has `result_grace` to exit.
+        let mut final_at: Option<Instant> = None;
         loop {
             let status = child.try_wait()?;
             if limits.cli && status.is_some_and(|status| status.success()) {
@@ -2091,13 +2138,22 @@ pub(crate) fn spawn_checked(
                 && stderr_done
                 && let Some(status) = status
             {
-                return Ok(Output {
-                    status,
-                    stdout,
-                    stderr,
-                });
+                return Ok((
+                    Output {
+                        status,
+                        stdout,
+                        stderr,
+                    },
+                    false,
+                ));
             }
             let now = Instant::now();
+            if let Some(at) = final_at
+                && now - at >= limits.result_grace
+            {
+                let output = stop_after_result(&mut child, stdout, stderr, log_output, now - at)?;
+                return Ok((output, true));
+            }
             if files.as_mut().is_some_and(|files| files.active(now)) {
                 last_output = now;
             }
@@ -2117,14 +2173,24 @@ pub(crate) fn spawn_checked(
                     .map(|(idle, _)| CallTimeout::Idle(idle))
             };
             if let Some(timeout) = timeout {
-                if !stdout_done && line_start < stdout.len() {
+                if final_at.is_none() && !stdout_done && line_start < stdout.len() {
                     // A final JSON event can arrive without a newline before the CLI stalls.
-                    let _ = stdout_line(&stdout[line_start..]);
+                    if stdout_line(&stdout[line_start..]).unwrap_or(false) {
+                        final_at = Some(now);
+                    }
+                }
+                // After the final event the reply is complete: stop the CLI, not the job.
+                if let Some(at) = final_at {
+                    let output =
+                        stop_after_result(&mut child, stdout, stderr, log_output, now - at)?;
+                    return Ok((output, true));
                 }
                 return Err(timeout.into());
             }
+            let grace_left = final_at.map(|at| limits.result_grace.saturating_sub(now - at));
             let wait = hard_left
                 .min(idle_left.unwrap_or(hard_left))
+                .min(grace_left.unwrap_or(hard_left))
                 .min(Duration::from_millis(20));
             match recv.recv_timeout(wait) {
                 Ok(Message::Stdout(bytes)) => {
@@ -2133,15 +2199,18 @@ pub(crate) fn spawn_checked(
                     stdout.extend(&bytes);
                     for (i, _) in bytes.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
                         let end = offset + i + 1;
-                        stdout_line(&stdout[line_start..end])?;
+                        if stdout_line(&stdout[line_start..end])? {
+                            final_at.get_or_insert_with(Instant::now);
+                        }
                         line_start = end;
                     }
                 }
                 Ok(Message::StdoutDone(result)) => {
                     result?;
-                    if line_start < stdout.len() {
-                        stdout_line(&stdout[line_start..])?;
+                    if line_start < stdout.len() && stdout_line(&stdout[line_start..])? {
+                        final_at.get_or_insert_with(Instant::now);
                     }
+                    line_start = stdout.len();
                     stdout_done = true;
                 }
                 Ok(Message::Stderr(bytes)) => {
@@ -2171,6 +2240,44 @@ pub(crate) fn spawn_checked(
         terminate(&mut child);
     }
     result
+}
+
+/// Stop a CLI that is still running, or whose process group still holds its output open,
+/// `waited` after its final event, and record that in the job log.
+fn stop_after_result(
+    child: &mut Child,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    log: bool,
+    waited: Duration,
+) -> Result<Output> {
+    // The CLI itself may have exited while a background child in its group keeps the pipes
+    // open; `terminate` skips an exited CLI, so signal the group here as well. The group still
+    // has members, so its id cannot have been reused.
+    #[cfg(target_os = "linux")]
+    {
+        use nix::{
+            sys::signal::{Signal, killpg},
+            unistd::Pid,
+        };
+        let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
+    }
+    terminate(child);
+    let status = child.wait()?;
+    if log {
+        jobs::output(
+            format!(
+                "\nroomia: the CLI was still running {:.0} s after its result event; stopped its process group and kept the result.\n",
+                waited.as_secs_f64()
+            )
+            .as_bytes(),
+        );
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn terminate(child: &mut Child) -> bool {
