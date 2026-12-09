@@ -1450,6 +1450,11 @@ mod tests {
         assert!(!needs_full_read(false, true, VaultPreview::LastNote, true));
         // Nothing shows the vault: no read.
         assert!(!needs_full_read(false, false, VaultPreview::Graph, false));
-        assert!(!needs_full_read(false, false, VaultPreview::LastNote, false));
+        assert!(!needs_full_read(
+            false,
+            false,
+            VaultPreview::LastNote,
+            false
+        ));
     }
 }
