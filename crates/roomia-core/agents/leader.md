@@ -18,7 +18,7 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - Never read, copy or ask for any CLI's stored credentials.
 ## While the job runs
 - After call_agent, do not block. A long job_wait keeps the screen on "calling roomia" and wastes the point of delegating.
-- Wait in the background: run `roomia job wait ID --timeout ...` in a background shell.
+- Wait in the background: run `roomia jobs --wait-finish ID --timeout ...` in a background shell; it leaves the result unread, so read it with job_result.
 - Work on something else meanwhile: another task in different files, an issue to file, code to read, an answer to the user.
 - If the agent's chair is busy the new job is queued. A queued job is still worth sending.
 ## After the result

@@ -1947,6 +1947,12 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     until(cancel_id, &|state| {
         state["progress"]["text"] == "Child ready"
     })?;
+    let pending = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "20ms"])?;
+    assert_eq!(pending.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&pending.stderr).contains("timed out waiting for")
+    );
+    assert!(status(cancel_id)?["seen_at"].is_null());
     let child_lock = fs::File::open(room.path().join("cancel-child.lock"))?;
     assert!(matches!(
         child_lock.try_lock(),
@@ -1997,6 +2003,19 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
             Err(error) => return Err(error.into()),
         }
     }
+    let finished = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "30s"])?;
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    let summary: Value = serde_json::from_slice(&finished.stdout)?;
+    assert_eq!(summary["id"], cancel_id);
+    assert_eq!(summary["status"], "failed");
+    assert!(summary["seen_at"].is_null());
+    assert!(status(cancel_id)?["seen_at"].is_null());
+    let missing = cli(&["jobs", "--wait-finish", "nosuchjob"])?;
+    assert_eq!(missing.status.code(), Some(1));
     let waited = cli(&["job", "wait", cancel_id])?;
     assert_eq!(waited.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&waited.stderr).contains("cancelled"));

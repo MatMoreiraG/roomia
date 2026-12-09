@@ -3097,6 +3097,38 @@ impl Jobs {
         self.result(&format!("id {}", job.id))
     }
 
+    /// Wait for one job to reach a terminal state without marking its result read,
+    /// so the leader still receives it through `job_result`. Returns a compact status.
+    pub fn wait_finish(&self, prefix: &str, timeout: Option<Duration>) -> Result<Value> {
+        let started = Instant::now();
+        let wait = self.begin_wait([prefix])?;
+        let mut jobs = self.wait_jobs(
+            &wait,
+            timeout,
+            Duration::from_millis(50),
+            || false,
+            |jobs| jobs.iter().any(|job| !job.status.pending()),
+        )?;
+        let job = jobs.pop().context("missing job")?;
+        ensure!(
+            !job.status.pending(),
+            "timed out waiting for {} after {:.3}s (job is still pending)",
+            job.label(),
+            started.elapsed().as_secs_f64()
+        );
+        let label = job.label();
+        Ok(json!({
+            "id": job.id,
+            "chair": job.chair,
+            "label": label,
+            "agent": job.agent,
+            "status": job.status,
+            "finished": job.finished,
+            "seen_at": job.seen_at,
+            "error": job.error,
+        }))
+    }
+
     /// Wait for several jobs: until the first one finishes, or with `all` until every one has.
     /// Returns the results of the finished jobs and the IDs still pending. A timeout is an error.
     pub fn wait_many(

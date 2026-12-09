@@ -312,6 +312,17 @@ enum Action {
         /// Print the jobs as JSON.
         #[arg(long)]
         json: bool,
+        /// Wait until this job finishes without marking its result read; read it with job_result.
+        #[arg(long, value_name = "CHAIR|ID")]
+        wait_finish: Option<String>,
+        /// Limit how long to wait for the job.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            requires = "wait_finish",
+            value_parser = parse_cli_timeout
+        )]
+        timeout: Option<Duration>,
     },
     /// Inspect a job, cancel it, wait for its result, or free the chair its result shows in.
     Job {
@@ -1730,10 +1741,16 @@ fn run(
         Action::Cost { since, by } => {
             print!("{}", cost::table(&Room::open(room_path)?, since, by)?);
         }
-        Action::Jobs { json } => {
+        Action::Jobs {
+            json,
+            wait_finish,
+            timeout,
+        } => {
             let room = Room::open(room_path)?;
             let jobs = Jobs::new(&room);
-            if json {
+            if let Some(id) = wait_finish {
+                println!("{}", jobs.wait_finish(&id, timeout)?);
+            } else if json {
                 let mut status = jobs.status(None)?;
                 if let Some(owed) = jobs.owed() {
                     status["owed"] = owed.into();

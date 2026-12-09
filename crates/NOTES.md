@@ -877,6 +877,8 @@ returns the chair, job ID and elapsed time. `roomia jobs --json` includes progre
 Run `roomia job wait 3 [--timeout D]` with a chair, full job ID or unique prefix. It follows the selected
 job through completion and exits 0 on success or 1 on failure, cancellation, or timeout. A wait timeout
 leaves the job running. The room’s `jobs/` directory stores the record, raw output, and completed reply.
+`roomia jobs --wait-finish ID [--timeout D]` waits the same way but prints a compact status and never
+marks the result read, so the leader still gets it through `job_result`.
 
 MCP `job_wait {ids, timeout_seconds?}` accepts up to eight job IDs or chair references. It waits for
 a new result, returns the ready results together, and gives stable selectors in `pending`. It lists
