@@ -3,7 +3,8 @@
 //! `roomia lead` writes one record per run under `$XDG_STATE_HOME/roomia/leaders/` (default
 //! `~/.local/state/roomia/leaders/`) and removes it when its CLI exits. A record names the room,
 //! the account and program, the CLI's process id and start time, and the session id when the
-//! program lets roomia know it. The CLI also gets a random run id in its environment
+//! program reports it or roomia can recover it from the program's session store. The CLI also gets
+//! a random run id in its environment
 //! ([`RUN_VAR`]); a process is the recorded leader only if its start time matches and its
 //! environment carries that run id, so a process id the system gave to another program is never
 //! taken for the leader. A record whose process is gone is stale: readers ignore it and the next
@@ -55,7 +56,8 @@ pub struct Record {
     pub wrapper: u32,
     /// The run id in the CLI's environment ([`RUN_VAR`]).
     pub run: String,
-    /// The program's session id, when roomia set it or the program reported it.
+    /// The program's session id, when roomia set it, the program reported it, or roomia
+    /// recovered it.
     #[serde(default)]
     pub session: Option<String>,
     /// The session's transcript, when the program reported it (Claude Code's status line).
@@ -1265,6 +1267,59 @@ mod tests {
         remember_exit(&records, &first)?;
         assert_eq!(sessions_for(&records, &room).len(), 2);
         assert!(last_session(&records, &room).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn agy_session_is_saved_checked_and_ordered_with_claude() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = root.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let room = root.path().join("room");
+        fs::create_dir(&room)?;
+        let records = root.path().join("leaders");
+        let store = root.path().join("conversations");
+        fs::create_dir(&store)?;
+        let base = Utc::now();
+
+        let mut claude = record(&room, 0, "claude-run");
+        claude.account = "claude".into();
+        claude.workspace = workspace.clone();
+        claude.started = base - chrono::Duration::seconds(1);
+        remember_start(&records, &claude, None)?;
+
+        let mut agy = record(&room, 0, "agy-run");
+        agy.account = "agy".into();
+        agy.program = "agy".into();
+        agy.session = None;
+        agy.workspace = workspace.clone();
+        agy.started = base;
+        remember_start(&records, &agy, Some(store.clone()))?;
+        let session_id = "agy-conversation";
+        fs::write(store.join(format!("{session_id}.db")), b"")?;
+        let mut exited_agy = agy.clone();
+        exited_agy.session = Some(session_id.into());
+        remember_exit(&records, &exited_agy)?;
+
+        let saved = last_session(&records, &room).unwrap();
+        assert_eq!(saved.account, "agy");
+        assert_eq!(saved.session.as_deref(), Some(session_id));
+        assert_eq!(saved.resume_choice(), TakeOver::ById(session_id.into()));
+        saved.check_resume(&records)?;
+        fs::remove_file(store.join(format!("{session_id}.db")))?;
+        assert!(
+            saved
+                .check_resume(&records)
+                .unwrap_err()
+                .to_string()
+                .contains("session no longer exists")
+        );
+
+        claude.run = "claude-newer-run".into();
+        claude.started = base + chrono::Duration::seconds(2);
+        remember_start(&records, &claude, None)?;
+        remember_exit(&records, &claude)?;
+        assert_eq!(last_session(&records, &room).unwrap().account, "claude");
         Ok(())
     }
 

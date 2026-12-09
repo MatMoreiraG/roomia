@@ -54,6 +54,9 @@ impl LastSession {
             "copilot" => {
                 crate::adapters::copilot::leader_session_exists(self.session_store.as_deref(), &id)
             }
+            "agy" => {
+                crate::adapters::agy::leader_session_exists(self.session_store.as_deref(), &id)
+            }
             _ => Ok(true),
         }
         .context("Could not check whether the saved session exists")?;
@@ -189,6 +192,9 @@ pub fn remember_exit(dir: &Path, record: &Record) -> Result<()> {
     with_saved(dir, record, |path, previous| {
         if let Some(mut saved) = previous.filter(|saved| saved.run == record.run) {
             saved.last_used = saved.last_used.max(Utc::now());
+            if saved.session.is_none() && record.session.is_some() {
+                saved.session = record.session.clone();
+            }
             save(path, &saved)?;
         }
         Ok(())

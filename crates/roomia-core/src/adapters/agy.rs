@@ -1,4 +1,4 @@
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -12,6 +12,18 @@ use crate::{
 
 #[derive(Default)]
 pub struct Agy(pub Config);
+
+pub(crate) fn leader_session_exists(store: Option<&Path>, id: &str) -> std::io::Result<bool> {
+    use std::path::Component;
+
+    let mut components = Path::new(id).components();
+    match (store, components.next(), components.next()) {
+        (Some(store), Some(Component::Normal(_)), None) => {
+            store.join(format!("{id}.db")).try_exists()
+        }
+        _ => Ok(true),
+    }
+}
 
 /// Agy models such as `gemini-4-hydrogen-high` carry their effort in the name; agy refuses
 /// `--effort` next to one, so the name wins and the flag is dropped.
@@ -267,6 +279,17 @@ pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::Sessio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_leader_conversation_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert!(!leader_session_exists(Some(dir.path()), "session")?);
+        std::fs::write(dir.path().join("session.db"), b"")?;
+        assert!(leader_session_exists(Some(dir.path()), "session")?);
+        assert!(leader_session_exists(Some(dir.path()), "../escape")?);
+        assert!(leader_session_exists(None, "session")?);
+        Ok(())
+    }
 
     #[test]
     fn builds_headless_args_with_extra_options_and_effort() -> Result<()> {

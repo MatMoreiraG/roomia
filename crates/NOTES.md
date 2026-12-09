@@ -151,8 +151,10 @@ its docs where they exist. "Session id" means roomia knows the running session's
 | Codex 0.167.0 | no: no option to set it, no verified way to read it from a running session | `codex resume [ID]`; without an id, a list of this folder's sessions | `codex fork [ID]`; same list | both choices; Codex shows its list and the user picks |
 | Copilot CLI 1.0.118 | yes: `--session-id UUID` at start | `--resume ID` | no option | resume only; branch shown as not possible |
 | OpenCode 2.2.6 | no: `--session ID` creates a missing session, but the id format is not documented, so roomia does not set one | `--session ID`; `--continue` takes the last session | no option (help and CLI docs) | neither; the app says the id is not reported and that there is no branch option |
-| agy 1.5.25 | no option to set it | `--conversation ID`; `--continue` takes the most recent | no option | neither; the app says why |
+| agy 1.5.25 | no option to set it; roomia captures the conversation id on exit | `--conversation ID`; `--continue` takes the most recent | no option | resume only |
 | Cursor, Devin, local | `roomia lead` cannot start them | | | |
+
+`roomia lead agy` captures the conversation id from `~/.gemini/antigravity-cli/conversations/*.db` on exit so the app's "Resume last session" button works for agy as well.
 
 Not verified against the real CLIs (no real agent session was started here): that each program
 accepts these arguments in an interactive start as its help says, Claude Code's status line

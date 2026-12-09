@@ -1,7 +1,13 @@
 //! `roomia lead` for agy: before starting agy, keep roomia registered in
 //! `~/.gemini/config/mcp_config.json`.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -10,6 +16,59 @@ use crate::lead::{McpServer, Resume, SessionArgs};
 
 /// Where agy reads its MCP servers (`crates/NOTES.md`, Gemini CLI and Antigravity).
 const MCP_CONFIG: &str = ".gemini/config/mcp_config.json";
+
+pub(crate) fn session_store(home: &Path) -> PathBuf {
+    home.join(".gemini/antigravity-cli/conversations")
+}
+
+pub(crate) fn snapshot_conversations(store: &Path) -> BTreeMap<String, SystemTime> {
+    let Ok(entries) = fs::read_dir(store) else {
+        return BTreeMap::new();
+    };
+    let mut conversations = BTreeMap::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".db") else {
+            continue;
+        };
+        let db_modified = entry.metadata().ok().and_then(|metadata| metadata.modified().ok());
+        let wal_modified = fs::metadata(store.join(format!("{id}.db-wal")))
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
+        if let Some(modified) = db_modified.into_iter().chain(wal_modified).max() {
+            conversations.insert(id.to_owned(), modified);
+        }
+    }
+    conversations
+}
+
+pub(crate) fn detect_session_id(
+    store: &Path,
+    before: &BTreeMap<String, SystemTime>,
+) -> Option<String> {
+    let current = snapshot_conversations(store);
+    let newest_new = current
+        .iter()
+        .filter(|(id, _)| !before.contains_key(id.as_str()))
+        .max_by(|(left_id, left_time), (right_id, right_time)| {
+            left_time
+                .cmp(right_time)
+                .then_with(|| left_id.cmp(right_id))
+        })
+        .map(|(id, _)| id.clone());
+    newest_new.or_else(|| {
+        current
+            .into_iter()
+            .filter(|(id, modified)| before.get(id).is_some_and(|previous| modified > previous))
+            .max_by_key(|(id, modified)| (*modified, id.clone()))
+            .map(|(id, _)| id)
+    })
+}
 
 /// Keep roomia registered for this room before agy starts.
 pub(crate) fn setup(home: &Path, server: &McpServer) -> Result<()> {
@@ -88,4 +147,49 @@ pub(crate) fn session(resume: Option<&Resume>) -> anyhow::Result<SessionArgs> {
         id: Some(id),
         ..SessionArgs::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_new_conversations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let before = snapshot_conversations(dir.path());
+        fs::write(dir.path().join("new.db"), b"")?;
+        assert_eq!(
+            detect_session_id(dir.path(), &before).as_deref(),
+            Some("new")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn detects_a_modified_conversation_without_new_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("existing.db");
+        fs::write(&db, b"")?;
+        let before = snapshot_conversations(dir.path());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(dir.path().join("existing.db-wal"), b"")?;
+        assert_eq!(
+            detect_session_id(dir.path(), &before).as_deref(),
+            Some("existing")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_or_missing_store_has_no_detected_conversation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("existing.db"), b"")?;
+        let before = snapshot_conversations(dir.path());
+        assert_eq!(detect_session_id(dir.path(), &before), None);
+
+        let missing = dir.path().join("missing");
+        assert_eq!(snapshot_conversations(&missing), BTreeMap::new());
+        assert_eq!(detect_session_id(&missing, &before), None);
+        Ok(())
+    }
 }

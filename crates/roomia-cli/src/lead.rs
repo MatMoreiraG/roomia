@@ -271,6 +271,7 @@ pub fn run(
     let store = match lead.service.as_str() {
         "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
         "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
+        "agy" => Some(providers::agy::lead::session_store(&home)),
         _ => None,
     };
     let code = run_recorded(cmd, &lead, &room, &session, resume, store, &run)?;
@@ -299,13 +300,20 @@ fn run_recorded(
     }
     cmd.env(leaders::RUN_VAR, &run);
     signals::install();
+    let agy_before = if lead.service == "agy" && session.id.is_none() {
+        session_store
+            .as_deref()
+            .map(providers::agy::lead::snapshot_conversations)
+    } else {
+        None
+    };
     let mut child = cmd
         .spawn()
         .with_context(|| format!("could not start {}", lead.service))?;
     let pid = child.id();
     signals::forward_to(pid);
     let birth = leaders::birth(pid);
-    let record = leaders::Record {
+    let mut record = leaders::Record {
         room: room.to_owned(),
         account: lead.name.clone(),
         program: lead.service.clone(),
@@ -327,7 +335,9 @@ fn run_recorded(
             if let Err(error) = leaders::remember_start(
                 dir,
                 &record,
-                session_store.map(|store| workspace.join(store)),
+                session_store
+                    .as_ref()
+                    .map(|store| workspace.join(store)),
             ) {
                 eprintln!("roomia: could not save the last leader session: {error:#}");
             }
@@ -341,6 +351,11 @@ fn run_recorded(
         }
     };
     let status = child.wait();
+    if record.session.is_none()
+        && let (Some(store), Some(before)) = (session_store.as_deref(), agy_before.as_ref())
+    {
+        record.session = providers::agy::lead::detect_session_id(store, before);
+    }
     if let Ok(dir) = &dir
         && let Err(error) = leaders::remember_exit(dir, &record)
     {
