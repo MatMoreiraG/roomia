@@ -1025,12 +1025,23 @@ mod tests {
             let staged_helper = helper_dir.join("wl-copy.new");
             fs::copy("/bin/sh", &staged_helper).unwrap();
             fs::rename(staged_helper, &helper).unwrap();
-            let clipboard = Command::new(&helper)
-                .args(["-c", "read -r line", "wl-copy"])
+            let mut cmd = Command::new(&helper);
+            cmd.args(["-c", "read -r line", "wl-copy"])
                 .args(selection)
                 .env(RUN_VAR, &run)
-                .stdin(Stdio::piped())
-                .spawn()
+                .stdin(Stdio::piped());
+            // Concurrent test threads spawning children can briefly hold a writable fd across
+            // fork before execve closes it, triggering ETXTBSY on a freshly copied binary.
+            let clipboard = (0..50)
+                .find_map(|_| match cmd.spawn() {
+                    Ok(child) => Some(Ok(child)),
+                    Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        thread::sleep(Duration::from_millis(5));
+                        None
+                    }
+                    Err(err) => Some(Err(err)),
+                })
+                .unwrap_or_else(|| cmd.spawn())
                 .unwrap();
             assert!(wait_started(
                 clipboard.id(),
