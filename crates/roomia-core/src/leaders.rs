@@ -847,7 +847,10 @@ pub fn fork_choice(record: &Record) -> TakeOver {
 
 #[cfg(test)]
 mod tests {
-    use std::process::{Command, Stdio};
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+    };
 
     use super::*;
 
@@ -882,6 +885,37 @@ mod tests {
         assert!(wait_until(Duration::from_secs(5), || {
             fs::read(format!("/proc/{}/environ", child.id()))
                 .is_ok_and(|env| env.split(|b| *b == 0).any(|item| item == marker.as_bytes()))
+        }));
+        child
+    }
+
+    fn sleeper_with_default_hup(run: &str, script: &str) -> std::process::Child {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .env(RUN_VAR, run)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        // The test runner may ignore SIGHUP; exec'd children inherit that disposition unless it
+        // is explicitly reset before the test process starts the shell.
+        // SAFETY: the hook only resets one signal disposition before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_DFL)
+                    == nix::libc::SIG_ERR
+                {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        assert!(wait_until(Duration::from_secs(5), || {
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|name| name.trim() == "sleep")
+                && process::liveness(pid, birth(pid), run) == Liveness::Running
         }));
         child
     }
@@ -978,10 +1012,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // The helper can outlive the leader only if it is left alone.
         let ready = dir.path().join("ready");
-        let mut child = sleeper(
+        let mut child = sleeper_with_default_hup(
             &run,
             &format!(
-                "trap - HUP; (: > '{}'; exec sleep 4) & exec sleep 30",
+                "(trap '' HUP; : > '{}'; exec sleep 4) & exec sleep 30",
                 ready.display()
             ),
         );
@@ -1056,7 +1090,7 @@ mod tests {
             ));
             clipboard
         });
-        let mut leader = sleeper(&run, "trap - HUP; exec sleep 30");
+        let mut leader = sleeper_with_default_hup(&run, "exec sleep 30");
         let rec = record(dir.path(), leader.id(), &run);
         let result = end(&rec, Grace::default());
         if result.is_err() {
