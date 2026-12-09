@@ -466,11 +466,15 @@ pub(super) fn build_scene(
                 c.accent
             } else if info.thick {
                 fill
+            } else if info.rebuild {
+                c.muted
             } else {
                 base
             },
             ring_width: if chosen || info.thick {
                 (r * 0.28).clamp(1.2, 3.0)
+            } else if info.rebuild {
+                (r * 0.20).clamp(1.0, 1.8)
             } else {
                 (r * 0.16).clamp(0.6, 1.4)
             },
@@ -1180,6 +1184,7 @@ mod tests {
     use crate::state::map_level::{self, MAP_ZOOM};
     use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
     use crate::state::memory::{Viewport, note_title};
+    use roomia_core::vault::{note::Note, stale::Staleness};
     use std::collections::BTreeSet;
     use std::time::Instant;
 
@@ -1258,6 +1263,26 @@ mod tests {
         assert!((top[0] - at[0]).abs() < 0.01 && (top[1] - at[1]).abs() < 0.01);
     }
 
+    fn note(path: &str, front: &str) -> MemoryNote {
+        MemoryNote {
+            path: path.into(),
+            note: Note::parse(&format!("---\n{front}\n---\n")),
+            state: Staleness::Fresh,
+        }
+    }
+
+    /// The node the scene draws for graph node `index`, found by its screen position.
+    fn drawn<'a>(scene: &'a Scene, graph: &GraphState, index: usize) -> &'a NodeDraw {
+        let at = graph.to_screen(graph.positions()[index]);
+        scene
+            .nodes
+            .iter()
+            .find(|node| {
+                (node.at[0] - at[0]).abs() < 0.01 && (node.at[1] - at[1]).abs() < 0.01
+            })
+            .unwrap()
+    }
+
     /// The graph for `notes` where the physics first placed it (not settled), fitted to an
     /// 1200 by 800 view, physics paused: fast enough for thousands of notes in a debug test.
     fn placed(notes: &[MemoryNote]) -> GraphState {
@@ -1288,6 +1313,38 @@ mod tests {
             .iter()
             .map(|label| label.color.a / full)
             .collect()
+    }
+
+    #[test]
+    fn a_rebuild_tag_draws_a_thin_ring_and_writer_alone_does_not() {
+        let notes = vec![
+            note("knowledge/tagged.md", "tags: [rebuild]"),
+            note("decisions/plain.md", ""),
+            note("knowledge/writer.md", "writer: rebuild"),
+        ];
+        let theme = crate::theme::Theme::default();
+        let c = &theme.colors;
+        let base = theme.backdrop(c.base);
+        let graph = placed(&notes);
+        let index_of = |stem: &str| {
+            graph
+                .info
+                .iter()
+                .position(|info| info.stem.as_ref() == stem)
+                .unwrap()
+        };
+        let tagged = index_of("tagged");
+        assert!(graph.info[tagged].rebuild);
+        assert!(!graph.info[index_of("plain")].rebuild);
+        assert!(!graph.info[index_of("writer")].rebuild);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+        let node = drawn(&scene, &graph, tagged);
+        assert_eq!(node.ring, c.muted);
+        assert_ne!(node.ring, base);
+        assert!(node.ring_width >= 1.0);
+        for stem in ["plain", "writer"] {
+            assert_eq!(drawn(&scene, &graph, index_of(stem)).ring, base);
+        }
     }
 
     #[test]

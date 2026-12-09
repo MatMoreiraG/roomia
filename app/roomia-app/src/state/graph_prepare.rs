@@ -28,7 +28,7 @@ use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
 use super::map_level::{MapNote, map_input, region_slots};
 use super::memory::{
     Clusters, FOLDERS, GRAPH_SEED, MemoryNote, NodeInfo, Snapshot, default_selection, folder_group,
-    graph_edges, is_faded, is_session_path, is_thick_border, note_folder, note_title,
+    graph_edges, is_faded, is_rebuilt, is_session_path, is_thick_border, note_folder, note_title,
 };
 
 /// The shortest time between two graph rebuilds: ten a second at most.
@@ -113,6 +113,7 @@ impl PreparedGraph {
                 folder: note_folder(&note.path).to_owned().into(),
                 faded: is_faded(note),
                 thick: is_thick_border(note),
+                rebuild: is_rebuilt(note),
             })
             .collect();
         let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();

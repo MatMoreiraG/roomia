@@ -233,6 +233,8 @@ pub struct NodeInfo {
     pub folder: SharedString,
     pub faded: bool,
     pub thick: bool,
+    /// Tagged `rebuild`: drawn with a thin ring.
+    pub rebuild: bool,
 }
 
 /// Graphs with at least this many nodes keep a grid of their positions, so a frame only looks
@@ -2362,6 +2364,14 @@ pub fn is_thick_border(note: &MemoryNote) -> bool {
     matches!(note.note.note_type(), Some("trap" | "rule"))
 }
 
+/// Tagged `rebuild` in the note's `tags` list (case-insensitive); `writer` plays no part.
+pub fn is_rebuilt(note: &MemoryNote) -> bool {
+    note.note
+        .list("tags")
+        .iter()
+        .any(|tag| tag.trim().eq_ignore_ascii_case("rebuild"))
+}
+
 /// Every resolved link as `(source, target)`, once each, in note and link order. Resolves the
 /// way [`resolve_link`] does, through indexes, so thousands of notes stay fast.
 pub fn graph_edges(notes: &[MemoryNote]) -> Vec<(usize, usize)> {
@@ -2831,6 +2841,13 @@ pub(crate) mod tests {
         outdated.state = Staleness::MaybeOutdated;
         assert!(is_faded(&outdated));
         assert!(is_thick_border(&outdated));
+    }
+
+    #[test]
+    fn rebuild_comes_from_the_tag_not_the_writer() {
+        assert!(is_rebuilt(&note("knowledge/a.md", "", "tags: [ Rebuild ]")));
+        assert!(!is_rebuilt(&note("knowledge/b.md", "", "writer: rebuild")));
+        assert!(!is_rebuilt(&note("knowledge/c.md", "", "")));
     }
 
     #[test]
