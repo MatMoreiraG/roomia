@@ -19,6 +19,7 @@ use crate::{
     emulator::{self, Answers, Listener, lock},
     grid,
     program::{Program, SpawnOptions},
+    settings::TermSettings,
 };
 use alacritty_terminal::{Term, grid::Dimensions, vte::ansi::Processor};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
@@ -166,7 +167,7 @@ impl Session {
         let reader = pair.master.try_clone_reader().map_err(other)?;
 
         let listener = Listener::default();
-        let term = Arc::new(Mutex::new(emulator::new_term(size, listener.clone())));
+        let term = Arc::new(Mutex::new(emulator::new_term_with(size, listener.clone(), &options.settings)));
         let shared = Arc::new(Shared::default());
         let (wake, updates) = Wake::channel();
         let (input, queue) = mpsc::channel();
@@ -232,6 +233,15 @@ impl Session {
     /// The process id of the program the session started (the session leader on its PTY).
     pub fn pid(&self) -> Option<u32> {
         self.child.process_id()
+    }
+
+    /// Change how many lines of scrollback the grid keeps.
+    pub fn set_history(&mut self, lines: usize) {
+        let mut term = self.lock();
+        term.set_options(emulator::term_config(&TermSettings {
+            scrollback: lines,
+            ..TermSettings::default()
+        }));
     }
 
     /// Change what query replies report, for example after a theme change. A new cell size

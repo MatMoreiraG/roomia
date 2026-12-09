@@ -5,7 +5,7 @@
 //! and notices ([`Output`]) before returning. The caller writes the replies after the lock is
 //! released, so a PTY write never runs under it.
 
-use crate::{palette::Palette, pty::GridSize};
+use crate::{palette::Palette, pty::GridSize, settings::TermSettings};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
@@ -69,12 +69,22 @@ pub struct Output {
 
 /// A new grid with kitty keyboard support on, as the agent CLIs expect.
 pub fn new_term(size: GridSize, listener: Listener) -> Term<Listener> {
-    let config = Config {
+    new_term_with(size, listener, &TermSettings::default())
+}
+
+/// The grid options for `settings`.
+pub fn term_config(settings: &TermSettings) -> Config {
+    Config {
         kitty_keyboard: true,
         osc52: Osc52::OnlyCopy,
+        scrolling_history: settings.history(),
         ..Config::default()
-    };
-    Term::new(config, &size, listener)
+    }
+}
+
+/// Like [`new_term`], with the scrollback of `settings`.
+pub fn new_term_with(size: GridSize, listener: Listener, settings: &TermSettings) -> Term<Listener> {
+    Term::new(term_config(settings), &size, listener)
 }
 
 /// Parse `bytes` into `term` and collect what the program asked for. Holds the grid lock only
@@ -153,6 +163,32 @@ mod tests {
         assert_eq!(reply(b"\x1b[>1u\x1b[?u"), "\x1b[?1u");
         assert_eq!(reply(b"\x1b[?2004$p"), "\x1b[?2004;2$y");
         assert_eq!(reply(b"\x1b[18t"), "\x1b[8;24;80t");
+    }
+
+    #[test]
+    fn scrollback_stops_at_the_cap() {
+        use alacritty_terminal::grid::Dimensions;
+        let settings = TermSettings {
+            scrollback: 100,
+            ..TermSettings::default()
+        };
+        let listener = Listener::default();
+        let term = Mutex::new(new_term_with(GridSize::new(80, 24), listener.clone(), &settings));
+        let lines: String = (0..1000).map(|n| format!("line {n}\r\n")).collect();
+        advance(
+            &term,
+            &mut Processor::new(),
+            &listener,
+            &Answers::default(),
+            lines.as_bytes(),
+        );
+        assert_eq!(lock(&term).history_size(), 100);
+        // A smaller cap applied later trims what is kept.
+        lock(&term).set_options(term_config(&TermSettings {
+            scrollback: 10,
+            ..settings
+        }));
+        assert_eq!(lock(&term).history_size(), 10);
     }
 
     #[test]

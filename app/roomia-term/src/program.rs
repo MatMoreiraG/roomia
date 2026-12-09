@@ -1,6 +1,6 @@
 //! What a session runs, and the environment it gets.
 
-use crate::{emulator::Answers, pty::GridSize};
+use crate::{emulator::Answers, pty::GridSize, settings::TermSettings};
 use portable_pty::CommandBuilder;
 use std::{
     ffi::{OsStr, OsString},
@@ -34,6 +34,8 @@ pub struct SpawnOptions {
     pub answers: Answers,
     /// Remove inherited `CLAUDE*` variables (see [`scrubbed`]).
     pub scrub_agent_env: bool,
+    /// Scrollback and the other tunables.
+    pub settings: TermSettings,
 }
 
 impl Default for SpawnOptions {
@@ -44,6 +46,7 @@ impl Default for SpawnOptions {
             size: GridSize::new(80, 24),
             answers: Answers::default(),
             scrub_agent_env: true,
+            settings: TermSettings::default(),
         }
     }
 }

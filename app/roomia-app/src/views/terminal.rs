@@ -4,7 +4,10 @@
 //! drawing it, its program keeps running and its grid keeps filling. Closing the window with a
 //! running leader asks first, then ends every process the leaders started (`state::leader`).
 
-use std::{path::Path, time::Instant};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, IntoElement, ParentElement,
@@ -19,6 +22,7 @@ use roomia_term::{
     Exit,
     element::{CellMetrics, TerminalConfig, TerminalEvent, TerminalView, terminal_font},
     palette::Palette,
+    settings::TermSettings,
 };
 
 use super::{
@@ -30,6 +34,7 @@ use crate::{
         leader::{self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching},
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
+        hardware::Knobs,
         settings::ms,
     },
     theme::{Color, Theme},
@@ -82,8 +87,19 @@ pub fn palette(theme: &Theme) -> Palette {
     }
 }
 
+/// The terminal's tunables from the hardware knobs. Light (no animations) ticks every 100 ms
+/// and never blinks the cursor; the redraw cap follows the graph's tick rate.
+pub fn term_settings(knobs: &Knobs) -> TermSettings {
+    TermSettings {
+        scrollback: knobs.terminal_scrollback,
+        cursor_blink: knobs.animations,
+        max_redraws_per_second: knobs.graph_sim_ticks_per_second,
+        housekeeping: Duration::from_millis(if knobs.animations { 50 } else { 100 }),
+    }
+}
+
 /// The terminal's font, cell size and colours from the theme.
-pub fn terminal_config(theme: &Theme, cx: &App) -> TerminalConfig {
+pub fn terminal_config(theme: &Theme, knobs: &Knobs, cx: &App) -> TerminalConfig {
     let t = &theme.terminal;
     let installed: Vec<String> = cx
         .text_system()
@@ -98,6 +114,7 @@ pub fn terminal_config(theme: &Theme, cx: &App) -> TerminalConfig {
         .unwrap_or(&t.font[0]);
     let font = terminal_font(family, cx);
     TerminalConfig {
+        settings: term_settings(knobs),
         metrics: CellMetrics::measure(&font, t.font_size, t.line_height, cx),
         font,
         palette: palette(theme),
@@ -322,9 +339,12 @@ impl RoomiaApp {
     ) {
         let room = launch.room.clone();
         self.start_error = None;
-        let config = terminal_config(&self.theme, cx);
-        let started = roomia_core::leaders::directory()
-            .and_then(|dir| launch.spawn(config.answers(), &dir).map_err(Into::into));
+        let config = terminal_config(&self.theme, &self.hardware.knobs, cx);
+        let started = roomia_core::leaders::directory().and_then(|dir| {
+            launch
+                .spawn_with(config.answers(), config.settings, &dir)
+                .map_err(Into::into)
+        });
         let (session, updates, status_record) = match started {
             Ok(started) => started,
             Err(error) => {
@@ -438,7 +458,7 @@ impl RoomiaApp {
         if self.leaders.is_empty() {
             return;
         }
-        let config = terminal_config(&self.theme, cx);
+        let config = terminal_config(&self.theme, &self.hardware.knobs, cx);
         for pane in self.leaders.values() {
             let config = config.clone();
             pane.view.update(cx, |view, cx| view.set_config(config, cx));

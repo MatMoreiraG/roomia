@@ -20,6 +20,7 @@ pub mod palette;
 pub mod program;
 pub mod pty;
 pub mod reap;
+pub mod settings;
 
 #[cfg(feature = "gui")]
 pub mod element;

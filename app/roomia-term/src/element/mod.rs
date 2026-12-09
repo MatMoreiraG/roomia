@@ -30,6 +30,7 @@ use crate::{
     keys,
     palette::Palette,
     program::{Program, SpawnOptions},
+    settings::TermSettings,
     pty::{Exit, GridSize, Session, Updates},
 };
 use alacritty_terminal::{
@@ -54,7 +55,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Interval of the housekeeping tick.
+/// Default interval of the housekeeping tick (see [`TermSettings::housekeeping`]).
 pub const HOUSEKEEPING: Duration = Duration::from_millis(50);
 /// Half period of a blinking cursor.
 const BLINK: Duration = Duration::from_millis(530);
@@ -105,6 +106,7 @@ impl Default for CellMetrics {
 
 #[derive(Clone)]
 pub struct TerminalConfig {
+    pub settings: TermSettings,
     pub font: Font,
     pub metrics: CellMetrics,
     pub palette: Palette,
@@ -113,6 +115,7 @@ pub struct TerminalConfig {
 impl TerminalConfig {
     pub fn new(font: Font) -> Self {
         Self {
+            settings: TermSettings::default(),
             font,
             metrics: CellMetrics::default(),
             palette: Palette::default(),
@@ -183,6 +186,7 @@ impl TerminalView {
         cx: &mut App,
     ) -> io::Result<Entity<Self>> {
         options.answers = config.answers();
+        options.settings = config.settings;
         let (session, updates) = Session::spawn(program, &options)?;
         Ok(cx.new(|cx| Self::new(session, updates, config, cx)))
     }
@@ -203,11 +207,20 @@ impl TerminalView {
                 if alive.is_err() {
                     break;
                 }
+                // Output that arrives during the gap waits in the channel and draws once after.
+                let gap = this.read_with(cx, |this, _| this.config.settings.redraw_gap());
+                match gap {
+                    Ok(gap) if !gap.is_zero() => cx.background_executor().timer(gap).await,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
             }
         });
         let housekeeping = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(HOUSEKEEPING).await;
+                let tick = this.read_with(cx, |this, _| this.config.settings.housekeeping);
+                let Ok(tick) = tick else { break };
+                cx.background_executor().timer(tick).await;
                 if this.update(cx, |this, cx| this.housekeep(cx)).is_err() {
                     break;
                 }
@@ -251,6 +264,7 @@ impl TerminalView {
     /// query replies report the new colours from now on.
     pub fn set_config(&mut self, config: TerminalConfig, cx: &mut Context<Self>) {
         self.session.set_answers(config.answers());
+        self.session.set_history(config.settings.history());
         self.config = config;
         self.rows.clear();
         cx.notify();
@@ -286,7 +300,7 @@ impl TerminalView {
     }
 
     fn cursor_on(&self, now: Instant) -> bool {
-        !(self.blinking && self.focused)
+        !(self.blinking && self.focused && self.config.settings.cursor_blink)
             || ((now - self.blink_epoch).as_millis() / BLINK.as_millis()).is_multiple_of(2)
     }
 

@@ -14,7 +14,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use roomia_term::{Program, Session, SpawnOptions, Updates, emulator::Answers, pty::GridSize};
+use roomia_term::{
+    Program, Session, SpawnOptions, Updates, emulator::Answers, pty::GridSize,
+    settings::TermSettings,
+};
 
 use roomia_core::{
     accounts::LEAD_SERVICES,
@@ -335,7 +338,12 @@ shift 2
         line
     }
 
-    fn options(&self, answers: Answers, status: &StatusRecord) -> SpawnOptions {
+    fn options(
+        &self,
+        answers: Answers,
+        settings: TermSettings,
+        status: &StatusRecord,
+    ) -> SpawnOptions {
         SpawnOptions {
             cwd: Some(self.workspace.clone()),
             env: vec![
@@ -346,6 +354,7 @@ shift 2
                 ),
             ],
             answers,
+            settings,
             size: GridSize::new(120, 36),
             ..SpawnOptions::default()
         }
@@ -356,6 +365,16 @@ shift 2
         answers: Answers,
         leaders_dir: &Path,
     ) -> io::Result<(Session, Updates, StatusRecord)> {
+        self.spawn_with(answers, TermSettings::default(), leaders_dir)
+    }
+
+    /// Like [`Launch::spawn`], with the terminal's scrollback and other tunables.
+    pub fn spawn_with(
+        &self,
+        answers: Answers,
+        settings: TermSettings,
+        leaders_dir: &Path,
+    ) -> io::Result<(Session, Updates, StatusRecord)> {
         if !self.workspace.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -363,7 +382,7 @@ shift 2
             ));
         }
         let status = StatusRecord::new(leaders_dir)?;
-        let (session, updates) = Session::spawn(&self.program(), &self.options(answers, &status))?;
+        let (session, updates) = Session::spawn(&self.program(), &self.options(answers, settings, &status))?;
         Ok((session, updates, status))
     }
 }
