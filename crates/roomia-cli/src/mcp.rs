@@ -1463,7 +1463,7 @@ fn room_status(room: &Room, compact: bool, n: usize) -> Result<Value> {
             view.unread
                 .iter()
                 .take(10)
-                .map(view_json::job_entry)
+                .map(|job| view_json::unread_entry(job, now))
                 .collect::<Vec<_>>()
         );
     } else {

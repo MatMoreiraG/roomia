@@ -343,14 +343,13 @@ impl Job {
         self.chair.is_some() && self.status.seated()
     }
 
-    fn unread_at(&self, now: DateTime<Utc>) -> bool {
+    fn unread_at(&self, _now: DateTime<Utc>) -> bool {
         is_unread(
             self.background,
             self.status,
             self.finished,
             self.seen_at,
             self.dismissed,
-            now,
         )
     }
 
@@ -477,20 +476,18 @@ pub struct JobSummary {
 }
 
 /// The one rule for an unread result, shared by [`Job`] and [`JobSummary`]: a finished
-/// background job nobody has seen or dismissed, finished within the last day. Older results no
-/// longer count, so the status line, the room view and the `max_unread` gate agree.
+/// background job nobody has seen or dismissed. There is no age cutoff: a result stays unread
+/// until it is seen, so the status line, the room view and the `max_unread` gate agree.
 fn is_unread(
     background: Option<bool>,
     status: Status,
     finished: Option<DateTime<Utc>>,
     seen_at: Option<DateTime<Utc>>,
     dismissed: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
 ) -> bool {
-    let since = now - chrono::TimeDelta::days(1);
     background != Some(false)
         && !status.pending()
-        && finished.is_some_and(|time| time >= since)
+        && finished.is_some()
         && seen_at.is_none()
         && dismissed.is_none()
 }
@@ -539,14 +536,13 @@ impl JobSummary {
         self.unread_at(Utc::now())
     }
 
-    fn unread_at(&self, now: DateTime<Utc>) -> bool {
+    fn unread_at(&self, _now: DateTime<Utc>) -> bool {
         is_unread(
             self.background,
             self.status,
             self.finished,
             self.seen_at,
             self.dismissed,
-            now,
         )
     }
 
@@ -6033,7 +6029,10 @@ mod tests {
     }
 
     #[test]
-    fn every_unread_count_drops_results_older_than_a_day() -> Result<()> {
+    fn a_result_unseen_for_two_days_stays_unread_and_is_labelled_old() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
         let config = Config::default();
         let now = Utc::now();
         let finished = |id: &str, ago: chrono::TimeDelta| {
@@ -6046,8 +6045,11 @@ mod tests {
         };
         let old = finished("old01", chrono::TimeDelta::days(2));
         let fresh = finished("new01", chrono::TimeDelta::hours(1));
-        assert!(!old.unread_at(now));
+        assert!(old.unread_at(now));
         assert!(fresh.unread_at(now));
+        let mut seen = finished("seen1", chrono::TimeDelta::days(2));
+        seen.seen_at = Some(now);
+        assert!(!seen.unread_at(now));
 
         let summaries = [&old, &fresh]
             .into_iter()
@@ -6055,15 +6057,36 @@ mod tests {
                 Ok(serde_json::from_value(serde_json::to_value(job)?)?)
             })
             .collect::<Result<Vec<_>>>()?;
-        assert!(!summaries[0].unread_finish());
-        assert!(summaries[1].unread_finish());
+        assert!(summaries.iter().all(JobSummary::unread_finish));
         let line = owed_line(&summaries, now).context("missing owed line")?;
-        assert!(line.starts_with("1 unread (new01)"), "{line}");
+        assert!(line.starts_with("2 unread (old01,new01)"), "{line}");
 
-        let records = [old, fresh];
+        let records = [old.clone(), fresh.clone()];
         let unread = Jobs::unread_jobs(&records, now);
-        assert_eq!(unread.len(), 1);
-        assert_eq!(unread[0].id, "new01");
+        assert_eq!(unread.len(), 2);
+
+        fs::create_dir_all(&jobs.0)?;
+        jobs.save(&old)?;
+        jobs.save(&fresh)?;
+        let views = crate::view::unread_jobs(
+            &room,
+            &crate::view::Options {
+                now,
+                mode: crate::view::Mode::ReadOnly,
+                progress_bytes: 0,
+            },
+        )?;
+        let entries: Vec<_> = views
+            .iter()
+            .map(|view| (view.id.as_str(), crate::view::json::unread_entry(view, now)))
+            .collect();
+        assert_eq!(entries.len(), 2);
+        for (id, entry) in entries {
+            match id {
+                "old01" => assert_eq!(entry["old"], true),
+                _ => assert!(entry.get("old").is_none(), "{entry}"),
+            }
+        }
         Ok(())
     }
 

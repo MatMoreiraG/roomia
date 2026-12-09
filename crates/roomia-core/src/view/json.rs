@@ -53,6 +53,19 @@ pub fn job_entry(job: &JobView) -> Value {
     })
 }
 
+/// Unread finishes older than this carry `"old": true` in the briefing.
+const OLD_UNREAD: chrono::TimeDelta = chrono::TimeDelta::days(1);
+
+/// A briefing entry for an unread result. Results nobody has read for more than a day stay
+/// listed and are marked `"old": true` instead of being dropped.
+pub fn unread_entry(job: &JobView, now: DateTime<Utc>) -> Value {
+    let mut entry = job_entry(job);
+    if job.finished.is_some_and(|finished| now - finished > OLD_UNREAD) {
+        entry["old"] = json!(true);
+    }
+    entry
+}
+
 pub fn quotas_json(quotas: &[AccountQuota], now: DateTime<Utc>) -> Vec<Value> {
     quotas
         .iter()
