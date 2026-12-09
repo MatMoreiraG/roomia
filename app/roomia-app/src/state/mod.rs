@@ -43,6 +43,7 @@ pub mod rooms;
 pub mod settings;
 pub mod settings_view;
 pub mod sysload;
+pub mod vault_index;
 
 use std::path::{Path, PathBuf};
 
