@@ -16,6 +16,8 @@ pub(super) const GLOBE_SIZE: f32 = 104.0;
 const SPIN: f32 = 0.37;
 /// Axis tilt toward the viewer, in radians.
 const TILT: f32 = 0.41;
+/// Where the globe stands when animations are off.
+const REST_SPIN: f32 = 0.9;
 const SAMPLES: usize = 48;
 const LINE_WIDTH: f32 = 1.0;
 /// The map's width spreads over this much longitude, leaving a sea gap where it wraps.
@@ -193,7 +195,10 @@ pub(super) fn paint(
     let at = |p: [f32; 2]| -> Point<Pixels> {
         point(center.x + px(p[0] * radius), center.y + px(p[1] * radius))
     };
-    let spin = spin_now();
+    // Turning needs frames; with animations off (Light, reduce motion) the globe stands still
+    // at a fixed angle and asks for none.
+    let moving = super::motion::moving();
+    let spin = if moving { spin_now() } else { REST_SPIN };
     let circle = |path: &mut PathBuilder| {
         for i in 0..=SAMPLES * 2 {
             let a = std::f32::consts::TAU * i as f32 / (SAMPLES * 2) as f32;
@@ -258,7 +263,7 @@ pub(super) fn paint(
     if let Ok(path) = rim.build() {
         window.paint_path(path, hsla(color.alpha(0.6)));
     }
-    if window.is_visible() {
+    if moving && window.is_visible() {
         window.request_animation_frame();
     }
 }

@@ -516,10 +516,9 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar card's small map: each folder's coast as a thin line in its colour and the
-    /// notes as dots inside it, placed by the biome map (`graph_map`). Nothing moves: there is
-    /// no physics, no clock and no animation frame. The map is cached by its key, so a repaint
-    /// of the same vault only places the dots again.
+    /// The sidebar card: a globe with the biome map's continents on it (`graph_map`), in each
+    /// folder's colour. There is no physics; the globe turns only while animations are allowed
+    /// (see `motion`) and stands still otherwise. The land is cached by the map's key.
     pub(super) fn vault_preview_graph(&self) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;

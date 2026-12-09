@@ -593,7 +593,9 @@ pub(super) fn build_scene(
         })
         .collect();
     let candidates = picks.len();
-    if picks.len() > budget.label_limit {
+    if budget.label_limit == 0 {
+        picks.clear();
+    } else if picks.len() > budget.label_limit {
         picks.select_nth_unstable_by(budget.label_limit - 1, |a, b| b.cmp(a));
         picks.truncate(budget.label_limit);
     }
