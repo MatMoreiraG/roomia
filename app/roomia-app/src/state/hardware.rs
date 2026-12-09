@@ -892,8 +892,10 @@ mod tests {
         let config = parse("level = \"light\"\nlevel = \"high\"\n");
         assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
         assert!(config.warnings[0].contains("line 2"), "{:?}", config.warnings);
-        let mut expected = HardwareConfig::default();
-        expected.warnings = config.warnings.clone();
+        let expected = HardwareConfig {
+            warnings: config.warnings.clone(),
+            ..Default::default()
+        };
         assert_eq!(config, expected);
     }
 

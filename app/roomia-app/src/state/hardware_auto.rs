@@ -289,21 +289,21 @@ impl AutoController {
                 return false;
             }
             self.slow_streak = 0;
-            if let Some(up_at) = self.last_up_at {
-                if now_s - up_at < PROBE_COOLDOWN_S {
-                    // The probe up did not stick: hold still instead of flapping back
-                    // down, and back off longer each time this happens.
-                    self.failed_probes += 1;
-                    let shift = self.failed_probes.saturating_sub(1).min(3) as i32;
-                    let backoff = (PROBE_COOLDOWN_S * 2f64.powi(shift)).min(MAX_PROBE_BACKOFF_S);
-                    self.freeze_until = now_s + backoff;
-                    self.next_up_at = self.freeze_until;
-                    self.last_up_at = None;
-                    self.last_reason = Some(format!(
-                        "slow frames right after a probe up: backing off {backoff:.0}s"
-                    ));
-                    return false;
-                }
+            if let Some(up_at) = self.last_up_at
+                && now_s - up_at < PROBE_COOLDOWN_S
+            {
+                // The probe up did not stick: hold still instead of flapping back
+                // down, and back off longer each time this happens.
+                self.failed_probes += 1;
+                let shift = self.failed_probes.saturating_sub(1).min(3) as i32;
+                let backoff = (PROBE_COOLDOWN_S * 2f64.powi(shift)).min(MAX_PROBE_BACKOFF_S);
+                self.freeze_until = now_s + backoff;
+                self.next_up_at = self.freeze_until;
+                self.last_up_at = None;
+                self.last_reason = Some(format!(
+                    "slow frames right after a probe up: backing off {backoff:.0}s"
+                ));
+                return false;
             }
             if now_s < self.freeze_until {
                 return false;

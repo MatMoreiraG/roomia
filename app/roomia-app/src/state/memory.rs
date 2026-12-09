@@ -3450,7 +3450,7 @@ pub(crate) mod tests {
 
     /// The folders of a realistic vault and each one's share of the notes, in percent.
     /// `other` is the vault root's loose notes.
-    pub(crate) const REALISTIC_MIX: [(&'static str, u32); 9] = [
+    pub(crate) const REALISTIC_MIX: [(&str, u32); 9] = [
         ("files", 45),
         ("concepts", 15),
         ("sessions", 12),
@@ -3493,7 +3493,7 @@ pub(crate) mod tests {
         }
         let mut folders = Vec::with_capacity(n);
         for (folder, &count) in counts.iter().enumerate() {
-            folders.extend(std::iter::repeat(folder).take(count));
+            folders.extend(std::iter::repeat_n(folder, count));
         }
         for index in (1..n).rev() {
             folders.swap(index, next(index + 1));
@@ -3548,10 +3548,9 @@ pub(crate) mod tests {
             .map(|index| {
                 let path = paths[index].clone();
                 let mut front = String::new();
-                let targets: Vec<usize>;
-                if index == 0 {
+                let targets: Vec<usize> = if index == 0 {
                     front.push_str("type: index\n");
-                    targets = entry_targets.clone();
+                    entry_targets.clone()
                 } else {
                     let folder = folders[index - 1];
                     let name = REALISTIC_MIX[folder].0;
@@ -3602,8 +3601,8 @@ pub(crate) mod tests {
                             picked.push(target);
                         }
                     }
-                    targets = picked;
-                }
+                    picked
+                };
                 let links: Vec<String> = targets
                     .iter()
                     .map(|&target| format!("[[{}]]", paths[target].trim_end_matches(".md")))
