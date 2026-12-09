@@ -20,6 +20,7 @@ use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
+use super::map_level::{Level, MAP_ZOOM, MapFrame, MapLevel};
 use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -142,6 +143,11 @@ pub struct GraphState {
     /// Notes written or checked in the last day.
     pub recent: Vec<bool>,
     pub hover: Option<usize>,
+    /// The region under the pointer at the Map level.
+    pub hover_region: Option<u8>,
+    /// The Map level of the current layout, built by the view once per layout (it needs the
+    /// vault seed); `None` until then, and the graph stays at the Region level.
+    pub map_level: Option<Rc<MapLevel>>,
     pub drag: Drag,
     pub viewport: Rc<Cell<Viewport>>,
     seen_viewport: Viewport,
@@ -548,6 +554,8 @@ impl GraphState {
         if self.hover.is_some_and(|hover| hover >= nodes) {
             self.hover = None;
         }
+        // The old Map level keeps drawing until the view builds the new one (next frame).
+        self.hover_region = None;
         if matches!(self.drag, Drag::Node { node, .. } if node >= nodes) {
             self.drag = Drag::None;
         }
@@ -674,6 +682,49 @@ impl GraphState {
         self.shown = false;
         self.drag = Drag::None;
         self.hover = None;
+        self.hover_region = None;
+    }
+
+    /// Counts applied graphs: a new value means a new layout.
+    pub fn build_id(&self) -> u64 {
+        self.build
+    }
+
+    /// The level the camera's zoom asks for: the Map below [`MAP_ZOOM`] once a Map level is
+    /// built, else the Region level.
+    pub fn level(&self) -> Level {
+        if self.map_level.is_some() && self.camera.zoom < MAP_ZOOM {
+            Level::Map
+        } else {
+            Level::Region
+        }
+    }
+
+    /// Where the map sits in the world: fitted onto the nodes' box (see [`MapFrame`]).
+    pub fn map_frame(&self) -> MapFrame {
+        self.map_level.as_ref().map_or(MapFrame::IDENTITY, |level| {
+            MapFrame::fit(level.bounds, self.space.bounds)
+        })
+    }
+
+    /// The region with notes under a point of the world, at any level.
+    pub fn region_at(&self, world: Vec2) -> Option<u8> {
+        let level = self.map_level.as_ref()?;
+        level.region_at(self.map_frame().to_map(world))
+    }
+
+    /// Updates the hover for the pointer at `at` (pixels from the graph's top left): the
+    /// region at the Map level, which has no note hit-test, else the note. Returns whether it
+    /// changed.
+    pub fn hover_at(&mut self, at: Vec2) -> bool {
+        let (node, region) = match self.level() {
+            Level::Map => (None, self.region_at(self.to_world(at))),
+            Level::Region => (self.node_at(at), None),
+        };
+        let changed = node != self.hover || region != self.hover_region;
+        self.hover = node;
+        self.hover_region = region;
+        changed
     }
 
     /// How many physics steps the runner has published (read only).
