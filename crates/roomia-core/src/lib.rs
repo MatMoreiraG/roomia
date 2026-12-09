@@ -16,6 +16,7 @@ pub mod leader_switch;
 pub mod leaders;
 pub mod lessons;
 pub mod merge_queue;
+pub mod models;
 pub mod names;
 pub mod plan;
 pub mod plans;

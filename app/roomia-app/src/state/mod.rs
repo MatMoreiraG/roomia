@@ -27,6 +27,7 @@ pub mod memory;
 pub mod memory_read;
 pub mod note_tree;
 pub mod merge;
+pub mod model_menu;
 pub mod plan_label;
 pub mod quota_refresh;
 pub mod read;

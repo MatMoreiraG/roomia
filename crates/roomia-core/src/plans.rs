@@ -37,7 +37,7 @@ pub fn plan_label_in(
         .or_else(|| plan_label(account, program))
 }
 
-const CODEX_INCLUDED: [&str; 7] = [
+pub(crate) const CODEX_INCLUDED: [&str; 7] = [
     "gpt-6.1-sol",
     "gpt-6-sol",
     "gpt-6-luna",
@@ -47,7 +47,7 @@ const CODEX_INCLUDED: [&str; 7] = [
     "gpt-5.5",
 ];
 
-const OPENCODE_FREE: [&str; 7] = [
+pub(crate) const OPENCODE_FREE: [&str; 7] = [
     "deepseek-v4.1-flash-free",
     "big-pickle",
     "jev-1.13-free",

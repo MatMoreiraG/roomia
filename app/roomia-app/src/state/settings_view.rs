@@ -15,7 +15,10 @@ use std::{
 use anyhow::{Context as _, anyhow, ensure};
 use roomia_core::{
     accounts::{self, account_dir},
+    adapter::Config,
+    adapters::{codex, cursor, devin, opencode},
     instances,
+    models::{self, ModelChoice},
     names::Names,
     profile::{
         self, Profile,
@@ -29,7 +32,7 @@ use roomia_core::{
     trust,
 };
 
-use super::line_input::LineInput;
+use super::{line_input::LineInput, plan_label};
 use crate::{theme::Theme, watch::FileWatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -930,6 +933,9 @@ pub struct MiscRow {
     pub marker: Option<&'static str>,
     pub note: Option<String>,
     pub editable: bool,
+    /// The models the account's plan offers, for the Default model row: the view draws a dropdown
+    /// when this is not empty and the text field when it is.
+    pub models: Vec<ModelChoice>,
 }
 
 impl MiscSource {
@@ -1034,6 +1040,7 @@ fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
             marker: None,
             note: None,
             editable: true,
+            models: Vec::new(),
         })
         .collect();
     Ok(MiscEditable {
@@ -1150,6 +1157,7 @@ fn read_budgets(path: &Path, room: Option<&Path>) -> anyhow::Result<MiscEditable
                         marker: None,
                         note: hint,
                         editable: true,
+                        models: Vec::new(),
                     }
                 })
                 .collect();
@@ -1167,13 +1175,67 @@ fn read_routing(room: Option<&Path>) -> anyhow::Result<MiscEditable> {
         .into_iter()
         .map(|account| account.name)
         .collect();
-    read_routing_with(room, settings::path().as_deref(), &registered)
+    let accounts = accounts::all();
+    read_routing_with(room, settings::path().as_deref(), &registered, &|name| {
+        plan_models(name, &accounts)
+    })
+}
+
+/// The plan and models of one account, for its Default model row.
+pub struct AccountModels {
+    /// The label the screen shows next to the account name.
+    pub plan: Option<String>,
+    pub models: Vec<ModelChoice>,
+}
+
+impl AccountModels {
+    fn note(&self) -> Option<String> {
+        let plan = self.plan.as_deref()?;
+        (!self.models.is_empty()).then(|| format!("Models of the {plan} plan."))
+    }
+}
+
+/// What the Default model row offers for `name`: the plan label (the same one the screen shows
+/// next to the account name) and the models of that plan. A registered account uses its service
+/// as the program. Lists a CLI or catalog prints for free are read here and cached by their
+/// adapters; unit tests never run a CLI.
+fn plan_models(name: &str, registered: &[accounts::Account]) -> AccountModels {
+    let account = registered.iter().find(|account| account.name == name);
+    let program = account.map_or_else(|| models::program_of(name), |a| a.service.as_str());
+    let plan = plan_label::plan_label(name, Some(program));
+    let Some(label) = plan.as_deref() else {
+        return AccountModels {
+            plan,
+            models: Vec::new(),
+        };
+    };
+    let home = Config::default().home;
+    let listed = if cfg!(test) {
+        None
+    } else {
+        match program {
+            "cursor" => cursor::models(&home),
+            "devin" => devin::models(&home),
+            "opencode" => opencode::models(&home),
+            "codex" => account
+                .map(|account| account.dir.clone())
+                .or_else(|| roomia_core::quota::primary_dir("codex"))
+                .and_then(|dir| codex::model_catalog(&dir))
+                .map(|models| models.into_iter().map(|model| model.slug).collect()),
+            _ => None,
+        }
+    };
+    AccountModels {
+        models: models::models_for_listed(program, label, &listed.unwrap_or_default()),
+        plan,
+    }
 }
 
 fn read_routing_with(
     room: Option<&Path>,
     settings_path: Option<&Path>,
     registered_accounts: &[String],
+    models_for: &dyn Fn(&str) -> AccountModels,
 ) -> anyhow::Result<MiscEditable> {
     let settings_file = settings_path
         .map(settings::SettingsFile::load)
@@ -1253,13 +1315,15 @@ fn read_routing_with(
                         "effort" => entry.and_then(|d| d.effort.clone()).unwrap_or_default(),
                         _ => String::new(),
                     };
+                    let account = (sub == "model").then(|| models_for(&name));
                     MiscRow {
                         field,
                         key,
                         value,
                         marker: None,
-                        note: None,
+                        note: account.as_ref().and_then(|account| account.note()),
                         editable: settings_file.is_some(),
+                        models: account.map(|account| account.models).unwrap_or_default(),
                     }
                 })
                 .collect();
@@ -1313,6 +1377,7 @@ fn read_routing_with(
                                 note: None,
                                 editable: adapter.is_some()
                                     && !matches!(field.key, "adapter" | "config_dir"),
+                                models: Vec::new(),
                             }
                         })
                         .filter(|row| adapter.is_some() || row.marker.is_some()),
@@ -1575,11 +1640,11 @@ mod tests {
             key: "routing.codex.weight".into(),
             value: Some(toml::Value::Integer(13)),
         };
-        let page = read_routing_with(Some(dir.path()), None, &[])?;
+        let page = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
         action.run(&page, false)?;
         let error = action.run(&page, false).unwrap_err();
         assert!(custom::changed_on_disk(&error), "{error:#}");
-        let fresh = read_routing_with(Some(dir.path()), None, &[])?;
+        let fresh = read_routing_with(Some(dir.path()), None, &[], &no_models)?;
         let row = fresh
             .groups
             .iter()
@@ -1591,12 +1656,132 @@ mod tests {
         Ok(())
     }
 
+    fn no_models(_: &str) -> AccountModels {
+        AccountModels {
+            plan: None,
+            models: Vec::new(),
+        }
+    }
+
+    /// What the app builds, with the plan table instead of the account registry and no CLI.
+    fn table_models(name: &str) -> AccountModels {
+        let plan = roomia_core::plans::plan_label(name, None);
+        let models = plan
+            .as_deref()
+            .map(|plan| models::models_for(name, plan))
+            .unwrap_or_default();
+        AccountModels { plan, models }
+    }
+
+    fn model_row<'a>(page: &'a MiscEditable, account: &str) -> &'a MiscRow {
+        let key = format!("call_defaults.{account}.model");
+        page.groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.key == key)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_model_row_has_a_dropdown_when_the_plan_lists_models_and_a_text_field_otherwise()
+    -> anyhow::Result<()> {
+        use crate::state::model_menu::{ModelEntry, ModelMenu};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let registered = vec!["mystery".to_owned()];
+        let page = read_routing_with(None, Some(&path), &registered, &table_models)?;
+
+        // agy is on the AI Pro plan: its list has the Carbon tier.
+        let agy = model_row(&page, "agy");
+        assert_eq!(agy.note.as_deref(), Some("Models of the AI Pro plan."));
+        let menu = ModelMenu::new(&agy.models, &agy.value).expect("a dropdown");
+        assert!(menu.entries().iter().any(|entry| matches!(
+            entry,
+            ModelEntry::Model(model) if model.id == "gemini-4-carbon-high"
+        )));
+        // A free account lists no paid-only model.
+        let opencode = model_row(&page, "opencode");
+        assert!(!opencode.models.is_empty());
+        assert!(opencode.models.iter().all(|model| model.free == Some(true)));
+        // An account the table does not know keeps the text field.
+        let mystery = model_row(&page, "mystery");
+        assert!(mystery.models.is_empty());
+        assert_eq!(ModelMenu::new(&mystery.models, &mystery.value), None);
+        assert_eq!(mystery.note, None);
+        // The effort row is never a model list.
+        let effort = page
+            .groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.key == "call_defaults.agy.effort")
+            .unwrap();
+        assert!(effort.models.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_picked_model_round_trips_through_settings_json_and_a_custom_one_is_kept()
+    -> anyhow::Result<()> {
+        use crate::state::model_menu::{ModelMenu, ModelPick};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("settings.json");
+        let page = read_routing_with(None, Some(&path), &[], &table_models)?;
+        let row = model_row(&page, "agy");
+        let menu = ModelMenu::new(&row.models, &row.value).unwrap();
+        let carbon = (0..menu.entries().len())
+            .find(|index| menu.pick(*index) == Some(ModelPick::Save("gemini-4-carbon-high".into())))
+            .unwrap();
+        let Some(ModelPick::Save(text)) = menu.pick(carbon) else {
+            panic!("a model saves its id");
+        };
+        MiscAction::from_text(MiscTab::Routing, &row.key, row.field, &text)?.run(&page, false)?;
+        let saved = settings::SettingsFile::load(&path)?;
+        assert_eq!(
+            saved.settings().call_defaults["agy"].model.as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+
+        // The page reads it back as the selected entry.
+        let page = read_routing_with(None, Some(&path), &[], &table_models)?;
+        let row = model_row(&page, "agy");
+        assert_eq!(row.value, "gemini-4-carbon-high");
+        let menu = ModelMenu::new(&row.models, &row.value).unwrap();
+        assert_eq!(menu.shown().0, "Gemini 4 Carbon (high)");
+
+        // Text typed under "Other..." goes through the same validation and path.
+        MiscAction::from_text(MiscTab::Routing, &row.key, row.field, "  my-model  ")?
+            .run(&page, false)?;
+        let page = read_routing_with(None, Some(&path), &[], &table_models)?;
+        let row = model_row(&page, "agy");
+        assert_eq!(row.value, "my-model");
+        let menu = ModelMenu::new(&row.models, &row.value).unwrap();
+        assert_eq!(menu.shown(), ("my-model (custom)".to_owned(), false));
+
+        // "No default" removes the key.
+        let Some(ModelPick::Save(none)) = menu.pick(0) else {
+            panic!("no default saves empty text");
+        };
+        MiscAction::from_text(MiscTab::Routing, &row.key, row.field, &none)?.run(&page, false)?;
+        let saved = settings::SettingsFile::load(&path)?;
+        // The account's entry may go with it when nothing else is set.
+        assert!(
+            saved
+                .settings()
+                .call_defaults
+                .get("agy")
+                .is_none_or(|entry| entry.model.is_none())
+        );
+        Ok(())
+    }
+
     #[test]
     fn routing_editor_shows_one_chip_per_account_and_writes_call_defaults() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let settings_path = dir.path().join("settings.json");
         let registered = vec!["claude2".to_owned(), "claude3".to_owned()];
-        let page = read_routing_with(None, Some(&settings_path), &registered)?;
+        let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
         let chips: Vec<&str> = page.groups.iter().map(|group| group.name.as_str()).collect();
         for account in ["claude", "claude2", "claude3", "codex", "agy"] {
             assert!(chips.contains(&account), "missing chip for {account}: {chips:?}");
@@ -1631,7 +1816,7 @@ mod tests {
         let stale = set_model.run(&page, false).unwrap_err();
         assert!(custom::changed_on_disk(&stale), "{stale:#}");
 
-        let page = read_routing_with(None, Some(&settings_path), &registered)?;
+        let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
         let set_effort = MiscAction::from_text(
             MiscTab::Routing,
             &effort_row.key,
@@ -1650,7 +1835,7 @@ mod tests {
         );
 
         // Clearing a field with empty text unsets it.
-        let page = read_routing_with(None, Some(&settings_path), &registered)?;
+        let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
         let clear_model = MiscAction::from_text(
             MiscTab::Routing,
             "call_defaults.claude2.model",

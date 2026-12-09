@@ -5,11 +5,12 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -17,12 +18,16 @@ use crate::{
         self, Adapter, CallMetrics, Config, MeasuredUsage, ProcessLimits, Turn, Usage, command,
         json_lines, spawn_checked, tokens, turn,
     },
-    quota::{Quota, opencode_limited, read_opencode, record_opencode_limit},
+    quota::{Quota, cache_dir, opencode_limited, read_opencode, record_opencode_limit},
     room::Room,
 };
 
 const ERROR_PREFIX: &str = "OpenCode reported an error";
 pub const DEFAULT_FREE_MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+const MODELS_FILE: &str = "opencode-models.json";
+/// How long a model list stays fresh before `opencode models` runs again.
+const MODELS_TTL: TimeDelta = TimeDelta::hours(24);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub struct OpenCode(pub Config);
@@ -333,6 +338,79 @@ pub fn quota() -> Quota {
     read_opencode(&Config::default(), Utc::now())
 }
 
+#[derive(Default, Deserialize, Serialize)]
+struct Models {
+    read_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    models: Vec<String>,
+}
+
+/// The `provider/model` ids `opencode models` prints (it reads its own catalog and makes no model
+/// call), cached in `$XDG_CACHE_HOME/roomia` for a day. `None` when the CLI never gave a list
+/// (not installed, failed).
+pub fn models(home: &Path) -> Option<Vec<String>> {
+    models_with(&cache_dir(home).join(MODELS_FILE), Utc::now(), || {
+        let mut cmd = Command::new("opencode");
+        cmd.arg("models").env("NO_COLOR", "1");
+        let output = adapter::capture(cmd, PROBE_TIMEOUT).ok()?;
+        output
+            .status
+            .success()
+            .then(|| parse_models(&String::from_utf8_lossy(&output.stdout)))
+            .filter(|models| !models.is_empty())
+    })
+}
+
+fn models_with(
+    path: &Path,
+    now: DateTime<Utc>,
+    fetch: impl FnOnce() -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
+    let cached: Models = fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let fresh = cached
+        .read_at
+        .is_some_and(|at| at <= now && now - at < MODELS_TTL);
+    if fresh && !cached.models.is_empty() {
+        return Some(cached.models);
+    }
+    match fetch() {
+        Some(models) => {
+            let entry = Models {
+                read_at: Some(now),
+                models,
+            };
+            if let Some(parent) = path.parent()
+                && fs::create_dir_all(parent).is_ok()
+                && let Ok(text) = serde_json::to_vec(&entry)
+            {
+                let _ = fs::write(path, text);
+            }
+            Some(entry.models)
+        }
+        // A stale list beats none.
+        None => (!cached.models.is_empty()).then_some(cached.models),
+    }
+}
+
+/// One `provider/model` per line; blank lines, log lines and anything with a space are skipped.
+fn parse_models(text: &str) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let id = line.trim();
+        let valid = id.contains('/')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':'));
+        if valid && !models.iter().any(|known| known == id) {
+            models.push(id.to_owned());
+        }
+    }
+    models
+}
+
 /// Session support of `roomia lead opencode` (`leaders::support`). Checked against OpenCode
 /// 2.2.6's `--help`: `--session ID` continues a session ("or creates it if it does not exist"),
 /// `--continue` takes the last one; no fork option, and its CLI docs list none. The accepted id
@@ -494,6 +572,36 @@ impl Steps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_list_is_parsed_and_cached_for_a_day() -> Result<()> {
+        let text = "opencode/big-pickle\nINFO starting\n\nopencode/deepseek-v4.1-flash-free\nopencode/big-pickle\n";
+        let ids = parse_models(text);
+        assert_eq!(
+            ids,
+            ["opencode/big-pickle", "opencode/deepseek-v4.1-flash-free"]
+        );
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cache").join(MODELS_FILE);
+        let now = Utc::now();
+        assert_eq!(
+            models_with(&path, now, || Some(ids.clone())),
+            Some(ids.clone())
+        );
+        // Fresh: the CLI is not asked again.
+        assert_eq!(
+            models_with(&path, now, || panic!("fetched")),
+            Some(ids.clone())
+        );
+        // Stale and the CLI fails: the old list stays.
+        let later = now + TimeDelta::hours(25);
+        assert_eq!(models_with(&path, later, || None), Some(ids));
+        assert_eq!(
+            models_with(&dir.path().join("none.json"), now, || None),
+            None
+        );
+        Ok(())
+    }
 
     #[test]
     fn roles_without_a_shell_deny_it_in_both_permission_formats() -> Result<()> {
