@@ -1,6 +1,10 @@
 //! The Memory tab's graph view: the element, its pointer handlers and the sidebar preview.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     AnyElement, ContentMask, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
@@ -17,12 +21,21 @@ use super::{
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::graph_lens::Lens;
-use crate::state::graph_prepare::{CardDots, CardLimits, card_dots, card_radius};
+use crate::state::graph_map::{BiomeMap, CatInput, MapCache, MapInput};
+use crate::state::graph_prepare::{CardLimits, card_radius};
 use crate::state::{
     graph_sim::Vec2,
     memory::{Drag, MemoryView, Viewport},
 };
 use crate::theme::Color;
+
+/// Space kept free around the card's map, in pixels.
+const CARD_MARGIN: f32 = 5.0;
+
+thread_local! {
+    /// The card's biome map; the UI thread is the only one that paints.
+    static CARD_MAPS: RefCell<MapCache> = RefCell::new(MapCache::default());
+}
 
 /// What the sidebar card draws before it falls back to clusters.
 pub(super) const CARD_LIMITS: CardLimits = CardLimits {
@@ -46,7 +59,9 @@ impl RoomiaApp {
                 .into_any_element();
         }
         self.memory.graph.show();
-        self.memory.graph.lens = Lens { d: theme.graph.lens };
+        self.memory.graph.lens = Lens {
+            d: theme.graph.lens,
+        };
         let wants_frame = self.memory.graph.advance(Instant::now());
         let graph_state = &self.memory.graph;
         let selected = self
@@ -182,34 +197,19 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar card's small graph: the same notes, links and folder colours as the Memory
-    /// tab's graph, fitted to its box and not interactive. It only draws: the physics' current
-    /// positions when there are any, else the layout computed once for the card (see
-    /// `PreviewJob`). It never wakes the physics or asks for another frame.
+    /// The sidebar card's small map: each folder's coast as a thin line in its colour and the
+    /// notes as dots inside it, placed by the biome map (`graph_map`). Nothing moves: there is
+    /// no physics, no clock and no animation frame. The map is cached by its key, so a repaint
+    /// of the same vault only places the dots again.
     pub(super) fn vault_preview_graph(&self) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let graph = &self.memory.graph;
-        let positions = graph.positions();
-        let live = graph.len() > 0 && positions.len() == graph.len();
-        let drawn = if live {
-            Some(card_dots(
-                positions,
-                graph.space.bounds,
-                &graph.importance,
-                &graph.edges,
-                CARD_LIMITS,
-                |level| graph.clusters(level),
-            ))
-        } else {
-            graph.preview().map(|layout| layout.dots.clone())
+        let snapshot = match self.memory.snapshot() {
+            Some(Ok(snapshot)) if graph.len() > 0 => Some(snapshot),
+            _ => None,
         };
-        let Some(CardDots {
-            nodes: dots,
-            edges,
-            bounds: (lo, hi),
-        }) = drawn
-        else {
+        let Some(snapshot) = snapshot else {
             let text = match self.memory.snapshot() {
                 Some(Ok(_)) if graph.len() == 0 => "No notes yet",
                 Some(Err(_)) => "Vault not readable",
@@ -225,45 +225,71 @@ impl RoomiaApp {
                 .child(text)
                 .into_any_element();
         };
-        type Dot = (Vec2, f32, Color);
-        let nodes: Vec<Dot> = dots
-            .iter()
-            .map(|&(at, index)| {
+        // The graph's indices are the snapshot's note order; while one lags the other, the
+        // folder and file stem stand in for the path.
+        let paths_match = snapshot.notes.len() == graph.len();
+        let notes: Vec<CardNote> = (0..graph.len())
+            .map(|index| {
                 let info = &graph.info[index];
+                CardNote {
+                    key: if paths_match {
+                        snapshot.notes[index].path.clone()
+                    } else {
+                        format!("{}/{}", info.folder, info.stem)
+                    },
+                    folder: info.folder.to_string(),
+                    score: graph.importance.score_of(index),
+                    rank: graph.importance.rank_of(index),
+                }
+            })
+            .collect();
+        let map = CARD_MAPS.with(|cache| {
+            cache
+                .borrow_mut()
+                .get(&card_map_input(snapshot.map_seed, &notes))
+        });
+        let layout = card_layout(&map, &notes);
+        let coasts: Vec<(Color, Vec<Vec<Vec2>>)> = layout
+            .coasts
+            .into_iter()
+            .map(|(folder, rings)| (c.folder_color(&folder).alpha(0.7), rings))
+            .collect();
+        let dots: Vec<(Vec2, f32, Color)> = layout
+            .dots
+            .iter()
+            .map(|dot| {
+                let info = &graph.info[dot.note];
                 let mut color = c.folder_color(&info.folder);
                 if info.faded {
                     color = color.fade(theme.opacity.missing);
                 }
-                (at, card_radius(graph.importance.score_of(index)), color)
+                (dot.at, card_radius(notes[dot.note].score), color)
             })
             .collect();
+        let extent = layout.bounds;
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
                 let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                let margin = 5.0;
-                let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
-                let scale = ((w - 2.0 * margin) / span[0]).min((h - 2.0 * margin) / span[1]);
-                let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
-                let at = |p: Vec2| {
-                    [
-                        w * 0.5 + (p[0] - mid[0]) * scale,
-                        h * 0.5 + (p[1] - mid[1]) * scale,
-                    ]
-                };
+                let fit = Fit::new(extent, [w, h], CARD_MARGIN);
                 let mut batches: Vec<EdgeBatch> = Vec::new();
-                for &(from, to) in &edges {
-                    push_edge(
-                        &mut batches,
-                        nodes[from].2.alpha(0.4),
-                        EdgeShape {
-                            from: at(nodes[from].0),
-                            to: at(nodes[to].0),
-                            start_width: 0.8,
-                            end_width: 0.8,
-                            bow: 0.0,
-                        },
-                    );
+                for (color, rings) in &coasts {
+                    for ring in rings {
+                        for (i, &from) in ring.iter().enumerate() {
+                            let to = ring[(i + 1) % ring.len()];
+                            push_edge(
+                                &mut batches,
+                                *color,
+                                EdgeShape {
+                                    from: fit.apply(from),
+                                    to: fit.apply(to),
+                                    start_width: 0.8,
+                                    end_width: 0.8,
+                                    bow: 0.0,
+                                },
+                            );
+                        }
+                    }
                 }
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     for batch in &batches {
@@ -271,9 +297,9 @@ impl RoomiaApp {
                             window.paint_path(path, hsla(batch.color));
                         }
                     }
-                    for (p, radius, color) in &nodes {
+                    for (p, radius, color) in &dots {
                         window.paint_quad(
-                            fill(disc(bounds.origin, at(*p), *radius), hsla(*color))
+                            fill(disc(bounds.origin, fit.apply(*p), *radius), hsla(*color))
                                 .corner_radii(px(*radius)),
                         );
                     }
@@ -459,3 +485,257 @@ impl RoomiaApp {
 const CLICK_SLOP: f32 = 4.0;
 /// How long a single click on a node waits for a second one before opening the note.
 const DOUBLE_CLICK: Duration = Duration::from_millis(260);
+
+/// What the card needs to know about a note.
+#[derive(Clone, Debug, PartialEq)]
+struct CardNote {
+    /// Stable per-note text; seeds the dot's spot in its region.
+    key: String,
+    folder: String,
+    score: f32,
+    /// 0 is the most important note of the vault.
+    rank: u32,
+}
+
+/// A note's dot, in map (world) units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CardDot {
+    note: usize,
+    at: Vec2,
+}
+
+/// The card's picture before it is fitted: coasts per folder, the dots and their extent.
+#[derive(Clone, Debug, PartialEq)]
+struct CardLayout {
+    coasts: Vec<(String, Vec<Vec<Vec2>>)>,
+    dots: Vec<CardDot>,
+    bounds: (Vec2, Vec2),
+}
+
+/// The map's input for a vault: one category per folder, weighted by its notes' importance.
+fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
+    let mut cats: BTreeMap<&str, CatInput> = BTreeMap::new();
+    for note in notes {
+        let cat = cats.entry(&note.folder).or_insert_with(|| CatInput {
+            name: note.folder.clone(),
+            weight: 0.0,
+            notes: 0,
+        });
+        cat.weight += note.score.max(0.0);
+        cat.notes += 1;
+    }
+    MapInput {
+        seed,
+        cats: cats.into_values().collect(),
+    }
+}
+
+/// FNV-1a over a note's key.
+fn key_hash(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Coasts and dots for the notes on the map. Pure: the same map and notes give the same
+/// picture. A note whose folder has no land is left out. Within a folder the most important
+/// notes land near the region's core, the least near its coast.
+fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
+    let mut by_region: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+    for (index, note) in notes.iter().enumerate() {
+        if let Some(region) = map.region(&note.folder) {
+            by_region.entry(region).or_default().push(index);
+        }
+    }
+    let mut dots = Vec::with_capacity(notes.len());
+    for (region, members) in &mut by_region {
+        members.sort_by_key(|&i| (notes[i].rank, i));
+        let last = members.len().saturating_sub(1).max(1) as f32;
+        for (place, &note) in members.iter().enumerate() {
+            let at = map.spawn(*region, key_hash(&notes[note].key), place as f32 / last);
+            dots.push(CardDot { note, at });
+        }
+    }
+    dots.sort_by_key(|dot| dot.note);
+    let mut coasts = Vec::new();
+    let mut lo = [f32::MAX; 2];
+    let mut hi = [f32::MIN; 2];
+    let mut grow = |p: Vec2| {
+        for axis in 0..2 {
+            lo[axis] = lo[axis].min(p[axis]);
+            hi[axis] = hi[axis].max(p[axis]);
+        }
+    };
+    for region in by_region
+        .keys()
+        .filter_map(|&id| map.regions.get(id as usize))
+    {
+        region.contours.iter().flatten().for_each(|&p| grow(p));
+        coasts.push((region.name.clone(), region.contours.clone()));
+    }
+    dots.iter().for_each(|dot| grow(dot.at));
+    let bounds = if coasts.is_empty() && dots.is_empty() {
+        ([0.0; 2], [0.0; 2])
+    } else {
+        (lo, hi)
+    };
+    CardLayout {
+        coasts,
+        dots,
+        bounds,
+    }
+}
+
+/// Uniform scale and offset that centre a box of map units in a card, keeping a margin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    scale: f32,
+    /// Card position of the map's origin.
+    offset: Vec2,
+}
+
+impl Fit {
+    fn new(bounds: (Vec2, Vec2), card: Vec2, margin: f32) -> Self {
+        let (lo, hi) = bounds;
+        let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
+        let room = [
+            (card[0] - 2.0 * margin).max(1.0),
+            (card[1] - 2.0 * margin).max(1.0),
+        ];
+        let scale = (room[0] / span[0]).min(room[1] / span[1]);
+        let mid = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
+        Self {
+            scale,
+            offset: [
+                card[0] * 0.5 - mid[0] * scale,
+                card[1] * 0.5 - mid[1] * scale,
+            ],
+        }
+    }
+
+    fn apply(&self, p: Vec2) -> Vec2 {
+        [
+            p[0] * self.scale + self.offset[0],
+            p[1] * self.scale + self.offset[1],
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::graph_map::build;
+
+    fn note(key: &str, folder: &str, score: f32, rank: u32) -> CardNote {
+        CardNote {
+            key: key.into(),
+            folder: folder.into(),
+            score,
+            rank,
+        }
+    }
+
+    fn vault() -> Vec<CardNote> {
+        let mut notes = Vec::new();
+        for (f, folder) in ["decisions", "knowledge", "files", "weird"]
+            .iter()
+            .enumerate()
+        {
+            for n in 0..12 {
+                let rank = (f * 12 + n) as u32;
+                let key = format!("{folder}/n{n}.md");
+                notes.push(note(&key, folder, 1.0 + n as f32, rank));
+            }
+        }
+        notes
+    }
+
+    fn map_of(notes: &[CardNote]) -> BiomeMap {
+        build(&card_map_input(7, notes))
+    }
+
+    #[test]
+    fn card_builds_from_a_map_and_notes() {
+        let notes = vault();
+        let map = map_of(&notes);
+        let layout = card_layout(&map, &notes);
+        assert_eq!(layout.dots.len(), notes.len());
+        assert_eq!(layout.coasts.len(), 4);
+        for dot in &layout.dots {
+            let region = map.region(&notes[dot.note].folder).unwrap();
+            assert!(map.inside(region, dot.at), "dot outside its region");
+        }
+        let (lo, hi) = layout.bounds;
+        assert!(
+            layout
+                .dots
+                .iter()
+                .all(|d| (0..2).all(|a| d.at[a] >= lo[a] && d.at[a] <= hi[a]))
+        );
+    }
+
+    #[test]
+    fn same_input_same_positions() {
+        let notes = vault();
+        let a = card_layout(&map_of(&notes), &notes);
+        let b = card_layout(&map_of(&notes), &notes);
+        assert_eq!(a, b);
+        assert_eq!(key_hash("a/b.md"), key_hash("a/b.md"));
+        assert_ne!(key_hash("a/b.md"), key_hash("a/c.md"));
+    }
+
+    #[test]
+    fn important_notes_sit_closer_to_the_core_than_the_least() {
+        let notes: Vec<CardNote> = (0..40)
+            .map(|n| note(&format!("files/{n}.md"), "files", 1.0, n))
+            .collect();
+        let map = map_of(&notes);
+        let layout = card_layout(&map, &notes);
+        let core = map.regions[map.region("files").unwrap() as usize].core;
+        let dist = |d: &CardDot| ((d.at[0] - core[0]).powi(2) + (d.at[1] - core[1]).powi(2)).sqrt();
+        let near: f32 = layout.dots[..5].iter().map(dist).sum();
+        let far: f32 = layout.dots[35..].iter().map(dist).sum();
+        assert!(near < far);
+    }
+
+    #[test]
+    fn empty_vault_and_single_region_do_not_break() {
+        let map = map_of(&[]);
+        let layout = card_layout(&map, &[]);
+        assert!(layout.dots.is_empty() && layout.coasts.is_empty());
+        let fit = Fit::new(layout.bounds, [200.0, 100.0], 5.0);
+        assert!(fit.scale.is_finite() && fit.apply([0.0, 0.0]).iter().all(|v| v.is_finite()));
+
+        let one = vec![note("files/a.md", "files", 1.0, 0)];
+        let layout = card_layout(&map_of(&one), &one);
+        assert_eq!((layout.dots.len(), layout.coasts.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_note_in_a_folder_without_land_is_left_out() {
+        let notes = vault();
+        let map = map_of(&notes[..12]);
+        assert_eq!(card_layout(&map, &notes).dots.len(), 12);
+    }
+
+    #[test]
+    fn fit_keeps_the_drawing_inside_the_card_with_margin() {
+        let notes = vault();
+        let layout = card_layout(&map_of(&notes), &notes);
+        for card in [[200.0, 161.0], [320.0, 90.0], [60.0, 400.0]] {
+            let fit = Fit::new(layout.bounds, card, 5.0);
+            let (lo, hi) = layout.bounds;
+            for p in [lo, hi, [lo[0], hi[1]], [hi[0], lo[1]]] {
+                let q = fit.apply(p);
+                assert!(q[0] >= 5.0 - 1e-3 && q[0] <= card[0] - 5.0 + 1e-3);
+                assert!(q[1] >= 5.0 - 1e-3 && q[1] <= card[1] - 5.0 + 1e-3);
+            }
+            let mid = fit.apply([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
+            assert!((mid[0] - card[0] * 0.5).abs() < 1e-3);
+            assert!((mid[1] - card[1] * 0.5).abs() < 1e-3);
+        }
+        // A degenerate box still fits.
+        let fit = Fit::new(([3.0, 3.0], [3.0, 3.0]), [10.0, 10.0], 5.0);
+        assert!(fit.apply([3.0, 3.0]).iter().all(|v| v.is_finite()));
+    }
+}
