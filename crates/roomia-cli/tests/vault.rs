@@ -1,15 +1,20 @@
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output},
 };
 
 use anyhow::{Context, Result, ensure};
-use roomia_core::{TestStateHome, jobs::Jobs, room::Room, vault::note::Note};
+use roomia_core::{
+    TestStateHome,
+    jobs::Jobs,
+    room::Room,
+    vault::{garden, note::Note},
+};
 use serde_json::Value;
 
-/// A git project with `src/lib.rs` and a room at `.roomia`, under /var/tmp.
+/// A fixture project with `src/lib.rs` and a room at `.roomia`.
 struct Project {
     dir: tempfile::TempDir,
     head: String,
@@ -17,9 +22,18 @@ struct Project {
 
 impl Project {
     fn new() -> Result<Self> {
+        let project = Self::without_git(Path::new("/var/tmp"))?;
+        project.git(&["init", "--quiet", "--initial-branch=main"])?;
+        project.git(&["add", "--all"])?;
+        project.git(&["commit", "--quiet", "-m", "Start"])?;
+        let head = project.git(&["rev-parse", "HEAD"])?;
+        Ok(Self { head, ..project })
+    }
+
+    fn without_git(base: &Path) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("roomia-vault-cli-")
-            .tempdir_in("/var/tmp")?;
+            .tempdir_in(base)?;
         let project = Self {
             dir,
             head: String::new(),
@@ -34,11 +48,7 @@ impl Project {
             path.join(".roomia/room.toml"),
             format!("workspace = {:?}\n", path.display().to_string()),
         )?;
-        project.git(&["init", "--quiet", "--initial-branch=main"])?;
-        project.git(&["add", "--all"])?;
-        project.git(&["commit", "--quiet", "-m", "Start"])?;
-        let head = project.git(&["rev-parse", "HEAD"])?;
-        Ok(Self { head, ..project })
+        Ok(project)
     }
 
     fn path(&self) -> PathBuf {
@@ -746,6 +756,86 @@ fn vault_link_dry_runs_then_applies_with_a_link_commit() -> Result<()> {
 
     let again = project.stdout(".", &["vault", "link"])?;
     assert!(again.contains("Nothing to link"), "{again}");
+    Ok(())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn vault_garden_dispatches_in_background_and_waits_by_id() -> Result<()> {
+    // Keep the fake executable outside the temp directories masked by the sandbox.
+    let project = Project::without_git(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    // Scaffold files this size as stubs so the garden picks one up.
+    fs::write(
+        project.path().join("src/lib.rs"),
+        "// Fixture source.\n".repeat(roomia_core::scaffold::BRIEF_MAX_LINES),
+    )?;
+    project.git(&["init", "--quiet"])?;
+    project.git(&["add", "src/lib.rs"])?;
+    let room = project.path().join(".roomia");
+    Room::init(&room)?;
+    project.stdout(".", &["trust"])?;
+    project.stdout(".", &["vault", "init"])?;
+    project.stdout(".", &["vault", "inventory"])?;
+    project.stdout(".", &["vault", "scaffold", "--apply"])?;
+    fs::write(
+        room.join("room.toml"),
+        format!(
+            "workspace = {:?}\n[calls]\nhard_timeout = '10s'\n",
+            project.path().display().to_string()
+        ),
+    )?;
+    fs::write(
+        room.join("routing.toml"),
+        "[gardener]\nadapter = 'codex'\nconfig_dir = '~/gardener'\nrole = 'viewer'\n\
+         routes = ['vault']\n",
+    )?;
+    let home = project.dir.path().join("home");
+    fs::create_dir_all(home.join("gardener"))?;
+    let fake = home.join("codex");
+    fs::write(
+        &fake,
+        r#"#!/bin/sh
+set -eu
+job="$ROOMIA_JOB_ROOM/jobs/$ROOMIA_JOB"
+/usr/bin/grep -q '"background": true' "$job.json"
+/usr/bin/grep -q '"chair": [1-9]' "$job.json"
+# Send a reply only once the caller has started waiting for this job ID.
+for i in $(/usr/bin/seq 1 100); do
+    if [ -f "$job.wait" ]; then
+        printf '%s\n' '{"type":"thread.started","thread_id":"fixture-garden"}'
+        printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"Fixture garden reply"}}'
+        printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":40,"output_tokens":2}}'
+        exit 0
+    fi
+    /usr/bin/sleep 0.05
+done
+exit 1
+"#,
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+
+    // Do not let the fixture fall back to an installed agent.
+    std::os::unix::fs::symlink("/usr/bin/git", home.join("git"))?;
+    let output = project.roomia_env(
+        ".",
+        &[("PATH", home.to_str().context("fixture path is not UTF-8")?)],
+        &["vault", "garden", "--apply", "--only", "src/lib.rs"],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let runs = garden::runs(&room);
+    assert_eq!(runs.len(), 1, "{stdout}");
+    let run = &runs[0];
+    assert!(run.error.is_none(), "{run:?}");
+    assert_eq!(run.account, "gardener");
+    assert_eq!(run.tokens, 42);
+    let id = run.job.as_deref().context("missing garden job ID")?;
+    let reply = fs::read_to_string(room.join("jobs").join(format!("{id}.md")))?;
+    assert_eq!(reply.trim(), "Fixture garden reply");
     Ok(())
 }
 

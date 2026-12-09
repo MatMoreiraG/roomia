@@ -67,6 +67,9 @@ pub(crate) use super::route::{PRIORITY_MARKED, PRIORITY_STALE, PRIORITY_STUB};
 /// The `routes` kind garden jobs ask for: only agents listing `routes = ["vault"]` in
 /// routing.toml are picked, so the room chooses its gardeners.
 pub const ROUTE_KIND: &str = "vault";
+/// Standalone reasons persisted on garden jobs, including explicit retries and reviews.
+pub const BATCH_REASON_PREFIX: &str = "standalone: vault garden batch ";
+pub const REVIEW_REASON_PREFIX: &str = "standalone: vault garden review of ";
 /// One line per garden run, in the room folder.
 pub const LOG_FILE: &str = "vault-garden.jsonl";
 /// The most source lines one batch carries.

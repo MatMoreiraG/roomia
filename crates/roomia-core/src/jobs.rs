@@ -282,6 +282,13 @@ impl Job {
         Some((&self.id, self.outside_plan_reason.as_deref()?))
     }
 
+    fn is_garden_job(&self) -> bool {
+        use crate::vault::garden::{BATCH_REASON_PREFIX, REVIEW_REASON_PREFIX};
+        self.outside_plan_reason.as_deref().is_some_and(|reason| {
+            reason.starts_with(BATCH_REASON_PREFIX) || reason.starts_with(REVIEW_REASON_PREFIX)
+        })
+    }
+
     fn merge_landed(&self) -> bool {
         self.merge.as_ref().is_some_and(|merge| {
             serde_json::from_value::<MergeState>(merge["state"].clone())
@@ -1082,14 +1089,17 @@ impl Jobs {
         Ok(job.map(|job| self.lesson_context(&job, job.finished)))
     }
 
-    fn comparison(&self, job: &Job) -> Option<Comparison> {
+    fn comparison(&self, job: &Job, include: impl Fn(&str) -> bool) -> Option<Comparison> {
         let room = Room::open(self.0.parent()?).ok()?;
-        cost_summary::compare(&room.cost_history().ok()?, &job.id)
+        cost_summary::compare_with_history(&room.cost_history().ok()?, &job.id, include)
             .filter(|comparison| comparison.agent == job.agent)
     }
 
     fn lesson_context(&self, job: &Job, finished: Option<DateTime<Utc>>) -> JobContext {
-        let comparison = self.comparison(job);
+        let garden = job.is_garden_job();
+        let comparison = self.comparison(job, |id| {
+            !garden && !self.read(id).is_ok_and(|job| job.is_garden_job())
+        });
         let usage = comparison
             .as_ref()
             .map(Comparison::usage)
@@ -1110,6 +1120,7 @@ impl Jobs {
     pub fn note_attempt_stop(&self, id: &str, error: &anyhow::Error) {
         if let Some(stop) = stop_lesson(error)
             && let Ok(job) = self.read(id)
+            && !job.is_garden_job()
         {
             let now = Utc::now();
             let context = self.lesson_context(&job, Some(now));
@@ -1118,6 +1129,9 @@ impl Jobs {
     }
 
     fn note_completion_facts(&self, job: &Job, stop: Option<&'static str>) {
+        if job.is_garden_job() {
+            return;
+        }
         let Some(finished) = job.finished else { return };
         let context = self.lesson_context(job, Some(finished));
         let mut facts: Vec<_> = stop.into_iter().collect();
@@ -3389,7 +3403,7 @@ impl Jobs {
         }
         // The cost log is optional, including for failures that never started an adapter.
         if !job.handoff
-            && let Some(comparison) = self.comparison(job)
+            && let Some(comparison) = self.comparison(job, |_| true)
         {
             let line = comparison.summary();
             match &mut result {
@@ -4995,6 +5009,75 @@ mod tests {
         let mut job = Job::running(id.into(), "codex", &Config::default(), "", process::id());
         job.chair = Some(chair);
         jobs.save(&job)
+    }
+
+    #[test]
+    fn automatic_lessons_ignore_garden_jobs() -> Result<()> {
+        use crate::vault::garden::{BATCH_REASON_PREFIX, REVIEW_REASON_PREFIX};
+
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let now = Utc::now();
+        let timeout = crate::adapter::CallTimeout::Hard(Duration::from_secs(10)).into();
+        for (index, (id, reason, size)) in [
+            ("baseline", None, 10),
+            ("garden", Some(BATCH_REASON_PREFIX), 1_000),
+            ("review", Some(REVIEW_REASON_PREFIX), 1_000),
+            ("ordinary", None, 10),
+            ("outlier", None, 100),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            seated(&jobs, id, 1)?;
+            let mut job = jobs.read(id)?;
+            job.outside_plan_reason = reason.map(|prefix| format!("{prefix}fixture"));
+            jobs.save(&job)?;
+            room.log_cost(crate::room::CostEntry {
+                time: now + chrono::TimeDelta::seconds(index as i64),
+                agent: "codex".into(),
+                account: None,
+                role: None,
+                model: None,
+                effort: None,
+                note: None,
+                input_tokens: size,
+                cached_tokens: 0,
+                output_tokens: size,
+                seconds: size as f64,
+                session: id.into(),
+                job: Some(id.into()),
+                metrics: Default::default(),
+                session_totals: None,
+            })?;
+
+            if reason.is_some() {
+                jobs.note_attempt_stop(id, &timeout);
+                jobs.finish(id, Err(&timeout))?;
+            } else {
+                jobs.finish(id, Ok(json!({"text": "done"})))?;
+            }
+        }
+
+        let median = jobs
+            .lesson_job("codex", Some("ordinary"))?
+            .unwrap()
+            .median
+            .unwrap();
+        assert_eq!(median.earlier_jobs, 1);
+        assert_eq!(median.input_ratio, Some(1.0));
+        assert_eq!(median.output_ratio, Some(1.0));
+        assert_eq!(median.time_ratio, Some(1.0));
+
+        let review = lessons::review(room.path(), "codex", "")?;
+        assert_eq!(review.groups.len(), 3);
+        for group in review.groups {
+            assert_eq!(group.occurrences, 1);
+            assert_eq!(group.entries[0].job.as_ref().unwrap().job, "outlier");
+        }
+        Ok(())
     }
 
     #[test]
