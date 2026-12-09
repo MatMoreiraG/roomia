@@ -542,6 +542,13 @@ mod tests {
         unsafe { libc::raise(libc::SIGTERM) };
         assert!(STOPPED.load(Ordering::Relaxed));
 
+        // The test runner may start with SIGHUP ignored. install_forwarding deliberately
+        // preserves inherited ignored signals, so establish the CLI's normal default first.
+        // SAFETY: setting this process's SIGHUP disposition to its default is valid.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) },
+            libc::SIG_ERR
+        );
         process::install_forwarding().unwrap();
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         process::forward_stop_to(child.id()).unwrap();
