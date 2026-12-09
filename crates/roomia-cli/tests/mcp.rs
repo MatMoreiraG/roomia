@@ -893,7 +893,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     let reset = now + Duration::hours(3);
     fs::write(
         sessions.join("rollout-fixture.jsonl"),
-        json!({"timestamp": now, "rate_limits": {"primary": {"used_percent": 95, "resets_at": reset}}}).to_string(),
+        json!({"timestamp": now, "rate_limits": {"primary": {"used_percent": 100, "resets_at": reset}}}).to_string(),
     )?;
 
     let response = transcript(
@@ -906,7 +906,7 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     assert!(content(&response[0]).contains(&reset.to_rfc3339()));
     let quota = data(&response[1]);
     let window = &quota["quotas"][0]["windows"][0];
-    assert_eq!(window["used"], json!({"kind":"exact","used_percent":95.0}));
+    assert_eq!(window["used"], json!({"kind":"exact","used_percent":100.0}));
     assert_eq!(window["resets_at"], json!(reset));
     assert!(window["age_seconds"].as_u64().is_some());
     assert_eq!(fs::read_to_string(invocation)?, args);
@@ -2101,7 +2101,7 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "if asked whether it is current, report and offer",
-            "read the handoff, then the old leader's memory",
+            "read the handoff, verify its state",
             "gemini_handoff",
             "verbatim",
             "report unread finishes together.",
