@@ -1130,15 +1130,13 @@ impl SettingsWindow {
             .overflow_y_scroll()
             .px(px(FILE_PAGE_INSET))
             .pb(px(s.pad));
-        let mut index = 0;
         let mut advanced = false;
-        for row in PERFORMANCE {
+        for (index, row) in PERFORMANCE.iter().enumerate() {
             if row.key.starts_with("custom.") && !advanced {
                 advanced = true;
                 list = list.child(self.settings_section_header("Advanced"));
             }
             list = list.child(self.setting_row(Page::Performance, index, *row, cx));
-            index += 1;
         }
         div()
             .flex_1()

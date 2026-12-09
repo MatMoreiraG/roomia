@@ -2252,8 +2252,10 @@ mod tests {
         let config = hardware::load(&path);
         assert!(!config.warnings.is_empty(), "{:?}", config.warnings);
         // A syntax error falls back to the defaults; nothing fails.
-        let mut expected = hardware::HardwareConfig::default();
-        expected.warnings = config.warnings.clone();
+        let expected = hardware::HardwareConfig {
+            warnings: config.warnings.clone(),
+            ..hardware::HardwareConfig::default()
+        };
         assert_eq!(config, expected);
         assert_eq!(performance_value(&config, "level"), "auto");
         // A bad value warns on its key and keeps the default.

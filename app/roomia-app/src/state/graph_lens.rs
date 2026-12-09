@@ -21,6 +21,7 @@ impl Default for Lens {
 }
 
 impl Lens {
+    #[cfg(test)]
     pub const OFF: Lens = Lens { d: 0.0 };
 
     fn centre(viewport: Vec2) -> (Vec2, f32) {

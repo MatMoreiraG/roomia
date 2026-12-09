@@ -719,7 +719,7 @@ mod tests {
             r#"{"codex/operator": {"median": [1.5], "explicit": [2.0]}, "claude/-": {}}"#,
         )
         .unwrap();
-        let mut table = Estimates::load(room.path());
+        let table = Estimates::load(room.path());
         let series = table.series("codex", Some("operator")).unwrap();
         assert_eq!((series.median.len(), series.explicit.len()), (1, 1));
         assert!(series.scaled.is_empty());

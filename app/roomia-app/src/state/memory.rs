@@ -1480,6 +1480,7 @@ impl GraphState {
         true
     }
 
+    #[cfg(test)]
     pub fn preview(&self) -> Option<&PreviewLayout> {
         self.preview.as_ref()
     }
@@ -3266,7 +3267,7 @@ pub(crate) mod tests {
                 base.edges.iter().map(|&(a, b)| (a + 1, b + 1)).collect();
             assert_eq!(graph.edges, shifted, "{path} {front}");
             assert_eq!(graph.input.edges, shifted);
-            assert_eq!(graph.input.center[0], true);
+            assert!(graph.input.center[0]);
             // Importance of everything else is as without the page, which ranks last.
             assert_eq!(&graph.importance.score[1..], &base.importance.score[..]);
             assert_eq!(graph.importance.rank_of(0), 200);
@@ -3287,8 +3288,10 @@ pub(crate) mod tests {
     #[test]
     fn an_entry_page_is_still_a_clickable_node() {
         let notes = entry_vault(Some(("index.md", "")));
-        let mut graph = GraphState::default();
-        graph.lens = Lens::OFF;
+        let mut graph = GraphState {
+            lens: Lens::OFF,
+            ..GraphState::default()
+        };
         graph.set_notes(&notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
@@ -3310,8 +3313,10 @@ pub(crate) mod tests {
     #[test]
     fn the_graph_physics_starts_when_shown_and_publishes_positions() {
         let notes = synthetic_notes(40, 2);
-        let mut graph = GraphState::default();
-        graph.lens = Lens::OFF;
+        let mut graph = GraphState {
+            lens: Lens::OFF,
+            ..GraphState::default()
+        };
         graph.set_notes(&notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],

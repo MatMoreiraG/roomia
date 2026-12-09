@@ -415,6 +415,116 @@ fn has_bare_link(value: &str) -> bool {
     false
 }
 
+/// The note `target` points at: a vault-relative path without `.md` first, then a file stem or
+/// `aliases:` entry; the shallowest match, then the alphabetically first, wins.
+fn resolve(
+    target: &str,
+    paths: &HashMap<String, String>,
+    names: &HashMap<String, BTreeSet<String>>,
+) -> Option<String> {
+    let key = target.trim().to_lowercase();
+    let key = key.strip_suffix(".md").unwrap_or(&key);
+    if let Some(rel) = paths.get(key) {
+        return Some(rel.clone());
+    }
+    names.get(key).and_then(|candidates| {
+        candidates
+            .iter()
+            .min_by_key(|rel| (rel.matches('/').count(), rel.as_str()))
+            .cloned()
+    })
+}
+
+/// The `[[wikilink]]` targets in `body`, in order and without repeats, skipping fenced code
+/// blocks and inline code spans.
+fn link_targets(body: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut fenced = false;
+    let mut code = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        scan_line(line, &mut targets, &mut code);
+    }
+    targets
+}
+
+/// Scans one line for `[[target]]`, `[[target|label]]` and `[[target#heading]]`, ignoring
+/// runs of backticks that open or close an inline code span (`code` carries across lines).
+fn scan_line(line: &str, targets: &mut Vec<String>, code: &mut Option<usize>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                let mut end = i + 1;
+                while end < bytes.len() && bytes[end] == b'`' {
+                    end += 1;
+                }
+                let ticks = end - i;
+                match *code {
+                    Some(open) if open == ticks => *code = None,
+                    Some(_) => {}
+                    None => *code = Some(ticks),
+                }
+                i = end;
+            }
+            b'[' if code.is_none() && bytes.get(i + 1) == Some(&b'[') => {
+                if let Some(close) = line[i + 2..].find("]]") {
+                    let inner = &line[i + 2..i + 2 + close];
+                    let target = inner.split(['|', '#']).next().unwrap_or_default().trim();
+                    if !target.is_empty() && !targets.iter().any(|seen| seen == target) {
+                        targets.push(target.to_owned());
+                    }
+                    i += 2 + close + 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`) and the
+/// top-level templates folder, whose files are templates, not notes.
+pub(super) fn list_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        if kind.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let templates = dir == root && name == super::schema::TEMPLATES_FOLDER;
+            if !name.starts_with('.') && !templates {
+                list_markdown(root, &path, out);
+            }
+        } else if kind.is_file()
+            && !(dir == root
+                && matches!(
+                    path.file_name().and_then(OsStr::to_str),
+                    Some("Guide.md" | "Start.md")
+                ))
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            out.push(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,115 +675,5 @@ mod tests {
         assert!(report.missing_properties.is_empty());
         assert!(report.missing_sections.is_empty());
         assert!(report.bad_status.is_empty());
-    }
-}
-
-/// The note `target` points at: a vault-relative path without `.md` first, then a file stem or
-/// `aliases:` entry; the shallowest match, then the alphabetically first, wins.
-fn resolve(
-    target: &str,
-    paths: &HashMap<String, String>,
-    names: &HashMap<String, BTreeSet<String>>,
-) -> Option<String> {
-    let key = target.trim().to_lowercase();
-    let key = key.strip_suffix(".md").unwrap_or(&key);
-    if let Some(rel) = paths.get(key) {
-        return Some(rel.clone());
-    }
-    names.get(key).and_then(|candidates| {
-        candidates
-            .iter()
-            .min_by_key(|rel| (rel.matches('/').count(), rel.as_str()))
-            .cloned()
-    })
-}
-
-/// The `[[wikilink]]` targets in `body`, in order and without repeats, skipping fenced code
-/// blocks and inline code spans.
-fn link_targets(body: &str) -> Vec<String> {
-    let mut targets = Vec::new();
-    let mut fenced = false;
-    let mut code = None;
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        scan_line(line, &mut targets, &mut code);
-    }
-    targets
-}
-
-/// Scans one line for `[[target]]`, `[[target|label]]` and `[[target#heading]]`, ignoring
-/// runs of backticks that open or close an inline code span (`code` carries across lines).
-fn scan_line(line: &str, targets: &mut Vec<String>, code: &mut Option<usize>) {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'`' => {
-                let mut end = i + 1;
-                while end < bytes.len() && bytes[end] == b'`' {
-                    end += 1;
-                }
-                let ticks = end - i;
-                match *code {
-                    Some(open) if open == ticks => *code = None,
-                    Some(_) => {}
-                    None => *code = Some(ticks),
-                }
-                i = end;
-            }
-            b'[' if code.is_none() && bytes.get(i + 1) == Some(&b'[') => {
-                if let Some(close) = line[i + 2..].find("]]") {
-                    let inner = &line[i + 2..i + 2 + close];
-                    let target = inner.split(['|', '#']).next().unwrap_or_default().trim();
-                    if !target.is_empty() && !targets.iter().any(|seen| seen == target) {
-                        targets.push(target.to_owned());
-                    }
-                    i += 2 + close + 2;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-}
-
-/// Every `*.md` below `dir`, skipping dot folders (`.git`, `.drafts`, `.trash`) and the
-/// top-level templates folder, whose files are templates, not notes.
-pub(super) fn list_markdown(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let path = entry.path();
-        if kind.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            let templates = dir == root && name == super::schema::TEMPLATES_FOLDER;
-            if !name.starts_with('.') && !templates {
-                list_markdown(root, &path, out);
-            }
-        } else if kind.is_file()
-            && !(dir == root
-                && matches!(
-                    path.file_name().and_then(OsStr::to_str),
-                    Some("Guide.md" | "Start.md")
-                ))
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
-        {
-            out.push(path);
-        }
     }
 }

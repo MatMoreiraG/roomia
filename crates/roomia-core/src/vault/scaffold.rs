@@ -218,9 +218,11 @@ impl Vault {
         if self.head().is_some() {
             self.audit_locked(None, None)?;
         }
-        let mut report = RebuildReport::default();
-        report.days = self.write_days(&[])?;
-        report.agents = self.write_agents()?;
+        let mut report = RebuildReport {
+            days: self.write_days(&[])?,
+            agents: self.write_agents()?,
+            ..RebuildReport::default()
+        };
         self.git(&["add", "--all", "--", "."])?;
         let staged = self
             .vault_git()
@@ -247,9 +249,7 @@ impl Vault {
     ) -> Option<Option<Plan>> {
         let note = Note::parse(raw);
         let name = note.note_type()?;
-        if note.writer().is_none() {
-            return None;
-        }
+        note.writer()?;
         let old = schema::legacy(name);
         let new_decision = name == "decision";
         if old.is_none() && !new_decision {

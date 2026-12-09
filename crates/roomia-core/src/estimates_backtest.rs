@@ -89,7 +89,7 @@ pub fn classify(record: &Value) -> Result<Sample, &'static str> {
         return Err("no finish time");
     };
     let duration_s = (finished - started).num_milliseconds() as f64 / 1000.0;
-    if !(duration_s > 0.0) {
+    if duration_s.is_nan() || duration_s <= 0.0 {
         return Err("no real duration");
     }
     let Some(agent) = text("agent").filter(|agent| !agent.is_empty()) else {
@@ -858,12 +858,11 @@ mod tests {
         let cutoff = samples[3].dispatched;
         let mut checked = 0;
         for (i, sample) in more.iter().enumerate() {
-            if let Some(j) = samples.iter().position(|s| s.id == sample.id) {
-                if sample.dispatched <= cutoff {
+            if let Some(j) = samples.iter().position(|s| s.id == sample.id)
+                && sample.dispatched <= cutoff {
                     assert_eq!(after[i], before[j], "{}", sample.id);
                     checked += 1;
                 }
-            }
         }
         assert_eq!(checked, 4);
         let b0 = more.iter().position(|s| s.id == "b0").unwrap();

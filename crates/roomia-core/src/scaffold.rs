@@ -154,7 +154,7 @@ pub fn scaffold(
             .into_iter()
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        if !old_stem.is_empty() && !aliases.iter().any(|alias| *alias == old_stem) {
+        if !old_stem.is_empty() && !aliases.contains(&old_stem) {
             aliases.push(old_stem);
         }
         for alias in &item.aliases {
@@ -320,7 +320,7 @@ enum Subject<'a> {
     Command(&'a inventory::CommandEntry),
     Setting(&'a inventory::SettingTable),
     Screen(&'a inventory::ScreenEntry),
-    Program(&'a inventory::ProgramEntry),
+    Program,
     Agent(&'a inventory::AgentEntry),
 }
 
@@ -425,9 +425,7 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
                     Value::Text(module.crate_name.clone().unwrap_or_else(|| "none".into())),
                 ),
             ],
-            aliases: (!module.path.is_empty())
-                .then(|| vec![module.path.clone()])
-                .unwrap_or_default(),
+            aliases: if !module.path.is_empty() { vec![module.path.clone()] } else { Default::default() },
             anchor_paths: if module.path.is_empty() {
                 Vec::new()
             } else {
@@ -549,7 +547,7 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
         let title = schema::title_for(schema::Kind::Program, &schema::Source::Name(&program.name));
         items.push(Item {
             kind: schema::Kind::Program,
-            subject: Subject::Program(program),
+            subject: Subject::Program,
             title: title.clone(),
             rel: String::new(),
             summary: program
@@ -808,7 +806,7 @@ fn sessions_for<'c>(item: &Item, ctx: &'c Scan) -> Vec<&'c SessionRow> {
                     .is_some_and(|source| path == source),
                 Subject::Setting(table) => path == &table.source,
                 Subject::Screen(screen) => path == &screen.source,
-                Subject::Program(_) | Subject::Agent(_) => false,
+                Subject::Program | Subject::Agent(_) => false,
             })
         })
         .collect();
@@ -964,7 +962,7 @@ fn regions_for(item: &Item, ctx: &Scan) -> Vec<(String, String)> {
                 "lessons" => String::new(),
                 _ => String::new(),
             },
-            Subject::Screen(_) | Subject::Program(_) => String::new(),
+            Subject::Screen(_) | Subject::Program => String::new(),
         };
         regions.push((name, body));
     }
@@ -1033,7 +1031,7 @@ fn match_score(item: &Item, note: &NoteFile) -> u8 {
         ),
         Subject::Setting(table) => ("file", table.file.as_str(), 2),
         Subject::Screen(screen) => ("source", screen.source.as_str(), 5),
-        Subject::Program(_) => ("", "", 0),
+        Subject::Program => ("", "", 0),
         Subject::Agent(agent) => ("account", agent.id.as_str(), 5),
     };
     if !field.is_empty() {
@@ -1250,8 +1248,8 @@ fn rename_target(
 
 fn removal_line(workspace: &Path, note: &NoteFile, notes: &[NoteFile]) -> String {
     // The commit that deleted the file, then the session note that recorded it.
-    if let Some(path) = note.note.field("path") {
-        if let Some(sha) = output(
+    if let Some(path) = note.note.field("path")
+        && let Some(sha) = output(
             project_git(workspace)
                 .args(["log", "--diff-filter=D", "-1", "--format=%H", "--"])
                 .arg(path),
@@ -1269,7 +1267,6 @@ fn removal_line(workspace: &Path, note: &NoteFile, notes: &[NoteFile]) -> String
             }
             return format!("Removed in commit `{sha}`.");
         }
-    }
     "Removed.".to_owned()
 }
 
@@ -1466,7 +1463,7 @@ fn write_maps(
     // proposed decisions and the queue.
     let start_rel = "Start.md".to_owned();
     let start = notes.iter().find(|note| note.rel == start_rel);
-    if start.is_none_or(|note| code_owned(note)) {
+    if start.is_none_or(code_owned) {
         let mut text = start.map(|note| note.text.clone()).unwrap_or_else(|| {
             "---\ntype: map\nsummary: Entry page of the vault.\nwriter: roomia\n---\n# Start\n\n\
                  Read [[Guide]] first: it says how the vault is laid out and how to write in it.\n"
@@ -2034,7 +2031,7 @@ mod tests {
         let note = Note::parse(&text);
         assert_eq!(note.field("path"), Some("src/new.rs"));
         assert!(
-            note.aliases().iter().any(|alias| *alias == "old.rs"),
+            note.aliases().contains(&"old.rs"),
             "aliases: {:?}",
             note.aliases()
         );
