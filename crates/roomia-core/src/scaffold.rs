@@ -25,7 +25,7 @@ use chrono::Local;
 use crate::{
     room::atomic_write,
     vault::{
-        CODE_WRITER, REBUILD_WRITER, Vault,
+        CODE_WRITER, Vault,
         inventory::{self, Inventory},
         note::{Frontmatter, Note, Value},
         output, project_git, schema, text,
@@ -61,8 +61,26 @@ pub struct Report {
     pub committed: bool,
 }
 
+/// Why the scaffold runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// The explicit `roomia vault scaffold` command (retroactive fill): new stubs get the
+    /// [`REBUILD_TAG`] tag.
+    Command,
+    /// A job landing (`rescaffold`): new stubs carry no tag.
+    Landing,
+}
+
+/// The tag marking notes written by the explicit retroactive fill.
+pub const REBUILD_TAG: &str = "rebuild";
+
 /// Runs the scaffold. With `apply` false it only checks the vault exists.
-pub fn scaffold(vault: &Vault, inventory: &Inventory, apply: bool) -> Result<Report> {
+pub fn scaffold(
+    vault: &Vault,
+    inventory: &Inventory,
+    apply: bool,
+    origin: Origin,
+) -> Result<Report> {
     ensure!(vault.exists(), "the vault does not exist yet");
     let mut report = Report::default();
     if !apply {
@@ -225,7 +243,7 @@ pub fn scaffold(vault: &Vault, inventory: &Inventory, apply: bool) -> Result<Rep
         let rel = stub_rels
             .remove(&item_index)
             .unwrap_or_else(|| free_rel(&notes, &writes, &item.rel));
-        let text = render_stub(item, &ctx, &checked);
+        let text = render_stub(item, &ctx, &checked, origin);
         writes.insert(rel, text);
         report.created += 1;
     }
@@ -1291,14 +1309,16 @@ fn unused_rel(taken: &BTreeSet<String>, wanted: &str) -> String {
 }
 
 /// The full text of a new stub (or agent page) note.
-fn render_stub(item: &Item, ctx: &Scan, checked: &str) -> String {
+fn render_stub(item: &Item, ctx: &Scan, checked: &str, origin: Origin) -> String {
     let created = Local::now().format("%Y-%m-%d").to_string();
     let mut front = Frontmatter::default();
     front.set("type", Value::Text(item.kind.name().into()));
     front.set("summary", Value::Text(item.summary.clone()));
     front.set("aliases", Value::List(item.aliases.clone()));
-    front.set("writer", Value::Text(REBUILD_WRITER.into()));
-    front.set("tags", Value::List(vec![REBUILD_WRITER.into()]));
+    front.set("writer", Value::Text(CODE_WRITER.into()));
+    if origin == Origin::Command {
+        front.set("tags", Value::List(vec![REBUILD_TAG.into()]));
+    }
     front.set("authors", Value::List(Vec::new()));
     front.set("created", Value::Text(created));
     front.set("checked", Value::Text(checked.to_owned()));
@@ -1969,7 +1989,7 @@ mod tests {
             ("README.md", "# Fixture\n"),
         ]);
         let inv = inventory_of(&fx);
-        let first = scaffold(&fx.vault, &inv, true).expect("first scaffold");
+        let first = scaffold(&fx.vault, &inv, true, Origin::Landing).expect("first scaffold");
         assert!(first.created > 0, "{first:?}");
         let before = snapshot(fx.vault.root());
         assert!(
@@ -1977,7 +1997,7 @@ mod tests {
             "{:?}",
             before.keys().collect::<Vec<_>>()
         );
-        let second = scaffold(&fx.vault, &inv, true).expect("second scaffold");
+        let second = scaffold(&fx.vault, &inv, true, Origin::Landing).expect("second scaffold");
         let after = snapshot(fx.vault.root());
         let changed: Vec<_> = after
             .iter()
@@ -1996,12 +2016,12 @@ mod tests {
             ("src/old.rs", "//! Old name.\n\npub fn old() {}\n"),
         ]);
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("first scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("first scaffold");
         assert!(fx.vault.root().join("files/old.rs.md").is_file());
 
         git(&fx.workspace, &["mv", "src/old.rs", "src/new.rs"]);
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("second scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("second scaffold");
 
         let new_note = fx.vault.root().join("files/new.rs.md");
         assert!(
@@ -2034,7 +2054,7 @@ mod tests {
         fs::write(&user, user_text).expect("user note");
 
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("scaffold");
 
         assert!(!fx.vault.root().join("files/util.rs.md").exists());
         assert!(fx.vault.root().join("files/lib.rs.md").is_file());
@@ -2042,15 +2062,31 @@ mod tests {
     }
 
     #[test]
-    fn scaffolded_stubs_are_marked_rebuild_and_lint_clean() {
+    fn command_stubs_carry_the_rebuild_tag_and_landing_stubs_do_not() {
         let fx = fixture(&[("src/lib.rs", "//! The fixture crate.\n")]);
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Command).expect("scaffold");
         let text = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
         let note = Note::parse(&text);
-        assert_eq!(note.writer(), Some(REBUILD_WRITER), "{text}");
+        assert_eq!(note.writer(), Some(CODE_WRITER), "{text}");
         assert_eq!(note.list("tags"), vec!["rebuild"], "{text}");
-        assert!(crate::vault::is_code_writer(note.writer()));
+        let report = fx.vault.lint().expect("lint");
+        assert!(
+            report.missing_properties.is_empty()
+                && report.bad_status.is_empty()
+                && report.missing_sections.is_empty()
+                && report.broken_links.is_empty()
+                && report.secrets.is_empty(),
+            "{report:?}"
+        );
+
+        let fx = fixture(&[("src/lib.rs", "//! The fixture crate.\n")]);
+        let inv = inventory_of(&fx);
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("scaffold");
+        let text = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
+        let note = Note::parse(&text);
+        assert_eq!(note.writer(), Some(CODE_WRITER), "{text}");
+        assert!(note.list("tags").is_empty(), "{text}");
         let report = fx.vault.lint().expect("lint");
         assert!(
             report.missing_properties.is_empty()
@@ -2061,9 +2097,9 @@ mod tests {
             "{report:?}"
         );
         // A second run still refreshes the stub: it stays code-owned.
-        scaffold(&fx.vault, &inv, true).expect("rescaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("rescaffold");
         let again = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
-        assert_eq!(Note::parse(&again).writer(), Some(REBUILD_WRITER));
+        assert_eq!(Note::parse(&again).writer(), Some(CODE_WRITER));
     }
 
     #[test]
@@ -2085,8 +2121,8 @@ mod tests {
         .expect("job log");
         // A stale note already sits on the name the second merge.rs would take.
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("scaffold");
-        scaffold(&fx.vault, &inv, true).expect("rescaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("rescaffold");
 
         let root = fx.vault.root();
         let mut stems = BTreeSet::new();
@@ -2124,7 +2160,7 @@ mod tests {
             ("c/user.rs", "//! User.\n\nuse crate::merge;\n"),
         ]);
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("scaffold");
         // Rename a note on disk; its `path:` still claims the file.
         let from = fx.vault.root().join("files/merge.rs (a).md");
         assert!(
@@ -2133,7 +2169,7 @@ mod tests {
             snapshot(fx.vault.root()).keys().collect::<Vec<_>>()
         );
         fs::rename(&from, fx.vault.root().join("files/Old name.md")).expect("rename note");
-        scaffold(&fx.vault, &inv, true).expect("rescaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("rescaffold");
         let report = fx.vault.lint().expect("lint");
         assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
         assert!(!fx.vault.root().join("files/merge.rs (a).md").exists());
@@ -2149,7 +2185,7 @@ mod tests {
             ),
         ]);
         let inv = inventory_of(&fx);
-        scaffold(&fx.vault, &inv, true).expect("scaffold");
+        scaffold(&fx.vault, &inv, true, Origin::Landing).expect("scaffold");
         let small = fs::read_to_string(fx.vault.root().join("files/lib.rs.md")).unwrap();
         assert!(small.contains("status: brief"), "{small}");
         let big = fs::read_to_string(fx.vault.root().join("files/big.rs.md")).unwrap();
