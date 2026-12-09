@@ -6,10 +6,10 @@
 //! already placed. A frame then walks regions and those dots only, so its cost does not grow
 //! with the number of notes.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
-    graph_map::{BiomeMap, CatInput, MapInput},
+    graph_map::{BiomeMap, CatInput, MapInput, OCEAN},
     graph_sim::Vec2,
 };
 
@@ -48,6 +48,8 @@ pub struct MapNote<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MapDot {
     pub node: usize,
+    /// Where the map spawns the note. The scene draws the dot where the note's node is, when
+    /// the physics has placed it (map and graph share their units).
     pub at: Vec2,
     pub rank: u32,
     pub score: f32,
@@ -66,7 +68,7 @@ pub struct RegionNotes {
 
 /// The Map level of one layout.
 pub struct MapLevel {
-    pub map: Rc<BiomeMap>,
+    pub map: Arc<BiomeMap>,
     /// Per region id of `map`.
     pub regions: Vec<RegionNotes>,
     /// The box around every land, in map units.
@@ -104,11 +106,45 @@ pub fn map_input(seed: u64, notes: &[MapNote]) -> MapInput {
     }
 }
 
+/// Each note's region in `map` ([`OCEAN`] when its folder has no land) and its place among the
+/// region's notes, 0 for the best to 1 for the last, by `(rank, index)`: the `rank_frac` the
+/// physics spawns it with (`GraphInput::spawn_rank`), the same order as the Map level's dots and
+/// the sidebar card.
+pub fn region_slots(map: &BiomeMap, folders: &[&str], ranks: &[u32]) -> (Vec<u8>, Vec<f32>) {
+    let mut regions = Vec::with_capacity(folders.len());
+    let mut members: Vec<Vec<(u32, usize)>> = vec![Vec::new(); map.regions.len()];
+    let mut last: Option<(&str, Option<u8>)> = None;
+    for (node, &folder) in folders.iter().enumerate() {
+        let region = match last {
+            Some((seen, region)) if seen == folder => region,
+            _ => {
+                let region = map.region(folder);
+                last = Some((folder, region));
+                region
+            }
+        };
+        regions.push(region.unwrap_or(OCEAN));
+        if let Some(region) = region {
+            let rank = ranks.get(node).copied().unwrap_or(u32::MAX);
+            members[region as usize].push((rank, node));
+        }
+    }
+    let mut places = vec![0.5; folders.len()];
+    for list in &mut members {
+        list.sort_unstable();
+        let last = list.len().saturating_sub(1).max(1) as f32;
+        for (place, &(_, node)) in list.iter().enumerate() {
+            places[node] = place as f32 / last;
+        }
+    }
+    (regions, places)
+}
+
 impl MapLevel {
     /// Sorts the notes into regions and places each region's best ones. Notes whose folder has
     /// no land are left out. Within a region the most important notes sit nearest the core,
     /// as on the sidebar card (`BiomeMap::spawn` with the place in the region's order).
-    pub fn build(map: Rc<BiomeMap>, notes: &[MapNote], built_for: (u64, u64)) -> Self {
+    pub fn build(map: Arc<BiomeMap>, notes: &[MapNote], built_for: (u64, u64)) -> Self {
         let count = map.regions.len();
         let mut members: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count];
         let mut regions = vec![RegionNotes::default(); count];
@@ -195,56 +231,6 @@ impl MapLevel {
     }
 }
 
-/// Where the map sits in the graph's world: a uniform scale and an offset.
-///
-/// Until the physics places notes inside their regions (T48), the nodes' world and the map's
-/// differ in size, so the map is fitted onto the box of the nodes. Then the two levels show
-/// the same part of the vault at the same place on screen. Once the physics works in map units
-/// this becomes [`MapFrame::IDENTITY`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MapFrame {
-    pub scale: f32,
-    pub offset: Vec2,
-}
-
-impl MapFrame {
-    pub const IDENTITY: Self = Self {
-        scale: 1.0,
-        offset: [0.0, 0.0],
-    };
-
-    /// Fits the `map` box inside the `graph` box, centred, keeping the map's proportions.
-    /// A degenerate box gives the identity.
-    pub fn fit(map: (Vec2, Vec2), graph: (Vec2, Vec2)) -> Self {
-        let span = |b: (Vec2, Vec2)| [b.1[0] - b.0[0], b.1[1] - b.0[1]];
-        let (m, g) = (span(map), span(graph));
-        if !(m[0] > 1.0 && m[1] > 1.0 && g[0] > 1.0 && g[1] > 1.0) {
-            return Self::IDENTITY;
-        }
-        let scale = (g[0] / m[0]).min(g[1] / m[1]);
-        let mid = |b: (Vec2, Vec2)| [(b.0[0] + b.1[0]) * 0.5, (b.0[1] + b.1[1]) * 0.5];
-        let (mm, gm) = (mid(map), mid(graph));
-        Self {
-            scale,
-            offset: [gm[0] - mm[0] * scale, gm[1] - mm[1] * scale],
-        }
-    }
-
-    pub fn to_graph(self, p: Vec2) -> Vec2 {
-        [
-            p[0] * self.scale + self.offset[0],
-            p[1] * self.scale + self.offset[1],
-        ]
-    }
-
-    pub fn to_map(self, p: Vec2) -> Vec2 {
-        [
-            (p[0] - self.offset[0]) / self.scale,
-            (p[1] - self.offset[1]) / self.scale,
-        ]
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -273,7 +259,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn level(notes: &[MapNote]) -> MapLevel {
-        let map = Rc::new(build(&map_input(7, notes)));
+        let map = Arc::new(build(&map_input(7, notes)));
         MapLevel::build(map, notes, (1, 7))
     }
 
@@ -313,23 +299,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn map_frame_round_trips_and_fits_inside() {
-        let frame = MapFrame::fit(
-            ([-100.0, -50.0], [300.0, 150.0]),
-            ([0.0, 0.0], [100.0, 100.0]),
-        );
-        assert!((frame.scale - 0.25).abs() < 1e-6);
-        let p = [37.0, -12.0];
-        let q = frame.to_map(frame.to_graph(p));
-        assert!((q[0] - p[0]).abs() < 1e-3 && (q[1] - p[1]).abs() < 1e-3);
-        let (a, b) = (
-            frame.to_graph([-100.0, -50.0]),
-            frame.to_graph([300.0, 150.0]),
-        );
-        assert!(a[0] >= -1e-3 && b[0] <= 100.0 + 1e-3 && a[1] >= 0.0 && b[1] <= 100.0);
-        assert_eq!(
-            MapFrame::fit(([0.0; 2], [0.0; 2]), ([0.0; 2], [9.0; 2])),
-            MapFrame::IDENTITY
-        );
+    fn region_slots_follow_the_dots_order() {
+        let notes = notes(900, &FOLDERS);
+        let level = level(&notes);
+        let folders: Vec<&str> = notes.iter().map(|note| note.folder).collect();
+        let ranks: Vec<u32> = notes.iter().map(|note| note.rank).collect();
+        let (regions, places) = region_slots(&level.map, &folders, &ranks);
+        for (id, region) in level.regions.iter().enumerate() {
+            for dot in &region.dots {
+                assert_eq!(regions[dot.node], id as u8);
+                // The physics spawns each note where its dot is.
+                let at = level
+                    .map
+                    .spawn(id as u8, notes[dot.node].salt, places[dot.node]);
+                assert_eq!(at, dot.at);
+            }
+        }
+        assert!(places.iter().all(|p| (0.0..=1.0).contains(p)));
+        let (regions, _) = region_slots(&level.map, &["nowhere"], &[0]);
+        assert_eq!(regions, [OCEAN]);
     }
 }

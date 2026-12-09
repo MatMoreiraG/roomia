@@ -20,7 +20,8 @@ use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
-use super::map_level::{Level, MAP_ZOOM, MapFrame, MapLevel};
+use super::graph_map::BiomeMap;
+use super::map_level::{Level, MAP_ZOOM, MapLevel};
 use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -145,8 +146,8 @@ pub struct GraphState {
     pub hover: Option<usize>,
     /// The region under the pointer at the Map level.
     pub hover_region: Option<u8>,
-    /// The Map level of the current layout, built by the view once per layout (it needs the
-    /// vault seed); `None` until then, and the graph stays at the Region level.
+    /// The Map level of the current layout, built by the view once per layout on the graph's
+    /// own map ([`GraphState::map`]); `None` until then, and the graph stays at the Region level.
     pub map_level: Option<Rc<MapLevel>>,
     pub drag: Drag,
     pub viewport: Rc<Cell<Viewport>>,
@@ -209,8 +210,6 @@ pub const GRID_MIN: usize = 2_000;
 pub struct Space {
     /// Per folder group: world centre, root mean square spread, node count.
     pub groups: Vec<(Vec2, f32, usize)>,
-    /// The smallest and largest world coordinates of the nodes.
-    pub bounds: (Vec2, Vec2),
     grid: Option<Grid>,
     /// Cluster levels built for these positions so far, by level.
     clusters: std::cell::RefCell<Vec<(i32, Rc<Clusters>)>>,
@@ -457,18 +456,12 @@ impl Space {
             })
             .collect();
         let mut spread = vec![0.0f64; sums.len()];
-        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
         for (index, p) in points.iter().enumerate() {
             let group = group_of(index);
             let c = centers[group];
             spread[group] += f64::from((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2));
-            for axis in 0..2 {
-                lo[axis] = lo[axis].min(p[axis]);
-                hi[axis] = hi[axis].max(p[axis]);
-            }
         }
         Self {
-            bounds: (lo, hi),
             groups: sums
                 .iter()
                 .zip(centers)
@@ -524,7 +517,7 @@ impl GraphState {
     #[cfg(test)]
     pub(crate) fn set_notes(&mut self, notes: &[MemoryNote], critical: &[String]) {
         let indices = (0..notes.len()).collect();
-        self.apply(PreparedGraph::build(notes, critical, indices));
+        self.apply(PreparedGraph::build(notes, critical, indices, 0));
     }
 
     /// Swaps a prepared graph in: a handful of pointer swaps, whatever the size. Returns what
@@ -700,17 +693,15 @@ impl GraphState {
         }
     }
 
-    /// Where the map sits in the world: fitted onto the nodes' box (see [`MapFrame`]).
-    pub fn map_frame(&self) -> MapFrame {
-        self.map_level.as_ref().map_or(MapFrame::IDENTITY, |level| {
-            MapFrame::fit(level.bounds, self.space.bounds)
-        })
+    /// The biome map the physics lays the notes out in (prepared with the graph, off the UI
+    /// thread). The world and the map share their units: a node's position is a map point.
+    pub fn map(&self) -> Option<&Arc<BiomeMap>> {
+        self.input.map.as_ref()
     }
 
     /// The region with notes under a point of the world, at any level.
     pub fn region_at(&self, world: Vec2) -> Option<u8> {
-        let level = self.map_level.as_ref()?;
-        level.region_at(self.map_frame().to_map(world))
+        self.map_level.as_ref()?.region_at(world)
     }
 
     /// Updates the hover for the pointer at `at` (pixels from the graph's top left): the
@@ -780,7 +771,7 @@ impl GraphState {
                 self.space_stamp = Some(stamp);
                 self.space_len = len;
                 self.space_at = Some(Instant::now());
-                self.space = Space::build(self.positions(), &self.groups, self.input.group_count);
+                self.space = Space::build(self.positions(), &self.groups, FOLDERS.len() + 1);
             }
         }
         awake
@@ -2152,7 +2143,17 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(graph.recent, [false, true, false]);
-        assert_eq!(graph.input.group_count, FOLDERS.len() + 1);
+        // The graph lives on a biome map with one region per folder with notes.
+        let map = graph.map().expect("a graph with notes has a map");
+        assert_eq!(map.regions.len(), 3);
+        assert_eq!(graph.input.regions.len(), 3);
+        for (node, path) in ["knowledge/a.md", "decisions/b.md", "elsewhere/c.md"]
+            .iter()
+            .enumerate()
+        {
+            let region = &map.regions[graph.input.regions[node] as usize];
+            assert_eq!(region.name, note_folder(path));
+        }
         graph.hover = Some(2);
         assert!(graph.lit(0) && graph.lit(2) && !graph.lit(1));
         // Nothing is placed until the physics has published positions for these notes.

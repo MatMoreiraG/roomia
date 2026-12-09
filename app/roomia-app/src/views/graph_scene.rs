@@ -14,7 +14,7 @@ use crate::{
         graph_importance::world_radius,
         graph_lens::Lens,
         graph_sim::{Camera, Vec2},
-        map_level::{Level, MapFrame, MapLevel},
+        map_level::{Level, MapLevel},
         memory::{self, Drag, GraphState, MemoryNote, screen_radius},
     },
     theme::Color,
@@ -173,7 +173,13 @@ pub(super) fn build_scene(
         let view = MapView {
             camera: graph.camera,
             lens: graph.lens,
-            frame: graph.map_frame(),
+            // A Map level left from the previous layout (until the view builds the new one)
+            // numbers its notes differently: it keeps its own spawn points.
+            positions: if level.built_for.0 == graph.build_id() {
+                positions
+            } else {
+                &[]
+            },
         };
         return build_map_scene(level, &view, graph.hover_region, theme, budget);
     }
@@ -588,12 +594,15 @@ pub(super) fn build_scene(
     }
 }
 
-/// How the Map level is seen: the graph's camera and lens, and where the map sits in the world.
+/// How the Map level is seen: the graph's camera and lens, and where the notes are. The map and
+/// the nodes share their world units, so the camera maps both.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct MapView {
+pub(super) struct MapView<'a> {
     pub(super) camera: Camera,
     pub(super) lens: Lens,
-    pub(super) frame: MapFrame,
+    /// The nodes' positions; a dot is drawn on its node, so it does not jump when the zoom
+    /// crosses into the Region level. Empty (or stale) falls back to the map's spawn point.
+    pub(super) positions: &'a [Vec2],
 }
 
 /// The box a region name takes on screen: `[left, top, right, bottom]`, from the label's top
@@ -625,7 +634,7 @@ pub(super) fn build_map_scene(
     let map = &level.map;
     let camera = view.camera;
     let size = camera.viewport;
-    let flat = |p: Vec2| camera.to_screen(view.frame.to_graph(p));
+    let flat = |p: Vec2| camera.to_screen(p);
     let screen = |p: Vec2| view.lens.forward(size, flat(p));
     let inside = |p: Vec2, margin: f32| {
         p[0] >= -margin && p[1] >= -margin && p[0] <= size[0] + margin && p[1] <= size[1] + margin
@@ -680,7 +689,7 @@ pub(super) fn build_map_scene(
         let color = c.folder_color(&region.name);
         let dim = hover.is_some_and(|hovered| hovered as usize != id);
         for dot in notes.dots.iter().take(per_region) {
-            let unlensed = flat(dot.at);
+            let unlensed = flat(view.positions.get(dot.node).copied().unwrap_or(dot.at));
             let at = view.lens.forward(size, unlensed);
             let r = screen_radius(
                 world_radius(dot.score),
@@ -746,7 +755,6 @@ pub(super) fn build_map_scene(
 
     // Region names at their cores, the heaviest first; a name that would touch one already
     // placed is left out.
-    let scale = view.frame.scale * zoom;
     let mut placed: Vec<[f32; 4]> = Vec::new();
     let mut region_labels = Vec::new();
     for id in level.by_weight() {
@@ -757,7 +765,7 @@ pub(super) fn build_map_scene(
         if !inside(at, 0.0) {
             continue;
         }
-        let area = region.cells as f32 * (map.cell * scale).powi(2);
+        let area = region.cells as f32 * (map.cell * zoom).powi(2);
         let size = (REGION_LABEL_SCALE * area.sqrt())
             .clamp(
                 s.text_small * REGION_LABEL_SIZES.0,
@@ -1372,7 +1380,7 @@ mod tests {
 
     /// A view of the whole map (in its own units) in an 1200 by 800 view, no lens, its zoom
     /// times `shrink`.
-    fn map_view(level: &MapLevel, shrink: f32) -> MapView {
+    fn map_view(level: &MapLevel, shrink: f32) -> MapView<'static> {
         let mut camera = Camera::default();
         camera.viewport = [1200.0, 800.0];
         let (lo, hi) = level.bounds;
@@ -1382,7 +1390,7 @@ mod tests {
         MapView {
             camera,
             lens: Lens::OFF,
-            frame: MapFrame::IDENTITY,
+            positions: &[],
         }
     }
 
@@ -1390,7 +1398,8 @@ mod tests {
         level.regions.iter().filter(|r| r.notes > 0).count()
     }
 
-    /// Builds the Map level for the graph's notes, as the view does.
+    /// Builds the Map level for the graph's notes, as the view does: on the map the physics
+    /// lays the notes out in.
     fn attach_map(graph: &mut GraphState) {
         let notes: Vec<map_level::MapNote> = (0..graph.len())
             .map(|i| map_level::MapNote {
@@ -1401,11 +1410,50 @@ mod tests {
                 faded: false,
             })
             .collect();
-        let map = std::rc::Rc::new(crate::state::graph_map::build(&map_level::map_input(
-            7, &notes,
-        )));
-        let level = MapLevel::build(map, &notes, (graph.build_id(), 7));
+        let map = graph.map().cloned().expect("the graph has a map");
+        let level = MapLevel::build(map, &notes, (graph.build_id(), 0));
         graph.map_level = Some(std::rc::Rc::new(level));
+    }
+
+    #[test]
+    fn map_and_nodes_share_their_units_so_nothing_jumps_at_the_map_zoom() {
+        let theme = crate::theme::Theme::default();
+        let notes = synthetic_notes(300, 4);
+        let mut graph = placed(&notes);
+        attach_map(&mut graph);
+        // The map the Map level draws is the one the physics placed the nodes in, unscaled:
+        // every node stands on its own folder's land.
+        let level = graph.map_level.clone().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&level.map, graph.map().unwrap()));
+        let positions = graph.positions().to_vec();
+        for (node, p) in positions.iter().enumerate() {
+            let region = graph.region_at(*p).expect("a node in the ocean");
+            assert_eq!(level.map.regions[region as usize].name, &*graph.info[node].folder);
+        }
+        // Just below the Map zoom, each dot is drawn where its node is: at the same screen
+        // point the Region level draws the node, one step of zoom later.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], MAP_ZOOM * 0.98 / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+        let mut checked = 0;
+        for region in &level.regions {
+            for dot in region.dots.iter().take(5) {
+                let want = graph.camera.to_screen(positions[dot.node]);
+                let onscreen = (0.0..=1200.0).contains(&want[0]) && (0.0..=800.0).contains(&want[1]);
+                if !onscreen {
+                    continue;
+                }
+                let drawn = scene.nodes.iter().any(|node| {
+                    (node.at[0] - want[0]).abs() < 0.01 && (node.at[1] - want[1]).abs() < 0.01
+                });
+                assert!(drawn, "dot of note {} not on its node", dot.node);
+                checked += 1;
+            }
+        }
+        assert!(checked >= 5, "only {checked} dots on screen");
     }
 
     #[test]
@@ -1442,7 +1490,7 @@ mod tests {
         let level = graph.map_level.clone().unwrap();
         let id = level.by_weight()[0];
         let core = level.map.regions[id as usize].core;
-        let at = graph.to_screen(graph.map_frame().to_graph(core));
+        let at = graph.to_screen(core);
         assert!(graph.hover_at(at));
         assert_eq!((graph.hover, graph.hover_region), (None, Some(id)));
         let scene = build_scene(&graph, None, &theme, &budget(Density::High));
