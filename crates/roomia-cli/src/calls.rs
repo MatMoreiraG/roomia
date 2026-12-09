@@ -29,16 +29,13 @@ use crate::{
 const FAILOVER_WARNING: &str = "Account failover is enabled. OpenAI forbids circumventing rate limits, Anthropic's terms bar bypassing protective measures, and Google treats pooling as a violation.";
 const SMALL_ROLE_TOKEN_CAP: u64 = 150_000;
 
-/// A small role stops at a hard token cap, which one review of a large diff can pass; say so
-/// before the job starts instead of after it fails.
+/// A small role's token warning threshold is easy for one review of a large diff to pass; say
+/// so before the job starts instead of after it warns.
 fn token_cap_note(room: &Room, attempt: &Attempt, task: &str) -> Option<String> {
     let role = attempt.config.role.as_deref()?;
     let policy = roomia_core::roles::Policy::load(room).ok()?;
     let capabilities = policy.capabilities(role).ok()?;
-    let cap = capabilities
-        .hard_max_tokens
-        .unwrap_or(capabilities.max_tokens);
-    small_cap_note(role, cap, task.chars().count() > 1_500)
+    small_cap_note(role, capabilities.max_tokens, task.chars().count() > 1_500)
 }
 
 /// The job just started shares its agent with a running one while other installed agents hold no
@@ -114,11 +111,11 @@ fn small_cap_note(role: &str, cap: u64, long_task: bool) -> Option<String> {
     (cap <= SMALL_ROLE_TOKEN_CAP).then(|| {
         if long_task {
             format!(
-                "Long task (>1500 characters): role {role} stops at {cap} weighted tokens; a large review may not fit, use contributor or operator, or split it."
+                "Long task (>1500 characters): role {role} passes its {cap} weighted-token warning threshold; a large review may not fit, use contributor or operator, or split it."
             )
         } else {
             format!(
-                "Role {role} stops at {cap} weighted tokens; a large review may not fit, use contributor or operator, or split it."
+                "Role {role} passes its {cap} weighted-token warning threshold; a large review may not fit, use contributor or operator, or split it."
             )
         }
     })

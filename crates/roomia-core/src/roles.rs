@@ -179,7 +179,7 @@ impl Role {
             max_time: Duration::from_secs(if viewer { 900 } else { 3600 }),
             max_effort: if viewer { Effort::Medium } else { Effort::Max },
             max_tokens: if viewer { 120_000 } else { 300_000 },
-            hard_max_tokens: (!viewer).then_some(3_000_000),
+            hard_max_tokens: Some(if viewer { 360_000 } else { 3_000_000 }),
         }
     }
 }
@@ -847,6 +847,36 @@ mod tests {
         assert_eq!(
             policy.agent("opencode", &raised)?.approval_roles,
             ["operator"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_viewer_warns_past_120k_and_stops_only_at_360k() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let policy = policy(true, true);
+        let none = Assignment::default();
+        let viewer = policy.resolve(&room, "local", "local", &none, Some("viewer"), false)?;
+        let usage = |tokens: u64| crate::adapter::Usage {
+            input_tokens: tokens,
+            cached_tokens: 0,
+            output_tokens: 0,
+        };
+        let warned = usage(120_001);
+        assert!(viewer.check_usage(warned).is_ok());
+        let warning = viewer.usage_warning(warned).unwrap();
+        assert!(
+            warning.contains("120001") && warning.contains("120000"),
+            "{warning}"
+        );
+        let error = viewer
+            .check_usage(usage(360_001))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("360001") && error.contains("360000"),
+            "{error}"
         );
         Ok(())
     }
