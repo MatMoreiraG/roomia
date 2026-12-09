@@ -514,6 +514,7 @@ pub fn card_dots(
     }
 }
 
+#[allow(dead_code)] // The card paints a globe now; only tests read the dot radius.
 /// The card's dot radius for a node: 1.6 to 3.6 px across the world radius range.
 pub fn card_radius(score: f32) -> f32 {
     let (small, large) = WORLD_RADIUS;

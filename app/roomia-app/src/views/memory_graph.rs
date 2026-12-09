@@ -10,33 +10,27 @@ use std::{
 use gpui::{
     AnyElement, ContentMask, Context, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    ScrollEvent, Styled, canvas, div, fill, point, prelude::*, px,
+    ScrollEvent, Styled, canvas, div, prelude::*, px,
 };
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{
-        EdgeBatch, EdgeShape, POINT_EDGES, POINT_LIMIT, build_scene, disc, edge_path, frame_timing,
-        paint_scene, push_edge,
-    },
+    graph_scene::{POINT_EDGES, POINT_LIMIT, build_scene, frame_timing, paint_scene},
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
 use crate::state::graph_filter::{SessionAge, visible_counts};
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
-use crate::state::graph_prepare::{CardLimits, card_radius};
+use crate::state::graph_prepare::CardLimits;
 use crate::state::map_level::{Level, MapLevel, MapNote, map_input};
 use crate::state::{
     graph_sim::Vec2,
     memory::{Drag, GraphState, MemoryView, Snapshot, Viewport},
 };
-use crate::theme::Color;
 
 /// Space kept free around the card's map, in pixels.
 const CARD_MARGIN: f32 = 5.0;
-/// Radius of the globe turning in the sidebar card's corner.
-const CARD_GLOBE: f32 = 13.0;
 
 thread_local! {
     /// The card's biome map; the UI thread is the only one that paints.
@@ -224,6 +218,12 @@ impl RoomiaApp {
             };
             (bg, fg)
         };
+        let globe_lands = self
+            .memory
+            .graph
+            .map()
+            .map(|map| globe::lands_of(map, |folder| c.folder_color(folder)))
+            .unwrap_or_default();
         let filter_bar = div()
             .flex_none()
             .flex()
@@ -461,7 +461,7 @@ impl RoomiaApp {
                             .absolute()
                             .right(px(s.pad_small))
                             .bottom(px(s.pad_small))
-                            .child(globe::globe(c.accent)),
+                            .child(globe::globe(c.accent, globe_lands)),
                     )
                     .child(status)
                     .child(tools)
@@ -543,68 +543,15 @@ impl RoomiaApp {
                     .get(&card_map_input(snapshot.map_seed, &notes))
             })
         });
-        let layout = card_layout(&map, &notes);
-        let coasts: Vec<(Color, Vec<Vec<Vec2>>)> = layout
-            .coasts
-            .into_iter()
-            .map(|(folder, rings)| (c.folder_color(&folder).alpha(0.7), rings))
-            .collect();
-        let dots: Vec<(Vec2, f32, Color)> = layout
-            .dots
-            .iter()
-            .map(|dot| {
-                let info = &graph.whole_info()[dot.note];
-                let mut color = c.folder_color(&info.folder);
-                if info.faded {
-                    color = color.fade(theme.opacity.missing);
-                }
-                (dot.at, card_radius(notes[dot.note].score), color)
-            })
-            .collect();
-        let extent = layout.bounds;
+        let lands = globe::lands_of(&map, |folder| c.folder_color(folder));
         let globe_color = c.accent;
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                let fit = Fit::new(extent, [w, h], CARD_MARGIN);
-                let mut batches: Vec<EdgeBatch> = Vec::new();
-                for (color, rings) in &coasts {
-                    for ring in rings {
-                        for (i, &from) in ring.iter().enumerate() {
-                            let to = ring[(i + 1) % ring.len()];
-                            push_edge(
-                                &mut batches,
-                                *color,
-                                EdgeShape {
-                                    from: fit.apply(from),
-                                    to: fit.apply(to),
-                                    start_width: 0.8,
-                                    end_width: 0.8,
-                                    bow: 0.0,
-                                },
-                            );
-                        }
-                    }
-                }
+                let r = (f32::from(bounds.size.width.min(bounds.size.height)) * 0.5 - CARD_MARGIN)
+                    .max(8.0);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for batch in &batches {
-                        if let Some(path) = edge_path(batch, bounds.origin) {
-                            window.paint_path(path, hsla(batch.color));
-                        }
-                    }
-                    for (p, radius, color) in &dots {
-                        window.paint_quad(
-                            fill(disc(bounds.origin, fit.apply(*p), *radius), hsla(*color))
-                                .corner_radii(px(*radius)),
-                        );
-                    }
-                    let r = CARD_GLOBE;
-                    let at = point(
-                        bounds.origin.x + bounds.size.width - px(r + 6.0),
-                        bounds.origin.y + px(r + 6.0),
-                    );
-                    globe::paint(window, at, r, globe_color);
+                    globe::paint(window, bounds.center(), r, globe_color, &lands);
                 });
             },
         )
@@ -917,6 +864,7 @@ fn key_hash(key: &str) -> u64 {
 /// Coasts and dots for the notes on the map. Pure: the same map and notes give the same
 /// picture. A note whose folder has no land is left out. Within a folder the most important
 /// notes land near the region's core, the least near its coast.
+#[allow(dead_code)] // The card paints a globe now; the tests still check the placement.
 fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
     let mut by_region: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
     for (index, note) in notes.iter().enumerate() {
@@ -964,6 +912,7 @@ fn card_layout(map: &BiomeMap, notes: &[CardNote]) -> CardLayout {
 }
 
 /// Uniform scale and offset that centre a box of map units in a card, keeping a margin.
+#[allow(dead_code)] // Only the tests place the card's dots now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Fit {
     scale: f32,
@@ -971,6 +920,7 @@ struct Fit {
     offset: Vec2,
 }
 
+#[allow(dead_code)]
 impl Fit {
     fn new(bounds: (Vec2, Vec2), card: Vec2, margin: f32) -> Self {
         let (lo, hi) = bounds;
