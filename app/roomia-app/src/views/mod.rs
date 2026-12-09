@@ -643,7 +643,10 @@ impl RoomiaApp {
             .background_executor()
             .spawn(async move {
                 let result = crate::state::memory_read::read(&read_path, include_logs);
-                (previous.as_deref() != Some(&result)).then_some(result)
+                (!previous
+                    .as_deref()
+                    .is_some_and(|old| crate::state::memory::Snapshot::same_read(old, &result)))
+                .then_some(result)
             })
             .await;
         let _ = this.update(cx, |app, cx| {

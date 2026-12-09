@@ -412,7 +412,7 @@ impl RoomiaApp {
         let s = &theme.sizes;
         let c = &theme.colors;
         let rows = self.memory.tree_rows();
-        rows.into_iter()
+        rows.iter()
             .enumerate()
             .skip(range.start)
             .take(range.len())
@@ -446,7 +446,7 @@ impl RoomiaApp {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .child(row.name),
+                                .child(row.name.clone()),
                         )
                         .child(
                             div()
@@ -573,11 +573,11 @@ impl RoomiaApp {
                     cx.notify();
                 })),
             )
-            .children(agents.into_iter().enumerate().map(|(i, agent)| {
+            .children(agents.iter().enumerate().map(|(i, agent)| {
                 let active = filter
                     .agent
                     .as_deref()
-                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(&agent));
+                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(agent));
                 let target = agent.clone();
                 button(
                     &theme,
@@ -619,11 +619,11 @@ impl RoomiaApp {
                     cx.notify();
                 })),
             )
-            .children(outcomes.into_iter().enumerate().map(|(i, outcome)| {
+            .children(outcomes.iter().enumerate().map(|(i, outcome)| {
                 let active = filter
                     .outcome
                     .as_deref()
-                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(&outcome));
+                    .is_some_and(|wanted| wanted.eq_ignore_ascii_case(outcome));
                 let target = outcome.clone();
                 button(
                     &theme,
@@ -696,7 +696,7 @@ impl RoomiaApp {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .children(entries.into_iter().map(|entry| {
+                .children(entries.iter().cloned().map(|entry| {
                     let path = entry.path.clone();
                     let tone = if entry.is_leader {
                         c.accent
