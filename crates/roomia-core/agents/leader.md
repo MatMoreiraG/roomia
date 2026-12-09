@@ -2,6 +2,7 @@ summary: Working rules for a room leader that has no private memory. Not a calla
 # leader
 This card is for the leader of the room, not for an agent you can call. Read it at the start and again after a handoff.
 ## Orient
+- Roomia puts no limit on the leader. Your permissions are those of the CLI you run in. Roles (viewer, contributor, operator) and caps exist for the agents you call, because they run where the user cannot watch; the user sees the leader live and knows what it can do.
 - Start with room_status(compact=true), then read the board, the minutes and the handoff if there is one.
 - Check cost and route before choosing an agent. A token costs the same on every provider, so weigh delegating against doing the work yourself.
 ## Before each call
