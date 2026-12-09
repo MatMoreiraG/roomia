@@ -15,6 +15,7 @@ use gpui::SharedString;
 use super::graph_importance::{
     Importance, ImportanceParams, WORLD_RADIUS, importance, world_radius,
 };
+use super::graph_lens::Lens;
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -127,6 +128,8 @@ pub struct GraphState {
     input: GraphInput,
     frame: Frame,
     pub camera: Camera,
+    /// The fisheye lens over the camera's screen points (set from the theme every frame).
+    pub lens: Lens,
     pub edges: Vec<(usize, usize)>,
     pub degree: Vec<u32>,
     /// How much each note matters (backlinks, type, freshness): sizes, orders and ranks nodes.
@@ -714,17 +717,36 @@ impl GraphState {
         self.camera.fit();
     }
 
-    /// Screen radius of note `index` at the current zoom.
+    /// Screen radius of note `index` at the current zoom, enlarged by the lens where it sits.
     pub fn radius(&self, index: usize) -> f32 {
+        let scale = self.positions().get(index).map_or(1.0, |world| {
+            self.lens
+                .scale(self.camera.viewport, self.camera.to_screen(*world))
+        });
         screen_radius(
             world_radius(self.importance.score_of(index)),
-            self.camera.zoom,
+            self.camera.zoom * scale,
         )
     }
 
     /// The largest screen radius any node can have at the current zoom.
     pub fn max_radius(&self) -> f32 {
-        screen_radius(self.max_world_radius.max(WORLD_RADIUS.1), self.camera.zoom)
+        screen_radius(
+            self.max_world_radius.max(WORLD_RADIUS.1),
+            self.camera.zoom * self.lens.most_scale(),
+        )
+    }
+
+    /// A screen point (through the lens) as a point of the world.
+    pub fn to_world(&self, at: Vec2) -> Vec2 {
+        self.camera
+            .to_world(self.lens.inverse(self.camera.viewport, at))
+    }
+
+    /// A point of the world on screen, through the lens.
+    pub fn to_screen(&self, world: Vec2) -> Vec2 {
+        self.lens
+            .forward(self.camera.viewport, self.camera.to_screen(world))
     }
 
     /// The node under a point of the graph (pixels from its top left), if any.
@@ -736,7 +758,7 @@ impl GraphState {
             let Some(world) = positions.get(index) else {
                 return;
             };
-            let screen = self.camera.to_screen(*world);
+            let screen = self.to_screen(*world);
             let radius = self.radius(index) + slack;
             let d2 = (screen[0] - at[0]).powi(2) + (screen[1] - at[1]).powi(2);
             // Ties go to the lower index, as a scan in order would give.
@@ -746,10 +768,11 @@ impl GraphState {
                 best = Some((index, d2));
             }
         };
-        // No node is wider than the largest radius, so only cells that close can hold it.
+        // No node is wider than the largest radius, so only cells that close can hold it. A
+        // distance on screen is at most `1 / least_stretch` times longer in the world's pixels.
         let zoom = self.camera.zoom.max(1e-3);
-        let reach = (self.max_radius() + slack) / zoom;
-        let world = self.camera.to_world(at);
+        let reach = (self.max_radius() + slack) / (zoom * self.lens.least_stretch());
+        let world = self.to_world(at);
         let lo = [world[0] - reach, world[1] - reach];
         let hi = [world[0] + reach, world[1] + reach];
         if self.space.near(lo, hi, &mut check).is_none() {
@@ -1907,6 +1930,7 @@ pub(crate) mod tests {
     fn the_graph_physics_starts_when_shown_and_publishes_positions() {
         let notes = synthetic_notes(40, 2);
         let mut graph = GraphState::default();
+        graph.lens = Lens::OFF;
         graph.set_notes(&notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
@@ -1924,8 +1948,44 @@ pub(crate) mod tests {
         let world = graph.positions()[7];
         let screen = graph.camera.to_screen(world);
         assert_eq!(graph.node_at(screen), Some(7));
+        // With the lens on, a node is found where the lens draws it, for every node.
+        graph.lens = Lens { d: 0.6 };
+        for index in 0..40 {
+            let seen = graph.to_screen(graph.positions()[index]);
+            let found = graph.node_at(seen).expect("a node under its own centre");
+            let there = graph.to_screen(graph.positions()[found]);
+            assert!(
+                found == index
+                    || (there[0] - seen[0]).hypot(there[1] - seen[1]) <= graph.radius(found) + 4.0
+            );
+            let back = graph.to_world(seen);
+            let world = graph.positions()[index];
+            assert!((back[0] - world[0]).abs() < 0.05 && (back[1] - world[1]).abs() < 0.05);
+        }
         graph.hide();
         assert!(!graph.awake());
+    }
+
+    #[test]
+    fn a_pan_keeps_the_grabbed_point_under_the_pointer_through_the_lens() {
+        let lens = Lens { d: 0.6 };
+        let mut camera = Camera::default();
+        camera.viewport = [1200.0, 800.0];
+        camera.zoom = 1.7;
+        camera.center = [30.0, -12.0];
+        let vp = camera.viewport;
+        let mut last = [980.0, 150.0];
+        let grabbed = camera.to_world(lens.inverse(vp, last));
+        for at in [[960.0, 190.0], [700.0, 420.0], [300.0, 700.0], [20.0, 30.0]] {
+            let delta = {
+                let (from, to) = (lens.inverse(vp, last), lens.inverse(vp, at));
+                [to[0] - from[0], to[1] - from[1]]
+            };
+            camera.pan_by(delta);
+            let under = lens.forward(vp, camera.to_screen(grabbed));
+            assert!((under[0] - at[0]).abs() < 0.01 && (under[1] - at[1]).abs() < 0.01);
+            last = at;
+        }
     }
 
     /// `n` notes spread over the folders, each linking to a few earlier ones. Built in memory

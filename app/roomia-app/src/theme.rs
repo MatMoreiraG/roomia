@@ -156,6 +156,7 @@ pub struct Theme {
     pub opacity: Opacity,
     pub transparency: Transparency,
     pub motion: Motion,
+    pub graph: GraphTheme,
     pub terminal: TerminalTheme,
     /// Hue of each agent program (`claude`, `codex`...), used for dots, cards and chairs.
     /// Programs not listed use `neutral`.
@@ -490,6 +491,20 @@ pub struct Motion {
     pub merge_pulse_ms: u64,
 }
 
+/// The Memory tab's graph.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GraphTheme {
+    /// Fisheye lens strength: the middle looks bigger than the corners. 0 turns it off.
+    pub lens: f32,
+}
+
+impl Default for GraphTheme {
+    fn default() -> Self {
+        Self { lens: 0.6 }
+    }
+}
+
 /// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
 /// `selection`, which is laid over `background`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -589,6 +604,7 @@ impl Default for Theme {
             opacity: Opacity::default(),
             transparency: Transparency::default(),
             motion: Motion::default(),
+            graph: GraphTheme::default(),
             terminal: TerminalTheme::default(),
             tints: [
                 ("claude", tint(108, 152, 112)),
@@ -895,6 +911,12 @@ impl Theme {
                 t.opacity
             ));
         }
+        if !(0.0..=1.0).contains(&self.graph.lens) {
+            return Err(format!(
+                "graph.lens must be between 0 and 1, not {}",
+                self.graph.lens
+            ));
+        }
         let s = &self.sizes;
         for (name, value) in [
             ("text", s.text),
@@ -1184,7 +1206,14 @@ mod tests {
         assert_eq!(back.icons, theme.icons);
         assert_eq!(back.colors.folders, theme.colors.folders);
         assert_eq!(back.motion, theme.motion);
+        let lensed = Theme::parse("[graph]\nlens = 0.25\n").unwrap();
+        assert_eq!(lensed.graph.lens, 0.25);
+        assert_eq!(Theme::parse(&lensed.to_toml()).unwrap().graph, lensed.graph);
+        assert_eq!(Theme::parse("[graph]\nlens = 0\n").unwrap().graph.lens, 0.0);
         for bad in [
+            "[graph]\nlens = -0.1\n",
+            "[graph]\nlens = 1.5\n",
+            "[graph]\nlens = nan\n",
             "[layout]\nsidebar_side = \"top\"\n",
             "[layout]\ntabs = []\n",
             "[layout]\ntabs = [\"leader\", \"leader\"]\n",

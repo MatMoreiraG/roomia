@@ -16,6 +16,7 @@ use super::{
     },
     widgets::{button, hsla, note as note_message},
 };
+use crate::state::graph_lens::Lens;
 use crate::state::graph_importance::{WORLD_RADIUS, world_radius};
 use crate::state::{
     graph_sim::Vec2,
@@ -39,6 +40,7 @@ impl RoomiaApp {
                 .into_any_element();
         }
         self.memory.graph.show();
+        self.memory.graph.lens = Lens { d: theme.graph.lens };
         let wants_frame = self.memory.graph.advance(Instant::now());
         let graph_state = &self.memory.graph;
         let selected = self
@@ -327,7 +329,7 @@ impl RoomiaApp {
                 let Some(world) = graph.positions().get(node).copied() else {
                     return;
                 };
-                let pointer = graph.camera.to_world(at);
+                let pointer = graph.to_world(at);
                 graph.drag = Drag::Node {
                     node,
                     grab: [world[0] - pointer[0], world[1] - pointer[1]],
@@ -371,7 +373,7 @@ impl RoomiaApp {
                     last: at,
                     moved: moved + (at[0] - last[0]).abs() + (at[1] - last[1]).abs(),
                 };
-                let pointer = graph.camera.to_world(at);
+                let pointer = graph.to_world(at);
                 graph.pin(node, [pointer[0] + grab[0], pointer[1] + grab[1]]);
                 cx.notify();
             }
@@ -381,7 +383,11 @@ impl RoomiaApp {
                 velocity,
                 moved,
             } => {
-                let delta = [at[0] - last[0], at[1] - last[1]];
+                // The grabbed point of the world stays under the pointer: move by what the
+                // pointer moved before the lens, so the map slides under it.
+                let (vp, lens) = (graph.camera.viewport, graph.lens);
+                let (from, to) = (lens.inverse(vp, last), lens.inverse(vp, at));
+                let delta = [to[0] - from[0], to[1] - from[1]];
                 let now = Instant::now();
                 let dt = now.duration_since(when).as_secs_f32().max(1e-3);
                 graph.drag = Drag::Pan {
@@ -460,10 +466,10 @@ impl RoomiaApp {
             return;
         }
         // About 15% per wheel notch; trackpads give smaller steps.
-        self.memory
-            .graph
-            .camera
-            .zoom_at(at, (amount * 0.0087).exp());
+        // The anchor is the pointer before the lens, so the world point under it stays there.
+        let graph = &mut self.memory.graph;
+        let anchor = graph.lens.inverse(graph.camera.viewport, at);
+        graph.camera.zoom_at(anchor, (amount * 0.0087).exp());
         cx.notify();
     }
 }

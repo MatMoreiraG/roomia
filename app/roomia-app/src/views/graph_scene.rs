@@ -135,17 +135,28 @@ pub(super) fn build_scene(
     let camera = graph.camera;
     let zoom = camera.zoom;
     let size = camera.viewport;
+    let lens = graph.lens;
     // The held node sits under the pointer now, not one physics tick later.
     let held = match graph.drag {
         Drag::Node {
             node, grab, last, ..
-        } if node < n => Some((node, [last[0] + grab[0] * zoom, last[1] + grab[1] * zoom])),
+        } if node < n => {
+            // The grab is in world units: add it before the lens, not after.
+            let pointer = lens.inverse(size, last);
+            Some((
+                node,
+                lens.forward(
+                    size,
+                    [pointer[0] + grab[0] * zoom, pointer[1] + grab[1] * zoom],
+                ),
+            ))
+        }
         _ => None,
     };
     let at = |index: usize| -> Vec2 {
         match held {
             Some((node, point)) if node == index => point,
-            _ => camera.to_screen(positions[index]),
+            _ => graph.to_screen(positions[index]),
         }
     };
     // Importance rank, 0 first; `heft` flips it so that bigger sorts first.
@@ -158,8 +169,23 @@ pub(super) fn build_scene(
     // A crowded view of a big graph draws clusters (point mode): the grid says how crowded
     // without looking at the nodes.
     let reach = graph.max_radius() + 2.0;
-    let lo = camera.to_world([-reach, -reach]);
-    let hi = camera.to_world([size[0] + reach, size[1] + reach]);
+    // The lens keeps the corners and pulls the middle out, so the world's box is that of the
+    // corners seen back through it.
+    let corners = [
+        [-reach, -reach],
+        [size[0] + reach, -reach],
+        [-reach, size[1] + reach],
+        [size[0] + reach, size[1] + reach],
+    ]
+    .map(|corner| graph.to_world(corner));
+    let lo = [
+        corners.iter().fold(f32::MAX, |m, c| m.min(c[0])),
+        corners.iter().fold(f32::MAX, |m, c| m.min(c[1])),
+    ];
+    let hi = [
+        corners.iter().fold(f32::MIN, |m, c| m.max(c[0])),
+        corners.iter().fold(f32::MIN, |m, c| m.max(c[1])),
+    ];
     let indexed = graph.space.indexed();
     let points = graph
         .space
@@ -221,9 +247,11 @@ pub(super) fn build_scene(
         if count == 0 {
             continue;
         }
-        let center = camera.to_screen(world);
-        let rms = rms * zoom;
-        let reach = rms * 1.25 + 24.0 * zoom.min(1.5);
+        let flat = camera.to_screen(world);
+        let center = lens.forward(size, flat);
+        let magnify = lens.scale(size, flat);
+        let rms = rms * zoom * magnify;
+        let reach = rms * 1.25 + 24.0 * zoom.min(1.5) * magnify;
         if !inside(center, reach) {
             continue;
         }
@@ -283,7 +311,6 @@ pub(super) fn build_scene(
     }
 
     // Links, dimmed under a hover except the hovered node's own, which are drawn last.
-    let width = (1.1 * zoom).clamp(0.6, 3.2);
     let (mut dim, mut normal, mut lit) = (Vec::new(), Vec::new(), Vec::new());
     let mut add_link = |from: usize, a: Vec2, b: Vec2, touches: bool| {
         let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
@@ -298,6 +325,10 @@ pub(super) fn build_scene(
         if !curved && length < 1.5 {
             return;
         }
+        // A link is as thick as the lens makes things where it is: `a` and `b` are already
+        // through the lens, so look at where its middle was before.
+        let middle = lens.inverse(size, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+        let width = (1.1 * zoom * lens.scale(size, middle)).clamp(0.6, 3.2);
         let shape = EdgeShape {
             from: a,
             to: b,
@@ -328,8 +359,8 @@ pub(super) fn build_scene(
                         break 'links;
                     }
                     drawn += 1;
-                    let a = camera.to_screen(clusters.points[cluster].at);
-                    let b = camera.to_screen(clusters.points[other].at);
+                    let a = graph.to_screen(clusters.points[cluster].at);
+                    let b = graph.to_screen(clusters.points[other].at);
                     add_link(node as usize, a, b, false);
                 }
             }
@@ -401,7 +432,7 @@ pub(super) fn build_scene(
                 fill = fill.fade(0.22);
             }
             nodes.push(NodeDraw {
-                at: camera.to_screen(point.at),
+                at: graph.to_screen(point.at),
                 radius: radius(point.best).min(cell * 0.6).max(1.6),
                 fill,
                 ring: base,
@@ -793,12 +824,14 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
 mod tests {
     use super::*;
     use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
+    use crate::state::graph_lens::Lens;
     use crate::state::memory::{Viewport, note_title};
     use std::time::Instant;
 
     /// Shows the graph for `notes` in an 1200 by 800 view and waits until the physics sleeps.
     fn settled(notes: &[MemoryNote]) -> GraphState {
         let mut graph = GraphState::default();
+        graph.lens = Lens::OFF;
         graph.set_notes(notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
@@ -856,6 +889,7 @@ mod tests {
     /// 1200 by 800 view, physics paused: fast enough for thousands of notes in a debug test.
     fn placed(notes: &[MemoryNote]) -> GraphState {
         let mut graph = GraphState::default();
+        graph.lens = Lens::OFF;
         graph.set_notes(notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],

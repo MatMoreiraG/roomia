@@ -170,6 +170,12 @@ pub const APPEARANCE: &[Row] = &[
         "Off: a line that does not fit is cut with an ellipsis.",
     ),
     row(
+        "graph.lens",
+        "Memory graph lens",
+        RowKind::Decimal,
+        "0 to 1: how much the middle of the graph looks bigger than the corners. 0 is off.",
+    ),
+    row(
         "transparency.enabled",
         "See-through window",
         RowKind::Toggle,
