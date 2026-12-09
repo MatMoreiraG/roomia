@@ -2123,10 +2123,12 @@ impl SettingsWindow {
             .border(px(s.card_border_width))
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(style.shadow_blur)),
-            ])
+            .when(super::motion::shadow(), |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(style.shadow_blur)),
+                ])
+            })
             .occlude()
     }
 

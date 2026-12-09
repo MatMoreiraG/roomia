@@ -130,10 +130,12 @@ impl RoomiaApp {
             .border_1()
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .shadow(vec![
-                gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(theme.card.shadow_blur)),
-            ])
+            .when(super::motion::shadow(), |el| {
+                el.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(theme.card.shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(theme.card.shadow_blur)),
+                ])
+            })
             .text_size(px(s.text_label))
             .text_color(hsla(c.muted))
             .child(
