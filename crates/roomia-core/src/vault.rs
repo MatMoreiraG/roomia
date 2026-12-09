@@ -1581,6 +1581,58 @@ mod scan_cache_tests {
     }
 
     #[test]
+    fn old_index_without_newer_fields_loads_and_upgrades() {
+        let setup = Setup::with_notes(3);
+        // An index as an older roomia wrote it: no cache, no head, entries with a digest only.
+        let old = r#"{"notes": {
+            "knowledge/note-0.md": {"digest": "stale-digest"},
+            "knowledge/gone.md": {}
+        }}"#;
+        fs::write(&setup.vault.index_path, old).expect("write old index");
+        let loaded = setup.vault.load_index();
+        assert_eq!(loaded.notes.len(), 2, "the old index still loads");
+        assert_eq!(loaded.notes["knowledge/note-0.md"].digest, "stale-digest");
+
+        let (listed, reads) = setup.scan();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(
+            reads.len(),
+            3,
+            "nothing in the old index is trusted blindly"
+        );
+        let index = setup.vault.load_index();
+        assert!(!index.notes.contains_key("knowledge/gone.md"));
+        let text = fs::read_to_string(setup.path("note-0")).expect("note");
+        assert_eq!(
+            index.notes["knowledge/note-0.md"].digest,
+            hex(&Sha256::digest(text.as_bytes())),
+            "the entry is rebuilt from the file"
+        );
+        assert!(setup.scan().1.is_empty(), "and the next scan reads nothing");
+    }
+
+    /// Timing for the plan's 5k-note figure: `cargo test -p roomia-core scan_5k -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "timing only"]
+    fn scan_5k_notes_timing() {
+        let setup = Setup::with_notes(5000);
+        let time = |label: &str| {
+            let start = std::time::Instant::now();
+            let (listed, reads) = setup.scan();
+            println!(
+                "{label}: {} notes, {} files read, {:?}",
+                listed.len(),
+                reads.len(),
+                start.elapsed()
+            );
+        };
+        time("cold");
+        time("warm");
+        time("warm again");
+    }
+
+    #[test]
     fn removed_and_new_notes_show_up_and_the_index_follows() {
         let setup = Setup::with_notes(4);
         setup.scan();
