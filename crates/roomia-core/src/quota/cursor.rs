@@ -34,9 +34,9 @@ const WINDOW: &str = "Usage";
 
 /// Whether `Usage: N%` is the share still LEFT (`true`) or the share used (`false`).
 ///
-/// Not settled: on the free plan `agent usage` printed `Usage: 0%` while a real call was refused
+/// Confirmed 2026-12-09: on the free plan `agent usage` printed `Usage: 0%` while real calls were refused
 /// with "You've hit your usage limit", which fits 0% left. If a later reading shows the other way
-/// round, flip this one constant; nothing else depends on it.
+/// round, flip this one constant; nothing else depends on it. The owner saw calls still refused at 0%.
 const USAGE_IS_REMAINING: bool = true;
 
 /// Percent used, from the percent `agent usage` printed (see [`USAGE_IS_REMAINING`]).
