@@ -48,6 +48,7 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
         vault_root: vault.root().to_owned(),
         notes,
         obsidian_installed: find_obsidian().is_some(),
+        critical: vault.critical_paths(),
     })
 }
 
@@ -275,7 +276,12 @@ mod tests {
         .unwrap();
 
         let without_logs = read(&room_path, false).unwrap();
-        assert!(without_logs.notes.iter().any(|note| note.path == "Start.md"));
+        assert!(
+            without_logs
+                .notes
+                .iter()
+                .any(|note| note.path == "Start.md")
+        );
         assert!(
             !without_logs
                 .notes

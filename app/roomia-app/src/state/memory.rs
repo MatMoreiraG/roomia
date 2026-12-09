@@ -12,6 +12,9 @@ use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness
 
 use gpui::SharedString;
 
+use super::graph_importance::{
+    Importance, ImportanceParams, WORLD_RADIUS, importance, world_radius,
+};
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -69,6 +72,8 @@ pub struct Snapshot {
     pub vault_root: PathBuf,
     pub notes: Vec<MemoryNote>,
     pub obsidian_installed: bool,
+    /// `[vault] critical_paths` from room.toml: path prefixes whose notes lead the graph.
+    pub critical: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +121,10 @@ pub struct GraphState {
     pub camera: Camera,
     pub edges: Vec<(usize, usize)>,
     pub degree: Vec<u32>,
+    /// How much each note matters (backlinks, type, freshness): sizes, orders and ranks nodes.
+    pub importance: Importance,
+    /// The largest radius any node can have, in world units.
+    pub max_world_radius: f32,
     /// Linked notes, both directions, per note.
     pub neighbours: Vec<Vec<usize>>,
     /// Index into [`FOLDERS`], or `FOLDERS.len()` for anything else.
@@ -195,7 +204,7 @@ pub struct Cluster {
 }
 
 impl Clusters {
-    fn build(points: &[Vec2], degree: &[u32], edges: &[(usize, usize)], cell: f32) -> Self {
+    fn build(points: &[Vec2], rank: &Importance, edges: &[(usize, usize)], cell: f32) -> Self {
         let key = |p: Vec2| ((p[1] / cell).floor() as i32, (p[0] / cell).floor() as i32);
         let mut keyed: Vec<((i32, i32), u32)> = points
             .iter()
@@ -207,7 +216,6 @@ impl Clusters {
         let mut clusters: Vec<Cluster> = Vec::new();
         let mut sums: Vec<[f64; 2]> = Vec::new();
         let mut of_node = vec![0u32; points.len()];
-        let links_of = |index: usize| degree.get(index).copied().unwrap_or(0);
         for &(k, index) in &keyed {
             let index = index as usize;
             if keys.last() != Some(&k) {
@@ -222,7 +230,7 @@ impl Clusters {
             let c = clusters.len() - 1;
             let cluster = &mut clusters[c];
             cluster.count += 1;
-            if links_of(index) > links_of(cluster.best) {
+            if rank.rank_of(index) < rank.rank_of(cluster.best) {
                 cluster.best = index;
             }
             sums[c][0] += f64::from(points[index][0]);
@@ -469,9 +477,18 @@ impl Space {
 }
 
 impl GraphState {
-    pub(crate) fn set_notes(&mut self, notes: &[MemoryNote]) {
+    pub(crate) fn set_notes(&mut self, notes: &[MemoryNote], critical: &[String]) {
         self.edges = graph_edges(notes);
         self.degree = vec![0; notes.len()];
+        self.importance = importance(
+            notes,
+            &self.edges,
+            critical,
+            None,
+            chrono::Utc::now().date_naive(),
+            &ImportanceParams::default(),
+        );
+        self.max_world_radius = WORLD_RADIUS.1;
         self.neighbours = vec![Vec::new(); notes.len()];
         for &(from, to) in &self.edges {
             if from == to {
@@ -632,7 +649,7 @@ impl GraphState {
         }
         let built = Rc::new(Clusters::build(
             self.positions(),
-            &self.degree,
+            &self.importance,
             &self.edges,
             2f32.powi(level),
         ));
@@ -689,9 +706,17 @@ impl GraphState {
         self.camera.fit();
     }
 
-    /// Screen radius of a node with `degree` links at the current zoom.
-    pub fn radius(&self, degree: u32) -> f32 {
-        node_radius(degree, self.camera.zoom)
+    /// Screen radius of note `index` at the current zoom.
+    pub fn radius(&self, index: usize) -> f32 {
+        screen_radius(
+            world_radius(self.importance.score_of(index)),
+            self.camera.zoom,
+        )
+    }
+
+    /// The largest screen radius any node can have at the current zoom.
+    pub fn max_radius(&self) -> f32 {
+        screen_radius(self.max_world_radius.max(WORLD_RADIUS.1), self.camera.zoom)
     }
 
     /// The node under a point of the graph (pixels from its top left), if any.
@@ -704,7 +729,7 @@ impl GraphState {
                 return;
             };
             let screen = self.camera.to_screen(*world);
-            let radius = self.radius(self.degree.get(index).copied().unwrap_or(0)) + slack;
+            let radius = self.radius(index) + slack;
             let d2 = (screen[0] - at[0]).powi(2) + (screen[1] - at[1]).powi(2);
             // Ties go to the lower index, as a scan in order would give.
             if d2 <= radius * radius
@@ -715,7 +740,7 @@ impl GraphState {
         };
         // No node is wider than the largest radius, so only cells that close can hold it.
         let zoom = self.camera.zoom.max(1e-3);
-        let reach = (node_radius(u32::MAX, zoom) + slack) / zoom;
+        let reach = (self.max_radius() + slack) / zoom;
         let world = self.camera.to_world(at);
         let lo = [world[0] - reach, world[1] - reach];
         let hi = [world[0] + reach, world[1] + reach];
@@ -740,9 +765,8 @@ impl GraphState {
 /// Screen pixels kept free around a fitted graph.
 pub const FIT_MARGIN: f32 = 36.0;
 
-/// A node's radius on screen: a little larger with more links, scaled by zoom within limits.
-pub fn node_radius(degree: u32, zoom: f32) -> f32 {
-    let world = 5.0 + 1.6 * (degree as f32).sqrt().min(6.0);
+/// A radius on screen: the world radius scaled by zoom, within limits.
+pub fn screen_radius(world: f32, zoom: f32) -> f32 {
     (world * zoom).clamp(1.6, 30.0)
 }
 
@@ -823,8 +847,7 @@ pub fn outcome_tone(outcome: &str) -> OutcomeTone {
     }
     if matches!(lower.as_str(), "merged" | "done" | "ok" | "passed") {
         OutcomeTone::Good
-    } else if matches!(lower.as_str(), "failed" | "error" | "killed")
-        || lower.starts_with("failed")
+    } else if matches!(lower.as_str(), "failed" | "error" | "killed") || lower.starts_with("failed")
     {
         OutcomeTone::Bad
     } else if matches!(
@@ -1027,7 +1050,11 @@ impl MemoryTab {
             .map(|(index, note)| (index, note.clone()))
             .unzip();
         self.graph_indices = indices;
-        self.graph.set_notes(&filtered);
+        let critical = match &self.snapshot {
+            Some(Ok(snapshot)) => snapshot.critical.clone(),
+            _ => Vec::new(),
+        };
+        self.graph.set_notes(&filtered, &critical);
     }
 
     #[cfg(test)]
@@ -1444,7 +1471,9 @@ pub fn bulletin_entries(notes: &[MemoryNote], filter: &BulletinFilter) -> Vec<Bu
         .map(str::to_ascii_lowercase);
     let about_raw = filter.about.trim();
     let about_lower = about_raw.to_ascii_lowercase();
-    let about_target = (!about_raw.is_empty()).then(|| resolve_link(notes, about_raw)).flatten();
+    let about_target = (!about_raw.is_empty())
+        .then(|| resolve_link(notes, about_raw))
+        .flatten();
 
     let mut entries: Vec<BulletinEntry> = notes
         .iter()
@@ -1605,11 +1634,7 @@ pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
                     .any(|alias| alias.eq_ignore_ascii_case(target))
             })
         })
-        .or_else(|| {
-            notes
-                .iter()
-                .position(|note| md_stem(&note.path) == stem)
-        })
+        .or_else(|| notes.iter().position(|note| md_stem(&note.path) == stem))
         .or_else(|| {
             notes.iter().position(|note| {
                 note.note
@@ -1803,7 +1828,7 @@ pub(crate) mod tests {
             colors.folder_color(note_folder(&notes[1].path))
         );
         let mut graph = GraphState::default();
-        graph.set_notes(&notes);
+        graph.set_notes(&notes, &[]);
         assert_eq!(graph.folders, ["decisions", "knowledge", "log"]);
         assert_eq!(&*graph.info[0].folder, "knowledge");
     }
@@ -1844,7 +1869,7 @@ pub(crate) mod tests {
             note("elsewhere/c.md", "", "created: 2001-01-01"),
         ];
         let mut graph = GraphState::default();
-        graph.set_notes(&notes);
+        graph.set_notes(&notes, &[]);
         assert_eq!(graph.edges, [(0, 1), (0, 2), (1, 0)]);
         assert_eq!(graph.degree, [3, 2, 1]);
         assert_eq!(graph.neighbours, [vec![1, 2], vec![0], vec![0]]);
@@ -1863,15 +1888,18 @@ pub(crate) mod tests {
         // Nothing is placed until the physics has published positions for these notes.
         assert!(graph.positions().is_empty());
         assert_eq!(graph.node_at([0.0, 0.0]), None);
-        assert!(node_radius(25, 1.0) > node_radius(0, 1.0));
-        assert_eq!(node_radius(0, 0.0001), 1.6);
+        assert_eq!(graph.importance.score.len(), 3);
+        // The size follows importance, not links: the decision note outranks the others.
+        assert!(graph.radius(1) >= graph.radius(2));
+        assert_eq!(screen_radius(4.0, 0.0001), 1.6);
+        assert_eq!(screen_radius(18.0, 100.0), 30.0);
     }
 
     #[test]
     fn the_graph_physics_starts_when_shown_and_publishes_positions() {
         let notes = synthetic_notes(40, 2);
         let mut graph = GraphState::default();
-        graph.set_notes(&notes);
+        graph.set_notes(&notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
             size: [800.0, 600.0],
@@ -2027,6 +2055,7 @@ pub(crate) mod tests {
             vault_root: PathBuf::from("/tmp/vault"),
             notes,
             obsidian_installed: false,
+            critical: Vec::new(),
         }
     }
 
@@ -2037,9 +2066,26 @@ pub(crate) mod tests {
     #[ignore]
     fn set_snapshot_sync_graph_cost() {
         const MIX: [&str; 20] = [
-            "modules", "modules", "modules", "modules", "modules", "modules", "files", "files",
-            "files", "files", "files", "files", "concepts", "concepts", "problems", "problems",
-            "decisions", "decisions", "sessions", "sessions",
+            "modules",
+            "modules",
+            "modules",
+            "modules",
+            "modules",
+            "modules",
+            "files",
+            "files",
+            "files",
+            "files",
+            "files",
+            "files",
+            "concepts",
+            "concepts",
+            "problems",
+            "problems",
+            "decisions",
+            "decisions",
+            "sessions",
+            "sessions",
         ];
         for n in [5_000usize, 50_000] {
             let mut state = 0x1234_5678_u64;
@@ -2175,8 +2221,11 @@ pub(crate) mod tests {
 
         // Clusters: every node in exactly one, found by a rectangle, links once per pair.
         let edges: Vec<(usize, usize)> = (1..points.len()).map(|i| (i, i / 2)).collect();
-        let degree = vec![1; points.len()];
-        let clusters = Clusters::build(&points, &degree, &edges, 64.0);
+        let rank = Importance {
+            score: vec![0.0; points.len()],
+            rank: (0..points.len() as u32).collect(),
+        };
+        let clusters = Clusters::build(&points, &rank, &edges, 64.0);
         let total: u32 = clusters.points.iter().map(|cluster| cluster.count).sum();
         assert_eq!(total as usize, points.len());
         let mut all = Vec::new();

@@ -148,15 +148,16 @@ pub(super) fn build_scene(
             _ => camera.to_screen(positions[index]),
         }
     };
-    let degree = |index: usize| graph.degree.get(index).copied().unwrap_or(0);
-    let radius = |index: usize| graph.radius(degree(index));
+    // Importance rank, 0 first; `heft` flips it so that bigger sorts first.
+    let heft = |index: usize| u32::MAX - graph.importance.rank_of(index);
+    let radius = |index: usize| graph.radius(index);
     let inside = |p: Vec2, margin: f32| {
         p[0] >= -margin && p[1] >= -margin && p[0] <= size[0] + margin && p[1] <= size[1] + margin
     };
 
     // A crowded view of a big graph draws clusters (point mode): the grid says how crowded
     // without looking at the nodes.
-    let reach = memory::node_radius(u32::MAX, zoom) + 2.0;
+    let reach = graph.max_radius() + 2.0;
     let lo = camera.to_world([-reach, -reach]);
     let hi = camera.to_world([size[0] + reach, size[1] + reach]);
     let indexed = graph.space.indexed();
@@ -381,13 +382,14 @@ pub(super) fn build_scene(
         }
     };
 
-    // Nodes back to front: dimmed first, then by links, so hubs and the lit ones sit on top.
-    // The index breaks ties, so big graphs (visible in grid order) draw the same every frame.
-    let key = |index: usize| (graph.lit(index), hover == Some(index), degree(index), index);
+    // Nodes back to front: dimmed first, then by importance, so the important and the lit ones
+    // sit on top. The index breaks ties, so big graphs (visible in grid order) draw the same
+    // every frame.
+    let key = |index: usize| (graph.lit(index), hover == Some(index), heft(index), index);
     let mut nodes = Vec::new();
     if let Some((clusters, cell)) = &clusters {
         let mut order = shown_clusters.clone();
-        order.sort_by_key(|&cluster| (degree(clusters.points[cluster].best), cluster));
+        order.sort_by_key(|&cluster| (heft(clusters.points[cluster].best), cluster));
         nodes.reserve(order.len() + visible.len());
         for cluster in order {
             let point = clusters.points[cluster];
@@ -447,7 +449,7 @@ pub(super) fn build_scene(
                 return None;
             }
             let class = 4 * u8::from(hover == Some(index)) + 2 * u8::from(lit) + u8::from(chosen);
-            Some((class, degree(index), usize::MAX - index, index))
+            Some((class, heft(index), usize::MAX - index, index))
         })
         .collect();
     let candidates = picks.len();
@@ -797,7 +799,7 @@ mod tests {
     /// Shows the graph for `notes` in an 1200 by 800 view and waits until the physics sleeps.
     fn settled(notes: &[MemoryNote]) -> GraphState {
         let mut graph = GraphState::default();
-        graph.set_notes(notes);
+        graph.set_notes(notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
             size: [1200.0, 800.0],
@@ -837,13 +839,9 @@ mod tests {
             assert!(edge_path(batch, Point::default()).is_some());
         }
 
-        let hovered = graph
-            .degree
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, d)| **d)
-            .unwrap()
-            .0;
+        let hovered = (0..notes.len())
+            .min_by_key(|&index| graph.importance.rank_of(index))
+            .unwrap();
         graph.hover = Some(hovered);
         let lit = build_scene(&graph, None, &theme);
         let title = note_title(&notes[hovered]);
@@ -858,7 +856,7 @@ mod tests {
     /// 1200 by 800 view, physics paused: fast enough for thousands of notes in a debug test.
     fn placed(notes: &[MemoryNote]) -> GraphState {
         let mut graph = GraphState::default();
-        graph.set_notes(notes);
+        graph.set_notes(notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
             size: [1200.0, 800.0],
@@ -903,21 +901,17 @@ mod tests {
         let scene = build_scene(&graph, None, &theme);
         let visible = scene.nodes.len();
         assert!(!scene.labels.is_empty() && scene.labels.len() < visible);
-        let degree_of = |text: &str| {
+        let rank_of = |text: &str| {
             let index = graph
                 .info
                 .iter()
                 .position(|info| info.stem.as_ref() == text)
                 .unwrap();
-            graph.degree[index]
+            graph.importance.rank_of(index)
         };
-        let shown_min = scene
-            .labels
-            .iter()
-            .map(|l| degree_of(&l.text))
-            .min()
-            .unwrap();
-        let hidden_max = graph
+        // Rank 0 is the most important: shown names have lower ranks than the hidden ones.
+        let shown_worst = scene.labels.iter().map(|l| rank_of(&l.text)).max().unwrap();
+        let hidden_best = graph
             .info
             .iter()
             .enumerate()
@@ -927,10 +921,10 @@ mod tests {
                     && (0.0..800.0).contains(&p[1])
                     && !scene.labels.iter().any(|l| l.text == info.stem)
             })
-            .map(|(index, _)| graph.degree[index])
-            .max()
-            .unwrap_or(0);
-        assert!(shown_min >= hidden_max, "{shown_min} < {hidden_max}");
+            .map(|(index, _)| graph.importance.rank_of(index))
+            .min()
+            .unwrap_or(u32::MAX);
+        assert!(shown_worst <= hidden_best, "{shown_worst} > {hidden_best}");
         // Zoomed in: every visible name, in full, as before.
         zoom_to(&mut graph, LABEL_ZOOM);
         let scene = build_scene(&graph, None, &theme);
@@ -969,7 +963,7 @@ mod tests {
         assert!(scene.labels.len() <= LABEL_LIMIT);
 
         let hub = (0..notes.len())
-            .max_by_key(|&index| graph.degree[index])
+            .min_by_key(|&index| graph.importance.rank_of(index))
             .unwrap();
         graph.hover = Some(hub);
         let scene = build_scene(&graph, Some(hub), &theme);
@@ -994,7 +988,7 @@ mod tests {
         let brute = (0..notes.len())
             .filter(|&index| {
                 let p = graph.camera.to_screen(graph.positions()[index]);
-                let r = graph.radius(graph.degree[index]) + 2.0;
+                let r = graph.radius(index) + 2.0;
                 p[0] >= -r && p[1] >= -r && p[0] <= 1200.0 + r && p[1] <= 800.0 + r
             })
             .count();

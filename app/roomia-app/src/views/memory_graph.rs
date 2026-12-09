@@ -16,6 +16,7 @@ use super::{
     },
     widgets::{button, hsla, note as note_message},
 };
+use crate::state::graph_importance::{WORLD_RADIUS, world_radius};
 use crate::state::{
     graph_sim::Vec2,
     memory::{Drag, MemoryView, Viewport},
@@ -203,8 +204,10 @@ impl RoomiaApp {
             if info.faded {
                 color = color.fade(theme.opacity.missing);
             }
-            let degree = graph.degree.get(index).copied().unwrap_or(0);
-            (at, 1.6 + 0.5 * (degree as f32).sqrt().min(4.0), color)
+            // 1.6 to 3.6 px across the world radius range, so it follows the big graph's sizes.
+            let (small, large) = WORLD_RADIUS;
+            let size = (world_radius(graph.importance.score_of(index)) - small) / (large - small);
+            (at, 1.6 + 2.0 * size, color)
         };
         type Dot = (Vec2, f32, Color);
         let (nodes, edges): (Vec<Dot>, Vec<(usize, usize)>) = if graph.len() > POINT_LIMIT {
@@ -214,7 +217,12 @@ impl RoomiaApp {
             let clusters = graph.clusters((span / 160.0).log2().ceil() as i32);
             let points = &clusters.points;
             let mut order: Vec<usize> = (0..points.len()).collect();
-            order.sort_by_key(|&k| (graph.degree.get(points[k].best).copied(), k));
+            order.sort_by_key(|&k| {
+                (
+                    std::cmp::Reverse(graph.importance.rank_of(points[k].best)),
+                    k,
+                )
+            });
             let mut slot = vec![0; points.len()];
             for (at, &k) in order.iter().enumerate() {
                 slot[k] = at;
