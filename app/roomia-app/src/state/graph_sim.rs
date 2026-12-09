@@ -2341,4 +2341,33 @@ mod tests {
         camera.pan_by([5.0, 0.0]);
         assert_eq!(camera.resting_zoom(), camera.zoom);
     }
+
+    #[test]
+    fn steps_per_second_follow_the_rate() {
+        // A chain the physics keeps stepping (no cooling) while the rate is measured.
+        let input = GraphInput {
+            keys: (0..40).map(|i| format!("n{i}")).collect(),
+            edges: (1..40).map(|i| (i - 1, i)).collect(),
+            ..GraphInput::default()
+        };
+        let params = Params {
+            alpha_decay: 0.0,
+            sleep_energy: 0.0,
+            ..Params::default()
+        };
+        let runner = SimRunner::start(input, 1, params);
+        let measure = |runner: &SimRunner, rate: u32| {
+            runner.set_rate(rate, usize::MAX);
+            std::thread::sleep(Duration::from_millis(100));
+            let before = runner.published_steps();
+            let start = Instant::now();
+            std::thread::sleep(Duration::from_millis(1000));
+            let steps = runner.published_steps() - before;
+            steps as f32 / start.elapsed().as_secs_f32()
+        };
+        let slow = measure(&runner, 20);
+        let fast = measure(&runner, 80);
+        assert!((12.0..=28.0).contains(&slow), "{slow} steps/s at 20");
+        assert!((55.0..=105.0).contains(&fast), "{fast} steps/s at 80");
+    }
 }

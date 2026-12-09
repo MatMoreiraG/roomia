@@ -15,7 +15,9 @@ use gpui::{
 
 use super::{
     RoomiaApp, globe,
-    graph_scene::{POINT_EDGES, POINT_LIMIT, build_scene, frame_timing, paint_scene},
+    graph_scene::{
+        POINT_EDGES, POINT_LIMIT, build_scene, frame_timing, paint_scene, set_label_limit,
+    },
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -63,6 +65,8 @@ impl RoomiaApp {
             d: theme.graph.lens,
         };
         self.memory.graph.set_density(theme.graph.density);
+        self.memory.graph.set_knobs(self.hardware.knobs);
+        set_label_limit(self.hardware.knobs.graph_label_limit);
         self.memory.graph.take_frame_time();
         let wants_frame = self.memory.graph.advance(Instant::now());
         self.prepare_map_level();
