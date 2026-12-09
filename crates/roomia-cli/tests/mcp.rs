@@ -2315,18 +2315,16 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
     assert!(status.get("board").is_none() && status.get("minutes").is_none());
     assert_eq!(status["board_path"], json!(room.path().join("board.md")));
     assert_eq!(status["jobs"], json!([]));
+    // The cancel confirmed itself, so only the third finish is still unread.
     let unread = status["unread_jobs"].as_array().unwrap();
-    assert_eq!(unread.len(), 2);
-    assert!(unread.iter().any(|job| job["id"] == first));
+    assert_eq!(unread.len(), 1);
     assert!(unread.iter().any(|job| job["id"] == third));
     let batch = data(&replies[1]);
     assert_eq!(batch["pending"], json!([]));
-    assert_eq!(batch["already_delivered"], json!([second]));
+    assert_eq!(batch["already_delivered"], json!([first, second]));
     let finished = batch["finished"].as_array().unwrap();
-    assert_eq!(finished.len(), 2);
-    assert_eq!(finished[0]["status"], "failed");
-    assert!(finished[0]["error"].as_str().unwrap().contains("cancelled"));
-    assert_eq!(finished[1]["status"], "done");
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0]["status"], "done");
     assert_eq!(data(&replies[2])["unread_jobs"], json!([]));
 
     let again = transcript(
