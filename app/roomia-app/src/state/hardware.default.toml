@@ -1,0 +1,111 @@
+# Built-in hardware presets: what the app may spend on weaker hardware.
+# Every level lists every knob; values grow (or, for poll_scale, shrink)
+# monotonically from light to max. A hardware.toml may override any subset.
+
+[auto]
+floor = "light"
+ceiling = "high"
+
+[light.graph]
+max_nodes = 600
+label_limit = 60
+curved_edge_limit = 0
+shadow_limit = 0
+sim_ticks_per_second = 20
+sim_node_cap = 3000
+map_dots_per_region = 20
+
+[light.motion]
+animations = false
+
+[light.effects]
+shadows = "flat"
+transparency = false
+
+[light.live]
+poll_scale = 2.0
+vault = "poll"
+
+[light.terminal]
+scrollback = 2000
+
+[light.memory]
+body_cache = 100
+
+[medium.graph]
+max_nodes = 1500
+label_limit = 150
+curved_edge_limit = 500
+shadow_limit = 200
+sim_ticks_per_second = 30
+sim_node_cap = 10000
+map_dots_per_region = 60
+
+[medium.motion]
+animations = true
+
+[medium.effects]
+shadows = "soft"
+transparency = false
+
+[medium.live]
+poll_scale = 1.5
+vault = "signal"
+
+[medium.terminal]
+scrollback = 5000
+
+[medium.memory]
+body_cache = 300
+
+[high.graph]
+max_nodes = 4000
+label_limit = 300
+curved_edge_limit = 1500
+shadow_limit = 800
+sim_ticks_per_second = 60
+sim_node_cap = 30000
+map_dots_per_region = 150
+
+[high.motion]
+animations = true
+
+[high.effects]
+shadows = "full"
+transparency = true
+
+[high.live]
+poll_scale = 1.0
+vault = "signal"
+
+[high.terminal]
+scrollback = 10000
+
+[high.memory]
+body_cache = 1000
+
+[max.graph]
+max_nodes = 10000
+label_limit = 600
+curved_edge_limit = 4000
+shadow_limit = 2000
+sim_ticks_per_second = 60
+sim_node_cap = 80000
+map_dots_per_region = 400
+
+[max.motion]
+animations = true
+
+[max.effects]
+shadows = "full"
+transparency = true
+
+[max.live]
+poll_scale = 1.0
+vault = "signal"
+
+[max.terminal]
+scrollback = 20000
+
+[max.memory]
+body_cache = 4000
