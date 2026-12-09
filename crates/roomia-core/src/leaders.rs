@@ -980,7 +980,10 @@ mod tests {
         let ready = dir.path().join("ready");
         let mut child = sleeper(
             &run,
-            &format!("(: > '{}'; exec sleep 4) & exec sleep 30", ready.display()),
+            &format!(
+                "trap - HUP; (: > '{}'; exec sleep 4) & exec sleep 30",
+                ready.display()
+            ),
         );
         assert!(wait_until(Duration::from_secs(5), || ready.exists()));
         let rec = record(dir.path(), child.id(), &run);
@@ -1053,7 +1056,7 @@ mod tests {
             ));
             clipboard
         });
-        let mut leader = sleeper(&run, "exec sleep 30");
+        let mut leader = sleeper(&run, "trap - HUP; exec sleep 30");
         let rec = record(dir.path(), leader.id(), &run);
         let result = end(&rec, Grace::default());
         if result.is_err() {
