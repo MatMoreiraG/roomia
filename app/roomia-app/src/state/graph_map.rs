@@ -1,0 +1,1547 @@
+//! Biome map behind the Memory graph: pure functions, no I/O, no GPU.
+//!
+//! Each vault folder (category) is a region of land on a 256×256 grid; regions are loose land
+//! masses in the dark, with no planet outline. Every category has a fixed anchor on a hexagonal
+//! lattice (thinking on top, code on the left and bottom, activity on the right), the same in
+//! every vault, so the user always finds a folder in the same place. The vault seed only bends
+//! the coasts, with low-amplitude domain-warp noise that never moves an anchor.
+//!
+//! A region's radius grows with the square root of its total note importance, up to
+//! [`MAX_GROWTH`] times the starting area; above that the extra weight becomes `density` for the
+//! physics. Ownership is a weighted Voronoi on warped points, cut at distance 1. Fragments the
+//! warp splits off a region become ocean, or go to the neighbour that surrounds them. Weights are
+//! quantized in 5% steps, so a new note moves a coast by a cell or two at most and the same
+//! input gives the same map, bit for bit.
+
+// Wired into the graph scene by a later task.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::{collections::BTreeMap, rc::Rc};
+
+use super::graph_sim::Vec2;
+
+/// Spacing between neighbouring anchors, in world units.
+pub const D: f32 = 780.0;
+/// Starting region radius, in world units.
+pub const R0: f32 = 300.0;
+/// Cells per side of the grid.
+pub const GRID: u16 = 256;
+/// Owner of a cell that belongs to no region.
+pub const OCEAN: u8 = 255;
+/// A region never grows past this many times its starting area.
+pub const MAX_GROWTH: f32 = 2.5;
+/// Domain-warp amplitude, in world units.
+pub const WARP_AMP: f32 = 0.12 * R0;
+/// Domain-warp frequency, per world unit.
+pub const WARP_FREQ: f32 = 1.0 / (0.9 * R0);
+/// Grid margin around the anchors' bounding box, in world units.
+const MARGIN: f32 = 1.6 * R0 * 1.2;
+/// Weights are quantized to powers of this before anything uses them.
+const WEIGHT_STEP: f64 = 1.05;
+/// Ramer-Douglas-Peucker tolerance, in cells.
+const SIMPLIFY_CELLS: f32 = 0.6;
+/// Share of a region's cells a single spawn rank can land in.
+const SPAWN_BAND: f32 = 0.12;
+
+/// √3/2: horizontal step of the hexagonal lattice (0.87 in the plan).
+const H: f32 = 0.866_025_4;
+
+/// Fixed anchors of the known folders, in units of [`D`], y pointing down.
+pub const ANCHORS: &[(&str, Vec2)] = &[
+    ("concepts", [0.0, 0.0]),
+    // Ring 1.
+    ("decisions", [0.0, -1.0]),
+    ("problems", [H, -0.5]),
+    ("agents", [H, 0.5]),
+    ("files", [0.0, 1.0]),
+    ("modules", [-H, 0.5]),
+    ("knowledge", [-H, -0.5]),
+    // Ring 2.
+    ("commands", [-2.0 * H, 0.0]),
+    ("programs", [-2.0 * H, 1.0]),
+    ("settings", [-H, 1.5]),
+    ("screens", [0.0, 2.0]),
+    ("log", [H, 1.5]),
+    ("sessions", [2.0 * H, 1.0]),
+    ("bulletin", [2.0 * H, 0.0]),
+    ("open", [H, -1.5]),
+    ("user", [-H, -1.5]),
+];
+
+/// Lattice sites left for unknown folders and root notes, in units of [`D`], ordered by distance
+/// to the centre, then clockwise from the top. More unknown folders continue on rings 4 and up.
+pub const FREE_SLOTS: &[Vec2] = &[
+    // Ring 2 leftovers.
+    [0.0, -2.0],
+    [2.0 * H, -1.0],
+    [-2.0 * H, -1.0],
+    // Ring 3, √7 from the centre.
+    [H, -2.5],
+    [2.0 * H, -2.0],
+    [3.0 * H, -0.5],
+    [3.0 * H, 0.5],
+    [2.0 * H, 2.0],
+    [H, 2.5],
+    [-H, 2.5],
+    [-2.0 * H, 2.0],
+    [-3.0 * H, 0.5],
+    [-3.0 * H, -0.5],
+    [-2.0 * H, -2.0],
+    [-H, -2.5],
+    // Ring 3 corners.
+    [0.0, -3.0],
+    [3.0 * H, -1.5],
+    [3.0 * H, 1.5],
+    [0.0, 3.0],
+    [-3.0 * H, 1.5],
+    [-3.0 * H, -1.5],
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapInput {
+    /// The vault seed, `Snapshot.map_seed`.
+    pub seed: u64,
+    pub cats: Vec<CatInput>,
+}
+
+/// One category: a top folder, or the vault root's notes under any name not in [`ANCHORS`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CatInput {
+    pub name: String,
+    /// Sum of the importance of its notes.
+    pub weight: f32,
+    pub notes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Region {
+    pub name: String,
+    /// Fixed anchor, world units.
+    pub anchor: Vec2,
+    /// Radius used for the mask, world units.
+    pub radius: f32,
+    /// Deepest cell of the region (pole of inaccessibility): label spot and wall target.
+    pub core: Vec2,
+    /// Closed polygons in world units (the last point joins the first); outer coasts run
+    /// clockwise on screen, holes the other way.
+    pub contours: Vec<Vec<Vec2>>,
+    /// World-space bounding box of the region's cells: (min, max).
+    pub bbox: (Vec2, Vec2),
+    pub cells: u32,
+    /// 1 up to the area ceiling; weight / ceiling weight above it.
+    pub density: f32,
+}
+
+pub struct BiomeMap {
+    /// World position of the grid's top-left corner.
+    pub origin: Vec2,
+    /// Side of a cell, world units.
+    pub cell: f32,
+    pub size: u16,
+    /// Region id per cell, row by row; [`OCEAN`] for none.
+    owner: Vec<u8>,
+    pub regions: Vec<Region>,
+    /// Hash of the quantized input: same key, same map.
+    pub key: u64,
+    /// Per region, its cells by distance to the core.
+    order: Vec<Vec<u32>>,
+}
+
+/// Builds the map again only when the quantized input changes.
+#[derive(Default)]
+pub struct MapCache {
+    last: Option<Rc<BiomeMap>>,
+}
+
+impl MapCache {
+    pub fn get(&mut self, input: &MapInput) -> Rc<BiomeMap> {
+        let sites = resolve(input);
+        let key = key_of(input.seed, &sites);
+        if let Some(map) = &self.last
+            && map.key == key
+        {
+            return map.clone();
+        }
+        let map = Rc::new(build_sites(input.seed, &sites, key));
+        self.last = Some(map.clone());
+        map
+    }
+}
+
+/// A category placed on the lattice, with its weight quantized.
+#[derive(Debug)]
+struct Site {
+    name: String,
+    /// World units.
+    anchor: Vec2,
+    /// `None` without notes: the anchor is reserved, with no land.
+    bucket: Option<i32>,
+}
+
+impl Site {
+    fn weight(&self) -> f32 {
+        self.bucket.map_or(0.0, unbucket)
+    }
+}
+
+fn bucket(weight: f32) -> i32 {
+    if weight.is_finite() && weight > 1e-6 {
+        ((weight as f64).ln() / WEIGHT_STEP.ln()).round() as i32
+    } else {
+        // Notes with no importance still own land, at the smallest weight.
+        -300
+    }
+}
+
+fn unbucket(bucket: i32) -> f32 {
+    (bucket as f64 * WEIGHT_STEP.ln()).exp() as f32
+}
+
+/// The fixed anchors first, then unknown names in alphabetical order on the free slots.
+/// Duplicate names are merged.
+fn resolve(input: &MapInput) -> Vec<Site> {
+    let mut merged: BTreeMap<&str, (f32, u32)> = BTreeMap::new();
+    for cat in &input.cats {
+        let entry = merged.entry(cat.name.as_str()).or_default();
+        if cat.weight.is_finite() {
+            entry.0 += cat.weight.max(0.0);
+        }
+        entry.1 = entry.1.saturating_add(cat.notes);
+    }
+    let bucket_of = |name: &str| {
+        merged
+            .get(name)
+            .filter(|(_, notes)| *notes > 0)
+            .map(|(weight, _)| bucket(*weight))
+    };
+    let mut sites: Vec<Site> = ANCHORS
+        .iter()
+        .map(|(name, at)| Site {
+            name: (*name).to_owned(),
+            anchor: scale(*at, D),
+            bucket: bucket_of(name),
+        })
+        .collect();
+    let unknown = merged
+        .keys()
+        .filter(|name| !ANCHORS.iter().any(|(known, _)| known == *name));
+    for (slot, name) in unknown.enumerate() {
+        sites.push(Site {
+            name: (*name).to_owned(),
+            anchor: scale(free_slot(slot), D),
+            bucket: bucket_of(name),
+        });
+    }
+    sites
+}
+
+fn key_of(seed: u64, sites: &[Site]) -> u64 {
+    let mut hash = Fnv::default();
+    hash.write(&seed.to_le_bytes());
+    for site in sites {
+        hash.write(site.name.as_bytes());
+        hash.write(&[0]);
+        hash.write(&site.anchor[0].to_bits().to_le_bytes());
+        hash.write(&site.anchor[1].to_bits().to_le_bytes());
+        match site.bucket {
+            Some(bucket) => {
+                hash.write(&[1]);
+                hash.write(&bucket.to_le_bytes());
+            }
+            None => hash.write(&[0]),
+        }
+    }
+    hash.0
+}
+
+/// Hash of the quantized input, the [`BiomeMap::key`] [`build`] would produce.
+pub fn key(input: &MapInput) -> u64 {
+    key_of(input.seed, &resolve(input))
+}
+
+pub fn build(input: &MapInput) -> BiomeMap {
+    let sites = resolve(input);
+    let key = key_of(input.seed, &sites);
+    build_sites(input.seed, &sites, key)
+}
+
+fn build_sites(seed: u64, sites: &[Site], key: u64) -> BiomeMap {
+    let size = GRID as usize;
+
+    // Grid: a square around every anchor, reserved ones included, so it does not move when a
+    // folder gains its first note.
+    let mut lo = [f32::MAX; 2];
+    let mut hi = [f32::MIN; 2];
+    for site in sites {
+        for axis in 0..2 {
+            lo[axis] = lo[axis].min(site.anchor[axis]);
+            hi[axis] = hi[axis].max(site.anchor[axis]);
+        }
+    }
+    let side = (hi[0] - lo[0]).max(hi[1] - lo[1]) + 2.0 * MARGIN;
+    let cell = side / size as f32;
+    let origin = [
+        (lo[0] + hi[0]) / 2.0 - side / 2.0,
+        (lo[1] + hi[1]) / 2.0 - side / 2.0,
+    ];
+
+    let live: Vec<&Site> = sites
+        .iter()
+        .filter(|site| site.bucket.is_some())
+        .take(OCEAN as usize)
+        .collect();
+    let mut weights: Vec<f32> = live.iter().map(|site| site.weight()).collect();
+    weights.sort_by(f32::total_cmp);
+    let reference = match weights.len() {
+        0 => 1.0,
+        n if n % 2 == 1 => weights[n / 2],
+        n => (weights[n / 2 - 1] + weights[n / 2]) / 2.0,
+    }
+    .max(1.0);
+    let mut radii: Vec<f32> = live
+        .iter()
+        .map(|site| R0 * (site.weight() / reference).clamp(1.0, MAX_GROWTH).sqrt())
+        .collect();
+    let anchors: Vec<Vec2> = live.iter().map(|site| site.anchor).collect();
+
+    let grid = Grid { size, origin, cell };
+    let warped = warp_field(&grid, seed);
+    let seeds: Vec<usize> = anchors.iter().map(|at| grid.index_of(*at)).collect();
+
+    // Rasterize, then shrink any region the warp pushed past the ceiling and do it again.
+    let ceiling = MAX_GROWTH * std::f32::consts::PI * R0 * R0 / (cell * cell);
+    let mut owner = Vec::new();
+    for _ in 0..8 {
+        owner = rasterize(&grid, &warped, &anchors, &radii);
+        clean_fragments(&mut owner, size, &seeds);
+        let mut counts = vec![0_u32; anchors.len()];
+        for &id in &owner {
+            if id != OCEAN {
+                counts[id as usize] += 1;
+            }
+        }
+        let mut over = false;
+        for (radius, &count) in radii.iter_mut().zip(&counts) {
+            if count as f32 > ceiling {
+                *radius *= (ceiling / count as f32).sqrt() * 0.99;
+                over = true;
+            }
+        }
+        if !over {
+            break;
+        }
+    }
+
+    let depth = chamfer(&owner, size);
+    let mut regions = Vec::with_capacity(live.len());
+    let mut order = Vec::with_capacity(live.len());
+    let mut visited = vec![0_u8; size * size];
+    // One pass over the grid for every region's cells, extent and deepest cell.
+    struct Stats {
+        min: [usize; 2],
+        max: [usize; 2],
+        best: (u32, f32, usize),
+        members: Vec<u32>,
+    }
+    let mut stats: Vec<Stats> = live
+        .iter()
+        .map(|_| Stats {
+            min: [usize::MAX; 2],
+            max: [0; 2],
+            best: (0, f32::MAX, usize::MAX),
+            members: Vec::new(),
+        })
+        .collect();
+    for (index, &own) in owner.iter().enumerate() {
+        let Some(s) = stats.get_mut(own as usize) else {
+            continue;
+        };
+        let (x, y) = (index % size, index / size);
+        s.members.push(index as u32);
+        s.min = [s.min[0].min(x), s.min[1].min(y)];
+        s.max = [s.max[0].max(x), s.max[1].max(y)];
+        if depth[index] >= s.best.0 {
+            let from_anchor = dist2(grid.center(index), anchors[own as usize]);
+            if depth[index] > s.best.0 || from_anchor < s.best.1 {
+                s.best = (depth[index], from_anchor, index);
+            }
+        }
+    }
+    for ((id, site), stat) in live.iter().enumerate().zip(stats) {
+        let id = id as u8;
+        let Stats {
+            min,
+            max,
+            best,
+            members,
+        } = stat;
+        let cells = members.len() as u32;
+        let core = grid.center(best.2);
+        // Squared distances are non-negative, so their bits sort like the values.
+        let mut keyed: Vec<u64> = members
+            .iter()
+            .map(|&index| {
+                (u64::from(dist2(grid.center(index as usize), core).to_bits()) << 32)
+                    | u64::from(index)
+            })
+            .collect();
+        keyed.sort_unstable();
+        let members: Vec<u32> = keyed.into_iter().map(|key| key as u32).collect();
+        let contours = contours(&owner, size, id, (min, max), &mut visited)
+            .into_iter()
+            .map(|ring| ring.into_iter().map(|p| grid.world(p)).collect())
+            .collect();
+        let weight = site.weight();
+        regions.push(Region {
+            name: site.name.clone(),
+            anchor: site.anchor,
+            radius: radii[id as usize],
+            core,
+            contours,
+            bbox: (
+                grid.world([min[0] as f32, min[1] as f32]),
+                grid.world([max[0] as f32 + 1.0, max[1] as f32 + 1.0]),
+            ),
+            cells,
+            density: (weight / (MAX_GROWTH * reference)).max(1.0),
+        });
+        order.push(members);
+    }
+
+    BiomeMap {
+        origin,
+        cell,
+        size: GRID,
+        owner,
+        regions,
+        key,
+        order,
+    }
+}
+
+impl BiomeMap {
+    /// The region owning the cell under a world point; `None` for ocean or off the grid.
+    pub fn owner_at(&self, w: Vec2) -> Option<u8> {
+        let index = self.cell_at(w)?;
+        Some(self.owner[index]).filter(|id| *id != OCEAN)
+    }
+
+    pub fn inside(&self, r: u8, w: Vec2) -> bool {
+        r != OCEAN && self.owner_at(w) == Some(r)
+    }
+
+    /// A deterministic point inside region `r`: `rank_frac` 0 (most important) lands near the
+    /// core, 1 near the far coast; `salt` (a note's hash) picks the cell and the spot in it.
+    /// Off-range ids get the grid's centre.
+    pub fn spawn(&self, r: u8, salt: u64, rank_frac: f32) -> Vec2 {
+        let Some(cells) = self.order.get(r as usize).filter(|cells| !cells.is_empty()) else {
+            let half = self.cell * self.size as f32 / 2.0;
+            return [self.origin[0] + half, self.origin[1] + half];
+        };
+        let n = cells.len();
+        let frac = if rank_frac.is_nan() {
+            0.0
+        } else {
+            rank_frac.clamp(0.0, 1.0)
+        };
+        let band = ((n as f32 * SPAWN_BAND).ceil() as usize).clamp(1, n);
+        let hash = mix64(salt ^ mix64(u64::from(r) + 0x5bd1_e995));
+        let start = (frac * (n - band) as f32).round() as usize;
+        let pick = (start + (unit(hash) * band as f32) as usize).min(n - 1);
+        let index = cells[pick] as usize;
+        let size = self.size as usize;
+        let jitter = [
+            unit(mix64(hash ^ 0x1234_5678)) - 0.5,
+            unit(mix64(hash ^ 0x8765_4321)) - 0.5,
+        ];
+        [
+            self.origin[0] + ((index % size) as f32 + 0.5 + 0.9 * jitter[0]) * self.cell,
+            self.origin[1] + ((index / size) as f32 + 0.5 + 0.9 * jitter[1]) * self.cell,
+        ]
+    }
+
+    /// Region id of a category, if it has land.
+    pub fn region(&self, name: &str) -> Option<u8> {
+        self.regions
+            .iter()
+            .position(|region| region.name == name)
+            .map(|id| id as u8)
+    }
+
+    /// Region id per cell, row by row, [`OCEAN`] for none.
+    pub fn owners(&self) -> &[u8] {
+        &self.owner
+    }
+
+    fn cell_at(&self, w: Vec2) -> Option<usize> {
+        let x = (w[0] - self.origin[0]) / self.cell;
+        let y = (w[1] - self.origin[1]) / self.cell;
+        let size = self.size as f32;
+        if !(x >= 0.0 && x < size && y >= 0.0 && y < size) {
+            return None;
+        }
+        let size = self.size as usize;
+        Some((y as usize).min(size - 1) * size + (x as usize).min(size - 1))
+    }
+}
+
+struct Grid {
+    size: usize,
+    origin: Vec2,
+    cell: f32,
+}
+
+impl Grid {
+    /// Grid coordinates (cells, 0 at the top-left corner) to world.
+    fn world(&self, g: Vec2) -> Vec2 {
+        [
+            self.origin[0] + g[0] * self.cell,
+            self.origin[1] + g[1] * self.cell,
+        ]
+    }
+
+    fn center(&self, index: usize) -> Vec2 {
+        self.world([
+            (index % self.size) as f32 + 0.5,
+            (index / self.size) as f32 + 0.5,
+        ])
+    }
+
+    fn index_of(&self, w: Vec2) -> usize {
+        let clamp = |v: f32| (v.max(0.0) as usize).min(self.size - 1);
+        let x = clamp((w[0] - self.origin[0]) / self.cell);
+        let y = clamp((w[1] - self.origin[1]) / self.cell);
+        y * self.size + x
+    }
+}
+
+/// The warped position of every cell centre: fixed by the seed, whatever the weights.
+fn warp_field(grid: &Grid, seed: u64) -> Vec<Vec2> {
+    let (h, s1, s2) = warp_seeds(seed);
+    // The lattice values each octave reads, hashed once instead of four times per cell.
+    let far = grid.cell * grid.size as f32;
+    let octaves = |s: Vec2| {
+        let lo = [
+            grid.origin[0] * WARP_FREQ + s[0],
+            grid.origin[1] * WARP_FREQ + s[1],
+        ];
+        let hi = [
+            (grid.origin[0] + far) * WARP_FREQ + s[0],
+            (grid.origin[1] + far) * WARP_FREQ + s[1],
+        ];
+        (
+            Lattice::new(h, lo, hi),
+            Lattice::new(second_octave_seed(h), second_octave(lo), second_octave(hi)),
+        )
+    };
+    let (x1, x2) = octaves(s1);
+    let (y1, y2) = octaves(s2);
+    // Noise coordinates split by axis: a column (or row) shares its lattice cell and weight, so
+    // they are worked out once per column and once per row.
+    let knots = |axis: usize| -> Vec<[Knot; 4]> {
+        (0..grid.size)
+            .map(|i| {
+                let f = (grid.origin[axis] + (i as f32 + 0.5) * grid.cell) * WARP_FREQ;
+                let (a, b) = (f + s1[axis], f + s2[axis]);
+                [
+                    knot(a),
+                    knot(second_octave([a, a])[axis]),
+                    knot(b),
+                    knot(second_octave([b, b])[axis]),
+                ]
+            })
+            .collect()
+    };
+    let (columns, rows) = (knots(0), knots(1));
+    let mut warped = Vec::with_capacity(grid.size * grid.size);
+    for (row, ky) in rows.iter().enumerate() {
+        for (column, kx) in columns.iter().enumerate() {
+            let p = grid.center(row * grid.size + column);
+            let fbm = |first: &Lattice, second: &Lattice, k: usize| {
+                (value_noise(first, kx[k], ky[k]) + 0.5 * value_noise(second, kx[k + 1], ky[k + 1]))
+                    / 1.5
+            };
+            warped.push([
+                p[0] + WARP_AMP * fbm(&x1, &x2, 0),
+                p[1] + WARP_AMP * fbm(&y1, &y2, 2),
+            ]);
+        }
+    }
+    warped
+}
+
+/// The noise seed and the noise-space offsets s1 (x warp) and s2 (y warp) of a vault seed.
+fn warp_seeds(seed: u64) -> (u64, Vec2, Vec2) {
+    let h = mix64(seed ^ 0x9e37_79b9_7f4a_7c15);
+    let offset = |salt: u64| -> Vec2 {
+        [
+            unit(mix64(h ^ salt)) * 256.0,
+            unit(mix64(h ^ salt.rotate_left(17))) * 256.0,
+        ]
+    };
+    (h, offset(1), offset(2))
+}
+
+/// A noise coordinate on one axis: its lattice cell and smoothstep weight.
+#[derive(Clone, Copy)]
+struct Knot {
+    cell: i32,
+    weight: f32,
+}
+
+fn knot(v: f32) -> Knot {
+    let floor = v.floor();
+    let t = v - floor;
+    Knot {
+        cell: floor as i32,
+        weight: t * t * (3.0 - 2.0 * t),
+    }
+}
+
+/// Lattice values over a rectangle of noise space, hashing on demand outside it.
+struct Lattice {
+    seed: u64,
+    x0: i32,
+    y0: i32,
+    width: usize,
+    height: usize,
+    values: Vec<f32>,
+}
+
+impl Lattice {
+    fn new(seed: u64, lo: Vec2, hi: Vec2) -> Self {
+        let (x0, y0) = (lo[0].floor() as i32, lo[1].floor() as i32);
+        let width = (hi[0].floor() as i32 - x0 + 2).max(0) as usize;
+        let height = (hi[1].floor() as i32 - y0 + 2).max(0) as usize;
+        let mut values = Vec::with_capacity(width * height);
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                values.push(lattice(x0 + x, y0 + y, seed));
+            }
+        }
+        Self {
+            seed,
+            x0,
+            y0,
+            width,
+            height,
+            values,
+        }
+    }
+
+    fn get(&self, x: i32, y: i32) -> f32 {
+        let (dx, dy) = (x - self.x0, y - self.y0);
+        if dx >= 0 && dy >= 0 && (dx as usize) < self.width && (dy as usize) < self.height {
+            self.values[dy as usize * self.width + dx as usize]
+        } else {
+            lattice(x, y, self.seed)
+        }
+    }
+}
+
+/// Weighted Voronoi on the warped points: the closest anchor in units of its radius, if within 1.
+/// Ties go to the lower id.
+fn rasterize(grid: &Grid, warped: &[Vec2], anchors: &[Vec2], radii: &[f32]) -> Vec<u8> {
+    let size = grid.size;
+    let mut owner = vec![OCEAN; size * size];
+    let mut best = vec![1.0_f32; size * size];
+    // The warp moves a point at most this far.
+    let reach = WARP_AMP * std::f32::consts::SQRT_2 + grid.cell;
+    for (id, (anchor, radius)) in anchors.iter().zip(radii).enumerate() {
+        let span = |axis: usize| {
+            let lo = (anchor[axis] - radius - reach - grid.origin[axis]) / grid.cell;
+            let hi = (anchor[axis] + radius + reach - grid.origin[axis]) / grid.cell;
+            (lo.floor().max(0.0) as usize)..((hi.ceil().max(0.0) as usize).min(size))
+        };
+        for y in span(1) {
+            for x in span(0) {
+                let index = y * size + x;
+                let d = dist2(warped[index], *anchor).sqrt() / radius;
+                if d < best[index] || (owner[index] == OCEAN && d <= 1.0) {
+                    best[index] = d;
+                    owner[index] = id as u8;
+                }
+            }
+        }
+    }
+    owner
+}
+
+const STEPS4: [(isize, isize); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+fn neighbour(index: usize, size: usize, (dx, dy): (isize, isize)) -> Option<usize> {
+    let x = (index % size) as isize + dx;
+    let y = (index / size) as isize + dy;
+    (x >= 0 && y >= 0 && (x as usize) < size && (y as usize) < size)
+        .then(|| y as usize * size + x as usize)
+}
+
+/// Keeps each region to the 4-connected piece around its anchor. Other pieces become ocean when
+/// they touch it, or join the region that touches them most when other regions surround them.
+fn clean_fragments(owner: &mut [u8], size: usize, seeds: &[usize]) {
+    let mut main = vec![false; owner.len()];
+    let mut stack = Vec::new();
+    for (id, &seed) in seeds.iter().enumerate() {
+        if owner[seed] as usize != id || main[seed] {
+            continue;
+        }
+        main[seed] = true;
+        stack.push(seed);
+        while let Some(index) = stack.pop() {
+            for step in STEPS4 {
+                if let Some(next) = neighbour(index, size, step)
+                    && !main[next]
+                    && owner[next] as usize == id
+                {
+                    main[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+    }
+
+    let mut seen = main.clone();
+    let mut piece = Vec::new();
+    for start in 0..owner.len() {
+        let id = owner[start];
+        if id == OCEAN || seen[start] {
+            continue;
+        }
+        piece.clear();
+        seen[start] = true;
+        stack.push(start);
+        let mut touches_ocean = false;
+        let mut contacts = [0_u32; 256];
+        while let Some(index) = stack.pop() {
+            piece.push(index);
+            for step in STEPS4 {
+                match neighbour(index, size, step) {
+                    None => touches_ocean = true,
+                    Some(next) if owner[next] == OCEAN => touches_ocean = true,
+                    Some(next) if owner[next] == id => {
+                        if !seen[next] {
+                            seen[next] = true;
+                            stack.push(next);
+                        }
+                    }
+                    Some(next) if main[next] => contacts[owner[next] as usize] += 1,
+                    Some(_) => {}
+                }
+            }
+        }
+        let (best, count) = contacts
+            .iter()
+            .enumerate()
+            .fold((OCEAN, 0), |acc, (other, &count)| {
+                if count > acc.1 {
+                    (other as u8, count)
+                } else {
+                    acc
+                }
+            });
+        let new = if touches_ocean || count == 0 {
+            OCEAN
+        } else {
+            best
+        };
+        for &index in &piece {
+            owner[index] = new;
+            main[index] = new != OCEAN;
+        }
+    }
+}
+
+/// 3-4 chamfer distance from each land cell to the nearest cell of another owner or the grid
+/// edge.
+fn chamfer(owner: &[u8], size: usize) -> Vec<u32> {
+    let mut depth: Vec<u32> = owner
+        .iter()
+        .map(|&id| if id == OCEAN { 0 } else { u32::MAX })
+        .collect();
+    let forward = [(-1, -1, 4), (0, -1, 3), (1, -1, 4), (-1, 0, 3)];
+    let backward = [(1, 0, 3), (-1, 1, 4), (0, 1, 3), (1, 1, 4)];
+    let n = size as isize;
+    let relax = |x: isize, y: isize, mask: &[(isize, isize, u32)], depth: &mut Vec<u32>| {
+        let index = (y * n + x) as usize;
+        let own = owner[index];
+        if own == OCEAN {
+            return;
+        }
+        let mut best = depth[index];
+        for &(dx, dy, w) in mask {
+            let (nx, ny) = (x + dx, y + dy);
+            let from = if nx >= 0 && ny >= 0 && nx < n && ny < n {
+                let next = (ny * n + nx) as usize;
+                if owner[next] == own { depth[next] } else { 0 }
+            } else {
+                0
+            };
+            best = best.min(from.saturating_add(w));
+        }
+        depth[index] = best;
+    };
+    for y in 0..n {
+        for x in 0..n {
+            relax(x, y, &forward, &mut depth);
+        }
+    }
+    for y in (0..n).rev() {
+        for x in (0..n).rev() {
+            relax(x, y, &backward, &mut depth);
+        }
+    }
+    depth
+}
+
+/// Outward normals of a cell's sides: top, right, bottom, left. Walking a side goes along the
+/// next side's normal, so a lone cell is walked clockwise on screen.
+const NORMALS: [(isize, isize); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+/// Coasts of region `id`: marching squares on the mask (the midpoints of the boundary cell sides,
+/// with diagonal touches kept apart), then Ramer-Douglas-Peucker and one Chaikin pass. Grid
+/// coordinates. `visited` holds a bit per cell side and must not be shared between owners.
+fn contours(
+    owner: &[u8],
+    size: usize,
+    id: u8,
+    (min, max): ([usize; 2], [usize; 2]),
+    visited: &mut [u8],
+) -> Vec<Vec<Vec2>> {
+    let inside = |x: isize, y: isize| {
+        x >= 0
+            && y >= 0
+            && (x as usize) < size
+            && (y as usize) < size
+            && owner[y as usize * size + x as usize] == id
+    };
+    let boundary =
+        |x: isize, y: isize, side: usize| !inside(x + NORMALS[side].0, y + NORMALS[side].1);
+    let mut rings = Vec::new();
+    if min[0] > max[0] {
+        return rings;
+    }
+    for y in min[1]..=max[1] {
+        for x in min[0]..=max[0] {
+            let (x, y) = (x as isize, y as isize);
+            if !inside(x, y) {
+                continue;
+            }
+            for side in 0..4 {
+                let bit = 1 << side;
+                if visited[y as usize * size + x as usize] & bit != 0 || !boundary(x, y, side) {
+                    continue;
+                }
+                let start = (x, y, side);
+                let mut at = start;
+                let mut ring = Vec::new();
+                loop {
+                    let (cx, cy, s) = at;
+                    visited[cy as usize * size + cx as usize] |= 1 << s;
+                    let (nx, ny) = NORMALS[s];
+                    ring.push([
+                        cx as f32 + 0.5 + 0.5 * nx as f32,
+                        cy as f32 + 0.5 + 0.5 * ny as f32,
+                    ]);
+                    let (tx, ty) = NORMALS[(s + 1) % 4];
+                    let ahead = (cx + tx, cy + ty);
+                    at = if !inside(ahead.0, ahead.1) {
+                        (cx, cy, (s + 1) % 4)
+                    } else if !inside(ahead.0 + nx, ahead.1 + ny) {
+                        (ahead.0, ahead.1, s)
+                    } else {
+                        (ahead.0 + nx, ahead.1 + ny, (s + 3) % 4)
+                    };
+                    if at == start {
+                        break;
+                    }
+                }
+                rings.push(chaikin(&simplify_closed(&ring, SIMPLIFY_CELLS)));
+            }
+        }
+    }
+    rings
+}
+
+/// Ramer-Douglas-Peucker on a closed ring, split at its first point and the point farthest from
+/// it. Rings it would reduce below a triangle are kept as they are.
+fn simplify_closed(ring: &[Vec2], epsilon: f32) -> Vec<Vec2> {
+    if ring.len() < 4 {
+        return ring.to_vec();
+    }
+    let far = (1..ring.len())
+        .max_by(|a, b| dist2(ring[0], ring[*a]).total_cmp(&dist2(ring[0], ring[*b])))
+        .unwrap_or(1);
+    let mut keep = vec![false; ring.len() + 1];
+    let closed: Vec<Vec2> = ring.iter().copied().chain([ring[0]]).collect();
+    keep[0] = true;
+    keep[far] = true;
+    keep[ring.len()] = true;
+    let mut stack = vec![(0, far), (far, ring.len())];
+    while let Some((a, b)) = stack.pop() {
+        let mut worst = (0.0, 0);
+        for i in a + 1..b {
+            let d = segment_dist2(closed[i], closed[a], closed[b]);
+            if d > worst.0 {
+                worst = (d, i);
+            }
+        }
+        if worst.0 > epsilon * epsilon {
+            keep[worst.1] = true;
+            stack.push((a, worst.1));
+            stack.push((worst.1, b));
+        }
+    }
+    let out: Vec<Vec2> = (0..ring.len())
+        .filter(|i| keep[*i])
+        .map(|i| ring[i])
+        .collect();
+    if out.len() < 3 { ring.to_vec() } else { out }
+}
+
+/// One pass of Chaikin corner cutting on a closed ring.
+fn chaikin(ring: &[Vec2]) -> Vec<Vec2> {
+    let n = ring.len();
+    let mut out = Vec::with_capacity(2 * n);
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        out.push([0.75 * a[0] + 0.25 * b[0], 0.75 * a[1] + 0.25 * b[1]]);
+        out.push([0.25 * a[0] + 0.75 * b[0], 0.25 * a[1] + 0.75 * b[1]]);
+    }
+    out
+}
+
+fn segment_dist2(p: Vec2, a: Vec2, b: Vec2) -> f32 {
+    let ab = [b[0] - a[0], b[1] - a[1]];
+    let len2 = ab[0] * ab[0] + ab[1] * ab[1];
+    let t = if len2 > 0.0 {
+        (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    dist2(p, [a[0] + t * ab[0], a[1] + t * ab[1]])
+}
+
+fn dist2(a: Vec2, b: Vec2) -> f32 {
+    let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
+    dx * dx + dy * dy
+}
+
+fn scale(v: Vec2, by: f32) -> Vec2 {
+    [v[0] * by, v[1] * by]
+}
+
+/// Slot `i` for unknown folders: [`FREE_SLOTS`], then rings 4 and up of the lattice.
+fn free_slot(i: usize) -> Vec2 {
+    if let Some(slot) = FREE_SLOTS.get(i) {
+        return *slot;
+    }
+    let mut i = i - FREE_SLOTS.len();
+    let mut ring = 4;
+    loop {
+        let sites = hex_ring(ring);
+        if i < sites.len() {
+            return sites[i];
+        }
+        i -= sites.len();
+        ring += 1;
+    }
+}
+
+/// Lattice sites `n` steps from the centre, by distance, then clockwise from the top.
+fn hex_ring(n: i32) -> Vec<Vec2> {
+    let mut sites = Vec::new();
+    for a in -n..=n {
+        for b in -n..=n {
+            if (a.abs() + b.abs() + (a + b).abs()) / 2 == n {
+                sites.push([b as f32 * H, a as f32 + b as f32 * 0.5]);
+            }
+        }
+    }
+    sites.sort_by(|p, q| {
+        let rank = |v: &Vec2| {
+            (
+                (dist2(*v, [0.0, 0.0]).sqrt() * 1000.0).round() as i64,
+                angle(*v),
+            )
+        };
+        let (rp, rq) = (rank(p), rank(q));
+        rp.0.cmp(&rq.0).then(rp.1.total_cmp(&rq.1))
+    });
+    sites
+}
+
+/// Clockwise angle on screen from the top, in [0, 2π).
+fn angle(v: Vec2) -> f32 {
+    let a = v[0].atan2(-v[1]);
+    if a < 0.0 {
+        a + std::f32::consts::TAU
+    } else {
+        a
+    }
+}
+
+/// splitmix64 finalizer.
+fn mix64(mut h: u64) -> u64 {
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+/// A hash to [0, 1).
+fn unit(h: u64) -> f32 {
+    (h >> 40) as f32 / (1_u64 << 24) as f32
+}
+
+/// Lattice value in [-1, 1].
+fn lattice(x: i32, y: i32, seed: u64) -> f32 {
+    let h = mix64(
+        seed ^ (x as u32 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (y as u32 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
+    );
+    unit(h) * 2.0 - 1.0
+}
+
+/// Value noise in [-1, 1] with smoothstep interpolation.
+fn value_noise(lattice: &Lattice, x: Knot, y: Knot) -> f32 {
+    let (a, b) = (lattice.get(x.cell, y.cell), lattice.get(x.cell + 1, y.cell));
+    let (c, d) = (
+        lattice.get(x.cell, y.cell + 1),
+        lattice.get(x.cell + 1, y.cell + 1),
+    );
+    let top = a + x.weight * (b - a);
+    let bottom = c + x.weight * (d - c);
+    top + y.weight * (bottom - top)
+}
+
+/// Where the second octave (twice the frequency, shifted) reads noise space.
+fn second_octave(p: Vec2) -> Vec2 {
+    [p[0] * 2.0 + 17.3, p[1] * 2.0 + 41.9]
+}
+
+fn second_octave_seed(seed: u64) -> u64 {
+    mix64(seed ^ 0xa5a5)
+}
+
+#[derive(Clone, Copy)]
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::memory::FOLDERS;
+    use super::*;
+
+    fn cat(name: &str, weight: f32, notes: u32) -> CatInput {
+        CatInput {
+            name: name.into(),
+            weight,
+            notes,
+        }
+    }
+
+    /// The 16 known folders with varied weights, plus the root notes.
+    fn vault(seed: u64) -> MapInput {
+        let weights = [
+            40.0, 120.0, 15.0, 8.0, 22.0, 9.0, 60.0, 85.0, 140.0, 33.0, 300.0, 18.0, 70.0, 5.0,
+            110.0, 12.0,
+        ];
+        let mut cats: Vec<CatInput> = FOLDERS
+            .iter()
+            .zip(weights)
+            .map(|(name, weight)| cat(name, weight, (weight / 2.0) as u32 + 1))
+            .collect();
+        cats.push(cat("other", 6.0, 3));
+        MapInput { seed, cats }
+    }
+
+    fn owner_hash(map: &BiomeMap) -> u64 {
+        let mut hash = Fnv::default();
+        hash.write(map.owners());
+        hash.0
+    }
+
+    fn area(ring: &[Vec2]) -> f32 {
+        let n = ring.len();
+        (0..n)
+            .map(|i| {
+                let (a, b) = (ring[i], ring[(i + 1) % n]);
+                a[0] * b[1] - b[0] * a[1]
+            })
+            .sum::<f32>()
+            / 2.0
+    }
+
+    fn components(map: &BiomeMap, id: u8) -> usize {
+        let size = map.size as usize;
+        let mut seen = vec![false; size * size];
+        let mut count = 0;
+        for start in 0..size * size {
+            if map.owner[start] != id || seen[start] {
+                continue;
+            }
+            count += 1;
+            seen[start] = true;
+            let mut stack = vec![start];
+            while let Some(index) = stack.pop() {
+                for step in STEPS4 {
+                    if let Some(next) = neighbour(index, size, step)
+                        && !seen[next]
+                        && map.owner[next] == id
+                    {
+                        seen[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        count
+    }
+
+    /// q = p + A·(fbm(p·f + s1), fbm(p·f + s2)), hashing every lattice value.
+    fn direct_warp(p: Vec2, seed: u64) -> Vec2 {
+        let (h, s1, s2) = warp_seeds(seed);
+        let noise = |q: Vec2, seed: u64| {
+            let (fx, fy) = (q[0].floor(), q[1].floor());
+            let (x, y) = (fx as i32, fy as i32);
+            let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+            let (u, v) = (smooth(q[0] - fx), smooth(q[1] - fy));
+            let l = |dx, dy| lattice(x + dx, y + dy, seed);
+            let top = l(0, 0) + u * (l(1, 0) - l(0, 0));
+            let bottom = l(0, 1) + u * (l(1, 1) - l(0, 1));
+            top + v * (bottom - top)
+        };
+        let fbm =
+            |q: Vec2| (noise(q, h) + 0.5 * noise(second_octave(q), second_octave_seed(h))) / 1.5;
+        let f = [p[0] * WARP_FREQ, p[1] * WARP_FREQ];
+        [
+            p[0] + WARP_AMP * fbm([f[0] + s1[0], f[1] + s1[1]]),
+            p[1] + WARP_AMP * fbm([f[0] + s2[0], f[1] + s2[1]]),
+        ]
+    }
+
+    #[test]
+    fn warp_matches_the_direct_formula_and_stays_small() {
+        for seed in [0, 5, u64::MAX] {
+            let map = build(&vault(seed));
+            let grid = Grid {
+                size: map.size as usize,
+                origin: map.origin,
+                cell: map.cell,
+            };
+            let warped = warp_field(&grid, seed);
+            for (index, q) in warped.iter().enumerate() {
+                let p = grid.center(index);
+                assert!(dist2(*q, p).sqrt() <= WARP_AMP * std::f32::consts::SQRT_2);
+                if index % 97 == 0 {
+                    assert_eq!(*q, direct_warp(p, seed), "cell {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn anchors_cover_the_known_folders_on_a_lattice() {
+        let mut names: Vec<&str> = ANCHORS.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        let mut folders = FOLDERS.to_vec();
+        folders.sort_unstable();
+        assert_eq!(names, folders);
+        let all: Vec<Vec2> = ANCHORS
+            .iter()
+            .map(|(_, at)| *at)
+            .chain(FREE_SLOTS.iter().copied())
+            .collect();
+        for (i, a) in all.iter().enumerate() {
+            for b in &all[i + 1..] {
+                assert!(dist2(*a, *b) > 0.99, "{a:?} {b:?}");
+            }
+        }
+        // The free slots are the rest of ring 2, then ring 3, in order.
+        let mut expected: Vec<Vec2> = hex_ring(2)
+            .into_iter()
+            .filter(|s| !ANCHORS.iter().any(|(_, at)| dist2(*at, *s) < 1e-6))
+            .collect();
+        expected.extend(hex_ring(3));
+        assert_eq!(expected.len(), FREE_SLOTS.len());
+        for (slot, want) in FREE_SLOTS.iter().zip(&expected) {
+            assert!(dist2(*slot, *want) < 1e-9, "{slot:?} {want:?}");
+        }
+        assert!(dist2(free_slot(FREE_SLOTS.len()), hex_ring(4)[0]) < 1e-9);
+    }
+
+    #[test]
+    fn same_input_gives_the_same_map_and_another_seed_another() {
+        let a = build(&vault(7));
+        let b = build(&vault(7));
+        assert_eq!(owner_hash(&a), owner_hash(&b));
+        assert_eq!(a.regions, b.regions);
+        assert_eq!(a.key, b.key);
+        let c = build(&vault(8));
+        assert_ne!(owner_hash(&a), owner_hash(&c));
+        assert_ne!(a.key, c.key);
+        // Input order does not matter.
+        let mut shuffled = vault(7);
+        shuffled.cats.reverse();
+        assert_eq!(owner_hash(&build(&shuffled)), owner_hash(&a));
+    }
+
+    #[test]
+    fn each_region_is_one_piece_around_its_anchor() {
+        for seed in 0..12 {
+            let mut input = vault(seed);
+            input.cats[(seed as usize) % 16].weight = 1e6;
+            let map = build(&input);
+            assert_eq!(map.regions.len(), 17);
+            for (id, region) in map.regions.iter().enumerate() {
+                let id = id as u8;
+                assert_eq!(map.owner_at(region.anchor), Some(id), "{}", region.name);
+                assert_eq!(components(&map, id), 1, "{} seed {seed}", region.name);
+                assert_eq!(map.owner_at(region.core), Some(id));
+            }
+        }
+    }
+
+    #[test]
+    fn regions_never_pass_the_area_ceiling() {
+        let start = std::f32::consts::PI * R0 * R0;
+        for seed in 0..8 {
+            for heavy in [1.0, 10.0, 1e3, 1e9] {
+                let mut input = vault(seed);
+                for cat in input.cats.iter_mut().step_by(3) {
+                    cat.weight *= heavy;
+                }
+                let map = build(&input);
+                for region in &map.regions {
+                    let ratio = region.cells as f32 * map.cell * map.cell / start;
+                    assert!(ratio <= MAX_GROWTH * 1.05, "{} {ratio}", region.name);
+                    assert!(region.density >= 1.0);
+                }
+            }
+        }
+        let mut input = vault(1);
+        input.cats[0].weight = 1e4;
+        let map = build(&input);
+        let heavy = &map.regions[map.region(FOLDERS[0]).unwrap() as usize];
+        assert!(heavy.density > 10.0);
+    }
+
+    #[test]
+    fn one_more_note_moves_few_cells() {
+        for seed in 0..4 {
+            let before = build(&vault(seed));
+            let land = before.owners().iter().filter(|o| **o != OCEAN).count();
+            for i in 0..17 {
+                let mut input = vault(seed);
+                input.cats[i].weight += 2.0;
+                input.cats[i].notes += 1;
+                let after = build(&input);
+                let moved = before
+                    .owners()
+                    .iter()
+                    .zip(after.owners())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert!(
+                    (moved as f32) < 0.02 * land as f32,
+                    "seed {seed} cat {i}: {moved} of {land}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_folders_take_the_free_slots_alphabetically() {
+        let mut input = vault(3);
+        input.cats.push(cat("zebra", 10.0, 4));
+        input.cats.push(cat("alpha", 10.0, 4));
+        let map = build(&input);
+        let at = |name: &str| map.regions[map.region(name).unwrap() as usize].anchor;
+        assert_eq!(at("alpha"), scale(FREE_SLOTS[0], D));
+        assert_eq!(at("other"), scale(FREE_SLOTS[1], D));
+        assert_eq!(at("zebra"), scale(FREE_SLOTS[2], D));
+
+        let mut input = vault(3);
+        input.cats.retain(|cat| cat.name != "other");
+        input.cats.push(cat("mystery", 4.0, 1));
+        let map = build(&input);
+        assert_eq!(at_of(&map, "mystery"), scale(FREE_SLOTS[0], D));
+    }
+
+    fn at_of(map: &BiomeMap, name: &str) -> Vec2 {
+        map.regions[map.region(name).unwrap() as usize].anchor
+    }
+
+    #[test]
+    fn empty_categories_keep_their_anchor_without_land() {
+        let mut input = vault(5);
+        input.cats[0].notes = 0;
+        let map = build(&input);
+        assert_eq!(map.region(FOLDERS[0]), None);
+        let reserved = ANCHORS.iter().find(|(n, _)| *n == FOLDERS[0]).unwrap().1;
+        assert_eq!(map.owner_at(scale(reserved, D)), None);
+        assert_eq!(map.regions.len(), 16);
+    }
+
+    #[test]
+    fn anchors_are_fixed_across_seeds() {
+        let maps: Vec<BiomeMap> = [1, 99, u64::MAX].map(|seed| build(&vault(seed))).into();
+        for (name, at) in ANCHORS {
+            for map in &maps {
+                assert_eq!(at_of(map, name), scale(*at, D));
+            }
+        }
+        assert_eq!(maps[0].origin, maps[1].origin);
+        assert_eq!(maps[0].cell, maps[1].cell);
+    }
+
+    #[test]
+    fn contours_are_closed_and_match_the_cell_area() {
+        for seed in 0..4 {
+            let map = build(&vault(seed));
+            let cell_area = map.cell * map.cell;
+            for region in &map.regions {
+                assert!(!region.contours.is_empty());
+                let mut total = 0.0;
+                for ring in &region.contours {
+                    assert!(ring.len() >= 3);
+                    // Closed: the closing edge is no longer than the longest other edge.
+                    let gap = dist2(ring[0], ring[ring.len() - 1]);
+                    let longest = ring
+                        .windows(2)
+                        .map(|w| dist2(w[0], w[1]))
+                        .fold(0.0, f32::max);
+                    assert!(gap <= longest + 1e-3, "{} gap {gap}", region.name);
+                    total += area(ring);
+                    for p in ring {
+                        assert!(p[0] >= region.bbox.0[0] - 1e-3 && p[0] <= region.bbox.1[0] + 1e-3);
+                        assert!(p[1] >= region.bbox.0[1] - 1e-3 && p[1] <= region.bbox.1[1] + 1e-3);
+                    }
+                }
+                let cells = region.cells as f32 * cell_area;
+                assert!(
+                    (total - cells).abs() <= 0.05 * cells,
+                    "{}: contour {total} cells {cells}",
+                    region.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lone_cell_traces_a_clockwise_diamond() {
+        let size = 4;
+        let mut owner = vec![OCEAN; size * size];
+        owner[5] = 0;
+        // Diagonal neighbour: a separate ring.
+        owner[10] = 0;
+        let mut visited = vec![0; size * size];
+        let rings = contours(&owner, size, 0, ([1, 1], [2, 2]), &mut visited);
+        assert_eq!(rings.len(), 2);
+        for ring in rings {
+            // The marching-squares diamond, then Chaikin keeps 7/8 of it.
+            assert!((area(&ring) - 0.5 * 0.875).abs() < 1e-5, "{}", area(&ring));
+        }
+    }
+
+    #[test]
+    fn inside_agrees_with_owner_at() {
+        let map = build(&vault(11));
+        let span = map.cell * map.size as f32;
+        let mut h = 1_u64;
+        for _ in 0..20_000 {
+            h = mix64(h);
+            let w = [
+                map.origin[0] - 50.0 + unit(h) * (span + 100.0),
+                map.origin[1] - 50.0 + unit(mix64(h ^ 7)) * (span + 100.0),
+            ];
+            let owner = map.owner_at(w);
+            for id in 0..map.regions.len() as u8 {
+                assert_eq!(map.inside(id, w), owner == Some(id));
+            }
+            assert!(!map.inside(OCEAN, w));
+        }
+    }
+
+    #[test]
+    fn spawn_lands_inside_and_ranks_by_distance_to_the_core() {
+        let map = build(&vault(2));
+        for (id, region) in map.regions.iter().enumerate() {
+            let id = id as u8;
+            let (mut near, mut far) = (0.0, 0.0);
+            for salt in 0..200_u64 {
+                for frac in [0.0, 0.3, 0.7, 1.0] {
+                    assert!(map.inside(id, map.spawn(id, salt, frac)), "{}", region.name);
+                }
+                near += dist2(map.spawn(id, salt, 0.0), region.core).sqrt();
+                far += dist2(map.spawn(id, salt, 1.0), region.core).sqrt();
+            }
+            assert!(near < far, "{}", region.name);
+            assert_eq!(map.spawn(id, 9, 0.5), map.spawn(id, 9, 0.5));
+        }
+    }
+
+    #[test]
+    fn cache_rebuilds_only_when_the_quantized_key_changes() {
+        let mut cache = MapCache::default();
+        let a = cache.get(&vault(4));
+        let mut nudged = vault(4);
+        nudged.cats[0].weight *= 1.004;
+        assert_eq!(key(&nudged), a.key);
+        assert!(Rc::ptr_eq(&a, &cache.get(&nudged)));
+        let mut moved = vault(4);
+        moved.cats[0].weight *= 1.2;
+        let b = cache.get(&moved);
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert_ne!(a.key, b.key);
+    }
+
+    /// Writes `graph-map.pgm` and `graph-map.svg` into the cargo target directory.
+    #[test]
+    #[ignore]
+    fn map_dump() {
+        let map = build(&vault(42));
+        let size = map.size as usize;
+        let exe = std::env::current_exe().unwrap();
+        // The profile directory's parent: `--target-dir`, or `target` by default.
+        let target = exe
+            .ancestors()
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|n| n == "debug" || n == "release")
+            })
+            .and_then(|profile| profile.parent())
+            .unwrap()
+            .to_path_buf();
+        let mut pgm = format!("P5\n{size} {size}\n255\n").into_bytes();
+        let mut shade: Vec<u8> = map
+            .owners()
+            .iter()
+            .map(|&o| {
+                if o == OCEAN {
+                    0
+                } else {
+                    60 + ((o as u32 * 37) % 190) as u8
+                }
+            })
+            .collect();
+        for region in &map.regions {
+            let at = |w: Vec2| {
+                let x = ((w[0] - map.origin[0]) / map.cell) as usize;
+                let y = ((w[1] - map.origin[1]) / map.cell) as usize;
+                y.min(size - 1) * size + x.min(size - 1)
+            };
+            shade[at(region.anchor)] = 255;
+            shade[at(region.core)] = 0;
+        }
+        pgm.extend(shade);
+        std::fs::write(target.join("graph-map.pgm"), pgm).unwrap();
+
+        let side = map.cell * size as f32;
+        let mut svg = format!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='{} {} {side} {side}' \
+             width='1024' height='1024' style='background:#111'>\n",
+            map.origin[0], map.origin[1]
+        );
+        for (id, region) in map.regions.iter().enumerate() {
+            let hue = id * 360 / map.regions.len();
+            let d: String = region
+                .contours
+                .iter()
+                .map(|ring| {
+                    let pts: Vec<String> = ring
+                        .iter()
+                        .map(|p| format!("{:.1},{:.1}", p[0], p[1]))
+                        .collect();
+                    format!("M{}Z", pts.join("L"))
+                })
+                .collect();
+            svg += &format!(
+                "<path d='{d}' fill='hsl({hue},45%,35%)' fill-rule='evenodd' stroke='#ddd' \
+                 stroke-width='3'/>\n<text x='{}' y='{}' fill='#fff' font-size='40' \
+                 text-anchor='middle'>{}</text>\n",
+                region.core[0], region.core[1], region.name
+            );
+            let vertices: usize = region.contours.iter().map(Vec::len).sum();
+            println!(
+                "{:10} cells {:5} radius {:5.0} density {:5.2} rings {} vertices {vertices}",
+                region.name,
+                region.cells,
+                region.radius,
+                region.density,
+                region.contours.len()
+            );
+        }
+        svg += "</svg>\n";
+        std::fs::write(target.join("graph-map.svg"), svg).unwrap();
+        println!("wrote {}", target.join("graph-map.{pgm,svg}").display());
+    }
+
+    /// Time of `build` for 17 categories; run in release.
+    #[test]
+    #[ignore]
+    fn map_cost() {
+        let runs = 50;
+        let _ = build(&vault(0));
+        let start = std::time::Instant::now();
+        for seed in 0..runs {
+            std::hint::black_box(build(&vault(seed)));
+        }
+        let ms = start.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        println!("build with 17 regions: {ms:.2} ms");
+
+        let map = build(&vault(0));
+        let size = map.size as usize;
+        let grid = Grid {
+            size,
+            origin: map.origin,
+            cell: map.cell,
+        };
+        let anchors: Vec<Vec2> = map.regions.iter().map(|r| r.anchor).collect();
+        let radii: Vec<f32> = map.regions.iter().map(|r| r.radius).collect();
+        let seeds: Vec<usize> = anchors.iter().map(|a| grid.index_of(*a)).collect();
+        let time = |label: &str, f: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                f();
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+            println!("  {label:12} {ms:.2} ms");
+        };
+        let warped = warp_field(&grid, 0);
+        time("warp", &mut || {
+            std::hint::black_box(warp_field(&grid, 0));
+        });
+        let mut owner = Vec::new();
+        time("rasterize", &mut || {
+            owner = rasterize(&grid, &warped, &anchors, &radii);
+            clean_fragments(&mut owner, size, &seeds);
+        });
+        time("chamfer", &mut || {
+            std::hint::black_box(chamfer(&owner, size));
+        });
+        time("contours", &mut || {
+            let mut visited = vec![0; size * size];
+            for (id, region) in map.regions.iter().enumerate() {
+                let lo = ((region.bbox.0[0] - map.origin[0]) / map.cell) as usize;
+                let top = ((region.bbox.0[1] - map.origin[1]) / map.cell) as usize;
+                let hi = ((region.bbox.1[0] - map.origin[0]) / map.cell) as usize - 1;
+                let bottom = ((region.bbox.1[1] - map.origin[1]) / map.cell) as usize - 1;
+                let bounds = ([lo, top], [hi, bottom]);
+                std::hint::black_box(contours(&owner, size, id as u8, bounds, &mut visited));
+            }
+        });
+    }
+}
