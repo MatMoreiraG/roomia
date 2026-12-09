@@ -363,7 +363,7 @@ Role policy clamps the call's hard timeout to `max_time`, rejects effort over `m
 the job also fails, as a large job that works is normal; `hard_max_tokens` stops the job either way. Streams that report individual requests can be
 stopped when the reported budget is exceeded. Providers with end-of-call usage can report overages after
 the call has incurred them. `session_continue` controls whether a call can resume a provider session.
-Calls with a small effective role token cap (currently intern: 120,000 weighted tokens) warn the leader before starting; tasks over 1,500 characters get a stronger warning.
+Calls with a small role token warning threshold (viewer: 120,000 weighted tokens, hard cap 360,000) warn the leader before starting; tasks over 1,500 characters get a stronger warning.
 `shell = ["*"]` grants unrestricted shell use. The intern policy names four exact Git inspection
 commands, with paging, external diff and text conversion disabled where applicable. Claude Code also
 auto-approves its own built-in read-only commands, and its deny rules take priority over specific
