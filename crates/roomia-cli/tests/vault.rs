@@ -820,3 +820,47 @@ fn vault_find_and_log_filter_a_fixture() -> Result<()> {
     assert!(!bad.status.success());
     Ok(())
 }
+
+#[test]
+fn lookups_inside_a_job_are_logged_and_stats_lists_them() -> Result<()> {
+    let project = Project::new()?;
+    project.stdout(".", &["vault", "init"])?;
+    project.note("alpha.md", "trap", "Alpha must stay 1", "src/lib.rs")?;
+    let metrics_file = project.path().join(".roomia/vault-metrics.jsonl");
+
+    // Outside a job (no ROOMIA_JOB) nothing is recorded.
+    project.stdout(".", &["vault", "find", "alpha"])?;
+    project.stdout(".", &["vault", "notes", "src/lib.rs"])?;
+    assert!(!metrics_file.exists());
+
+    // Inside a job each lookup is one `job, term, hit` row.
+    let job = [("ROOMIA_JOB", "job-a")];
+    for args in [
+        &["vault", "find", "alpha"][..],
+        &["vault", "notes", "src/missing.rs"][..],
+    ] {
+        let out = project.roomia_env(".", &job, args)?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let text = fs::read_to_string(&metrics_file)?;
+    let rows = text
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 2, "{text}");
+    assert_eq!(rows[0]["job"], "job-a");
+    assert_eq!(rows[0]["term"], "alpha");
+    assert_eq!(rows[0]["hit"], true);
+    assert_eq!(rows[1]["term"], "src/missing.rs");
+    assert_eq!(rows[1]["hit"], false);
+
+    let stats = project.stdout(".", &["vault", "stats"])?;
+    assert!(stats.contains("Lookups per job:"), "{stats}");
+    assert!(stats.contains("job-a"), "{stats}");
+    assert!(!stats.contains("Lookups per job: none"), "{stats}");
+    Ok(())
+}

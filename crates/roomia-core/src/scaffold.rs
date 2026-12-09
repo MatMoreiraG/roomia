@@ -2099,8 +2099,18 @@ mod tests {
                             .contains(&format!("path: {}\n", file.path))
                 })
                 .collect();
-            assert_eq!(found.len(), 1, "{}: {:?}", file.path, found.iter().map(|f| &f.0).collect::<Vec<_>>());
-            assert!(stems.insert(found[0].0.clone()), "duplicate name {}", found[0].0);
+            assert_eq!(
+                found.len(),
+                1,
+                "{}: {:?}",
+                file.path,
+                found.iter().map(|f| &f.0).collect::<Vec<_>>()
+            );
+            assert!(
+                stems.insert(found[0].0.clone()),
+                "duplicate name {}",
+                found[0].0
+            );
         }
         let report = fx.vault.lint().expect("lint");
         assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
@@ -2117,7 +2127,11 @@ mod tests {
         scaffold(&fx.vault, &inv, true).expect("scaffold");
         // Rename a note on disk; its `path:` still claims the file.
         let from = fx.vault.root().join("files/merge.rs (a).md");
-        assert!(from.is_file(), "{:?}", snapshot(fx.vault.root()).keys().collect::<Vec<_>>());
+        assert!(
+            from.is_file(),
+            "{:?}",
+            snapshot(fx.vault.root()).keys().collect::<Vec<_>>()
+        );
         fs::rename(&from, fx.vault.root().join("files/Old name.md")).expect("rename note");
         scaffold(&fx.vault, &inv, true).expect("rescaffold");
         let report = fx.vault.lint().expect("lint");

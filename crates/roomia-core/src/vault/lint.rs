@@ -509,7 +509,10 @@ mod tests {
     fn placeholder_and_map_summaries_are_not_duplicates() {
         let stub = |name: &str| {
             FILE_NOTE
-                .replace("summary: Lint checks", &format!("summary: \"{name}: not described yet\""))
+                .replace(
+                    "summary: Lint checks",
+                    &format!("summary: \"{name}: not described yet\""),
+                )
                 .replace("Lint checks\n\n##", "x\n\n##")
         };
         let map = "---\ntype: map\nsummary: Files named a.rs.\nwriter: roomia\n---\n# a.rs\n";
@@ -526,13 +529,13 @@ mod tests {
 
     #[test]
     fn real_shared_summaries_are_still_duplicates() {
-        let (_dir, vault) = vault_with(&[
-            ("files/One.md", FILE_NOTE),
-            ("files/Two.md", FILE_NOTE),
-        ]);
+        let (_dir, vault) = vault_with(&[("files/One.md", FILE_NOTE), ("files/Two.md", FILE_NOTE)]);
         let report = vault.lint().expect("lint");
         assert!(
-            report.duplicates.iter().any(|(name, _)| name == "lint checks"),
+            report
+                .duplicates
+                .iter()
+                .any(|(name, _)| name == "lint checks"),
             "{:?}",
             report.duplicates
         );

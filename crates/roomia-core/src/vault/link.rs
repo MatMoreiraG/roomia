@@ -1418,7 +1418,10 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(format!("{dir}/notes.json")).unwrap())
                 .unwrap();
         let terms = term_table(targets, &Exceptions::default());
-        assert_eq!(terms.resolve("view").map(|t| t.title.as_str()), Some("View"));
+        assert_eq!(
+            terms.resolve("view").map(|t| t.title.as_str()),
+            Some("View")
+        );
         assert!(terms.resolve("cells").is_none());
         assert!(terms.ambiguous().is_empty());
     }

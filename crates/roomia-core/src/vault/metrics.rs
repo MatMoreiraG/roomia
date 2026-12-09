@@ -366,4 +366,35 @@ mod tests {
         assert!(text.contains("sonnet: 8.0 (2 reviews)"), "{text}");
         assert!(text.contains("haiku averages 4.0"), "{text}");
     }
+
+    #[test]
+    fn lookups_are_counted_per_job_and_jobs_without_any_are_listed() {
+        let room = tempfile::tempdir().unwrap();
+        record_lookup(room.path(), "j1", "alpha", true).unwrap();
+        record_lookup(room.path(), "j1", "beta", false).unwrap();
+        let rows = fs::read_to_string(room.path().join(METRICS_FILE)).unwrap();
+        assert_eq!(rows.lines().count(), 2, "{rows}");
+        append_metric(
+            room.path(),
+            &JobMetric {
+                job: "j2".into(),
+                at: chrono::Utc::now().fixed_offset(),
+                lines: 0,
+                tokens: 0,
+                stale: 0,
+                stale_share: 0.0,
+                shown: Vec::new(),
+                misses: 0,
+                draft_filled: None,
+                struggle: false,
+            },
+        )
+        .unwrap();
+        let stats = load_stats(room.path()).unwrap();
+        assert_eq!(stats.lookups, vec![("j1".to_owned(), 2, 1)]);
+        assert_eq!(stats.jobs_without_lookups, vec!["j2".to_owned()]);
+        let text = format_stats(&stats);
+        assert!(text.contains("j1: 2 (1 hit)"), "{text}");
+        assert!(text.contains("Jobs with no lookups: 1 (j2)"), "{text}");
+    }
 }
