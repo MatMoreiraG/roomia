@@ -7,7 +7,7 @@ use roomia_core::{
     adapter::{Config, Effort},
     adapters::{devin::QuotaRefused, opencode::FreeLimit},
     call_approval,
-    call_policy::{Continue, Mode, RoomPolicy},
+    call_policy::{Continue, Mode, RoomPolicy, Runner},
     instances::{self, Instance},
     jobs::{self, Jobs, Submission},
     merge_queue,
@@ -445,6 +445,10 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let policy = RoomPolicy::load(room.path())?;
     let roles = roles::Policy::load(room)?;
     let jobs = Jobs::new(room);
+    // C11: with `[calls] runner = "detached"` every call takes the one door (`submit`), and every
+    // origin gets the quota check MCP has (`strict`).
+    let detached = policy.runner()? == Runner::Detached;
+    let strict = options.mcp || detached;
     let auto = name == "auto" && !matches!(options.continuation, Some(Continue::Job(_)));
     let tier = options.tier.unwrap_or_else(|| infer_tier(task));
     let count = if options.mcp && tier == Tier::Junior {
@@ -617,7 +621,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                     quota
                         .check_caps(forecast.for_dispatch(config.override_quota_prediction), now)?;
                     quota.check_limited()?;
-                    if options.mcp {
+                    if strict {
                         check_quota(&quota)?;
                     }
                     Ok(())
@@ -771,29 +775,39 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         Some(PlanMembership::Outside(reason)) => (None, Some(reason)),
         None => (None, None),
     };
+    // A leader waits on an interactive call (MCP, `roomia call`, plan dispatch): through the door
+    // they all meet the unread lock. The worker and the gardener are unattended and skip it.
+    let leader_lock = options.mcp || (detached && options.interactive);
+    let shown = warnings.clone();
     let submission = Submission {
         plan_task,
         outside_plan_reason,
         model_reason,
         warnings,
         paths: options.paths,
-        max_unread: options.mcp.then_some(policy.leader.max_unread),
+        max_unread: leader_lock.then_some(policy.leader.max_unread),
         decision: options.decision,
     };
-    let result = if background {
-        let plan = json!({
-            "attempts": attempts.iter().map(Attempt::to_json).collect::<Vec<_>>(),
-            "mcp": options.mcp,
-            "auto": auto,
-        });
-        jobs.start_with(
+    let result = if background || detached {
+        // A sync call through the door is submit + wait: the job outlives a caller that dies
+        // and stays unread until the wait delivers it.
+        submit(
             room,
-            first.agent.name(),
-            &first.config,
+            &jobs,
+            &attempts,
             task,
-            plan,
+            options.mcp,
+            strict,
+            auto,
             submission,
         )
+        .and_then(|started| {
+            if background {
+                Ok(started)
+            } else {
+                wait_submitted(&jobs, &started, &shown)
+            }
+        })
     } else {
         jobs.run_sync_with(
             first.agent.name(),
@@ -824,6 +838,81 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             Err(error)
         }
     }
+}
+
+/// The one door every detached call starts through (comms revamp C11): one job record under the
+/// jobs lock, the unread lock in `submission`, and a detached `job-run` runner that executes the
+/// attempts. `strict` makes the runner recheck quota as MCP does (`check_quota`).
+#[allow(clippy::too_many_arguments)]
+fn submit(
+    room: &Room,
+    jobs: &Jobs,
+    attempts: &[Attempt],
+    task: &str,
+    mcp: bool,
+    strict: bool,
+    auto: bool,
+    submission: Submission,
+) -> Result<Value> {
+    let first = attempts.first().context("no agent to call")?;
+    let plan = json!({
+        "attempts": attempts.iter().map(Attempt::to_json).collect::<Vec<_>>(),
+        "mcp": mcp,
+        "strict": strict,
+        "auto": auto,
+    });
+    jobs.start_with(
+        room,
+        first.agent.name(),
+        &first.config,
+        task,
+        plan,
+        submission,
+    )
+}
+
+/// The backlog worker's call through the door: a sync, unattended call (no ask card, no unread
+/// lock) that returns the agent and the turn the worker records, as its inline loop does.
+pub fn worker_call(
+    room: &Room,
+    agent: &str,
+    prompt: &str,
+) -> Result<(String, Result<roomia_core::adapter::Turn>)> {
+    let options = Options {
+        background: Some(false),
+        interactive: false,
+        ..Default::default()
+    };
+    Ok(match call(room, agent, prompt, options) {
+        Ok(result) => (
+            result["agent"].as_str().unwrap_or(agent).to_owned(),
+            Ok(roomia_core::adapter::Turn::from_job_result(&result)),
+        ),
+        Err(error) => (agent.to_owned(), Err(error)),
+    })
+}
+
+/// The wait half of a sync call through the door: block until the job ends and return its
+/// result as an inline call would, marking it read. A failed job is an error with the job's own
+/// error text (no chair label in front), as the inline path returned it. Warnings the job added
+/// while it ran (a role's token threshold on a failure) went to the runner's log; they are
+/// printed here, where the inline adapter printed them, unless the call already showed them.
+fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Value> {
+    let id = started["id"].as_str().context("submitted job has no ID")?;
+    let selector = format!("id {id}");
+    let finished = jobs.wait_finish(&selector, None)?;
+    if matches!(finished["status"].as_str(), Some("done" | "blocked")) {
+        return jobs.result(&selector);
+    }
+    let failure = jobs.peek_result_with_note(&selector, None)?;
+    let late = failure["warnings"].as_array().into_iter().flatten();
+    for warning in late.filter_map(Value::as_str) {
+        if !shown.iter().any(|known| known == warning) {
+            eprintln!("Warning: {warning}");
+        }
+    }
+    jobs.mark_selected_seen(&selector)?;
+    anyhow::bail!("{}", finished["error"].as_str().unwrap_or("failed"))
 }
 
 /// At a quota ask level the leader's call files an approval request for the app and waits up to
@@ -1052,7 +1141,7 @@ pub fn run_job(room: &Room, id: &str) -> Result<()> {
             room,
             task,
             attempts,
-            plan["mcp"] == true,
+            plan["mcp"] == true || plan["strict"] == true,
             plan["auto"] == true,
             true,
             id,

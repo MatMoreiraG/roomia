@@ -871,6 +871,36 @@ from the workspace tracking report and deliverables modified since the job start
 
 In `"auto"` mode, a hard timeout above `[calls].sync_limit` (default `"5m"`) runs in the background. Set `[mcp].max_block` in `room.toml` to move calls above that budget to the background even in sync mode. The budget uses hard timeouts and includes potential retries. Leave time for setup and session lock waits when setting the client’s tool timeout.
 
+### One door: `[calls] runner` (comms revamp C11)
+
+Where calls start (map before C11):
+
+| Entry point | Code | Path before C11 | Unread lock | `check_quota` (100%) |
+|---|---|---|---|---|
+| MCP `call_agent` | `mcp.rs` `"call_agent"` → `calls::call` (`mcp: true`) | `start_with` (background) or `run_sync_with` in the MCP server | yes | yes, preflight and in `execute` |
+| CLI `roomia call` | `main.rs` `Action::Call` → `calls::call` | `run_sync_with` in the shell, `start_with` with `--background` | no | no (caps and `check_limited` only) |
+| `plan_dispatch` (MCP) / `roomia plan dispatch` | `plan.rs` `dispatch` → `calls::call` (`background: Some(true)`) | `start_with` | only from MCP | only from MCP |
+| `roomia worker` (backlog) | `main.rs` `Action::Worker` closure → `adapter.call` per routed name | no `calls::call`: `adapter::run_call` makes its own `run_sync` job in the worker process | no | no (the adapter's dispatch checks only) |
+| `vault garden` | `vault.rs` `call_garden_job` → `calls::call` (`background: Some(true)`) + `Jobs::wait` | `start_with` (C4) | no | no |
+| detached runner | `roomia job-run ID` → `calls::run_job` → `execute` | runs the attempts a `start_with` stored | – | per the stored `mcp` flag |
+
+Other `run_sync` users are not leader calls: the Claude quota probe (`adapters/claude.rs`) and tests.
+
+`[calls] runner = "inline"` (default) keeps that behavior. `runner = "detached"`, or
+`ROOMIA_CALLS_RUNNER=detached` in the environment (wins over room.toml; `inline` forces the old
+path), sends every call through `calls::call`'s one start, `submit` (`Jobs::start_with`, a detached
+`job-run`): a sync call is submit + `Jobs::wait`, which returns the result as the inline path did and
+marks it read; if the waiter dies (Bash timeout, closed shell, MCP client gone) the job runs on and
+stays unread. In that mode every origin gets the MCP quota check (`strict`: `check_quota` in the
+preflight and the stored plan's `strict` flag in `execute`), and every interactive origin (MCP,
+`roomia call`, plan dispatch from CLI or MCP) gets the `[leader] max_unread` lock. The worker goes
+through `calls::worker_call` (sync, `interactive: false`: no ask card, no unread lock) and rebuilds
+its `Turn` with `Turn::from_job_result`; the gardener stays unattended too. A detached sync job is
+`background: true`, so its finish is logged in `events.jsonl` and `inbox` lists it under
+`already_delivered` once the wait read it. Agent progress goes to the job log, not the caller's
+stderr. Run the CLI suite in that mode with `ROOMIA_CALLS_RUNNER=detached cargo test -p roomia-cli`;
+the test fixtures pass the variable through their cleared environment.
+
 Use MCP `job_status {id?}`, `job_result {id, note?, full?}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job 3`,
 and `roomia job cancel 3`. Use `3` for the current call, `3F` for the last terminal call and `3X` for
 an unsuccessful marker. Seating another job clears that marker. Use the job ID to look up older records

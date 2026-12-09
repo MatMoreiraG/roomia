@@ -92,6 +92,9 @@ impl Project {
         Ok(Command::new(env!("CARGO_BIN_EXE_roomia"))
             .current_dir(path.join(cwd))
             .env_clear()
+            .envs(
+                std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)),
+            )
             .env("HOME", &home)
             .env("PATH", format!("{}:/usr/bin:/bin", home.display()))
             .env("TMPDIR", self.dir.path())

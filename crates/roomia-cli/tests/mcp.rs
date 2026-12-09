@@ -97,6 +97,8 @@ fn fixture_command(program: &str, fixture: &Path) -> Command {
         .env("TMPDIR", fixture)
         .env("PATH", fixture)
         .env("TZ", "UTC")
+        // The suite runs both ways: `ROOMIA_CALLS_RUNNER=detached cargo test` (comms C11).
+        .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .stdin(Stdio::null())
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -464,6 +466,91 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
         String::from_utf8_lossy(&output.stderr)
     );
     data(&call("both waits cleared their results", false)?);
+    Ok(())
+}
+
+/// Comms C11: with `[calls] runner = "detached"` a CLI sync call is submit + wait on a detached
+/// job, and the CLI meets the leader's unread lock like MCP. Inline (the default) keeps the old
+/// path: an in-process sync job and no lock for the CLI.
+#[test]
+fn detached_runner_sends_cli_calls_through_the_one_door() -> Result<()> {
+    for detached in [false, true] {
+        let dir = fixture_dir()?;
+        let room = Room::init(dir.path().join("room"))?;
+        let runner = if detached { "detached" } else { "inline" };
+        fs::write(
+            room.path().join("room.toml"),
+            format!("[calls]\nnotes = 'none'\nreply_lines = 0\nrunner = '{runner}'\n"),
+        )?;
+        write_fixture_script(
+            &dir.path().join("codex"),
+            r#"#!/bin/sh
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+        )?;
+        let call = |task: &str, extra: &[&str]| {
+            cli(&room, dir.path())
+                .env_remove("ROOMIA_CALLS_RUNNER")
+                .args(OUTSIDE_CALL)
+                .args(["codex", task])
+                .args(extra)
+                .output()
+        };
+        let record = |task: &str| -> Result<Value> {
+            for entry in fs::read_dir(room.path().join("jobs"))? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "json")
+                    && let Ok(job) = serde_json::from_slice::<Value>(&fs::read(&path)?)
+                    && job["task"] == task
+                {
+                    return Ok(job);
+                }
+            }
+            anyhow::bail!("no job for {task}")
+        };
+
+        let sync = call("sync", &[])?;
+        assert!(
+            sync.status.success(),
+            "{runner}: {}",
+            String::from_utf8_lossy(&sync.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(sync.stdout)?.trim(),
+            "Finished.",
+            "{runner}"
+        );
+        let job = record("sync")?;
+        assert_eq!(job["status"], "done", "{runner}");
+        // Through the door the job ran in a detached runner; the wait delivered and read it.
+        assert_eq!(job["background"], detached, "{runner}");
+        if detached {
+            assert!(job["seen_at"].is_string(), "{job}");
+        }
+
+        let started = call("background", &["--background"])?;
+        assert!(
+            started.status.success(),
+            "{runner}: {}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let id = serde_json::from_slice::<Value>(&started.stdout)?["id"]
+            .as_str()
+            .context("background call gave no ID")?
+            .to_owned();
+        wait_for_job_status(&room, &id, "done")?;
+        let next = call("after an unread finish", &[])?;
+        assert_eq!(next.status.success(), !detached, "{runner}");
+        if detached {
+            let error = String::from_utf8(next.stderr)?;
+            assert!(
+                error.contains("Finished jobs are unread") && error.contains(&id),
+                "{error}"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3090,7 +3177,9 @@ impl WorktreeFixture {
         fs::write(
             fixture.room.path().join("room.toml"),
             format!(
-                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n",
+                // MCP and CLI calls share this room; with `[calls] runner = "detached"` the CLI
+                // meets the unread lock too, which `leader_call_limit_*` tests on its own.
+                "[workspace]\npath = {}\n{worktrees}\n[protect]\npaths = ['protected']\n[leader]\nmax_unread = 100\n",
                 serde_json::to_string(&project)?,
             ),
         )?;
@@ -6269,6 +6358,9 @@ fn operator_token_warning_shows_only_on_failure_and_old_role_tables_are_ignored(
     let temp = fixture_dir()?;
     let home = temp.path();
     let room = Room::init(home.join("room"))?;
+    // The test reads the background job in-process, which marks it read only outside a job
+    // (`ROOMIA_ROLE`); allow it unread so the CLI call after it passes the lock either way.
+    fs::write(room.path().join("room.toml"), "[leader]\nmax_unread = 1\n")?;
     let codex = home.join("codex");
     fs::write(
         &codex,
@@ -6316,7 +6408,7 @@ printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":400000,"output_t
     // changes nothing: the same large job still works.
     fs::write(
         room.path().join("room.toml"),
-        "[roles.senior]\nhard_max_tokens = 400000\n",
+        "[leader]\nmax_unread = 1\n[roles.senior]\nhard_max_tokens = 400000\n",
     )?;
     let output = cli(&room, home)
         .args(OUTSIDE_CALL)
@@ -8005,6 +8097,13 @@ fn direct_calls_require_plan_membership_and_record_it_in_status() -> Result<()> 
 #[test]
 fn a_plan_runs_disjoint_parts_together_and_orders_the_overlapping_one() -> Result<()> {
     let fixture = WorktreeFixture::new(true, "off")?;
+    let room_toml = fixture.room.path().join("room.toml");
+    let max_unread = |from: &str, to: &str| -> Result<()> {
+        let text = fs::read_to_string(&room_toml)?;
+        fs::write(&room_toml, text.replace(from, to))?;
+        Ok(())
+    };
+    max_unread("max_unread = 100", "max_unread = 0")?;
     let project = fixture.room.workspace();
     let routing = fixture.room.path().join("routing.toml");
     let mut text = fs::read_to_string(&routing)?;
@@ -8121,6 +8220,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
         "{refused}"
     );
 
+    // With `[calls] runner = "detached"` the CLI dispatch meets the same lock; lift it.
+    max_unread("max_unread = 0", "max_unread = 100")?;
     let output = fixture.command().args(["plan", "dispatch", &id]).output()?;
     assert!(
         output.status.success(),

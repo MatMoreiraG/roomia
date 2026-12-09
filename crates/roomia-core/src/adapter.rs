@@ -133,6 +133,35 @@ pub(crate) fn merge_warning(outcome: &MergeOutcome) -> Option<String> {
 }
 
 impl Turn {
+    /// Rebuild the turn a waiting caller needs from a finished job's result (`Jobs::wait`), the
+    /// inverse of [`Self::result`] for the reply, the session, the usage and a blocked merge.
+    /// A job that ended `blocked` (merge or check gate) counts as a blocked merge.
+    pub fn from_job_result(result: &Value) -> Self {
+        let text = |name: &str| result[name].as_str().map(str::to_owned);
+        let tokens = |name: &str| result[name].as_u64().unwrap_or_default();
+        let blocked = result["status"] == "blocked";
+        let warning = text("warning").or_else(|| blocked.then(|| text("error")).flatten());
+        Self {
+            session_id: text("session_id").unwrap_or_default(),
+            text: text("text").unwrap_or_default(),
+            usage: Usage {
+                input_tokens: tokens("input_tokens"),
+                cached_tokens: tokens("cached_tokens"),
+                output_tokens: tokens("output_tokens"),
+            },
+            seconds: result["seconds"].as_f64().unwrap_or_default(),
+            metrics: CallMetrics::default(),
+            session_totals: None,
+            warning: (warning.is_some() || !result["merge"].is_null()).then(|| TurnReport {
+                warning,
+                merge: (!result["merge"].is_null()).then(|| result["merge"].clone()),
+            }),
+            worktree_merge_blocked: blocked || result["worktree_merge_blocked"] == true,
+            cost_note: None,
+            check: None,
+        }
+    }
+
     pub fn merge(&self) -> Option<&Value> {
         self.warning.as_ref()?.merge.as_ref()
     }

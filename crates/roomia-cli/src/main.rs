@@ -2079,6 +2079,12 @@ fn run(
                 max_duration,
                 worker_stop_requested,
                 |agent, prompt| {
+                    let policy = RoomPolicy::load(room.path())?;
+                    // C11: through the one door, the worker gets the same job record, lock
+                    // and quota check as the leader's calls.
+                    if policy.runner()? == roomia_core::call_policy::Runner::Detached {
+                        return calls::worker_call(&room, agent, prompt);
+                    }
                     let settings = Settings::load(room.path())?;
                     let names = if agent == "auto" {
                         route_task(&room, prompt, None, None, &settings)?
@@ -2089,7 +2095,6 @@ fn run(
                     } else {
                         vec![agent.to_owned()]
                     };
-                    let policy = RoomPolicy::load(room.path())?;
                     let call_defaults = roomia_core::settings::SettingsFile::load_default()
                         .map(|file| file.settings().call_defaults.clone())
                         .unwrap_or_default();
