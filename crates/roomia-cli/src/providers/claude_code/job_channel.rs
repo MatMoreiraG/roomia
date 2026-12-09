@@ -17,14 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
-use roomia_core::{
-    adapter::capture,
-    jobs::Jobs,
-    leader_switch,
-    room::Room,
-    view::{self, Mode, Options},
-};
+use roomia_core::{adapter::capture, jobs::Jobs, leader_switch, room::Room};
 use serde_json::{Value, json};
 
 use crate::lead::McpServer;
@@ -248,19 +241,19 @@ fn first_line<'a>(stderr: &'a str, stdout: &'a str) -> &'a str {
         .unwrap_or("no output")
 }
 
-pub(crate) fn watch(
-    room: &Room,
-    closed: &AtomicBool,
-    started: DateTime<Utc>,
-    write: &impl Fn(Option<Value>),
-) {
+/// Sends the leader the job events of the room's event log it has not acknowledged: those after
+/// the leader cursor (moved only by MCP `inbox`) whose result it has not read, as `Jobs::inbox`
+/// lists them. A channel notice delivers but does not acknowledge, so the cursor stays and a new
+/// connection (Claude Code reconnecting, a restarted server) sends every such event again. Within
+/// one connection an event is sent once: `sent` is the highest `seq` whose notice was written.
+/// A job someone is actively waiting on is left to that wait.
+pub(crate) fn watch(room: &Room, closed: &AtomicBool, write: &impl Fn(Option<Value>) -> bool) {
     let _channel = env::var_os("ROOMIA_APP_RECORD")
         .map(PathBuf::from)
         .and_then(|path| leader_switch::hold_channel(&path).ok());
     let jobs = Jobs::new(room);
-    let mut notified = HashSet::new();
+    let mut sent = 0;
     let mut notified_switches = HashSet::new();
-    let mut first_scan = true;
     let mut deadline = None;
     while !closed.load(Ordering::Relaxed) {
         if let Some(request) = leader_switch::pending(room)
@@ -273,32 +266,16 @@ pub(crate) fn watch(
                 "params": {"content": content},
             })));
         }
-        let unread = view::unread_jobs(
-            room,
-            &Options {
-                now: Utc::now(),
-                mode: Mode::ReadOnly,
-                progress_bytes: 0,
-            },
-        );
-        if let Ok(unread) = unread {
-            if first_scan {
-                // A dead runner has no recorded finish time. The read-only view uses the
-                // scan time for its projection, so ignore dead runners from before startup.
-                notified.extend(
-                    unread
-                        .iter()
-                        .filter(|job| job.stale && !job.handoff)
-                        .map(|job| job.id.clone()),
-                );
-                first_scan = false;
-            }
-            let ready = unread
+        if let Ok(inbox) = jobs.inbox(false) {
+            let ready = inbox
+                .unread
                 .into_iter()
-                .filter(|job| {
-                    job.finished.is_some_and(|finished| finished > started)
-                        && !notified.contains(&job.id)
-                        && !jobs.actively_waited_on(&job.id)
+                .filter(|event| {
+                    event.seq > sent
+                        && event
+                            .job
+                            .as_deref()
+                            .is_some_and(|id| !jobs.actively_waited_on(id))
                 })
                 .collect::<Vec<_>>();
             if !ready.is_empty() {
@@ -306,20 +283,21 @@ pub(crate) fn watch(
             }
             if deadline.is_some_and(|time| Instant::now() >= time) {
                 deadline = None;
-                // Use the latest view so jobs read or dismissed during the batch disappear.
+                // Use the latest inbox so jobs read or dismissed during the batch disappear.
                 if !ready.is_empty() && !closed.load(Ordering::Relaxed) {
                     let mut content = String::from("Background jobs finished:");
-                    for job in ready {
-                        let status = json!(job.status);
-                        let status = status.as_str().expect("job status is a string");
-                        content.push_str(&format!("\n{}: {}", job.id, status.replace('_', " ")));
-                        notified.insert(job.id);
+                    for event in &ready {
+                        content.push('\n');
+                        content.push_str(&event.line);
                     }
-                    write(Some(json!({
+                    let delivered = write(Some(json!({
                         "jsonrpc": "2.0",
                         "method": "notifications/claude/channel",
                         "params": {"content": content},
                     })));
+                    if delivered {
+                        sent = ready.iter().map(|event| event.seq).fold(sent, u64::max);
+                    }
                 }
             }
         }

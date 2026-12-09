@@ -293,7 +293,11 @@ same config dir share the entry; the later launch's room wins for any restart of
 Tested with a fake `claude` (`tests/lead.rs`); the `claude mcp get` output format is taken from
 2.1.x and anything it does not recognize counts as not roomia.
 Once the MCP connection is initialized, Roomia sends one notice for unread background jobs that
-finish close together. Notices contain job IDs and statuses. Use `job_result` to read the results.
+finish close together, one event line each (job ID, status, task). The channel reads the room's
+event log (`events.jsonl`) after the leader cursor (`leader-inbox.json`), as MCP `inbox` does, and
+sends only job events whose result the leader has not read. A notice is not an acknowledgement:
+only `inbox` moves the cursor, so each new connection (a reconnect or a restarted server) sends
+every unacknowledged unread finish again, once per connection. Use `job_result` to read the results.
 Set `channel = false` under `[on_finish]` in `room.toml`, or pass
 `roomia lead ACCOUNT --no-job-notifications` for one launch. This setting applies at startup.
 [Claude Code channels](https://code.claude.com/docs/en/channels-reference#test-during-the-research-preview)
