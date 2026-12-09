@@ -47,6 +47,12 @@ pub fn is_log_path(path: &str) -> bool {
     path.starts_with("log/") || path.starts_with("sessions/") || path.starts_with("bulletin/")
 }
 
+/// Whether `path` is a session or log note, hidden from the graph by default.
+/// `bulletin/` is not included: it is always visible in the graph.
+pub fn is_session_path(path: &str) -> bool {
+    path.starts_with("log/") || path.starts_with("sessions/")
+}
+
 /// The layout seed: the same vault always opens to the same picture.
 const GRAPH_SEED: u64 = 0x5eed_9a7f;
 
@@ -923,7 +929,7 @@ pub struct MemoryTab {
     /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
     pub show_logs: bool,
     /// Graph-only toggle to include or hide log/session/bulletin nodes.
-    pub graph_show_logs: bool,
+    pub graph_show_sessions: bool,
     pub bulletin_filter: BulletinFilter,
     /// Whether the Bulletin "about" filter input owns the shared search focus handle.
     pub about_focused: bool,
@@ -948,7 +954,7 @@ impl Default for MemoryTab {
             search: String::new(),
             view: MemoryView::Notes,
             show_logs: true,
-            graph_show_logs: true,
+            graph_show_sessions: false,
             bulletin_filter: BulletinFilter::default(),
             about_focused: false,
             history: Vec::new(),
@@ -996,7 +1002,7 @@ impl MemoryTab {
         self.search.clear();
         self.view = MemoryView::Notes;
         self.show_logs = true;
-        self.graph_show_logs = true;
+        self.graph_show_sessions = false;
         self.bulletin_filter.clear();
         self.about_focused = false;
         self.history.clear();
@@ -1035,18 +1041,18 @@ impl MemoryTab {
         }
     }
 
-    pub fn toggle_graph_logs(&mut self) {
-        self.graph_show_logs = !self.graph_show_logs;
+    pub fn toggle_graph_sessions(&mut self) {
+        self.graph_show_sessions = !self.graph_show_sessions;
         self.sync_graph();
     }
 
     fn sync_graph(&mut self) {
-        let show_logs = self.graph_show_logs;
+        let show_sessions = self.graph_show_sessions;
         let (indices, filtered): (Vec<usize>, Vec<MemoryNote>) = self
             .notes()
             .iter()
             .enumerate()
-            .filter(|(_, note)| show_logs || !is_log_path(&note.path))
+            .filter(|(_, note)| show_sessions || !is_session_path(&note.path))
             .map(|(index, note)| (index, note.clone()))
             .unzip();
         self.graph_indices = indices;
@@ -2113,7 +2119,7 @@ pub(crate) mod tests {
             assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
             let first = start.elapsed();
             let start = Instant::now();
-            tab.toggle_graph_logs();
+            tab.toggle_graph_sessions();
             let again = start.elapsed();
             println!(
                 "set_snapshot_sync_graph_cost n={n}: set_snapshot(+sync_graph) {:.1} ms, sync_graph again (toggle logs, fewer notes) {:.1} ms",
@@ -2127,11 +2133,11 @@ pub(crate) mod tests {
     fn defaults_to_showing_logs_and_opens_on_start_md() {
         let mut tab = MemoryTab::default();
         assert!(tab.show_logs);
-        assert!(tab.graph_show_logs);
+        assert!(!tab.graph_show_sessions);
         let room = Path::new("/tmp/room");
         tab.show_room(room);
         assert!(tab.show_logs);
-        assert!(tab.graph_show_logs);
+        assert!(!tab.graph_show_sessions);
 
         let notes = vec![
             note("Start.md", "# Start", "type: map"),
@@ -2153,7 +2159,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn graph_log_toggle_filters_only_the_graph() {
+    fn graph_sessions_toggle_filters_only_the_graph() {
         let mut tab = MemoryTab::default();
         let room = Path::new("/tmp/room");
         tab.show_room(room);
@@ -2165,16 +2171,38 @@ pub(crate) mod tests {
                 "Done",
                 "type: session\njob: ab12c\naccount: claude2\noutcome: merged\nstarted: 2026-12-06T12:00:00Z",
             ),
+            note("log/2026-12-06.md", "Log", "type: log"),
             note("bulletin/2026-12-06.md", "Day", "type: day"),
         ];
         tab.set_snapshot(room, Ok(snapshot(notes)));
-        assert_eq!(tab.graph_notes().len(), 4);
+        let hidden = |tab: &MemoryTab| {
+            tab.graph_notes()
+                .iter()
+                .filter(|n| is_session_path(&n.path))
+                .count()
+        };
+        let has_bulletin = |tab: &MemoryTab| {
+            tab.graph_notes()
+                .iter()
+                .any(|n| n.path.starts_with("bulletin/"))
+        };
+        // Default: no sessions/ or log/ notes, bulletin/ visible.
+        assert!(!tab.graph_show_sessions);
+        assert_eq!(hidden(&tab), 0);
+        assert!(has_bulletin(&tab));
+        assert_eq!(tab.graph_notes().len(), 3);
         assert_eq!(tab.bulletin_entries().len(), 1);
 
-        tab.toggle_graph_logs();
-        assert!(!tab.graph_show_logs);
+        tab.toggle_graph_sessions();
+        assert!(tab.graph_show_sessions);
+        assert_eq!(hidden(&tab), 2);
+        assert!(has_bulletin(&tab));
+        assert_eq!(tab.graph_notes().len(), 5);
+
+        tab.toggle_graph_sessions();
+        assert!(!tab.graph_show_sessions);
         assert!(tab.show_logs);
-        assert_eq!(tab.graph_notes().len(), 2);
+        assert_eq!(tab.graph_notes().len(), 3);
         assert_eq!(tab.bulletin_entries().len(), 1);
         assert_eq!(tab.recent_sessions().jobs.len(), 1);
     }

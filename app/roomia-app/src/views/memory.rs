@@ -35,7 +35,7 @@ impl RoomiaApp {
         let search = &self.memory.search;
         let visible = self.memory.visible_indices();
         let tree = self.memory.tree();
-        let graph_show_logs = self.memory.graph_show_logs;
+        let graph_show_sessions = self.memory.graph_show_sessions;
         let editor = self.memory.editor.as_ref();
 
         let heading = div()
@@ -89,16 +89,16 @@ impl RoomiaApp {
                 el.child(
                     button(
                         &theme,
-                        "memory-logs",
-                        if graph_show_logs {
-                            "Hide log"
+                        "memory-sessions",
+                        if graph_show_sessions {
+                            "Hide sessions"
                         } else {
-                            "Show log"
+                            "Show sessions"
                         },
                         false,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.memory.toggle_graph_logs();
+                        this.memory.toggle_graph_sessions();
                         cx.notify();
                     })),
                 )
