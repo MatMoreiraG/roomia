@@ -769,8 +769,7 @@ impl SimRunner {
         self.lock().awake
     }
 
-    /// Steps the runner thread has taken, as last published (tests).
-    #[cfg(test)]
+    /// Steps the runner thread has taken, as last published (read only).
     pub fn published_steps(&self) -> u64 {
         self.lock().steps
     }

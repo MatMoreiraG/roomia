@@ -158,6 +158,8 @@ pub struct Theme {
     pub transparency: Transparency,
     pub motion: Motion,
     pub graph: GraphTheme,
+    /// Debug switches (Settings, Misc, Debug options).
+    pub debug: DebugTheme,
     pub terminal: TerminalTheme,
     /// Hue of each agent program (`claude`, `codex`...), used for dots, cards and chairs.
     /// Programs not listed use `neutral`.
@@ -515,6 +517,23 @@ impl Default for GraphTheme {
     }
 }
 
+/// Debug switches. Every one is off by default and a bad value reads as off, so a typo never
+/// rejects the whole theme.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DebugTheme {
+    /// Show the draw-performance overlay in the bottom right corner.
+    #[serde(deserialize_with = "off_unless_true")]
+    pub fps_overlay: bool,
+}
+
+fn off_unless_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    Ok(matches!(
+        toml::Value::deserialize(deserializer)?,
+        toml::Value::Boolean(true)
+    ))
+}
+
 /// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
 /// `selection`, which is laid over `background`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -615,6 +634,7 @@ impl Default for Theme {
             transparency: Transparency::default(),
             motion: Motion::default(),
             graph: GraphTheme::default(),
+            debug: DebugTheme::default(),
             terminal: TerminalTheme::default(),
             tints: [
                 ("claude", tint(108, 152, 112)),

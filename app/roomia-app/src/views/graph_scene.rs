@@ -679,6 +679,13 @@ pub(super) fn paint_scene(
 
 /// With `ROOMIA_GRAPH_TIMING` set, prints the mean scene build and paint time (UI thread,
 /// recording only; the GPU work is not in it) and the label cache's hits every 120 frames.
+impl Scene {
+    /// Nodes and labels this scene draws.
+    pub(super) fn counts(&self) -> (u32, u32) {
+        (self.nodes.len() as u32, self.labels.len() as u32)
+    }
+}
+
 pub(super) fn frame_timing(built: Duration, painted: Duration, scene: &Scene) {
     thread_local! {
         static ON: bool = std::env::var_os("ROOMIA_GRAPH_TIMING").is_some();

@@ -20,6 +20,7 @@ use super::{
     },
     widgets::{button, hsla, note as note_message},
 };
+use crate::state::frame_stats::Drawn;
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, CatInput, MapCache, MapInput};
 use crate::state::graph_prepare::{CardLimits, card_radius};
@@ -75,6 +76,7 @@ impl RoomiaApp {
         let built = started.elapsed();
         let viewport = graph_state.viewport.clone();
         let frame_ms = graph_state.frame_ms.clone();
+        let drawn = self.fps.is_some().then(|| graph_state.drawn.clone());
         let graph = canvas(
             move |bounds, _, _| {
                 let now = Viewport {
@@ -90,6 +92,14 @@ impl RoomiaApp {
                 let painted = started.elapsed();
                 frame_ms.set((built + painted).as_secs_f32() * 1000.0);
                 frame_timing(built, painted, &scene);
+                if let Some(drawn) = &drawn {
+                    let (nodes, labels) = scene.counts();
+                    drawn.set(Drawn {
+                        nodes,
+                        labels,
+                        ms: (built + painted).as_secs_f32() * 1000.0,
+                    });
+                }
                 if (wants_frame || resized) && window.is_visible() {
                     window.request_animation_frame();
                 }

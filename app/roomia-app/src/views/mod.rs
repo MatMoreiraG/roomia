@@ -4,6 +4,7 @@ mod approvals;
 mod center;
 mod close_jobs;
 mod existing;
+mod fps_overlay;
 mod jobs;
 mod graph_scene;
 mod marquee;
@@ -210,8 +211,14 @@ pub struct RoomiaApp {
     approvals: crate::state::approvals::Approvals,
     /// Focus the selected room's terminal on the next frame (after a room change).
     focus_pending: bool,
+    /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
+    fps: Option<crate::state::frame_stats::FrameStats>,
+    fps_epoch: Instant,
+    /// `debug.fps_overlay` as the theme last said, so only a change of it flips the overlay.
+    fps_theme: bool,
     _tasks: Vec<Task<()>>,
     _quit: Subscription,
+    _keys: Subscription,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -275,6 +282,9 @@ impl RoomiaApp {
             app.end_leaders_now();
             async {}
         });
+        let fps_theme = theme.debug.fps_overlay;
+        let fps_on = fps_theme || fps_overlay::env_on();
+        let keys = cx.observe_keystrokes(fps_overlay::on_key);
         let theme_note = match (options.theme_problem, options.theme_path) {
             (Some(problem), _) => ThemeNote::Error(problem),
             (None, Some(path)) => ThemeNote::File(path),
@@ -330,8 +340,12 @@ impl RoomiaApp {
             takeover: None,
             approvals: Default::default(),
             focus_pending: false,
+            fps: fps_on.then(Default::default),
+            fps_epoch: Instant::now(),
+            fps_theme,
             _tasks: tasks,
             _quit: quit,
+            _keys: keys,
         }
     }
 
@@ -826,6 +840,7 @@ impl RoomiaApp {
             self.sidebar_open = theme.layout.sidebar_open;
             self.sidebar_moves += 1;
         }
+        self.follow_theme_fps(theme.debug.fps_overlay);
         let terminal_changed = theme.terminal != self.theme.terminal;
         self.theme = Arc::new(theme);
         if terminal_changed {
@@ -1136,6 +1151,7 @@ fn relative_width(fraction: f32) -> gpui::DefiniteLength {
 
 impl Render for RoomiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let frame_started = self.fps.is_some().then(Instant::now);
         let appearance = if self.theme.transparency.enabled {
             WindowBackgroundAppearance::Transparent
         } else {
@@ -1195,6 +1211,7 @@ impl Render for RoomiaApp {
             .children(self.approval_overlay(cx))
             .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))
+            .children(self.fps_overlay(frame_started))
     }
 }
 
