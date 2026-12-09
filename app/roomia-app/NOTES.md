@@ -233,6 +233,18 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   vault repository as `user`. Agent notes are never editable. Obsidian opens the selected room's
   vault when its command is installed; otherwise the button explains why it is disabled. Mark,
   comment and copy actions are intentionally disabled pending the `roomia note` commands.
+- **Graph cost (T45).** The physics (`graph_sim::SimRunner`, its own thread) steps only while the
+  Memory tab's Graph view is on screen: `render` calls `GraphState::hide` for every other tab or
+  view, and `show`/`hide` talk to the runner only when the state changes, so a repaint never
+  wakes a settled layout. It falls asleep after `SETTLE_TICKS` quiet ticks in a row and wakes on
+  a drag, resize, new graph or reset; asleep, the thread blocks on its channel and the view asks
+  for no frames. The sidebar card never drives the physics: it draws the current positions, or a
+  layout computed once per graph in the background (`graph_prepare::PreviewJob`). A vault read
+  is compared with the last one on the background executor; the graph is prepared there too
+  (`graph_prepare::GraphJob`, pure) and the UI thread only swaps the `PreparedGraph` and the
+  snapshot in together (`MemoryTab::apply_graph`). `RebuildGate` starts at most ten rebuilds a
+  second, one at a time. A big graph's position index is rebuilt at most ten times a second
+  while it moves.
 
 ## Theme
 

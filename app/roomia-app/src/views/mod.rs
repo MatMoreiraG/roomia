@@ -31,10 +31,11 @@ use crate::{
     state::{
         Details, Shell,
         dropdown::Dropdown,
+        graph_prepare::PreviewJob,
         job_read,
         jobs::JobsTab,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
-        memory::MemoryTab,
+        memory::{GraphStep, MemoryTab, MemoryView},
         merge::MergeDiffs,
         quota_refresh::Refresh,
         read,
@@ -570,25 +571,114 @@ impl RoomiaApp {
         include_logs: bool,
         cx: &mut gpui::AsyncApp,
     ) {
-        let Ok(revision) = this.update(cx, |app, _| {
+        let Ok((revision, previous)) = this.update(cx, |app, _| {
             app.memory.show_room(&path);
-            app.memory_read_revision
+            (app.memory_read_revision, app.memory.latest_snapshot())
         }) else {
             return;
         };
         let read_path = path.clone();
-        let result = cx
+        // The read, the comparison with the last one and the freeing of the loser all happen
+        // here, off the UI thread; an unchanged vault costs the UI nothing.
+        let changed = cx
             .background_executor()
-            .spawn(async move { crate::state::memory_read::read(&read_path, include_logs) })
+            .spawn(async move {
+                let result = crate::state::memory_read::read(&read_path, include_logs);
+                (previous.as_deref() != Some(&result)).then_some(result)
+            })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if app.memory_read_revision == revision
+            if let Some(result) = changed
+                && app.memory_read_revision == revision
                 && app.shell.selected() == Some(path.as_path())
                 && app.memory.set_snapshot(&path, result)
             {
-                cx.notify();
+                app.drive_graph_prep(cx);
             }
         });
+    }
+
+    /// Starts, or schedules, the next graph rebuild: the work runs on a background thread, at
+    /// most ten times a second, and the UI thread only swaps the result in.
+    pub(super) fn drive_graph_prep(&mut self, cx: &mut Context<Self>) {
+        match self.memory.next_graph_step(Instant::now()) {
+            GraphStep::Idle => {}
+            GraphStep::Wait(after) => {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(after).await;
+                    let _ = this.update(cx, |app, cx| {
+                        app.memory.graph_timer_fired();
+                        app.drive_graph_prep(cx);
+                    });
+                })
+                .detach();
+            }
+            GraphStep::Start(job) => {
+                cx.spawn(async move |this, cx| {
+                    let built = cx
+                        .background_executor()
+                        .spawn(async move { job.run() })
+                        .await;
+                    let retired = this.update(cx, |app, cx| {
+                        let retired = app.memory.apply_graph(built);
+                        cx.notify();
+                        app.drive_graph_prep(cx);
+                        if app.memory.graph.positions_pending() {
+                            app.follow_graph_positions(cx);
+                        }
+                        retired
+                    });
+                    if let Ok(Some(retired)) = retired {
+                        cx.background_executor()
+                            .spawn(async move { drop(retired) })
+                            .detach();
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// The physics thread is catching up with a new graph while the card is the only thing on
+    /// screen (nothing else repaints): look again shortly, and repaint once its positions arrive.
+    fn follow_graph_positions(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..100 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(30))
+                    .await;
+                let Ok(pending) = this.update(cx, |app, cx| {
+                    app.memory.graph.poll();
+                    let pending = app.memory.graph.positions_pending();
+                    if !pending {
+                        cx.notify();
+                    }
+                    pending
+                }) else {
+                    return;
+                };
+                if !pending {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Computes the card's picture once, for a graph whose physics has not run.
+    fn spawn_card_layout(&mut self, job: PreviewJob, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let layout = cx
+                .background_executor()
+                .spawn(async move { job.run(memory_graph::CARD_LIMITS) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.memory.graph.apply_preview(layout) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Reads the selected room's job history now (the Jobs tab opened, a cancel finished).
@@ -1058,6 +1148,11 @@ impl Render for RoomiaApp {
             self.memory_editor_focus.focus(window, cx);
         }
         let theme = self.theme.clone();
+        // The physics steps only while the Memory tab's graph is on screen: every other tab,
+        // view or card leaves it paused, whatever else is repainting.
+        if self.shown_tab() != Tab::Memory || self.memory.view != MemoryView::Graph {
+            self.memory.graph.hide();
+        }
         let main = div()
             .flex_1()
             .min_w_0()
@@ -1070,8 +1165,10 @@ impl Render for RoomiaApp {
                 Tab::Jobs => self.jobs_view(cx).into_any_element(),
                 Tab::Memory => self.memory_view(cx).into_any_element(),
             });
-        let preview_moving = self.memory.sync_preview(self.sidebar_open);
-        let sidebar = self.sidebar(cx, preview_moving);
+        if let Some(job) = self.memory.sync_preview(self.sidebar_open) {
+            self.spawn_card_layout(job, cx);
+        }
+        let sidebar = self.sidebar(cx);
         let right = theme.layout.sidebar_side == crate::theme::Side::Right;
         div()
             .relative()

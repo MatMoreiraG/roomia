@@ -14,7 +14,7 @@ use super::{
 use crate::{state::memory::VaultPreview, theme::Side};
 
 impl RoomiaApp {
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>, preview_moving: bool) -> AnyElement {
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -170,7 +170,7 @@ impl RoomiaApp {
                 cx.notify();
             }));
         let preview = match mode {
-            VaultPreview::Graph => self.vault_preview_graph(preview_moving),
+            VaultPreview::Graph => self.vault_preview_graph(),
             VaultPreview::LastNote => self.vault_preview_last_note(),
         };
         let memory = card(

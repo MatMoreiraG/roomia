@@ -17,12 +17,18 @@ use super::{
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::graph_lens::Lens;
-use crate::state::graph_importance::{WORLD_RADIUS, world_radius};
+use crate::state::graph_prepare::{CardDots, CardLimits, card_dots, card_radius};
 use crate::state::{
     graph_sim::Vec2,
     memory::{Drag, MemoryView, Viewport},
 };
 use crate::theme::Color;
+
+/// What the sidebar card draws before it falls back to clusters.
+pub(super) const CARD_LIMITS: CardLimits = CardLimits {
+    point_limit: POINT_LIMIT,
+    point_edges: POINT_EDGES,
+};
 
 impl RoomiaApp {
     pub(super) fn memory_graph_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -177,13 +183,33 @@ impl RoomiaApp {
     }
 
     /// The sidebar card's small graph: the same notes, links and folder colours as the Memory
-    /// tab's graph, fitted to its box and not interactive.
-    pub(super) fn vault_preview_graph(&self, moving: bool) -> AnyElement {
+    /// tab's graph, fitted to its box and not interactive. It only draws: the physics' current
+    /// positions when there are any, else the layout computed once for the card (see
+    /// `PreviewJob`). It never wakes the physics or asks for another frame.
+    pub(super) fn vault_preview_graph(&self) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let graph = &self.memory.graph;
         let positions = graph.positions();
-        if graph.len() == 0 || positions.len() != graph.len() {
+        let live = graph.len() > 0 && positions.len() == graph.len();
+        let drawn = if live {
+            Some(card_dots(
+                positions,
+                graph.space.bounds,
+                &graph.importance,
+                &graph.edges,
+                CARD_LIMITS,
+                |level| graph.clusters(level),
+            ))
+        } else {
+            graph.preview().map(|layout| layout.dots.clone())
+        };
+        let Some(CardDots {
+            nodes: dots,
+            edges,
+            bounds: (lo, hi),
+        }) = drawn
+        else {
             let text = match self.memory.snapshot() {
                 Some(Ok(_)) if graph.len() == 0 => "No notes yet",
                 Some(Err(_)) => "Vault not readable",
@@ -198,61 +224,19 @@ impl RoomiaApp {
                 .text_color(hsla(c.faint))
                 .child(text)
                 .into_any_element();
-        }
-        let (lo, hi) = graph.space.bounds;
-        let node = |index: usize, at: Vec2| {
-            let info = &graph.info[index];
-            let mut color = c.folder_color(&info.folder);
-            if info.faded {
-                color = color.fade(theme.opacity.missing);
-            }
-            // 1.6 to 3.6 px across the world radius range, so it follows the big graph's sizes.
-            let (small, large) = WORLD_RADIUS;
-            let size = (world_radius(graph.importance.score_of(index)) - small) / (large - small);
-            (at, 1.6 + 2.0 * size, color)
         };
         type Dot = (Vec2, f32, Color);
-        let (nodes, edges): (Vec<Dot>, Vec<(usize, usize)>) = if graph.len() > POINT_LIMIT {
-            // A big graph in a small box: the layout's clusters at about 160 to the side
-            // (built once per layout), hubs on top, a link per pair of clusters.
-            let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1.0);
-            let clusters = graph.clusters((span / 160.0).log2().ceil() as i32);
-            let points = &clusters.points;
-            let mut order: Vec<usize> = (0..points.len()).collect();
-            order.sort_by_key(|&k| {
-                (
-                    std::cmp::Reverse(graph.importance.rank_of(points[k].best)),
-                    k,
-                )
-            });
-            let mut slot = vec![0; points.len()];
-            for (at, &k) in order.iter().enumerate() {
-                slot[k] = at;
-            }
-            let nodes = order
-                .iter()
-                .map(|&k| node(points[k].best, points[k].at))
-                .collect();
-            let edges = (0..points.len())
-                .flat_map(|k| {
-                    let slot = &slot;
-                    clusters
-                        .links(k)
-                        .iter()
-                        .filter(move |&&(other, _)| k < other as usize)
-                        .map(move |&(other, _)| (slot[k], slot[other as usize]))
-                })
-                .take(POINT_EDGES)
-                .collect();
-            (nodes, edges)
-        } else {
-            let nodes = positions
-                .iter()
-                .enumerate()
-                .map(|(i, p)| node(i, *p))
-                .collect();
-            (nodes, graph.edges.clone())
-        };
+        let nodes: Vec<Dot> = dots
+            .iter()
+            .map(|&(at, index)| {
+                let info = &graph.info[index];
+                let mut color = c.folder_color(&info.folder);
+                if info.faded {
+                    color = color.fade(theme.opacity.missing);
+                }
+                (at, card_radius(graph.importance.score_of(index)), color)
+            })
+            .collect();
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -294,9 +278,6 @@ impl RoomiaApp {
                         );
                     }
                 });
-                if moving && window.is_visible() {
-                    window.request_animation_frame();
-                }
             },
         )
         .size_full()

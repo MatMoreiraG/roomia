@@ -98,6 +98,7 @@ impl RoomiaApp {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.memory.toggle_graph_sessions();
+                        this.drive_graph_prep(cx);
                         cx.notify();
                     })),
                 )

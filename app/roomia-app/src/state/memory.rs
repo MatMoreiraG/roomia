@@ -5,17 +5,19 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     rc::Rc,
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness};
 
 use gpui::SharedString;
 
-use super::graph_importance::{
-    Importance, ImportanceParams, WORLD_RADIUS, importance, world_radius,
-};
+use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
 use super::graph_lens::Lens;
+use super::graph_prepare::{
+    BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
+};
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
 use super::note_tree;
 
@@ -56,7 +58,7 @@ pub fn is_session_path(path: &str) -> bool {
 }
 
 /// The layout seed: the same vault always opens to the same picture.
-const GRAPH_SEED: u64 = 0x5eed_9a7f;
+pub(super) const GRAPH_SEED: u64 = 0x5eed_9a7f;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MemoryNote {
@@ -119,7 +121,7 @@ pub enum Drag {
 #[derive(Debug, Default)]
 pub struct GraphState {
     runner: Option<SimRunner>,
-    input: GraphInput,
+    input: Arc<GraphInput>,
     frame: Frame,
     pub camera: Camera,
     /// The fisheye lens over the camera's screen points (set from the theme every frame).
@@ -127,7 +129,7 @@ pub struct GraphState {
     pub edges: Vec<(usize, usize)>,
     pub degree: Vec<u32>,
     /// How much each note matters (backlinks, type, freshness): sizes, orders and ranks nodes.
-    pub importance: Importance,
+    pub importance: Arc<Importance>,
     /// The largest radius any node can have, in world units.
     pub max_world_radius: f32,
     /// Entry pages (see `graph_entry`): no links in the graph, born at the centre.
@@ -143,6 +145,14 @@ pub struct GraphState {
     pub viewport: Rc<Cell<Viewport>>,
     seen_viewport: Viewport,
     last_tick: Option<Instant>,
+    /// The physics is allowed to step (the Memory tab's graph is on screen). `show` and `hide`
+    /// only talk to the runner when this changes, so a repaint never wakes a settled graph.
+    shown: bool,
+    /// Counts applied graphs, so a card layout is matched with the graph it was drawn for.
+    build: u64,
+    /// The card's own picture, for when there is no physics state to draw.
+    preview: Option<PreviewLayout>,
+    preview_busy: bool,
     /// Bumped by every click, so a single click that turns out to be a double does nothing.
     pub click: u64,
     /// What each node draws, worked out once per note list instead of every frame.
@@ -155,6 +165,9 @@ pub struct GraphState {
     /// Where the nodes are, indexed; rebuilt only when the positions change.
     pub space: Space,
     space_stamp: Option<(u64, u64)>,
+    /// How many points `space` was built for, and when.
+    space_len: usize,
+    space_at: Option<Instant>,
 }
 
 /// The per-note facts the graph draws with, so a frame never touches the notes themselves.
@@ -211,7 +224,12 @@ pub struct Cluster {
 }
 
 impl Clusters {
-    fn build(points: &[Vec2], rank: &Importance, edges: &[(usize, usize)], cell: f32) -> Self {
+    pub(super) fn build(
+        points: &[Vec2],
+        rank: &Importance,
+        edges: &[(usize, usize)],
+        cell: f32,
+    ) -> Self {
         let key = |p: Vec2| ((p[1] / cell).floor() as i32, (p[0] / cell).floor() as i32);
         let mut keyed: Vec<((i32, i32), u32)> = points
             .iter()
@@ -484,110 +502,96 @@ impl Space {
 }
 
 impl GraphState {
+    /// Builds the graph of `notes` and applies it, all on the calling thread. The app prepares
+    /// graphs in the background ([`GraphJob`]); this is for tests and small fixtures.
+    #[cfg(test)]
     pub(crate) fn set_notes(&mut self, notes: &[MemoryNote], critical: &[String]) {
-        self.entry = super::graph_entry::entry_flags(notes);
-        self.edges = super::graph_entry::without_entry_edges(graph_edges(notes), &self.entry);
-        self.degree = vec![0; notes.len()];
-        self.importance = importance(
-            notes,
-            &self.edges,
-            critical,
-            None,
-            chrono::Utc::now().date_naive(),
-            &ImportanceParams::default(),
-        );
+        let indices = (0..notes.len()).collect();
+        self.apply(PreparedGraph::build(notes, critical, indices));
+    }
+
+    /// Swaps a prepared graph in: a handful of pointer swaps, whatever the size. Returns what
+    /// was swapped out, so the caller can free it on another thread.
+    pub fn apply(&mut self, mut prepared: PreparedGraph) -> PreparedGraph {
+        use std::mem::swap;
+        swap(&mut self.entry, &mut prepared.entry);
+        swap(&mut self.edges, &mut prepared.edges);
+        swap(&mut self.degree, &mut prepared.degree);
+        swap(&mut self.importance, &mut prepared.importance);
+        swap(&mut self.neighbours, &mut prepared.neighbours);
+        swap(&mut self.groups, &mut prepared.groups);
+        swap(&mut self.recent, &mut prepared.recent);
+        swap(&mut self.info, &mut prepared.info);
+        swap(&mut self.incident, &mut prepared.incident);
+        swap(&mut self.by_path, &mut prepared.by_path);
+        swap(&mut self.input, &mut prepared.input);
+        // `folders` is a few names; the rest of `PreparedGraph` stays with the tab.
+        swap(&mut self.folders, &mut prepared.folders);
         self.max_world_radius = WORLD_RADIUS.1;
-        self.neighbours = vec![Vec::new(); notes.len()];
-        for &(from, to) in &self.edges {
-            if from == to {
-                continue;
-            }
-            self.degree[from] += 1;
-            self.degree[to] += 1;
-            self.neighbours[from].push(to);
-            self.neighbours[to].push(from);
-        }
-        for list in &mut self.neighbours {
-            list.sort_unstable();
-            list.dedup();
-        }
-        self.incident = vec![Vec::new(); notes.len()];
-        for (index, &(from, to)) in self.edges.iter().enumerate() {
-            self.incident[from].push(index as u32);
-            if to != from {
-                self.incident[to].push(index as u32);
-            }
-        }
-        self.info = notes
-            .iter()
-            .map(|note| NodeInfo {
-                stem: Path::new(&note.path)
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or(&note.path)
-                    .to_owned()
-                    .into(),
-                title: note_title(note).into(),
-                folder: note_folder(&note.path).to_owned().into(),
-                faded: is_faded(note),
-                thick: is_thick_border(note),
-            })
-            .collect();
-        let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();
-        self.folders = FOLDERS
-            .iter()
-            .copied()
-            .filter(|folder| present.contains(folder))
-            .chain(present.iter().copied().filter(|f| !FOLDERS.contains(f)))
-            .map(str::to_owned)
-            .collect();
-        self.by_path = notes
-            .iter()
-            .enumerate()
-            .map(|(index, note)| (note.path.clone(), index))
-            .collect();
         self.space_stamp = None;
-        self.groups = notes.iter().map(|note| folder_group(&note.path)).collect();
-        let today = chrono::Utc::now().date_naive();
-        self.recent = notes
-            .iter()
-            .map(|note| {
-                [note.note.created(), note.note.checked()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|text| {
-                        chrono::NaiveDate::parse_from_str(text.get(..10)?, "%Y-%m-%d").ok()
-                    })
-                    .any(|date| (today - date).num_days() <= 1)
-            })
-            .collect();
-        let group_count = if self.groups.contains(&FOLDERS.len()) {
-            FOLDERS.len() + 1
-        } else {
-            FOLDERS.len()
-        };
-        self.input = GraphInput {
-            keys: notes.iter().map(|note| note.path.clone()).collect(),
-            groups: self.groups.clone(),
-            group_count,
-            edges: self.edges.clone(),
-            center: self.entry.clone(),
-        };
-        if self.hover.is_some_and(|hover| hover >= notes.len()) {
+        self.space_at = None;
+        self.build += 1;
+        self.preview = None;
+        self.preview_busy = false;
+        let nodes = self.info.len();
+        if self.hover.is_some_and(|hover| hover >= nodes) {
             self.hover = None;
         }
-        if matches!(self.drag, Drag::Node { node, .. } if node >= notes.len()) {
+        if matches!(self.drag, Drag::Node { node, .. } if node >= nodes) {
             self.drag = Drag::None;
         }
         if let Some(runner) = &mut self.runner {
             runner.set_graph(self.input.clone());
         }
+        prepared
     }
 
-    /// The graph is on screen: the physics runs (starting it the first time).
+    /// The sidebar card has no physics state to draw (the physics never ran): a job that
+    /// computes its picture once. The graph is ready and nothing has asked yet.
+    pub fn preview_job(&mut self) -> Option<PreviewJob> {
+        if self.runner.is_some()
+            || self.info.is_empty()
+            || self.preview.is_some()
+            || self.preview_busy
+        {
+            return None;
+        }
+        self.preview_busy = true;
+        Some(PreviewJob {
+            build: self.build,
+            input: self.input.clone(),
+            importance: self.importance.clone(),
+        })
+    }
+
+    /// Takes a finished card picture, unless the graph has changed since it was asked for.
+    pub fn apply_preview(&mut self, layout: PreviewLayout) -> bool {
+        if layout.build != self.build {
+            return false;
+        }
+        self.preview = Some(layout);
+        self.preview_busy = false;
+        true
+    }
+
+    pub fn preview(&self) -> Option<&PreviewLayout> {
+        self.preview.as_ref()
+    }
+
+    /// A runner exists and has not yet published positions for the current graph.
+    pub fn positions_pending(&self) -> bool {
+        self.runner.is_some() && !self.info.is_empty() && self.positions().len() != self.info.len()
+    }
+
+    /// The graph is on screen: the physics may run (starting it the first time). Calling it
+    /// again while shown does nothing, so a repaint never wakes a settled layout.
     pub fn show(&mut self) {
         match &self.runner {
-            Some(runner) => runner.pause(false),
+            Some(runner) => {
+                if !self.shown {
+                    runner.pause(false);
+                }
+            }
             None => {
                 self.runner = Some(SimRunner::start(
                     self.input.clone(),
@@ -596,15 +600,33 @@ impl GraphState {
                 ));
             }
         }
+        self.shown = true;
     }
 
-    /// The graph left the screen: the physics stops stepping and keeps its positions.
+    /// The graph left the screen (another tab, another view, no notes): the physics stops
+    /// stepping and keeps its positions. Calling it again while hidden does nothing.
     pub fn hide(&mut self) {
-        if let Some(runner) = &self.runner {
+        if self.shown
+            && let Some(runner) = &self.runner
+        {
             runner.pause(true);
         }
+        self.shown = false;
         self.drag = Drag::None;
         self.hover = None;
+    }
+
+    /// How many physics steps the runner has published (tests).
+    #[cfg(test)]
+    pub fn steps(&self) -> u64 {
+        self.runner
+            .as_ref()
+            .map_or(0, |runner| runner.published_steps())
+    }
+
+    #[cfg(test)]
+    pub fn has_runner(&self) -> bool {
+        self.runner.is_some()
     }
 
     /// Takes the latest positions and advances the camera. Returns whether another frame is
@@ -643,8 +665,13 @@ impl GraphState {
             .is_some_and(|runner| runner.latest(&mut self.frame));
         let stamp = (self.frame.generation, self.frame.version);
         if self.space_stamp != Some(stamp) {
-            self.space_stamp = Some(stamp);
-            self.space = Space::build(self.positions(), &self.groups, self.input.group_count);
+            let len = self.positions().len();
+            if space_due(len, self.space_len, awake, self.space_at, Instant::now()) {
+                self.space_stamp = Some(stamp);
+                self.space_len = len;
+                self.space_at = Some(Instant::now());
+                self.space = Space::build(self.positions(), &self.groups, self.input.group_count);
+            }
         }
         awake
     }
@@ -791,6 +818,27 @@ impl GraphState {
     }
 }
 
+/// The longest a big graph's position index may lag the physics while it moves: the index is a
+/// sort of every node, so it is rebuilt ten times a second at most, not every frame.
+pub const SPACE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Whether the position index should be rebuilt now. Small graphs always (it is cheap and the
+/// folder labels follow the nodes); big ones while moving at most every [`SPACE_INTERVAL`], and
+/// at once when they stop or when the number of nodes changed (the old index would point past
+/// the end).
+fn space_due(
+    len: usize,
+    built_for: usize,
+    awake: bool,
+    built_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    len < GRID_MIN
+        || !awake
+        || len != built_for
+        || built_at.is_none_or(|at| now.saturating_duration_since(at) >= SPACE_INTERVAL)
+}
+
 /// Screen pixels kept free around a fitted graph.
 pub const FIT_MARGIN: f32 = 36.0;
 
@@ -799,12 +847,28 @@ pub fn screen_radius(world: f32, zoom: f32) -> f32 {
     (world * zoom).clamp(1.6, 30.0)
 }
 
-fn folder_group(path: &str) -> usize {
+pub(super) fn folder_group(path: &str) -> usize {
     let top = path.split('/').next().unwrap_or_default();
     FOLDERS
         .iter()
         .position(|folder| *folder == top)
         .unwrap_or(FOLDERS.len())
+}
+
+/// What the view should do about a pending graph rebuild (see `MemoryTab::next_graph_step`).
+pub enum GraphStep {
+    Idle,
+    /// Ask again after this long.
+    Wait(Duration),
+    /// Run the job on a background thread, then `apply_graph` its result.
+    Start(GraphJob),
+}
+
+/// What a rebuild swapped out. Dropping it frees the old notes and graph; do it off the UI thread.
+#[derive(Debug)]
+pub struct Retired {
+    _snapshot: Option<Arc<Result<Snapshot, String>>>,
+    _graph: PreparedGraph,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -945,7 +1009,17 @@ pub struct Editor {
 #[derive(Debug)]
 pub struct MemoryTab {
     room: Option<PathBuf>,
-    snapshot: Option<Result<Snapshot, String>>,
+    /// The snapshot the lists and the graph show. Replaced together with the graph built from
+    /// it (see [`MemoryTab::apply_graph`]), so a node always maps to its note.
+    snapshot: Option<Arc<Result<Snapshot, String>>>,
+    /// The latest read, waiting for its graph to be built.
+    pending: Option<Arc<Result<Snapshot, String>>>,
+    /// A pending read replaced by a newer one before it was used; freed by the next job.
+    displaced: Vec<Arc<Result<Snapshot, String>>>,
+    /// Starts graph rebuilds, ten a second at most.
+    gate: RebuildGate,
+    /// Counts rooms shown, so a rebuild for a room that has been left is dropped.
+    epoch: u64,
     selected: Option<String>,
     pub search: String,
     pub view: MemoryView,
@@ -964,8 +1038,6 @@ pub struct MemoryTab {
     pub graph: GraphState,
     /// The sidebar card's mode. A preference of the app: it survives a change of room.
     pub preview: VaultPreview,
-    /// Whether the sidebar card is running the graph physics.
-    preview_live: bool,
     /// Paths of the folders open in the note list. Kept across vault refreshes.
     open_folders: HashSet<String>,
     /// The selection whose parents were last opened (see `reveal_selected`).
@@ -977,6 +1049,10 @@ impl Default for MemoryTab {
         Self {
             room: None,
             snapshot: None,
+            pending: None,
+            displaced: Vec::new(),
+            gate: RebuildGate::default(),
+            epoch: 0,
             selected: None,
             search: String::new(),
             view: MemoryView::Notes,
@@ -991,7 +1067,6 @@ impl Default for MemoryTab {
             error: None,
             graph: GraphState::default(),
             preview: VaultPreview::default(),
-            preview_live: false,
             open_folders: HashSet::new(),
             revealed: None,
         }
@@ -1004,21 +1079,16 @@ impl MemoryTab {
         self.preview = self.preview.next();
     }
 
-    /// Keeps the card's graph alive while it is on screen. Returns whether the physics is still
-    /// moving (another frame is wanted). The Memory tab's own Graph view drives the physics itself.
-    pub fn sync_preview(&mut self, on_screen: bool) -> bool {
-        if on_screen && self.preview == VaultPreview::Graph {
-            self.graph.show();
-            self.preview_live = true;
-            return self.graph.poll();
+    /// Called every frame the sidebar card may be drawing the graph. The card never drives the
+    /// physics: it draws the current state (taking the latest positions with `poll`, which
+    /// wakes nothing). When there is no state because the physics never ran, it returns a job
+    /// that computes the card's picture once.
+    pub fn sync_preview(&mut self, on_screen: bool) -> Option<PreviewJob> {
+        if !on_screen || self.preview != VaultPreview::Graph {
+            return None;
         }
-        if self.preview_live {
-            self.preview_live = false;
-            if self.view != MemoryView::Graph {
-                self.graph.hide();
-            }
-        }
-        false
+        self.graph.poll();
+        self.graph.preview_job()
     }
 
     pub fn show_room(&mut self, room: &Path) {
@@ -1026,7 +1096,11 @@ impl MemoryTab {
             return;
         }
         self.room = Some(room.to_owned());
+        self.epoch += 1;
         self.snapshot = None;
+        self.pending = None;
+        self.displaced.clear();
+        self.gate = RebuildGate::default();
         self.selected = None;
         self.search.clear();
         self.view = MemoryView::Notes;
@@ -1042,22 +1116,25 @@ impl MemoryTab {
         self.graph = GraphState::default();
     }
 
+    /// Takes a read of the vault. O(1): the notes are not compared, copied or turned into a
+    /// graph here. The caller has already checked, off the UI thread, that they differ from
+    /// [`latest_snapshot`](Self::latest_snapshot); the graph is built by a [`GraphJob`] (see
+    /// [`next_graph_step`](Self::next_graph_step)) and the notes appear with it. Returns whether
+    /// a rebuild was asked for (false for another room's read).
     pub fn set_snapshot(&mut self, room: &Path, snapshot: Result<Snapshot, String>) -> bool {
         if self.room.as_deref() != Some(room) {
             return false;
         }
-        if self.snapshot.as_ref() == Some(&snapshot) {
-            return false;
+        if let Some(old) = self.pending.replace(Arc::new(snapshot)) {
+            self.displaced.push(old);
         }
-        let notes = snapshot.as_ref().ok().map(|snapshot| &snapshot.notes);
-        if self.selected.as_ref().is_none_or(|path| {
-            !notes.is_some_and(|notes| notes.iter().any(|note| &note.path == path))
-        }) {
-            self.selected = notes.and_then(|notes| default_selection(notes));
-        }
-        self.snapshot = Some(snapshot);
-        self.sync_graph();
+        self.gate.request();
         true
+    }
+
+    /// The newest read, applied or not: what a new read is compared with.
+    pub fn latest_snapshot(&self) -> Option<Arc<Result<Snapshot, String>>> {
+        self.pending.clone().or_else(|| self.snapshot.clone())
     }
 
     pub fn set_view(&mut self, view: MemoryView) {
@@ -1072,24 +1149,105 @@ impl MemoryTab {
 
     pub fn toggle_graph_sessions(&mut self) {
         self.graph_show_sessions = !self.graph_show_sessions;
-        self.sync_graph();
+        self.gate.request();
     }
 
-    fn sync_graph(&mut self) {
-        let show_sessions = self.graph_show_sessions;
-        let (indices, filtered): (Vec<usize>, Vec<MemoryNote>) = self
-            .notes()
-            .iter()
-            .enumerate()
-            .filter(|(_, note)| show_sessions || !is_session_path(&note.path))
-            .map(|(index, note)| (index, note.clone()))
-            .unzip();
-        self.graph_indices = indices;
-        let critical = match &self.snapshot {
-            Some(Ok(snapshot)) => snapshot.critical.clone(),
-            _ => Vec::new(),
-        };
-        self.graph.set_notes(&filtered, &critical);
+    /// What to do about a pending graph rebuild: start a job now, wait (once) and ask again,
+    /// or nothing. Rebuilds start at most ten a second, one at a time.
+    pub fn next_graph_step(&mut self, now: Instant) -> GraphStep {
+        match self.gate.poll(now) {
+            Gate::Idle => GraphStep::Idle,
+            Gate::Wait(after) => GraphStep::Wait(after),
+            Gate::Start => {
+                let snapshot = self
+                    .pending
+                    .clone()
+                    .or_else(|| self.snapshot.clone())
+                    .unwrap_or_else(|| Arc::new(Ok(self.empty_snapshot())));
+                GraphStep::Start(GraphJob::new(
+                    self.epoch,
+                    snapshot,
+                    self.graph_show_sessions,
+                    self.selected.clone(),
+                    std::mem::take(&mut self.displaced),
+                ))
+            }
+        }
+    }
+
+    fn empty_snapshot(&self) -> Snapshot {
+        Snapshot {
+            vault_root: PathBuf::new(),
+            notes: Vec::new(),
+            obsidian_installed: false,
+            critical: Vec::new(),
+            map_seed: 0,
+        }
+    }
+
+    /// The timer a [`GraphStep::Wait`] asked for ran out.
+    pub fn graph_timer_fired(&mut self) {
+        self.gate.timer_fired();
+    }
+
+    /// Swaps a finished rebuild in: O(1), whatever the vault's size. Returns what was swapped
+    /// out, for the caller to free on another thread, or `None` when the build is for a room
+    /// that is no longer shown.
+    pub fn apply_graph(&mut self, built: BuiltGraph) -> Option<Retired> {
+        if built.epoch != self.epoch {
+            return None;
+        }
+        self.gate.finished();
+        let BuiltGraph {
+            snapshot,
+            mut graph,
+            selected_at_start,
+            keep_selected,
+            fallback,
+            ..
+        } = built;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, &snapshot))
+        {
+            self.pending = None;
+        }
+        if self.selected == selected_at_start {
+            if !keep_selected {
+                self.selected = fallback;
+            }
+        } else if let Some(path) = &self.selected {
+            // The user picked a note while this was being built (rare): check the new notes.
+            let exists = match &*snapshot {
+                Ok(snapshot) => snapshot.notes.iter().any(|note| &note.path == path),
+                Err(_) => false,
+            };
+            if !exists {
+                self.selected = fallback;
+            }
+        }
+        self.graph_indices = std::mem::take(&mut graph.indices);
+        let old_graph = self.graph.apply(graph);
+        let old_snapshot = self.snapshot.replace(snapshot);
+        Some(Retired {
+            _snapshot: old_snapshot,
+            _graph: old_graph,
+        })
+    }
+
+    /// Builds and applies every pending rebuild here, ignoring the pace limit (tests).
+    #[cfg(test)]
+    pub fn settle_graph(&mut self) {
+        loop {
+            self.gate.forget_clock();
+            match self.next_graph_step(Instant::now()) {
+                GraphStep::Start(job) => {
+                    self.apply_graph(job.run());
+                }
+                GraphStep::Wait(_) | GraphStep::Idle => break,
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1107,11 +1265,11 @@ impl MemoryTab {
     }
 
     pub fn snapshot(&self) -> Option<&Result<Snapshot, String>> {
-        self.snapshot.as_ref()
+        self.snapshot.as_deref()
     }
 
     pub fn notes(&self) -> &[MemoryNote] {
-        match &self.snapshot {
+        match self.snapshot.as_deref() {
             Some(Ok(snapshot)) => &snapshot.notes,
             _ => &[],
         }
@@ -1261,7 +1419,7 @@ impl MemoryTab {
     }
 
     pub fn vault_root(&self) -> Option<&Path> {
-        match self.snapshot.as_ref()? {
+        match self.snapshot.as_deref()? {
             Ok(snapshot) => Some(snapshot.vault_root.as_path()),
             Err(_) => None,
         }
@@ -1269,7 +1427,7 @@ impl MemoryTab {
 
     pub fn obsidian_installed(&self) -> bool {
         self.snapshot
-            .as_ref()
+            .as_deref()
             .is_some_and(|snapshot| matches!(snapshot, Ok(snapshot) if snapshot.obsidian_installed))
     }
 
@@ -1759,6 +1917,7 @@ pub fn graph_edges(notes: &[MemoryNote]) -> Vec<(usize, usize)> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::state::graph_prepare::CardLimits;
     use roomia_core::vault::note::Note;
 
     fn note(path: &str, body: &str, front: &str) -> MemoryNote {
@@ -2105,11 +2264,11 @@ pub(crate) mod tests {
         assert_eq!(tab.preview, VaultPreview::LastNote);
         tab.cycle_preview();
         assert_eq!(tab.preview, VaultPreview::Graph);
-        // Only the graph mode keeps the physics running.
-        assert!(!tab.sync_preview(false));
+        // The card never runs the physics, in any mode.
+        assert!(tab.sync_preview(false).is_none());
         tab.cycle_preview();
-        assert!(!tab.sync_preview(true));
-        assert!(!tab.preview_live);
+        assert!(tab.sync_preview(true).is_none());
+        assert!(!tab.graph.has_runner());
     }
 
     #[test]
@@ -2156,8 +2315,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Baseline timing for `set_snapshot` (which includes one `sync_graph`) and a second
-    /// `sync_graph` (via `toggle_graph_logs`) on 5k and 50k mixed-folder notes.
+    /// Timing of what the UI thread pays for a vault read and a sessions toggle (`set_snapshot`,
+    /// `apply_graph`, the toggle) next to what the background pays (`GraphJob::run`, the card's
+    /// `PreviewJob`), on 5k and 50k mixed-folder notes. Before T45 the first two columns of
+    /// each row were one O(n) call each on the UI thread (50k: 242 ms and 196 ms).
     /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml set_snapshot_sync_graph_cost -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -2206,16 +2367,44 @@ pub(crate) mod tests {
             let room = Path::new("/tmp/room");
             let mut tab = MemoryTab::default();
             tab.show_room(room);
+            let ms = |at: Instant| at.elapsed().as_secs_f64() * 1e3;
             let start = Instant::now();
             assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
-            let first = start.elapsed();
+            let set = ms(start);
+            let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
+                panic!("a rebuild should start");
+            };
+            let start = Instant::now();
+            let built = job.run();
+            let prep = ms(start);
+            let start = Instant::now();
+            let retired = tab.apply_graph(built);
+            let apply = ms(start);
+            drop(retired);
             let start = Instant::now();
             tab.toggle_graph_sessions();
-            let again = start.elapsed();
+            let toggle = ms(start);
+            tab.gate.forget_clock();
+            let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
+                panic!("a rebuild should start");
+            };
+            let start = Instant::now();
+            let built = job.run();
+            let prep_again = ms(start);
+            let start = Instant::now();
+            let retired = tab.apply_graph(built);
+            let apply_again = ms(start);
+            drop(retired);
+            let preview = tab.graph.preview_job().expect("a card layout is wanted");
+            let start = Instant::now();
+            let layout = preview.run(CardLimits {
+                point_limit: 4_000,
+                point_edges: 12_000,
+            });
+            let card = ms(start);
+            assert!(tab.graph.apply_preview(layout));
             println!(
-                "set_snapshot_sync_graph_cost n={n}: set_snapshot(+sync_graph) {:.1} ms, sync_graph again (toggle logs, fewer notes) {:.1} ms",
-                first.as_secs_f64() * 1e3,
-                again.as_secs_f64() * 1e3
+                "set_snapshot_sync_graph_cost n={n}: UI thread: set_snapshot {set:.3} ms, apply_graph {apply:.3} ms, toggle {toggle:.3} ms, apply again {apply_again:.3} ms; background: GraphJob {prep:.1} ms, again (fewer notes) {prep_again:.1} ms, card layout {card:.1} ms"
             );
         }
     }
@@ -2236,6 +2425,7 @@ pub(crate) mod tests {
             note("files/a.rs.md", "File", "type: file"),
         ];
         assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        tab.settle_graph();
         assert_eq!(tab.selected_path(), Some("Start.md"));
 
         // When Start.md is absent, fall back to the first note.
@@ -2246,6 +2436,7 @@ pub(crate) mod tests {
             note("files/a.rs.md", "File", "type: file"),
         ];
         assert!(no_start.set_snapshot(room, Ok(snapshot(other))));
+        no_start.settle_graph();
         assert_eq!(no_start.selected_path(), Some("agents/claude2.md"));
     }
 
@@ -2266,6 +2457,7 @@ pub(crate) mod tests {
             note("bulletin/2026-12-06.md", "Day", "type: day"),
         ];
         tab.set_snapshot(room, Ok(snapshot(notes)));
+        tab.settle_graph();
         let hidden = |tab: &MemoryTab| {
             tab.graph_notes()
                 .iter()
@@ -2285,12 +2477,14 @@ pub(crate) mod tests {
         assert_eq!(tab.bulletin_entries().len(), 1);
 
         tab.toggle_graph_sessions();
+        tab.settle_graph();
         assert!(tab.graph_show_sessions);
         assert_eq!(hidden(&tab), 2);
         assert!(has_bulletin(&tab));
         assert_eq!(tab.graph_notes().len(), 5);
 
         tab.toggle_graph_sessions();
+        tab.settle_graph();
         assert!(!tab.graph_show_sessions);
         assert!(tab.show_logs);
         assert_eq!(tab.graph_notes().len(), 3);
@@ -2499,6 +2693,7 @@ pub(crate) mod tests {
             ),
         ];
         tab.set_snapshot(room, Ok(snapshot(notes)));
+        tab.settle_graph();
         tab.set_view(MemoryView::Bulletin);
         tab.bulletin_filter.agent = Some("claude2".into());
 
@@ -2558,5 +2753,224 @@ pub(crate) mod tests {
         assert!(!is_unverified(&proposed));
         assert!(!is_unverified(&user_note));
         assert!(!is_proposed(&user_note));
+    }
+
+    fn tab_with(n: usize) -> (MemoryTab, &'static Path) {
+        let room = Path::new("/tmp/room-t45");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        assert!(tab.set_snapshot(room, Ok(snapshot(synthetic_notes(n, 3)))));
+        tab.settle_graph();
+        assert_eq!(tab.graph.len(), n);
+        (tab, room)
+    }
+
+    const CARD: CardLimits = CardLimits {
+        point_limit: 4_000,
+        point_edges: 12_000,
+    };
+
+    #[test]
+    fn set_snapshot_on_the_ui_thread_is_o1_and_the_graph_is_swapped_in_o1() {
+        const N: usize = 10_000;
+        let room = Path::new("/tmp/room-t45");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        let notes = synthetic_notes(N, 5);
+        let start = Instant::now();
+        assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        let set = start.elapsed();
+        // Nothing was built or copied: the graph and the notes are still the old (empty) ones.
+        assert_eq!(tab.graph.len(), 0);
+        assert!(tab.notes().is_empty());
+        assert!(set < Duration::from_millis(5), "set_snapshot took {set:?}");
+
+        // The work is a job a background thread runs; the result is applied by swapping.
+        let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
+            panic!("a rebuild should have been due");
+        };
+        let built = std::thread::spawn(move || job.run()).join().unwrap();
+        let start = Instant::now();
+        let retired = tab.apply_graph(built);
+        let apply = start.elapsed();
+        assert!(
+            apply < Duration::from_millis(5),
+            "apply_graph took {apply:?}"
+        );
+        assert_eq!(tab.graph.len(), N);
+        assert_eq!(tab.notes().len(), N);
+        drop(retired);
+
+        // The toggle is as cheap: it asks, and the job does the work.
+        let start = Instant::now();
+        tab.toggle_graph_sessions();
+        assert!(start.elapsed() < Duration::from_millis(5));
+        assert_eq!(tab.graph.len(), N, "not rebuilt on the UI thread");
+    }
+
+    #[test]
+    fn a_burst_of_reads_rebuilds_at_most_ten_times_a_second_and_ends_on_the_latest() {
+        let room = Path::new("/tmp/room-t45");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        let start = Instant::now();
+        let mut starts = 0;
+        let mut wake: Option<u64> = None;
+        for ms in 0..=1_000u64 {
+            // A new read every 5 ms, each with one more note than the last.
+            if ms % 5 == 0 {
+                let count = 1 + (ms / 5) as usize;
+                assert!(tab.set_snapshot(room, Ok(snapshot(synthetic_notes(count, 1)))));
+            }
+            if wake == Some(ms) {
+                tab.graph_timer_fired();
+                wake = None;
+            }
+            match tab.next_graph_step(start + Duration::from_millis(ms)) {
+                GraphStep::Start(job) => {
+                    starts += 1;
+                    assert!(tab.apply_graph(job.run()).is_some());
+                }
+                GraphStep::Wait(after) => {
+                    assert!(wake.is_none(), "one timer at a time");
+                    wake = Some(ms + after.as_millis() as u64);
+                }
+                GraphStep::Idle => {}
+            }
+        }
+        assert!(starts <= 11, "{starts} rebuilds in one second");
+        assert!(starts >= 9, "the burst should still be served ({starts})");
+        // Quiet again: the last read is built, none is lost.
+        let last = start + Duration::from_millis(1_200);
+        if let GraphStep::Start(job) = tab.next_graph_step(last) {
+            tab.apply_graph(job.run());
+        }
+        assert_eq!(tab.notes().len(), 201);
+        assert_eq!(tab.graph.len(), 201);
+    }
+
+    #[test]
+    fn a_rebuild_for_a_room_that_was_left_is_dropped() {
+        let (mut tab, _) = tab_with(10);
+        tab.gate.forget_clock();
+        tab.toggle_graph_sessions();
+        let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
+            panic!("due");
+        };
+        tab.show_room(Path::new("/tmp/another-room"));
+        assert!(tab.apply_graph(job.run()).is_none());
+        assert!(tab.notes().is_empty());
+        assert_eq!(tab.graph.len(), 0);
+    }
+
+    #[test]
+    fn the_card_with_the_tab_hidden_takes_zero_physics_steps_and_draws_its_own_layout() {
+        let (mut tab, _) = tab_with(200);
+        // The sidebar card is on screen, the Memory tab's graph is not.
+        tab.preview = VaultPreview::Graph;
+        tab.view = MemoryView::Notes;
+        let mut asked = 0;
+        for _ in 0..60 {
+            if let Some(job) = tab.sync_preview(true) {
+                asked += 1;
+                assert!(tab.graph.apply_preview(job.run(CARD)));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(asked, 1, "the card layout is computed once");
+        assert!(!tab.graph.has_runner(), "no physics thread for a card");
+        assert_eq!(tab.graph.steps(), 0);
+        let layout = tab.graph.preview().expect("a picture to draw");
+        assert_eq!(layout.dots.nodes.len(), 200);
+        let (lo, hi) = layout.dots.bounds;
+        assert!(lo[0] < hi[0] && lo[1] < hi[1]);
+        assert!(
+            layout
+                .dots
+                .nodes
+                .iter()
+                .all(|(p, _)| p[0].is_finite() && p[1].is_finite())
+        );
+        // Off screen or in the other mode the card does not even look.
+        assert!(tab.sync_preview(false).is_none());
+    }
+
+    #[test]
+    fn a_stale_card_layout_is_dropped_when_the_graph_changed() {
+        let (mut tab, room) = tab_with(30);
+        let job = tab.sync_preview(true).expect("asked");
+        assert!(tab.set_snapshot(room, Ok(snapshot(synthetic_notes(31, 3)))));
+        tab.settle_graph();
+        assert!(
+            !tab.graph.apply_preview(job.run(CARD)),
+            "built for the old graph"
+        );
+        assert!(
+            tab.sync_preview(true).is_some(),
+            "asked again for the new one"
+        );
+    }
+
+    #[test]
+    fn hiding_the_graph_stops_the_physics_and_a_repeated_show_does_not_wake_it() {
+        let mut graph = GraphState {
+            lens: Lens::OFF,
+            ..GraphState::default()
+        };
+        graph.set_notes(&synthetic_notes(400, 4), &[]);
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [800.0, 600.0],
+        });
+        graph.show();
+        std::thread::sleep(Duration::from_millis(60));
+        graph.hide();
+        std::thread::sleep(Duration::from_millis(40));
+        let paused_at = graph.steps();
+        assert!(paused_at > 0, "it was stepping while shown");
+        for _ in 0..20 {
+            // Repainting a hidden graph (the card, another tab) does not step it.
+            graph.hide();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(graph.steps(), paused_at);
+
+        // Shown again it settles; then showing it on every repaint changes nothing.
+        graph.show();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while graph.advance(Instant::now()) {
+            assert!(Instant::now() < deadline, "never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let settled_at = graph.steps();
+        for _ in 0..50 {
+            graph.show();
+            assert!(!graph.advance(Instant::now()), "a repaint asked for frames");
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!(graph.steps(), settled_at, "stepped after settling");
+        // An event wakes it: a new note is a new graph.
+        graph.set_notes(&synthetic_notes(401, 4), &[]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while graph.steps() == settled_at {
+            assert!(Instant::now() < deadline, "the new graph never stepped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        graph.hide();
+    }
+
+    #[test]
+    fn the_position_index_of_a_big_moving_graph_is_rebuilt_ten_times_a_second_at_most() {
+        let now = Instant::now();
+        let ago = |ms: u64| Some(now - Duration::from_millis(ms));
+        // Small graphs always follow the nodes.
+        assert!(space_due(300, 300, true, ago(1), now));
+        // Big and moving: not before the interval has passed.
+        assert!(!space_due(GRID_MIN, GRID_MIN, true, ago(30), now));
+        assert!(space_due(GRID_MIN, GRID_MIN, true, ago(100), now));
+        // At rest, a new index at once; so when the node count changed or none was built.
+        assert!(space_due(GRID_MIN, GRID_MIN, false, ago(1), now));
+        assert!(space_due(GRID_MIN + 1, GRID_MIN, true, ago(1), now));
+        assert!(space_due(GRID_MIN, GRID_MIN, true, None, now));
     }
 }
