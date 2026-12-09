@@ -114,6 +114,15 @@ impl Status {
     }
 }
 
+/// What dismissing a finished job clears, see [`Jobs::dismiss_as`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dismissal {
+    /// The leader handled the result: it leaves the unread list (MCP `job_dismiss`).
+    Result,
+    /// Only the chair tile: the chair shows free and the result stays unread.
+    Chair,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Job {
     id: String,
@@ -146,6 +155,10 @@ pub(crate) struct Job {
     background: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dismissed: Option<DateTime<Utc>>,
+    /// When the user cleared the finished job from its chair tile. Unlike `dismissed`, it
+    /// leaves the result unread and the job line in place: only the chair shows free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chair_freed: Option<DateTime<Utc>>,
     task: String,
     started: DateTime<Utc>,
     finished: Option<DateTime<Utc>>,
@@ -293,6 +306,7 @@ impl Job {
             seen_at: None,
             background: Some(false),
             dismissed: None,
+            chair_freed: None,
             task: task.into(),
             started: Utc::now(),
             finished: None,
@@ -1802,6 +1816,7 @@ impl Jobs {
             seen_at: None,
             background: Some(true),
             dismissed: None,
+            chair_freed: None,
             task: task.into(),
             started,
             finished: None,
@@ -2790,7 +2805,7 @@ impl Jobs {
         }
         latest
             .into_values()
-            .filter(|job| job.dismissed.is_none())
+            .filter(|job| job.dismissed.is_none() && job.chair_freed.is_none())
             .cloned()
             .collect()
     }
@@ -2818,6 +2833,7 @@ impl Jobs {
                 None
             },
             unread: job.unread_at(options.now),
+            chair_freed: job.chair_freed.is_some(),
             quota_attempts: job
                 .quota_attempts
                 .iter()
@@ -3426,6 +3442,7 @@ impl Jobs {
         job.error = None;
         job.seen_at = None;
         job.dismissed = None;
+        job.chair_freed = None;
         self.save(&job)?;
         Ok((id, pending))
     }
@@ -3530,15 +3547,30 @@ impl Jobs {
 
     /// Clear a finished job from unread results and hide its job line in leader dismiss mode.
     pub fn dismiss(&self, id: &str) -> Result<Value> {
+        self.dismiss_as(id, Dismissal::Result)
+    }
+
+    /// Dismiss a finished job. [`Dismissal::Result`] is the leader's `job_dismiss`: the result
+    /// counts as handled. [`Dismissal::Chair`] is the user's `roomia job dismiss` from the app's
+    /// chair tile: the chair shows free, but an unread result stays unread for the leader.
+    pub fn dismiss_as(&self, id: &str, what: Dismissal) -> Result<Value> {
         let lock = self.lock()?;
         let id = self.resolve(id)?;
         let mut job = self.read(&id)?;
         self.refresh(&mut job)?;
         ensure!(!job.status.pending(), "{} is still running", job.label());
-        job.dismissed.get_or_insert_with(Utc::now);
-        self.save(&job)?;
-        if !job.stopping && job.vault.is_some() {
-            self.note_vault_completion(&mut job);
+        match what {
+            Dismissal::Result => {
+                job.dismissed.get_or_insert_with(Utc::now);
+                self.save(&job)?;
+                if !job.stopping && job.vault.is_some() {
+                    self.note_vault_completion(&mut job);
+                }
+            }
+            Dismissal::Chair => {
+                job.chair_freed.get_or_insert_with(Utc::now);
+                self.save(&job)?;
+            }
         }
         drop(lock);
         Ok(json!({"ok": true}))

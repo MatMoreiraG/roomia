@@ -14,7 +14,7 @@ use super::{
     widgets::{Icon, button, hsla, note},
 };
 use crate::state::{
-    job_read,
+    job_read::{self, JobCommand},
     jobs::{
         Dot, JobDetail, Loaded, against_estimate, cancellable, duration, local_time, quota_line,
         result_label,
@@ -318,7 +318,7 @@ impl RoomiaApp {
         let seconds = job.elapsed(Utc::now());
         let now = Instant::now();
         let id = job.id.clone();
-        let cancelling = self.jobs.cancelling.as_deref() == Some(id.as_str());
+        let cancelling = self.jobs.running.as_deref() == Some(id.as_str());
 
         let mut actions = div().flex().flex_wrap().gap(px(s.small)).child({
             let id = id.clone();
@@ -369,7 +369,7 @@ impl RoomiaApp {
                 against_estimate(seconds, job.estimate_minutes),
             ))
             .child(actions)
-            .when_some(self.jobs.cancel_error(&id, now), |el, error| {
+            .when_some(self.jobs.command_error(&id, now), |el, error| {
                 el.child(
                     div()
                         .text_size(px(s.text_small))
@@ -442,10 +442,22 @@ impl RoomiaApp {
     }
 
     fn cancel_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.run_job_command(JobCommand::Cancel, id, cx);
+    }
+
+    /// Runs `roomia job cancel|dismiss ID` on the selected room off the UI thread, with
+    /// `jobs.cancel_timeout_s`, then reads the room and its history again. The Jobs panel's
+    /// Cancel and the chair tile's X both come here.
+    pub(super) fn run_job_command(
+        &mut self,
+        command: JobCommand,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(room) = self.shell.selected().map(Path::to_owned) else {
             return;
         };
-        let Some(id) = self.jobs.start_cancel(id) else {
+        let Some(id) = self.jobs.start_command(id) else {
             return;
         };
         let binary = self.roomia.clone();
@@ -455,13 +467,14 @@ impl RoomiaApp {
             let read_id = id.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { job_read::cancel(binary, &room, &read_id, timeout) })
+                .spawn(async move { job_read::run(binary, &room, command, &read_id, timeout) })
                 .await;
             let failed = result.is_err();
             let alive = this.update(cx, |app, cx| {
                 app.jobs
-                    .finish_cancel(&id, result, Instant::now(), visible_for);
+                    .finish_command(&id, result, Instant::now(), visible_for);
                 app.read_jobs(cx);
+                app.read_selected_room(cx);
                 cx.notify();
             });
             if failed && alive.is_ok() {

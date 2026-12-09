@@ -3,6 +3,7 @@
 
 pub mod agent_icon;
 pub mod approvals;
+pub mod chair_x;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;

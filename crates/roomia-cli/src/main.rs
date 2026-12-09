@@ -13,7 +13,7 @@ use roomia_core::{
     adapters::Local,
     call_policy::{Continue, RoomPolicy, parse_duration},
     instances as core_instances,
-    jobs::Jobs,
+    jobs::{Dismissal, Jobs},
     leader_switch,
     quota::Budgets,
     roles,
@@ -313,13 +313,17 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect a job, cancel it, or wait for its result.
+    /// Inspect a job, cancel it, wait for its result, or free the chair its result shows in.
     Job {
-        /// Job id, or `cancel` or `wait`.
-        #[arg(value_name = "CHAIR|ID|cancel|wait")]
+        /// Job id, or `cancel`, `wait` or `dismiss`.
+        #[arg(value_name = "CHAIR|ID|cancel|wait|dismiss")]
         id: String,
-        /// Id of the job to cancel or wait for.
-        #[arg(value_name = "CHAIR|ID", required_if_eq_any([("id", "cancel"), ("id", "wait")]))]
+        /// Id of the job to cancel, wait for or dismiss. `dismiss` frees the chair a finished
+        /// job still shows in; an unread result stays unread for the leader.
+        #[arg(
+            value_name = "CHAIR|ID",
+            required_if_eq_any([("id", "cancel"), ("id", "wait"), ("id", "dismiss")])
+        )]
         target: Option<String>,
         /// More jobs to wait for (wait only).
         #[arg(value_name = "ID")]
@@ -1768,6 +1772,11 @@ fn run(
                     "{}",
                     jobs.cancel(target.as_deref().context("missing job id to cancel")?)?
                 ),
+                "dismiss" => {
+                    human_command()?;
+                    let id = target.as_deref().context("missing job id to dismiss")?;
+                    println!("{}", jobs.dismiss_as(id, Dismissal::Chair)?);
+                }
                 "wait" => {
                     let first = target.as_deref().context("missing job id to wait for")?;
                     if more.is_empty() {

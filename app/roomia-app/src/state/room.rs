@@ -88,6 +88,18 @@ impl JobState {
         })
     }
 
+    /// The job status this state came from, the inverse of [`JobState::of`].
+    pub fn status(self) -> Status {
+        match self {
+            Self::Working => Status::Running,
+            Self::Waiting => Status::Waiting,
+            Self::Queued => Status::Queued,
+            Self::Handoff => Status::Handoff,
+            Self::Merging => Status::Merging,
+            Self::Finished(status) => status,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Working => "working",
@@ -124,6 +136,8 @@ pub struct JobLine {
     pub estimate_minutes: Option<f64>,
     pub progress: Option<String>,
     pub finished: Option<DateTime<Utc>>,
+    /// The user cleared this finished job from its chair (`roomia job dismiss`).
+    pub chair_freed: bool,
 }
 
 impl JobLine {
@@ -144,24 +158,29 @@ impl JobLine {
             estimate_minutes: job.estimate_minutes,
             progress: job.progress.clone(),
             finished: job.finished,
+            chair_freed: job.chair_freed,
         }
     }
 }
 
 /// Fills the chairs: a running or waiting job on a chair wins; otherwise the chair keeps the
-/// most recently finished job (by finish time) whose record names that chair; otherwise it is
-/// free. Seated jobs beyond the configured count get a slot of their own after the others.
-/// `finished` may hold any jobs; those not finished are ignored.
+/// most recently finished job (by finish time) whose record names that chair, unless the user
+/// freed the chair from it; otherwise it is free. Seated jobs beyond the configured count get a
+/// slot of their own after the others. `finished` may hold any jobs; those not finished are
+/// ignored.
 fn assign_chairs(chairs_total: usize, live: &[JobLine], finished: &[JobLine]) -> Vec<Chair> {
     let seated = |number: usize| {
         live.iter()
             .find(|job| job.state.seated() && job.chair == Some(number))
     };
+    // A freed result does not bring back an older one, as core's `chair_results` does for a
+    // dismissed one.
     let last_result = |number: usize| {
         finished
             .iter()
             .filter(|job| matches!(job.state, JobState::Finished(_)) && job.chair == Some(number))
             .max_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.id.cmp(&b.id)))
+            .filter(|job| !job.chair_freed)
     };
     let mut chairs: Vec<Chair> = (1..=chairs_total)
         .map(|number| Chair {
@@ -770,6 +789,7 @@ mod tests {
             estimate_minutes: Some(5.0),
             handoff: false,
             unread: false,
+            chair_freed: false,
             stale: false,
             progress: None,
             error: None,
@@ -911,6 +931,47 @@ mod tests {
         assert_eq!(shown.elapsed_seconds, 600);
         // Finished jobs are not part of the unfinished list.
         assert!(room.jobs.is_empty());
+    }
+
+    #[test]
+    fn a_freed_chair_shows_free_and_does_not_bring_back_an_older_result() {
+        let now = Utc::now();
+        let mut freed = finished("freed", Status::Done, 1, 3, now);
+        freed.chair_freed = true;
+        // Core's visible list keeps the freed job (the leader may not have read it yet).
+        let jobs = [freed.clone()];
+        let results = [finished("older", Status::Failed, 1, 9, now)];
+        let room = RoomDetails::new(
+            "/w/p/.roomia".into(),
+            "p".into(),
+            "/w/p".into(),
+            true,
+            None,
+            Leader::None,
+            1,
+            &jobs,
+            &results,
+            now,
+        );
+        assert_eq!(slots(&room), [(1, None)]);
+        // A later job on the chair shows again.
+        let later = [freed, finished("later", Status::Done, 1, 1, now)];
+        let room = details(1, &later, now);
+        assert_eq!(slots(&room), [(1, Some("later"))]);
+    }
+
+    #[test]
+    fn job_state_maps_back_to_its_status() {
+        for status in [
+            Status::Running,
+            Status::Waiting,
+            Status::Queued,
+            Status::Handoff,
+            Status::Merging,
+        ] {
+            assert_eq!(JobState::of(status).unwrap().status(), status);
+        }
+        assert_eq!(JobState::Finished(Status::Failed).status(), Status::Failed);
     }
 
     #[test]

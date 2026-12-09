@@ -2,7 +2,12 @@
 //! region holds the selected room's pane: its leader terminal when the user started one here,
 //! else the room's real state next to the Start control (`terminal.rs`).
 
-use std::{cell::Cell, path::Path, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
@@ -13,19 +18,22 @@ use gpui::{
 use super::{
     RoomiaApp, marquee,
     widgets::{
-        Icon, agent_icon as draw_agent_icon, button, card, card_head, hsla, icon, note, pill,
-        strip_card, tint_dot, wrapped_tip,
+        Icon, agent_icon as draw_agent_icon, button, card, card_head, chair_glyph, hsla, icon,
+        note, pill, strip_card, tint_dot, wrapped_tip,
     },
 };
 use crate::{
     state::{
-        Details, agent_icon,
+        Details,
+        agent_icon::{self, ChairGlyph},
+        chair_x,
         dropdown::{MenuRow, TopCard, merge_rows},
         icon_style,
+        job_read::JobCommand,
         jobs::{duration, state_colors},
-        merge::{DiffKind, diff_spans},
         leader::{SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
+        merge::{DiffKind, diff_spans},
         plan_label,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
@@ -83,7 +91,7 @@ impl RoomiaApp {
                 .gap(px(s.gap))
                 .children(cards.into_iter().map(|card| self.top_card(card, cx)))
         });
-        let (chairs, row_height) = self.chairs_card();
+        let (chairs, row_height) = self.chairs_card(cx);
         let bottom = chairs
             .flex_none()
             .h(px(s.card_height_with_body(row_height)));
@@ -1082,7 +1090,7 @@ impl RoomiaApp {
             )
     }
 
-    fn chairs_card(&self) -> (Div, f32) {
+    fn chairs_card(&self, cx: &mut Context<Self>) -> (Div, f32) {
         let theme = &self.theme;
         let s = &theme.sizes;
         let (meta, body, row_height) = match self.shell.details() {
@@ -1115,7 +1123,7 @@ impl RoomiaApp {
                                     .flex_col()
                                     .min_w(px(s.chair_min_width))
                                     .h(px(row_height))
-                                    .child(self.chair(chair, frame_requested.clone()))
+                                    .child(self.chair(chair, frame_requested.clone(), cx))
                             }),
                         ))
                         .into_any_element()
@@ -1152,7 +1160,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(&self, chair: &Chair, frame_requested: Rc<Cell<bool>>) -> Div {
+    fn chair(&self, chair: &Chair, frame_requested: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -1168,7 +1176,7 @@ impl RoomiaApp {
         );
         // The colour comes from the chair's state; the glyph follows the theme's icon style.
         let glyph = chair.job.as_ref().map_or(glyph, |job| {
-            icon_style::icon(theme, &job.agent, &job.program)
+            ChairGlyph::Agent(icon_style::icon(theme, &job.agent, &job.program))
         });
         let base = div()
             .flex_none()
@@ -1192,7 +1200,7 @@ impl RoomiaApp {
                         .flex()
                         .items_center()
                         .gap(px(s.icon_gap))
-                        .child(draw_agent_icon(glyph, s.icon_small, icon_color))
+                        .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
                         .child(format!("chair {}", chair.number))
                         .child(div().flex_1())
                         .child(
@@ -1204,6 +1212,7 @@ impl RoomiaApp {
                 );
         };
         let (fg, _) = state_colors(theme, job.state);
+        let chair_group = SharedString::from(format!("chair-{}", chair.number));
         // A finished job stays until another job takes the chair: its result and final
         // duration replace the clock, and nothing on the tile moves.
         let finished = matches!(job.state, JobState::Finished(_));
@@ -1231,6 +1240,56 @@ impl RoomiaApp {
             }
             detail.push_str(&format!("({role})"));
         }
+        let running = self.jobs.running.as_deref() == Some(job.id.as_str());
+        let command_error = self.jobs.command_error(&job.id, Instant::now());
+        let action = chair_x::action(job.state);
+        let asking = action == Some(JobCommand::Cancel) && self.chair_prompt.asks(&job.id);
+        if running {
+            detail = match action {
+                Some(JobCommand::Dismiss) => "freeing the chair…".into(),
+                _ => "cancelling…".into(),
+            };
+        } else if let Some(error) = command_error {
+            detail = error.lines().next().unwrap_or(error).to_owned();
+        }
+        // Hidden until the pointer is over the tile; it overlays the right edge, so nothing moves.
+        let x = action.filter(|_| !asking && !running).map(|action| {
+            let (id, state) = (job.id.clone(), job.state);
+            let tip = match action {
+                JobCommand::Cancel => "Cancel this job",
+                JobCommand::Dismiss => "Clear this result from the chair",
+            };
+            div()
+                .id(SharedString::from(format!("chair-x-{}", job.id)))
+                .absolute()
+                .top(px(s.tiny))
+                .right(px(s.tiny))
+                .size(px(s.chair_line_height()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme.radii.button))
+                .bg(hsla(c.raised))
+                .border_1()
+                .border_color(hsla(c.line))
+                .cursor_pointer()
+                .invisible()
+                .group_hover(chair_group.clone(), |style| style.visible())
+                .hover(|style| style.bg(hsla(c.hover)))
+                .tooltip(wrapped_tip(
+                    tip.into(),
+                    theme.clone(),
+                    self.fonts.ui.clone(),
+                    s.chair_tooltip_width,
+                ))
+                .child(icon(Icon::Close, s.icon_small * 0.8, c.muted))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(command) = this.chair_prompt.press(&id, state) {
+                        this.run_job_command(command, &id, cx);
+                    }
+                    cx.notify();
+                }))
+        });
         let (job_text, tooltip) = chair_job_text(
             &job.title,
             &job.folder,
@@ -1238,6 +1297,8 @@ impl RoomiaApp {
             s.chair_folder_chars,
         );
         base.h(px(s.busy_chair_height()))
+            .relative()
+            .group(chair_group)
             .child(
                 content
                     .flex()
@@ -1249,7 +1310,7 @@ impl RoomiaApp {
                             .flex()
                             .items_center()
                             .gap(px(s.icon_gap))
-                            .child(draw_agent_icon(glyph, s.icon_small, icon_color))
+                            .child(chair_glyph(theme, glyph, s.icon_small, icon_color))
                             .child(
                                 div()
                                     .flex_1()
@@ -1298,43 +1359,55 @@ impl RoomiaApp {
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .h(px(s.chair_line_height()))
-                            .pl(px(s.icon_small + s.icon_gap))
-                            .font(self.fonts.mono.clone())
-                            .text_size(px(s.text_small))
-                            .text_color(hsla(c.faint))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(detail),
-                    )
-                    .child(
-                        div().flex_none().pl(px(s.icon_small + s.icon_gap)).child(
+                    .when(asking, |el| el.child(self.chair_question(job, cx)))
+                    .when(!asking, |el| {
+                        el.child(
                             div()
-                                .id(SharedString::from(format!(
-                                    "chair-job-{}-{}",
-                                    self.shell.selection, job.id
-                                )))
-                                .overflow_hidden()
+                                .flex_none()
+                                .h(px(s.chair_line_height()))
+                                .pl(px(s.icon_small + s.icon_gap))
+                                .font(self.fonts.mono.clone())
                                 .text_size(px(s.text_small))
-                                .text_color(hsla(c.muted))
-                                .tooltip(wrapped_tip(
-                                    tooltip.into(),
-                                    theme.clone(),
-                                    self.fonts.ui.clone(),
-                                    s.chair_tooltip_width,
-                                ))
-                                .when(finished || !theme.motion.chair_marquee, |el| {
-                                    el.text_ellipsis().child(job_text.clone())
-                                })
-                                .when(!finished && theme.motion.chair_marquee, |el| {
-                                    el.child(marquee::line(job_text.into(), theme, frame_requested))
-                                }),
-                        ),
-                    ),
+                                .text_color(hsla(if command_error.is_some() {
+                                    c.bad
+                                } else {
+                                    c.faint
+                                }))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(detail),
+                        )
+                        .child(
+                            div().flex_none().pl(px(s.icon_small + s.icon_gap)).child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "chair-job-{}-{}",
+                                        self.shell.selection, job.id
+                                    )))
+                                    .overflow_hidden()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.muted))
+                                    .tooltip(wrapped_tip(
+                                        tooltip.into(),
+                                        theme.clone(),
+                                        self.fonts.ui.clone(),
+                                        s.chair_tooltip_width,
+                                    ))
+                                    .when(finished || !theme.motion.chair_marquee, |el| {
+                                        el.text_ellipsis().child(job_text.clone())
+                                    })
+                                    .when(!finished && theme.motion.chair_marquee, |el| {
+                                        el.child(marquee::line(
+                                            job_text.into(),
+                                            theme,
+                                            frame_requested,
+                                        ))
+                                    }),
+                            ),
+                        )
+                    }),
             )
+            .when_some(x, |el, x| el.child(x))
             .child(
                 div()
                     .flex_none()
@@ -1347,6 +1420,68 @@ impl RoomiaApp {
                             c.accent_2
                         })))
                     }),
+            )
+    }
+}
+
+impl RoomiaApp {
+    /// "Cancel this job?" with Cancel job / Keep, in the two lines under the agent's name.
+    fn chair_question(&self, job: &JobLine, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let small_button = |id: String, label: &'static str, colour: Color| {
+            div()
+                .id(SharedString::from(id))
+                .flex_none()
+                .h(px(s.chair_line_height()))
+                .px(px(s.small))
+                .flex()
+                .items_center()
+                .rounded(px(theme.radii.button))
+                .border_1()
+                .border_color(hsla(c.line))
+                .cursor_pointer()
+                .text_size(px(s.text_small))
+                .text_color(hsla(colour))
+                .hover(|style| style.bg(hsla(c.hover)))
+                .child(label)
+        };
+        let (id, state) = (job.id.clone(), job.state);
+        div()
+            .flex_none()
+            .pl(px(s.icon_small + s.icon_gap))
+            .flex()
+            .flex_col()
+            .text_size(px(s.text_small))
+            .child(
+                div()
+                    .h(px(s.chair_line_height()))
+                    .text_color(hsla(c.text))
+                    .child("Cancel this job?"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(s.small))
+                    .child(
+                        small_button(format!("chair-cancel-{id}"), "Cancel job", c.bad).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(command) = this.chair_prompt.confirm(&id, state) {
+                                    this.run_job_command(command, &id, cx);
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        small_button(format!("chair-keep-{}", job.id), "Keep", c.text).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.chair_prompt.keep();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
             )
     }
 }

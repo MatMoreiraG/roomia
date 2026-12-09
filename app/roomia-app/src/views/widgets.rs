@@ -4,13 +4,13 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks, FontWeight,
-    Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle, Pixels, Point,
-    Render, Rgba, SharedString, StrokeOptions, Styled, Window, canvas, div, fill, font,
-    linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative, size,
+    AnyElement, AnyView, App, AppContext, Bounds, BoxShadow, Context, Div, Font, FontFallbacks,
+    FontWeight, Hsla, IntoElement, LineCap, LineJoin, ParentElement, PathBuilder, PathStyle,
+    Pixels, Point, Render, Rgba, SharedString, StrokeOptions, Styled, Window, canvas, div, fill,
+    font, linear_color_stop, linear_gradient, point, prelude::FluentBuilder, px, relative, size,
 };
 
-use crate::state::agent_icon::AgentIcon;
+use crate::state::agent_icon::{AgentIcon, ChairGlyph};
 use crate::theme::{Color, Theme};
 
 pub fn hsla(color: Color) -> Hsla {
@@ -420,6 +420,26 @@ pub fn agent_icon(icon: AgentIcon, size_px: f32, color: Color) -> impl IntoEleme
     )
     .size(px(size_px))
     .flex_none()
+}
+
+/// A chair's icon slot, `size_px` square like [`agent_icon`]: a small filled dot for a free chair.
+pub fn chair_glyph(theme: &Theme, glyph: ChairGlyph, size_px: f32, color: Color) -> AnyElement {
+    match glyph {
+        ChairGlyph::Agent(icon) => agent_icon(icon, size_px, color).into_any_element(),
+        ChairGlyph::Free => div()
+            .size(px(size_px))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .size(px(theme.sizes.tint_dot))
+                    .rounded_full()
+                    .bg(hsla(color)),
+            )
+            .into_any_element(),
+    }
 }
 
 pub fn tint_dot(theme: &Theme, tint: Color, filled: bool) -> Div {

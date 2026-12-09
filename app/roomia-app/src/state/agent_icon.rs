@@ -78,20 +78,30 @@ pub fn agent_icon(agent: &str, style: IconStyle) -> AgentIcon {
     }
 }
 
+/// What a chair tile draws in its icon slot: a plain dot for a free chair, else the agent's logo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChairGlyph {
+    Free,
+    Agent(AgentIcon),
+}
+
 pub fn chair_icon(
     program: Option<&str>,
     state: Option<JobState>,
     theme: &Theme,
-) -> (AgentIcon, Color) {
+) -> (ChairGlyph, Color) {
     let Some(program) = program else {
-        return (AgentIcon::Generic, theme.colors.neutral);
+        return (ChairGlyph::Free, theme.colors.neutral);
     };
     let color = match state {
         Some(JobState::Finished(status)) => jobs::Dot::of(status).color(theme),
         Some(state) => jobs::state_colors(theme, state).0,
         None => theme.colors.neutral,
     };
-    (agent_icon(program, default_style(program)), color)
+    (
+        ChairGlyph::Agent(agent_icon(program, default_style(program))),
+        color,
+    )
 }
 
 #[cfg(test)]
@@ -148,9 +158,14 @@ mod tests {
     #[test]
     fn chair_icons_keep_the_agent_and_follow_job_state_colours() {
         let theme = Theme::default();
+        // A free chair shows a plain dot, not the four-point star that reads as Gemini's.
         assert_eq!(
             chair_icon(None, None, &theme),
-            (AgentIcon::Generic, theme.colors.neutral)
+            (ChairGlyph::Free, theme.colors.neutral)
+        );
+        assert_eq!(
+            chair_icon(None, Some(JobState::Working), &theme).0,
+            ChairGlyph::Free
         );
         assert_eq!(
             chair_icon(
@@ -158,7 +173,7 @@ mod tests {
                 Some(JobState::Finished(Status::Done)),
                 &theme
             ),
-            (AgentIcon::ClaudeAi, theme.colors.good)
+            (ChairGlyph::Agent(AgentIcon::ClaudeAi), theme.colors.good)
         );
         assert_eq!(
             chair_icon(
@@ -166,12 +181,12 @@ mod tests {
                 Some(JobState::Finished(Status::Failed)),
                 &theme
             ),
-            (AgentIcon::Codex, theme.colors.bad)
+            (ChairGlyph::Agent(AgentIcon::Codex), theme.colors.bad)
         );
         assert_eq!(
             chair_icon(Some("agy"), Some(JobState::Working), &theme),
             (
-                AgentIcon::GeminiAi,
+                ChairGlyph::Agent(AgentIcon::GeminiAi),
                 jobs::state_colors(&theme, JobState::Working).0
             )
         );

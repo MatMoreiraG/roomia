@@ -216,9 +216,9 @@ pub struct JobsTab {
     rows: Option<Result<Vec<JobRow>, String>>,
     open: Option<String>,
     details: HashMap<String, Loaded>,
-    /// A cancel in progress, by job id.
-    pub cancelling: Option<String>,
-    cancel_error: Option<(String, String, Instant)>,
+    /// A cancel (Jobs panel or chair X) or a chair dismiss in progress, by job id.
+    pub running: Option<String>,
+    command_error: Option<(String, String, Instant)>,
 }
 
 impl JobsTab {
@@ -314,34 +314,34 @@ impl JobsTab {
         self.details.get(id)
     }
 
-    /// Starts a cancel unless one is running. Returns the id to cancel.
-    pub fn start_cancel(&mut self, id: &str) -> Option<String> {
-        if self.cancelling.is_some() {
+    /// Starts a job command unless one is running. Returns the id to run it on.
+    pub fn start_command(&mut self, id: &str) -> Option<String> {
+        if self.running.is_some() {
             return None;
         }
-        self.cancel_error = None;
-        self.cancelling = Some(id.to_owned());
+        self.command_error = None;
+        self.running = Some(id.to_owned());
         Some(id.to_owned())
     }
 
     /// A failure stays visible for `visible_for` (`jobs.cancel_error_visible_s`).
-    pub fn finish_cancel(
+    pub fn finish_command(
         &mut self,
         id: &str,
         result: Result<(), String>,
         now: Instant,
         visible_for: std::time::Duration,
     ) {
-        if self.cancelling.as_deref() == Some(id) {
-            self.cancelling = None;
+        if self.running.as_deref() == Some(id) {
+            self.running = None;
         }
         if let Err(message) = result {
-            self.cancel_error = Some((id.to_owned(), message, now + visible_for));
+            self.command_error = Some((id.to_owned(), message, now + visible_for));
         }
     }
 
-    pub fn cancel_error(&self, id: &str, now: Instant) -> Option<&str> {
-        match &self.cancel_error {
+    pub fn command_error(&self, id: &str, now: Instant) -> Option<&str> {
+        match &self.command_error {
             Some((job, message, until)) if job == id && now < *until => Some(message),
             _ => None,
         }
@@ -380,6 +380,7 @@ mod tests {
             estimate_minutes: None,
             handoff: false,
             unread: false,
+            chair_freed: false,
             stale: false,
             progress: None,
             error: None,
@@ -552,14 +553,14 @@ mod tests {
         const CANCEL_ERROR_FOR: std::time::Duration = std::time::Duration::from_secs(8);
         let now = Instant::now();
         let mut tab = JobsTab::default();
-        assert_eq!(tab.start_cancel("a1").as_deref(), Some("a1"));
-        assert_eq!(tab.start_cancel("a2"), None);
-        tab.finish_cancel("a1", Err("no longer running".into()), now, CANCEL_ERROR_FOR);
-        assert_eq!(tab.cancelling, None);
-        assert_eq!(tab.cancel_error("a1", now), Some("no longer running"));
-        assert_eq!(tab.cancel_error("a2", now), None);
-        assert_eq!(tab.cancel_error("a1", now + CANCEL_ERROR_FOR), None);
-        assert!(tab.start_cancel("a1").is_some());
-        assert_eq!(tab.cancel_error("a1", now), None);
+        assert_eq!(tab.start_command("a1").as_deref(), Some("a1"));
+        assert_eq!(tab.start_command("a2"), None);
+        tab.finish_command("a1", Err("no longer running".into()), now, CANCEL_ERROR_FOR);
+        assert_eq!(tab.running, None);
+        assert_eq!(tab.command_error("a1", now), Some("no longer running"));
+        assert_eq!(tab.command_error("a2", now), None);
+        assert_eq!(tab.command_error("a1", now + CANCEL_ERROR_FOR), None);
+        assert!(tab.start_command("a1").is_some());
+        assert_eq!(tab.command_error("a1", now), None);
     }
 }
