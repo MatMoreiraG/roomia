@@ -3,6 +3,7 @@
 use std::{
     cell::RefCell,
     collections::BTreeMap,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -22,11 +23,12 @@ use super::{
 };
 use crate::state::frame_stats::Drawn;
 use crate::state::graph_lens::Lens;
-use crate::state::graph_map::{BiomeMap, CatInput, MapCache, MapInput};
+use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
 use crate::state::graph_prepare::{CardLimits, card_radius};
+use crate::state::map_level::{Level, MapLevel, MapNote, map_input};
 use crate::state::{
     graph_sim::Vec2,
-    memory::{Drag, MemoryView, Viewport},
+    memory::{Drag, GraphState, MemoryView, Snapshot, Viewport},
 };
 use crate::theme::Color;
 
@@ -66,6 +68,7 @@ impl RoomiaApp {
         self.memory.graph.set_density(theme.graph.density);
         self.memory.graph.take_frame_time();
         let wants_frame = self.memory.graph.advance(Instant::now());
+        self.prepare_map_level();
         let graph_state = &self.memory.graph;
         let selected = self
             .memory
@@ -107,14 +110,24 @@ impl RoomiaApp {
         )
         .absolute()
         .size_full();
-        let hovering = graph_state.hover.is_some();
+        let map_level = graph_state.level() == Level::Map;
+        let hovering = graph_state.hover.is_some() && !map_level;
         let dragging = !matches!(graph_state.drag, Drag::None);
-        let status = format!(
+        let mut status = format!(
             "{} notes · {} links · {:.0}%",
             graph_state.len(),
             graph_state.edges.len(),
             graph_state.camera.zoom * 100.0
         );
+        if map_level
+            && let (Some(id), Some(level)) = (graph_state.hover_region, &graph_state.map_level)
+            && let (Some(region), Some(notes)) = (
+                level.map.regions.get(id as usize),
+                level.regions.get(id as usize),
+            )
+        {
+            status = format!("{} · {} notes   {status}", region.name, notes.notes);
+        }
         let tools = div()
             .absolute()
             .top(px(s.pad_small))
@@ -240,24 +253,7 @@ impl RoomiaApp {
                 .child(text)
                 .into_any_element();
         };
-        // The graph's indices are the snapshot's note order; while one lags the other, the
-        // folder and file stem stand in for the path.
-        let paths_match = snapshot.notes.len() == graph.len();
-        let notes: Vec<CardNote> = (0..graph.len())
-            .map(|index| {
-                let info = &graph.info[index];
-                CardNote {
-                    key: if paths_match {
-                        snapshot.notes[index].path.clone()
-                    } else {
-                        format!("{}/{}", info.folder, info.stem)
-                    },
-                    folder: info.folder.to_string(),
-                    score: graph.importance.score_of(index),
-                    rank: graph.importance.rank_of(index),
-                }
-            })
-            .collect();
+        let notes = card_notes(snapshot, graph);
         let map = CARD_MAPS.with(|cache| {
             cache
                 .borrow_mut()
@@ -325,6 +321,46 @@ impl RoomiaApp {
         .into_any_element()
     }
 
+    /// Builds the graph's Map level once per layout: the notes sorted into regions and each
+    /// region's best dots placed. The biome map comes from the card's cache, so the card and
+    /// the graph share one map (same input, same key).
+    fn prepare_map_level(&mut self) {
+        let graph = &self.memory.graph;
+        let Some(Ok(snapshot)) = self.memory.snapshot() else {
+            return;
+        };
+        if graph.len() == 0 {
+            return;
+        }
+        let stamp = (graph.build_id(), snapshot.map_seed);
+        if graph
+            .map_level
+            .as_ref()
+            .is_some_and(|level| level.built_for == stamp)
+        {
+            return;
+        }
+        let cards = card_notes(snapshot, graph);
+        let notes: Vec<MapNote> = cards
+            .iter()
+            .enumerate()
+            .map(|(index, note)| MapNote {
+                folder: &note.folder,
+                salt: key_hash(&note.key),
+                rank: note.rank,
+                score: note.score,
+                faded: graph.info[index].faded,
+            })
+            .collect();
+        let map = CARD_MAPS.with(|cache| {
+            cache
+                .borrow_mut()
+                .get(&map_input(snapshot.map_seed, &notes))
+        });
+        let level = MapLevel::build(map, &notes, stamp);
+        self.memory.graph.map_level = Some(Rc::new(level));
+    }
+
     /// A window point as a point of the graph, from its top left.
     fn graph_point(&self, position: Point<Pixels>) -> Vec2 {
         let viewport = self.memory.graph.viewport.get();
@@ -337,7 +373,12 @@ impl RoomiaApp {
     fn graph_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let at = self.graph_point(event.position);
         let graph = &mut self.memory.graph;
-        match graph.node_at(at) {
+        // The Map level has no note hit-test: a press there always pans.
+        let node = match graph.level() {
+            Level::Map => None,
+            Level::Region => graph.node_at(at),
+        };
+        match node {
             Some(node) if event.click_count >= 2 => {
                 // A double click centres the node; the pending single click is dropped.
                 graph.click += 1;
@@ -425,9 +466,7 @@ impl RoomiaApp {
                 cx.notify();
             }
             Drag::None => {
-                let hover = graph.node_at(at);
-                if hover != graph.hover {
-                    graph.hover = hover;
+                if graph.hover_at(at) {
                     cx.notify();
                 }
             }
@@ -452,7 +491,7 @@ impl RoomiaApp {
                 graph
                     .camera
                     .fling(if recent { velocity } else { [0.0, 0.0] });
-                graph.hover = graph.node_at(at);
+                graph.hover_at(at);
             }
             Drag::None => return,
         }
@@ -527,22 +566,41 @@ struct CardLayout {
     bounds: (Vec2, Vec2),
 }
 
+/// The card's facts for every node of the graph. The graph's indices are the snapshot's note
+/// order; while one lags the other, the folder and file stem stand in for the path.
+fn card_notes(snapshot: &Snapshot, graph: &GraphState) -> Vec<CardNote> {
+    let paths_match = snapshot.notes.len() == graph.len();
+    (0..graph.len())
+        .map(|index| {
+            let info = &graph.info[index];
+            CardNote {
+                key: if paths_match {
+                    snapshot.notes[index].path.clone()
+                } else {
+                    format!("{}/{}", info.folder, info.stem)
+                },
+                folder: info.folder.to_string(),
+                score: graph.importance.score_of(index),
+                rank: graph.importance.rank_of(index),
+            }
+        })
+        .collect()
+}
+
 /// The map's input for a vault: one category per folder, weighted by its notes' importance.
+/// The same as the graph's Map level uses (`map_level::map_input`), so both share one map.
 fn card_map_input(seed: u64, notes: &[CardNote]) -> MapInput {
-    let mut cats: BTreeMap<&str, CatInput> = BTreeMap::new();
-    for note in notes {
-        let cat = cats.entry(&note.folder).or_insert_with(|| CatInput {
-            name: note.folder.clone(),
-            weight: 0.0,
-            notes: 0,
-        });
-        cat.weight += note.score.max(0.0);
-        cat.notes += 1;
-    }
-    MapInput {
-        seed,
-        cats: cats.into_values().collect(),
-    }
+    let notes: Vec<MapNote> = notes
+        .iter()
+        .map(|note| MapNote {
+            folder: &note.folder,
+            salt: 0,
+            rank: note.rank,
+            score: note.score,
+            faded: false,
+        })
+        .collect();
+    map_input(seed, &notes)
 }
 
 /// FNV-1a over a note's key.

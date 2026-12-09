@@ -11,8 +11,11 @@ use super::widgets::hsla;
 use crate::{
     state::{
         graph_density::Budget,
-        graph_sim::Vec2,
-        memory::{self, Drag, GraphState, MemoryNote},
+        graph_importance::world_radius,
+        graph_lens::Lens,
+        graph_sim::{Camera, Vec2},
+        map_level::{Level, MapFrame, MapLevel},
+        memory::{self, Drag, GraphState, MemoryNote, screen_radius},
     },
     theme::Color,
 };
@@ -84,15 +87,49 @@ struct Halo {
     color: Color,
 }
 
+/// One region's land at the Map level: its coast rings on screen, filled, maybe outlined.
+#[derive(Debug)]
+pub(super) struct LandDraw {
+    /// The region id in the map (read by the tests; the region click of T51 will need it).
+    #[cfg_attr(not(test), allow(dead_code))]
+    region: u8,
+    /// Closed rings in pixels; holes run the other way, so a non-zero fill leaves them open.
+    contours: Vec<Vec<Vec2>>,
+    fill: Color,
+    /// Drawn `LAND_STROKE` pixels wide; only the hovered region has one.
+    stroke: Option<Color>,
+}
+
 /// Everything one frame of the graph draws, in pixels from the graph's top left, back to front.
 #[derive(Debug, Default)]
 pub(super) struct Scene {
+    /// Map level only: the lands, under everything else.
+    lands: Vec<LandDraw>,
     halos: Vec<Halo>,
     folders: Vec<LabelDraw>,
     edges: Vec<EdgeBatch>,
     nodes: Vec<NodeDraw>,
     labels: Vec<LabelDraw>,
+    /// Map level only: region names at their cores, never overlapping, on top.
+    region_labels: Vec<LabelDraw>,
 }
+
+/// How much of the folder colour a land mixes over the base, and a hovered one.
+const LAND_MIX: f32 = 0.18;
+const LAND_HOVER_MIX: f32 = 0.3;
+/// The other lands' fill alpha while one is hovered.
+const LAND_DIM: f32 = 0.4;
+/// The hovered land's outline, pixels.
+const LAND_STROKE: f32 = 1.5;
+/// Region name size per pixel of the square root of its area on screen, and its limits as
+/// multiples of the small text size.
+const REGION_LABEL_SCALE: f32 = 0.075;
+const REGION_LABEL_SIZES: (f32, f32) = (1.0, 2.6);
+/// Width of a region name, per character, as a share of its size: on the wide side of a
+/// semibold UI font, so the estimated boxes hold the shaped text.
+const REGION_LABEL_CHAR: f32 = 0.62;
+/// Pixels kept free between two region names.
+const REGION_LABEL_GAP: f32 = 4.0;
 
 pub(super) fn push_edge(batches: &mut Vec<EdgeBatch>, color: Color, edge: EdgeShape) {
     match batches.iter_mut().find(|batch| batch.color == color) {
@@ -129,6 +166,16 @@ pub(super) fn build_scene(
     let n = graph.len();
     if positions.len() != n || n == 0 {
         return Scene::default();
+    }
+    if graph.level() == Level::Map
+        && let Some(level) = &graph.map_level
+    {
+        let view = MapView {
+            camera: graph.camera,
+            lens: graph.lens,
+            frame: graph.map_frame(),
+        };
+        return build_map_scene(level, &view, graph.hover_region, theme, budget);
     }
     let camera = graph.camera;
     let zoom = camera.zoom;
@@ -537,7 +584,251 @@ pub(super) fn build_scene(
         edges,
         nodes,
         labels,
+        ..Scene::default()
     }
+}
+
+/// How the Map level is seen: the graph's camera and lens, and where the map sits in the world.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MapView {
+    pub(super) camera: Camera,
+    pub(super) lens: Lens,
+    pub(super) frame: MapFrame,
+}
+
+/// The box a region name takes on screen: `[left, top, right, bottom]`, from the label's top
+/// centre and an estimate of its width (names are short; the estimate errs wide).
+fn region_label_box(label: &LabelDraw) -> [f32; 4] {
+    let width = label.text.chars().count() as f32 * label.size * REGION_LABEL_CHAR;
+    let height = label.size * 1.3;
+    [
+        label.at[0] - width * 0.5,
+        label.at[1],
+        label.at[0] + width * 0.5,
+        label.at[1] + height,
+    ]
+}
+
+/// The Map level's frame: every land with notes, filled with its folder colour, the hovered one
+/// outlined and the others dimmed; each region's best `map_dots_per_region` dots; and region
+/// names placed greedily by importance so none overlaps another. No note names, no links and
+/// nothing per note beyond the prepared dots, so the cost follows the regions, not the vault.
+pub(super) fn build_map_scene(
+    level: &MapLevel,
+    view: &MapView,
+    hover: Option<u8>,
+    theme: &crate::theme::Theme,
+    budget: &Budget,
+) -> Scene {
+    let c = &theme.colors;
+    let s = &theme.sizes;
+    let map = &level.map;
+    let camera = view.camera;
+    let size = camera.viewport;
+    let flat = |p: Vec2| camera.to_screen(view.frame.to_graph(p));
+    let screen = |p: Vec2| view.lens.forward(size, flat(p));
+    let inside = |p: Vec2, margin: f32| {
+        p[0] >= -margin && p[1] >= -margin && p[0] <= size[0] + margin && p[1] <= size[1] + margin
+    };
+    // The lens keeps the corners, so a box seen without it is on screen exactly when it is
+    // with it.
+    let box_shown = |(lo, hi): (Vec2, Vec2)| {
+        let (a, b) = (flat(lo), flat(hi));
+        a[0] <= size[0] && a[1] <= size[1] && b[0] >= 0.0 && b[1] >= 0.0
+    };
+    let base = theme.backdrop(c.base);
+    let mix = |color: Color, amount: f32| Color::rgba(color.alpha(amount).over(c.base), base.a);
+    let has_notes = |id: usize| level.regions.get(id).is_some_and(|r| r.notes > 0);
+
+    let mut lands = Vec::new();
+    for (id, region) in map.regions.iter().enumerate() {
+        if !has_notes(id) || !box_shown(region.bbox) {
+            continue;
+        }
+        let color = c.folder_color(&region.name);
+        let hovered = hover == Some(id as u8);
+        let fill = if hovered {
+            mix(color, LAND_HOVER_MIX)
+        } else if hover.is_some() {
+            mix(color, LAND_MIX).fade(LAND_DIM)
+        } else {
+            mix(color, LAND_MIX)
+        };
+        lands.push(LandDraw {
+            region: id as u8,
+            contours: region
+                .contours
+                .iter()
+                .map(|ring| ring.iter().map(|&p| screen(p)).collect())
+                .collect(),
+            fill,
+            stroke: hovered.then(|| color.alpha(0.9)),
+        });
+    }
+
+    // Dots: the prepared best of each region, best drawn last (on top).
+    let zoom = camera.zoom;
+    let per_region = budget.map_dots_per_region;
+    let mut dots: Vec<(u32, NodeDraw)> = Vec::new();
+    for (id, notes) in level.regions.iter().enumerate() {
+        let Some(region) = map.regions.get(id) else {
+            continue;
+        };
+        if notes.dots.is_empty() || !box_shown(region.bbox) {
+            continue;
+        }
+        let color = c.folder_color(&region.name);
+        let dim = hover.is_some_and(|hovered| hovered as usize != id);
+        for dot in notes.dots.iter().take(per_region) {
+            let unlensed = flat(dot.at);
+            let at = view.lens.forward(size, unlensed);
+            let r = screen_radius(
+                world_radius(dot.score),
+                zoom * view.lens.scale(size, unlensed),
+            );
+            if !inside(at, r + 2.0) {
+                continue;
+            }
+            let mut fill = color;
+            if dot.faded {
+                fill = fill.fade(theme.opacity.missing);
+            }
+            if dim {
+                fill = fill.fade(LAND_DIM);
+            }
+            dots.push((
+                dot.rank,
+                NodeDraw {
+                    at,
+                    radius: r,
+                    fill,
+                    ring: base,
+                    ring_width: (r * 0.16).clamp(0.6, 1.4),
+                    glow: None,
+                    shadow: None,
+                },
+            ));
+        }
+    }
+    dots.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    // A crowded map (many regions at a high density) bins its dots per screen cell as the
+    // Region level's point mode does: one plain point per cell, the cell's best note.
+    if dots.len() > budget.point_limit.min(budget.max_nodes) {
+        let cell = (size[0] * size[1] / budget.point_cells).sqrt().max(3.0);
+        let mut best: std::collections::HashMap<(i32, i32), usize> =
+            std::collections::HashMap::new();
+        for (index, (rank, dot)) in dots.iter().enumerate() {
+            let key = (
+                (dot.at[0] / cell).floor() as i32,
+                (dot.at[1] / cell).floor() as i32,
+            );
+            let slot = best.entry(key).or_insert(index);
+            if dots[*slot].0 > *rank {
+                *slot = index;
+            }
+        }
+        let mut keep = vec![false; dots.len()];
+        for index in best.into_values() {
+            keep[index] = true;
+        }
+        dots = dots
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(dot, keep)| keep.then_some(dot))
+            .map(|(rank, mut dot)| {
+                dot.radius = dot.radius.min(cell * 0.6).max(1.6);
+                dot.ring_width = 0.0;
+                (rank, dot)
+            })
+            .collect();
+    }
+    let nodes = dots.into_iter().map(|(_, dot)| dot).collect();
+
+    // Region names at their cores, the heaviest first; a name that would touch one already
+    // placed is left out.
+    let scale = view.frame.scale * zoom;
+    let mut placed: Vec<[f32; 4]> = Vec::new();
+    let mut region_labels = Vec::new();
+    for id in level.by_weight() {
+        let Some(region) = map.regions.get(id as usize) else {
+            continue;
+        };
+        let at = screen(region.core);
+        if !inside(at, 0.0) {
+            continue;
+        }
+        let area = region.cells as f32 * (map.cell * scale).powi(2);
+        let size = (REGION_LABEL_SCALE * area.sqrt())
+            .clamp(
+                s.text_small * REGION_LABEL_SIZES.0,
+                s.text_small * REGION_LABEL_SIZES.1,
+            )
+            .round();
+        let hovered = hover == Some(id);
+        let label = LabelDraw {
+            text: region.name.clone().into(),
+            at: [at[0], at[1] - size * 0.65],
+            color: if hovered {
+                c.text
+            } else if hover.is_some() {
+                c.muted.fade(0.6)
+            } else {
+                c.muted
+            },
+            size,
+            bold: true,
+            backing: None,
+        };
+        let b = region_label_box(&label);
+        let g = REGION_LABEL_GAP;
+        let clear = placed
+            .iter()
+            .all(|p| b[2] + g <= p[0] || p[2] + g <= b[0] || b[3] + g <= p[1] || p[3] + g <= b[1]);
+        if clear {
+            placed.push(b);
+            region_labels.push(label);
+        }
+    }
+
+    Scene {
+        lands,
+        nodes,
+        region_labels,
+        ..Scene::default()
+    }
+}
+
+/// A land's rings as one filled path (non-zero: holes run the other way).
+fn land_path(land: &LandDraw, origin: Point<Pixels>) -> Option<gpui::Path> {
+    let mut path = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+        fill_rule: FillRule::NonZero,
+    }));
+    let at = |p: Vec2| origin + point(px(p[0]), px(p[1]));
+    for ring in land.contours.iter().filter(|ring| ring.len() >= 3) {
+        path.move_to(at(ring[0]));
+        for &p in &ring[1..] {
+            path.line_to(at(p));
+        }
+        path.close();
+    }
+    path.build().ok()
+}
+
+/// The hovered land's outline: its rings as thin straight links, one path.
+fn land_outline(land: &LandDraw, color: Color) -> EdgeBatch {
+    let mut edges = Vec::new();
+    for ring in &land.contours {
+        for (i, &from) in ring.iter().enumerate() {
+            edges.push(EdgeShape {
+                from,
+                to: ring[(i + 1) % ring.len()],
+                start_width: LAND_STROKE,
+                end_width: LAND_STROKE,
+                bow: 0.0,
+            });
+        }
+    }
+    EdgeBatch { color, edges }
 }
 
 /// Adds one tapered, bowed link to a fill path. `origin` is the graph's window position.
@@ -624,6 +915,18 @@ pub(super) fn paint_scene(
 ) {
     let origin = bounds.origin;
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for land in &scene.lands {
+            if let Some(path) = land_path(land, origin) {
+                window.paint_path(path, hsla(land.fill));
+            }
+        }
+        for land in &scene.lands {
+            if let Some(stroke) = land.stroke
+                && let Some(path) = edge_path(&land_outline(land, stroke), origin)
+            {
+                window.paint_path(path, hsla(stroke));
+            }
+        }
         for halo in &scene.halos {
             let area = disc(origin, halo.at, halo.radius);
             window.paint_drop_shadows(
@@ -670,7 +973,7 @@ pub(super) fn paint_scene(
                     .border_color(hsla(node.ring)),
             );
         }
-        for label in &scene.labels {
+        for label in scene.labels.iter().chain(&scene.region_labels) {
             paint_label(label, origin, window, cx);
         }
     });
@@ -680,9 +983,12 @@ pub(super) fn paint_scene(
 /// With `ROOMIA_GRAPH_TIMING` set, prints the mean scene build and paint time (UI thread,
 /// recording only; the GPU work is not in it) and the label cache's hits every 120 frames.
 impl Scene {
-    /// Nodes and labels this scene draws.
+    /// Nodes (or map dots) and labels (note or region names) this scene draws.
     pub(super) fn counts(&self) -> (u32, u32) {
-        (self.nodes.len() as u32, self.labels.len() as u32)
+        (
+            self.nodes.len() as u32,
+            (self.labels.len() + self.region_labels.len()) as u32,
+        )
     }
 }
 
@@ -829,7 +1135,10 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
 mod tests {
     use super::*;
     use crate::state::graph_density::{Density, budget};
-    use crate::state::graph_lens::Lens;
+    use crate::state::map_level::tests::{
+        FOLDERS as MAP_FOLDERS, level as map_level_of, notes as map_notes,
+    };
+    use crate::state::map_level::{self, MAP_ZOOM};
     use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
     use crate::state::memory::{Viewport, note_title};
     use std::time::Instant;
@@ -1059,6 +1368,211 @@ mod tests {
             brute,
             "the grid finds exactly the visible nodes"
         );
+    }
+
+    /// A view of the whole map (in its own units) in an 1200 by 800 view, no lens, its zoom
+    /// times `shrink`.
+    fn map_view(level: &MapLevel, shrink: f32) -> MapView {
+        let mut camera = Camera::default();
+        camera.viewport = [1200.0, 800.0];
+        let (lo, hi) = level.bounds;
+        let (center, zoom) = camera.fit_for(&[lo, hi], 20.0).unwrap();
+        camera.center = center;
+        camera.zoom = zoom * shrink;
+        MapView {
+            camera,
+            lens: Lens::OFF,
+            frame: MapFrame::IDENTITY,
+        }
+    }
+
+    fn regions_with_notes(level: &MapLevel) -> usize {
+        level.regions.iter().filter(|r| r.notes > 0).count()
+    }
+
+    /// Builds the Map level for the graph's notes, as the view does.
+    fn attach_map(graph: &mut GraphState) {
+        let notes: Vec<map_level::MapNote> = (0..graph.len())
+            .map(|i| map_level::MapNote {
+                folder: graph.info[i].folder.as_ref(),
+                salt: i as u64,
+                rank: graph.importance.rank_of(i),
+                score: graph.importance.score_of(i),
+                faded: false,
+            })
+            .collect();
+        let map = std::rc::Rc::new(crate::state::graph_map::build(&map_level::map_input(
+            7, &notes,
+        )));
+        let level = MapLevel::build(map, &notes, (graph.build_id(), 7));
+        graph.map_level = Some(std::rc::Rc::new(level));
+    }
+
+    #[test]
+    fn map_zoom_is_where_note_names_start() {
+        assert!((MAP_ZOOM - (LABEL_ZOOM - 0.1 - LABEL_FADE)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_map_level_draws_lands_and_region_names_but_no_note_names() {
+        let theme = crate::theme::Theme::default();
+        let notes = synthetic_notes(300, 4);
+        let mut graph = placed(&notes);
+        attach_map(&mut graph);
+        let regions = regions_with_notes(graph.map_level.as_ref().unwrap());
+        assert!(regions >= 2);
+        // Zoomed out: the Map level.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], MAP_ZOOM * 0.5 / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        // A note hover left over from the Region level names nothing here.
+        graph.hover = Some(0);
+        let scene = build_scene(&graph, Some(0), &theme, &budget(Density::High));
+        assert_eq!(scene.lands.len(), regions);
+        assert!(scene.labels.is_empty(), "note names at the Map level");
+        assert!(scene.edges.is_empty() && scene.halos.is_empty() && scene.folders.is_empty());
+        assert!(!scene.region_labels.is_empty());
+        assert!(!scene.nodes.is_empty());
+        assert!(scene.lands.iter().all(|land| land.stroke.is_none()));
+        graph.hover = None;
+
+        // The pointer over a region's core hovers that region, not a note.
+        let level = graph.map_level.clone().unwrap();
+        let id = level.by_weight()[0];
+        let core = level.map.regions[id as usize].core;
+        let at = graph.to_screen(graph.map_frame().to_graph(core));
+        assert!(graph.hover_at(at));
+        assert_eq!((graph.hover, graph.hover_region), (None, Some(id)));
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+        let hovered = scene.lands.iter().find(|land| land.region == id).unwrap();
+        assert!(hovered.stroke.is_some());
+
+        // Zoomed in: the Region level, note by note, as before.
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], 2.0 / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Region);
+        graph.hover_region = None;
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+        assert!(scene.lands.is_empty() && scene.region_labels.is_empty());
+        assert!(!scene.nodes.is_empty() && !scene.labels.is_empty());
+    }
+
+    #[test]
+    fn map_lands_match_the_regions_with_notes() {
+        let theme = crate::theme::Theme::default();
+        let notes = map_notes(1_000, &MAP_FOLDERS);
+        let level = map_level_of(&notes);
+        let scene = build_map_scene(
+            &level,
+            &map_view(&level, 1.0),
+            None,
+            &theme,
+            &budget(Density::High),
+        );
+        assert_eq!(scene.lands.len(), regions_with_notes(&level));
+        assert_eq!(scene.lands.len(), MAP_FOLDERS.len());
+        assert!(scene.labels.is_empty());
+        for land in &scene.lands {
+            assert!(!land.contours.is_empty());
+            assert!(land.stroke.is_none());
+            // 18% of the folder colour over the base: not the base, not the folder colour.
+            let folder = theme
+                .colors
+                .folder_color(&level.map.regions[land.region as usize].name);
+            assert_ne!(land.fill.rgb_u32(), folder.rgb_u32());
+            assert_ne!(land.fill.rgb_u32(), theme.colors.base.rgb_u32());
+        }
+    }
+
+    #[test]
+    fn region_names_never_overlap() {
+        let theme = crate::theme::Theme::default();
+        let mut folders: Vec<&'static str> = memory::FOLDERS.to_vec();
+        folders.extend(["archive", "drafts", "zettel"]);
+        let level = map_level_of(&map_notes(2_000, &folders));
+        let mut fewest = usize::MAX;
+        for shrink in [1.6, 1.0, 0.5, 0.25, 0.1] {
+            let scene = build_map_scene(
+                &level,
+                &map_view(&level, shrink),
+                None,
+                &theme,
+                &budget(Density::High),
+            );
+            let boxes: Vec<[f32; 4]> = scene.region_labels.iter().map(region_label_box).collect();
+            for (i, a) in boxes.iter().enumerate() {
+                for b in &boxes[i + 1..] {
+                    let apart = a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1];
+                    assert!(apart, "region names overlap at {shrink}: {a:?} {b:?}");
+                }
+            }
+            fewest = fewest.min(boxes.len());
+        }
+        // Far out the names collide, and the collision test drops some.
+        assert!(fewest < folders.len(), "no name was dropped");
+        assert!(fewest >= 1, "the heaviest region always has its name");
+    }
+
+    #[test]
+    fn hovering_a_region_dims_the_other_lands() {
+        let theme = crate::theme::Theme::default();
+        let level = map_level_of(&map_notes(1_200, &MAP_FOLDERS));
+        let view = map_view(&level, 1.0);
+        let high = budget(Density::High);
+        let calm = build_map_scene(&level, &view, None, &theme, &high);
+        let k = level.by_weight()[2];
+        let lit = build_map_scene(&level, &view, Some(k), &theme, &high);
+        assert_eq!(calm.lands.len(), lit.lands.len());
+        for (before, after) in calm.lands.iter().zip(&lit.lands) {
+            assert_eq!(before.region, after.region);
+            if after.region == k {
+                assert!(after.stroke.is_some());
+                assert!(after.fill.a >= before.fill.a);
+                assert_ne!(after.fill.rgb_u32(), before.fill.rgb_u32(), "raised fill");
+            } else {
+                assert!(after.stroke.is_none());
+                assert!(
+                    after.fill.a < before.fill.a,
+                    "region {} not dimmed",
+                    after.region
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn map_dot_count_does_not_grow_with_the_vault() {
+        let theme = crate::theme::Theme::default();
+        let high = budget(Density::High);
+        let count = |n: usize| {
+            let level = map_level_of(&map_notes(n, &MAP_FOLDERS));
+            build_map_scene(&level, &map_view(&level, 1.0), None, &theme, &high)
+                .nodes
+                .len()
+        };
+        let small = count(1_000);
+        assert_eq!(small, MAP_FOLDERS.len() * high.map_dots_per_region);
+        assert_eq!(count(100_000), small);
+    }
+
+    #[test]
+    fn a_crowded_map_bins_its_dots() {
+        let theme = crate::theme::Theme::default();
+        let level = map_level_of(&map_notes(6_000, &MAP_FOLDERS));
+        let tight = Budget {
+            point_limit: 500,
+            point_cells: 300.0,
+            ..budget(Density::Max)
+        };
+        let scene = build_map_scene(&level, &map_view(&level, 1.0), None, &theme, &tight);
+        assert!(!scene.nodes.is_empty());
+        assert!(scene.nodes.len() < MAP_FOLDERS.len() * tight.map_dots_per_region);
+        assert!(scene.nodes.len() as f32 <= tight.point_cells * 1.2);
+        assert!(scene.nodes.iter().all(|node| node.ring_width == 0.0));
     }
 
     /// The platform's text shaper (cosmic-text on Linux) and a UI font, as the paint uses them,
