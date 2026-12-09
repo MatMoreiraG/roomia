@@ -7,7 +7,9 @@
 //!   knowledge/    how, trap
 //!   decisions/    decision, rule
 //!   open/         issue
-//!   log/          day files, now.md, handoff.md, jobs/YYYY-MM/<id>.md
+//!   log/          legacy only: old vaults keep day files, now.md, handoff.md and
+//!                 jobs/YYYY-MM/<id>.md here; nothing writes them any more (the job record is
+//!                 `sessions/`, `bulletin/` and `agents/`)
 //!   user/         the user's notes, no schema
 //!   .drafts/<job>/  per-job outbox (not tracked)
 //!   .trash/       deletes made in the app
@@ -67,9 +69,10 @@ use note::{MAX_KEYS, Note, NoteType, SUMMARY_CHARS, Value};
 use stale::{Project, Renames, Staleness};
 
 /// The folders of a new vault, below its root: one per note kind ([`schema::Kind::folder`]),
-/// then templates, the person's own notes, drafts and the trash. The old `knowledge/`,
-/// `open/` and `log/` are made when something is first filed there.
-pub const FOLDERS: [&str; 20] = [
+/// then templates, the person's own notes, drafts and the trash. The old `knowledge/` and
+/// `open/` are made when something is first filed there; `log/` is no longer made (nothing
+/// writes there since T22, see `roomia vault migrate` for old vaults).
+pub const FOLDERS: [&str; 18] = [
     "modules",
     "files",
     "commands",
@@ -85,8 +88,6 @@ pub const FOLDERS: [&str; 20] = [
     // Legacy folders: old note types still file here until the vault migration (T22).
     "knowledge",
     "open",
-    "log",
-    "log/jobs",
     schema::TEMPLATES_FOLDER,
     schema::USER_FOLDER,
     ".drafts",

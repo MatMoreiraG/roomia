@@ -1,4 +1,4 @@
-use chrono::{DateTime, FixedOffset};
+use chrono::DateTime;
 use tempfile::TempDir;
 
 use super::{
@@ -1621,8 +1621,166 @@ fn ingest_redacts_secret_lines_before_they_are_committed() -> Result<()> {
     )?;
     assert!(session.contains("[redacted: github-token]"), "{session}");
     assert!(!session.contains("ghp_"), "{session}");
-    let log = fs::read_to_string(fixture.vault.root().join("log/jobs/2026-12/t14b.md"))?;
-    assert!(!log.contains("ghp_"), "{log}");
+    assert!(!fixture.vault.root().join("log").exists());
+    Ok(())
+}
+
+#[test]
+fn record_job_writes_the_session_and_its_pages_and_nothing_in_log() -> Result<()> {
+    let fixture = Fixture::git();
+    // A new vault has no `log/` at all.
+    assert!(!fixture.vault.root().join("log").exists());
+    fixture
+        .vault
+        .record_job(&ingest_job("t22a", "codex", "Done: Fixed it."))?;
+
+    let root = fixture.vault.root();
+    assert!(!root.join("log").exists(), "log/ was created");
+    assert!(
+        root.join("sessions/2026-12/Job t22a (2026-12-07).md")
+            .is_file()
+    );
+    let day = fs::read_to_string(root.join("bulletin/2026-12-07.md"))?;
+    assert!(day.contains("[[Job t22a (2026-12-07)]]"), "{day}");
+    let agent = fs::read_to_string(root.join("agents/codex.md"))?;
+    assert!(agent.contains("[[Job t22a (2026-12-07)]]"), "{agent}");
+    // No commit of the vault names a `log/` path.
+    let names = output(
+        fixture
+            .vault
+            .vault_git()
+            .args(["log", "--name-only", "--format="]),
+    )
+    .context("git log")?;
+    let names = String::from_utf8(names)?;
+    assert!(
+        !names.lines().any(|line| line.starts_with("log/")),
+        "{names}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_filed_note_is_linked_from_the_session_and_a_retry_keeps_the_link() -> Result<()> {
+    let fixture = Fixture::git();
+    fixture.vault.prepare_draft("t22b")?;
+    fs::write(
+        fixture.vault.root().join(".drafts/t22b/note.md"),
+        "---\ntype: concept\ntitle: Landing order\nsummary: Jobs land one at a time.\n\
+         paths: auto\n---\nThe order.\n",
+    )?;
+    fixture
+        .vault
+        .record_job(&ingest_job("t22b", "codex", "Done: Wrote the note."))?;
+
+    let session = fixture
+        .vault
+        .root()
+        .join("sessions/2026-12/Job t22b (2026-12-07).md");
+    let text = fs::read_to_string(&session)?;
+    assert_eq!(
+        super::session::filed_link(&text),
+        Some("Notes: [[concepts/Landing order]]"),
+        "{text}"
+    );
+    assert!(text.contains("## Filed notes"), "{text}");
+
+    // A merge retry records the job again with a new draft: the first note stays the only one.
+    fixture.vault.prepare_draft("t22b")?;
+    fs::write(
+        fixture.vault.root().join(".drafts/t22b/note.md"),
+        "---\ntype: concept\ntitle: Second try\nsummary: Not filed twice.\npaths: auto\n---\nNo.\n",
+    )?;
+    let mut retry = ingest_job("t22b", "codex", "Done: Wrote the note.");
+    retry.attempt = 2;
+    fixture.vault.record_job(&retry)?;
+    let again = fs::read_to_string(&session)?;
+    assert_eq!(
+        super::session::filed_link(&again),
+        Some("Notes: [[concepts/Landing order]]"),
+        "{again}"
+    );
+    assert_eq!(again.matches("## Filed notes").count(), 1, "{again}");
+    assert!(!fixture.vault.root().join("concepts/Second try.md").exists());
+    assert!(!fixture.vault.root().join("log").exists());
+    Ok(())
+}
+
+#[test]
+fn a_vault_with_an_old_log_still_reads_and_lints_and_the_log_is_left_alone() -> Result<()> {
+    let fixture = Fixture::git();
+    let job_log = "---\ntype: job\nwriter: roomia\nagent: claude\nstatus: merged\n\
+                   paths: [src/lib.rs]\n---\nReply: Old job.\n";
+    let day_log = "- 09:00 old01 claude: merged, Old job.\n";
+    fixture.write_note("log/jobs/2026-12/old01.md", job_log);
+    fixture.write_note("log/2026-12-05.md", day_log);
+    fixture.write_note("log/now.md", "now\n");
+    fixture.vault.commit(CODE_WRITER, "Old log")?;
+
+    fixture
+        .vault
+        .record_job(&ingest_job("t22c", "codex", "Done: Fixed it."))?;
+
+    let root = fixture.vault.root();
+    assert_eq!(
+        fs::read_to_string(root.join("log/jobs/2026-12/old01.md"))?,
+        job_log
+    );
+    assert_eq!(fs::read_to_string(root.join("log/2026-12-05.md"))?, day_log);
+    assert!(!root.join("log/2026-12-07.md").exists());
+    assert!(!root.join("log/jobs/2026-12/t22c.md").exists());
+
+    let with_logs: Vec<_> = fixture
+        .vault
+        .all_notes(true)?
+        .into_iter()
+        .map(|listed| listed.path)
+        .collect();
+    assert!(
+        with_logs.contains(&"log/jobs/2026-12/old01.md".to_owned()),
+        "{with_logs:?}"
+    );
+    assert!(
+        with_logs.contains(&"log/2026-12-05.md".to_owned()),
+        "{with_logs:?}"
+    );
+    assert!(
+        with_logs.iter().any(|path| path.starts_with("sessions/")),
+        "{with_logs:?}"
+    );
+    let without_logs: Vec<_> = fixture
+        .vault
+        .all_notes(false)?
+        .into_iter()
+        .map(|listed| listed.path)
+        .collect();
+    assert!(
+        !without_logs.iter().any(|path| path.starts_with("log/")),
+        "{without_logs:?}"
+    );
+
+    // Lint reads the old notes: no broken link, and no check holds a `log/` note against the
+    // new schema (they are legacy `job` notes). Being unlinked, they are orphans as before.
+    let report = fixture.vault.lint()?;
+    assert!(report.broken_links.is_empty(), "{:?}", report.broken_links);
+    let flagged: Vec<&String> = report
+        .missing_properties
+        .iter()
+        .chain(&report.missing_sections)
+        .chain(&report.bad_status)
+        .chain(&report.unquoted_links)
+        .map(|(note, _)| note)
+        .chain(&report.long_summary)
+        .chain(&report.missing_summary)
+        .chain(report.secrets.iter().map(|(note, _)| note))
+        .filter(|note| note.starts_with("log/"))
+        .collect();
+    assert!(flagged.is_empty(), "{flagged:?}");
+    assert!(
+        report.orphans.contains(&"log/now.md".to_owned()),
+        "{:?}",
+        report.orphans
+    );
     Ok(())
 }
 

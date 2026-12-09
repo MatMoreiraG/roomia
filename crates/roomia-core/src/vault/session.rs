@@ -594,6 +594,29 @@ fn raw_link(id: &str) -> String {
     format!("[jobs/{id}.md](../../../jobs/{id}.md)")
 }
 
+/// The region of a session note that lists the note the job's landing filed and the vault
+/// changes that were not applied.
+const FILED: &str = "filed";
+
+/// The `Notes: [[note]]` line of a session note's *Filed notes* region, when landing filed a
+/// draft for the job. A retry that records the job again keeps it, so the draft is filed once.
+pub(crate) fn filed_link(text: &str) -> Option<&str> {
+    get_region(text, FILED)?
+        .lines()
+        .find(|line| line.starts_with("Notes: [["))
+}
+
+/// Writes `body` in the *Filed notes* section of a session note, adding the section at the end
+/// when the note has none.
+pub(crate) fn set_filed(text: &str, body: &str) -> String {
+    if get_region(text, FILED).is_some() {
+        return set_region(text, FILED, body);
+    }
+    let mut out = text.trim_end().to_owned();
+    let _ = write!(out, "\n\n## Filed notes\n{}", region_block(FILED));
+    set_region(&out, FILED, body)
+}
+
 fn region_block(name: &str) -> String {
     format!(
         "{}\n{}\n",
@@ -717,6 +740,9 @@ pub(crate) fn render_session(
             "raw-reply",
             &quote(&report.answer, RAW_REPLY_LINES, &raw),
         );
+    }
+    if let Some(link) = previous.and_then(filed_link) {
+        text = set_filed(&text, link);
     }
     text
 }
@@ -1476,7 +1502,7 @@ mod tests {
             "{agent}"
         );
         // The legacy log entry is still written for today's readers.
-        assert!(read(&fx.vault, "log/jobs/2026-12/ab12c.md").contains("Reply: I'm sorry"));
+        assert!(!fx.vault.root().join("log").exists());
         Ok(())
     }
 

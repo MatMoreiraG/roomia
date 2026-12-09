@@ -19,7 +19,7 @@ use crate::{jobs, workspace_diff::Paths};
 
 const DRAFT_HINT: &str = "<!-- Only what the next agent cannot see in the code. Empty is fine. -->";
 
-/// The lines a job's log gets for queued note changes that no longer applied at landing.
+/// The lines a job's session note gets for queued note changes that no longer applied at landing.
 fn skipped_record(skipped: &[String]) -> String {
     let mut text = String::from("Vault changes not applied:\n");
     for line in skipped {
@@ -251,36 +251,14 @@ impl Vault {
         ))
     }
 
+    /// Records the job in the vault: its session note (`sessions/`), its day page
+    /// (`bulletin/`) and its agent page (`agents/`), in one commit. Nothing is written in the
+    /// legacy `log/` folder.
     pub(crate) fn record_job(&self, job: &JobNote<'_>) -> Result<()> {
         let _lock = self.lock()?;
         self.audit_locked(None, None)?;
-        let time = job.at;
-        let date = time.format("%Y-%m-%d").to_string();
-        let log = format!("log/jobs/{}/{}.md", time.format("%Y-%m"), job.id);
-        let day = format!("log/{date}.md");
-        let log_file = self.root.join(&log);
-        let day_file = self.root.join(&day);
-        fs::create_dir_all(log_file.parent().context("missing job log directory")?)?;
-
-        let previous = read_optional(&log_file)?;
-        ensure!(
-            previous
-                .as_deref()
-                .is_none_or(|entry| Note::parse(entry).writer() == Some(CODE_WRITER)),
-            "the job log {log} belongs to another writer"
-        );
-        let link = previous
-            .as_deref()
-            .and_then(|entry| entry.lines().find(|line| line.starts_with("Notes: [[")));
-        let entry = coverage::redact_secrets(&job.entry(link));
-        atomic_write(&log_file, entry.as_bytes())?;
-        let day_text = coverage::redact_secrets(&job.day_line(
-            &time.format("%H:%M").to_string(),
-            read_optional(&day_file)?.as_deref(),
-        ));
-        atomic_write(&day_file, day_text.as_bytes())?;
-        let mut paths = vec![log.clone(), day];
-        paths.extend(self.write_session(job, &date)?);
+        let date = job.at.format("%Y-%m-%d").to_string();
+        let paths = self.write_session(job, &date)?;
         self.commit_paths(
             CODE_WRITER,
             &format!("Record job {}", job.id),
@@ -288,7 +266,7 @@ impl Vault {
         )?;
 
         if job.ingest {
-            self.ingest(job, &date, &log, &entry, link.is_some())?;
+            self.ingest(job, &date)?;
         }
         Ok(())
     }
@@ -347,36 +325,41 @@ impl Vault {
         Ok(paths)
     }
 
-    fn ingest(
-        &self,
-        job: &JobNote<'_>,
-        date: &str,
-        log: &str,
-        entry: &str,
-        linked: bool,
-    ) -> Result<()> {
+    fn ingest(&self, job: &JobNote<'_>, date: &str) -> Result<()> {
+        // The session note as `write_session` left it: it keeps the link to the note an earlier
+        // attempt filed, and gets the link and the skipped changes of this one.
+        let session = session::session_path(job.id, date);
+        let entry = read_optional(&self.root.join(&session))?
+            .context("the session note was not written")?;
+        let previous_link = session::filed_link(&entry).map(str::to_owned);
         let draft = self.draft(job.id)?;
         let queue = self.change_draft(job.id)?;
         let (pending, skipped) = self.pending_and_skipped(job.account, job.id, job.checked)?;
         let filed = match read_optional(&draft)? {
-            Some(raw) if !linked => self.file_draft(job, date, &coverage::redact_secrets(&raw))?,
+            Some(raw) if previous_link.is_none() => {
+                self.file_draft(job, date, &coverage::redact_secrets(&raw))?
+            }
             _ => None,
         };
-        let mut linked_entry = filed.as_ref().map(|filed| {
-            let target = filed.trim_end_matches(".md");
-            format!("{entry}Notes: [[{target}]]\n")
+        // Queued note changes that no longer apply are kept in the job's session note, not just
+        // printed.
+        let link = filed
+            .as_ref()
+            .map(|filed| format!("Notes: [[{}]]", filed.trim_end_matches(".md")))
+            .or(previous_link);
+        let linked_entry = (filed.is_some() || !skipped.is_empty()).then(|| {
+            let mut body = link.map(|link| format!("{link}\n")).unwrap_or_default();
+            if !skipped.is_empty() {
+                body.push_str(&skipped_record(&skipped));
+            }
+            coverage::redact_secrets(&session::set_filed(&entry, &body))
         });
-        // Queued note changes that no longer apply are kept in the job's log, not just printed.
-        if !skipped.is_empty() {
-            let base = linked_entry.take().unwrap_or_else(|| entry.to_owned());
-            linked_entry = Some(format!("{base}{}", skipped_record(&skipped)));
-        }
         let mut paths: Vec<_> = pending.keys().map(String::as_str).collect();
         if let Some(filed) = filed.as_deref() {
             paths.push(filed);
         }
         if linked_entry.is_some() {
-            paths.push(log);
+            paths.push(&session);
         }
         if !paths.is_empty() {
             let saved = (|| {
@@ -385,7 +368,7 @@ impl Vault {
                     atomic_write(&self.root.join(path), after.as_bytes())?;
                 }
                 if let Some(linked_entry) = &linked_entry {
-                    atomic_write(&self.root.join(log), linked_entry.as_bytes())?;
+                    atomic_write(&self.root.join(&session), linked_entry.as_bytes())?;
                 }
                 self.commit_paths(
                     job.account,
@@ -398,7 +381,7 @@ impl Vault {
                     atomic_write(&self.root.join(path), note.before.as_bytes())?;
                 }
                 if linked_entry.is_some() {
-                    atomic_write(&self.root.join(log), entry.as_bytes())?;
+                    atomic_write(&self.root.join(&session), entry.as_bytes())?;
                 }
                 if let Some(filed) = &filed {
                     self.remove_uncommitted_note(filed);
@@ -494,78 +477,6 @@ impl Vault {
     pub(super) fn remove_uncommitted_note(&self, path: &str) {
         let _ = self.git(&["reset", "--quiet", "HEAD", "--", path]);
         let _ = fs::remove_file(self.root.join(path));
-    }
-}
-
-impl JobNote<'_> {
-    /// The reply's first line, which the legacy `log/` entry and day line show.
-    fn first_line(&self) -> &str {
-        self.reply.lines().next().unwrap_or_default()
-    }
-
-    /// The legacy `log/jobs/` entry, kept beside the session note until the vault migration
-    /// (T22) moves `log/` away: the app and the CLI tests still read it.
-    fn entry(&self, notes: Option<&str>) -> String {
-        let mut front = Frontmatter::default();
-        let seconds = self.seconds.to_string();
-        for (key, value) in [
-            ("type", Some("job")),
-            ("writer", Some(CODE_WRITER)),
-            ("agent", Some(self.agent)),
-            ("model", self.model),
-            ("effort", self.effort),
-            ("role", self.role),
-            ("status", Some(self.status)),
-            ("seconds", Some(&seconds)),
-            ("plan", self.plan),
-            ("merge_commit", self.merge_commit),
-        ] {
-            front.set(key, Value::Text(value.unwrap_or_default().into()));
-        }
-        let paths = self
-            .changes
-            .iter()
-            .map(|change| change.path.clone())
-            .collect();
-        front.set("paths", Value::List(paths));
-        let mut body = format!("Reply: {}\n", self.first_line());
-        if let Some(notes) = notes {
-            body.push_str(notes);
-            body.push('\n');
-        }
-        Note {
-            frontmatter: Some(front),
-            body,
-        }
-        .render()
-    }
-
-    fn day_line(&self, time: &str, previous: Option<&str>) -> String {
-        let prefix = format!("- {time} {} ", self.id);
-        let line = format!(
-            "{prefix}{}: {}, {}\n",
-            self.agent,
-            self.status,
-            self.first_line()
-        );
-        let mut day = String::new();
-        let mut written = false;
-        for old in previous.unwrap_or_default().split_inclusive('\n') {
-            if !written && (old.starts_with(&prefix) || old.trim_end() == "## Leader") {
-                day.push_str(&line);
-                written = true;
-            }
-            if !old.starts_with(&prefix) {
-                day.push_str(old);
-            }
-        }
-        if !written {
-            if !day.is_empty() && !day.ends_with('\n') {
-                day.push('\n');
-            }
-            day.push_str(&line);
-        }
-        day
     }
 }
 

@@ -205,14 +205,22 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"F
         self.path().join(".roomia/vault")
     }
 
-    fn job_log(&self, job: &Value) -> Result<String> {
+    /// The job's session note (`sessions/<month>/Job <id> (<date>).md`).
+    fn job_session(&self, job: &Value) -> Result<String> {
         let at = job["vault"]["logged_at"]
             .as_str()
             .context("missing vault date")?;
         let id = job["id"].as_str().context("missing job id")?;
-        Ok(fs::read_to_string(
-            self.vault().join(format!("log/jobs/{}/{id}.md", &at[..7])),
-        )?)
+        Ok(fs::read_to_string(self.vault().join(format!(
+            "sessions/{}/Job {id} ({}).md",
+            &at[..7],
+            &at[..10]
+        )))?)
+    }
+
+    /// Nothing of the job is in the legacy `log/` folder.
+    fn assert_no_log(&self) {
+        assert!(!self.vault().join("log").exists(), "log/ was written");
     }
 
     fn authors(&self) -> Result<Vec<String>> {
@@ -299,7 +307,7 @@ fn a_filled_job_draft_is_filed_at_landing_in_one_account_commit() -> Result<()> 
     let job = project.start_agent("filled-draft", &["--plan", &reference])?;
     assert_eq!(job["plan_id"], plan.as_str());
     assert_eq!(job["plan_task"], 1);
-    let job_note = Note::parse(&project.job_log(&job)?);
+    let job_note = Note::parse(&project.job_session(&job)?);
     assert_eq!(
         job_note
             .frontmatter
@@ -330,10 +338,11 @@ fn a_filled_job_draft_is_filed_at_landing_in_one_account_commit() -> Result<()> 
     assert!(!project.vault().join(".drafts").join(id).exists());
     assert!(
         project
-            .job_log(&job)?
+            .job_session(&job)?
             .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
     );
     assert_eq!(project.authors()?, [account, "roomia", "roomia"]);
+    project.assert_no_log();
     Ok(())
 }
 
@@ -345,13 +354,13 @@ fn an_empty_draft_is_deleted_and_only_the_job_facts_are_committed() -> Result<()
     let id = job["id"].as_str().context("missing job id")?;
     assert!(!project.vault().join(".drafts").join(id).exists());
     assert_eq!(fs::read_dir(project.vault().join("knowledge"))?.count(), 0);
-    assert!(!project.job_log(&job)?.contains("Notes:"));
+    assert!(!project.job_session(&job)?.contains("Notes:"));
     assert_eq!(project.authors()?, ["roomia", "roomia"]);
     Ok(())
 }
 
 #[test]
-fn the_job_note_and_daily_log_record_the_landed_job() -> Result<()> {
+fn the_session_note_and_the_day_page_record_the_landed_job() -> Result<()> {
     let project = Project::new()?;
     project.stdout(".", &["init"])?;
     let job = project.start_agent("empty-draft", &[])?;
@@ -359,14 +368,15 @@ fn the_job_note_and_daily_log_record_the_landed_job() -> Result<()> {
     let at = job["vault"]["logged_at"]
         .as_str()
         .context("missing vault date")?;
-    let entry = Note::parse(&project.job_log(&job)?);
-    assert_eq!(entry.note_type(), Some("job"));
+    let entry = Note::parse(&project.job_session(&job)?);
+    assert_eq!(entry.note_type(), Some("session"));
     assert_eq!(entry.writer(), Some("roomia"));
+    assert_eq!(entry.field("job"), Some(id));
     assert_eq!(entry.field("agent"), Some("vault-chair"));
     assert_eq!(entry.field("model"), Some("fixture-model"));
     assert_eq!(entry.field("role"), Some("contributor"));
     assert_eq!(entry.field("effort"), Some("high"));
-    assert_eq!(entry.status(), Some("merged"));
+    assert_eq!(entry.field("outcome"), Some("merged"));
     assert!(
         entry
             .field("seconds")
@@ -374,24 +384,19 @@ fn the_job_note_and_daily_log_record_the_landed_job() -> Result<()> {
             .parse::<u64>()
             .is_ok()
     );
-    assert!(
-        entry
-            .frontmatter
-            .as_ref()
-            .context("missing frontmatter")?
-            .get("plan")
-            .is_some()
-    );
     assert_eq!(entry.field("merge_commit"), job["merge"]["to"].as_str());
-    assert_eq!(entry.paths(), ["src/lib.rs"]);
-    assert_eq!(entry.body, "Reply: First reply line.\n");
-    assert_eq!(
-        fs::read_to_string(project.vault().join(format!("log/{}.md", &at[..10])))?,
-        format!(
-            "- {} {id} vault-chair: merged, First reply line.\n",
-            &at[11..16]
-        )
+    assert!(
+        entry.body.contains("- Changed: src/lib.rs"),
+        "{}",
+        entry.body
     );
+    let title = format!("Job {id} ({})", &at[..10]);
+    let day = fs::read_to_string(project.vault().join(format!("bulletin/{}.md", &at[..10])))?;
+    assert!(day.contains(&format!("[[{title}]]")), "{day}");
+    let account = job["account"].as_str().context("missing account")?;
+    let agent = fs::read_to_string(project.vault().join(format!("agents/{account}.md")))?;
+    assert!(agent.contains(&format!("[[{title}]]")), "{agent}");
+    project.assert_no_log();
     Ok(())
 }
 
@@ -460,7 +465,7 @@ fn a_job_in_the_shared_checkout_files_its_draft_when_it_ends() -> Result<()> {
     assert_eq!(note.paths(), ["src/lib.rs#fn alpha() {"]);
     assert!(
         project
-            .job_log(&job)?
+            .job_session(&job)?
             .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
     );
     Ok(())
@@ -483,7 +488,7 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
         .join("knowledge/keep-alpha-in-its-function.md");
     assert!(draft.is_file());
     assert!(!filed.exists());
-    assert!(project.job_log(&job)?.contains("status: blocked"));
+    assert!(project.job_session(&job)?.contains("outcome: blocked"));
 
     let _state = TestStateHome::set(project.dir.path().join("home/state"));
     let room = Room::open(project.path().join(".roomia"))?;
@@ -494,7 +499,7 @@ fn a_blocked_draft_waits_and_uses_the_base_commit_on_dismissal() -> Result<()> {
     assert_eq!(note.checked(), Some(project.head.as_str()));
     assert!(
         project
-            .job_log(&job)?
+            .job_session(&job)?
             .contains("Notes: [[knowledge/keep-alpha-in-its-function]]")
     );
     let authors = project.authors()?;
