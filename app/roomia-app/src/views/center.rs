@@ -338,7 +338,7 @@ impl RoomiaApp {
             .border(px(s.card_border_width))
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .when(!super::motion::flat(), |el| {
+            .when(super::motion::shadow(), |el| {
                 el.shadow(vec![
                     BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
                         .blur_radius(px(style.shadow_blur)),
@@ -649,11 +649,19 @@ impl RoomiaApp {
                 .into_any_element(),
             (None, Some(Details::Ready(details))) => self.room_body(details, cx).into_any_element(),
         };
-        let body = div().flex_1().min_h_0().flex().child(body).with_animation(
-            ElementId::NamedInteger("pane".into(), self.shell.selection),
-            Animation::new(Duration::from_millis(theme.motion.select_ms)).with_easing(ease_in_out),
-            |el, t| el.opacity(t),
-        );
+        let body = div().flex_1().min_h_0().flex().child(body);
+        // The room fade runs only while motion is allowed (not Light, not reduce motion).
+        let body: AnyElement = if super::motion::moving() {
+            body.with_animation(
+                ElementId::NamedInteger("pane".into(), self.shell.selection),
+                Animation::new(Duration::from_millis(theme.motion.select_ms))
+                    .with_easing(ease_in_out),
+                |el, t| el.opacity(t),
+            )
+            .into_any_element()
+        } else {
+            body.into_any_element()
+        };
 
         div()
             .flex_1()
@@ -667,13 +675,19 @@ impl RoomiaApp {
             .border_1()
             .border_color(hsla(tint.alpha(style.pane_border)))
             .bg(hsla(c.card_base))
-            .when(!super::motion::flat(), |el| {
-                el.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.pane_glow)))
-                        .blur_radius(px(style.pane_glow_blur)),
+            .when(super::motion::shadow(), |el| {
+                let mut shadows = Vec::with_capacity(2);
+                if super::motion::glow() {
+                    shadows.push(
+                        BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.pane_glow)))
+                            .blur_radius(px(style.pane_glow_blur)),
+                    );
+                }
+                shadows.push(
                     BoxShadow::new(px(0.), px(style.pane_shadow_offset), hsla(c.shadow))
                         .blur_radius(px(style.pane_shadow_blur)),
-                ])
+                );
+                el.shadow(shadows)
             })
             .child(
                 div()
@@ -809,7 +823,7 @@ impl RoomiaApp {
             .border(px(s.card_border_width))
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .when(!super::motion::flat(), |el| {
+            .when(super::motion::shadow(), |el| {
                 el.shadow(vec![
                     BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
                         .blur_radius(px(style.shadow_blur)),

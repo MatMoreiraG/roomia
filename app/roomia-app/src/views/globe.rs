@@ -1,7 +1,14 @@
 //! A globe that turns with the Memory graph's continents painted on it: the same folders, in
 //! the same colours and shapes as the biome map, wrapped around a sphere.
 
-use std::{cell::RefCell, sync::Arc, sync::OnceLock, time::Instant};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use gpui::{
     FillOptions, FillRule, PathBuilder, PathStyle, Pixels, Point, Styled, Window, canvas, point, px,
@@ -183,8 +190,19 @@ fn spin_now() -> f32 {
     START.get_or_init(Instant::now).elapsed().as_secs_f32() * SPIN
 }
 
-/// Paints the globe centred at `center` with the given radius, and asks for the next frame
-/// while the window is visible so it keeps turning.
+/// Set by `paint`: a globe was drawn since the ticker last looked.
+static PAINTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a globe was painted since the last call, and clears the mark. The ticker owned by
+/// `RoomiaApp` reads this: while it is true and motion is on, it repaints the root about every
+/// 66 ms; when it is false the ticker ends, so nothing runs while no globe is on screen.
+pub(super) fn visible_this_frame() -> bool {
+    PAINTED.swap(false, Ordering::Relaxed)
+}
+
+/// Paints the globe centred at `center` with the given radius. It asks for no frame itself: the
+/// app's globe ticker repaints at about 15 frames per second, and the spin reads the wall clock
+/// so its speed does not depend on the frame rate.
 pub(super) fn paint(
     window: &mut Window,
     center: Point<Pixels>,
@@ -197,6 +215,7 @@ pub(super) fn paint(
     };
     // Turning needs frames; with animations off (Light, reduce motion) the globe stands still
     // at a fixed angle and asks for none.
+    PAINTED.store(true, Ordering::Relaxed);
     let moving = super::motion::moving();
     let spin = if moving { spin_now() } else { REST_SPIN };
     let circle = |path: &mut PathBuilder| {
@@ -262,9 +281,6 @@ pub(super) fn paint(
     circle(&mut rim);
     if let Ok(path) = rim.build() {
         window.paint_path(path, hsla(color.alpha(0.6)));
-    }
-    if moving && window.is_visible() {
-        window.request_animation_frame();
     }
 }
 
@@ -338,5 +354,17 @@ mod tests {
     #[test]
     fn an_empty_map_wraps_to_no_land() {
         assert!(wrap(std::iter::empty()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod painted_tests {
+    use super::*;
+
+    #[test]
+    fn the_painted_mark_is_read_once() {
+        PAINTED.store(true, Ordering::Relaxed);
+        assert!(visible_this_frame());
+        assert!(!visible_this_frame());
     }
 }

@@ -232,7 +232,10 @@ impl RoomiaApp {
             .bg(hsla(theme.backdrop(c.sidebar)))
             .border_color(hsla(c.line))
             .child(inner);
-        if self.sidebar_moves == 0 || !super::motion::moving() {
+        let young = self
+            .sidebar_toggled_at
+            .map(|at| at.elapsed().as_millis() as u64);
+        if !slide_plays(young, theme.motion.sidebar_ms, super::motion::moving()) {
             return shell
                 .w(px(if open { width } else { 0. }))
                 .when(open, border)
@@ -425,5 +428,26 @@ impl RoomiaApp {
                     .into_any_element()
             })
             .collect()
+    }
+}
+
+/// Whether the sidebar slide plays this frame: motion is on and the sidebar really opened or
+/// closed `young_ms` ago, within the slide's own length. When motion turns back on long after
+/// the last toggle, the slide must not replay, so it stays off.
+fn slide_plays(young_ms: Option<u64>, slide_ms: u64, moving: bool) -> bool {
+    moving && young_ms.is_some_and(|ms| ms <= slide_ms)
+}
+
+#[cfg(test)]
+mod slide_tests {
+    use super::slide_plays;
+
+    #[test]
+    fn the_slide_plays_only_just_after_a_real_toggle() {
+        assert!(slide_plays(Some(0), 180, true));
+        assert!(slide_plays(Some(180), 180, true));
+        assert!(!slide_plays(None, 180, true));
+        assert!(!slide_plays(Some(5_000), 180, true));
+        assert!(!slide_plays(Some(0), 180, false));
     }
 }

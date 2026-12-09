@@ -148,6 +148,9 @@ pub struct Options {
     pub hardware: HardwareConfig,
 }
 
+/// Time between two repaints the globe ticker asks for: about 15 frames per second.
+const GLOBE_FRAME: std::time::Duration = std::time::Duration::from_millis(66);
+
 pub struct RoomiaApp {
     theme: Arc<Theme>,
     theme_note: ThemeNote,
@@ -184,6 +187,8 @@ pub struct RoomiaApp {
     sidebar_open: bool,
     /// Counts sidebar toggles, so each one starts its own animation.
     sidebar_moves: u64,
+    /// When the sidebar last really opened or closed; the slide only plays while it is young.
+    sidebar_toggled_at: Option<Instant>,
     tab: Tab,
     list_scroll: UniformListScrollHandle,
     room_read: Option<Task<()>>,
@@ -237,6 +242,8 @@ pub struct RoomiaApp {
     /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
     fps: Option<crate::state::frame_stats::FrameStats>,
     fps_epoch: Instant,
+    /// Whether the globe ticker runs (see `ensure_globe_ticker`).
+    globe_ticking: bool,
     /// `debug.fps_overlay` as the theme last said, so only a change of it flips the overlay.
     fps_theme: bool,
     _tasks: Vec<Task<()>>,
@@ -344,6 +351,7 @@ impl RoomiaApp {
             index_took: None,
             sidebar_open,
             sidebar_moves: 0,
+            sidebar_toggled_at: None,
             list_scroll: UniformListScrollHandle::new(),
             room_read: None,
             room_read_revision: 0,
@@ -380,6 +388,7 @@ impl RoomiaApp {
             focus_pending: false,
             fps: fps_on.then(Default::default),
             fps_epoch: Instant::now(),
+            globe_ticking: false,
             fps_theme,
             _tasks: tasks,
             _quit: quit,
@@ -890,6 +899,38 @@ impl RoomiaApp {
         }
     }
 
+    /// Starts the globe ticker when motion is on and a globe may be on screen (the sidebar card
+    /// or the Memory graph). The ticker repaints about every [`GLOBE_FRAME`] (15 frames per
+    /// second) and ends as soon as a tick finds no globe was painted or motion is off, so no
+    /// timer runs while no globe shows; the next render starts it again.
+    fn ensure_globe_ticker(&mut self, cx: &mut Context<Self>) {
+        let may_show = self.sidebar_open
+            || (self.shown_tab() == Tab::Memory && self.memory.view == MemoryView::Graph);
+        if self.globe_ticking || !may_show || !motion::moving() {
+            return;
+        }
+        self.globe_ticking = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(GLOBE_FRAME).await;
+                let go = motion::moving() && globe::visible_this_frame();
+                let alive = this
+                    .update(cx, |app, cx| {
+                        if go {
+                            cx.notify();
+                        } else {
+                            app.globe_ticking = false;
+                        }
+                    })
+                    .is_ok();
+                if !go || !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Seconds since the app started: the clock Auto's controller runs on.
     fn poll_every(&self, base_ms: u64) -> std::time::Duration {
         crate::state::settings::effective_interval(
@@ -964,6 +1005,7 @@ impl RoomiaApp {
         {
             self.sidebar_open = theme.layout.sidebar_open;
             self.sidebar_moves += 1;
+            self.sidebar_toggled_at = Some(Instant::now());
         }
         self.follow_theme_fps(theme.debug.fps_overlay);
         let terminal_changed = theme.terminal != self.theme.terminal;
@@ -1140,6 +1182,7 @@ impl RoomiaApp {
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.sidebar_moves += 1;
+        self.sidebar_toggled_at = Some(Instant::now());
         cx.notify();
     }
 
@@ -1298,6 +1341,7 @@ impl Render for RoomiaApp {
             self.memory_editor_focus_pending = false;
             self.memory_editor_focus.focus(window, cx);
         }
+        self.ensure_globe_ticker(cx);
         let theme = self.theme.clone();
         // The physics steps only while the Memory tab's graph is on screen: every other tab,
         // view or card leaves it paused, whatever else is repainting.

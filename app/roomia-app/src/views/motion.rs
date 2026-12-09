@@ -38,15 +38,47 @@ pub fn pulsing() -> bool {
     PULSE.load(Ordering::Relaxed)
 }
 
-/// Flat cards: no glow, no drop shadow, only the border.
-pub fn flat() -> bool {
-    SHADOWS.load(Ordering::Relaxed) == ShadowStyle::Flat as u8
+/// Whether a card keeps its drop shadow: Soft (Medium) and Full do, Flat does not.
+pub fn shadow_allowed(style: ShadowStyle) -> bool {
+    style != ShadowStyle::Flat
+}
+
+/// Whether a card keeps its glow: only Full (High, Max) does; Soft keeps the shadow alone.
+pub fn glow_allowed(style: ShadowStyle) -> bool {
+    style == ShadowStyle::Full
+}
+
+/// The drop shadow, from the style stored by `apply`.
+pub fn shadow() -> bool {
+    shadow_allowed(stored_style())
+}
+
+/// The glow, from the style stored by `apply`.
+pub fn glow() -> bool {
+    glow_allowed(stored_style())
+}
+
+fn stored_style() -> ShadowStyle {
+    match SHADOWS.load(Ordering::Relaxed) {
+        0 => ShadowStyle::Flat,
+        1 => ShadowStyle::Soft,
+        _ => ShadowStyle::Full,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::state::hardware::{Preset, presets};
+
+    #[test]
+    fn soft_keeps_the_shadow_but_not_the_glow_and_flat_neither() {
+        assert!(shadow_allowed(ShadowStyle::Soft));
+        assert!(!glow_allowed(ShadowStyle::Soft));
+        assert!(!shadow_allowed(ShadowStyle::Flat));
+        assert!(!glow_allowed(ShadowStyle::Flat));
+        assert!(shadow_allowed(ShadowStyle::Full) && glow_allowed(ShadowStyle::Full));
+    }
 
     fn knobs(preset: Preset) -> Knobs {
         presets().into_iter().find(|(p, _)| *p == preset).unwrap().1

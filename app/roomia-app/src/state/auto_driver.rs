@@ -5,7 +5,7 @@
 //! clock) and says whether a drag, pan or zoom is running.
 
 use super::hardware::{HardwareConfig, HardwareLevel, Knobs};
-use super::hardware_auto::AutoController;
+use super::hardware_auto::{AutoController, Dial};
 use super::sysload::SysSample;
 
 /// Seconds between two statistics lines.
@@ -81,11 +81,27 @@ impl AutoDriver {
     /// The file was read again: the controller restarts from the new bounds and pins, and the new
     /// effective knobs are returned when they differ from the ones in effect. A file edit is the
     /// owner's act, not a gesture's side effect, so it applies at once and drops anything pending.
+    ///
+    /// When Auto was on and still is, the dials keep the presets Auto had reached (clamped into
+    /// the new bounds), no first-start probe runs again, and the new knobs wait for the gesture
+    /// hold like any other Auto change (`None` is returned; [`AutoDriver::take_pending`] hands
+    /// them over).
     pub fn reload(&mut self, config: &HardwareConfig) -> Option<Knobs> {
-        self.controller = AutoController::from_config(config);
+        let keep = self.auto && config.level == HardwareLevel::Auto;
+        let mut controller = AutoController::from_config(config);
+        if keep {
+            for dial in Dial::ALL {
+                controller.set_preset(dial, self.controller.preset(dial));
+            }
+        }
+        self.controller = controller;
         self.auto = config.level == HardwareLevel::Auto;
         self.pending = None;
         let knobs = self.effective(config);
+        if keep {
+            self.pending = (knobs != self.active).then_some(knobs);
+            return None;
+        }
         (knobs != self.active).then(|| {
             self.active = knobs;
             knobs
@@ -169,7 +185,7 @@ impl AutoDriver {
 mod tests {
     use super::*;
     use crate::state::hardware::Preset;
-    use crate::state::hardware_auto::{Dial, SLOW_FRAME_MS, SLOW_STREAK_FRAMES};
+    use crate::state::hardware_auto::{SLOW_FRAME_MS, SLOW_STREAK_FRAMES};
 
     fn slow_trace(driver: &mut AutoDriver, config: &HardwareConfig, from: f64) -> f64 {
         let mut now = from;
@@ -239,6 +255,35 @@ mod tests {
         let knobs = driver.reload(&next).expect("light differs from high");
         assert_eq!(knobs, next.knobs);
         assert_eq!(driver.take_pending(false), None);
+    }
+
+    #[test]
+    fn an_unrelated_reload_keeps_the_dial_down_and_waits_for_the_gesture() {
+        let config = HardwareConfig::default();
+        let mut driver = AutoDriver::new(&config, None, false);
+        slow_trace(&mut driver, &config, 0.0);
+        assert!(driver.take_pending(false).is_some());
+        let lowered = *driver.knobs();
+        assert_eq!(driver.controller().preset(Dial::Graph), Preset::Medium);
+        let mut next = config.clone();
+        next.knobs.terminal_scrollback += 1;
+        assert_eq!(driver.reload(&next), None);
+        assert_eq!(driver.controller().preset(Dial::Graph), Preset::Medium);
+        assert_eq!(*driver.knobs(), lowered);
+        assert_eq!(driver.take_pending(true), None);
+        let applied = driver
+            .take_pending(false)
+            .expect("the edit applies after the gesture");
+        assert!(applied.graph_max_nodes < config.knobs.graph_max_nodes);
+        assert_eq!(applied.terminal_scrollback, next.knobs.terminal_scrollback);
+    }
+
+    #[test]
+    fn a_reload_does_not_probe_again() {
+        let config = HardwareConfig::default();
+        let mut driver = AutoDriver::new(&config, None, false);
+        driver.reload(&config.clone());
+        assert_eq!(driver.controller().preset(Dial::Graph), Preset::High);
     }
 
     #[test]
