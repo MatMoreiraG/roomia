@@ -3448,6 +3448,215 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// The folders of a realistic vault and each one's share of the notes, in percent.
+    /// `other` is the vault root's loose notes.
+    pub(crate) const REALISTIC_MIX: [(&'static str, u32); 9] = [
+        ("files", 45),
+        ("concepts", 15),
+        ("sessions", 12),
+        ("decisions", 8),
+        ("open", 6),
+        ("rules", 5),
+        ("traps", 4),
+        ("bulletin", 3),
+        ("other", 2),
+    ];
+
+    /// The folder (an index into [`REALISTIC_MIX`]) of each of `n` notes of a realistic
+    /// vault: the [`REALISTIC_MIX`] shares by largest remainder, then a seeded shuffle.
+    /// Deterministic in `seed`.
+    pub(crate) fn realistic_folders(n: usize, seed: u64) -> Vec<usize> {
+        let mut state = seed;
+        let mut next = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % below.max(1)
+        };
+        let total: usize = REALISTIC_MIX.iter().map(|&(_, share)| share as usize).sum();
+        let mut counts: Vec<usize> = REALISTIC_MIX
+            .iter()
+            .map(|&(_, share)| n * share as usize / total)
+            .collect();
+        let mut rest = n - counts.iter().sum::<usize>();
+        // The leftover notes go to the largest remainders, ties to the earlier folder.
+        let mut by_remainder: Vec<usize> = (0..REALISTIC_MIX.len()).collect();
+        by_remainder.sort_by_key(|&folder| {
+            std::cmp::Reverse(n * REALISTIC_MIX[folder].1 as usize % total)
+        });
+        for &folder in &by_remainder {
+            if rest == 0 {
+                break;
+            }
+            counts[folder] += 1;
+            rest -= 1;
+        }
+        let mut folders = Vec::with_capacity(n);
+        for (folder, &count) in counts.iter().enumerate() {
+            folders.extend(std::iter::repeat(folder).take(count));
+        }
+        for index in (1..n).rev() {
+            folders.swap(index, next(index + 1));
+        }
+        folders
+    }
+
+    /// `n` notes of a vault shaped like a real one: the [`REALISTIC_MIX`] folder skew, a few
+    /// hub notes most links point at, mostly one to four links per note (mostly inside the
+    /// note's own folder, more outward for sessions), and an `index.md` entry page up front.
+    /// Deterministic in `seed`; built in memory for tests and timings.
+    pub(crate) fn realistic_vault(n: usize, seed: u64) -> Vec<MemoryNote> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut state = seed ^ 0x5eed_5eed;
+        let mut next = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % below.max(1)
+        };
+        const SLUGS: [&str; 12] = [
+            "graph", "vault", "merge", "quota", "leader", "note", "plan", "job", "theme", "room",
+            "card", "index",
+        ];
+        // Note 0 is the entry page; the rest take the folder mix.
+        let folders = realistic_folders(n - 1, seed);
+        let mut by_folder: Vec<Vec<usize>> = vec![Vec::new(); REALISTIC_MIX.len()];
+        let mut paths: Vec<String> = Vec::with_capacity(n);
+        paths.push("index.md".to_owned());
+        for (slot, &folder) in folders.iter().enumerate() {
+            let index = slot + 1;
+            by_folder[folder].push(index);
+            let name = format!("{}-{slot}", SLUGS[next(SLUGS.len())]);
+            paths.push(match REALISTIC_MIX[folder].0 {
+                "other" => format!("{name}.md"),
+                folder => format!("{folder}/{name}.md"),
+            });
+        }
+        // A few hubs spread through the vault; most links point at them.
+        let hub_count = ((n - 1) / 400).clamp(4, 16).min(n - 1);
+        let hubs: Vec<usize> = (0..hub_count)
+            .map(|hub| 1 + hub * (n - 1) / hub_count)
+            .collect();
+        // The entry page links across the vault; the graph leaves its edges out.
+        let entry_links = if n > 1 { (n / 200).clamp(8, 40) } else { 0 };
+        let entry_targets: Vec<usize> = (0..entry_links)
+            .map(|k| 1 + k * (n - 1) / entry_links)
+            .collect();
+        (0..n)
+            .map(|index| {
+                let path = paths[index].clone();
+                let mut front = String::new();
+                let targets: Vec<usize>;
+                if index == 0 {
+                    front.push_str("type: index\n");
+                    targets = entry_targets.clone();
+                } else {
+                    let folder = folders[index - 1];
+                    let name = REALISTIC_MIX[folder].0;
+                    let kind = match name {
+                        "files" => "file",
+                        "concepts" => "concept",
+                        "decisions" => "decision",
+                        "rules" => "rule",
+                        "traps" => "trap",
+                        "sessions" => "session",
+                        "bulletin" => "log",
+                        "open" => "problem",
+                        _ => "",
+                    };
+                    if !kind.is_empty() {
+                        front.push_str(&format!("type: {kind}\n"));
+                    }
+                    let created = if name == "sessions" {
+                        format!("2026-12-{:02}", 1 + index % 8)
+                    } else {
+                        format!("2025-{:02}-{:02}", 1 + index % 12, 1 + index * 7 % 28)
+                    };
+                    front.push_str(&format!(
+                        "summary: {name} note {index}\ncreated: {created}\n"
+                    ));
+                    if index % 53 == 0 {
+                        front.push_str("tags: [rebuild]\n");
+                    }
+                    // Most notes link one to four others; sessions point outward more.
+                    let count = if next(100) < 10 { 0 } else { 1 + next(4) };
+                    let (intra, hub) = if name == "sessions" {
+                        (35, 80)
+                    } else {
+                        (55, 85)
+                    };
+                    let mut picked: Vec<usize> = Vec::new();
+                    for _ in 0..count {
+                        let roll = next(100);
+                        let target = if roll < intra {
+                            let list = &by_folder[folder];
+                            list[next(list.len())]
+                        } else if roll < hub {
+                            hubs[next(hubs.len())]
+                        } else {
+                            1 + next(n - 1)
+                        };
+                        if target != index && !picked.contains(&target) {
+                            picked.push(target);
+                        }
+                    }
+                    targets = picked;
+                }
+                let links: Vec<String> = targets
+                    .iter()
+                    .map(|&target| format!("[[{}]]", paths[target].trim_end_matches(".md")))
+                    .collect();
+                note(&path, &links.join(" "), front.trim_end())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn realistic_vault_has_skewed_folders_and_is_deterministic() {
+        let vault = realistic_vault(5_000, 11);
+        assert_eq!(vault, realistic_vault(5_000, 11));
+        assert_eq!(vault.len(), 5_000);
+        assert_eq!(vault[0].path, "index.md");
+        let mut folders: HashMap<&str, usize> = HashMap::new();
+        for note in &vault {
+            *folders.entry(note_folder(&note.path)).or_default() += 1;
+        }
+        let share = |name: &str| folders.get(name).copied().unwrap_or(0) as f64 / 4_999.0;
+        for (name, (low, high)) in [
+            ("files", (0.42, 0.48)),
+            ("concepts", (0.13, 0.17)),
+            ("sessions", (0.10, 0.14)),
+            ("decisions", (0.06, 0.10)),
+            ("open", (0.04, 0.08)),
+            ("rules", (0.03, 0.07)),
+            ("traps", (0.02, 0.06)),
+            ("bulletin", (0.01, 0.05)),
+            ("other", (0.005, 0.035)),
+        ] {
+            let share = share(name);
+            assert!(
+                (low..=high).contains(&share),
+                "{name}: {share:.3} of the vault"
+            );
+        }
+        // The vault prepares cleanly, entry links stay out, and the hubs collect backlinks.
+        let mut graph = GraphState::default();
+        graph.set_notes(&vault, &[]);
+        assert_eq!(graph.len(), 5_000);
+        assert_eq!(graph.map().map(|map| map.regions.len()), Some(9));
+        assert!(graph.entry[0]);
+        assert!(
+            graph.edges.iter().all(|&(from, to)| from != 0 && to != 0),
+            "the entry page's links are not edges"
+        );
+        let linked = graph.degree.iter().filter(|&&degree| degree > 0).count();
+        assert!(linked > 4_000, "most notes have links: {linked}");
+        let hubs = graph.degree.iter().max().copied().unwrap_or(0);
+        assert!(hubs > 50, "a hub collects backlinks, max degree {hubs}");
+    }
+
     #[test]
     fn the_vault_card_mode_switches_and_survives_a_room_change() {
         let mut tab = MemoryTab::default();
