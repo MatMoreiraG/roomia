@@ -271,10 +271,22 @@ impl GraphJob {
             Err(_) => (&[], &[], 0),
         };
         let indices: Vec<usize> = (0..notes.len()).collect();
-        // The graph reads facts, not bodies: `GraphNote` keeps the links and the title.
-        let lite = GraphNote::from_notes(notes);
-        let graph = PreparedGraph::build(&lite, critical, indices, map_seed);
-        drop(lite);
+        // The graph reads facts, not bodies: `GraphNote` keeps the links and the title. A
+        // snapshot from the disk index carries them already (its notes have no bodies).
+        let indexed = match &*snapshot {
+            Ok(snapshot) => snapshot
+                .facts
+                .as_deref()
+                .filter(|facts| facts.len() == notes.len()),
+            Err(_) => None,
+        };
+        let graph = match indexed {
+            Some(facts) => PreparedGraph::build(facts, critical, indices, map_seed),
+            None => {
+                let lite = GraphNote::from_notes(notes);
+                PreparedGraph::build(&lite, critical, indices, map_seed)
+            }
+        };
         let keep_selected = selected
             .as_ref()
             .is_some_and(|path| notes.iter().any(|note| &note.path == path));

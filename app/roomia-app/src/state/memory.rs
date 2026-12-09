@@ -240,6 +240,11 @@ pub struct Snapshot {
     /// A cheap fingerprint of everything above (see [`Snapshot::new`]): two reads with the same
     /// stamp are the same read, so the poll compares one number instead of every note body.
     pub stamp: u64,
+    /// Set only on a snapshot opened from the disk index (`memory_read::read_from_index`, plan
+    /// H12) before any `.md` was read: the graph facts of `notes`, same order. Its `notes` are
+    /// then stubs (frontmatter facts, no body), so the map can paint first; the full read that
+    /// follows replaces it with a normal snapshot (`None` here).
+    pub facts: Option<Arc<Vec<GraphNote>>>,
 }
 
 impl Snapshot {
@@ -268,7 +273,31 @@ impl Snapshot {
             critical,
             map_seed,
             stamp: hasher.finish(),
+            facts: None,
         }
+    }
+
+    /// A snapshot from the disk index: `notes` are body-less stubs and `facts` their graph facts
+    /// (same length and order). Its stamp never equals a full read's, so the first full read
+    /// always replaces it.
+    pub fn from_index(
+        vault_root: PathBuf,
+        notes: Vec<MemoryNote>,
+        facts: Vec<GraphNote>,
+        obsidian_installed: bool,
+        critical: Vec<String>,
+        map_seed: u64,
+    ) -> Self {
+        debug_assert_eq!(notes.len(), facts.len());
+        let mut snapshot = Self::new(vault_root, notes, obsidian_installed, critical, map_seed);
+        snapshot.stamp = !snapshot.stamp;
+        snapshot.facts = Some(Arc::new(facts));
+        snapshot
+    }
+
+    /// Whether the note bodies were read (false for a snapshot from the disk index).
+    pub fn has_bodies(&self) -> bool {
+        self.facts.is_none()
     }
 
     /// Whether two reads are the same: one stamp compare for a pair of snapshots, else plain
@@ -2421,6 +2450,15 @@ impl MemoryTab {
         self.pending.clone().or_else(|| self.snapshot.clone())
     }
 
+    /// Whether a full read (bodies included) has arrived: a snapshot from the disk index alone
+    /// does not count.
+    pub fn has_full_read(&self) -> bool {
+        self.latest_snapshot().is_some_and(|latest| match &*latest {
+            Ok(snapshot) => snapshot.has_bodies(),
+            Err(_) => true,
+        })
+    }
+
     pub fn set_view(&mut self, view: MemoryView) {
         self.view = view;
         if view != MemoryView::Graph {
@@ -2629,6 +2667,12 @@ impl MemoryTab {
 
     pub fn snapshot(&self) -> Option<&Result<Snapshot, String>> {
         self.snapshot.as_deref()
+    }
+
+    /// False while the notes shown come from the disk index (stubs without bodies): the note
+    /// view waits, and nothing may edit or copy a body.
+    pub fn bodies_loaded(&self) -> bool {
+        !matches!(self.snapshot.as_deref(), Some(Ok(snapshot)) if !snapshot.has_bodies())
     }
 
     pub fn notes(&self) -> &[MemoryNote] {
@@ -4708,6 +4752,48 @@ pub(crate) mod tests {
         tab.settle_graph();
         assert_eq!(tab.graph.len(), n);
         (tab, room)
+    }
+
+    /// H12: a snapshot from the disk index has body-less stubs, so the graph can only come from
+    /// its facts; the full read that follows gives the same graph and the bodies.
+    #[test]
+    fn a_disk_index_snapshot_paints_the_graph_from_its_facts_until_the_full_read() {
+        let room = Path::new("/tmp/room-h12");
+        let notes = lite_vault(300);
+        let stubs: Vec<MemoryNote> = notes
+            .iter()
+            .map(|note| MemoryNote {
+                path: note.path.clone(),
+                note: Note {
+                    frontmatter: None,
+                    body: String::new(),
+                },
+                state: note.state,
+            })
+            .collect();
+        let early = Snapshot::from_index(
+            PathBuf::from("/tmp/vault"),
+            stubs,
+            GraphNote::from_notes(&notes),
+            false,
+            Vec::new(),
+            0,
+        );
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        assert!(tab.set_snapshot(room, Ok(early)));
+        assert!(!tab.has_full_read(), "an index snapshot is not a full read");
+        tab.settle_graph();
+        assert!(!tab.bodies_loaded());
+        assert_eq!(tab.graph.len(), notes.len());
+        let early_edges = tab.graph.edges.clone();
+        assert!(!early_edges.is_empty(), "links came from the facts");
+
+        assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        assert!(tab.has_full_read());
+        tab.settle_graph();
+        assert!(tab.bodies_loaded());
+        assert_eq!(tab.graph.edges, early_edges);
     }
 
     const CARD: CardLimits = CardLimits {

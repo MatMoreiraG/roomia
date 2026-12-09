@@ -1,0 +1,267 @@
+//! Keeping the disk index (plan H12, `vault_index.rs`) in step with the vault: the writer lock,
+//! which files belong in it, the stat walk, the `git diff` since the index's HEAD, reading changed
+//! notes from disk, and the pure decision of what a refresh must read again.
+//!
+//! `memory_read::sync_index` runs all of this on a background thread after a read that changed
+//! something; `memory_read::read_from_index` only opens the file.
+//!
+//! The cut (H12 wiring; H13 removes it): the index paints the first map of a room
+//! (`Snapshot::from_index`: body-less stubs plus `GraphNote` facts, used by `GraphJob`), but the
+//! full read (`memory_read::read`, every body) still follows at once and on every poll, because
+//! the Finder, the note view, backlinks and the filters read `Snapshot::notes`. So the index
+//! makes the first paint independent of the vault size; it does not yet make refreshes cheaper.
+//! A record's staleness is the last full read's: it depends on the project's code, which no
+//! note file shows, so an index opened after code changes can fade the wrong nodes until the
+//! full read lands.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    process::Command,
+    time::UNIX_EPOCH,
+};
+
+use roomia_core::vault::{schema::TEMPLATES_FOLDER, stale::Staleness};
+
+use super::vault_index::{
+    BuildMeta, NoteSource, SourceNote, StatRow, VaultIndex, paths_from_name_status,
+    paths_from_stat_walk,
+};
+
+/// One writer per index: an OS advisory lock on `index.lock` next to the index file. It is
+/// released when dropped and when the process dies, so a crash never leaves the index locked.
+/// Readers take no lock: `write_atomic` renames whole files into place.
+#[derive(Debug)]
+pub struct IndexLock {
+    _file: File,
+}
+
+impl IndexLock {
+    /// The lock file for `index` (`.../index.bin` → `.../index.lock`).
+    pub fn path_for(index: &Path) -> PathBuf {
+        index.with_extension("lock")
+    }
+
+    /// Takes the lock without waiting: `Ok(None)` when another writer (this process or another
+    /// app instance) holds it.
+    pub fn try_acquire(index: &Path) -> std::io::Result<Option<Self>> {
+        let path = Self::path_for(index);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+}
+
+/// Whether the vault-relative `path` is a note the index holds: what `Vault::all_notes(true)`
+/// lists plus the root maps (`Start.md`, `Guide.md`). Markdown, no dot folder or file anywhere,
+/// not the top `index.md`, nothing under the top templates folder.
+pub fn is_indexed_path(path: &str) -> bool {
+    path.ends_with(".md")
+        && path != "index.md"
+        && !path.starts_with(&format!("{TEMPLATES_FOLDER}/"))
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+/// Size and mtime of every indexed note under `root`, sorted by path. Reads no file content.
+pub fn stat_walk(root: &Path) -> Vec<StatRow> {
+    let mut rows = Vec::new();
+    walk(root, root, &mut rows);
+    rows.sort_by(|a, b| a.path.cmp(&b.path));
+    rows
+}
+
+fn walk(root: &Path, dir: &Path, rows: &mut Vec<StatRow>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Some(rel) = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(Path::to_str)
+            .map(|rel| rel.replace('\\', "/"))
+        else {
+            continue;
+        };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            if rel != TEMPLATES_FOLDER {
+                walk(root, &path, rows);
+            }
+        } else if kind.is_file()
+            && is_indexed_path(&rel)
+            && let Ok(meta) = entry.metadata()
+        {
+            rows.push(StatRow {
+                path: rel,
+                size: meta.len(),
+                mtime_ns: mtime_ns(&meta),
+            });
+        }
+    }
+}
+
+/// Modification time in ns since the Unix epoch; 0 when the platform has none.
+pub fn mtime_ns(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| {
+            i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Reads notes from the vault on disk for `VaultIndex::update` and rebuilds. The staleness comes
+/// from the last full read (`states`), else from the old record, else `Unknown`: it depends on
+/// the project's code, not on the note file, and only the full read computes it.
+pub struct DiskSource<'a> {
+    pub root: &'a Path,
+    pub states: &'a HashMap<String, Staleness>,
+    pub old: Option<&'a VaultIndex>,
+    /// Files read, for the tests and the report.
+    pub reads: usize,
+}
+
+impl NoteSource for DiskSource<'_> {
+    fn read(&mut self, path: &str) -> Option<SourceNote> {
+        if !is_indexed_path(path) {
+            return None;
+        }
+        let full = self.root.join(path);
+        // Stat before reading: an edit during the read leaves a newer mtime for the next walk.
+        let meta = fs::metadata(&full).ok().filter(fs::Metadata::is_file)?;
+        self.reads += 1;
+        let text = fs::read_to_string(&full).ok()?;
+        let state = self
+            .states
+            .get(path)
+            .copied()
+            .or_else(|| {
+                let old = self.old?;
+                Some(old.get(old.find(path)?)?.state())
+            })
+            .unwrap_or(Staleness::Unknown);
+        Some(SourceNote {
+            path: path.to_owned(),
+            text,
+            state,
+            size: meta.len(),
+            mtime_ns: mtime_ns(&meta),
+        })
+    }
+}
+
+/// `git rev-parse --verify HEAD` in `dir`; `None` outside git or before the first commit.
+pub fn git_head(dir: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    let head = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (out.status.success() && !head.is_empty()).then_some(head)
+}
+
+/// The indexed `.md` paths changed between two commits, relative to `dir` (the vault root, which
+/// may sit inside a larger repository). `None` when git cannot tell (a commit is gone): the stat
+/// walk still catches every changed file, it only costs more.
+pub fn git_changed(dir: &Path, old: &str, new: &str) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-status",
+            "--relative",
+            "--no-ext-diff",
+            old,
+            new,
+            "--",
+        ])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(
+        paths_from_name_status(&text, "")
+            .into_iter()
+            .filter(|path| is_indexed_path(path))
+            .collect(),
+    )
+}
+
+/// What a refresh does with an index that opened fine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refresh {
+    /// Nothing changed: no read, no write.
+    Keep,
+    /// Read these paths again (possibly none, when only the header moved) and save.
+    Update(Vec<String>),
+}
+
+/// The pure decision of a refresh. Paths to read again: the files `git diff` says changed since
+/// the index's HEAD (`diff`, when HEAD moved), the files the stat walk finds new, gone, or with
+/// a new size or mtime, and the notes whose staleness in the last full read (`states`) differs
+/// from their record. The header alone changing (HEAD, critical paths, map seed) still saves.
+pub fn refresh_plan(
+    index: &VaultIndex,
+    meta: &BuildMeta,
+    diff: Option<&[String]>,
+    rows: &[StatRow],
+    states: &HashMap<String, Staleness>,
+) -> Refresh {
+    let mut changed: BTreeSet<String> = paths_from_stat_walk(index, rows).into_iter().collect();
+    changed.extend(diff.unwrap_or_default().iter().cloned());
+    for (path, state) in states {
+        let differs = index
+            .find(path)
+            .and_then(|at| index.get(at))
+            .is_some_and(|note| note.state() != *state);
+        if differs {
+            changed.insert(path.clone());
+        }
+    }
+    let old = &index.header().meta;
+    let header_moved = old.head != meta.head
+        || old.critical_hash != meta.critical_hash
+        || old.map_seed != meta.map_seed;
+    if changed.is_empty() && !header_moved {
+        Refresh::Keep
+    } else {
+        Refresh::Update(changed.into_iter().collect())
+    }
+}
+
+/// Whether to ask git what changed: only when both HEADs are known and differ.
+pub fn needs_git_diff<'a>(indexed: Option<&'a str>, now: Option<&str>) -> Option<&'a str> {
+    match (indexed, now) {
+        (Some(old), Some(new)) if old != new => Some(old),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[path = "vault_index_sync_tests.rs"]
+mod tests;

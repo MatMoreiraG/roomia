@@ -14,9 +14,8 @@
 //! a 1M-note open cost one read plus one linear check. Anything wrong is an [`Invalid`], and the
 //! caller rebuilds ([`open_or_rebuild`]); a bad file never panics and is never partly trusted.
 //!
-//! Nothing outside the tests calls this yet: the wiring into `memory_read.rs` and the views is a
-//! later task (after T45 and H10), hence the module-wide `dead_code` allowance outside tests.
-#![cfg_attr(not(test), allow(dead_code))]
+//! The wiring (lock, stat walk, git diff, which paths to read again) is `vault_index_sync.rs`;
+//! `memory_read.rs` opens the Memory tab from it and keeps it current.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -302,11 +301,12 @@ impl VaultIndex {
                 Some(found) => {
                     let hash = hash64(found.text.as_bytes());
                     match old {
-                        Some(old) if old.content_hash() == hash => {
+                        // A new staleness changes the `faded` fact, so only the same content
+                        // in the same state keeps the record.
+                        Some(old) if old.content_hash() == hash && old.state() == found.state => {
                             let mut entry = old.entry();
                             entry.size = found.size;
                             entry.mtime_ns = found.mtime_ns;
-                            entry.state = found.state;
                             entries.push(entry);
                             stats.unchanged += 1;
                         }
@@ -663,7 +663,9 @@ impl GraphFacts for NoteRef<'_> {
     }
 }
 
-/// Builds the index for a whole vault from its notes, parsing each once.
+/// Builds the index for a whole vault from its notes, parsing each once. The tests' reference;
+/// the app rebuilds through [`VaultIndex::from_entries`] so it never holds every note's text.
+#[cfg(test)]
 pub fn build(meta: &BuildMeta, notes: &[SourceNote]) -> Result<VaultIndex, Invalid> {
     VaultIndex::from_entries(meta, notes.iter().map(IndexEntry::parse).collect())
 }

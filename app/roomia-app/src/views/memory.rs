@@ -795,6 +795,17 @@ impl RoomiaApp {
                 .child(note_message(&theme, "Select a note or create a new one."))
                 .into_any_element();
         };
+        if !self.memory.bodies_loaded() {
+            // The map came from the disk index; the note bodies are still being read.
+            return div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(note_message(&theme, "Reading notes…"))
+                .into_any_element();
+        }
         let note = selected.clone();
         let title = note_title(&note);
         let can_back = self.memory.can_go_back();
