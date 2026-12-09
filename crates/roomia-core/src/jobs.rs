@@ -180,6 +180,8 @@ pub(crate) struct Job {
     #[serde(skip_serializing_if = "Option::is_none")]
     violation: Option<String>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     #[serde(default)]
     birth: Option<u64>,
     #[serde(default)]
@@ -321,6 +323,7 @@ impl Job {
             limit_hit: false,
             violation: None,
             error: None,
+            warnings: Vec::new(),
             birth: process_birth(pid),
             handoff: false,
             plan: None,
@@ -769,6 +772,7 @@ pub struct Submission {
     pub plan_task: Option<TaskRef>,
     pub outside_plan_reason: Option<String>,
     pub model_reason: Option<String>,
+    pub warnings: Vec<String>,
     pub paths: Vec<String>,
     pub max_unread: Option<usize>,
     pub decision: Option<Value>,
@@ -1831,6 +1835,7 @@ impl Jobs {
             limit_hit: false,
             violation: None,
             error: None,
+            warnings: Vec::new(),
             birth: None,
             handoff: true,
             plan: None,
@@ -1940,6 +1945,7 @@ impl Jobs {
         job.decision = submission.decision;
         job.outside_plan_reason = submission.outside_plan_reason;
         job.model_reason = submission.model_reason;
+        job.warnings = submission.warnings;
         if let Some(link) = link {
             let task = &link.plan.tasks[link.task_index];
             job.plan_id = Some(link.plan.id.clone());
@@ -2367,6 +2373,9 @@ impl Jobs {
     }
 
     fn complete(&self, job: &mut Job, mut result: Value) -> Result<()> {
+        if !job.warnings.is_empty() {
+            result["warnings"] = json!(job.warnings);
+        }
         let reply = result
             .as_object_mut()
             .and_then(|value| value.remove("text"));
@@ -2538,6 +2547,16 @@ impl Jobs {
         let mut job = self.read(id)?;
         job.workspace_warning = warning;
         self.save(&job)
+    }
+
+    pub fn append_warning(&self, id: &str, warning: String) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if !job.warnings.contains(&warning) {
+            job.warnings.push(warning);
+            self.save(&job)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn previous_task(&self, id: &str, session: &str) -> Result<String> {
@@ -2840,6 +2859,7 @@ impl Jobs {
                 .map(|attempt| attempt.view(names))
                 .collect(),
             error: job.error,
+            warnings: job.warnings,
             full_task: job.task,
             id: job.id,
             chair: job.chair,
@@ -3274,6 +3294,9 @@ impl Jobs {
                 if job.status == Status::Blocked {
                     result["status"] = json!(job.status);
                     result["error"] = json!(job.error);
+                    if !job.warnings.is_empty() {
+                        result["warnings"] = json!(job.warnings);
+                    }
                 }
                 Ok(result)
             }
@@ -3294,6 +3317,9 @@ impl Jobs {
                     "partial_reply": partial.is_file().then_some(partial),
                     "log": log.is_file().then_some(log),
                 });
+                if !job.warnings.is_empty() {
+                    result["warnings"] = json!(job.warnings);
+                }
                 if let Some(warning) = &job.workspace_warning {
                     result["workspace_warning"] = warning.clone().into();
                 }
@@ -3607,7 +3633,8 @@ impl Jobs {
             "started": started, "finished": job.finished, "status": job.status, "pid": job.pid,
             "estimate": job.estimate, "timeout_seconds": job.timeout_seconds, "seen_at": job.seen_at,
             "hard_timeout_seconds": job.hard_timeout_seconds,
-            "session": job.session, "error": job.error, "elapsed": elapsed, "waiting_on": job.waiting_on,
+            "session": job.session, "error": job.error,
+            "elapsed": elapsed, "waiting_on": job.waiting_on,
             "handoff_result": job.handoff.then(|| handoff_result(&self.0, &job.id)),
             "progress": progress, "changes": job.changes, "role": job.role, "violation": job.violation,
             "workspace_warning": job.workspace_warning, "limit_hit": job.limit_hit,
@@ -3620,6 +3647,9 @@ impl Jobs {
             "merge": job.merge, "merge_seconds": job.merge_seconds,
             "blocked_reason": (job.status == Status::Blocked).then(|| job.error.clone()),
         });
+        if !job.warnings.is_empty() {
+            view["warnings"] = json!(job.warnings);
+        }
         if job.partial_work {
             view["partial_work"] = true.into();
         }
@@ -4763,6 +4793,33 @@ mod tests {
                 .overrun
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_jobs_keep_warnings_separate_from_the_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::running("warn1".into(), "codex", &Config::default(), "Task", 1);
+        job.chair = Some(1);
+        jobs.save(&job)?;
+        let warning = "no model list available to verify \"model-x\"";
+        jobs.append_warning("warn1", warning.to_owned())?;
+
+        let error = anyhow::anyhow!("provider request failed");
+        jobs.finish("warn1", Err(&error))?;
+
+        let job = jobs.read("warn1")?;
+        assert_eq!(job.error.as_deref(), Some("provider request failed"));
+        assert_eq!(job.warnings, vec![warning.to_owned()]);
+        let status = jobs.status(Some("warn1"))?;
+        assert_eq!(status["error"], "provider request failed");
+        assert_eq!(status["warnings"], json!([warning]));
+        let result = jobs.result_with_note("warn1", None)?;
+        assert_eq!(result["error"], "provider request failed");
+        assert_eq!(result["warnings"], json!([warning]));
         Ok(())
     }
 

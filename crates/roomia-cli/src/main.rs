@@ -1700,7 +1700,10 @@ fn run(
                 }
                 if let Some(warnings) = result["warnings"].as_array() {
                     for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
-                        if Some(warning) != result["warning"].as_str() {
+                        if !result["warning"]
+                            .as_str()
+                            .is_some_and(|existing| existing.contains(warning))
+                        {
                             eprintln!("Warning: {warning}");
                         }
                     }

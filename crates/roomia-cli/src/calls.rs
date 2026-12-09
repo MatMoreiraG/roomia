@@ -7,7 +7,7 @@ use roomia_core::{
     adapter::{Config, Effort},
     adapters::{
         devin::QuotaRefused,
-        opencode::{FreeLimit, limit_first},
+        opencode::FreeLimit,
     },
     call_approval,
     call_policy::{Continue, Mode, RoomPolicy},
@@ -629,10 +629,10 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                     Ok(())
                 };
                 let preflight = providers::agy::quota_refusal(preflight(), instance.adapter());
-                match quota.limits.warning() {
-                    Some(warning) => preflight.with_context(|| format!("Warning: {warning}"))?,
-                    None => preflight?,
+                if let Some(warning) = quota.limits.warning() {
+                    eprintln!("Warning: {warning}");
                 }
+                preflight?;
             }
             if index == 0 {
                 let forecast = forecast.for_dispatch(config.override_quota_prediction);
@@ -706,6 +706,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         .any(|attempt| uses_worktree(&roles, &policy, &attempt.config))
         .then(|| workspace::first_checkout_notice(room).ok().flatten())
         .flatten();
+    let mut displayed_warnings = Vec::new();
     if options.mcp {
         background |= policy.max_block.is_some_and(|limit| total > limit);
         // A blocking call would only show the quota warning once the work is done; start it in
@@ -714,13 +715,14 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     } else if !background {
         // The CLI prints the warning before a blocking call starts, not after it ends.
         for warning in quota_warnings.drain(..) {
+            displayed_warnings.push(warning.clone());
             eprintln!("Warning: {warning}");
         }
         if let Some(notice) = checkout_notice.take() {
             eprintln!("Note: {notice}");
         }
     }
-    let warning = policy
+    let warnings = policy
         .account_failover
         .then_some(FAILOVER_WARNING.to_owned())
         .into_iter()
@@ -763,6 +765,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 .first()
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
+        .collect::<Vec<_>>();
+    let warning = warnings
+        .iter()
+        .filter(|warning| !displayed_warnings.contains(warning))
+        .cloned()
         .collect::<Vec<_>>()
         .join(" ");
     let (plan_task, outside_plan_reason) = match options.plan {
@@ -774,6 +781,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         plan_task,
         outside_plan_reason,
         model_reason,
+        warnings,
         paths: options.paths,
         max_unread: options.mcp.then_some(policy.leader.max_unread),
         decision: options.decision,
@@ -812,9 +820,16 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     if warning.is_empty() {
         return result;
     }
-    let mut result = result.with_context(|| warning.clone())?;
-    append_warning(&mut result, warning);
-    Ok(result)
+    match result {
+        Ok(mut result) => {
+            append_warning(&mut result, warning);
+            Ok(result)
+        }
+        Err(error) => {
+            eprintln!("Warning: {warning}");
+            Err(error)
+        }
+    }
 }
 
 /// At a quota ask level the leader's call files an approval request for the app and waits up to
@@ -1129,6 +1144,9 @@ fn execute(
         );
         instance.configure(&mut config);
         let name = instance.name();
+        if let Some(warning) = &model_warning {
+            Jobs::new(room).append_warning(id, warning.clone())?;
+        }
         if background {
             jobs::check_cancelled()?;
         }
@@ -1166,10 +1184,6 @@ fn execute(
             }
             Err(error) => (Err(error), true),
         };
-        let result = result.map_err(|error| match &model_warning {
-            Some(warning) => limit_first(error.context(warning.clone())),
-            None => error,
-        });
         let turn = match result {
             Ok(turn) => turn,
             Err(error) => {

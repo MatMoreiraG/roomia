@@ -5708,7 +5708,11 @@ printf '%s\n' '{"type":"tool_use","sessionID":"open","part":{"tool":"fixture"}}'
         .output()?;
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr)?;
-    let failure = stderr.trim_start_matches("Error: ").trim_start();
+    let failure = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .unwrap_or(&stderr)
+        .trim_start();
     assert!(
         failure.starts_with("OpenCode free usage limit reached (limited until "),
         "{stderr}"

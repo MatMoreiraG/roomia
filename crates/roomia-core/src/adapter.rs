@@ -1041,10 +1041,9 @@ fn run_call(
         );
         let check = check.and_then(|ask| unattended_ask(quota, ask, config.quota_approved));
         if let Some(warning) = quota.limits.warning() {
-            check.with_context(|| format!("Warning: {warning}"))?;
-        } else {
-            check?;
+            jobs.append_warning(&job, warning.to_owned())?;
         }
+        check?;
     }
     let quota_attempt = quota.as_ref().filter(|_| measured).map(|quota| {
         crate::action_cost::QuotaAttempt::start(
@@ -1192,10 +1191,8 @@ fn run_call(
     } else {
         None
     };
-    if let Some(warning) = report.as_ref().and_then(|report| report.warning.as_ref())
-        && let Err(error) = result
-    {
-        result = Err(error.context(warning.clone()));
+    if let Some(warning) = report.as_ref().and_then(|report| report.warning.as_ref()) {
+        jobs.append_warning(&job, warning.clone())?;
     }
     let left_behind = || {
         writes_workspace
@@ -1253,9 +1250,10 @@ fn run_call(
     if let Some(measurement) = &measurement
         && role.check_usage(measurement.usage).is_ok()
         && let Some(warning) = role.usage_warning(measurement.usage)
-        && let Err(error) = result
+        && result.is_err()
     {
-        result = Err(error.context(warning));
+        jobs.append_warning(&job, warning.clone())?;
+        eprintln!("Warning: {warning}");
     }
     let session_id = result
         .as_ref()

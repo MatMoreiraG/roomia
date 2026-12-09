@@ -144,6 +144,8 @@ pub struct JobView {
     /// Why the job failed, for in-process readers.
     #[serde(skip)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Quota readings around each adapter attempt, for in-process readers.
     #[serde(skip)]
     pub quota_attempts: Vec<QuotaAttemptView>,
