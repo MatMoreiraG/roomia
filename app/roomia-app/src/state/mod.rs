@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;
+pub mod free_tokens;
 pub mod graph_density;
 pub mod graph_entry;
 pub mod graph_importance;

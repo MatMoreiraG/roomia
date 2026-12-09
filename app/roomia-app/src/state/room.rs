@@ -33,6 +33,8 @@ pub struct RoomDetails {
     /// Jobs that are not finished: seated, queued, handed off or waiting to merge.
     pub jobs: Vec<JobLine>,
     pub quotas: Vec<QuotaRow>,
+    /// Job tokens per free agent (`free_tokens`); filled by `read::room`.
+    pub free_tokens: Vec<(String, u64)>,
     /// Seconds since the newest quota reading of any account, when there is one.
     pub quota_age_seconds: Option<i64>,
     /// Accounts core could not read (for example a config folder that is gone), with the reason.
@@ -648,6 +650,7 @@ impl RoomDetails {
             chairs,
             jobs,
             quotas: Vec::new(),
+            free_tokens: Vec::new(),
             quota_age_seconds: None,
             account_issues: Vec::new(),
             lead_choices: Vec::new(),

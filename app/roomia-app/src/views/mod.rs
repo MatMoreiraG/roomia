@@ -939,12 +939,12 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let note: Option<(SharedString, crate::theme::Color)> = match &self.theme_note {
-            ThemeNote::Default => None,
-            ThemeNote::File(path) => Some((format!("theme {}", self.short(path)).into(), c.faint)),
-            ThemeNote::Error(error) => {
-                Some((format!("Theme file not applied: {error}").into(), c.bad))
-            }
+        let (free, free_hover) = match self.shell.details() {
+            Some(crate::state::Details::Ready(d)) => (
+                crate::state::free_tokens::label(&d.free_tokens),
+                crate::state::free_tokens::breakdown(&d.free_tokens),
+            ),
+            _ => (None, String::new()),
         };
         div()
             .h(px(s.bar_height))
@@ -991,15 +991,21 @@ impl RoomiaApp {
                     }))
             }))
             .child(div().flex_1())
-            .when_some(note, |el, (text, color)| {
+            .when_some(free, |el, text| {
                 el.child(
                     div()
+                        .id("free-tokens")
                         .max_w(relative_width(0.5))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_size(px(s.text_small))
-                        .text_color(hsla(color))
+                        .text_color(hsla(c.faint))
+                        .tooltip(widgets::tip(
+                            free_hover.into(),
+                            theme.clone(),
+                            self.fonts.mono.clone(),
+                        ))
                         .child(text),
                 )
             })
