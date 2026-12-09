@@ -627,7 +627,7 @@ impl RoomiaApp {
                             app.shown_tab() == Tab::Memory,
                             app.sidebar_open,
                             app.memory.preview,
-                            app.memory.latest_snapshot().is_some(),
+                            app.memory.has_full_read(),
                         )
                         .then(|| app.shell.selected().map(Path::to_owned))
                         .flatten(),
@@ -666,6 +666,33 @@ impl RoomiaApp {
         }) else {
             return;
         };
+        // First read of this room: paint the map from the disk index (plan H12) before any
+        // `.md` is read. Opening it is one file read off the UI thread; a missing or bad index
+        // only means this step is skipped and the full read below is the first picture.
+        if previous.is_none() {
+            let index_path = path.clone();
+            let early = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::state::memory_read::read_from_index(&index_path, include_logs)
+                })
+                .await;
+            match early {
+                Ok(Some(snapshot)) => {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.memory_read_revision == revision
+                            && app.shell.selected() == Some(path.as_path())
+                            && app.memory.latest_snapshot().is_none()
+                            && app.memory.set_snapshot(&path, Ok(snapshot))
+                        {
+                            app.drive_graph_prep(cx);
+                        }
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("vault index: {error}; rebuilding it after the read"),
+            }
+        }
         let read_path = path.clone();
         // The read, the comparison with the last one and the freeing of the loser all happen
         // here, off the UI thread; an unchanged vault costs the UI nothing.
@@ -673,21 +700,45 @@ impl RoomiaApp {
             .background_executor()
             .spawn(async move {
                 let result = crate::state::memory_read::read(&read_path, include_logs);
-                (!previous
+                let changed = !previous
                     .as_deref()
-                    .is_some_and(|old| crate::state::memory::Snapshot::same_read(old, &result)))
-                .then_some(result)
+                    .is_some_and(|old| crate::state::memory::Snapshot::same_read(old, &result));
+                // What the index sync needs of a changed read: the staleness per note.
+                let states = match (&result, changed) {
+                    (Ok(snapshot), true) => Some(crate::state::memory_read::states_of(snapshot)),
+                    _ => None,
+                };
+                changed.then_some((result, states))
             })
             .await;
+        let mut sync = None;
         let _ = this.update(cx, |app, cx| {
-            if let Some(result) = changed
+            if let Some((result, states)) = changed
                 && app.memory_read_revision == revision
                 && app.shell.selected() == Some(path.as_path())
                 && app.memory.set_snapshot(&path, result)
             {
+                sync = states;
                 app.drive_graph_prep(cx);
             }
         });
+        // The read changed something: bring the disk index up to date for the next open, off
+        // the UI thread, reading again only the changed notes. Awaited, so the poll never
+        // starts a second sync; another app instance is kept out by the index's writer lock.
+        if let Some(states) = sync {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { crate::state::memory_read::sync_index(&path, &states) })
+                .await;
+            match outcome {
+                Ok(crate::state::memory_read::IndexSync::Rebuilt {
+                    write_error: Some(error),
+                    ..
+                })
+                | Err(error) => eprintln!("vault index: {error}"),
+                Ok(_) => {}
+            }
+        }
     }
 
     /// Starts, or schedules, the next graph rebuild: the work runs on a background thread, at
@@ -1101,7 +1152,7 @@ impl RoomiaApp {
             work.read_memory,
             self.sidebar_open,
             self.memory.preview,
-            self.memory.latest_snapshot().is_some(),
+            self.memory.has_full_read(),
         ) {
             self.read_memory(cx);
         }

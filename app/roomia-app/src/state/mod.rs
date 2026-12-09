@@ -44,6 +44,7 @@ pub mod settings;
 pub mod settings_view;
 pub mod sysload;
 pub mod vault_index;
+pub mod vault_index_sync;
 
 use std::path::{Path, PathBuf};
 
