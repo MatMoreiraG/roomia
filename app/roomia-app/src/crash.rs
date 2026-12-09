@@ -174,12 +174,12 @@ fn stamp(now: DateTime<Local>) -> String {
     now.format("%Y%m%d-%H%M%S-%3f").to_string()
 }
 
-pub fn parse_statm_rss_kib(text: &str, page_bytes: u64) -> Option<u64> {
+pub(crate) fn parse_statm_rss_kib(text: &str, page_bytes: u64) -> Option<u64> {
     let pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
     Some(pages * page_bytes / 1024)
 }
 
-pub fn parse_mem_available_kib(text: &str) -> Option<u64> {
+pub(crate) fn parse_mem_available_kib(text: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
 }

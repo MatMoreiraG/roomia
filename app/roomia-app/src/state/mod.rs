@@ -36,6 +36,7 @@ pub mod room;
 pub mod rooms;
 pub mod settings;
 pub mod settings_view;
+pub mod sysload;
 
 use std::path::{Path, PathBuf};
 
