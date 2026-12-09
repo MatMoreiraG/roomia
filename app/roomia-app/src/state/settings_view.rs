@@ -2,9 +2,9 @@
 //! progress and what the last save did.
 //!
 //! One page is one file. General lists `roomia_core::settings::FIELDS` (settings.json); Appearance
-//! lists [`APPEARANCE`] (the theme file); Room lists `roomia_core::profile::fields` for the
-//! selected room's room.toml, compared with the room's profile ([`RoomPage`]). Misc has one
-//! sub-tab per file.
+//! lists [`APPEARANCE`] (the theme file); Performance lists [`PERFORMANCE`] (hardware.toml); Room
+//! lists `roomia_core::profile::fields` for the selected room's room.toml, compared with the
+//! room's profile ([`RoomPage`]). Misc has one sub-tab per file.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,7 +32,7 @@ use roomia_core::{
     trust,
 };
 
-use super::{line_input::LineInput, plan_label};
+use super::{hardware, line_input::LineInput, plan_label};
 use crate::{theme::Theme, watch::FileWatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,17 +40,25 @@ pub enum Page {
     General,
     Room,
     Appearance,
+    Performance,
     Misc,
 }
 
 impl Page {
-    pub const ALL: [Page; 4] = [Page::General, Page::Room, Page::Appearance, Page::Misc];
+    pub const ALL: [Page; 5] = [
+        Page::General,
+        Page::Room,
+        Page::Appearance,
+        Page::Performance,
+        Page::Misc,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Page::General => "General",
             Page::Room => "Room",
             Page::Appearance => "Appearance",
+            Page::Performance => "Performance",
             Page::Misc => "Misc",
         }
     }
@@ -235,6 +243,93 @@ pub const APPEARANCE: &[Row] = &[
         unit: "px",
     },
 ];
+
+/// The level choices a Performance page `level` row offers.
+pub const LEVELS: &[&str] = &["auto", "light", "medium", "high", "max"];
+
+/// The Performance page: `level` of hardware.toml, then the knobs pinned under `[custom]`.
+/// A row's key is the file's dotted path, so `custom.*` rows write into `[custom]`.
+pub const PERFORMANCE: &[Row] = &[
+    row(
+        "level",
+        "Level",
+        RowKind::Choice(LEVELS),
+        "auto bounds the pick between [auto] floor and ceiling; a level picks its preset. \
+         [custom] pins single knobs on top.",
+    ),
+    row(
+        "custom.graph.label_limit",
+        "Graph label limit",
+        RowKind::Whole,
+        "Labels drawn on the memory graph.",
+    ),
+    row(
+        "custom.graph.shadow_limit",
+        "Graph shadow limit",
+        RowKind::Whole,
+        "Edges that get a shadow on the memory graph.",
+    ),
+    row(
+        "custom.motion.animations",
+        "Animations",
+        RowKind::Toggle,
+        "Motion in the window.",
+    ),
+    row(
+        "custom.effects.shadows",
+        "Shadow style",
+        RowKind::Choice(&["flat", "soft", "full"]),
+        "",
+    ),
+    row(
+        "custom.live.poll_scale",
+        "Live poll scale",
+        RowKind::Decimal,
+        "Multiplier on the live poll intervals; lower polls more often.",
+    ),
+    row(
+        "custom.terminal.scrollback",
+        "Terminal scrollback",
+        RowKind::Whole,
+        "Lines kept per leader terminal.",
+    ),
+    row(
+        "custom.memory.body_cache",
+        "Memory body cache",
+        RowKind::Whole,
+        "Note bodies kept in memory.",
+    ),
+];
+
+/// A Performance row's value as the config in use shows it.
+pub fn performance_value(config: &hardware::HardwareConfig, key: &str) -> String {
+    if key == "level" {
+        return match config.level {
+            hardware::HardwareLevel::Auto => "auto",
+            hardware::HardwareLevel::Light => "light",
+            hardware::HardwareLevel::Medium => "medium",
+            hardware::HardwareLevel::High => "high",
+            hardware::HardwareLevel::Max => "max",
+        }
+        .to_owned();
+    }
+    let knobs = &config.knobs;
+    match key.strip_prefix("custom.").unwrap_or(key) {
+        "graph.label_limit" => knobs.graph_label_limit.to_string(),
+        "graph.shadow_limit" => knobs.graph_shadow_limit.to_string(),
+        "motion.animations" => knobs.animations.to_string(),
+        "effects.shadows" => match knobs.shadows {
+            hardware::ShadowStyle::Flat => "flat",
+            hardware::ShadowStyle::Soft => "soft",
+            hardware::ShadowStyle::Full => "full",
+        }
+        .to_owned(),
+        "live.poll_scale" => knobs.poll_scale.to_string(),
+        "terminal.scrollback" => knobs.terminal_scrollback.to_string(),
+        "memory.body_cache" => knobs.memory_body_cache.to_string(),
+        _ => String::new(),
+    }
+}
 
 /// A value for a row, before it becomes JSON or TOML.
 #[derive(Clone, Debug, PartialEq)]
@@ -437,6 +532,7 @@ pub fn find_row(page: Page, key: &str) -> Option<Row> {
     match page {
         Page::General => general_rows().into_iter().find(|row| row.key == key),
         Page::Appearance => APPEARANCE.iter().copied().find(|row| row.key == key),
+        Page::Performance => PERFORMANCE.iter().copied().find(|row| row.key == key),
         Page::Room => fields::room_field(key).map(room_row),
         Page::Misc => None,
     }
@@ -2061,5 +2157,119 @@ mod tests {
         view.busy = false;
         assert_eq!(view.submit().as_deref(), Some("7"));
         assert_eq!(view.editing, None);
+    }
+
+    #[test]
+    fn the_performance_page_lists_level_and_the_custom_knobs() {
+        let level = find_row(Page::Performance, "level").unwrap();
+        assert_eq!(level.kind, RowKind::Choice(LEVELS));
+        let keys: Vec<&str> = PERFORMANCE.iter().map(|row| row.key).collect();
+        for key in [
+            "custom.graph.label_limit",
+            "custom.graph.shadow_limit",
+            "custom.motion.animations",
+            "custom.effects.shadows",
+            "custom.live.poll_scale",
+            "custom.terminal.scrollback",
+            "custom.memory.body_cache",
+        ] {
+            assert!(keys.contains(&key), "{key} missing from {keys:?}");
+        }
+        assert_eq!(
+            find_row(Page::Performance, "custom.live.poll_scale")
+                .unwrap()
+                .kind,
+            RowKind::Decimal
+        );
+        assert_eq!(
+            find_row(Page::Performance, "custom.effects.shadows")
+                .unwrap()
+                .kind,
+            RowKind::Choice(&["flat", "soft", "full"])
+        );
+    }
+
+    #[test]
+    fn performance_values_come_from_the_config_in_use() {
+        let config = hardware::parse("level = \"light\"\n[custom]\ngraph.label_limit = 42\n");
+        assert_eq!(performance_value(&config, "level"), "light");
+        assert_eq!(
+            performance_value(&config, "custom.graph.label_limit"),
+            "42"
+        );
+        assert_eq!(performance_value(&config, "custom.graph.shadow_limit"), "0");
+        assert_eq!(
+            performance_value(&config, "custom.motion.animations"),
+            "false"
+        );
+        assert_eq!(performance_value(&config, "custom.effects.shadows"), "flat");
+        assert_eq!(performance_value(&config, "custom.live.poll_scale"), "2");
+        assert_eq!(
+            performance_value(&config, "custom.terminal.scrollback"),
+            "2000"
+        );
+        assert_eq!(performance_value(&config, "custom.memory.body_cache"), "100");
+        assert_eq!(
+            performance_value(&hardware::HardwareConfig::default(), "level"),
+            "auto"
+        );
+    }
+
+    /// The same TomlFile edits the view's save makes: `level` top-level, the rest under
+    /// `[custom]`.
+    #[test]
+    fn a_performance_edit_saves_into_hardware_toml_and_reset_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware.toml");
+        let check = |text: &str| {
+            toml::from_str::<toml::Table>(text)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        };
+        let mut file = settings::TomlFile::load(&path).unwrap();
+        file.set("custom.graph.label_limit", 42i64.into(), check)
+            .unwrap();
+        file.set("level", "medium".into(), check).unwrap();
+        let config = hardware::load(&path);
+        assert_eq!(config.level, hardware::HardwareLevel::Medium);
+        assert_eq!(config.knobs.graph_label_limit, 42);
+        assert!(config.pinned.contains("graph.label_limit"));
+        assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+        assert!(file.get("custom.graph.label_limit").is_some());
+
+        file.unset("custom.graph.label_limit", check).unwrap();
+        let config = hardware::load(&path);
+        assert_eq!(config.knobs.graph_label_limit, 150);
+        assert!(!config.pinned.contains("graph.label_limit"));
+        assert!(file.get("custom.graph.label_limit").is_none());
+    }
+
+    #[test]
+    fn a_bad_hardware_file_warns_and_the_page_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hardware.toml");
+        std::fs::write(&path, "level = \"high\"\nlevel = \"max\"\n").unwrap();
+        let config = hardware::load(&path);
+        assert!(!config.warnings.is_empty(), "{:?}", config.warnings);
+        // A syntax error falls back to the defaults; nothing fails.
+        let mut expected = hardware::HardwareConfig::default();
+        expected.warnings = config.warnings.clone();
+        assert_eq!(config, expected);
+        assert_eq!(performance_value(&config, "level"), "auto");
+        // A bad value warns on its key and keeps the default.
+        std::fs::write(&path, "[custom]\ngraph.label_limit = \"many\"\n").unwrap();
+        let config = hardware::load(&path);
+        assert!(
+            config
+                .warnings
+                .iter()
+                .any(|w| w.contains("graph.label_limit")),
+            "{:?}",
+            config.warnings
+        );
+        assert_eq!(
+            performance_value(&config, "custom.graph.label_limit"),
+            "300"
+        );
     }
 }

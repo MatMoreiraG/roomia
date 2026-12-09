@@ -32,13 +32,15 @@ use super::{
 use crate::{
     state::{
         dropdown::{Dropdown, SettingCard, TopCard},
+        hardware::{HardwareConfig, HardwareSource},
         line_input::{self, LineInput, Outcome},
         model_menu::{ModelEntry, ModelMenu, ModelPick},
         settings::{SettingsSource, ms},
         settings_view::{
-            self, APPEARANCE, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
-            PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS, SettingsView, Status,
-            Value, marker, room_folder, room_row, room_value,
+            self, APPEARANCE, PERFORMANCE, Change, MiscAction, MiscData, MiscRead, MiscRow,
+            MiscSource, MiscTab, PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS,
+            SettingsView, Status, Value, marker, performance_value, room_folder, room_row,
+            room_value,
         },
     },
     theme::{Loaded, Theme, ThemeSource},
@@ -51,6 +53,7 @@ const FILE_PAGE_INSET: f32 = 24.0;
 enum Saved {
     General(Result<SettingsFile, SaveError>),
     Appearance(Result<TomlFile, SaveError>),
+    Performance(Result<TomlFile, SaveError>),
 }
 
 #[derive(Clone)]
@@ -101,6 +104,8 @@ impl RoomiaApp {
             settings: self.settings.clone(),
             settings_file: self.settings_file.clone(),
             settings_problem: self.settings_problem.clone(),
+            hardware: self.hardware.clone(),
+            hardware_path: self.hardware_path.clone(),
             theme_source: ThemeSource::new(self.theme_path.clone()),
             settings_source: SettingsSource::new(self.settings_path.clone()),
         };
@@ -139,6 +144,11 @@ pub struct SettingsWindowStart {
     pub settings: Arc<Settings>,
     pub settings_file: Option<SettingsFile>,
     pub settings_problem: Option<String>,
+    /// The hardware file's config in use, for the Performance page's values and warnings.
+    pub hardware: HardwareConfig,
+    /// The hardware file the Performance page reads, watches and saves (`--hardware` or the
+    /// config folder's).
+    pub hardware_path: Option<PathBuf>,
     pub theme_source: ThemeSource,
     pub settings_source: SettingsSource,
 }
@@ -159,6 +169,12 @@ pub struct SettingsWindow {
     appearance_file: Option<TomlFile>,
     /// The theme file the window reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
+    /// The hardware file's config in use; its warnings show on the Performance page.
+    hardware: HardwareConfig,
+    /// The hardware file the window reads and watches, whether or not it exists.
+    hardware_path: Option<PathBuf>,
+    /// The hardware file as text, for the Performance page's saves; `None` when it is not TOML.
+    hardware_file: Option<TomlFile>,
     /// The room selected in the main window when the gear was last clicked (its project folder
     /// or room folder, as the sidebar has it).
     room: Option<PathBuf>,
@@ -192,8 +208,13 @@ impl SettingsWindow {
         let appearance_file = theme_path
             .as_deref()
             .and_then(|path| TomlFile::load(path).ok());
+        let hardware_path = start.hardware_path.clone();
+        let hardware_file = hardware_path
+            .as_deref()
+            .and_then(|path| TomlFile::load(path).ok());
         let tasks = vec![
             Self::watch_files(start.theme_source, start.settings_source, cx),
+            Self::watch_hardware(hardware_path.clone(), cx),
             Self::watch_room(cx),
             Self::watch_misc(cx),
         ];
@@ -207,6 +228,9 @@ impl SettingsWindow {
             settings_path,
             appearance_file,
             theme_path,
+            hardware: start.hardware,
+            hardware_path,
+            hardware_file,
             room: start.room,
             room_page: None,
             misc_tab: MiscTab::default(),
@@ -264,6 +288,46 @@ impl SettingsWindow {
                 cx.background_executor().timer(every).await;
             }
         })
+    }
+
+    /// Checks hardware.toml every `poll.files_ms` and applies a change; parsing is lenient, so
+    /// a bad file reloads as defaults plus warnings instead of an error.
+    fn watch_hardware(path: Option<PathBuf>, cx: &mut Context<Self>) -> Task<()> {
+        let mut source = HardwareSource::new(path);
+        cx.spawn(async move |this, cx| {
+            loop {
+                let (back, read) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let read = source.poll();
+                        (source, read)
+                    })
+                    .await;
+                source = back;
+                let file = source.path().map(Path::to_owned);
+                let alive = this.update(cx, |app, cx| {
+                    if let Some(config) = read {
+                        app.hardware_file = file
+                            .as_deref()
+                            .and_then(|path| TomlFile::load(path).ok());
+                        app.apply_hardware(config);
+                        cx.notify();
+                    }
+                    ms(app.settings.poll.files_ms)
+                });
+                let Ok(every) = alive else {
+                    break;
+                };
+                cx.background_executor().timer(every).await;
+            }
+        })
+    }
+
+    /// A new read of hardware.toml; its warnings show on the Performance page.
+    fn apply_hardware(&mut self, config: HardwareConfig) {
+        if config != self.hardware {
+            self.hardware = config;
+        }
     }
 
     /// While the Room page is shown, checks the room's files every `poll.files_ms` and reads the
@@ -680,6 +744,7 @@ impl SettingsWindow {
         let body = match self.view.page {
             Page::General => self.file_page(Page::General, cx),
             Page::Appearance => self.file_page(Page::Appearance, cx),
+            Page::Performance => self.performance_page(cx),
             Page::Room => self.room_page_view(cx),
             Page::Misc => self.misc_page(cx),
         };
@@ -1052,10 +1117,55 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// The Performance page: `level` of hardware.toml, then the `[custom]` knob pins under an
+    /// Advanced header.
+    fn performance_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = self.theme.clone();
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let mut list = div()
+            .id("settings-rows-Performance")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(FILE_PAGE_INSET))
+            .pb(px(s.pad));
+        let mut index = 0;
+        let mut advanced = false;
+        for row in PERFORMANCE {
+            if row.key.starts_with("custom.") && !advanced {
+                advanced = true;
+                list = list.child(self.settings_section_header("Advanced"));
+            }
+            list = list.child(self.setting_row(Page::Performance, index, *row, cx));
+            index += 1;
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(hsla(theme.backdrop(c.base)))
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(FILE_PAGE_INSET))
+                    .pt(px(s.pad_small))
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla(c.text))
+                    .child(Page::Performance.label()),
+            )
+            .child(self.file_header(Page::Performance, cx))
+            .child(list)
+            .into_any_element()
+    }
+
     fn page_path(&self, page: Page) -> Option<PathBuf> {
         match page {
             Page::General => self.settings_path.clone(),
             Page::Appearance => self.theme_path.clone(),
+            Page::Performance => self.hardware_path.clone(),
             Page::Room => match &self.room_page {
                 Some(Ok(room)) => Some(room.room.join("room.toml")),
                 _ => None,
@@ -1127,7 +1237,7 @@ impl SettingsWindow {
             missing.then(|| "No file yet: the first save creates it.".to_owned())
         });
         let open_path = path.clone();
-        let titled = matches!(page, Page::General | Page::Appearance);
+        let titled = matches!(page, Page::General | Page::Appearance | Page::Performance);
         let header_pad_y = s.pad_small + s.tiny;
         div()
             .flex_none()
@@ -1227,6 +1337,9 @@ impl SettingsWindow {
                 }
                 _ => None,
             },
+            Page::Performance => (!self.hardware.warnings.is_empty()).then(|| {
+                format!("hardware.toml: {}", self.hardware.warnings.join("; "))
+            }),
             Page::Room => match &self.room_page {
                 Some(Err(problem)) => Some(problem.clone()),
                 _ => None,
@@ -1243,6 +1356,12 @@ impl SettingsWindow {
                 self.settings_file
                     .as_ref()
                     .is_some_and(|file| file.explicit(key).is_some()),
+            ),
+            Page::Performance => (
+                performance_value(&self.hardware, key),
+                self.hardware_file
+                    .as_ref()
+                    .is_some_and(|file| file.get(key).is_some()),
             ),
             _ => (
                 settings_view::appearance_value(&self.theme, key),
@@ -2194,6 +2313,38 @@ impl SettingsWindow {
                     }))
                 })
             }
+            Page::Performance => {
+                let Some(path) = self.hardware_path.clone() else {
+                    self.view.status = Some(Status::Problem(
+                        "No config folder to save hardware.toml in.".into(),
+                    ));
+                    cx.notify();
+                    return;
+                };
+                let file = self.hardware_file.clone().filter(|_| !keep_mine);
+                let change = change.clone();
+                cx.background_executor().spawn(async move {
+                    let file = match file {
+                        Some(file) => Ok(file),
+                        None => TomlFile::load(&path)
+                            .map_err(|error| SaveError::Invalid(format!("{error:#}"))),
+                    };
+                    // hardware.toml parses leniently; the check only refuses text that is not
+                    // TOML at all.
+                    let check = |text: &str| {
+                        toml::from_str::<toml::Table>(text)
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
+                    };
+                    Saved::Performance(file.and_then(|mut file| {
+                        match change {
+                            Change::Set(value) => file.set(key, value.to_toml(), check),
+                            Change::Reset => file.unset(key, check),
+                        }
+                        .map(|()| file)
+                    }))
+                })
+            }
             Page::Room => {
                 let action = match change {
                     Change::Set(value) => RoomAction::Set(key, value.to_toml_value()),
@@ -2222,7 +2373,15 @@ impl SettingsWindow {
                         app.appearance_file = Some(file);
                         Ok(())
                     }
-                    Saved::General(Err(error)) | Saved::Appearance(Err(error)) => Err(error),
+                    Saved::Performance(Ok(file)) => {
+                        // Same as the theme: apply now; the watcher would pick it up too.
+                        app.apply_hardware(crate::state::hardware::parse(file.text()));
+                        app.hardware_file = Some(file);
+                        Ok(())
+                    }
+                    Saved::General(Err(error))
+                    | Saved::Appearance(Err(error))
+                    | Saved::Performance(Err(error)) => Err(error),
                 };
                 app.view.busy = false;
                 if app.view.page == page {
@@ -2274,10 +2433,15 @@ impl SettingsWindow {
                         Page::General => Reread::General(
                             SettingsFile::load(&path).map_err(|error| format!("{error:#}")),
                         ),
-                        _ => {
+                        Page::Appearance => {
                             let loaded = Loaded::read(&path);
                             Reread::Appearance(TomlFile::load(&path).ok(), loaded)
                         }
+                        Page::Performance => Reread::Performance(
+                            TomlFile::load(&path).ok(),
+                            crate::state::hardware::load(&path),
+                        ),
+                        Page::Room | Page::Misc => unreachable!("handled above"),
                     }
                 })
                 .await;
@@ -2287,6 +2451,10 @@ impl SettingsWindow {
                     Reread::Appearance(file, loaded) => {
                         app.appearance_file = file;
                         app.apply_theme(loaded, cx);
+                    }
+                    Reread::Performance(file, config) => {
+                        app.hardware_file = file;
+                        app.apply_hardware(config);
                     }
                 }
                 if app.view.page == page {
@@ -2330,6 +2498,7 @@ impl Render for SettingsWindow {
 enum Reread {
     General(Result<SettingsFile, String>),
     Appearance(Option<TomlFile>, Loaded),
+    Performance(Option<TomlFile>, HardwareConfig),
 }
 
 /// The Room page's "Save as profile" input, drawn like a text setting.
