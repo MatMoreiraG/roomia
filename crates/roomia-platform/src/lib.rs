@@ -1,0 +1,747 @@
+//! The platform layer: one neutral API over what differs between Unix, Linux and Windows.
+//!
+//! Every function here has the same signature on every platform. Where a platform cannot do
+//! something, the function reports it (`io::ErrorKind::Unsupported`, `None` or `false`, as its
+//! docs say) instead of failing to compile. Linux-only helpers (`/proc`, OFD locks, pidfd) live
+//! in the private `linux` module and are exposed only under `cfg(target_os = "linux")`.
+//!
+//! Modules: [`dirs`], [`process`], [`fs`], [`lock`], [`shell`], [`desktop`].
+//!
+//! The Windows side is a set of stubs that use only `std`; the real implementation comes later.
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(unix)]
+use unix as imp;
+#[cfg(windows)]
+use windows as imp;
+
+#[cfg(not(any(unix, windows)))]
+compile_error!("roomia-platform supports Unix and Windows only");
+
+/// Where roomia keeps its files: XDG on Unix, Known Folders-style variables on Windows.
+pub mod dirs {
+    use std::{
+        ffi::OsString,
+        path::{Path, PathBuf},
+    };
+
+    /// Reads one environment variable; the real environment or a fixture.
+    pub type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+    /// The folders found for one environment.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Dirs {
+        /// The home folder (`HOME`, `USERPROFILE` on Windows).
+        pub home: Option<PathBuf>,
+        /// The roomia config folder.
+        pub config_root: Option<PathBuf>,
+        /// The roomia state folder.
+        pub state_root: Option<PathBuf>,
+        /// The roomia cache folder.
+        pub cache_root: Option<PathBuf>,
+    }
+
+    /// Resolve the folders from `env` with the rules of the current platform.
+    pub fn resolve(env: Env<'_>) -> Dirs {
+        if cfg!(windows) {
+            resolve_windows(env)
+        } else {
+            resolve_unix(env)
+        }
+    }
+
+    /// The Unix rules (always compiled, so tests can check them anywhere).
+    ///
+    /// Config: a non-empty `XDG_CONFIG_HOME`, else `$HOME/.config`. State and cache: an
+    /// absolute `XDG_STATE_HOME`/`XDG_CACHE_HOME`, else `$HOME/.local/state` and `$HOME/.cache`.
+    /// Each ends in `roomia`.
+    pub fn resolve_unix(env: Env<'_>) -> Dirs {
+        let home = env("HOME").map(PathBuf::from);
+        let under_home = |sub: &str| home.as_ref().map(|home| home.join(sub));
+        let config = env("XDG_CONFIG_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| under_home(".config"));
+        let absolute = |name: &str| {
+            env(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        let state = absolute("XDG_STATE_HOME").or_else(|| under_home(".local/state"));
+        let cache = absolute("XDG_CACHE_HOME").or_else(|| under_home(".cache"));
+        Dirs {
+            config_root: config.map(|path| path.join("roomia")),
+            state_root: state.map(|path| path.join("roomia")),
+            cache_root: cache.map(|path| path.join("roomia")),
+            home,
+        }
+    }
+
+    /// The Windows rules (always compiled): config in `%APPDATA%\roomia`, state in
+    /// `%LOCALAPPDATA%\roomia\state`, cache in `%LOCALAPPDATA%\roomia\cache`.
+    pub fn resolve_windows(env: Env<'_>) -> Dirs {
+        let var = |name: &str| env(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let home = var("USERPROFILE").or_else(|| var("HOME"));
+        let local = var("LOCALAPPDATA");
+        Dirs {
+            config_root: var("APPDATA").map(|dir| dir.join("roomia")),
+            state_root: local.as_ref().map(|dir| dir.join("roomia").join("state")),
+            cache_root: local.map(|dir| dir.join("roomia").join("cache")),
+            home,
+        }
+    }
+
+    fn current() -> Dirs {
+        resolve(&|name| std::env::var_os(name))
+    }
+
+    /// The user's home folder.
+    pub fn home() -> Option<PathBuf> {
+        current().home
+    }
+
+    /// `$XDG_CONFIG_HOME/roomia` (Unix) or `%APPDATA%\roomia`.
+    pub fn config_root() -> Option<PathBuf> {
+        current().config_root
+    }
+
+    /// `$XDG_STATE_HOME/roomia` (Unix) or `%LOCALAPPDATA%\roomia\state`.
+    pub fn state_root() -> Option<PathBuf> {
+        current().state_root
+    }
+
+    /// `$XDG_CACHE_HOME/roomia` (Unix) or `%LOCALAPPDATA%\roomia\cache`.
+    pub fn cache_root() -> Option<PathBuf> {
+        current().cache_root
+    }
+
+    /// The temporary folder.
+    pub fn temp_dir() -> PathBuf {
+        std::env::temp_dir()
+    }
+
+    /// The null device: `/dev/null` or `NUL`.
+    pub fn null_device() -> &'static Path {
+        Path::new(if cfg!(windows) { "NUL" } else { "/dev/null" })
+    }
+}
+
+/// Process identity, liveness, groups, stopping and detaching.
+pub mod process {
+    use std::{
+        ffi::OsString,
+        io,
+        process::{Child, Command, ExitStatus},
+    };
+
+    use serde::{Deserialize, Serialize};
+
+    use crate::imp;
+
+    #[cfg(target_os = "linux")]
+    pub use crate::linux::{ancestors, environ_has, exe_name, exited, signal_checked, tree_cpu_ms};
+
+    /// A process id with its start time, so a reused pid is told apart.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Identity {
+        pub pid: u32,
+        /// Start time (`/proc` start ticks on Linux); `None` when the platform cannot say.
+        pub birth: Option<u64>,
+    }
+
+    impl Identity {
+        /// The identity of `pid` right now.
+        pub fn of(pid: u32) -> Self {
+            Self {
+                pid,
+                birth: birth(pid),
+            }
+        }
+    }
+
+    /// One entry of [`list`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ProcInfo {
+        pub pid: u32,
+        pub parent: u32,
+        /// The process group, where the platform has one.
+        pub group: Option<u32>,
+        /// Exited but not yet reaped.
+        pub exited: bool,
+    }
+
+    /// How hard to stop: hang up, ask to terminate, or kill.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Stop {
+        Hangup,
+        Terminate,
+        Kill,
+    }
+
+    /// The answer of the check made by [`signal_checked`] before a signal is sent.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Check {
+        Verified,
+        Gone,
+        Unverified(String),
+    }
+
+    /// The start time of `pid`; `None` for a missing or exited process, or where the platform
+    /// cannot say.
+    pub fn birth(pid: u32) -> Option<u64> {
+        imp::birth(pid)
+    }
+
+    /// Whether the process is still the one `id` names: alive, and with the same start time
+    /// when `id` has one.
+    pub fn is_running(id: Identity) -> bool {
+        imp::is_running(id.pid, id.birth)
+    }
+
+    /// The arguments of `pid`; `None` when they cannot be read.
+    pub fn command_line(pid: u32) -> Option<Vec<OsString>> {
+        imp::command_line(pid)
+    }
+
+    /// Every process the platform lists (empty where it cannot list them).
+    pub fn list() -> Vec<ProcInfo> {
+        imp::list()
+    }
+
+    /// A child that leads its own process group, so the whole tree can be stopped.
+    pub struct GroupChild {
+        child: Child,
+    }
+
+    impl GroupChild {
+        pub fn child(&mut self) -> &mut Child {
+            &mut self.child
+        }
+
+        /// Send `stop` to the child's whole group.
+        pub fn stop(&self, stop: Stop) -> io::Result<()> {
+            imp::kill_group(self.child.id(), stop)
+        }
+    }
+
+    /// Spawn `cmd` as the leader of a new process group.
+    pub fn spawn_group(cmd: &mut Command) -> io::Result<GroupChild> {
+        imp::prepare_group(cmd);
+        Ok(GroupChild {
+            child: cmd.spawn()?,
+        })
+    }
+
+    /// Send `stop` to the group led by `id`, after checking the pid is a group (not 0 or 1)
+    /// and, when `id` has a start time, that it still matches.
+    pub fn stop_group(id: Identity, stop: Stop) -> io::Result<()> {
+        if id.pid <= 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid process group",
+            ));
+        }
+        if id.birth.is_some() && birth(id.pid) != id.birth {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "process identity changed",
+            ));
+        }
+        imp::kill_group(id.pid, stop)
+    }
+
+    /// Start `cmd` detached from this session (a new session on Unix).
+    pub fn detach(cmd: &mut Command) {
+        imp::detach(cmd);
+    }
+
+    /// Replace this process with `cmd`. Returns only on failure.
+    pub fn exec_replace(cmd: Command) -> io::Error {
+        imp::exec_replace(cmd)
+    }
+
+    /// Run `handler` when this process is asked to stop (SIGINT and SIGTERM on Unix). The
+    /// handler runs in a signal handler: it may only do async-signal-safe work, such as
+    /// storing an atomic flag.
+    pub fn on_shutdown(handler: fn()) -> io::Result<()> {
+        imp::on_shutdown(handler)
+    }
+
+    /// Install the handlers that forward SIGHUP and SIGTERM to the child set by
+    /// [`forward_stop_to`] and ignore SIGINT and SIGQUIT, so a CLI run in the foreground
+    /// gets them from its own terminal. Call it before spawning the child.
+    pub fn install_forwarding() -> io::Result<()> {
+        imp::install_forwarding()
+    }
+
+    /// Forward the stop signals caught by [`install_forwarding`] to `child`.
+    pub fn forward_stop_to(child: u32) -> io::Result<()> {
+        imp::forward_stop_to(child)
+    }
+
+    /// Suspend the process group `pid`.
+    pub fn freeze(pid: u32) -> io::Result<()> {
+        imp::freeze(pid)
+    }
+
+    /// Resume the process group `pid`.
+    pub fn thaw(pid: u32) -> io::Result<()> {
+        imp::thaw(pid)
+    }
+
+    /// The signal that ended the process, if one did.
+    pub fn exit_signal(status: &ExitStatus) -> Option<i32> {
+        imp::exit_signal(status)
+    }
+
+    /// The exit code, or 128 + the signal that ended the process (shell convention).
+    pub fn exit_code(status: &ExitStatus) -> i32 {
+        status
+            .code()
+            .or_else(|| exit_signal(status).map(|signal| 128 + signal))
+            .unwrap_or(1)
+    }
+}
+
+/// Permissions, attributes, safe opens, directory locks and atomic replace.
+pub mod fs {
+    use std::{
+        borrow::Cow,
+        fs::{File, Metadata, OpenOptions},
+        io,
+        path::{Path, PathBuf},
+    };
+
+    use crate::imp;
+
+    /// Create `path` and its parents, private to the user (mode 0o700 on Unix).
+    pub fn create_private_dir(path: &Path) -> io::Result<()> {
+        imp::create_private_dir(path)
+    }
+
+    /// Write `bytes` to `path`, private to the user (mode 0o600 on Unix, even over an older
+    /// looser file), refusing a symlink at `path`.
+    pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        imp::write_private(path, bytes)
+    }
+
+    /// Whether group and others have no access (`mode & 0o077 == 0`).
+    pub fn is_private(meta: &Metadata) -> bool {
+        imp::is_private(meta)
+    }
+
+    /// Whether `path` (with its `meta`) is a regular file the user can run.
+    pub fn is_executable(path: &Path, meta: &Metadata) -> bool {
+        imp::is_executable(path, meta)
+    }
+
+    /// The file name of the program `stem`: `stem`, or `stem.exe` on Windows.
+    pub fn executable_name(stem: &str) -> Cow<'_, str> {
+        imp::executable_name(stem)
+    }
+
+    /// Make `path` executable for whoever can read it.
+    pub fn set_executable(path: &Path) -> io::Result<()> {
+        imp::set_executable(path)
+    }
+
+    /// Open `path` with `options`, refusing a symlink at `path` and never blocking on a pipe.
+    pub fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+        imp::open_nofollow(path, options)
+    }
+
+    /// Identifies a file across hard links.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct FileKey(u64, u64);
+
+    /// The device and inode of a file; `None` where the platform has none.
+    pub fn file_key(meta: &Metadata) -> Option<FileKey> {
+        imp::file_key(meta).map(|(dev, ino)| FileKey(dev, ino))
+    }
+
+    /// The number of hard links to a file.
+    pub fn link_count(meta: &Metadata) -> u64 {
+        imp::link_count(meta)
+    }
+
+    /// Bytes allocated on disk (`blocks * 512` on Unix, else the length).
+    pub fn allocated_bytes(meta: &Metadata) -> u64 {
+        imp::allocated_bytes(meta)
+    }
+
+    /// An exclusive lock on a directory, released when dropped.
+    pub struct DirLock(pub(crate) File);
+
+    impl Drop for DirLock {
+        fn drop(&mut self) {
+            // A concurrently forked child may still hold a copy of the descriptor.
+            let _ = self.0.unlock();
+        }
+    }
+
+    /// Wait for and take an exclusive lock for `dir`, which must exist. Unix locks the
+    /// directory itself; Windows (which cannot open a directory like a file) locks a file in it.
+    pub fn lock_dir(dir: &Path) -> io::Result<DirLock> {
+        let file = imp::open_lock_target(dir)?;
+        file.lock()?;
+        Ok(DirLock(file))
+    }
+
+    /// Replace `dest` with `tmp`: a rename, retried where the platform reports a sharing
+    /// violation.
+    pub fn replace(tmp: &Path, dest: &Path) -> io::Result<()> {
+        imp::replace(tmp, dest)
+    }
+
+    /// The canonical path, without the `\\?\` prefix on Windows.
+    pub fn canonicalize(path: &Path) -> io::Result<PathBuf> {
+        imp::canonicalize(path)
+    }
+
+    /// A path from raw bytes (git `-z` output): the bytes as they are on Unix, UTF-8 (lossy)
+    /// on Windows.
+    pub fn path_from_bytes(bytes: &[u8]) -> Cow<'_, Path> {
+        imp::path_from_bytes(bytes)
+    }
+
+    /// `path` without a Windows verbatim prefix (`\\?\C:\x` becomes `C:\x`; UNC and other
+    /// verbatim forms are left alone). Pure text work, so it is compiled everywhere.
+    pub fn strip_verbatim(path: &Path) -> PathBuf {
+        let Some(text) = path.to_str() else {
+            return path.to_owned();
+        };
+        let Some(rest) = text.strip_prefix(r"\\?\") else {
+            return path.to_owned();
+        };
+        let mut chars = rest.chars();
+        match (chars.next(), chars.next(), chars.next()) {
+            (Some(drive), Some(':'), None | Some('\\')) if drive.is_ascii_alphabetic() => {
+                PathBuf::from(rest)
+            }
+            _ => path.to_owned(),
+        }
+    }
+}
+
+/// Liveness locks held by runners and workers.
+pub mod lock {
+    use std::{
+        fs::{File, OpenOptions, TryLockError},
+        io,
+        path::Path,
+    };
+
+    /// A lock that marks its holder alive until dropped (or the process exits).
+    pub struct HeldLock(File);
+
+    impl Drop for HeldLock {
+        fn drop(&mut self) {
+            // A concurrent fork can retain the file description; clear the lock explicitly.
+            #[cfg(target_os = "linux")]
+            crate::linux::ofd_unlock(&self.0);
+            let _ = self.0.unlock();
+        }
+    }
+
+    fn would_block() -> io::Error {
+        io::Error::new(io::ErrorKind::WouldBlock, "the lock is already held")
+    }
+
+    fn try_lock(file: &File) -> io::Result<()> {
+        match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => Err(would_block()),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    /// Create `path` if needed and take the liveness lock on it: an OFD lock on Linux, a std
+    /// file lock elsewhere. `ErrorKind::WouldBlock` when another holder has it.
+    pub fn hold(path: &Path) -> io::Result<HeldLock> {
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        #[cfg(target_os = "linux")]
+        if !crate::linux::ofd_try_lock(&file)? {
+            return Err(would_block());
+        }
+        #[cfg(not(target_os = "linux"))]
+        try_lock(&file)?;
+        Ok(HeldLock(file))
+    }
+
+    /// Take the lock on an open file: a std file lock, plus on Linux an OFD lock that other
+    /// processes can probe with [`is_held`]. Keeping both lets workers from older binaries,
+    /// which hold only the std lock, exclude this one. `WouldBlock` when held.
+    pub fn hold_file(file: File) -> io::Result<HeldLock> {
+        try_lock(&file)?;
+        let lock = HeldLock(file);
+        #[cfg(target_os = "linux")]
+        if !crate::linux::ofd_try_lock(&lock.0)? {
+            return Err(would_block());
+        }
+        Ok(lock)
+    }
+
+    /// Whether some other holder has the lock on `path`, without taking it. A missing or
+    /// unreadable file is not held.
+    pub fn is_held(path: &Path) -> bool {
+        let Ok(file) = File::open(path) else {
+            return false;
+        };
+        held(&file)
+    }
+
+    fn held(file: &File) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            if crate::linux::ofd_lock_held(file).unwrap_or(false) {
+                return true;
+            }
+            // Older holders took only a BSD flock: check the kernel's lock table.
+            if crate::linux::flock_listed(file).unwrap_or(false) {
+                return true;
+            }
+            // Empty files were used by older runners holding a BSD flock.
+            if !file.metadata().is_ok_and(|meta| meta.len() == 0) {
+                return false;
+            }
+        }
+        match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => true,
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
+}
+
+/// The shell used to run scripts and for the user's interactive terminal.
+pub mod shell {
+    use std::{ffi::OsString, io, process::Command};
+
+    use crate::imp;
+
+    /// The user's interactive shell: `$SHELL` or `/bin/sh`; PowerShell or `%COMSPEC%` on
+    /// Windows.
+    pub fn interactive() -> OsString {
+        imp::interactive_shell()
+    }
+
+    /// A command that runs `script` with a POSIX shell (`/bin/sh -c`; on Windows, the `sh.exe`
+    /// of Git for Windows, or `NotFound`).
+    pub fn script(script: &str) -> io::Result<Command> {
+        let mut command = imp::posix_shell()?;
+        command.arg("-c").arg(script);
+        Ok(command)
+    }
+}
+
+/// Thin, optional desktop integrations.
+pub mod desktop {
+    use std::{
+        ffi::OsStr,
+        io::{self, Write},
+        process::{Command, Stdio},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use crate::imp;
+
+    /// Copy `text` to the clipboard with the first helper that works; `false` when none does.
+    pub fn copy_text(text: &str) -> bool {
+        imp::copy_text(text)
+    }
+
+    /// Open a file, folder or URL with the desktop's default handler.
+    pub fn open(target: &OsStr) -> io::Result<()> {
+        imp::open(target)
+    }
+
+    /// Run `program`, write `input` to its stdin and report whether it exited successfully
+    /// within 250 ms.
+    pub(crate) fn pipe_to(program: &str, args: &[&str], input: &[u8]) -> bool {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let written = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(input).is_ok());
+        let started = Instant::now();
+        while written && started.elapsed() < Duration::from_millis(250) {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        false
+    }
+}
+
+/// Find `name` in the `paths` of a PATH-like list. Pure, so it is tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn find_in_paths(name: &str, paths: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    std::env::split_paths(paths)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{ffi::OsString, path::Path};
+
+    use super::*;
+
+    fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(*value))
+        }
+    }
+
+    #[test]
+    fn xdg_variables_win_over_home() {
+        let dirs = dirs::resolve_unix(&env(&[
+            ("HOME", "/home/u"),
+            ("XDG_CONFIG_HOME", "/c"),
+            ("XDG_STATE_HOME", "/s"),
+            ("XDG_CACHE_HOME", "/k"),
+        ]));
+        assert_eq!(dirs.home.as_deref(), Some(Path::new("/home/u")));
+        assert_eq!(dirs.config_root.as_deref(), Some(Path::new("/c/roomia")));
+        assert_eq!(dirs.state_root.as_deref(), Some(Path::new("/s/roomia")));
+        assert_eq!(dirs.cache_root.as_deref(), Some(Path::new("/k/roomia")));
+    }
+
+    #[test]
+    fn home_is_the_fallback() {
+        let dirs = dirs::resolve_unix(&env(&[("HOME", "/home/u")]));
+        assert_eq!(
+            dirs.config_root.as_deref(),
+            Some(Path::new("/home/u/.config/roomia"))
+        );
+        assert_eq!(
+            dirs.state_root.as_deref(),
+            Some(Path::new("/home/u/.local/state/roomia"))
+        );
+        assert_eq!(
+            dirs.cache_root.as_deref(),
+            Some(Path::new("/home/u/.cache/roomia"))
+        );
+    }
+
+    #[test]
+    fn empty_config_and_relative_state_and_cache_are_ignored() {
+        let dirs = dirs::resolve_unix(&env(&[
+            ("HOME", "/home/u"),
+            ("XDG_CONFIG_HOME", ""),
+            ("XDG_STATE_HOME", "relative"),
+            ("XDG_CACHE_HOME", "relative"),
+        ]));
+        assert_eq!(
+            dirs.config_root.as_deref(),
+            Some(Path::new("/home/u/.config/roomia"))
+        );
+        assert_eq!(
+            dirs.state_root.as_deref(),
+            Some(Path::new("/home/u/.local/state/roomia"))
+        );
+        assert_eq!(
+            dirs.cache_root.as_deref(),
+            Some(Path::new("/home/u/.cache/roomia"))
+        );
+    }
+
+    #[test]
+    fn nothing_resolves_without_home_or_xdg() {
+        let dirs = dirs::resolve_unix(&env(&[]));
+        assert_eq!(dirs.home, None);
+        assert_eq!(dirs.config_root, None);
+        assert_eq!(dirs.state_root, None);
+        assert_eq!(dirs.cache_root, None);
+    }
+
+    #[test]
+    fn windows_rules_use_appdata_and_localappdata() {
+        let dirs = dirs::resolve_windows(&env(&[
+            ("USERPROFILE", "C:/Users/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("LOCALAPPDATA", "C:/Users/u/AppData/Local"),
+        ]));
+        assert_eq!(dirs.home.as_deref(), Some(Path::new("C:/Users/u")));
+        assert_eq!(
+            dirs.config_root.as_deref(),
+            Some(Path::new("C:/Users/u/AppData/Roaming/roomia"))
+        );
+        assert_eq!(
+            dirs.state_root.as_deref(),
+            Some(Path::new("C:/Users/u/AppData/Local/roomia/state"))
+        );
+        assert_eq!(
+            dirs.cache_root.as_deref(),
+            Some(Path::new("C:/Users/u/AppData/Local/roomia/cache"))
+        );
+    }
+
+    #[test]
+    fn the_real_environment_matches_the_pure_rules() {
+        let expected = dirs::resolve(&|name| std::env::var_os(name));
+        assert_eq!(dirs::home(), expected.home);
+        assert_eq!(dirs::config_root(), expected.config_root);
+        assert_eq!(dirs::state_root(), expected.state_root);
+        assert_eq!(dirs::cache_root(), expected.cache_root);
+    }
+
+    #[test]
+    fn temp_dir_and_null_device() {
+        assert!(dirs::temp_dir().is_dir());
+        assert_eq!(dirs::null_device(), Path::new("/dev/null"));
+        assert!(std::fs::File::open(dirs::null_device()).is_ok());
+    }
+
+    #[test]
+    fn strips_only_plain_drive_verbatim_prefixes() {
+        assert_eq!(
+            fs::strip_verbatim(Path::new(r"\\?\C:\work\x")),
+            Path::new(r"C:\work\x")
+        );
+        assert_eq!(fs::strip_verbatim(Path::new(r"\\?\C:")), Path::new("C:"));
+        assert_eq!(
+            fs::strip_verbatim(Path::new(r"\\?\UNC\host\share")),
+            Path::new(r"\\?\UNC\host\share")
+        );
+        assert_eq!(fs::strip_verbatim(Path::new("/a/b")), Path::new("/a/b"));
+    }
+
+    #[test]
+    fn finds_a_file_in_a_path_list() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(second.path().join("tool"), "").unwrap();
+        let paths = std::env::join_paths([first.path(), second.path()]).unwrap();
+        assert_eq!(
+            find_in_paths("tool", &paths),
+            Some(second.path().join("tool"))
+        );
+        assert_eq!(find_in_paths("missing", &paths), None);
+    }
+}
