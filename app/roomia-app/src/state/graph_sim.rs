@@ -104,6 +104,9 @@ const DRAG_ALPHA: f32 = 0.3;
 /// Deepest quadtree level; deeper points share a cell.
 const MAX_DEPTH: u32 = 24;
 const NONE: u32 = u32::MAX;
+/// Ticks in a row, once cool, that the nodes must barely move before the sim falls asleep. A
+/// single quiet tick can be a turning point; a few in a row is a layout that has settled.
+pub const SETTLE_TICKS: u32 = 8;
 
 #[derive(Clone)]
 pub struct GraphSim {
@@ -125,6 +128,8 @@ pub struct GraphSim {
     pinned: Option<(usize, Vec2)>,
     asleep: bool,
     energy: f32,
+    /// Ticks in a row with the nodes under `sleep_energy` while cool (see [`SETTLE_TICKS`]).
+    quiet: u32,
     steps: u64,
     tree: QuadTree,
 }
@@ -161,6 +166,7 @@ impl GraphSim {
             pinned: None,
             asleep: false,
             energy: 0.0,
+            quiet: 0,
             steps: 0,
             tree: QuadTree::default(),
         };
@@ -308,7 +314,6 @@ impl GraphSim {
         self.alpha = 1.0;
     }
 
-    #[cfg(test)]
     pub fn positions(&self) -> &[Vec2] {
         &self.pos
     }
@@ -323,6 +328,7 @@ impl GraphSim {
 
     pub fn wake(&mut self) {
         self.asleep = false;
+        self.quiet = 0;
         self.alpha = self.alpha.max(self.params.alpha_min * 20.0);
     }
 
@@ -335,6 +341,7 @@ impl GraphSim {
         self.alpha_target = DRAG_ALPHA;
         self.alpha = self.alpha.max(DRAG_ALPHA);
         self.asleep = false;
+        self.quiet = 0;
     }
 
     /// Lets the held node go with the speed it was dragged at.
@@ -417,8 +424,12 @@ impl GraphSim {
         self.energy = if n == 0 { 0.0 } else { energy / n as f32 };
         self.alpha += (self.alpha_target - self.alpha) * params.alpha_decay;
         self.steps += 1;
-        let cooled = self.alpha < params.alpha_min
-            || (self.alpha < 0.05 && self.energy < params.sleep_energy);
+        if self.alpha < 0.05 && self.energy < params.sleep_energy {
+            self.quiet += 1;
+        } else {
+            self.quiet = 0;
+        }
+        let cooled = self.alpha < params.alpha_min || self.quiet >= SETTLE_TICKS;
         if self.pinned.is_none() && cooled {
             self.asleep = true;
             self.vel.fill([0.0, 0.0]);
@@ -634,7 +645,7 @@ pub struct Frame {
 }
 
 enum Command {
-    Graph(GraphInput, u64),
+    Graph(Arc<GraphInput>, u64),
     Pin(usize, Vec2),
     Release,
     Wake,
@@ -661,7 +672,8 @@ impl fmt::Debug for SimRunner {
 }
 
 impl SimRunner {
-    pub fn start(input: GraphInput, seed: u64, params: Params) -> Self {
+    pub fn start(input: impl Into<Arc<GraphInput>>, seed: u64, params: Params) -> Self {
+        let input: Arc<GraphInput> = input.into();
         let (commands, receiver) = mpsc::channel();
         let frame = Arc::new(Mutex::new(Frame {
             awake: true,
@@ -698,9 +710,9 @@ impl SimRunner {
     }
 
     /// Replaces the graph; known keys keep their place.
-    pub fn set_graph(&mut self, input: GraphInput) {
+    pub fn set_graph(&mut self, input: impl Into<Arc<GraphInput>>) {
         self.generation += 1;
-        self.send(Command::Graph(input, self.generation), true);
+        self.send(Command::Graph(input.into(), self.generation), true);
     }
 
     pub fn generation(&self) -> u64 {
@@ -747,6 +759,12 @@ impl SimRunner {
     pub fn awake(&self) -> bool {
         self.lock().awake
     }
+
+    /// Steps the runner thread has taken, as last published (tests).
+    #[cfg(test)]
+    pub fn published_steps(&self) -> u64 {
+        self.lock().steps
+    }
 }
 
 impl Drop for SimRunner {
@@ -765,6 +783,8 @@ struct Worker {
     sim: GraphSim,
     generation: u64,
     paused: bool,
+    /// The positions changed since they were last published.
+    stale: bool,
 }
 
 impl Worker {
@@ -773,11 +793,15 @@ impl Worker {
             Command::Graph(input, generation) => {
                 self.sim.set_graph(&input, true);
                 self.generation = generation;
+                self.stale = true;
             }
             Command::Pin(node, at) => self.sim.pin(node, at),
             Command::Release => self.sim.release(),
             Command::Wake => self.sim.wake(),
-            Command::Reset => self.sim.reset(),
+            Command::Reset => {
+                self.sim.reset();
+                self.stale = true;
+            }
             Command::Pause(paused) => self.paused = paused,
         }
     }
@@ -786,10 +810,16 @@ impl Worker {
         self.paused || self.sim.asleep()
     }
 
-    fn publish(&self, frame: &Mutex<Frame>) {
+    /// Publishes the state. The positions are copied (and the version bumped, which makes the
+    /// reader copy and re-index them) only when they changed: a command that moves nothing, such
+    /// as pausing a sleeping sim, costs the reader nothing.
+    fn publish(&mut self, frame: &Mutex<Frame>) {
         let mut shared = frame.lock().unwrap_or_else(|poison| poison.into_inner());
-        shared.positions.clone_from(&self.sim.pos);
-        shared.version += 1;
+        if self.stale || shared.positions.len() != self.sim.pos.len() {
+            shared.positions.clone_from(&self.sim.pos);
+            shared.version += 1;
+            self.stale = false;
+        }
         shared.awake = !self.idle();
         shared.steps = self.sim.steps();
         shared.generation = self.generation;
@@ -802,6 +832,7 @@ fn run(sim: GraphSim, commands: &Receiver<Command>, frame: &Mutex<Frame>) {
         sim,
         generation: 1,
         paused: false,
+        stale: true,
     };
     let mut next = Instant::now();
     loop {
@@ -826,6 +857,7 @@ fn run(sim: GraphSim, commands: &Receiver<Command>, frame: &Mutex<Frame>) {
             continue;
         }
         worker.sim.step();
+        worker.stale = true;
         worker.publish(frame);
         next += tick;
         let now = Instant::now();
@@ -1097,6 +1129,58 @@ mod tests {
         assert_eq!(sim.steps(), count);
         sim.wake();
         assert!(!sim.asleep());
+    }
+
+    #[test]
+    fn it_sleeps_after_a_few_quiet_ticks_and_only_an_event_wakes_it() {
+        // Cool from the first tick and always "still": the sim must still wait for
+        // SETTLE_TICKS quiet ticks in a row, not stop on the first one.
+        let params = Params {
+            alpha_decay: 0.5,
+            alpha_min: 0.0,
+            sleep_energy: f32::MAX,
+            ..Params::default()
+        };
+        let input = synthetic(50, 3, 2);
+        let mut sim = GraphSim::new(&input, 1, params);
+        let mut quiet_from = 0;
+        while !sim.asleep() {
+            sim.step();
+            if sim.alpha < 0.05 && quiet_from == 0 {
+                quiet_from = sim.steps();
+            }
+            assert!(sim.steps() < 100, "never slept");
+        }
+        // Alpha halves every tick: it is under 0.05 from tick 5, and the eighth quiet tick in
+        // a row is tick 12.
+        assert_eq!(quiet_from, 5);
+        assert_eq!(sim.steps(), u64::from(SETTLE_TICKS) + 4);
+
+        // Asleep: further ticks cost nothing and change nothing.
+        let (steps, before) = (sim.steps(), sim.positions().to_vec());
+        for _ in 0..100 {
+            sim.step();
+        }
+        assert_eq!(sim.steps(), steps);
+        assert_eq!(sim.positions(), before.as_slice());
+
+        // Each kind of interaction wakes it.
+        let mut pinned = sim.clone();
+        pinned.pin(0, [10.0, 10.0]);
+        assert!(!pinned.asleep());
+        let mut woken = sim.clone();
+        woken.wake();
+        assert!(!woken.asleep());
+        let mut grown = input.clone();
+        grown.keys.push("late".into());
+        grown.groups.push(0);
+        sim.set_graph(&grown, true);
+        assert!(!sim.asleep());
+        // And it settles again once the event is over.
+        for _ in 0..400 {
+            sim.step();
+        }
+        assert!(sim.asleep());
     }
 
     #[test]
