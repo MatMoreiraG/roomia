@@ -67,6 +67,10 @@ impl QuotaAttempt {
         }
     }
 
+    pub(crate) fn account(&self) -> &str {
+        &self.account
+    }
+
     /// What a reader shows of this attempt: the account, when it ran and the readings around it.
     pub(crate) fn view(&self, names: &crate::names::Names) -> crate::view::QuotaAttemptView {
         let change = |before: &Option<Sample>, after: &Option<Sample>| {

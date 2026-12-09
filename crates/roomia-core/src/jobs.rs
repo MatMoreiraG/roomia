@@ -1039,6 +1039,58 @@ impl Jobs {
         Ok(running)
     }
 
+    /// When each job of the room at `room` ran and the agent and accounts it named, to tell job
+    /// spend from spend without a job (`crate::spend`). The span covers the job and its quota
+    /// attempts (`finish` moves `started` by the merge wait); a job with no finish ends at its
+    /// hard timeout, as in `quota_history`.
+    pub fn spans_at(room: &Path) -> Result<Vec<crate::spend::JobSpan>> {
+        Ok(Self(room.join("jobs"))
+            .records()?
+            .into_iter()
+            .map(|job| {
+                let mut names = vec![job.agent.clone()];
+                names.extend(job.account.clone());
+                names.extend(
+                    job.quota_attempts
+                        .iter()
+                        .map(|attempt| attempt.account().to_owned()),
+                );
+                let started = job
+                    .quota_attempts
+                    .iter()
+                    .map(|attempt| attempt.started)
+                    .chain([job.started])
+                    .min()
+                    .unwrap_or(job.started);
+                let finished = if job.status.seated() || job.status == Status::Queued {
+                    None
+                } else {
+                    job.quota_attempts
+                        .iter()
+                        .filter_map(|attempt| attempt.finished)
+                        .chain(job.finished)
+                        .max()
+                        .or_else(|| {
+                            started.checked_add_signed(chrono::TimeDelta::seconds(
+                                job.hard_timeout_seconds
+                                    .unwrap_or(
+                                        crate::call_policy::DEFAULT_HARD_TIMEOUT.as_secs_f64(),
+                                    )
+                                    .ceil()
+                                    .clamp(0.0, i32::MAX as f64)
+                                    as i64,
+                            ))
+                        })
+                };
+                crate::spend::JobSpan {
+                    names,
+                    started,
+                    finished,
+                }
+            })
+            .collect())
+    }
+
     /// Every job of the room at `room`, as a leader session note lists them (no jobs lock: the
     /// vault lock may be held).
     pub(crate) fn leader_jobs(room: &Path) -> Result<Vec<crate::vault::LeaderJob>> {

@@ -1,0 +1,352 @@
+//! Spend without job: a rise in an account's quota readings while no Roomia job and no recorded
+//! leader of that account was running, in any registered room.
+//!
+//! Roomia only sees what it reads. The series is the account's reading history (`burn`), so a
+//! rise is found when two readings of the same window and period straddle the spend: Codex reads
+//! its newest rollout, so a direct `codex exec` shows at the next read; a Claude account outside
+//! the leader only gets new readings from jobs and its status line. The rise is percent points of
+//! the provider's window, never tokens. Entries are kept in
+//! `$XDG_CACHE_HOME/roomia/spend-without-job.jsonl` (one JSON line each, never twice).
+
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, Local, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::burn::{self, Sample};
+
+/// A smaller rise can be rounding: readings are whole percents and Codex windows drift.
+pub const MIN_POINTS: f32 = 2.0;
+/// Readings carry the provider's event time, which can trail a job's start or end a little.
+const SLACK: TimeDelta = TimeDelta::minutes(2);
+/// The briefing shows entries whose rise ended this recently.
+pub const SHOW_HOURS: i64 = 24;
+/// Entries shown on the briefing line; the rest are counted.
+const SHOW_MAX: usize = 3;
+const KEEP: usize = 500;
+
+/// When something that may spend an account ran: a job (by agent, account and the accounts its
+/// quota readings named) or a recorded leader.
+#[derive(Clone, Debug)]
+pub struct JobSpan {
+    pub names: Vec<String>,
+    pub started: DateTime<Utc>,
+    /// `None` while it runs.
+    pub finished: Option<DateTime<Utc>>,
+}
+
+impl JobSpan {
+    fn covers(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+        self.started - SLACK <= to && self.finished.is_none_or(|end| from <= end + SLACK)
+    }
+}
+
+/// One rise no job explains.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Unexplained {
+    /// The account id (`claude2`, `codex`).
+    pub account: String,
+    pub window: String,
+    /// The provider times of the two readings.
+    pub from: DateTime<Utc>,
+    pub to: DateTime<Utc>,
+    pub before: f32,
+    pub after: f32,
+}
+
+impl Unexplained {
+    fn points(&self) -> f32 {
+        self.after - self.before
+    }
+}
+
+/// Rises of `samples` (one account's history) of at least [`MIN_POINTS`] between two
+/// consecutive readings of one window in one period, with no span of `spans` that names
+/// `account` or one of `agents` overlapping them.
+pub fn find(
+    account: &str,
+    agents: &[String],
+    samples: &[Sample],
+    spans: &[JobSpan],
+) -> Vec<Unexplained> {
+    let ours: Vec<_> = spans
+        .iter()
+        .filter(|span| {
+            span.names
+                .iter()
+                .any(|name| name == account || agents.contains(name))
+        })
+        .collect();
+    let mut samples: Vec<_> = samples.iter().collect();
+    samples.sort_by(|a, b| a.window.cmp(&b.window).then(a.at.cmp(&b.at)));
+    samples
+        .windows(2)
+        .filter_map(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            (a.window == b.window
+                && burn::same_period(a.resets_at, b.resets_at)
+                && b.used - a.used >= MIN_POINTS
+                && !ours.iter().any(|span| span.covers(a.at, b.at)))
+            .then(|| Unexplained {
+                account: account.to_owned(),
+                window: a.window.clone(),
+                from: a.at,
+                to: b.at,
+                before: a.used,
+                after: b.used,
+            })
+        })
+        .collect()
+}
+
+/// The spans of every job in `room` and in each registered room with a job event since `since`,
+/// and of every leader `roomia lead` recorded as running. A leader that exited is no longer
+/// recorded, so its past spend is not covered.
+pub fn spans(room: &Path, since: DateTime<Utc>) -> Vec<JobSpan> {
+    let room = room.canonicalize().unwrap_or_else(|_| room.to_owned());
+    let mut rooms = crate::registry::rooms_active_since(since);
+    if !rooms.contains(&room) {
+        rooms.push(room);
+    }
+    let jobs = rooms
+        .iter()
+        .flat_map(|room| crate::jobs::Jobs::spans_at(room).unwrap_or_default());
+    let leaders = crate::leaders::directory()
+        .map(|dir| crate::leaders::running_in(&dir))
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
+        .map(|found| JobSpan {
+            names: vec![found.record.account],
+            started: found.record.started,
+            finished: None,
+        });
+    jobs.chain(leaders).collect()
+}
+
+/// Find, keep and return the spend without job of one account from its reading history
+/// `samples`, looking at readings of the last [`SHOW_HOURS`] only (older job events may be gone
+/// from the room registry).
+pub fn detect(
+    home: &Path,
+    account: &str,
+    agents: &[String],
+    samples: &[Sample],
+    spans: &[JobSpan],
+    now: DateTime<Utc>,
+) -> Vec<Unexplained> {
+    let since = now - TimeDelta::hours(SHOW_HOURS);
+    let recent: Vec<_> = samples
+        .iter()
+        .filter(|sample| sample.at >= since)
+        .cloned()
+        .collect();
+    let found = find(account, agents, &recent, spans);
+    let _ = record(&path(home), &found);
+    found
+}
+
+pub fn path(home: &Path) -> PathBuf {
+    crate::quota::cache_dir(home).join("spend-without-job.jsonl")
+}
+
+pub fn load(path: &Path) -> Vec<Unexplained> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Append the entries of `found` not kept yet, under a lock on the folder (briefings of several
+/// rooms may record at once). Trims to the newest [`KEEP`].
+pub fn record(path: &Path, found: &[Unexplained]) -> anyhow::Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let lock = fs::File::open(parent)?;
+    lock.lock()?;
+    let _guard = crate::state::UnlockOnDrop(lock);
+    let old = load(path);
+    let new: Vec<_> =
+        found
+            .iter()
+            .filter(|entry| !old.contains(entry))
+            .fold(Vec::new(), |mut new, entry| {
+                if !new.contains(&entry) {
+                    new.push(entry);
+                }
+                new
+            });
+    if new.is_empty() {
+        return Ok(());
+    }
+    let line = |entry: &Unexplained| serde_json::to_string(entry).ok().map(|line| line + "\n");
+    if old.len() + new.len() > KEEP {
+        let skip = old.len() + new.len() - KEEP;
+        let text: String = old
+            .iter()
+            .chain(new.iter().copied())
+            .skip(skip)
+            .filter_map(line)
+            .collect();
+        return crate::room::atomic_write(path, text.as_bytes());
+    }
+    let text: String = new.into_iter().filter_map(line).collect();
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(text.as_bytes())?;
+    Ok(())
+}
+
+/// One briefing line for the kept entries of `accounts` whose rise ended in the last
+/// [`SHOW_HOURS`], newest first; `None` when there are none. `show` turns an id into its name.
+pub fn briefing_line(
+    entries: &[Unexplained],
+    accounts: &[String],
+    show: impl Fn(&str) -> String,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let mut recent: Vec<_> = entries
+        .iter()
+        .filter(|entry| accounts.contains(&entry.account))
+        .filter(|entry| entry.to <= now && now - entry.to <= TimeDelta::hours(SHOW_HOURS))
+        .collect();
+    if recent.is_empty() {
+        return None;
+    }
+    recent.sort_by_key(|entry| std::cmp::Reverse(entry.to));
+    let time = |at: DateTime<Utc>| at.with_timezone(&Local).format("%H:%M").to_string();
+    let mut parts: Vec<_> = recent
+        .iter()
+        .take(SHOW_MAX)
+        .map(|entry| {
+            format!(
+                "{} {} +{:.0}% {}-{}",
+                show(&entry.account),
+                entry.window,
+                entry.points(),
+                time(entry.from),
+                time(entry.to)
+            )
+        })
+        .collect();
+    if recent.len() > SHOW_MAX {
+        parts.push(format!("{} more", recent.len() - SHOW_MAX));
+    }
+    Some(format!(
+        "Warning: spend without job: {}. No Roomia job ran then; a direct agent CLI? Use `call_agent`.",
+        parts.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(minute: i64) -> DateTime<Utc> {
+        "2026-12-09T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::minutes(minute)
+    }
+
+    fn sample(minute: i64, used: f32) -> Sample {
+        Sample {
+            at: at(minute),
+            window: "5 h".into(),
+            used,
+            resets_at: Some(at(300)),
+            captured: None,
+        }
+    }
+
+    fn span(name: &str, from: i64, to: Option<i64>) -> JobSpan {
+        JobSpan {
+            names: vec![name.into()],
+            started: at(from),
+            finished: to.map(at),
+        }
+    }
+
+    #[test]
+    fn a_rise_with_no_job_is_spend_without_job() {
+        let samples = [sample(0, 10.0), sample(30, 16.0), sample(60, 17.0)];
+        let found = find("codex2", &[], &samples, &[]);
+        // 10 -> 16 is a rise; 16 -> 17 is under MIN_POINTS.
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].before, found[0].after), (10.0, 16.0));
+        assert_eq!((found[0].from, found[0].to), (at(0), at(30)));
+    }
+
+    #[test]
+    fn a_job_of_the_account_or_one_of_its_agents_explains_the_rise() {
+        let samples = [sample(0, 10.0), sample(30, 16.0)];
+        assert!(find("codex2", &[], &samples, &[span("codex2", 5, Some(20))]).is_empty());
+        let agents = ["codex-review".to_owned()];
+        assert!(
+            find(
+                "codex2",
+                &agents,
+                &samples,
+                &[span("codex-review", 5, Some(20))]
+            )
+            .is_empty()
+        );
+        // A running job explains everything after its start.
+        assert!(find("codex2", &[], &samples, &[span("codex2", -60, None)]).is_empty());
+        // Another account's job, or a job that ended before the first reading, does not.
+        assert_eq!(
+            find("codex2", &[], &samples, &[span("claude2", 5, Some(20))]).len(),
+            1
+        );
+        assert_eq!(
+            find("codex2", &[], &samples, &[span("codex2", -60, Some(-10))]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn readings_of_another_period_or_window_are_not_compared() {
+        let mut after_reset = sample(30, 40.0);
+        after_reset.resets_at = Some(at(600));
+        assert!(find("codex", &[], &[sample(0, 10.0), after_reset], &[]).is_empty());
+        let mut weekly = sample(30, 40.0);
+        weekly.window = "Weekly".into();
+        assert!(find("codex", &[], &[sample(0, 10.0), weekly], &[]).is_empty());
+    }
+
+    #[test]
+    fn records_each_entry_once_and_shows_recent_ones_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.jsonl");
+        let found = find("codex2", &[], &[sample(0, 10.0), sample(30, 16.0)], &[]);
+        record(&path, &found).unwrap();
+        record(&path, &found).unwrap();
+        let kept = load(&path);
+        assert_eq!(kept, found);
+        let line = briefing_line(&kept, &["codex2".into()], |id| format!("{id}!"), at(60)).unwrap();
+        assert!(
+            line.starts_with("Warning: spend without job: codex2! 5 h +6% "),
+            "{line}"
+        );
+        // Another room's accounts, or an old entry, give no line.
+        assert_eq!(
+            briefing_line(&kept, &["claude".into()], str::to_owned, at(60)),
+            None
+        );
+        let later = at(60) + TimeDelta::hours(SHOW_HOURS + 1);
+        assert_eq!(
+            briefing_line(&kept, &["codex2".into()], str::to_owned, later),
+            None
+        );
+    }
+}

@@ -10,6 +10,7 @@ use roomia_core::{
     quota::{self, Budgets},
     room::{CostEntry, Room},
     route::Settings,
+    spend,
     view::{self, Mode},
 };
 
@@ -17,8 +18,22 @@ use roomia_core::names::Names;
 
 use crate::account;
 
-/// Installed accounts, plus the leader's own even when the room never calls it.
-fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) -> Result<Setup> {
+/// A delegated account's id, its agents in this room and its reading history, for spend without
+/// job (`roomia_core::spend`).
+struct Watched {
+    account: String,
+    agents: Vec<String>,
+    samples: Vec<burn::Sample>,
+}
+
+/// Installed accounts, plus the leader's own even when the room never calls it. Unless
+/// `leader_only`, each other account's reading joins its history and is returned as watched.
+fn setup(
+    room: &Room,
+    client: Option<&str>,
+    rules: &Rules,
+    leader_only: bool,
+) -> Result<(Setup, Vec<Watched>)> {
     let settings = Settings::load(room.path())?;
     let call_defaults = roomia_core::settings::SettingsFile::load_default()
         .map(|file| file.settings().call_defaults.clone())
@@ -71,13 +86,29 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
             key,
         ));
     }
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let watched: Vec<_> = match (&home, leader_only) {
+        (Some(home), false) => accounts
+            .iter()
+            .filter(|(account, _)| !account.leader)
+            .map(|(account, (adapter, dir))| {
+                let path = burn::path(home, adapter, dir.as_deref());
+                let _ = burn::record(&path, &account.quota);
+                Watched {
+                    account: account.quota.agent.clone(),
+                    agents: account.agents.clone(),
+                    samples: burn::load(&path),
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let mut accounts: Vec<_> = accounts.into_iter().map(|(account, _)| account).collect();
     let (local_status, worker_status) = if leader_only {
         (None, None)
     } else {
         view::runtime(room, &instances, Mode::Refresh)
     };
-    let home = env::var_os("HOME").map(PathBuf::from);
     let history = home
         .as_deref()
         .zip(leader_key.as_ref())
@@ -107,7 +138,7 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         }
         _ => Vec::new(),
     };
-    Ok(Setup {
+    let setup = Setup {
         accounts,
         leader_adapter: leader.map(|leader| leader.adapter().name().to_owned()),
         leader_issue,
@@ -115,7 +146,40 @@ fn setup(room: &Room, client: Option<&str>, rules: &Rules, leader_only: bool) ->
         worker_status,
         leader_readings,
         ..Setup::default()
-    })
+    };
+    Ok((setup, watched))
+}
+
+/// The briefing's warning line on spend without job of `watched` in the last day, after
+/// finding and keeping new entries; `None` when there is none.
+fn spend_line(room: &Room, watched: &[Watched], now: chrono::DateTime<Utc>) -> Option<String> {
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    if watched.is_empty() {
+        return None;
+    }
+    let since = now - chrono::TimeDelta::hours(spend::SHOW_HOURS + 1);
+    let spans = spend::spans(room.path(), since);
+    for account in watched {
+        spend::detect(
+            &home,
+            &account.account,
+            &account.agents,
+            &account.samples,
+            &spans,
+            now,
+        );
+    }
+    let ids: Vec<_> = watched
+        .iter()
+        .map(|account| account.account.clone())
+        .collect();
+    let names = Names::load();
+    spend::briefing_line(
+        &spend::load(&spend::path(&home)),
+        &ids,
+        |id| names.show(id).to_owned(),
+        now,
+    )
 }
 
 fn is_free_plan(quota: &quota::Quota, adapter: &str) -> bool {
@@ -191,7 +255,7 @@ pub fn decision(
 pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<CostEntry>)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    let mut setup = setup(room, client, &rules, false)?;
+    let (mut setup, _) = setup(room, client, &rules, false)?;
     setup.quota_history = roomia_core::jobs::Jobs::new(room).quota_history()?;
     Ok((setup, room.cost_history()?))
 }
@@ -200,7 +264,7 @@ pub fn estimate_inputs(room: &Room, client: Option<&str>) -> Result<(Setup, Vec<
 pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    let setup = setup(room, client, &rules, true)?;
+    let (setup, _) = setup(room, client, &rules, true)?;
     Ok((posture::assess(&setup, &rules, Utc::now()), rules))
 }
 
@@ -208,10 +272,14 @@ pub fn posture(room: &Room, client: Option<&str>) -> Result<(Posture, Rules)> {
 pub fn brief(room: &Room, client: Option<&str>) -> Result<(Posture, String)> {
     let home = env::var_os("HOME").map(PathBuf::from);
     let rules = Rules::load(home.as_deref(), room.path());
-    let setup = setup(room, client, &rules, false)?;
+    let (setup, watched) = setup(room, client, &rules, false)?;
     let now = Utc::now();
     let posture = posture::assess(&setup, &rules, now);
     let mut text = posture::briefing(&setup, &posture, &rules, now);
+    if let Some(line) = spend_line(room, &watched, now) {
+        text.push('\n');
+        text.push_str(&line);
+    }
     let vault = roomia_core::vault::Vault::at(room.path(), &room.workspace());
     if let Ok(proposed) = vault.proposed_decisions_count()
         && proposed > 0
