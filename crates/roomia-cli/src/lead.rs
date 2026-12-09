@@ -44,13 +44,6 @@ pub struct Lead {
     pub(crate) env: Vec<(String, String)>,
 }
 
-/// What `roomia lead` does: start the CLI, or print the one-time setup it needs first.
-#[derive(Debug)]
-pub enum Launch {
-    Run(Command),
-    Setup(String),
-}
-
 /// The account `name` leads as: a built-in agent name ([`LEADERS`]) is that CLI's primary,
 /// anything else a registered account.
 pub fn resolve(name: &str) -> Result<Lead> {
@@ -188,10 +181,9 @@ pub fn session_args(
     }
 }
 
-/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server, or the
-/// setup to do first when the CLI takes MCP servers only from a file. For Claude Code,
-/// `job_notifications` means `job_channel::prepare` registered roomia's channel entry. `session`
-/// comes from [`session_args`].
+/// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server. For
+/// Claude Code, `job_notifications` means `job_channel::prepare` registered roomia's channel
+/// entry. `session` comes from [`session_args`].
 #[allow(clippy::too_many_arguments)]
 pub fn command(
     lead: &Lead,
@@ -202,7 +194,7 @@ pub fn command(
     job_notifications: bool,
     session: &SessionArgs,
     run: &str,
-) -> Result<Launch> {
+) -> Result<Command> {
     let service = lead.service.as_str();
     let mut cmd = base_command(lead);
     cmd.args(&session.subcommand);
@@ -219,20 +211,16 @@ pub fn command(
                 extra,
                 job_notifications,
             );
-            return Ok(Launch::Run(cmd));
+            return Ok(cmd);
         }
         "codex" => providers::codex::lead::configure(&mut cmd, &server, lead),
         "opencode" => providers::opencode::lead::configure(&mut cmd, &server)?,
         "copilot" => providers::copilot::lead::configure(&mut cmd, &server),
-        "agy" => {
-            if let Some(setup) = providers::agy::lead::setup(home, room, &server) {
-                return Ok(Launch::Setup(setup));
-            }
-        }
+        "agy" => providers::agy::lead::setup(home, &server)?,
         other => bail!("roomia lead cannot start {other}"),
     }
     cmd.args(extra);
-    Ok(Launch::Run(cmd))
+    Ok(cmd)
 }
 
 pub fn run(
@@ -270,7 +258,7 @@ pub fn run(
             wanted,
         );
     let run = leaders::new_run_id();
-    match command(
+    let cmd = command(
         &lead,
         &room,
         &exe,
@@ -279,25 +267,14 @@ pub fn run(
         job_notifications,
         &session,
         &run,
-    )? {
-        Launch::Run(cmd) => {
-            let store = match lead.service.as_str() {
-                "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
-                "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
-                _ => None,
-            };
-            let code = run_recorded(cmd, &lead, &room, &session, resume, store, &run)?;
-            std::process::exit(code)
-        }
-        Launch::Setup(text) => {
-            println!("{text}");
-            eprintln!(
-                "{} was not started: do the setup above once, then run `roomia lead {}` again.",
-                lead.service, lead.name
-            );
-            Ok(())
-        }
-    }
+    )?;
+    let store = match lead.service.as_str() {
+        "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
+        "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
+        _ => None,
+    };
+    let code = run_recorded(cmd, &lead, &room, &session, resume, store, &run)?;
+    std::process::exit(code)
 }
 
 /// Start the leader's CLI as a child, record it for the room (`roomia_core::leaders`) while it
@@ -514,11 +491,8 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    pub(crate) fn started(launch: Result<Launch>) -> Command {
-        match launch.unwrap() {
-            Launch::Run(cmd) => cmd,
-            Launch::Setup(text) => panic!("asked for setup: {text}"),
-        }
+    pub(crate) fn started(command: Result<Command>) -> Command {
+        command.unwrap()
     }
 
     pub(crate) fn args(cmd: &Command) -> Vec<String> {
