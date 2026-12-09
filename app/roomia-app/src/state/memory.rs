@@ -174,6 +174,8 @@ pub struct GraphState {
     /// Build plus paint time of the last frame in milliseconds, set by the graph's paint
     /// closure and taken by the next frame (0 when there is none).
     pub frame_ms: Rc<Cell<f32>>,
+    /// What the last paint drew, for the FPS overlay. Written only while the overlay is on.
+    pub drawn: Rc<Cell<super::frame_stats::Drawn>>,
     /// How many points `space` was built for, and when.
     space_len: usize,
     space_at: Option<Instant>,
@@ -674,8 +676,7 @@ impl GraphState {
         self.hover = None;
     }
 
-    /// How many physics steps the runner has published (tests).
-    #[cfg(test)]
+    /// How many physics steps the runner has published (read only).
     pub fn steps(&self) -> u64 {
         self.runner
             .as_ref()

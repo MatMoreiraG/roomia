@@ -650,10 +650,18 @@ pub enum MiscTab {
     Routing,
     Accounts,
     Trust,
+    /// The home of every debug switch (saved in the theme file's `[debug]` table).
+    Debug,
 }
 
 impl MiscTab {
-    pub const ALL: [Self; 4] = [Self::Budgets, Self::Routing, Self::Accounts, Self::Trust];
+    pub const ALL: [Self; 5] = [
+        Self::Budgets,
+        Self::Routing,
+        Self::Accounts,
+        Self::Trust,
+        Self::Debug,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -661,6 +669,7 @@ impl MiscTab {
             Self::Routing => "Routing",
             Self::Accounts => "Accounts",
             Self::Trust => "Trust",
+            Self::Debug => "Debug",
         }
     }
 
@@ -676,6 +685,8 @@ impl MiscTab {
                 .or_else(settings::path),
             Self::Accounts => Some(accounts::store()?),
             Self::Trust => Some(trust::path()?),
+            // The theme file's path is the app's choice (`--theme`): `MiscSource::theme`.
+            Self::Debug => None,
         })
     }
 }
@@ -864,6 +875,8 @@ fn budget_field(key: &str) -> Option<(Period, bool)> {
 pub struct MiscSource {
     pub tab: MiscTab,
     pub room: Option<PathBuf>,
+    /// The theme file the app reads, for the Debug tab.
+    pub theme: Option<PathBuf>,
 }
 
 pub struct MiscRead {
@@ -897,6 +910,7 @@ pub struct MiscEditable {
 
 enum MiscFile {
     Budgets(Box<BudgetsFile>),
+    Debug(Box<settings::TomlFile>),
     Routing {
         room: Option<(PathBuf, Seen)>,
         settings_file: Option<Box<settings::SettingsFile>>,
@@ -921,7 +935,14 @@ pub struct MiscRow {
 impl MiscSource {
     pub fn read(&self) -> MiscRead {
         let room = self.room.as_deref().map(room_folder);
-        let path = self.tab.path(room.as_deref());
+        let path = if self.tab == MiscTab::Debug {
+            self.theme
+                .clone()
+                .map(Some)
+                .context("HOME or XDG_CONFIG_HOME is required to save the theme")
+        } else {
+            self.tab.path(room.as_deref())
+        };
         let mut watches = Vec::new();
         let mut watch = |path| {
             let mut file = FileWatch::new(Some(path));
@@ -968,6 +989,8 @@ impl MiscSource {
                 )
                 .map(MiscData::Editable),
                 MiscTab::Routing => read_routing(room.as_deref()).map(MiscData::Editable),
+                MiscTab::Debug => read_debug(path.as_deref().context("No theme path.")?)
+                    .map(MiscData::Editable),
                 MiscTab::Accounts => read_accounts().map(MiscData::Entries),
                 MiscTab::Trust => Ok(MiscData::Entries(
                     trust::entries()?
@@ -984,6 +1007,43 @@ impl MiscSource {
             read_at: Instant::now(),
         }
     }
+}
+
+/// The Debug tab's rows: one section, "Debug options". Every future debug switch is a row here
+/// and a field of `theme::DebugTheme`.
+const DEBUG_FIELDS: &[Row] = &[row(
+    "debug.fps_overlay",
+    "Show FPS overlay",
+    RowKind::Toggle,
+    "Draw timings in the bottom right corner. The app draws on demand, so 0 renders/s while idle is right. Also: ROOMIA_FPS=1 at start, Ctrl+Shift+F while using.",
+)];
+
+fn read_debug(path: &Path) -> anyhow::Result<MiscEditable> {
+    let file = settings::TomlFile::load(path)?;
+    let rows = DEBUG_FIELDS
+        .iter()
+        .map(|field| MiscRow {
+            field: *field,
+            key: field.key.to_owned(),
+            // Anything but a true boolean reads as off.
+            value: file
+                .get(field.key)
+                .and_then(|item| item.as_bool())
+                .unwrap_or(false)
+                .to_string(),
+            marker: None,
+            note: None,
+            editable: true,
+        })
+        .collect();
+    Ok(MiscEditable {
+        groups: vec![MiscGroup {
+            name: "Debug options".into(),
+            note: None,
+            rows,
+        }],
+        file: MiscFile::Debug(Box::new(file)),
+    })
 }
 
 fn read_accounts() -> anyhow::Result<Vec<(String, String)>> {
@@ -1313,6 +1373,20 @@ impl MiscAction {
 
     pub fn run(&self, page: &MiscEditable, keep_mine: bool) -> anyhow::Result<()> {
         match &page.file {
+            MiscFile::Debug(file) => {
+                let mut file = if keep_mine {
+                    settings::TomlFile::load(file.path())?
+                } else {
+                    (**file).clone()
+                };
+                let check = |text: &str| crate::theme::Theme::parse(text).map(drop);
+                match &self.value {
+                    Some(toml::Value::Boolean(flag)) => file.set(&self.key, (*flag).into(), check),
+                    Some(_) => Err(SaveError::Invalid("Use true or false.".into())),
+                    None => file.unset(&self.key, check),
+                }?;
+                Ok(())
+            }
             MiscFile::Budgets(file) => {
                 let mut file = if keep_mine {
                     BudgetsFile::load(file.path())?
@@ -1591,6 +1665,53 @@ mod tests {
             Some("high")
         );
         Ok(())
+    }
+
+    #[test]
+    fn the_debug_switch_round_trips_through_the_theme_file_and_a_bad_value_reads_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.toml");
+        let source = MiscSource {
+            tab: MiscTab::Debug,
+            room: None,
+            theme: Some(path.clone()),
+        };
+        let value = |source: &MiscSource| {
+            let read = source.read();
+            let Ok(MiscData::Editable(page)) = read.data else {
+                panic!("the debug tab did not read");
+            };
+            assert_eq!(page.groups[0].name, "Debug options");
+            (page.groups[0].rows[0].value.clone(), page)
+        };
+        // No file: off.
+        let (off, page) = value(&source);
+        assert_eq!(off, "false");
+        let on = MiscAction {
+            key: "debug.fps_overlay".into(),
+            value: Some(toml::Value::Boolean(true)),
+        };
+        on.run(&page, false).unwrap();
+        assert!(crate::theme::Theme::parse(&std::fs::read_to_string(&path).unwrap())
+            .unwrap()
+            .debug
+            .fps_overlay);
+        let (now, page) = value(&source);
+        assert_eq!(now, "true");
+        let off_again = MiscAction {
+            key: "debug.fps_overlay".into(),
+            value: Some(toml::Value::Boolean(false)),
+        };
+        off_again.run(&page, false).unwrap();
+        assert_eq!(value(&source).0, "false");
+        // A bad value reads as off, in the row and in the theme.
+        std::fs::write(&path, "[debug]\nfps_overlay = \"yes\"\n").unwrap();
+        assert_eq!(value(&source).0, "false");
+        assert!(!crate::theme::Theme::parse("[debug]\nfps_overlay = 3\n")
+            .unwrap()
+            .debug
+            .fps_overlay);
+        assert!(!crate::theme::Theme::default().debug.fps_overlay);
     }
 
     #[test]

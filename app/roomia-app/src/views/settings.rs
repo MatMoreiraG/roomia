@@ -337,11 +337,12 @@ impl SettingsWindow {
     fn misc_source(&self) -> MiscSource {
         let room = match self.misc_tab {
             MiscTab::Budgets | MiscTab::Routing => self.room.clone(),
-            MiscTab::Accounts | MiscTab::Trust => None,
+            MiscTab::Accounts | MiscTab::Trust | MiscTab::Debug => None,
         };
         MiscSource {
             tab: self.misc_tab,
             room,
+            theme: self.theme_path.clone(),
         }
     }
 
@@ -1108,7 +1109,10 @@ impl SettingsWindow {
                     Page::Room => false,
                     Page::Misc => {
                         path.is_some()
-                            && matches!(self.misc_tab, MiscTab::Budgets | MiscTab::Routing)
+                            && matches!(
+                                self.misc_tab,
+                                MiscTab::Budgets | MiscTab::Routing | MiscTab::Debug
+                            )
                     }
                     _ => true,
                 };
