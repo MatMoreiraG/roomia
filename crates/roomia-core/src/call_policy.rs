@@ -280,6 +280,33 @@ impl FromStr for Mode {
     }
 }
 
+/// How a call that its caller waits on runs (`[calls] runner`, comms revamp C11).
+/// `Inline` (the default) runs a sync call inside the caller's process. `Detached` sends every
+/// call through the one door: a detached `job-run` runner, with a sync call being submit + wait,
+/// so the job outlives its caller and the leader's unread lock and quota check apply to the CLI,
+/// plan dispatch and the worker as to MCP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Runner {
+    #[default]
+    Inline,
+    Detached,
+}
+
+/// Overrides `[calls] runner` for one process tree; the test suite runs both ways with it.
+pub const RUNNER_VAR: &str = "ROOMIA_CALLS_RUNNER";
+
+impl FromStr for Runner {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "inline" => Ok(Self::Inline),
+            "detached" => Ok(Self::Detached),
+            _ => bail!("runner must be inline or detached"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Overrides {
     pub timeout: Option<Duration>,
@@ -535,6 +562,9 @@ pub struct RoomPolicy {
     pub timeout: Duration,
     pub hard_timeout: Duration,
     pub mode: Mode,
+    /// `[calls] runner` as configured; read it through [`Self::runner`], which applies the
+    /// environment override.
+    pub runner: Runner,
     pub sync_limit: Duration,
     pub report_after_minutes: u64,
     pub max_block: Option<Duration>,
@@ -560,6 +590,7 @@ impl Default for RoomPolicy {
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
             mode: Mode::Sync,
+            runner: Runner::Inline,
             sync_limit: Duration::from_secs(300),
             report_after_minutes: 10,
             max_block: None,
@@ -589,6 +620,20 @@ impl RoomPolicy {
         result.with_context(|| format!("reading {}", path.display()))
     }
 
+    /// The runner calls use: `ROOMIA_CALLS_RUNNER` when set, else `[calls] runner`.
+    pub fn runner(&self) -> Result<Runner> {
+        Self::runner_with(self.runner, std::env::var(RUNNER_VAR).ok().as_deref())
+    }
+
+    fn runner_with(configured: Runner, env: Option<&str>) -> Result<Runner> {
+        match env.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => value
+                .parse()
+                .with_context(|| format!("{RUNNER_VAR}={value}")),
+            None => Ok(configured),
+        }
+    }
+
     pub(crate) fn parse(text: &str) -> Result<Self> {
         let mut policy = Self::default();
         let mut root: toml::Table = toml::from_str(text)?;
@@ -609,6 +654,10 @@ impl RoomPolicy {
         policy.sessions.on_max_context = opts.on_max_context.unwrap_or_default();
         policy.prompt.notes = opts.notes.unwrap_or_default();
         policy.prompt.reply_lines = opts.reply_lines.unwrap_or(policy.prompt.reply_lines);
+        policy.runner = field::<String>(&mut calls, "runner")?
+            .map(|value| value.parse())
+            .transpose()?
+            .unwrap_or_default();
         policy.sync_limit = duration(&mut calls, "sync_limit")?.unwrap_or(policy.sync_limit);
         policy.report_after_minutes =
             field(&mut calls, "report_after_minutes")?.unwrap_or(policy.report_after_minutes);
@@ -842,6 +891,28 @@ mod tests {
                 assert!(message.contains(hint), "{message}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn calls_runner_defaults_inline_and_the_environment_overrides_it() -> Result<()> {
+        assert_eq!(RoomPolicy::parse("")?.runner, Runner::Inline);
+        let detached = RoomPolicy::parse("[calls]\nrunner = 'detached'\n")?.runner;
+        assert_eq!(detached, Runner::Detached);
+        assert!(RoomPolicy::parse("[calls]\nrunner = 'thread'\n").is_err());
+        assert_eq!(
+            RoomPolicy::runner_with(Runner::Inline, Some("detached"))?,
+            Runner::Detached
+        );
+        assert_eq!(
+            RoomPolicy::runner_with(Runner::Detached, Some("inline"))?,
+            Runner::Inline
+        );
+        assert_eq!(
+            RoomPolicy::runner_with(Runner::Detached, Some(" "))?,
+            Runner::Detached
+        );
+        assert!(RoomPolicy::runner_with(Runner::Inline, Some("on")).is_err());
         Ok(())
     }
 

@@ -25,6 +25,7 @@ fn roomia(root: &std::path::Path, room: &Room, args: &[&str]) -> Result<std::pro
         .arg(room.path())
         .args(args)
         .env_clear()
+        .envs(std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)))
         .env("HOME", root.join("home"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CONFIG_HOME", root.join("config"))

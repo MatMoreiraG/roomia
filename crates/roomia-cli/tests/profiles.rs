@@ -65,6 +65,9 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_roomia"));
         command
             .env_clear()
+            .envs(
+                std::env::var_os("ROOMIA_CALLS_RUNNER").map(|value| ("ROOMIA_CALLS_RUNNER", value)),
+            )
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_CACHE_HOME", home.join("cache"))
