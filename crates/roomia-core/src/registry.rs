@@ -157,6 +157,29 @@ pub(crate) fn entries(dir: &Path) -> impl Iterator<Item = Entry> {
         .filter_map(|path| read_entry(&path))
 }
 
+/// Every registered room folder that had a job event at or after `since`, temporary ones too
+/// (their jobs spend the same accounts).
+pub fn rooms_active_since(since: DateTime<Utc>) -> Vec<PathBuf> {
+    let Ok(dir) = directory() else {
+        return Vec::new();
+    };
+    let Ok(files) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut rooms: Vec<_> = files
+        .filter_map(|file| file.ok())
+        .map(|file| file.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| read_entry(&path))
+        .filter(|entry| entry.room.is_absolute() && entry.room.is_dir())
+        .filter(|entry| !entry.jobs.is_empty() || entry.updated.is_some_and(|at| at >= since))
+        .map(|entry| entry.room)
+        .collect();
+    rooms.sort();
+    rooms.dedup();
+    rooms
+}
+
 /// List missing rooms and, when confirmed, remove only their registry entries.
 pub fn prune_missing(confirm: bool) -> Result<Vec<PathBuf>> {
     prune_missing_in(&directory()?, confirm)

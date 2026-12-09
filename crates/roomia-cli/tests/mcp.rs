@@ -2569,6 +2569,74 @@ fn names_a_leader_the_room_does_not_route_and_reads_its_quota() -> Result<()> {
     Ok(())
 }
 
+/// A direct `codex exec` (simulated by a newer rollout reading) raises the account's 5 h window
+/// while no Roomia job runs: the next briefing warns about spend without job, once per rise.
+#[test]
+fn briefing_warns_about_spend_without_job() -> Result<()> {
+    let dir = fixture_dir()?;
+    let home = dir.path();
+    let room = Room::init(home.join("room"))?;
+    fs::write(room.path().join("routing.toml"), "[codex]\nchairs = 1\n")?;
+    write_fixture_script(&home.join("codex"), "#!/bin/sh\nexit 0\n")?;
+    let cache = home.join("cache/roomia");
+    fs::create_dir_all(&cache)?;
+    fs::write(
+        cache.join("agy-quota.json"),
+        json!({"reading": {
+            "remaining": 90.0,
+            "resets_at": Utc::now() + Duration::days(3),
+            "read_at": Utc::now(),
+        }})
+        .to_string(),
+    )?;
+    let sessions = home.join(".codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    let resets = (Utc::now() + Duration::hours(3)).to_rfc3339();
+    let rollout = |minutes_ago: i64, used: u32| {
+        fs::write(
+            sessions.join("rollout-direct.jsonl"),
+            json!({
+                "timestamp": (Utc::now() - Duration::minutes(minutes_ago)).to_rfc3339(),
+                "payload": {"rate_limits": {
+                    "primary": {"used_percent": used, "resets_at": resets},
+                }},
+            })
+            .to_string(),
+        )
+    };
+    let briefing = || -> Result<String> {
+        let output = cli(&room, home)
+            .arg("briefing")
+            .env("ROOMIA_LEADER", "agy")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    rollout(40, 10)?;
+    let text = briefing()?;
+    assert!(!text.contains("spend without job"), "{text}");
+    rollout(5, 18)?;
+    let text = briefing()?;
+    let line = text
+        .lines()
+        .find(|line| line.contains("spend without job"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.starts_with("Warning: spend without job: codex "),
+        "{line}"
+    );
+    assert!(line.contains("+8%"), "{line}");
+    // Kept once, however often the briefing runs.
+    briefing()?;
+    let kept = fs::read_to_string(cache.join("spend-without-job.jsonl"))?;
+    assert_eq!(kept.lines().count(), 1, "{kept}");
+    Ok(())
+}
+
 #[test]
 fn resolves_a_leader_for_an_unbranded_mcp_client_and_reports_an_invalid_override() -> Result<()> {
     let dir = fixture_dir()?;

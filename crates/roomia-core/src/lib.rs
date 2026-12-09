@@ -31,6 +31,7 @@ pub mod route;
 pub mod scaffold;
 pub mod settings;
 pub mod share_watch;
+pub mod spend;
 mod state;
 pub mod statusline;
 pub mod test_runner;
