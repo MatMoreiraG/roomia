@@ -50,7 +50,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Covers open work, rules, messages, quota, files.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read the handoff, then the old leader's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Read board and minutes as needed. Delegate with call_agent. Write every prompt in English, title line and body, and ask for the final report in English: other languages usually cost more tokens, and the prompt becomes the job card title. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nOnly request roles listed for the agent. Called agents may only commit or push when the room allows it. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader; if asked whether it is current, report and offer. Follow the template in leader.md (Handoff without private memory): last conversation first, then what to verify, live state, don'ts, open decisions, next steps, rules, where truth lives.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read the handoff, verify its state with the commands it lists, then read your own account's memory folder (the handoff names it); move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -1417,6 +1417,10 @@ fn call_tool(
     }
 }
 
+/// A call is refused once a 5 h or weekly window reads this much used. Caps in `budgets.toml`
+/// are how the owner keeps a reserve; this only stops a window that is already exhausted.
+const QUOTA_STOP_PERCENT: f32 = 100.0;
+
 pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
     quota.check_limited()?;
     for window in &quota.windows {
@@ -1425,7 +1429,7 @@ pub(crate) fn check_quota(quota: &Quota) -> Result<()> {
             Reading::Limited => continue,
             Reading::Unknown => continue,
         };
-        if (window.is_five_hour() || window.is_weekly()) && used >= 95.0 {
+        if (window.is_five_hour() || window.is_weekly()) && used >= QUOTA_STOP_PERCENT {
             let reset = window
                 .resets_at
                 .map_or_else(|| "unknown".into(), |time| time.to_rfc3339());
@@ -1747,7 +1751,7 @@ mod tests {
             agent: "agy".into(),
             windows: vec![Window {
                 name: "Weekly".into(),
-                used: Reading::Range(94.9, 100.0),
+                used: Reading::Range(99.9, 100.0),
                 resets_at: None,
                 read_at: None,
                 credits: None,
@@ -1757,7 +1761,7 @@ mod tests {
             error: None,
         };
         assert!(check_quota(&quota).is_ok());
-        quota.windows[0].used = Reading::Range(95.0, 100.0);
+        quota.windows[0].used = Reading::Range(100.0, 100.0);
         assert!(
             check_quota(&quota)
                 .unwrap_err()
@@ -1774,7 +1778,7 @@ mod tests {
             agent: "agy".into(),
             windows: vec![Window {
                 name: "5 h Gemini".into(),
-                used: Reading::Exact(95.0),
+                used: Reading::Exact(100.0),
                 resets_at: None,
                 read_at: None,
                 credits: None,

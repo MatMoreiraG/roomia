@@ -7,6 +7,7 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 ## Before each call
 - Read agent_manual for the agent you are about to call, every time. The card includes promoted notes.
 - Pass `plan: {"id":"PLAN_ID","task":1}` to call_agent for a plan task, or use plan_dispatch to start ready tasks with their saved prompts.
+- Write every call_agent prompt in English (first line and body) and ask for the final report in English. Other languages usually cost more tokens, and the first line becomes the job card title. Translate for the user in conversation.
 - For standalone work, pass `plan: "none"` and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Room status shows the reason.
 - `kind: review` forces read-only, which blocks writing a report into the room, so a review that writes a report should not pass `kind`.
 - Check quota just before the call, not earlier. For a linked call, give a reason that says what you will do meanwhile.
@@ -29,7 +30,16 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - Near the weekly reset, warn about leftover quota. Never burn a 5 h window on purpose; it is better when it is free.
 ## Handoff without private memory
 - Everything the next leader needs must be in the handoff file, the board, issues or code. Private memory does not travel.
-- Write the handoff when the user changes leader: open work, rules, messages, quota, files.
+- Write the handoff when the user changes leader. The reader gets one pass and no memory of the talk, so use this shape, about 60 lines, details in pointed docs:
+  1. Last conversation, most recent first: the user's last messages, what he decided or did just now, talk about the switch, any answer he is waiting for. Newest weighs more than old state.
+  2. Verify first: the commands to run before trusting anything below (room_status(compact=true) and the job ids expected, `git log -1 --oneline`, `git status --short`) and the quota with the time it was read.
+  3. Live state, with the time it was seen: running jobs, what done means, what to do if one fails; unmerged or unread work; local-only files (anything under `.roomia/` is git-ignored, so it never shows in `git status`).
+  4. Don'ts and past mistakes, in one list.
+  5. Open decisions as a table: decision, status, owner (user or leader), next action.
+  6. Next steps in order, each with what done means. Date and scope any standing authorization.
+  7. Owner-specific rules that are not in this card or the MCP instructions; for the rest, point to where they live.
+  8. Where truth lives: live (room_status, git), plan, decisions (board, vault), and the path of YOUR account's memory folder, because each account keeps its own.
+  Mark each item as rule, state (as of HH:MM) or next. Do not repeat what this card or the MCP instructions already say.
 - Taking over: read the handoff first, then the board and minutes, then room_status. Check that each rule still holds before you rely on it.
 - Move anything the project needs from your own memory into the board, an issue or the code before you leave.
 ## Vault duty

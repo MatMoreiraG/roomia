@@ -20,8 +20,8 @@ const CHANNEL: &str = "claude-channel";
 
 pub const HANDOFF_INSTRUCTION: &str = "Before the handoff: read every \
     finished job result you have not read and dismiss each finished job (job_dismiss). \
-    Then write the handoff to deliverables/handoff-leader.md (open work, rules, \
-    messages, quota, files), and call handoff_done. Do not start new jobs.";
+    Then write the handoff to deliverables/handoff-leader.md following the template in leader.md 'Handoff without private memory', \
+    and call handoff_done. Do not start new jobs.";
 
 pub fn handoff_instruction(to: &str) -> String {
     format!("Leader switch requested: {to} will take over. {HANDOFF_INSTRUCTION}")
