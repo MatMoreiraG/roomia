@@ -9,12 +9,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use chrono::Utc;
 use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness};
 
 use gpui::SharedString;
 
-use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
 use super::graph_density::{AutoDensity, Budget, Density, budget};
+use super::graph_filter::{GraphFilter, SessionAge};
+use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
 use super::graph_lens::Lens;
 use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
@@ -194,6 +196,10 @@ pub struct GraphState {
     /// How many points `space` was built for, and when.
     space_len: usize,
     space_at: Option<Instant>,
+    /// Per-node visibility mask for the currently shown graph (empty means all visible).
+    pub visible_mask: Vec<bool>,
+    /// Bumped whenever `visible_mask` changes, so `MapLevel` rebuilds without resetting physics.
+    filter_rev: u64,
 }
 
 /// An open region: the graph shows only its notes, and their links to other regions end at
@@ -212,6 +218,8 @@ pub struct RegionView {
     /// The whole graph's positions when the region opened (empty if it had none yet): where
     /// everything outside the region is drawn again on the way out.
     whole_positions: Vec<Vec2>,
+    /// The whole graph's visibility mask while the region is open.
+    whole_visible_mask: Vec<bool>,
     /// The camera's centre and zoom before the region opened, glided back to when it closes.
     back: (Vec2, f32),
 }
@@ -283,19 +291,22 @@ impl Clusters {
         points: &[Vec2],
         rank: &Importance,
         edges: &[(usize, usize)],
+        visible_mask: &[bool],
         cell: f32,
     ) -> Self {
+        let is_visible = |index: usize| visible_mask.get(index).copied().unwrap_or(true);
         let key = |p: Vec2| ((p[1] / cell).floor() as i32, (p[0] / cell).floor() as i32);
         let mut keyed: Vec<((i32, i32), u32)> = points
             .iter()
             .enumerate()
+            .filter(|&(index, _)| is_visible(index))
             .map(|(index, p)| (key(*p), index as u32))
             .collect();
         keyed.sort_unstable();
         let mut keys = Vec::new();
         let mut clusters: Vec<Cluster> = Vec::new();
         let mut sums: Vec<[f64; 2]> = Vec::new();
-        let mut of_node = vec![0u32; points.len()];
+        let mut of_node = vec![u32::MAX; points.len()];
         for &(k, index) in &keyed {
             let index = index as usize;
             if keys.last() != Some(&k) {
@@ -326,7 +337,7 @@ impl Clusters {
             .iter()
             .filter_map(|&(from, to)| {
                 let (a, b) = (*of_node.get(from)?, *of_node.get(to)?);
-                (a != b).then_some(if a < b {
+                (a != u32::MAX && b != u32::MAX && a != b).then_some(if a < b {
                     (a, b, from as u32, to as u32)
                 } else {
                     (b, a, to as u32, from as u32)
@@ -403,9 +414,15 @@ struct Grid {
 }
 
 impl Grid {
-    fn build(points: &[Vec2]) -> Self {
+    fn build(points: &[Vec2], visible_mask: &[bool]) -> Self {
+        let is_visible = |index: usize| visible_mask.get(index).copied().unwrap_or(true);
         let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-        for p in points {
+        let mut count = 0usize;
+        for (index, p) in points.iter().enumerate() {
+            if !is_visible(index) {
+                continue;
+            }
+            count += 1;
             for axis in 0..2 {
                 lo[axis] = lo[axis].min(p[axis]);
                 hi[axis] = hi[axis].max(p[axis]);
@@ -413,7 +430,7 @@ impl Grid {
         }
         let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
         // About four nodes per cell, at most 1024 cells a side.
-        let cell = (span[0] * span[1] / (points.len() as f32 / 4.0).max(1.0))
+        let cell = (span[0] * span[1] / (count as f32 / 4.0).max(1.0))
             .sqrt()
             .max(span[0].max(span[1]) / 1024.0)
             .max(1e-3);
@@ -425,17 +442,22 @@ impl Grid {
             cols,
             rows,
             start: vec![0; cols * rows + 1],
-            items: vec![0; points.len()],
+            items: vec![0; count],
         };
-        let cells: Vec<usize> = points.iter().map(|p| grid.cell_of(*p)).collect();
-        for &c in &cells {
+        let cells: Vec<(usize, usize)> = points
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| is_visible(index))
+            .map(|(index, p)| (index, grid.cell_of(*p)))
+            .collect();
+        for &(_, c) in &cells {
             grid.start[c + 1] += 1;
         }
         for c in 0..cols * rows {
             grid.start[c + 1] += grid.start[c];
         }
         let mut fill = grid.start.clone();
-        for (index, &c) in cells.iter().enumerate() {
+        for &(index, c) in &cells {
             grid.items[fill[c] as usize] = index as u32;
             fill[c] += 1;
         }
@@ -477,14 +499,24 @@ impl Grid {
 }
 
 impl Space {
-    fn build(points: &[Vec2], groups: &[usize], group_count: usize) -> Self {
+    fn build(points: &[Vec2], groups: &[usize], group_count: usize, visible_mask: &[bool]) -> Self {
+        let is_visible = |index: usize| visible_mask.get(index).copied().unwrap_or(true);
         let mut sums = vec![[0.0f64; 3]; group_count.max(1)];
         let last = sums.len() - 1;
-        let group_of = |index: usize| match groups.get(index).copied().unwrap_or(0) {
-            NO_GROUP => None,
-            group => Some(group.min(last)),
+        let group_of = |index: usize| {
+            if !is_visible(index) {
+                return None;
+            }
+            match groups.get(index).copied().unwrap_or(0) {
+                NO_GROUP => None,
+                group => Some(group.min(last)),
+            }
         };
+        let mut visible_count = 0usize;
         for (index, p) in points.iter().enumerate() {
+            if is_visible(index) {
+                visible_count += 1;
+            }
             let Some(group) = group_of(index) else {
                 continue;
             };
@@ -517,7 +549,7 @@ impl Space {
                     (center, rms, s[2] as usize)
                 })
                 .collect(),
-            grid: (points.len() >= GRID_MIN).then(|| Grid::build(points)),
+            grid: (visible_count >= GRID_MIN).then(|| Grid::build(points, visible_mask)),
             clusters: Default::default(),
         }
     }
@@ -703,6 +735,7 @@ impl GraphState {
             bridge.clear();
         }
         drop(self.swap_graph(open.whole));
+        self.visible_mask = open.whole_visible_mask;
         self.bridge = bridge;
         Some(open.back)
     }
@@ -752,8 +785,14 @@ impl GraphState {
             .map(|&node| at(node))
             .chain(spots.iter().copied().map(Some))
             .collect();
+        let whole_visible_mask = self.visible_mask.clone();
+        let region_visible_mask = nodes
+            .iter()
+            .map(|&node| whole_visible_mask.get(node).copied().unwrap_or(true))
+            .collect();
         let graph = self.region_graph(&nodes, own, &spots);
         let whole = self.swap_graph(graph);
+        self.visible_mask = region_visible_mask;
         self.bridge = bridge.unwrap_or_default();
         self.region = Some(RegionView {
             id,
@@ -762,6 +801,7 @@ impl GraphState {
             own,
             whole,
             whole_positions,
+            whole_visible_mask,
             back,
         });
         true
@@ -890,6 +930,52 @@ impl GraphState {
         self.region
             .as_ref()
             .map_or(&self.info, |open| &open.whole.info)
+    }
+
+    /// Whether node `node` is visible under the current filter (an empty mask means all visible).
+    pub fn is_visible(&self, node: usize) -> bool {
+        self.visible_mask.get(node).copied().unwrap_or(true)
+    }
+
+    /// The whole graph's visibility mask, also while a region is open.
+    pub fn whole_visible_mask(&self) -> &[bool] {
+        self.region
+            .as_ref()
+            .map_or(&self.visible_mask, |open| &open.whole_visible_mask)
+    }
+
+    /// Whether whole-graph node `node` is visible under the current filter.
+    #[cfg(test)]
+    pub fn is_whole_visible(&self, node: usize) -> bool {
+        self.whole_visible_mask().get(node).copied().unwrap_or(true)
+    }
+
+    /// Bumped whenever the visibility mask changes, so `MapLevel` rebuilds without resetting physics.
+    pub fn filter_rev(&self) -> u64 {
+        self.filter_rev
+    }
+
+    /// Replaces the whole graph's visibility mask without touching physics positions or importance.
+    pub fn set_visible_mask(&mut self, whole_mask: Vec<bool>) {
+        if let Some(open) = &mut self.region {
+            self.visible_mask = open
+                .nodes
+                .iter()
+                .map(|&node| whole_mask.get(node).copied().unwrap_or(true))
+                .collect();
+            open.whole_visible_mask = whole_mask;
+        } else {
+            self.visible_mask = whole_mask;
+        }
+        if self.hover.is_some_and(|hover| !self.is_visible(hover)) {
+            self.hover = None;
+        }
+        if matches!(self.drag, Drag::Node { node, .. } if !self.is_visible(node)) {
+            self.drag = Drag::None;
+        }
+        self.filter_rev = self.filter_rev.wrapping_add(1);
+        self.space_stamp = None;
+        self.space.clusters.borrow_mut().clear();
     }
 
     /// The whole graph's importance, also while a region is open.
@@ -1169,7 +1255,12 @@ impl GraphState {
                 self.space_stamp = Some(stamp);
                 self.space_len = len;
                 self.space_at = Some(Instant::now());
-                self.space = Space::build(self.positions(), &self.groups, FOLDERS.len() + 1);
+                self.space = Space::build(
+                    self.positions(),
+                    &self.groups,
+                    FOLDERS.len() + 1,
+                    &self.visible_mask,
+                );
             }
         }
         awake
@@ -1186,6 +1277,7 @@ impl GraphState {
             self.positions(),
             &self.importance,
             &self.edges,
+            &self.visible_mask,
             2f32.powi(level),
         ));
         // A zoom moves through levels one by one; a few are enough.
@@ -1288,7 +1380,7 @@ impl GraphState {
             let Some(world) = positions.get(index) else {
                 return;
             };
-            if self.is_ghost(index) {
+            if self.is_ghost(index) || !self.is_visible(index) {
                 return;
             }
             let screen = self.to_screen(*world);
@@ -1316,13 +1408,14 @@ impl GraphState {
 
     /// Whether `note` is the hovered node or linked to it.
     pub fn lit(&self, note: usize) -> bool {
-        self.hover.is_some_and(|hover| {
-            hover == note
-                || self
-                    .neighbours
-                    .get(hover)
-                    .is_some_and(|list| list.binary_search(&note).is_ok())
-        })
+        self.is_visible(note)
+            && self.hover.is_some_and(|hover| {
+                hover == note
+                    || self
+                        .neighbours
+                        .get(hover)
+                        .is_some_and(|list| list.binary_search(&note).is_ok())
+            })
     }
 }
 
@@ -1533,8 +1626,10 @@ pub struct MemoryTab {
     pub view: MemoryView,
     /// Read sessions, bulletin and logs by default; `views::mod` passes this to `memory_read`.
     pub show_logs: bool,
-    /// Graph-only toggle to include or hide log/session/bulletin nodes.
-    pub graph_show_sessions: bool,
+    /// Graph visibility filter ("heat without node": filters drawing/interaction, not physics).
+    pub graph_filter: GraphFilter,
+    /// Where `graph_filter` is saved when changed (`None` in tests so user config is untouched).
+    graph_filter_path: Option<PathBuf>,
     pub bulletin_filter: BulletinFilter,
     /// Whether the Bulletin "about" filter input owns the shared search focus handle.
     pub about_focused: bool,
@@ -1565,7 +1660,8 @@ impl Default for MemoryTab {
             search: String::new(),
             view: MemoryView::Notes,
             show_logs: true,
-            graph_show_sessions: false,
+            graph_filter: GraphFilter::default(),
+            graph_filter_path: None,
             bulletin_filter: BulletinFilter::default(),
             about_focused: false,
             history: Vec::new(),
@@ -1582,6 +1678,27 @@ impl Default for MemoryTab {
 }
 
 impl MemoryTab {
+    /// Creates a `MemoryTab` backed by the user's persisted `graph-filters.toml`.
+    pub fn with_persisted_filter() -> Self {
+        let path = GraphFilter::default_path();
+        let graph_filter = path.as_deref().map(GraphFilter::load).unwrap_or_default();
+        Self {
+            graph_filter,
+            graph_filter_path: path,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_filter_path(path: PathBuf) -> Self {
+        let graph_filter = GraphFilter::load(&path);
+        Self {
+            graph_filter,
+            graph_filter_path: Some(path),
+            ..Self::default()
+        }
+    }
+
     /// The arrow on the sidebar card: the next mode.
     pub fn cycle_preview(&mut self) {
         self.preview = self.preview.next();
@@ -1613,7 +1730,7 @@ impl MemoryTab {
         self.search.clear();
         self.view = MemoryView::Notes;
         self.show_logs = true;
-        self.graph_show_sessions = false;
+        self.graph_filter.temp_revealed = None;
         self.bulletin_filter.clear();
         self.about_focused = false;
         self.history.clear();
@@ -1655,9 +1772,90 @@ impl MemoryTab {
         }
     }
 
-    pub fn toggle_graph_sessions(&mut self) {
-        self.graph_show_sessions = !self.graph_show_sessions;
-        self.gate.request();
+    /// Recomputes `graph.visible_mask` from `graph_filter` without rebuilding physics.
+    pub fn recompute_visible_mask(&mut self) {
+        let mask = self.graph_filter.visible_mask(self.notes(), Utc::now());
+        self.graph.set_visible_mask(mask);
+    }
+
+    fn apply_filter_change(&mut self) {
+        self.graph_filter.temp_revealed = None;
+        self.recompute_visible_mask();
+        if let Some(path) = &self.graph_filter_path
+            && let Err(error) = self.graph_filter.save(path)
+        {
+            eprintln!("graph filter: could not save {}: {error:#}", path.display());
+        }
+    }
+
+    pub fn set_session_age(&mut self, age: SessionAge) {
+        if self.graph_filter.sessions != age {
+            self.graph_filter.sessions = age;
+            self.apply_filter_change();
+        }
+    }
+
+    pub fn toggle_bulletin(&mut self) {
+        self.graph_filter.bulletin = !self.graph_filter.bulletin;
+        self.apply_filter_change();
+    }
+
+    pub fn toggle_graph_folder(&mut self, folder: &str) {
+        if !self.graph_filter.hidden_folders.remove(folder) {
+            self.graph_filter.hidden_folders.insert(folder.to_owned());
+        }
+        self.apply_filter_change();
+    }
+
+    pub fn toggle_writer(&mut self, writer: &str) {
+        if !self.graph_filter.writers.remove(writer) {
+            self.graph_filter.writers.insert(writer.to_owned());
+        }
+        self.apply_filter_change();
+    }
+
+    pub fn clear_writers(&mut self) {
+        if !self.graph_filter.writers.is_empty() {
+            self.graph_filter.writers.clear();
+            self.apply_filter_change();
+        }
+    }
+
+    pub fn toggle_inactive_status(&mut self) {
+        self.graph_filter.hide_inactive_status = !self.graph_filter.hide_inactive_status;
+        self.apply_filter_change();
+    }
+
+    pub fn set_temp_revealed(&mut self, path: Option<String>) {
+        if self.graph_filter.temp_revealed != path {
+            self.graph_filter.temp_revealed = path;
+            self.recompute_visible_mask();
+        }
+    }
+
+    /// Sorted distinct non-empty `writer` frontmatter values across the vault.
+    pub fn graph_writers(&self) -> Vec<String> {
+        self.notes()
+            .iter()
+            .filter_map(|note| note.note.field("writer"))
+            .map(str::trim)
+            .filter(|writer| !writer.is_empty())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn update_temp_revealed_for(&mut self, path: &str) {
+        let now = Utc::now();
+        let prev = self.graph_filter.temp_revealed.take();
+        let hidden = self
+            .notes()
+            .iter()
+            .find(|note| note.path == path)
+            .is_some_and(|note| !self.graph_filter.is_visible(note, now));
+        self.graph_filter.temp_revealed = prev;
+        self.set_temp_revealed(hidden.then(|| path.to_owned()));
     }
 
     /// What to do about a pending graph rebuild: start a job now, wait (once) and ask again,
@@ -1675,7 +1873,6 @@ impl MemoryTab {
                 GraphStep::Start(GraphJob::new(
                     self.epoch,
                     snapshot,
-                    self.graph_show_sessions,
                     self.selected.clone(),
                     std::mem::take(&mut self.displaced),
                 ))
@@ -1738,6 +1935,7 @@ impl MemoryTab {
         self.graph_indices = std::mem::take(&mut graph.indices);
         let old_graph = self.graph.apply(graph);
         let old_snapshot = self.snapshot.replace(snapshot);
+        self.recompute_visible_mask();
         Some(Retired {
             _snapshot: old_snapshot,
             _graph: old_graph,
@@ -1763,7 +1961,9 @@ impl MemoryTab {
         let notes = self.notes();
         self.graph_indices
             .iter()
-            .filter_map(|&index| notes.get(index).cloned())
+            .enumerate()
+            .filter(|&(node, _)| self.graph.is_whole_visible(node))
+            .filter_map(|(_, &index)| notes.get(index).cloned())
             .collect()
     }
 
@@ -1792,6 +1992,7 @@ impl MemoryTab {
     pub fn select(&mut self, path: &str) {
         if self.notes().iter().any(|note| note.path == path) {
             self.selected = Some(path.to_owned());
+            self.update_temp_revealed_for(path);
             self.editor = None;
             self.error = None;
             if self.view != MemoryView::Notes {
@@ -1819,6 +2020,7 @@ impl MemoryTab {
             self.history.push(target);
         }
         self.selected = Some(path.to_owned());
+        self.update_temp_revealed_for(path);
         self.editor = None;
         self.error = None;
         self.set_view(MemoryView::Notes);
@@ -1840,7 +2042,8 @@ impl MemoryTab {
                 }
                 NavTarget::Note(path) => {
                     if self.notes().iter().any(|note| note.path == path) {
-                        self.selected = Some(path);
+                        self.selected = Some(path.clone());
+                        self.update_temp_revealed_for(&path);
                         self.editor = None;
                         self.error = None;
                         self.set_view(MemoryView::Notes);
@@ -2942,19 +3145,8 @@ pub(crate) mod tests {
             let apply = ms(start);
             drop(retired);
             let start = Instant::now();
-            tab.toggle_graph_sessions();
+            tab.set_session_age(SessionAge::All);
             let toggle = ms(start);
-            tab.gate.forget_clock();
-            let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
-                panic!("a rebuild should start");
-            };
-            let start = Instant::now();
-            let built = job.run();
-            let prep_again = ms(start);
-            let start = Instant::now();
-            let retired = tab.apply_graph(built);
-            let apply_again = ms(start);
-            drop(retired);
             let preview = tab.graph.preview_job().expect("a card layout is wanted");
             let start = Instant::now();
             let layout = preview.run(CardLimits {
@@ -2964,7 +3156,7 @@ pub(crate) mod tests {
             let card = ms(start);
             assert!(tab.graph.apply_preview(layout));
             println!(
-                "set_snapshot_sync_graph_cost n={n}: UI thread: set_snapshot {set:.3} ms, apply_graph {apply:.3} ms, toggle {toggle:.3} ms, apply again {apply_again:.3} ms; background: GraphJob {prep:.1} ms, again (fewer notes) {prep_again:.1} ms, card layout {card:.1} ms"
+                "set_snapshot_sync_graph_cost n={n}: UI thread: set_snapshot {set:.3} ms, apply_graph {apply:.3} ms, filter {toggle:.3} ms; background: GraphJob {prep:.1} ms, card layout {card:.1} ms"
             );
         }
     }
@@ -2973,11 +3165,13 @@ pub(crate) mod tests {
     fn defaults_to_showing_logs_and_opens_on_start_md() {
         let mut tab = MemoryTab::default();
         assert!(tab.show_logs);
-        assert!(!tab.graph_show_sessions);
+        assert_eq!(tab.graph_filter.sessions, SessionAge::None);
+        assert!(!tab.graph_filter.bulletin);
         let room = Path::new("/tmp/room");
         tab.show_room(room);
         assert!(tab.show_logs);
-        assert!(!tab.graph_show_sessions);
+        assert_eq!(tab.graph_filter.sessions, SessionAge::None);
+        assert!(!tab.graph_filter.bulletin);
 
         let notes = vec![
             note("Start.md", "# Start", "type: map"),
@@ -3001,55 +3195,188 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn graph_sessions_toggle_filters_only_the_graph() {
+    fn graph_filter_controls_visibility_only_for_the_graph() {
         let mut tab = MemoryTab::default();
         let room = Path::new("/tmp/room");
         tab.show_room(room);
+        let today = Utc::now().format("%Y-%m-%d").to_string();
         let notes = vec![
             note("Start.md", "Start", "type: map"),
             note("files/vault.rs.md", "Vault", "type: file"),
             note(
-                "sessions/2026-12/Job ab12c (2026-12-06).md",
-                "Done",
-                "type: session\njob: ab12c\naccount: claude2\noutcome: merged\nstarted: 2026-12-06T12:00:00Z",
+                &format!("sessions/{today}-job-ab12c.md"),
+                "Done [[files/vault.rs]]",
+                &format!(
+                    "type: session\njob: ab12c\naccount: claude2\noutcome: merged\ncreated: {today}\nstarted: {today}T12:00:00Z"
+                ),
             ),
-            note("log/2026-12-06.md", "Log", "type: log"),
-            note("bulletin/2026-12-06.md", "Day", "type: day"),
+            note(&format!("log/{today}.md"), "Log", "type: log"),
+            note(&format!("bulletin/{today}.md"), "Day", "type: day"),
         ];
         tab.set_snapshot(room, Ok(snapshot(notes)));
         tab.settle_graph();
-        let hidden = |tab: &MemoryTab| {
+        let visible_sessions = |tab: &MemoryTab| {
             tab.graph_notes()
                 .iter()
-                .filter(|n| is_session_path(&n.path))
+                .filter(|n| n.path.starts_with("sessions/"))
                 .count()
+        };
+        let has_log = |tab: &MemoryTab| {
+            tab.graph_notes()
+                .iter()
+                .any(|n| n.path.starts_with("log/"))
         };
         let has_bulletin = |tab: &MemoryTab| {
             tab.graph_notes()
                 .iter()
                 .any(|n| n.path.starts_with("bulletin/"))
         };
-        // Default: no sessions/ or log/ notes, bulletin/ visible.
-        assert!(!tab.graph_show_sessions);
-        assert_eq!(hidden(&tab), 0);
-        assert!(has_bulletin(&tab));
-        assert_eq!(tab.graph_notes().len(), 3);
+        // Default: SessionAge::None, bulletin off, log/ always hidden.
+        assert_eq!(tab.graph_filter.sessions, SessionAge::None);
+        assert!(!tab.graph_filter.bulletin);
+        assert_eq!(tab.graph.whole_len(), 5, "all notes stay in graph for heat");
+        assert_eq!(visible_sessions(&tab), 0);
+        assert!(!has_log(&tab));
+        assert!(!has_bulletin(&tab));
+        assert_eq!(tab.graph_notes().len(), 2);
         assert_eq!(tab.bulletin_entries().len(), 1);
 
-        tab.toggle_graph_sessions();
-        tab.settle_graph();
-        assert!(tab.graph_show_sessions);
-        assert_eq!(hidden(&tab), 2);
-        assert!(has_bulletin(&tab));
-        assert_eq!(tab.graph_notes().len(), 5);
-
-        tab.toggle_graph_sessions();
-        tab.settle_graph();
-        assert!(!tab.graph_show_sessions);
-        assert!(tab.show_logs);
+        // Switching session age reveals sessions without showing log/ or bulletin/.
+        tab.set_session_age(SessionAge::Days7);
+        assert_eq!(visible_sessions(&tab), 1);
+        assert!(!has_log(&tab));
+        assert!(!has_bulletin(&tab));
         assert_eq!(tab.graph_notes().len(), 3);
+
+        // Toggling bulletin reveals bulletin/ while log/ stays hidden.
+        tab.toggle_bulletin();
+        assert!(tab.graph_filter.bulletin);
+        assert!(has_bulletin(&tab));
+        assert!(!has_log(&tab));
+        assert_eq!(tab.graph_notes().len(), 4);
+
+        // Switching back to SessionAge::None hides sessions again; sidebar lists stay intact.
+        tab.set_session_age(SessionAge::None);
+        tab.toggle_bulletin();
+        assert!(tab.show_logs);
+        assert_eq!(tab.graph_notes().len(), 2);
         assert_eq!(tab.bulletin_entries().len(), 1);
         assert_eq!(tab.recent_sessions().jobs.len(), 1);
+    }
+
+    #[test]
+    fn toggling_graph_filter_preserves_positions_and_importance_heat() {
+        let mut tab = MemoryTab::default();
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        let notes = vec![
+            note("files/cold.md", "Cold", "type: file"),
+            note("files/hot.md", "Hot", "type: file"),
+            note(
+                "sessions/2026-12-08-s1.md",
+                "Ref [[files/hot]]",
+                "type: session\ncreated: 2026-12-08",
+            ),
+            note(
+                "sessions/2026-12-08-s2.md",
+                "Ref [[files/hot]]",
+                "type: session\ncreated: 2026-12-08",
+            ),
+        ];
+        tab.set_snapshot(room, Ok(snapshot(notes)));
+        tab.settle_graph();
+        tab.graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [800.0, 600.0],
+        });
+        tab.graph.show();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while tab.graph.advance(Instant::now()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Hidden sessions still contribute heat to files/hot.md.
+        let cold = tab.graph.index_of("files/cold.md").unwrap();
+        let hot = tab.graph.index_of("files/hot.md").unwrap();
+        let s1 = tab.graph.index_of("sessions/2026-12-08-s1.md").unwrap();
+        assert!(!tab.graph.is_visible(s1));
+        assert!(
+            tab.graph.importance.score_of(hot) > tab.graph.importance.score_of(cold),
+            "hidden sessions must still add importance heat"
+        );
+
+        let positions_before = tab.graph.positions().to_vec();
+        let scores_before = tab.graph.importance.score.clone();
+        let build_before = tab.graph.build_id();
+
+        // Toggling filters must not trigger a rebuild, reset positions, or alter importance.
+        tab.set_session_age(SessionAge::All);
+        assert!(tab.graph.is_visible(s1));
+        assert!(matches!(
+            tab.next_graph_step(Instant::now()),
+            GraphStep::Idle
+        ));
+        assert_eq!(tab.graph.build_id(), build_before);
+        assert_eq!(tab.graph.positions(), positions_before.as_slice());
+        assert_eq!(tab.graph.importance.score, scores_before);
+
+        // Hidden nodes are skipped by node_at.
+        tab.set_session_age(SessionAge::None);
+        assert!(!tab.graph.is_visible(s1));
+        let s1_screen = tab.graph.to_screen(tab.graph.positions()[s1]);
+        assert_ne!(tab.graph.node_at(s1_screen), Some(s1));
+        let hot_screen = tab.graph.to_screen(tab.graph.positions()[hot]);
+        assert_eq!(tab.graph.node_at(hot_screen), Some(hot));
+    }
+
+    #[test]
+    fn selecting_hidden_note_temporarily_reveals_it() {
+        let mut tab = MemoryTab::default();
+        let room = Path::new("/tmp/room");
+        tab.show_room(room);
+        let notes = vec![
+            note("files/a.md", "A", "type: file"),
+            note(
+                "sessions/2026-12-08-hidden.md",
+                "Hidden session",
+                "type: session\ncreated: 2026-12-08",
+            ),
+        ];
+        tab.set_snapshot(room, Ok(snapshot(notes)));
+        tab.settle_graph();
+        let hidden_idx = tab.graph.index_of("sessions/2026-12-08-hidden.md").unwrap();
+        assert!(!tab.graph.is_visible(hidden_idx));
+        assert_eq!(tab.graph_filter.temp_revealed, None);
+
+        // Selecting the hidden note sets temp_revealed and makes it visible.
+        tab.select("sessions/2026-12-08-hidden.md");
+        assert_eq!(
+            tab.graph_filter.temp_revealed.as_deref(),
+            Some("sessions/2026-12-08-hidden.md")
+        );
+        assert!(tab.graph.is_visible(hidden_idx));
+
+        // Selecting a visible note clears temp_revealed and hides the session again.
+        tab.select("files/a.md");
+        assert_eq!(tab.graph_filter.temp_revealed, None);
+        assert!(!tab.graph.is_visible(hidden_idx));
+    }
+
+    #[test]
+    fn graph_filter_persists_to_configured_path_without_temp_revealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph-filters.toml");
+        let mut tab = MemoryTab::with_filter_path(path.clone());
+        tab.set_session_age(SessionAge::Days7);
+        tab.toggle_bulletin();
+        tab.toggle_graph_folder("files");
+        tab.set_temp_revealed(Some("log/x.md".into()));
+
+        let reloaded = MemoryTab::with_filter_path(path);
+        assert_eq!(reloaded.graph_filter.sessions, SessionAge::Days7);
+        assert!(reloaded.graph_filter.bulletin);
+        assert!(reloaded.graph_filter.hidden_folders.contains("files"));
+        assert_eq!(reloaded.graph_filter.temp_revealed, None);
     }
 
     #[test]
@@ -3064,7 +3391,7 @@ pub(crate) mod tests {
         // Clustered and spread points, with duplicates.
         let mut points: Vec<Vec2> = (0..GRID_MIN * 2).map(|_| [next(), next() * 0.3]).collect();
         points.extend(std::iter::repeat_n([12.5, -3.0], 50));
-        let space = Space::build(&points, &vec![0; points.len()], 1);
+        let space = Space::build(&points, &vec![0; points.len()], 1, &[]);
         assert!(space.indexed());
         for (lo, hi) in [
             ([-50.0, -50.0], [80.0, 20.0]),
@@ -3090,7 +3417,7 @@ pub(crate) mod tests {
         assert_eq!(count, points.len());
         assert!((f64::from(center[0]) - mean[0] / n).abs() < 1e-2);
         // Small graphs are not indexed.
-        assert!(!Space::build(&points[..10], &[0; 10], 1).indexed());
+        assert!(!Space::build(&points[..10], &[0; 10], 1, &[]).indexed());
 
         // Clusters: every node in exactly one, found by a rectangle, links once per pair.
         let edges: Vec<(usize, usize)> = (1..points.len()).map(|i| (i, i / 2)).collect();
@@ -3098,7 +3425,7 @@ pub(crate) mod tests {
             score: vec![0.0; points.len()],
             rank: (0..points.len() as u32).collect(),
         };
-        let clusters = Clusters::build(&points, &rank, &edges, 64.0);
+        let clusters = Clusters::build(&points, &rank, &edges, &[], 64.0);
         let total: u32 = clusters.points.iter().map(|cluster| cluster.count).sum();
         assert_eq!(total as usize, points.len());
         let mut all = Vec::new();
@@ -3361,10 +3688,10 @@ pub(crate) mod tests {
         assert_eq!(tab.notes().len(), N);
         drop(retired);
 
-        // The toggle is as cheap: it asks, and the job does the work.
+        // Filtering updates only the visibility mask without rebuilding the graph.
         let start = Instant::now();
-        tab.toggle_graph_sessions();
-        assert!(start.elapsed() < Duration::from_millis(5));
+        tab.set_session_age(SessionAge::All);
+        assert!(start.elapsed() < Duration::from_millis(50));
         assert_eq!(tab.graph.len(), N, "not rebuilt on the UI thread");
     }
 
@@ -3411,9 +3738,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_rebuild_for_a_room_that_was_left_is_dropped() {
-        let (mut tab, _) = tab_with(10);
+        let (mut tab, room) = tab_with(10);
         tab.gate.forget_clock();
-        tab.toggle_graph_sessions();
+        assert!(tab.set_snapshot(room, Ok(snapshot(synthetic_notes(11, 1)))));
         let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
             panic!("due");
         };

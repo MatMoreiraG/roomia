@@ -11,6 +11,7 @@ use super::widgets::hsla;
 use crate::{
     state::{
         graph_density::Budget,
+        graph_filter::hidden_neighbors,
         graph_importance::world_radius,
         graph_lens::Lens,
         graph_sim::{Camera, Vec2},
@@ -254,7 +255,7 @@ pub(super) fn build_scene(
     let mut mask = vec![false; if indexed && !points { n } else { 0 }];
     {
         let mut consider = |index: usize| {
-            if index >= n || !inside(at(index), radius(index) + 2.0) {
+            if index >= n || !graph.is_visible(index) || !inside(at(index), radius(index) + 2.0) {
                 return;
             }
             if let Some(seen) = mask.get_mut(index) {
@@ -402,6 +403,9 @@ pub(super) fn build_scene(
     };
     for edge in candidates {
         let (from, to) = graph.edges[edge];
+        if !graph.is_visible(from) || !graph.is_visible(to) {
+            continue;
+        }
         let touches = hover.is_some_and(|hover| hover == from || hover == to);
         let ghostly = graph.is_ghost(from) || graph.is_ghost(to);
         add_link(from, at(from), at(to), touches, ghostly);
@@ -598,12 +602,18 @@ pub(super) fn build_scene(
         let hovered = hover == Some(index);
         let quiet = hover.is_some() && !lit_here;
         let p = at(index);
-        labels.push(LabelDraw {
-            text: if hovered {
-                info.title.clone()
+        let text: SharedString = if hovered {
+            let hidden = hidden_neighbors(index, &graph.edges, &graph.visible_mask);
+            if hidden > 0 {
+                format!("{} (+{hidden} hidden)", info.title).into()
             } else {
-                info.stem.clone()
-            },
+                info.title.clone()
+            }
+        } else {
+            info.stem.clone()
+        };
+        labels.push(LabelDraw {
+            text,
             at: [
                 p[0],
                 p[1] + radius(index) * if hovered { 1.25 } else { 1.0 } + 3.0,
@@ -2074,5 +2084,58 @@ mod tests {
                 frame_cost(&mut graph, &notes, &theme, text.as_ref(), true),
             );
         }
+    }
+
+    #[test]
+    fn hidden_nodes_and_edges_are_skipped_and_hover_shows_hidden_neighbor_count() {
+        let mk = |path: &str, body: &str| MemoryNote {
+            path: path.into(),
+            note: Note::parse(&format!("---\nsummary: {path}\n---\n{body}")),
+            state: Staleness::Fresh,
+        };
+        let notes = vec![
+            mk("files/a.md", "Links [[files/b]]"),
+            mk("files/b.md", "Target"),
+            mk("sessions/2026-12-08-s1.md", "Links [[files/a]]"),
+            mk("sessions/2026-12-08-s2.md", "Links [[files/a]]"),
+        ];
+        let mut graph = settled(&notes);
+        let theme = crate::theme::Theme::default();
+        let b = budget(Density::High);
+
+        // Hide the two session notes (indices 2 and 3).
+        graph.set_visible_mask(vec![true, true, false, false]);
+        let scene = build_scene(&graph, None, &theme, &b);
+        assert_eq!(scene.nodes.len(), 2, "only visible nodes are drawn");
+        let edge_count: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
+        assert_eq!(edge_count, 1, "edges to hidden nodes are not drawn");
+
+        // Hover node 0 (files/a.md), which has 2 hidden session neighbors.
+        graph.hover = Some(0);
+        let hovered_scene = build_scene(&graph, None, &theme, &b);
+        let hovered_label = hovered_scene
+            .labels
+            .iter()
+            .find(|label| label.bold)
+            .expect("hovered node has a bold label");
+        assert!(
+            hovered_label.text.ends_with(" (+2 hidden)"),
+            "expected (+2 hidden) suffix, got: {}",
+            hovered_label.text
+        );
+
+        // Hover node 1 (files/b.md), which has 0 hidden neighbors: no suffix.
+        graph.hover = Some(1);
+        let clean_scene = build_scene(&graph, None, &theme, &b);
+        let clean_label = clean_scene
+            .labels
+            .iter()
+            .find(|label| label.bold)
+            .expect("hovered node has a bold label");
+        assert!(
+            !clean_label.text.contains("hidden"),
+            "unexpected hidden suffix: {}",
+            clean_label.text
+        );
     }
 }

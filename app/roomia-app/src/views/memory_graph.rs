@@ -8,9 +8,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, ContentMask, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent,
-    Styled, canvas, div, fill, prelude::*, px,
+    AnyElement, ContentMask, Context, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
+    ScrollEvent, Styled, canvas, div, fill, prelude::*, px,
 };
 
 use super::{
@@ -22,6 +22,7 @@ use super::{
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
+use crate::state::graph_filter::{SessionAge, visible_counts};
 use crate::state::graph_lens::Lens;
 use crate::state::graph_map::{BiomeMap, MapCache, MapInput};
 use crate::state::graph_prepare::{CardLimits, card_radius};
@@ -118,6 +119,16 @@ impl RoomiaApp {
             graph_state.hover.is_some()
         };
         let dragging = !matches!(graph_state.drag, Drag::None);
+        let (visible_total, vault_total) = if graph_state.whole_visible_mask().is_empty() {
+            (graph_state.whole_len(), graph_state.whole_len())
+        } else {
+            visible_counts(graph_state.whole_visible_mask())
+        };
+        let shown_notes = if graph_state.visible_mask.is_empty() {
+            graph_state.len()
+        } else {
+            visible_counts(&graph_state.visible_mask).0
+        };
         let open = graph_state
             .region()
             .map(|open| (open.name.clone(), open.own, open.ghosts()));
@@ -128,8 +139,7 @@ impl RoomiaApp {
                 graph_state.camera.zoom * 100.0
             ),
             None => format!(
-                "{} notes · {} links · {:.0}%",
-                graph_state.len(),
+                "{shown_notes} notes · {} links · {:.0}%",
                 graph_state.edges.len(),
                 graph_state.camera.zoom * 100.0
             ),
@@ -186,6 +196,153 @@ impl RoomiaApp {
             .text_color(hsla(c.faint))
             .child(status);
         let folders = graph_state.folders.clone();
+        let filter = self.memory.graph_filter.clone();
+        let writers = self.memory.graph_writers();
+        let chip_style = |active: bool| {
+            let (bg, fg) = if active {
+                (c.accent.alpha(0.18), c.accent)
+            } else {
+                (c.raised.alpha(0.0), c.faint)
+            };
+            (bg, fg)
+        };
+        let filter_bar = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(s.pad_small))
+            .px(px(s.pad))
+            .py(px(s.small))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .text_size(px(s.text_small))
+            .text_color(hsla(c.faint))
+            // Session age selector: none / 3d / 7d / 30d / all.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(s.tiny))
+                    .child("Sessions:")
+                    .children(SessionAge::ALL.into_iter().map(|age| {
+                        let active = filter.sessions == age;
+                        let (bg, fg) = chip_style(active);
+                        div()
+                            .id(ElementId::Name(
+                                format!("memory-graph-sessions-{}", age.as_str()).into(),
+                            ))
+                            .px(px(s.small))
+                            .py(px(2.0))
+                            .rounded(px(theme.radii.button))
+                            .cursor_pointer()
+                            .bg(hsla(bg))
+                            .text_color(hsla(fg))
+                            .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                            .child(age.as_str())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.memory.set_session_age(age);
+                                cx.notify();
+                            }))
+                    })),
+            )
+            // Bulletin toggle (default off).
+            .child({
+                let active = filter.bulletin;
+                let (bg, fg) = chip_style(active);
+                div()
+                    .id("memory-graph-bulletin")
+                    .px(px(s.small))
+                    .py(px(2.0))
+                    .rounded(px(theme.radii.button))
+                    .cursor_pointer()
+                    .bg(hsla(bg))
+                    .text_color(hsla(fg))
+                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .child("Bulletin")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.memory.toggle_bulletin();
+                        cx.notify();
+                    }))
+            })
+            // Compact inactive status toggle (hide superseded/removed/rejected, default on).
+            .child({
+                let active = filter.hide_inactive_status;
+                let (bg, fg) = chip_style(active);
+                div()
+                    .id("memory-graph-inactive")
+                    .px(px(s.small))
+                    .py(px(2.0))
+                    .rounded(px(theme.radii.button))
+                    .cursor_pointer()
+                    .bg(hsla(bg))
+                    .text_color(hsla(fg))
+                    .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .child("Hide inactive")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.memory.toggle_inactive_status();
+                        cx.notify();
+                    }))
+            })
+            // Writer filter chips when writers exist.
+            .when(!writers.is_empty(), |bar| {
+                let all_active = filter.writers.is_empty();
+                let (all_bg, all_fg) = chip_style(all_active);
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(s.tiny))
+                        .child("Writer:")
+                        .child(
+                            div()
+                                .id("memory-graph-writer-all")
+                                .px(px(s.small))
+                                .py(px(2.0))
+                                .rounded(px(theme.radii.button))
+                                .cursor_pointer()
+                                .bg(hsla(all_bg))
+                                .text_color(hsla(all_fg))
+                                .when(!all_active, |el| {
+                                    el.hover(|style| style.bg(hsla(c.hover)))
+                                })
+                                .child("All")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.memory.clear_writers();
+                                    cx.notify();
+                                })),
+                        )
+                        .children(writers.into_iter().map(|writer| {
+                            let active = filter.writers.contains(&writer);
+                            let (bg, fg) = chip_style(active);
+                            let name = writer.clone();
+                            div()
+                                .id(ElementId::Name(
+                                    format!("memory-graph-writer-{writer}").into(),
+                                ))
+                                .px(px(s.small))
+                                .py(px(2.0))
+                                .rounded(px(theme.radii.button))
+                                .cursor_pointer()
+                                .bg(hsla(bg))
+                                .text_color(hsla(fg))
+                                .when(!active, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                                .child(writer)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.memory.toggle_writer(&name);
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+            // Visible count indicator.
+            .child(
+                div()
+                    .ml_auto()
+                    .text_color(hsla(c.faint))
+                    .child(format!("{visible_total} of {vault_total} visible")),
+            );
         // In an open region the legend starts with where the reader is, `vault / name`; the
         // "vault" part is a link back to the map, as Esc and "Back to map" are.
         let path = open.map(|(name, ..)| {
@@ -218,21 +375,48 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
             .children(path)
-            .children(folders.into_iter().map(|folder| {
-                let color = c.folder_color(&folder);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(s.tiny))
-                    .child(div().size(px(s.status_dot)).rounded_full().bg(hsla(color)))
-                    .child(folder)
-            }));
+            .children(
+                folders
+                    .into_iter()
+                    .filter(|folder| folder != "log")
+                    .map(|folder| {
+                        let hidden = filter.hidden_folders.contains(&folder);
+                        let color = if hidden {
+                            c.folder_color(&folder).fade(0.25)
+                        } else {
+                            c.folder_color(&folder)
+                        };
+                        let text_color = if hidden {
+                            c.faint.fade(0.45)
+                        } else {
+                            c.faint
+                        };
+                        let name = folder.clone();
+                        div()
+                            .id(ElementId::Name(
+                                format!("memory-graph-folder-{folder}").into(),
+                            ))
+                            .flex()
+                            .items_center()
+                            .gap(px(s.tiny))
+                            .cursor_pointer()
+                            .text_color(hsla(text_color))
+                            .when(hidden, |el| el.line_through())
+                            .child(div().size(px(s.status_dot)).rounded_full().bg(hsla(color)))
+                            .child(folder)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.memory.toggle_graph_folder(&name);
+                                cx.notify();
+                            }))
+                    }),
+            );
         div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
+            .child(filter_bar)
             .child(
                 div()
                     .id("memory-graph")
@@ -398,10 +582,11 @@ impl RoomiaApp {
             return;
         }
         let stamp = (graph.build_id(), snapshot.map_seed);
+        let filter_rev = graph.filter_rev();
         if graph
             .map_level
             .as_ref()
-            .is_some_and(|level| level.built_for == stamp)
+            .is_some_and(|level| level.built_for == stamp && level.filter_rev == filter_rev)
         {
             return;
         }
@@ -419,7 +604,13 @@ impl RoomiaApp {
                 faded: info[index].faded,
             })
             .collect();
-        let level = MapLevel::build(map, &notes, stamp);
+        let level = MapLevel::build_visible(
+            map,
+            &notes,
+            graph.whole_visible_mask(),
+            stamp,
+            filter_rev,
+        );
         self.memory.graph.map_level = Some(Rc::new(level));
     }
 

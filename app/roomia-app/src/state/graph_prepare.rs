@@ -28,7 +28,7 @@ use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
 use super::map_level::{MapNote, map_input, region_slots};
 use super::memory::{
     Clusters, FOLDERS, GRAPH_SEED, MemoryNote, NodeInfo, Snapshot, default_selection, folder_group,
-    graph_edges, is_faded, is_rebuilt, is_session_path, is_thick_border, note_folder, note_title,
+    graph_edges, is_faded, is_rebuilt, is_thick_border, note_folder, note_title,
 };
 
 /// The shortest time between two graph rebuilds: ten a second at most.
@@ -214,7 +214,6 @@ type Shared = Arc<Result<Snapshot, String>>;
 pub struct GraphJob {
     pub(super) epoch: u64,
     snapshot: Shared,
-    show_sessions: bool,
     selected: Option<String>,
     /// Snapshots the UI thread replaced; freeing them here keeps that work off it.
     discard: Vec<Shared>,
@@ -236,25 +235,26 @@ impl GraphJob {
     pub(super) fn new(
         epoch: u64,
         snapshot: Shared,
-        show_sessions: bool,
         selected: Option<String>,
         discard: Vec<Shared>,
     ) -> Self {
         Self {
             epoch,
             snapshot,
-            show_sessions,
             selected,
             discard,
         }
     }
 
     /// The whole preparation. Runs on a background thread.
+    ///
+    /// Edges and importance are computed once over the entire vault ("heat without node"),
+    /// so backlinks from hidden sessions/notes still contribute to importance and toggling
+    /// [`super::graph_filter::GraphFilter`] never rebuilds physics.
     pub fn run(self) -> BuiltGraph {
         let Self {
             epoch,
             snapshot,
-            show_sessions,
             selected,
             discard,
         } = self;
@@ -263,14 +263,8 @@ impl GraphJob {
             Ok(snapshot) => (&snapshot.notes, &snapshot.critical, snapshot.map_seed),
             Err(_) => (&[], &[], 0),
         };
-        let (indices, filtered): (Vec<usize>, Vec<MemoryNote>) = notes
-            .iter()
-            .enumerate()
-            .filter(|(_, note)| show_sessions || !is_session_path(&note.path))
-            .map(|(index, note)| (index, note.clone()))
-            .unzip();
-        let graph = PreparedGraph::build(&filtered, critical, indices, map_seed);
-        drop(filtered);
+        let indices: Vec<usize> = (0..notes.len()).collect();
+        let graph = PreparedGraph::build(notes, critical, indices, map_seed);
         let keep_selected = selected
             .as_ref()
             .is_some_and(|path| notes.iter().any(|note| &note.path == path));
@@ -432,6 +426,7 @@ impl PreviewJob {
                     positions,
                     &self.importance,
                     &self.input.edges,
+                    &[],
                     2f32.powi(level),
                 ))
             },
