@@ -1202,11 +1202,15 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
 mod tests {
     use super::*;
     use crate::state::graph_density::{Density, budget};
+    use crate::state::graph_prepare::PreparedGraph;
+    use crate::state::graph_sim::{GraphSim, Params};
     use crate::state::map_level::tests::{
         FOLDERS as MAP_FOLDERS, level as map_level_of, notes as map_notes,
     };
     use crate::state::map_level::{self, MAP_ZOOM};
-    use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
+    use crate::state::memory::tests::{
+        REALISTIC_MIX, realistic_folders, realistic_vault, synthetic_notes, synthetic_notes_worded,
+    };
     use crate::state::memory::{Viewport, note_title};
     use roomia_core::vault::{note::Note, stale::Staleness};
     use std::collections::BTreeSet;
@@ -2229,5 +2233,209 @@ mod tests {
         assert!(sub_scene.lands.is_empty());
         assert!(sub_scene.region_labels.is_empty());
         assert!(!sub_scene.nodes.is_empty());
+    }
+
+    /// `build_scene` timed over `rounds` frames; returns the mean ms and the last scene.
+    fn scene_cost(
+        graph: &GraphState,
+        theme: &crate::theme::Theme,
+        budget: &Budget,
+        rounds: usize,
+    ) -> (f64, Scene) {
+        let mut total = Duration::ZERO;
+        let mut last = Scene::default();
+        for _ in 0..rounds {
+            let started = Instant::now();
+            last = build_scene(graph, None, theme, budget);
+            total += started.elapsed();
+        }
+        (total.as_secs_f64() * 1000.0 / rounds as f64, last)
+    }
+
+    /// What a scene drew, for the bench's report line.
+    fn drawn_counts(scene: &Scene) -> (usize, usize, usize) {
+        (
+            scene.nodes.len(),
+            scene.labels.len() + scene.folders.len(),
+            scene.edges.iter().map(|batch| batch.edges.len()).sum(),
+        )
+    }
+
+    /// T54 scale check on a realistic vault (the folder skew and hub links of
+    /// `memory::tests::realistic_vault`): prepare and apply, the biome map and Map level,
+    /// time to the first Region-level frame, frame cost at the Map and Region levels, and
+    /// one sim step, at 5,000 and 50,000 notes. Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml t54_scale_check -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run by hand in release"]
+    fn t54_scale_check_5k_and_50k() {
+        let theme = crate::theme::Theme::default();
+        let high = budget(Density::High);
+        for n in [5_000usize, 50_000] {
+            let notes = realistic_vault(n, 42);
+            let started = Instant::now();
+            let prepared = PreparedGraph::build(&notes, &[], (0..notes.len()).collect(), 0);
+            let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let mut graph = GraphState::default();
+            graph.lens = Lens::OFF;
+            let started = Instant::now();
+            graph.apply(prepared);
+            let apply_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+            // The Map level's inputs and build, as the view's `prepare_map_level` does,
+            // plus the biome map on its own.
+            let map_notes: Vec<map_level::MapNote> = (0..graph.len())
+                .map(|i| map_level::MapNote {
+                    folder: graph.info[i].folder.as_ref(),
+                    salt: i as u64,
+                    rank: graph.importance.rank_of(i),
+                    score: graph.importance.score_of(i),
+                    faded: graph.info[i].faded,
+                })
+                .collect();
+            let started = Instant::now();
+            let input = map_level::map_input(0, &map_notes);
+            let _biome = crate::state::graph_map::build(&input);
+            let biome_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let started = Instant::now();
+            let map = graph.map().cloned().expect("the graph has a map");
+            let level = MapLevel::build(map, &map_notes, (graph.build_id(), 0));
+            let level_ms = started.elapsed().as_secs_f64() * 1000.0;
+            graph.map_level = Some(std::rc::Rc::new(level));
+
+            // Time to the first Region-level frame: physics publishes, the camera fits and
+            // zooms in, one scene builds.
+            graph.viewport.set(Viewport {
+                origin: [0.0, 0.0],
+                size: [1200.0, 800.0],
+            });
+            let started = Instant::now();
+            graph.show();
+            let deadline = started + Duration::from_secs(180);
+            while graph.positions().is_empty() {
+                assert!(Instant::now() < deadline, "{n}: physics never published");
+                graph.advance(Instant::now());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            graph.hide();
+            graph.poll();
+            graph.camera.fit();
+            settle_camera(&mut graph);
+            graph
+                .camera
+                .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom.max(0.01));
+            settle_camera(&mut graph);
+            assert_eq!(graph.level(), Level::Region);
+            let first = build_scene(&graph, None, &theme, &high);
+            let first_frame_ms = started.elapsed().as_secs_f64() * 1000.0;
+            assert!(!first.nodes.is_empty(), "{n}: empty first frame");
+            if n >= 50_000 {
+                assert!(
+                    first_frame_ms < 1_000.0,
+                    "first Region-level frame {first_frame_ms:.1} ms at {n}"
+                );
+            }
+
+            // Steady-state frames: the whole vault at the Map level, then zoomed in.
+            graph
+                .camera
+                .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+            settle_camera(&mut graph);
+            assert_eq!(graph.level(), Level::Map);
+            let map_level = graph.map_level.clone().unwrap();
+            let lands = map_level.regions.iter().filter(|r| r.notes > 0).count();
+            let dots: usize = map_level.regions.iter().map(|r| r.dots.len()).sum();
+            let (map_ms, map_scene) = scene_cost(&graph, &theme, &high, 10);
+            let (map_nodes, map_labels, _) = drawn_counts(&map_scene);
+            let region_labels = map_scene.region_labels.len();
+            graph
+                .camera
+                .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom);
+            settle_camera(&mut graph);
+            assert_eq!(graph.level(), Level::Region);
+            let (region_ms, region_scene) = scene_cost(&graph, &theme, &high, 10);
+            let (region_nodes, region_labels_n, region_edges) = drawn_counts(&region_scene);
+
+            println!(
+                "{n} notes, {} links: prepare {prepare_ms:.1} ms, apply {apply_ms:.1} ms, \
+                 biome map {biome_ms:.1} ms, map level {level_ms:.1} ms, first Region frame \
+                 {first_frame_ms:.1} ms; Map frame {map_ms:.2} ms ({lands} lands, {dots} dots, \
+                 {region_labels} names, {map_nodes} nodes, {map_labels} labels), Region frame \
+                 {region_ms:.2} ms ({region_nodes} nodes, {region_labels_n} labels, \
+                 {region_edges} edges)",
+                graph.edges.len(),
+            );
+            if n == 5_000 {
+                let mut sim = GraphSim::new(graph.input(), 1, Params::for_nodes(n));
+                let started = Instant::now();
+                for _ in 0..120 {
+                    sim.step();
+                }
+                println!(
+                    "  sim_step {:.3} ms/step",
+                    started.elapsed().as_secs_f64() * 1000.0 / 120.0
+                );
+            }
+        }
+    }
+
+    /// T54 map-level scale check: one million notes as map entries only (folder, salt,
+    /// rank, score — no `MemoryNote` bodies) through the importance weights, the biome
+    /// map, the Map level's dots and one Map-level scene. Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml t54_scale_check_1m_map_level -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing; run by hand in release"]
+    fn t54_scale_check_1m_map_level() {
+        let n = 1_000_000usize;
+        let theme = crate::theme::Theme::default();
+        let started = Instant::now();
+        let folders = realistic_folders(n, 7);
+        // Importance-like scores per folder (type weight plus link heat folded in); the
+        // rank is the index order, which is all the dots' ordering needs.
+        let score_of = |folder: usize| match REALISTIC_MIX[folder].0 {
+            "concepts" | "decisions" => 1.7,
+            "rules" | "traps" => 1.5,
+            "open" => 1.2,
+            "files" => 0.9,
+            "other" => 0.8,
+            "sessions" => 0.5,
+            _ => 0.4,
+        };
+        let notes: Vec<map_level::MapNote> = (0..n)
+            .map(|i| {
+                let folder = folders[i];
+                let hash = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                map_level::MapNote {
+                    folder: REALISTIC_MIX[folder].0,
+                    salt: hash,
+                    rank: i as u32,
+                    score: score_of(folder) + ((hash >> 40) as f32) * (1.0 / 16_777_216.0),
+                    faded: i % 211 == 0,
+                }
+            })
+            .collect();
+        let entries_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let input = map_level::map_input(7, &notes);
+        let map = std::sync::Arc::new(crate::state::graph_map::build(&input));
+        let map_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let level = MapLevel::build(map, &notes, (1, 7));
+        let level_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let view = map_view(&level, 1.0);
+        let started = Instant::now();
+        let scene = build_map_scene(&level, &view, None, &theme, &budget(Density::High));
+        let scene_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let dots: usize = level.regions.iter().map(|region| region.dots.len()).sum();
+        println!(
+            "1M map entries in {entries_ms:.1} ms: biome map {map_ms:.1} ms, map level \
+             {level_ms:.1} ms, Map scene {scene_ms:.2} ms ({} lands, {dots} dots, {} names)",
+            scene.lands.len(),
+            scene.region_labels.len(),
+        );
+        assert!(
+            scene_ms < 4.0,
+            "Map-level scene {scene_ms:.2} ms at 1M notes"
+        );
     }
 }

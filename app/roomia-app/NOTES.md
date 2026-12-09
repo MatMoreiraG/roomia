@@ -245,6 +245,32 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
   snapshot in together (`MemoryTab::apply_graph`). `RebuildGate` starts at most ten rebuilds a
   second, one at a time. A big graph's position index is rebuilt at most ten times a second
   while it moves.
+- **Biome map.** Every prepared graph carries a `graph_map::BiomeMap`: one land per vault
+  folder on a fixed hexagonal lattice of anchors (the same folder sits in the same place in
+  every vault; the vault's `map_seed` only bends the coasts). Region size follows the square
+  root of the folder's total importance, weights are quantized in 5% steps, and
+  `graph_map::MapCache` rebuilds only when the quantized input changes. The physics
+  (`graph_sim`) places each note inside its region's mask: links pull, the region's core
+  holds, and a wall keeps notes off neighbouring lands (T48).
+- **Map level.** Zoomed out below `map_level::MAP_ZOOM` the graph draws lands, region names
+  and each region's best dots (`MapLevel`, built once per layout by the view's
+  `prepare_map_level`) instead of note by note. A click on a land opens the region (T51):
+  the physics then runs on that region's notes alone, links to other regions ending at
+  ghosts held just off its coast, and leaving restores every outside note where it was. A
+  region with more than `graph_map::SUBREGION_MIN` (1,500) notes subdivides into
+  sub-regions by label propagation (T52) and drills in one more level.
+- **Graph filter.** `graph_filter::GraphFilter` hides session notes by age, bulletin notes,
+  folders toggled off in the legend and notes by `writer`; a hidden note opened through
+  search stays visible until the filter changes. The choice is per user in
+  `graph-filters.toml` in the roomia config folder and never touches the vault. Filtering
+  never rebuilds physics: it only changes the visibility mask the scene and Map level read.
+- **Rebuild tag.** A note tagged `rebuild` draws a thin muted ring; `writer: rebuild` alone
+  does not (T36).
+- **Scale checks (T54).** `memory::tests::realistic_vault` builds a deterministic vault with
+  the real folder mix and hub-and-spoke links. The ignored benches measure prepare/apply,
+  the biome map and Map level, time to the first Region-level frame, frame cost at both
+  levels and a sim step at 5k/50k notes, plus a 1M-note map-level check:
+  `cargo test --release --manifest-path app/roomia-app/Cargo.toml -- --ignored t54_scale_check --nocapture`.
 
 ## Theme
 
