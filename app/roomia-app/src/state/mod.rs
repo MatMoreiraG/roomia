@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod closing;
 pub mod dropdown;
 pub mod existing;
+pub mod graph_entry;
 pub mod graph_importance;
 pub mod graph_lens;
 pub mod graph_sim;

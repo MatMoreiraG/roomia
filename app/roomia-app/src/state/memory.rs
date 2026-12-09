@@ -136,6 +136,8 @@ pub struct GraphState {
     pub importance: Importance,
     /// The largest radius any node can have, in world units.
     pub max_world_radius: f32,
+    /// Entry pages (see `graph_entry`): no links in the graph, born at the centre.
+    pub entry: Vec<bool>,
     /// Linked notes, both directions, per note.
     pub neighbours: Vec<Vec<usize>>,
     /// Index into [`FOLDERS`], or `FOLDERS.len()` for anything else.
@@ -489,7 +491,8 @@ impl Space {
 
 impl GraphState {
     pub(crate) fn set_notes(&mut self, notes: &[MemoryNote], critical: &[String]) {
-        self.edges = graph_edges(notes);
+        self.entry = super::graph_entry::entry_flags(notes);
+        self.edges = super::graph_entry::without_entry_edges(graph_edges(notes), &self.entry);
         self.degree = vec![0; notes.len()];
         self.importance = importance(
             notes,
@@ -574,6 +577,7 @@ impl GraphState {
             groups: self.groups.clone(),
             group_count,
             edges: self.edges.clone(),
+            center: self.entry.clone(),
         };
         if self.hover.is_some_and(|hover| hover >= notes.len()) {
             self.hover = None;
@@ -1924,6 +1928,90 @@ pub(crate) mod tests {
         assert!(graph.radius(1) >= graph.radius(2));
         assert_eq!(screen_radius(4.0, 0.0001), 1.6);
         assert_eq!(screen_radius(18.0, 100.0), 30.0);
+    }
+
+    fn entry_vault(with_index: Option<(&str, &str)>) -> Vec<MemoryNote> {
+        let mut notes = Vec::new();
+        if let Some((path, front)) = with_index {
+            let links: Vec<String> = (0..200)
+                .map(|i| format!("[[{}/n{i}]]", ["knowledge", "decisions", "log"][i % 3]))
+                .collect();
+            notes.push(note(path, &links.join(" "), front));
+        }
+        for i in 0..200 {
+            let link = if i > 0 {
+                format!("[[{}/n{}]]", ["knowledge", "decisions", "log"][(i - 1) % 3], i - 1)
+            } else {
+                String::new()
+            };
+            notes.push(note(
+                &format!("{}/n{i}.md", ["knowledge", "decisions", "log"][i % 3]),
+                &link,
+                "",
+            ));
+        }
+        notes
+    }
+
+    #[test]
+    fn entry_pages_are_left_out_of_edges_and_importance() {
+        let plain = entry_vault(None);
+        let mut base = GraphState::default();
+        base.set_notes(&plain, &[]);
+        for (path, front) in [
+            ("index.md", ""),
+            ("Start.md", ""),
+            ("INDEX.md", ""),
+            ("knowledge/home.md", "type: index"),
+            ("knowledge/home.md", "entry: true"),
+        ] {
+            let notes = entry_vault(Some((path, front)));
+            let mut graph = GraphState::default();
+            graph.set_notes(&notes, &[]);
+            // Same links (shifted by the one extra node), none touching the entry page.
+            let shifted: Vec<(usize, usize)> =
+                base.edges.iter().map(|&(a, b)| (a + 1, b + 1)).collect();
+            assert_eq!(graph.edges, shifted, "{path} {front}");
+            assert_eq!(graph.input.edges, shifted);
+            assert_eq!(graph.input.center[0], true);
+            // Importance of everything else is as without the page, which ranks last.
+            assert_eq!(&graph.importance.score[1..], &base.importance.score[..]);
+            assert_eq!(graph.importance.rank_of(0), 200);
+            for i in 0..200 {
+                assert_eq!(graph.importance.rank_of(i + 1), base.importance.rank_of(i));
+            }
+            assert_eq!(world_radius(graph.importance.score_of(0)), WORLD_RADIUS.0);
+            assert_eq!(graph.degree[0], 0);
+        }
+        // Not entries: a nested index.md links count as usual.
+        let notes = entry_vault(Some(("concepts/index.md", "")));
+        let mut graph = GraphState::default();
+        graph.set_notes(&notes, &[]);
+        assert!(!graph.entry[0]);
+        assert_eq!(graph.edges.len(), base.edges.len() + 200);
+    }
+
+    #[test]
+    fn an_entry_page_is_still_a_clickable_node() {
+        let notes = entry_vault(Some(("index.md", "")));
+        let mut graph = GraphState::default();
+        graph.lens = Lens::OFF;
+        graph.set_notes(&notes, &[]);
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [800.0, 600.0],
+        });
+        graph.show();
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        while graph.advance(Instant::now()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert_eq!(graph.positions().len(), 201);
+        let screen = graph.camera.to_screen(graph.positions()[0]);
+        assert!(graph.node_at(screen).is_some());
+        assert_eq!(graph.node_at(screen), Some(0));
+        graph.hide();
     }
 
     #[test]

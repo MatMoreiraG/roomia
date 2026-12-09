@@ -94,9 +94,12 @@ pub fn importance(
     today: NaiveDate,
     p: &ImportanceParams,
 ) -> Importance {
+    let entry = super::graph_entry::entry_flags(notes);
     let mut backlinks = vec![0u32; notes.len()];
     for &(from, to) in edges {
+        // Links from entry pages are not references.
         if from != to
+            && !entry.get(from).copied().unwrap_or(false)
             && let Some(count) = backlinks.get_mut(to)
         {
             *count += 1;
@@ -130,7 +133,7 @@ pub fn importance(
             .any(|prefix| !prefix.is_empty() && path.starts_with(prefix.as_str()))
     };
     let critical_notes: Vec<usize> = (0..notes.len())
-        .filter(|&i| is_critical(&notes[i].path))
+        .filter(|&i| !entry[i] && is_critical(&notes[i].path))
         .collect();
     if !critical_notes.is_empty() {
         let top = (0..notes.len())
@@ -139,6 +142,12 @@ pub fn importance(
             .fold(0.0f32, f32::max);
         for i in critical_notes {
             score[i] = top + 1.0 + (1.0 + backlinks[i] as f32).ln();
+        }
+    }
+    // Entry pages are the least important, whatever their type or date: minimum size, last rank.
+    for (i, &is_entry) in entry.iter().enumerate() {
+        if is_entry {
+            score[i] = -1.0;
         }
     }
     let mut order: Vec<usize> = (0..notes.len()).collect();

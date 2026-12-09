@@ -92,6 +92,8 @@ pub struct GraphInput {
     /// How many groups there are; anchors sit evenly on a circle.
     pub group_count: usize,
     pub edges: Vec<(usize, usize)>,
+    /// Nodes born at the centre of the map instead of near their folder anchor.
+    pub center: Vec<bool>,
 }
 
 /// Alpha after new data arrives in a running layout: warm enough to place new nodes, cool
@@ -113,6 +115,7 @@ pub struct GraphSim {
     groups: Vec<usize>,
     anchors: Vec<Vec2>,
     edges: Vec<(u32, u32)>,
+    center: Vec<bool>,
     /// Per link: its strength and the share of the correction the target takes.
     link_strength: Vec<f32>,
     link_bias: Vec<f32>,
@@ -149,6 +152,7 @@ impl GraphSim {
             groups: Vec::new(),
             anchors: Vec::new(),
             edges: Vec::new(),
+            center: Vec::new(),
             link_strength: Vec::new(),
             link_bias: Vec::new(),
             degree: Vec::new(),
@@ -255,6 +259,9 @@ impl GraphSim {
             });
             let (base, spread) = match neighbour {
                 Some(point) => (point, self.params.link_distance * 0.5),
+                None if input.center.get(index).copied().unwrap_or(false) => {
+                    ([0.0, 0.0], self.params.link_distance * 0.5)
+                }
                 None => (
                     self.anchors[self.groups[index]],
                     self.params.link_distance * (1.0 + (n as f32).sqrt() * 0.15),
@@ -270,6 +277,7 @@ impl GraphSim {
         self.pos = pos;
         self.vel = vel;
         self.keys = input.keys.clone();
+        self.center = input.center.clone();
         if self.pinned.is_some_and(|(node, _)| node >= n) {
             self.pinned = None;
         }
@@ -290,6 +298,7 @@ impl GraphSim {
                 .iter()
                 .map(|&(from, to)| (from as usize, to as usize))
                 .collect(),
+            center: self.center.clone(),
         };
         self.pos.clear();
         self.vel.clear();
@@ -1036,6 +1045,7 @@ mod tests {
             groups: node_groups,
             group_count: groups,
             edges,
+            center: Vec::new(),
         }
     }
 
@@ -1174,6 +1184,7 @@ mod tests {
             groups: vec![0; 5],
             group_count: 1,
             edges: vec![(0, 1)],
+            center: Vec::new(),
         };
         let mut sim = GraphSim::new(&input, 1, Params::default());
         sim.pos.fill([3.0, 3.0]);
