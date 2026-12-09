@@ -18,6 +18,7 @@ pub mod leader_status;
 pub mod line_input;
 pub mod memory;
 pub mod memory_read;
+pub mod note_tree;
 pub mod merge;
 pub mod plan_label;
 pub mod quota_refresh;

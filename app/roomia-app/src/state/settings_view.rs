@@ -158,6 +158,12 @@ pub const APPEARANCE: &[Row] = &[
         "In the sidebar.",
     ),
     row(
+        "layout.memory_list_open",
+        "Memory note list",
+        RowKind::Toggle,
+        "The list of notes beside the Memory tab. Its button there saves this too.",
+    ),
+    row(
         "layout.jobs_panel",
         "Jobs detail panel side",
         RowKind::Choice(&["right", "left"]),

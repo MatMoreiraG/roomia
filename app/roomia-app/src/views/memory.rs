@@ -16,7 +16,7 @@ use super::{
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::memory::{
-        self, BulletinEntry, Folder, MemoryNote, MemoryView, OutcomeTone, RecentSessions,
+        self, BulletinEntry, MemoryNote, MemoryView, OutcomeTone, RecentSessions,
         is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
     },
     theme::Color,
@@ -33,10 +33,9 @@ impl RoomiaApp {
         // below.
         let graph_view = graph.then(|| self.memory_graph_view(cx));
         let search = &self.memory.search;
-        let visible = self.memory.visible_indices();
-        let tree = self.memory.tree();
+        let list_open = theme.layout.memory_list_open;
         let graph_show_sessions = self.memory.graph_show_sessions;
-        let editor = self.memory.editor.as_ref();
+        let editor_open = self.memory.editor.is_some();
 
         let heading = div()
             .flex()
@@ -103,8 +102,13 @@ impl RoomiaApp {
                     })),
                 )
             })
+            .child(
+                button(&theme, "memory-list-toggle", "List", list_open).on_click(cx.listener(
+                    |this, _, _, cx| this.toggle_memory_list(cx),
+                )),
+            )
             .child(self.obsidian_button(cx))
-            .child(if self.memory.saving || editor.is_some() {
+            .child(if self.memory.saving || editor_open {
                 button(&theme, "memory-new", "New note", false)
                     .text_color(hsla(c.faint))
                     .tooltip(tip(
@@ -126,10 +130,10 @@ impl RoomiaApp {
         let search_box = self.memory_search(search, cx);
         let recent = self.memory.recent_sessions();
         let recent_view = (!recent.is_empty()).then(|| self.memory_recent_sessions(&recent, cx));
-        let tree_view = self.memory_tree_view(&tree, &visible, cx);
+        let tree_view = list_open.then(|| self.memory_tree_view(cx));
         let center = if let Some(graph_view) = graph_view {
             graph_view
-        } else if editor.is_some() {
+        } else if editor_open {
             self.memory_editor_view(cx)
         } else if view == MemoryView::Bulletin {
             self.memory_bulletin_view(cx)
@@ -141,19 +145,21 @@ impl RoomiaApp {
             .min_h_0()
             .flex()
             .bg(hsla(theme.backdrop(c.base)))
-            .child(
-                div()
-                    .w(px(s.sidebar_width))
-                    .flex_none()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .border_r_1()
-                    .border_color(hsla(c.line))
-                    .child(search_box)
-                    .when_some(recent_view, |el, panel| el.child(panel))
-                    .child(tree_view),
-            )
+            .when_some(tree_view, |el, tree_view| {
+                el.child(
+                    div()
+                        .w(px(s.sidebar_width))
+                        .flex_none()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .border_r_1()
+                        .border_color(hsla(c.line))
+                        .child(search_box)
+                        .when_some(recent_view, |el, panel| el.child(panel))
+                        .child(tree_view),
+                )
+            })
             .child(center);
 
         let message: Option<(String, Color)> = match self.memory.snapshot() {
@@ -375,24 +381,40 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn memory_tree_view(
-        &self,
-        tree: &[Folder],
-        visible: &[usize],
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut rows = Vec::new();
-        let visible = visible_mask(visible, self.memory.notes().len());
-        for index in self.memory.root_notes() {
-            if is_visible(&visible, index) {
-                rows.push(TreeRow::Note(index, 0));
-            }
-        }
-        for folder in tree {
-            flatten_folder(folder, 0, &visible, &mut rows);
-        }
-        let count = rows.len();
-        let list = uniform_list(
+    /// Shows or hides the note list, and saves the choice in the theme file (`layout.
+    /// memory_list_open`) the way the Settings window saves any layout key.
+    fn toggle_memory_list(&mut self, cx: &mut Context<Self>) {
+        let open = !self.theme.layout.memory_list_open;
+        let mut theme = (*self.theme).clone();
+        theme.layout.memory_list_open = open;
+        self.theme = std::sync::Arc::new(theme);
+        cx.notify();
+        let Some(path) = self.theme_path.clone() else {
+            return;
+        };
+        cx.background_executor()
+            .spawn(async move {
+                let check = |text: &str| crate::theme::Theme::parse(text).map(drop);
+                let saved = roomia_core::settings::TomlFile::load(&path)
+                    .map_err(|error| format!("{error:#}"))
+                    .and_then(|mut file| {
+                        file.set(
+                            "layout.memory_list_open",
+                            toml_edit::Value::from(open),
+                            check,
+                        )
+                        .map_err(|error| format!("{error:?}"))
+                    });
+                if let Err(error) = saved {
+                    eprintln!("theme: could not save layout.memory_list_open: {error}");
+                }
+            })
+            .detach();
+    }
+
+    fn memory_tree_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.memory.tree_rows().len();
+        uniform_list(
             "memory-tree",
             count,
             cx.processor(|this, range: Range<usize>, _window: &mut Window, cx| {
@@ -401,60 +423,39 @@ impl RoomiaApp {
         )
         .track_scroll(&self.memory_scroll)
         .flex_1()
-        .min_h_0();
-        list.into_any_element()
+        .min_h_0()
+        .into_any_element()
     }
 
     fn memory_tree_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let visible = visible_mask(&self.memory.visible_indices(), self.memory.notes().len());
-        let mut rows = Vec::new();
-        for index in self.memory.root_notes() {
-            if is_visible(&visible, index) {
-                rows.push(TreeRow::Note(index, 0));
-            }
-        }
-        for folder in self.memory.tree() {
-            flatten_folder(&folder, 0, &visible, &mut rows);
-        }
+        let rows = self.memory.tree_rows();
         rows.into_iter()
+            .enumerate()
             .skip(range.start)
             .take(range.len())
-            .map(|row| match row {
-                TreeRow::Folder(name, depth) => div()
-                    .h(px(s.row_height))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .pl(px(s.pad_small + depth as f32 * s.pad_small))
-                    .text_size(px(s.text_small))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla(c.muted))
-                    .child(name)
-                    .into_any_element(),
-                TreeRow::Note(index, depth) => {
-                    let Some(note) = self.memory.notes().get(index) else {
-                        return div().into_any_element();
-                    };
-                    let path = note.path.clone();
-                    let selected = self.memory.selected_path() == Some(path.as_str());
-                    let title = note_title(note);
-                    div()
-                        .id(ElementId::NamedInteger("memory-note".into(), index as u64))
+            .map(|(position, row)| {
+                let indent = px(s.pad_small + row.depth as f32 * s.pad_small);
+                let path = row.path.clone();
+                if row.is_folder {
+                    return div()
+                        .id(ElementId::NamedInteger("memory-folder".into(), position as u64))
                         .h(px(s.row_height))
                         .flex_none()
                         .flex()
                         .items_center()
-                        .pl(px(s.pad_small + depth as f32 * s.pad_small))
+                        .gap(px(s.pad_small))
+                        .pl(indent)
                         .pr(px(s.pad_small))
                         .rounded(px(theme.radii.row))
                         .cursor_pointer()
                         .text_size(px(s.text_small))
-                        .text_color(hsla(if selected { c.text } else { c.faint }))
-                        .when(selected, |el| el.bg(hsla(c.raised)))
-                        .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla(c.muted))
+                        .hover(|style| style.bg(hsla(c.hover)))
+                        .child(if row.open { "▾" } else { "▸" })
                         .child(
                             div()
                                 .flex_1()
@@ -462,15 +463,54 @@ impl RoomiaApp {
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .child(title),
+                                .child(row.name),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(hsla(c.faint))
+                                .child(row.count.to_string()),
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.memory.select(&path);
-                            this.memory_input = super::MemoryInput::None;
+                            this.memory.toggle_folder(&path);
                             cx.notify();
                         }))
-                        .into_any_element()
+                        .into_any_element();
                 }
+                let Some(note) = self.memory.notes().iter().find(|note| note.path == path) else {
+                    return div().into_any_element();
+                };
+                let selected = self.memory.selected_path() == Some(path.as_str());
+                let title = note_title(note);
+                div()
+                    .id(ElementId::NamedInteger("memory-note".into(), position as u64))
+                    .h(px(s.row_height))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .pl(indent)
+                    .pr(px(s.pad_small))
+                    .rounded(px(theme.radii.row))
+                    .cursor_pointer()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(if selected { c.text } else { c.faint }))
+                    .when(selected, |el| el.bg(hsla(c.raised)))
+                    .when(!selected, |el| el.hover(|style| style.bg(hsla(c.hover))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.memory.select(&path);
+                        this.memory_input = super::MemoryInput::None;
+                        cx.notify();
+                    }))
+                    .into_any_element()
             })
             .collect()
     }
@@ -1251,58 +1291,6 @@ impl RoomiaApp {
             self.fonts.ui.clone(),
         )
     }
-}
-
-#[derive(Clone)]
-enum TreeRow {
-    Folder(String, usize),
-    Note(usize, usize),
-}
-
-/// `visible[note]` for every note, so the tree checks membership without a scan.
-fn visible_mask(visible: &[usize], notes: usize) -> Vec<bool> {
-    let mut mask = vec![false; notes];
-    for &index in visible {
-        if let Some(slot) = mask.get_mut(index) {
-            *slot = true;
-        }
-    }
-    mask
-}
-
-fn is_visible(visible: &[bool], index: usize) -> bool {
-    visible.get(index).copied().unwrap_or(false)
-}
-
-fn flatten_folder(folder: &Folder, depth: usize, visible: &[bool], rows: &mut Vec<TreeRow>) {
-    let note_count = folder
-        .notes
-        .iter()
-        .filter(|index| is_visible(visible, **index))
-        .count();
-    let child_has_visible = folder
-        .folders
-        .iter()
-        .any(|child| folder_has_visible(child, visible));
-    if note_count > 0 || child_has_visible {
-        rows.push(TreeRow::Folder(folder.name.clone(), depth));
-    }
-    for &index in &folder.notes {
-        if is_visible(visible, index) {
-            rows.push(TreeRow::Note(index, depth + 1));
-        }
-    }
-    for child in &folder.folders {
-        flatten_folder(child, depth + 1, visible, rows);
-    }
-}
-
-fn folder_has_visible(folder: &Folder, visible: &[bool]) -> bool {
-    folder.notes.iter().any(|index| is_visible(visible, *index))
-        || folder
-            .folders
-            .iter()
-            .any(|child| folder_has_visible(child, visible))
 }
 
 fn note_chips(note: &MemoryNote, theme: &crate::theme::Theme) -> Vec<AnyElement> {

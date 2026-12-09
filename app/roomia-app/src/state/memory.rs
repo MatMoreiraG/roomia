@@ -17,6 +17,7 @@ use super::graph_importance::{
 };
 use super::graph_lens::Lens;
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
+use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
 pub const FOLDERS: [&str; 16] = [
@@ -83,13 +84,6 @@ pub struct Snapshot {
     pub critical: Vec<String>,
     /// Stable per-vault seed for the region map (see `memory_read::map_seed`).
     pub map_seed: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Folder {
-    pub name: String,
-    pub folders: Vec<Folder>,
-    pub notes: Vec<usize>,
 }
 
 /// Where the graph was last painted, in window pixels. The paint writes it; pointer events and
@@ -972,6 +966,10 @@ pub struct MemoryTab {
     pub preview: VaultPreview,
     /// Whether the sidebar card is running the graph physics.
     preview_live: bool,
+    /// Paths of the folders open in the note list. Kept across vault refreshes.
+    open_folders: HashSet<String>,
+    /// The selection whose parents were last opened (see `reveal_selected`).
+    revealed: Option<String>,
 }
 
 impl Default for MemoryTab {
@@ -994,6 +992,8 @@ impl Default for MemoryTab {
             graph: GraphState::default(),
             preview: VaultPreview::default(),
             preview_live: false,
+            open_folders: HashSet::new(),
+            revealed: None,
         }
     }
 }
@@ -1193,17 +1193,33 @@ impl MemoryTab {
         search(self.notes(), &self.search)
     }
 
-    pub fn root_notes(&self) -> Vec<usize> {
-        self.notes()
-            .iter()
-            .enumerate()
-            .filter(|(_, note)| !note.path.contains('/'))
-            .map(|(index, _)| index)
-            .collect()
+    /// The note list as drawn: the tree of the notes the search keeps, folders closed except the
+    /// ones in `open_folders`, and every folder open while a search is active.
+    pub fn tree_rows(&mut self) -> Vec<note_tree::Row> {
+        self.reveal_selected();
+        let visible = self.visible_indices();
+        let notes = self.notes();
+        let paths: Vec<String> = visible.iter().map(|&i| notes[i].path.clone()).collect();
+        let filtering = !self.search.trim().is_empty();
+        note_tree::flatten(&note_tree::build_tree(&paths), &self.open_folders, filtering)
     }
 
-    pub fn tree(&self) -> Vec<Folder> {
-        build_tree(self.notes())
+    /// Opens the parents of the selected note once per selection, so the open note is always in
+    /// view but the user can close a parent afterwards.
+    fn reveal_selected(&mut self) {
+        if self.revealed == self.selected {
+            return;
+        }
+        if let Some(path) = &self.selected {
+            self.open_folders.extend(note_tree::ancestors(path));
+        }
+        self.revealed = self.selected.clone();
+    }
+
+    pub fn toggle_folder(&mut self, path: &str) {
+        if !self.open_folders.remove(path) {
+            self.open_folders.insert(path.to_owned());
+        }
     }
 
     pub fn recent_sessions(&self) -> RecentSessions {
@@ -1566,59 +1582,6 @@ pub fn bulletin_entries(notes: &[MemoryNote], filter: &BulletinFilter) -> Vec<Bu
     entries
 }
 
-pub fn build_tree(notes: &[MemoryNote]) -> Vec<Folder> {
-    let mut roots: Vec<Folder> = FOLDERS
-        .iter()
-        .map(|name| Folder {
-            name: (*name).to_owned(),
-            folders: Vec::new(),
-            notes: Vec::new(),
-        })
-        .collect();
-    for (index, note) in notes.iter().enumerate() {
-        if !note.path.contains('/') {
-            continue;
-        }
-        let mut parts = note.path.split('/').peekable();
-        let Some(root_name) = parts.next() else {
-            continue;
-        };
-        let root_position = roots
-            .iter()
-            .position(|folder| folder.name == root_name)
-            .unwrap_or_else(|| {
-                roots.push(Folder {
-                    name: root_name.to_owned(),
-                    folders: Vec::new(),
-                    notes: Vec::new(),
-                });
-                roots.len() - 1
-            });
-        let mut folder = &mut roots[root_position];
-        while let Some(part) = parts.next() {
-            if parts.peek().is_none() {
-                folder.notes.push(index);
-            } else {
-                let position = folder
-                    .folders
-                    .iter()
-                    .position(|child| child.name == part)
-                    .unwrap_or_else(|| {
-                        folder.folders.push(Folder {
-                            name: part.to_owned(),
-                            folders: Vec::new(),
-                            notes: Vec::new(),
-                        });
-                        folder.folders.len() - 1
-                    });
-                folder = &mut folder.folders[position];
-            }
-        }
-    }
-    roots.retain(|folder| !folder.notes.is_empty() || !folder.folders.is_empty());
-    roots
-}
-
 pub fn search(notes: &[MemoryNote], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     notes
@@ -1804,29 +1767,6 @@ pub(crate) mod tests {
             note: Note::parse(&format!("---\n{front}\n---\n{body}")),
             state: Staleness::Fresh,
         }
-    }
-
-    #[test]
-    fn builds_folder_tree_with_nested_log_notes() {
-        let notes = vec![
-            note("Start.md", "body", ""),
-            note("sessions/2026-12/Job ab12c (2026-12-06).md", "body", ""),
-            note("knowledge/how.md", "body", ""),
-            note("log/jobs/2026-01/job.md", "body", ""),
-            note("user/note.md", "body", ""),
-        ];
-        let tree = build_tree(&notes);
-        assert_eq!(
-            tree.iter()
-                .map(|folder| folder.name.as_str())
-                .collect::<Vec<_>>(),
-            ["sessions", "knowledge", "log", "user"]
-        );
-        assert_eq!(tree[0].folders[0].name, "2026-12");
-        assert_eq!(tree[0].folders[0].notes, [1]);
-        assert_eq!(tree[1].notes, [2]);
-        assert_eq!(tree[2].folders[0].name, "jobs");
-        assert_eq!(tree[3].notes, [4]);
     }
 
     #[test]

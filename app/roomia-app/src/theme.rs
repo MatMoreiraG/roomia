@@ -199,6 +199,8 @@ pub struct Layout {
     pub quota_card: bool,
     /// The side of the Jobs tab's detail panel.
     pub jobs_panel: Side,
+    /// The Memory tab's list of notes is shown. The list button there saves this key.
+    pub memory_list_open: bool,
 }
 
 impl Default for Layout {
@@ -211,6 +213,7 @@ impl Default for Layout {
             top_cards: names(&TOP_CARD_NAMES),
             quota_card: true,
             jobs_panel: Side::Right,
+            memory_list_open: true,
         }
     }
 }
