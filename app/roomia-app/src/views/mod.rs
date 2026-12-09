@@ -149,7 +149,7 @@ pub struct Options {
 }
 
 /// Time between two repaints the globe ticker asks for: about 15 frames per second.
-const GLOBE_FRAME: std::time::Duration = std::time::Duration::from_millis(66);
+const GLOBE_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
 pub struct RoomiaApp {
     theme: Arc<Theme>,
