@@ -27,8 +27,8 @@ use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
 use super::map_level::{MapNote, map_input_with_links, region_slots};
 use super::memory::{
-    Clusters, FOLDERS, GRAPH_SEED, MemoryNote, NodeInfo, Snapshot, default_selection, folder_group,
-    graph_edges, is_faded, is_rebuilt, is_thick_border, note_folder, note_title,
+    Clusters, FOLDERS, GRAPH_SEED, GraphFacts, GraphNote, MemoryNote, NodeInfo, Snapshot,
+    default_selection, folder_group, graph_edges, note_folder,
 };
 
 /// The shortest time between two graph rebuilds: ten a second at most.
@@ -41,7 +41,7 @@ static GRAPH_MAPS: Mutex<MapCache> = Mutex::new(MapCache::new());
 /// The biome map for `notes`: one region per folder, weighted by importance, with inter-folder
 /// link counts for subtle directional continent growth.
 fn graph_map(
-    notes: &[MemoryNote],
+    notes: &[impl GraphFacts],
     edges: &[(usize, usize)],
     importance: &Importance,
     seed: u64,
@@ -53,7 +53,7 @@ fn graph_map(
         .iter()
         .enumerate()
         .map(|(index, note)| MapNote {
-            folder: note_folder(&note.path),
+            folder: note_folder(note.path()),
             salt: 0,
             rank: importance.rank_of(index),
             score: importance.score_of(index),
@@ -91,7 +91,7 @@ impl PreparedGraph {
     /// The graph of `notes` (already filtered); `indices[i]` is where `notes[i]` sits in the
     /// snapshot it was taken from. `map_seed` is the vault's (`Snapshot::map_seed`).
     pub fn build(
-        notes: &[MemoryNote],
+        notes: &[impl GraphFacts],
         critical: &[String],
         indices: Vec<usize>,
         map_seed: u64,
@@ -110,20 +110,20 @@ impl PreparedGraph {
         let info = notes
             .iter()
             .map(|note| NodeInfo {
-                stem: Path::new(&note.path)
+                stem: Path::new(note.path())
                     .file_stem()
                     .and_then(|stem| stem.to_str())
-                    .unwrap_or(&note.path)
+                    .unwrap_or(note.path())
                     .to_owned()
                     .into(),
-                title: note_title(note).into(),
-                folder: note_folder(&note.path).to_owned().into(),
-                faded: is_faded(note),
-                thick: is_thick_border(note),
-                rebuild: is_rebuilt(note),
+                title: note.title().into(),
+                folder: note_folder(note.path()).to_owned().into(),
+                faded: note.faded(),
+                thick: note.thick(),
+                rebuild: note.rebuilt(),
             })
             .collect();
-        let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();
+        let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(note.path())).collect();
         let folders = FOLDERS
             .iter()
             .copied()
@@ -134,14 +134,14 @@ impl PreparedGraph {
         let by_path = notes
             .iter()
             .enumerate()
-            .map(|(index, note)| (note.path.clone(), index))
+            .map(|(index, note)| (note.path().to_owned(), index))
             .collect();
-        let groups: Vec<usize> = notes.iter().map(|note| folder_group(&note.path)).collect();
+        let groups: Vec<usize> = notes.iter().map(|note| folder_group(note.path())).collect();
         let today = chrono::Utc::now().date_naive();
         let recent = notes
             .iter()
             .map(|note| {
-                [note.note.created(), note.note.checked()]
+                [note.created(), note.checked()]
                     .into_iter()
                     .flatten()
                     .filter_map(|text| {
@@ -152,12 +152,12 @@ impl PreparedGraph {
             .collect();
         let map = graph_map(notes, &edges, &importance, map_seed);
         let (regions, spawn_rank) = map.as_deref().map_or_else(Default::default, |map| {
-            let folders: Vec<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();
+            let folders: Vec<&str> = notes.iter().map(|note| note_folder(note.path())).collect();
             let ranks: Vec<u32> = (0..notes.len()).map(|i| importance.rank_of(i)).collect();
             region_slots(map, &folders, &ranks)
         });
         let input = Arc::new(GraphInput {
-            keys: notes.iter().map(|note| note.path.clone()).collect(),
+            keys: notes.iter().map(|note| note.path().to_owned()).collect(),
             edges: edges.clone(),
             center: entry.clone(),
             map,
@@ -271,7 +271,10 @@ impl GraphJob {
             Err(_) => (&[], &[], 0),
         };
         let indices: Vec<usize> = (0..notes.len()).collect();
-        let graph = PreparedGraph::build(notes, critical, indices, map_seed);
+        // The graph reads facts, not bodies: `GraphNote` keeps the links and the title.
+        let lite = GraphNote::from_notes(notes);
+        let graph = PreparedGraph::build(&lite, critical, indices, map_seed);
+        drop(lite);
         let keep_selected = selected
             .as_ref()
             .is_some_and(|path| notes.iter().any(|note| &note.path == path));

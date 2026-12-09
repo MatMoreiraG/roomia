@@ -2,7 +2,7 @@
 //! They link to nearly everything, so the graph leaves their links out: no springs, no drawn
 //! edges, no backlinks for what they point at. They stay as small, fixed-size nodes.
 
-use super::memory::MemoryNote;
+use super::memory::GraphFacts;
 
 /// Whether a note is an entry page. `path` is the path in the vault.
 pub fn is_entry_note(path: &str, note_type: Option<&str>, entry_flag: bool) -> bool {
@@ -13,16 +13,12 @@ pub fn is_entry_note(path: &str, note_type: Option<&str>, entry_flag: bool) -> b
 }
 
 /// [`is_entry_note`] for a loaded note, reading `type` and `entry` from its frontmatter.
-pub fn is_entry(note: &MemoryNote) -> bool {
-    let flag = note
-        .note
-        .field("entry")
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
-    is_entry_note(&note.path, note.note.note_type(), flag)
+pub fn is_entry<N: GraphFacts>(note: &N) -> bool {
+    is_entry_note(note.path(), note.note_type(), note.entry_flag())
 }
 
 /// Which notes are entry pages, by index.
-pub fn entry_flags(notes: &[MemoryNote]) -> Vec<bool> {
+pub fn entry_flags<N: GraphFacts>(notes: &[N]) -> Vec<bool> {
     notes.iter().map(is_entry).collect()
 }
 

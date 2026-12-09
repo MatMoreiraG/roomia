@@ -79,6 +79,145 @@ pub struct MemoryNote {
     pub state: Staleness,
 }
 
+/// What the graph, the biome map and the prepare step read of a note. [`MemoryNote`] answers
+/// from its parsed note; [`GraphNote`] answers from facts copied out once, without the body.
+pub trait GraphFacts {
+    fn path(&self) -> &str;
+    fn note_type(&self) -> Option<&str>;
+    fn entry_flag(&self) -> bool;
+    fn aliases(&self) -> Vec<&str>;
+    fn summary(&self) -> Option<&str>;
+    /// The `[[wikilinks]]`, in order and without repeats.
+    fn links(&self) -> Vec<String>;
+    fn created(&self) -> Option<&str>;
+    fn checked(&self) -> Option<&str>;
+    fn title(&self) -> String;
+    fn faded(&self) -> bool;
+    fn thick(&self) -> bool;
+    fn rebuilt(&self) -> bool;
+}
+
+impl GraphFacts for MemoryNote {
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn note_type(&self) -> Option<&str> {
+        self.note.note_type()
+    }
+    fn entry_flag(&self) -> bool {
+        self.note
+            .field("entry")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+    }
+    fn aliases(&self) -> Vec<&str> {
+        self.note.aliases()
+    }
+    fn summary(&self) -> Option<&str> {
+        self.note.summary()
+    }
+    fn links(&self) -> Vec<String> {
+        self.note.links()
+    }
+    fn created(&self) -> Option<&str> {
+        self.note.created()
+    }
+    fn checked(&self) -> Option<&str> {
+        self.note.checked()
+    }
+    fn title(&self) -> String {
+        note_title(self)
+    }
+    fn faded(&self) -> bool {
+        is_faded(self)
+    }
+    fn thick(&self) -> bool {
+        is_thick_border(self)
+    }
+    fn rebuilt(&self) -> bool {
+        is_rebuilt(self)
+    }
+}
+
+/// A note as the graph needs it: no body, no frontmatter map. The links and the title are read
+/// from the body once, by [`GraphNote::new`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphNote {
+    pub path: String,
+    pub note_type: Option<String>,
+    pub entry: bool,
+    pub aliases: Vec<String>,
+    pub summary: Option<String>,
+    pub links: Vec<String>,
+    pub created: Option<String>,
+    pub checked: Option<String>,
+    pub title: String,
+    pub faded: bool,
+    pub thick: bool,
+    pub rebuilt: bool,
+}
+
+impl GraphNote {
+    pub fn new(note: &MemoryNote) -> Self {
+        Self {
+            path: note.path.clone(),
+            note_type: note.note.note_type().map(str::to_owned),
+            entry: note.entry_flag(),
+            aliases: note.note.aliases().into_iter().map(str::to_owned).collect(),
+            summary: note.note.summary().map(str::to_owned),
+            links: note.note.links(),
+            created: note.note.created().map(str::to_owned),
+            checked: note.note.checked().map(str::to_owned),
+            title: note_title(note),
+            faded: is_faded(note),
+            thick: is_thick_border(note),
+            rebuilt: is_rebuilt(note),
+        }
+    }
+
+    pub fn from_notes(notes: &[MemoryNote]) -> Vec<Self> {
+        notes.iter().map(Self::new).collect()
+    }
+}
+
+impl GraphFacts for GraphNote {
+    fn path(&self) -> &str {
+        &self.path
+    }
+    fn note_type(&self) -> Option<&str> {
+        self.note_type.as_deref()
+    }
+    fn entry_flag(&self) -> bool {
+        self.entry
+    }
+    fn aliases(&self) -> Vec<&str> {
+        self.aliases.iter().map(String::as_str).collect()
+    }
+    fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+    fn links(&self) -> Vec<String> {
+        self.links.clone()
+    }
+    fn created(&self) -> Option<&str> {
+        self.created.as_deref()
+    }
+    fn checked(&self) -> Option<&str> {
+        self.checked.as_deref()
+    }
+    fn title(&self) -> String {
+        self.title.clone()
+    }
+    fn faded(&self) -> bool {
+        self.faded
+    }
+    fn thick(&self) -> bool {
+        self.thick
+    }
+    fn rebuilt(&self) -> bool {
+        self.rebuilt
+    }
+}
+
 impl From<Listed> for MemoryNote {
     fn from(note: Listed) -> Self {
         Self {
@@ -3158,18 +3297,18 @@ pub fn is_rebuilt(note: &MemoryNote) -> bool {
 
 /// Every resolved link as `(source, target)`, once each, in note and link order. Resolves the
 /// way [`resolve_link`] does, through indexes, so thousands of notes stay fast.
-pub fn graph_edges(notes: &[MemoryNote]) -> Vec<(usize, usize)> {
+pub fn graph_edges<N: GraphFacts>(notes: &[N]) -> Vec<(usize, usize)> {
     let mut by_path: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
     let mut by_stem: HashMap<&str, usize> = HashMap::with_capacity(notes.len());
     let mut by_alias: HashMap<String, usize> = HashMap::new();
     let mut by_summary: HashMap<String, usize> = HashMap::with_capacity(notes.len());
     for (index, note) in notes.iter().enumerate() {
-        by_path.entry(note.path.as_str()).or_insert(index);
-        by_stem.entry(md_stem(&note.path)).or_insert(index);
-        for alias in note.note.aliases() {
+        by_path.entry(note.path()).or_insert(index);
+        by_stem.entry(md_stem(note.path())).or_insert(index);
+        for alias in note.aliases() {
             by_alias.entry(alias.to_ascii_lowercase()).or_insert(index);
         }
-        if let Some(summary) = note.note.summary() {
+        if let Some(summary) = note.summary() {
             by_summary
                 .entry(summary.to_ascii_lowercase())
                 .or_insert(index);
@@ -3204,7 +3343,7 @@ pub fn graph_edges(notes: &[MemoryNote]) -> Vec<(usize, usize)> {
     let mut seen = HashSet::new();
     let mut edges = Vec::new();
     for (source, note) in notes.iter().enumerate() {
-        for target in note.note.links() {
+        for target in note.links() {
             if let Some(target) = resolve(&target)
                 && seen.insert((source, target))
             {
@@ -3866,6 +4005,138 @@ pub(crate) mod tests {
 
     fn snapshot(notes: Vec<MemoryNote>) -> Snapshot {
         Snapshot::new(PathBuf::from("/tmp/vault"), notes, false, Vec::new(), 0)
+    }
+
+    /// A vault with long bodies and every kind of link the graph resolves: by path, by stem,
+    /// by alias and by summary, plus entry pages, tags, statuses and dates.
+    fn lite_vault(n: usize) -> Vec<MemoryNote> {
+        let mut state = 0xfeed_u64;
+        let mut next = move |below: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % below.max(1)
+        };
+        let folders = [
+            "files",
+            "concepts",
+            "sessions",
+            "decisions",
+            "traps",
+            "rules",
+        ];
+        let path = |i: usize| format!("{}/n-{i}", folders[i % folders.len()]);
+        (0..n)
+            .map(|i| {
+                let mut front = format!("summary: Note number {i}\naliases: [alias-{i}]\n");
+                match i % 7 {
+                    0 => front.push_str("status: done\n"),
+                    1 => front.push_str("tags: [Rebuild, x]\n"),
+                    2 => front.push_str("created: 2026-12-08\n"),
+                    3 => front.push_str("checked: 2020-01-01\ntype: decision\n"),
+                    _ => {}
+                }
+                if i % 50 == 5 {
+                    front.push_str("entry: true\n");
+                }
+                if i % 90 == 6 {
+                    front.push_str("type: index\n");
+                }
+                let mut body = if i % 11 == 0 {
+                    String::new()
+                } else {
+                    format!("# Title {i}\n")
+                };
+                for _ in 0..if i == 0 { 0 } else { 1 + next(4) } {
+                    let target = next(i);
+                    body.push_str(&match next(4) {
+                        0 => format!("[[{}]] ", path(target)),
+                        1 => format!("[[n-{target}|shown]] "),
+                        2 => format!("[[alias-{target}]] "),
+                        _ => format!("[[Note number {target}]] "),
+                    });
+                }
+                body.push_str(&"lorem ipsum dolor sit amet ".repeat(80));
+                let mut made = note(&format!("{}.md", path(i)), &body, &front);
+                if i % 13 == 0 {
+                    made.state = Staleness::MaybeOutdated;
+                }
+                made
+            })
+            .collect()
+    }
+
+    #[test]
+    fn graph_built_from_lite_notes_matches_the_one_built_from_full_notes() {
+        let notes = lite_vault(600);
+        let lite = GraphNote::from_notes(&notes);
+        let critical = vec!["rules/".to_owned()];
+        let full = PreparedGraph::build(&notes, &critical, (0..notes.len()).collect(), 7);
+        let from_lite = PreparedGraph::build(&lite, &critical, (0..notes.len()).collect(), 7);
+        assert_eq!(graph_edges(&notes), graph_edges(&lite));
+        assert!(!full.edges.is_empty());
+        assert!(full.entry.iter().any(|&entry| entry));
+        assert_eq!(full.indices, from_lite.indices);
+        assert_eq!(full.entry, from_lite.entry);
+        assert_eq!(full.edges, from_lite.edges);
+        assert_eq!(full.degree, from_lite.degree);
+        assert_eq!(*full.importance, *from_lite.importance);
+        assert_eq!(full.neighbours, from_lite.neighbours);
+        assert_eq!(full.groups, from_lite.groups);
+        assert_eq!(full.recent, from_lite.recent);
+        assert!(full.recent.iter().any(|&recent| recent));
+        assert_eq!(format!("{:?}", full.info), format!("{:?}", from_lite.info));
+        assert!(full.info.iter().any(|info| info.faded));
+        assert!(full.info.iter().any(|info| info.rebuild));
+        assert_eq!(full.folders, from_lite.folders);
+        assert_eq!(full.incident, from_lite.incident);
+        assert_eq!(full.by_path, from_lite.by_path);
+        assert!(full.input.map.is_some());
+        assert_eq!(*full.input, *from_lite.input);
+    }
+
+    /// Bytes the graph input holds per note before (the whole `MemoryNote` cloned: path, body and
+    /// the frontmatter text) and after (`GraphNote`: path, title, links, aliases, summary, dates),
+    /// on 50k notes with 2 KB bodies. Counts string payloads, not allocator overhead.
+    /// `cargo test --release --manifest-path app/Cargo.toml graph_note_bytes -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn graph_note_bytes() {
+        let notes = lite_vault(50_000);
+        let full: usize = notes
+            .iter()
+            .map(|note| {
+                std::mem::size_of::<MemoryNote>()
+                    + note.path.len()
+                    + note.note.body.len()
+                    + note
+                        .note
+                        .frontmatter
+                        .as_ref()
+                        .map_or(0, |f| format!("{f:?}").len())
+            })
+            .sum();
+        let lite = GraphNote::from_notes(&notes);
+        let small: usize = lite
+            .iter()
+            .map(|note| {
+                let text = |s: &Option<String>| s.as_ref().map_or(0, String::len);
+                std::mem::size_of::<GraphNote>()
+                    + note.path.len()
+                    + text(&note.note_type)
+                    + note.aliases.iter().map(|a| a.len() + 24).sum::<usize>()
+                    + text(&note.summary)
+                    + note.links.iter().map(|l| l.len() + 24).sum::<usize>()
+                    + text(&note.created)
+                    + text(&note.checked)
+                    + note.title.len()
+            })
+            .sum();
+        eprintln!(
+            "graph_note_bytes n=50000: MemoryNote {} MB, GraphNote {} MB",
+            full / 1_000_000,
+            small / 1_000_000
+        );
     }
 
     /// Timing of what the UI thread pays for a vault read and a sessions toggle (`set_snapshot`,

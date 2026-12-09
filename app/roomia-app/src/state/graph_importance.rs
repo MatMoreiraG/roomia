@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use chrono::NaiveDate;
 
-use super::memory::{MemoryNote, is_session_path, note_folder};
+use super::memory::{GraphFacts, is_session_path, note_folder};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportanceParams {
@@ -90,7 +90,7 @@ fn parse_date(text: &str) -> Option<NaiveDate> {
 
 /// Scores every note. `edges` are directed `(source, target)` pairs, once each.
 pub fn importance(
-    notes: &[MemoryNote],
+    notes: &[impl GraphFacts],
     edges: &[(usize, usize)],
     critical: &[String],
     lookups: Option<&HashMap<String, u32>>,
@@ -107,8 +107,7 @@ pub fn importance(
             && let Some(weight_sum) = backlinks.get_mut(to)
         {
             let link_weight = notes.get(from).map_or(1.0, |src| {
-                if is_session_path(&src.path)
-                    || matches!(src.note.note_type(), Some("session" | "log"))
+                if is_session_path(src.path()) || matches!(src.note_type(), Some("session" | "log"))
                 {
                     p.session_backlink_weight
                 } else {
@@ -125,12 +124,12 @@ pub fn importance(
         .map(|(index, note)| {
             let links = backlinks[index];
             let mut score = p.log_base_weight * (1.0 + links).ln()
-                + type_weight(note.note.note_type(), &note.path, p);
-            if let Some(&count) = lookups.and_then(|map| map.get(&note.path)) {
+                + type_weight(note.note_type(), note.path(), p);
+            if let Some(&count) = lookups.and_then(|map| map.get(note.path())) {
                 score += p.lookup_weight * (1.0 + count as f32).ln();
             }
             if raw_backlinks[index] < p.fresh_until_backlinks
-                && let Some(date) = [note.note.created(), note.note.checked()]
+                && let Some(date) = [note.created(), note.checked()]
                     .into_iter()
                     .flatten()
                     .filter_map(parse_date)
@@ -148,7 +147,7 @@ pub fn importance(
             .any(|prefix| !prefix.is_empty() && path.starts_with(prefix.as_str()))
     };
     let critical_notes: Vec<usize> = (0..notes.len())
-        .filter(|&i| !entry[i] && is_critical(&notes[i].path))
+        .filter(|&i| !entry[i] && is_critical(notes[i].path()))
         .collect();
     if !critical_notes.is_empty() {
         let top = (0..notes.len())
@@ -184,6 +183,7 @@ pub fn world_radius(score: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::memory::MemoryNote;
     use super::*;
 
     fn today() -> NaiveDate {
