@@ -459,7 +459,10 @@ fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<
     fs::write(&file, b"")?;
 
     run(&mut fixture.lead("agy", &[]))?;
-    assert!(fixture.home().join("agy.args").exists(), "agy did not start");
+    assert!(
+        fixture.home().join("agy.args").exists(),
+        "agy did not start"
+    );
     let first_config_text = fs::read_to_string(&file)?;
     assert!(first_config_text.ends_with('\n'));
     let mut config: Value = serde_json::from_str(&first_config_text)?;

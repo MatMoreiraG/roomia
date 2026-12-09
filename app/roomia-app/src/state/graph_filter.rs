@@ -6,8 +6,7 @@
 
 use std::{
     collections::BTreeSet,
-    env,
-    fs,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -247,16 +246,10 @@ impl GraphFilter {
             "hide_inactive_status".into(),
             toml::Value::Boolean(self.hide_inactive_status),
         );
-        root.insert(
-            "hidden_folders".into(),
-            strings(&self.hidden_folders),
-        );
+        root.insert("hidden_folders".into(), strings(&self.hidden_folders));
         root.insert("writers".into(), strings(&self.writers));
         root.insert("session_agents".into(), strings(&self.session_agents));
-        root.insert(
-            "session_outcomes".into(),
-            strings(&self.session_outcomes),
-        );
+        root.insert("session_outcomes".into(), strings(&self.session_outcomes));
         toml::to_string(&toml::Value::Table(root)).expect("a filter always serializes")
     }
 
@@ -386,7 +379,12 @@ mod tests {
         let week = note("sessions/2026-12-03-review.md", "");
         let month = note("sessions/2026-11-20-retro.md", "");
         let undated = note("sessions/notes.md", "");
-        for age in [SessionAge::Days3, SessionAge::Days7, SessionAge::Days30, SessionAge::All] {
+        for age in [
+            SessionAge::Days3,
+            SessionAge::Days7,
+            SessionAge::Days30,
+            SessionAge::All,
+        ] {
             assert!(sessions(age).is_visible(&recent, now()), "{age:?} recent");
             let month_visible = age == SessionAge::Days30 || age == SessionAge::All;
             assert_eq!(
@@ -442,19 +440,31 @@ mod tests {
         // Sessions: agent falls back to writer; outcome must match; the writer filter
         // still applies to session notes.
         assert!(filter.is_visible(
-            &note("sessions/s.md", "agent: codex\nwriter: claude\noutcome: merged"),
+            &note(
+                "sessions/s.md",
+                "agent: codex\nwriter: claude\noutcome: merged"
+            ),
             now()
         ));
         assert!(!filter.is_visible(
-            &note("sessions/s.md", "agent: codex\nwriter: agy\noutcome: merged"),
+            &note(
+                "sessions/s.md",
+                "agent: codex\nwriter: agy\noutcome: merged"
+            ),
             now()
         ));
         assert!(!filter.is_visible(
-            &note("sessions/s.md", "agent: claude\nwriter: claude\noutcome: merged"),
+            &note(
+                "sessions/s.md",
+                "agent: claude\nwriter: claude\noutcome: merged"
+            ),
             now()
         ));
         assert!(!filter.is_visible(
-            &note("sessions/s.md", "agent: codex\nwriter: claude\noutcome: dropped"),
+            &note(
+                "sessions/s.md",
+                "agent: codex\nwriter: claude\noutcome: dropped"
+            ),
             now()
         ));
         // Without an `agent` field the session agent falls back to `writer`.

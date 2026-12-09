@@ -14,12 +14,11 @@ use gpui::{
 };
 
 use super::{
-    RoomiaApp,
+    RoomiaApp, globe,
     graph_scene::{
         EdgeBatch, EdgeShape, POINT_EDGES, POINT_LIMIT, build_scene, disc, edge_path, frame_timing,
         paint_scene, push_edge,
     },
-    globe,
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -182,13 +181,13 @@ impl RoomiaApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(open.is_some(), |tools| {
                 tools.child(
-                    button(&theme, "memory-graph-back", back_label, false).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    button(&theme, "memory-graph-back", back_label, false).on_click(cx.listener(
+                        |this, _, _, cx| {
                             if this.memory.graph.leave_region() {
                                 cx.notify();
                             }
-                        }),
-                    ),
+                        },
+                    )),
                 )
             })
             .child(
@@ -323,9 +322,7 @@ impl RoomiaApp {
                                 .cursor_pointer()
                                 .bg(hsla(all_bg))
                                 .text_color(hsla(all_fg))
-                                .when(!all_active, |el| {
-                                    el.hover(|style| style.bg(hsla(c.hover)))
-                                })
+                                .when(!all_active, |el| el.hover(|style| style.bg(hsla(c.hover))))
                                 .child("All")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.memory.clear_writers();
@@ -422,11 +419,7 @@ impl RoomiaApp {
                         } else {
                             c.folder_color(&folder)
                         };
-                        let text_color = if hidden {
-                            c.faint.fade(0.45)
-                        } else {
-                            c.faint
-                        };
+                        let text_color = if hidden { c.faint.fade(0.45) } else { c.faint };
                         let name = folder.clone();
                         div()
                             .id(ElementId::Name(
@@ -656,13 +649,8 @@ impl RoomiaApp {
                 faded: info[index].faded,
             })
             .collect();
-        let level = MapLevel::build_visible(
-            map,
-            &notes,
-            graph.whole_visible_mask(),
-            stamp,
-            filter_rev,
-        );
+        let level =
+            MapLevel::build_visible(map, &notes, graph.whole_visible_mask(), stamp, filter_rev);
         self.memory.graph.map_level = Some(Rc::new(level));
     }
 

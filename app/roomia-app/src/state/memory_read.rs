@@ -207,7 +207,10 @@ mod tests {
         assert_eq!(a, super::map_seed(Some("abc"), &f(&["notes", "user"])));
         assert_ne!(a, super::map_seed(Some("abd"), &f(&["notes", "user"])));
         assert_ne!(a, super::map_seed(Some("abc"), &f(&["notes", "users"])));
-        assert_eq!(a, super::map_seed(Some("abc"), &f(&["user", "notes", "user"])));
+        assert_eq!(
+            a,
+            super::map_seed(Some("abc"), &f(&["user", "notes", "user"]))
+        );
         let none = super::map_seed(None, &f(&["notes", "user"]));
         assert_eq!(none, super::map_seed(None, &f(&["notes", "user"])));
         assert_ne!(none, a);

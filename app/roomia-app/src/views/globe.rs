@@ -51,8 +51,7 @@ pub(super) fn wire(spin: f32) -> Vec<Vec<[f32; 2]>> {
     };
     for parallel in -2..=2 {
         let lat = parallel as f32 * FRAC_PI_6;
-        run(&mut (0..=SAMPLES)
-            .map(|i| project(lat, TAU * i as f32 / SAMPLES as f32, spin)));
+        run(&mut (0..=SAMPLES).map(|i| project(lat, TAU * i as f32 / SAMPLES as f32, spin)));
     }
     for meridian in 0..12 {
         let lon = meridian as f32 * FRAC_PI_6;

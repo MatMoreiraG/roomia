@@ -60,7 +60,10 @@ const OLD_UNREAD: chrono::TimeDelta = chrono::TimeDelta::days(1);
 /// listed and are marked `"old": true` instead of being dropped.
 pub fn unread_entry(job: &JobView, now: DateTime<Utc>) -> Value {
     let mut entry = job_entry(job);
-    if job.finished.is_some_and(|finished| now - finished > OLD_UNREAD) {
+    if job
+        .finished
+        .is_some_and(|finished| now - finished > OLD_UNREAD)
+    {
         entry["old"] = json!(true);
     }
     entry

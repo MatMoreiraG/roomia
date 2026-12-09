@@ -806,8 +806,7 @@ pub(super) fn build_map_scene(
             if drawn_edges >= budget.point_edges {
                 break;
             }
-            let (Some(Some((a, ra))), Some(Some((b, rb)))) =
-                (dot_pos.get(from), dot_pos.get(to))
+            let (Some(Some((a, ra))), Some(Some((b, rb)))) = (dot_pos.get(from), dot_pos.get(to))
             else {
                 continue;
             };
@@ -1377,9 +1376,7 @@ mod tests {
         scene
             .nodes
             .iter()
-            .find(|node| {
-                (node.at[0] - at[0]).abs() < 0.01 && (node.at[1] - at[1]).abs() < 0.01
-            })
+            .find(|node| (node.at[0] - at[0]).abs() < 0.01 && (node.at[1] - at[1]).abs() < 0.01)
             .unwrap()
     }
 
@@ -1618,7 +1615,10 @@ mod tests {
         let positions = graph.positions().to_vec();
         for (node, p) in positions.iter().enumerate() {
             let region = graph.region_at(*p).expect("a node in the ocean");
-            assert_eq!(level.map.regions[region as usize].name, &*graph.info[node].folder);
+            assert_eq!(
+                level.map.regions[region as usize].name,
+                &*graph.info[node].folder
+            );
         }
         // Just below the Map zoom, each dot is drawn where its node is: at the same screen
         // point the Region level draws the node, one step of zoom later.
@@ -1632,7 +1632,8 @@ mod tests {
         for region in &level.regions {
             for dot in region.dots.iter().take(5) {
                 let want = graph.camera.to_screen(positions[dot.node]);
-                let onscreen = (0.0..=1200.0).contains(&want[0]) && (0.0..=800.0).contains(&want[1]);
+                let onscreen =
+                    (0.0..=1200.0).contains(&want[0]) && (0.0..=800.0).contains(&want[1]);
                 if !onscreen {
                     continue;
                 }
@@ -1819,7 +1820,12 @@ mod tests {
         assert!(scene.halos.is_empty() && scene.folders.is_empty());
         assert!(!scene.region_labels.is_empty());
         assert!(!scene.nodes.is_empty());
-        assert!(scene.lands.iter().all(|land| land.fill.is_none() && land.stroke.is_some()));
+        assert!(
+            scene
+                .lands
+                .iter()
+                .all(|land| land.fill.is_none() && land.stroke.is_some())
+        );
         graph.hover = None;
 
         // The pointer over a region's core hovers that region, not a note.
@@ -2291,9 +2297,17 @@ mod tests {
             .expect("hovered sub-region land drawn");
         assert!(hovered_land.fill.is_some());
         assert!(hovered_land.stroke.unwrap().a > LAND_COAST_ALPHA);
-        for other in hovered_scene.lands.iter().filter(|l| l.region != target_sub) {
+        for other in hovered_scene
+            .lands
+            .iter()
+            .filter(|l| l.region != target_sub)
+        {
             assert!(other.fill.is_none());
-            let calm_other = scene.lands.iter().find(|l| l.region == other.region).unwrap();
+            let calm_other = scene
+                .lands
+                .iter()
+                .find(|l| l.region == other.region)
+                .unwrap();
             assert!(other.stroke.unwrap().a < calm_other.stroke.unwrap().a);
         }
 

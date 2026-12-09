@@ -335,9 +335,7 @@ fn run_recorded(
             if let Err(error) = leaders::remember_start(
                 dir,
                 &record,
-                session_store
-                    .as_ref()
-                    .map(|store| workspace.join(store)),
+                session_store.as_ref().map(|store| workspace.join(store)),
             ) {
                 eprintln!("roomia: could not save the last leader session: {error:#}");
             }

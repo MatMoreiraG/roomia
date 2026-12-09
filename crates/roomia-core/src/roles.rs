@@ -870,10 +870,7 @@ mod tests {
             warning.contains("120001") && warning.contains("120000"),
             "{warning}"
         );
-        let error = viewer
-            .check_usage(usage(360_001))
-            .unwrap_err()
-            .to_string();
+        let error = viewer.check_usage(usage(360_001)).unwrap_err().to_string();
         assert!(
             error.contains("360001") && error.contains("360000"),
             "{error}"

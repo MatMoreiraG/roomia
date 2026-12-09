@@ -95,7 +95,11 @@ pub fn ancestors(path: &str) -> Vec<String> {
     let mut folders = Vec::new();
     let mut end = 0;
     for part in path.split('/') {
-        let next = if end == 0 { part.len() } else { end + 1 + part.len() };
+        let next = if end == 0 {
+            part.len()
+        } else {
+            end + 1 + part.len()
+        };
         if next >= path.len() {
             break;
         }
@@ -204,7 +208,13 @@ mod tests {
         let shown: Vec<(&str, usize)> = rows.iter().map(|r| (r.path.as_str(), r.depth)).collect();
         assert_eq!(
             shown,
-            [("a", 0), ("a/b", 1), ("a/b/c.md", 2), ("a/d.md", 1), ("e", 0)]
+            [
+                ("a", 0),
+                ("a/b", 1),
+                ("a/b/c.md", 2),
+                ("a/d.md", 1),
+                ("e", 0)
+            ]
         );
     }
 

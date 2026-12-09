@@ -183,7 +183,10 @@ pub fn presets() -> [(Preset, Knobs); 4] {
     let mut list = order.map(|preset| (preset, builtin(preset)));
     if let Ok(table) = toml::from_str::<toml::Table>(DEFAULT_TOML) {
         for (preset, knobs) in &mut list {
-            if let Some(sub) = table.get(preset_name(*preset)).and_then(toml::Value::as_table) {
+            if let Some(sub) = table
+                .get(preset_name(*preset))
+                .and_then(toml::Value::as_table)
+            {
                 let mut warnings = Vec::new();
                 let mut pinned: Option<&mut BTreeSet<String>> = None;
                 apply_table(sub, knobs, preset_name(*preset), &mut warnings, &mut pinned);
@@ -226,9 +229,7 @@ pub fn parse(text: &str) -> HardwareConfig {
 
     let mut level = HardwareLevel::Auto;
     if let Some(value) = table.get("level") {
-        match string_value(value, "level", &mut warnings)
-            .and_then(parse_level_name)
-        {
+        match string_value(value, "level", &mut warnings).and_then(parse_level_name) {
             Some(parsed) => level = parsed,
             None if value.as_str().is_some() => {
                 warnings.push(format!(
@@ -250,8 +251,7 @@ pub fn parse(text: &str) -> HardwareConfig {
                     }
                 }
                 if let Some(floor) = sub.get("floor") {
-                    auto.floor =
-                        preset_value(floor, "auto.floor", auto.floor, &mut warnings);
+                    auto.floor = preset_value(floor, "auto.floor", auto.floor, &mut warnings);
                 }
                 if let Some(ceiling) = sub.get("ceiling") {
                     auto.ceiling =
@@ -882,9 +882,7 @@ mod tests {
 
     #[test]
     fn bad_values_fall_back_to_the_default_with_a_warning() {
-        let config = parse(
-            "level = \"high\"\n[custom]\ngraph.label_limit = \"many\"\n",
-        );
+        let config = parse("level = \"high\"\n[custom]\ngraph.label_limit = \"many\"\n");
         assert_eq!(config.knobs.graph_label_limit, 300);
         assert!(config.pinned.is_empty());
         assert!(
@@ -898,7 +896,11 @@ mod tests {
 
         let config = parse("level = \"ultra\"\n");
         assert_eq!(config.level, HardwareLevel::Auto);
-        assert!(config.warnings.iter().any(|w| w.contains("level")), "{:?}", config.warnings);
+        assert!(
+            config.warnings.iter().any(|w| w.contains("level")),
+            "{:?}",
+            config.warnings
+        );
     }
 
     #[test]
@@ -921,7 +923,11 @@ mod tests {
     fn a_syntax_error_returns_all_defaults_and_names_the_line() {
         let config = parse("level = \"light\"\nlevel = \"high\"\n");
         assert_eq!(config.warnings.len(), 1, "{:?}", config.warnings);
-        assert!(config.warnings[0].contains("line 2"), "{:?}", config.warnings);
+        assert!(
+            config.warnings[0].contains("line 2"),
+            "{:?}",
+            config.warnings
+        );
         let expected = HardwareConfig {
             warnings: config.warnings.clone(),
             ..Default::default()
@@ -975,7 +981,11 @@ mod tests {
         assert_eq!(config.knobs.graph_label_limit, 42);
         assert!(config.knobs.transparency);
         assert_eq!(config.knobs.graph_max_nodes, 600);
-        assert!(config.pinned.contains("graph.label_limit"), "{:?}", config.pinned);
+        assert!(
+            config.pinned.contains("graph.label_limit"),
+            "{:?}",
+            config.pinned
+        );
         assert!(config.pinned.contains("effects.transparency"));
 
         let config = parse(

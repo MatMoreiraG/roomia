@@ -401,8 +401,12 @@ fn redirect_stderr(log: &Path) {
         .name("stderr-log".into())
         .spawn(move || {
             // SAFETY: both fds were created above and are owned only by this thread now.
-            let (mut input, mut terminal) =
-                unsafe { (fs::File::from_raw_fd(read_end), fs::File::from_raw_fd(saved)) };
+            let (mut input, mut terminal) = unsafe {
+                (
+                    fs::File::from_raw_fd(read_end),
+                    fs::File::from_raw_fd(saved),
+                )
+            };
             let mut file = open_log(&log);
             let mut buf = [0u8; 4096];
             while let Ok(n) = input.read(&mut buf) {

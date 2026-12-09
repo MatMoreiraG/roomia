@@ -76,7 +76,9 @@ impl FrameStats {
     pub fn avg_ms(&self, now: f64) -> Option<f32> {
         let (sum, count) = self
             .window(now)
-            .fold((0.0_f32, 0_u32), |(sum, count), frame| (sum + frame.ms, count + 1));
+            .fold((0.0_f32, 0_u32), |(sum, count), frame| {
+                (sum + frame.ms, count + 1)
+            });
         (count > 0).then(|| sum / count as f32)
     }
 
@@ -158,7 +160,10 @@ mod tests {
         stats.record(2.2, 7.5);
         stats.record(2.4, 5.0);
         assert_eq!(stats.worst_ms(2.4), Some(7.5));
-        assert_eq!(stats.avg_ms(2.4).map(|ms| (ms * 100.0).round()), Some(517.0));
+        assert_eq!(
+            stats.avg_ms(2.4).map(|ms| (ms * 100.0).round()),
+            Some(517.0)
+        );
         // The last frame is still known when the window is empty.
         assert_eq!(stats.worst_ms(10.0), None);
         assert_eq!(stats.last_ms(), Some(5.0));

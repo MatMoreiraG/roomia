@@ -18,13 +18,13 @@ use super::graph_density::{AutoDensity, Budget, Density, budget};
 use super::graph_filter::{GraphFilter, SessionAge};
 use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
 use super::graph_lens::Lens;
+use super::graph_map::{
+    BiomeMap, OCEAN, SUBREGION_MIN, assign_subregions, label_propagate, subdivide,
+};
 use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
-use super::graph_map::{
-    BiomeMap, OCEAN, SUBREGION_MIN, assign_subregions, label_propagate, subdivide,
-};
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
@@ -901,13 +901,16 @@ impl GraphState {
         let spots: Vec<Vec2> = local_nodes[sub_own..]
             .iter()
             .map(|&local_ghost| {
-                let toward = parent_positions.get(local_ghost).copied().unwrap_or_else(|| {
-                    let home = local_regions.get(local_ghost).copied().unwrap_or(OCEAN);
-                    sub_map
-                        .regions
-                        .get(home as usize)
-                        .map_or([0.0, 0.0], |region| region.core)
-                });
+                let toward = parent_positions
+                    .get(local_ghost)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let home = local_regions.get(local_ghost).copied().unwrap_or(OCEAN);
+                        sub_map
+                            .regions
+                            .get(home as usize)
+                            .map_or([0.0, 0.0], |region| region.core)
+                    });
                 ghost_spot(&sub_map, sub_id, toward)
             })
             .collect();
@@ -1161,11 +1164,7 @@ impl GraphState {
                 for (i, slot) in pos.iter_mut().take(own).enumerate() {
                     let sub_id = plan.subregions[i];
                     if !sub_map.inside(sub_id, *slot) {
-                        *slot = sub_map.spawn(
-                            sub_id,
-                            key_hash(&graph.input.keys[i]),
-                            sub_slots[i],
-                        );
+                        *slot = sub_map.spawn(sub_id, key_hash(&graph.input.keys[i]), sub_slots[i]);
                     }
                 }
             }
@@ -1604,7 +1603,9 @@ impl GraphState {
     pub fn map(&self) -> Option<&Arc<BiomeMap>> {
         self.region
             .as_ref()
-            .map_or(self.input.map.as_ref(), |open| open.whole.input.map.as_ref())
+            .map_or(self.input.map.as_ref(), |open| {
+                open.whole.input.map.as_ref()
+            })
     }
 
     /// The region with notes under a point of the world, at any level.
@@ -2510,7 +2511,11 @@ impl MemoryTab {
         let notes = self.notes();
         let paths: Vec<String> = visible.iter().map(|&i| notes[i].path.clone()).collect();
         let filtering = !self.search.trim().is_empty();
-        note_tree::flatten(&note_tree::build_tree(&paths), &self.open_folders, filtering)
+        note_tree::flatten(
+            &note_tree::build_tree(&paths),
+            &self.open_folders,
+            filtering,
+        )
     }
 
     /// Opens the parents of the selected note once per selection, so the open note is always in
@@ -3234,7 +3239,11 @@ pub(crate) mod tests {
         }
         for i in 0..200 {
             let link = if i > 0 {
-                format!("[[{}/n{}]]", ["knowledge", "decisions", "log"][(i - 1) % 3], i - 1)
+                format!(
+                    "[[{}/n{}]]",
+                    ["knowledge", "decisions", "log"][(i - 1) % 3],
+                    i - 1
+                )
             } else {
                 String::new()
             };
@@ -3486,9 +3495,8 @@ pub(crate) mod tests {
         let mut rest = n - counts.iter().sum::<usize>();
         // The leftover notes go to the largest remainders, ties to the earlier folder.
         let mut by_remainder: Vec<usize> = (0..REALISTIC_MIX.len()).collect();
-        by_remainder.sort_by_key(|&folder| {
-            std::cmp::Reverse(n * REALISTIC_MIX[folder].1 as usize % total)
-        });
+        by_remainder
+            .sort_by_key(|&folder| std::cmp::Reverse(n * REALISTIC_MIX[folder].1 as usize % total));
         for &folder in &by_remainder {
             if rest == 0 {
                 break;
@@ -3872,11 +3880,8 @@ pub(crate) mod tests {
                 .filter(|n| n.path.starts_with("sessions/"))
                 .count()
         };
-        let has_log = |tab: &MemoryTab| {
-            tab.graph_notes()
-                .iter()
-                .any(|n| n.path.starts_with("log/"))
-        };
+        let has_log =
+            |tab: &MemoryTab| tab.graph_notes().iter().any(|n| n.path.starts_with("log/"));
         let has_bulletin = |tab: &MemoryTab| {
             tab.graph_notes()
                 .iter()
@@ -4580,7 +4585,10 @@ pub(crate) mod tests {
         let open = big.region().unwrap();
         assert_eq!(open.own, SUBREGION_MIN + 1);
         assert!(open.sub.is_none());
-        let sub_map = open.sub_map.as_ref().expect("sub_map built for > 1500 notes");
+        let sub_map = open
+            .sub_map
+            .as_ref()
+            .expect("sub_map built for > 1500 notes");
         assert!(!sub_map.regions.is_empty());
         assert!(sub_map.regions.len() <= crate::state::graph_map::MAX_SUBREGIONS);
         assert!(big.is_subregion_map());
@@ -4618,14 +4626,20 @@ pub(crate) mod tests {
         assert_eq!(open.sub, Some(0));
         assert!(open.sub_name().is_some());
         assert!(open.own > 0 && open.own < parent_own);
-        assert!(open.ghosts() > 0, "cross-cluster / cross-region 1-hop ghosts");
+        assert!(
+            open.ghosts() > 0,
+            "cross-cluster / cross-region 1-hop ghosts"
+        );
         // Ghosts are pinned off the sub-region's coast, own nodes are free.
         let input = graph.input();
         assert!(input.part);
         for (i, fixed) in input.fixed.iter().enumerate() {
             assert_eq!(fixed.is_some(), i >= open.own);
             if let Some(spot) = fixed {
-                assert!(!sub_map.inside(0, *spot), "ghost {i} sits inside sub-region 0");
+                assert!(
+                    !sub_map.inside(0, *spot),
+                    "ghost {i} sits inside sub-region 0"
+                );
             }
         }
         // Cannot drill a second level inside a sub-region.

@@ -1949,9 +1949,7 @@ echo '{"type":"turn.completed","usage":{"input_tokens":17,"cached_input_tokens":
     })?;
     let pending = cli(&["jobs", "--wait-finish", cancel_id, "--timeout", "20ms"])?;
     assert_eq!(pending.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&pending.stderr).contains("timed out waiting for")
-    );
+    assert!(String::from_utf8_lossy(&pending.stderr).contains("timed out waiting for"));
     assert!(status(cancel_id)?["seen_at"].is_null());
     let child_lock = fs::File::open(room.path().join("cancel-child.lock"))?;
     assert!(matches!(
@@ -3583,7 +3581,7 @@ fn call_agent_report_argument_chooses_the_report_or_the_old_footer() -> Result<(
 for prompt do :; done
 printf '%s' "$prompt" > '{}'
 echo '{{"type":"thread.started","thread_id":"fixture"}}'
-echo '{{"type":"item.completed","item":{{"type":"agent_message","text":"Done: nothing to change.\nLeft: nothing"}}}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"Done: nothing to change.\nLeft: nothing"}}}}'
 echo '{{"type":"turn.completed","usage":{{"input_tokens":1,"output_tokens":1}}}}'
 "#,
             last_prompt.display()

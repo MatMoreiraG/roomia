@@ -61,7 +61,9 @@ fn graph_map(
         })
         .collect();
     let input = map_input_with_links(seed, &map_notes, edges);
-    let mut cache = GRAPH_MAPS.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut cache = GRAPH_MAPS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
     Some(cache.get(&input))
 }
 

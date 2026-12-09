@@ -151,9 +151,7 @@ fn main() -> ExitCode {
     // The first hardware read happens here too; parsing is lenient, so warnings ride along
     // for the Performance page instead of refusing the file.
     let mut hardware_source = state::hardware::HardwareSource::new(
-        args.hardware
-            .clone()
-            .or_else(state::hardware::default_path),
+        args.hardware.clone().or_else(state::hardware::default_path),
     );
     let hardware = hardware_source.poll().unwrap_or_default();
     if !hardware.warnings.is_empty() {

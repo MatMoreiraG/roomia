@@ -5,10 +5,7 @@ use chrono::{DateTime, Utc};
 use roomia_core::{
     action_cost::QuotaForecast,
     adapter::{Config, Effort},
-    adapters::{
-        devin::QuotaRefused,
-        opencode::FreeLimit,
-    },
+    adapters::{devin::QuotaRefused, opencode::FreeLimit},
     call_approval,
     call_policy::{Continue, Mode, RoomPolicy},
     instances::{self, Instance},

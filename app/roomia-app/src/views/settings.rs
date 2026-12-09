@@ -37,8 +37,8 @@ use crate::{
         model_menu::{ModelEntry, ModelMenu, ModelPick},
         settings::{SettingsSource, ms},
         settings_view::{
-            self, APPEARANCE, PERFORMANCE, Change, MiscAction, MiscData, MiscRead, MiscRow,
-            MiscSource, MiscTab, PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS,
+            self, APPEARANCE, Change, MiscAction, MiscData, MiscRead, MiscRow, MiscSource, MiscTab,
+            PERFORMANCE, PROFILE_MENU, Page, RoomAction, RoomPage, Row, RowKind, SAVE_AS,
             SettingsView, Status, Value, marker, performance_value, room_folder, room_row,
             room_value,
         },
@@ -307,9 +307,8 @@ impl SettingsWindow {
                 let file = source.path().map(Path::to_owned);
                 let alive = this.update(cx, |app, cx| {
                     if let Some(config) = read {
-                        app.hardware_file = file
-                            .as_deref()
-                            .and_then(|path| TomlFile::load(path).ok());
+                        app.hardware_file =
+                            file.as_deref().and_then(|path| TomlFile::load(path).ok());
                         app.apply_hardware(config);
                         cx.notify();
                     }
@@ -1335,9 +1334,8 @@ impl SettingsWindow {
                 }
                 _ => None,
             },
-            Page::Performance => (!self.hardware.warnings.is_empty()).then(|| {
-                format!("hardware.toml: {}", self.hardware.warnings.join("; "))
-            }),
+            Page::Performance => (!self.hardware.warnings.is_empty())
+                .then(|| format!("hardware.toml: {}", self.hardware.warnings.join("; "))),
             Page::Room => match &self.room_page {
                 Some(Err(problem)) => Some(problem.clone()),
                 _ => None,

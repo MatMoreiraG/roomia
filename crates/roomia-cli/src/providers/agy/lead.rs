@@ -36,7 +36,10 @@ pub(crate) fn snapshot_conversations(store: &Path) -> BTreeMap<String, SystemTim
         let Some(id) = name.strip_suffix(".db") else {
             continue;
         };
-        let db_modified = entry.metadata().ok().and_then(|metadata| metadata.modified().ok());
+        let db_modified = entry
+            .metadata()
+            .ok()
+            .and_then(|metadata| metadata.modified().ok());
         let wal_modified = fs::metadata(store.join(format!("{id}.db-wal")))
             .ok()
             .and_then(|metadata| metadata.modified().ok());
@@ -115,8 +118,7 @@ pub(crate) fn setup(home: &Path, server: &McpServer) -> Result<()> {
     let parent = file
         .parent()
         .with_context(|| format!("{} has no parent directory", file.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("could not create {}", parent.display()))?;
+    fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
     let mut contents = serde_json::to_vec_pretty(&config)?;
     contents.push(b'\n');
     let mut temporary = tempfile::NamedTempFile::new_in(parent)

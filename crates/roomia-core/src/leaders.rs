@@ -901,9 +901,7 @@ mod tests {
         // SAFETY: the hook only resets one signal disposition before exec.
         unsafe {
             command.pre_exec(|| {
-                if nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_DFL)
-                    == nix::libc::SIG_ERR
-                {
+                if nix::libc::signal(nix::libc::SIGHUP, nix::libc::SIG_DFL) == nix::libc::SIG_ERR {
                     Err(std::io::Error::last_os_error())
                 } else {
                     Ok(())
@@ -913,8 +911,7 @@ mod tests {
         let child = command.spawn().unwrap();
         let pid = child.id();
         assert!(wait_until(Duration::from_secs(5), || {
-            fs::read_to_string(format!("/proc/{pid}/comm"))
-                .is_ok_and(|name| name.trim() == "sleep")
+            fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|name| name.trim() == "sleep")
                 && process::liveness(pid, birth(pid), run) == Liveness::Running
         }));
         child

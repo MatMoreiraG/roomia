@@ -518,7 +518,10 @@ impl AutoController {
     /// Records an upward probe move at `now_s`. A previous probe that survived a whole
     /// cooldown clears the failed-probe count, so the back-off starts over at 600 s.
     fn note_up(&mut self, now_s: f64) {
-        if self.last_up_at.is_some_and(|at| now_s - at >= PROBE_COOLDOWN_S) {
+        if self
+            .last_up_at
+            .is_some_and(|at| now_s - at >= PROBE_COOLDOWN_S)
+        {
             self.failed_probes = 0;
         }
         self.last_up_at = Some(now_s);
@@ -630,10 +633,12 @@ mod tests {
         // At the floor, more slow frames change nothing.
         assert_eq!(feed_frames(&mut controller, 25.0, 90, &mut t, 0.025), 0);
         assert_eq!(controller.graph, Preset::Light);
-        assert!(controller
-            .last_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("slow frames")));
+        assert!(
+            controller
+                .last_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("slow frames"))
+        );
     }
 
     #[test]
@@ -695,21 +700,33 @@ mod tests {
         }
         let mut t = 0.0;
         // First probe up is immediate once 180 fast frames land.
-        assert_eq!(feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 0.01), 1);
+        assert_eq!(
+            feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 0.01),
+            1
+        );
         assert_eq!(controller.graph, Preset::Medium);
         // A second fast block right away is inside the 600 s probe cooldown.
-        assert_eq!(feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 0.01), 0);
+        assert_eq!(
+            feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 0.01),
+            0
+        );
         assert_eq!(controller.graph, Preset::Medium);
         // With time advanced past the cooldown each block probes one more step:
         // graph, then motion, then live, up to the ceiling.
         for _ in 0..5 {
-            assert_eq!(feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 4.0), 1);
+            assert_eq!(
+                feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 4.0),
+                1
+            );
         }
         assert_eq!(controller.graph, Preset::High);
         assert_eq!(controller.motion, Preset::High);
         assert_eq!(controller.live, Preset::High);
         // Default bounds never reach Max, however fast the frames stay.
-        assert_eq!(feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 4.0), 0);
+        assert_eq!(
+            feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 4.0),
+            0
+        );
         for dial in Dial::ALL {
             assert_ne!(controller.preset(dial), Preset::Max);
             assert!(controller.preset(dial) <= controller.bounds.ceiling);
@@ -726,7 +743,10 @@ mod tests {
             controller.set_preset(dial, Preset::High);
         }
         let mut t = 0.0;
-        assert_eq!(feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 4.0), 1);
+        assert_eq!(
+            feed_frames(&mut controller, 4.0, FAST_STREAK_FRAMES, &mut t, 4.0),
+            1
+        );
         assert_eq!(controller.graph, Preset::Max);
     }
 
@@ -765,10 +785,12 @@ mod tests {
             &sample(Some(128), None),
         );
         assert_eq!(probed.graph, Preset::Light);
-        assert!(probed
-            .last_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("first-start probe")));
+        assert!(
+            probed
+                .last_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("first-start probe"))
+        );
     }
 
     #[test]
@@ -816,10 +838,12 @@ mod tests {
         t += 1.0;
         assert!(controller.record_sys(good_sample(), t));
         assert_eq!(controller.live, Preset::Medium);
-        assert!(controller
-            .last_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("recovered")));
+        assert!(
+            controller
+                .last_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("recovered"))
+        );
     }
 
     #[test]
@@ -861,7 +885,10 @@ mod tests {
         let knobs = controller.effective_knobs(&base);
         assert_eq!(knobs.graph_label_limit, 42, "pinned graph knob untouched");
         assert_eq!(knobs.poll_scale, 3.25, "pinned live knob untouched");
-        assert_eq!(knobs.graph_max_nodes, 600, "unpinned graph knob follows the dial");
+        assert_eq!(
+            knobs.graph_max_nodes, 600,
+            "unpinned graph knob follows the dial"
+        );
         assert_eq!(knobs.vault_live, VaultLive::Poll);
 
         // And back up again: pins still win, unpinned knobs move with the dials.
@@ -882,9 +909,15 @@ mod tests {
     #[test]
     fn status_line_summarizes_dials_and_last_move_reason() {
         let mut controller = AutoController::new(AutoBounds::default());
-        assert_eq!(controller.status_line(), "graph: high, motion: high, live: high");
+        assert_eq!(
+            controller.status_line(),
+            "graph: high, motion: high, live: high"
+        );
         let mut t = 0.0;
-        assert_eq!(feed_frames(&mut controller, 25.0, SLOW_STREAK_FRAMES, &mut t, 0.025), 1);
+        assert_eq!(
+            feed_frames(&mut controller, 25.0, SLOW_STREAK_FRAMES, &mut t, 0.025),
+            1
+        );
         let line = controller.status_line();
         assert!(line.contains("graph: medium"), "{line}");
         assert!(line.contains("motion: high"), "{line}");

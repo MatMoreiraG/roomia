@@ -1091,8 +1091,9 @@ impl MiscSource {
                 )
                 .map(MiscData::Editable),
                 MiscTab::Routing => read_routing(room.as_deref()).map(MiscData::Editable),
-                MiscTab::Debug => read_debug(path.as_deref().context("No theme path.")?)
-                    .map(MiscData::Editable),
+                MiscTab::Debug => {
+                    read_debug(path.as_deref().context("No theme path.")?).map(MiscData::Editable)
+                }
                 MiscTab::Accounts => read_accounts().map(MiscData::Entries),
                 MiscTab::Trust => Ok(MiscData::Entries(
                     trust::entries()?
@@ -1447,15 +1448,16 @@ fn read_routing_with(
                                 ("models" | "args", Some(raw)) => raw.to_string(),
                                 ("monthly_cap" | "pace_credits", Some(raw)) => raw.to_string(),
                                 (_, Some(raw)) => room_value(Some(raw)),
-                                ("tiers", None) => settings
-                                    .ranking(&name)
-                                    .map_or_else(String::new, |(tiers, _, _)| {
+                                ("tiers", None) => settings.ranking(&name).map_or_else(
+                                    String::new,
+                                    |(tiers, _, _)| {
                                         tiers
                                             .iter()
                                             .map(|tier| tier.name())
                                             .collect::<Vec<_>>()
                                             .join(", ")
-                                    }),
+                                    },
+                                ),
                                 ("enabled", None) => settings
                                     .ranking(&name)
                                     .is_some_and(|(_, enabled, _)| enabled)
@@ -1878,9 +1880,16 @@ mod tests {
         let settings_path = dir.path().join("settings.json");
         let registered = vec!["claude2".to_owned(), "claude3".to_owned()];
         let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
-        let chips: Vec<&str> = page.groups.iter().map(|group| group.name.as_str()).collect();
+        let chips: Vec<&str> = page
+            .groups
+            .iter()
+            .map(|group| group.name.as_str())
+            .collect();
         for account in ["claude", "claude2", "claude3", "codex", "agy"] {
-            assert!(chips.contains(&account), "missing chip for {account}: {chips:?}");
+            assert!(
+                chips.contains(&account),
+                "missing chip for {account}: {chips:?}"
+            );
         }
         let claude2 = page
             .groups
@@ -1901,24 +1910,16 @@ mod tests {
         assert_eq!(model_row.value, "");
         assert_eq!(effort_row.value, "");
 
-        let set_model = MiscAction::from_text(
-            MiscTab::Routing,
-            &model_row.key,
-            model_row.field,
-            "sonnet",
-        )?;
+        let set_model =
+            MiscAction::from_text(MiscTab::Routing, &model_row.key, model_row.field, "sonnet")?;
         set_model.run(&page, false)?;
         // Second save against the same snapshot sees the disk change.
         let stale = set_model.run(&page, false).unwrap_err();
         assert!(custom::changed_on_disk(&stale), "{stale:#}");
 
         let page = read_routing_with(None, Some(&settings_path), &registered, &no_models)?;
-        let set_effort = MiscAction::from_text(
-            MiscTab::Routing,
-            &effort_row.key,
-            effort_row.field,
-            "high",
-        )?;
+        let set_effort =
+            MiscAction::from_text(MiscTab::Routing, &effort_row.key, effort_row.field, "high")?;
         set_effort.run(&page, false)?;
 
         let saved = settings::SettingsFile::load(&settings_path)?;
@@ -1973,10 +1974,12 @@ mod tests {
             value: Some(toml::Value::Boolean(true)),
         };
         on.run(&page, false).unwrap();
-        assert!(crate::theme::Theme::parse(&std::fs::read_to_string(&path).unwrap())
-            .unwrap()
-            .debug
-            .fps_overlay);
+        assert!(
+            crate::theme::Theme::parse(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .debug
+                .fps_overlay
+        );
         let (now, page) = value(&source);
         assert_eq!(now, "true");
         let off_again = MiscAction {
@@ -1988,10 +1991,12 @@ mod tests {
         // A bad value reads as off, in the row and in the theme.
         std::fs::write(&path, "[debug]\nfps_overlay = \"yes\"\n").unwrap();
         assert_eq!(value(&source).0, "false");
-        assert!(!crate::theme::Theme::parse("[debug]\nfps_overlay = 3\n")
-            .unwrap()
-            .debug
-            .fps_overlay);
+        assert!(
+            !crate::theme::Theme::parse("[debug]\nfps_overlay = 3\n")
+                .unwrap()
+                .debug
+                .fps_overlay
+        );
         assert!(!crate::theme::Theme::default().debug.fps_overlay);
     }
 
@@ -2193,10 +2198,7 @@ mod tests {
     fn performance_values_come_from_the_config_in_use() {
         let config = hardware::parse("level = \"light\"\n[custom]\ngraph.label_limit = 42\n");
         assert_eq!(performance_value(&config, "level"), "light");
-        assert_eq!(
-            performance_value(&config, "custom.graph.label_limit"),
-            "42"
-        );
+        assert_eq!(performance_value(&config, "custom.graph.label_limit"), "42");
         assert_eq!(performance_value(&config, "custom.graph.shadow_limit"), "0");
         assert_eq!(
             performance_value(&config, "custom.motion.animations"),
@@ -2208,7 +2210,10 @@ mod tests {
             performance_value(&config, "custom.terminal.scrollback"),
             "2000"
         );
-        assert_eq!(performance_value(&config, "custom.memory.body_cache"), "100");
+        assert_eq!(
+            performance_value(&config, "custom.memory.body_cache"),
+            "100"
+        );
         assert_eq!(
             performance_value(&hardware::HardwareConfig::default(), "level"),
             "auto"

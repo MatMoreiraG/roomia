@@ -859,10 +859,11 @@ mod tests {
         let mut checked = 0;
         for (i, sample) in more.iter().enumerate() {
             if let Some(j) = samples.iter().position(|s| s.id == sample.id)
-                && sample.dispatched <= cutoff {
-                    assert_eq!(after[i], before[j], "{}", sample.id);
-                    checked += 1;
-                }
+                && sample.dispatched <= cutoff
+            {
+                assert_eq!(after[i], before[j], "{}", sample.id);
+                checked += 1;
+            }
         }
         assert_eq!(checked, 4);
         let b0 = more.iter().position(|s| s.id == "b0").unwrap();

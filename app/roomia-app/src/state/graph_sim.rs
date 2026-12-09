@@ -508,7 +508,11 @@ impl GraphSim {
                 // around the core (2D repulsion against a linear pull fills a disc evenly), so
                 // the scale that fills `REGION_FILL` of the region's equal-area radius is:
                 let (fill, pull, charge_max) = if self.part {
-                    (0.92_f32, self.params.core_strength * 0.55, OPEN_REGION_CHARGE_MAX)
+                    (
+                        0.92_f32,
+                        self.params.core_strength * 0.55,
+                        OPEN_REGION_CHARGE_MAX,
+                    )
                 } else {
                     (REGION_FILL, self.params.core_strength, REGION_CHARGE.1)
                 };
@@ -544,7 +548,10 @@ impl GraphSim {
             .map(|(link, &(from, to))| {
                 let (a, b) = (self.zone_of[from as usize], self.zone_of[to as usize]);
                 if a == b {
-                    (self.params.link_distance * link_mult * scale(a), f32::INFINITY)
+                    (
+                        self.params.link_distance * link_mult * scale(a),
+                        f32::INFINITY,
+                    )
                 } else {
                     // On the whole biome map, cross-continent links must not drag notes onto the
                     // facing coast (continent shape already carries a subtle link tendency). In an
@@ -552,8 +559,9 @@ impl GraphSim {
                     if self.map.is_some() && !self.part {
                         self.link_strength[link] = 0.0;
                     }
-                    let rest =
-                        self.params.link_distance * link_mult * scale(if a == NONE { b } else { a });
+                    let rest = self.params.link_distance
+                        * link_mult
+                        * scale(if a == NONE { b } else { a });
                     (rest, rest * CROSS_STRETCH)
                 }
             })
@@ -787,11 +795,7 @@ impl GraphSim {
             energy += v[0] * v[0] + v[1] * v[1];
         }
         // Held ghosts never move: averaging over them would put a small region to sleep early.
-        self.energy = if free == 0 {
-            0.0
-        } else {
-            energy / free as f32
-        };
+        self.energy = if free == 0 { 0.0 } else { energy / free as f32 };
         self.alpha += (self.alpha_target - self.alpha) * params.alpha_decay;
         self.steps += 1;
         self.outside = outside;
@@ -1738,7 +1742,11 @@ mod tests {
             let input = mapped(synthetic(n, groups, 3), groups, 11);
             let mut sim = GraphSim::new(&input, 9, Params::for_nodes(n));
             // Born inside.
-            assert_eq!(share_inside(&sim, &input), 1.0, "{n} spawned off their land");
+            assert_eq!(
+                share_inside(&sim, &input),
+                1.0,
+                "{n} spawned off their land"
+            );
             let steps = settle(&mut sim, 5000);
             assert!(sim.asleep(), "{n}: still awake after {steps} steps");
             let inside = share_inside(&sim, &input);
@@ -1751,8 +1759,11 @@ mod tests {
                 .iter()
                 .filter(|(a, b)| input.regions[*a] == input.regions[*b])
                 .collect();
-            let linked =
-                same.iter().map(|&&(a, b)| distance(pos[a], pos[b])).sum::<f32>() / same.len() as f32;
+            let linked = same
+                .iter()
+                .map(|&&(a, b)| distance(pos[a], pos[b]))
+                .sum::<f32>()
+                / same.len() as f32;
             let mut random = Random::new(5);
             let mut pairs = 0.0;
             let mut apart = 0.0;
@@ -1764,7 +1775,11 @@ mod tests {
                     pairs += 1.0;
                 }
             }
-            assert!(linked < apart / pairs, "{n}: linked {linked}, random {}", apart / pairs);
+            assert!(
+                linked < apart / pairs,
+                "{n}: linked {linked}, random {}",
+                apart / pairs
+            );
         }
     }
 
@@ -1794,9 +1809,10 @@ mod tests {
         // And no note is pushed onto the coast by its own region: the notes farther out than
         // the radius are the ones a link to another region leans toward the facing coast.
         let crosses = |node: usize| {
-            input.edges.iter().any(|&(a, b)| {
-                (a == node || b == node) && input.regions[a] != input.regions[b]
-            })
+            input
+                .edges
+                .iter()
+                .any(|&(a, b)| (a == node || b == node) && input.regions[a] != input.regions[b])
         };
         let far: Vec<usize> = (0..600)
             .filter(|&node| {
@@ -1873,9 +1889,15 @@ mod tests {
         let mut sim = GraphSim::new(&input, 3, Params::default());
         settle(&mut sim, 5000);
         // Drag a note far out to sea and let go.
-        let (lo, _) = map.regions.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |acc, r| {
-            ([acc.0[0].min(r.bbox.0[0]), acc.0[1].min(r.bbox.0[1])], acc.1)
-        });
+        let (lo, _) = map
+            .regions
+            .iter()
+            .fold(([f32::MAX; 2], [f32::MIN; 2]), |acc, r| {
+                (
+                    [acc.0[0].min(r.bbox.0[0]), acc.0[1].min(r.bbox.0[1])],
+                    acc.1,
+                )
+            });
         let sea = [lo[0] - 200.0, lo[1] - 200.0];
         assert_eq!(map.owner_at(sea), None);
         sim.pin(7, sea);
@@ -1886,7 +1908,10 @@ mod tests {
         sim.release();
         settle(&mut sim, 5000);
         assert!(sim.asleep());
-        assert!(map.inside(input.regions[7], sim.positions()[7]), "note 7 did not go home");
+        assert!(
+            map.inside(input.regions[7], sim.positions()[7]),
+            "note 7 did not go home"
+        );
         assert!(share_inside(&sim, &input) >= 0.98);
     }
 

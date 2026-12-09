@@ -425,7 +425,11 @@ fn build_items(inv: &Inventory) -> Vec<Item<'_>> {
                     Value::Text(module.crate_name.clone().unwrap_or_else(|| "none".into())),
                 ),
             ],
-            aliases: if !module.path.is_empty() { vec![module.path.clone()] } else { Default::default() },
+            aliases: if !module.path.is_empty() {
+                vec![module.path.clone()]
+            } else {
+                Default::default()
+            },
             anchor_paths: if module.path.is_empty() {
                 Vec::new()
             } else {
@@ -1255,18 +1259,18 @@ fn removal_line(workspace: &Path, note: &NoteFile, notes: &[NoteFile]) -> String
                 .arg(path),
         )
         .map(|out| text(&out))
-            && !sha.is_empty()
-        {
-            for other in notes {
-                if other.note.kind() == Some(schema::Kind::Session)
-                    && other.text.contains(sha.as_str())
-                    && let Some(stem) = Path::new(&other.rel).file_stem().and_then(|s| s.to_str())
-                {
-                    return format!("Removed in [[{stem}]].");
-                }
+        && !sha.is_empty()
+    {
+        for other in notes {
+            if other.note.kind() == Some(schema::Kind::Session)
+                && other.text.contains(sha.as_str())
+                && let Some(stem) = Path::new(&other.rel).file_stem().and_then(|s| s.to_str())
+            {
+                return format!("Removed in [[{stem}]].");
             }
-            return format!("Removed in commit `{sha}`.");
         }
+        return format!("Removed in commit `{sha}`.");
+    }
     "Removed.".to_owned()
 }
 

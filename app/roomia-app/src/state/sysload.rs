@@ -180,7 +180,12 @@ impl SysSampler for LinuxSampler {
         let ticks = read_proc("/proc/self/stat").and_then(|text| parse_proc_cpu_ticks(&text));
         let cpu = self.prev.and_then(|(prev_ticks, at)| {
             ticks.and_then(|curr| {
-                cpu_pct(prev_ticks, curr, now.duration_since(at), self.ticks_per_second)
+                cpu_pct(
+                    prev_ticks,
+                    curr,
+                    now.duration_since(at),
+                    self.ticks_per_second,
+                )
             })
         });
         // Keep the old baseline when the read failed, so the next good tick
@@ -304,7 +309,10 @@ mod tests {
     #[test]
     fn cpu_ticks_sum_utime_and_stime_after_the_command() {
         assert_eq!(parse_proc_cpu_ticks(STAT), Some(200));
-        assert_eq!(parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 7 8"), Some(15));
+        assert_eq!(
+            parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 7 8"),
+            Some(15)
+        );
     }
 
     #[test]
@@ -312,7 +320,10 @@ mod tests {
         assert_eq!(parse_proc_cpu_ticks(""), None);
         assert_eq!(parse_proc_cpu_ticks("4321 roomia R 1 2 3"), None);
         assert_eq!(parse_proc_cpu_ticks("(x) R 1 2 3"), None);
-        assert_eq!(parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 x 60"), None);
+        assert_eq!(
+            parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 x 60"),
+            None
+        );
         assert_eq!(parse_proc_cpu_ticks("(x) R 1 2 3 4 5 6 7 8 9 10 7 x"), None);
         let overflow = format!("(x) R 1 2 3 4 5 6 7 8 9 10 {} 1", u64::MAX);
         assert_eq!(parse_proc_cpu_ticks(&overflow), None);
@@ -321,7 +332,10 @@ mod tests {
     #[test]
     fn cpu_pct_measures_the_delta_over_the_interval() {
         // 100 ticks at 100 Hz for 1 s is one whole core busy.
-        assert_eq!(cpu_pct(1000, 1100, Duration::from_secs(1), 100), Some(100.0));
+        assert_eq!(
+            cpu_pct(1000, 1100, Duration::from_secs(1), 100),
+            Some(100.0)
+        );
         // 50 ticks is 0.5 s of CPU spread over a 2 s interval.
         assert_eq!(cpu_pct(100, 150, Duration::from_secs(2), 100), Some(25.0));
         assert_eq!(cpu_pct(100, 100, Duration::from_secs(1), 100), Some(0.0));
@@ -366,7 +380,10 @@ mod tests {
         assert_eq!(sample.load_ratio, None);
         assert_eq!(sample.mem_available_mb, Some(12));
         assert_eq!(sample.rss_mb, Some(20));
-        assert_eq!(sample_from_texts(None, None, None, None, None), SysSample::default());
+        assert_eq!(
+            sample_from_texts(None, None, None, None, None),
+            SysSample::default()
+        );
     }
 
     #[test]

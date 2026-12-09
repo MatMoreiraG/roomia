@@ -375,12 +375,7 @@ impl ContinentShape {
     }
 }
 
-fn build_sites(
-    seed: u64,
-    sites: &[Site],
-    links: &[(String, String, u32)],
-    key: u64,
-) -> BiomeMap {
+fn build_sites(seed: u64, sites: &[Site], links: &[(String, String, u32)], key: u64) -> BiomeMap {
     let size = GRID as usize;
 
     // Grid: a square around every anchor, reserved ones included, so it does not move when a
@@ -439,7 +434,8 @@ fn build_sites(
             if *count == 0 {
                 continue;
             }
-            if let (Some(&a), Some(&b)) = (idx_by_name.get(from.as_str()), idx_by_name.get(to.as_str()))
+            if let (Some(&a), Some(&b)) =
+                (idx_by_name.get(from.as_str()), idx_by_name.get(to.as_str()))
                 && a != b
             {
                 let w = unbucket(bucket(*count as f32));
@@ -770,7 +766,8 @@ pub fn assign_subregions(
             });
     }
     let mut clusters: Vec<(usize, ClusterAcc)> = by_label.into_iter().collect();
-    clusters.sort_by(|(la, a), (lb, b)| b.total_imp.total_cmp(&a.total_imp).then_with(|| la.cmp(lb)));
+    clusters
+        .sort_by(|(la, a), (lb, b)| b.total_imp.total_cmp(&a.total_imp).then_with(|| la.cmp(lb)));
 
     let top_limit = MAX_SUBREGIONS - 1;
     let has_misc = clusters.len() > top_limit;
@@ -904,10 +901,9 @@ pub fn subdivide(
         return empty();
     }
 
-    let eq_radius =
-        ((parent_reg.cells as f32 * parent.cell * parent.cell) / std::f32::consts::PI)
-            .sqrt()
-            .max(cell);
+    let eq_radius = ((parent_reg.cells as f32 * parent.cell * parent.cell) / std::f32::consts::PI)
+        .sqrt()
+        .max(cell);
     let core_idx = grid.index_of(parent_reg.core);
     let core = if parent_mask[core_idx] && parent.inside(parent_region, parent_reg.core) {
         parent_reg.core
@@ -951,14 +947,15 @@ pub fn subdivide(
             candidate
         } else {
             // Find the closest unoccupied cell in `parent_mask` to `candidate`.
-            if let Some(&fallback) = mask_cells
-                .iter()
-                .filter(|idx| !seeds.contains(idx))
-                .min_by(|&&a, &&b| {
-                    dist2(grid.center(a), candidate)
-                        .total_cmp(&dist2(grid.center(b), candidate))
-                        .then_with(|| a.cmp(&b))
-                })
+            if let Some(&fallback) =
+                mask_cells
+                    .iter()
+                    .filter(|idx| !seeds.contains(idx))
+                    .min_by(|&&a, &&b| {
+                        dist2(grid.center(a), candidate)
+                            .total_cmp(&dist2(grid.center(b), candidate))
+                            .then_with(|| a.cmp(&b))
+                    })
             {
                 seed_idx = fallback;
                 grid.center(fallback)
@@ -1185,10 +1182,7 @@ fn warp_field_scaled(grid: &Grid, seed: u64, amp: f32, freq: f32) -> Vec<Vec2> {
                 (value_noise(first, kx[k], ky[k]) + 0.5 * value_noise(second, kx[k + 1], ky[k + 1]))
                     / 1.5
             };
-            warped.push([
-                p[0] + amp * fbm(&x1, &x2, 0),
-                p[1] + amp * fbm(&y1, &y2, 2),
-            ]);
+            warped.push([p[0] + amp * fbm(&x1, &x2, 0), p[1] + amp * fbm(&y1, &y2, 2)]);
         }
     }
     warped

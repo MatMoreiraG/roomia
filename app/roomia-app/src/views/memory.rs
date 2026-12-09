@@ -16,8 +16,8 @@ use super::{
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::memory::{
-        self, BulletinEntry, MemoryNote, MemoryView, OutcomeTone, RecentSessions,
-        is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
+        self, BulletinEntry, MemoryNote, MemoryView, OutcomeTone, RecentSessions, is_proposed,
+        is_unverified, note_title, outcome_tone, resolve_link,
     },
     theme::Color,
 };
@@ -84,9 +84,8 @@ impl RoomiaApp {
                 )),
             )
             .child(
-                button(&theme, "memory-list-toggle", "List", list_open).on_click(cx.listener(
-                    |this, _, _, cx| this.toggle_memory_list(cx),
-                )),
+                button(&theme, "memory-list-toggle", "List", list_open)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_memory_list(cx))),
             )
             .child(self.obsidian_button(cx))
             .child(if self.memory.saving || editor_open {
@@ -422,7 +421,10 @@ impl RoomiaApp {
                 let path = row.path.clone();
                 if row.is_folder {
                     return div()
-                        .id(ElementId::NamedInteger("memory-folder".into(), position as u64))
+                        .id(ElementId::NamedInteger(
+                            "memory-folder".into(),
+                            position as u64,
+                        ))
                         .h(px(s.row_height))
                         .flex_none()
                         .flex()
@@ -464,7 +466,10 @@ impl RoomiaApp {
                 let selected = self.memory.selected_path() == Some(path.as_str());
                 let title = note_title(note);
                 div()
-                    .id(ElementId::NamedInteger("memory-note".into(), position as u64))
+                    .id(ElementId::NamedInteger(
+                        "memory-note".into(),
+                        position as u64,
+                    ))
                     .h(px(s.row_height))
                     .flex_none()
                     .flex()

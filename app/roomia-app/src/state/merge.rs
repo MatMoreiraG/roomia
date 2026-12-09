@@ -636,6 +636,10 @@ pub(crate) mod tests {
         assert_eq!(spans.iter().map(|s| s.0).collect::<String>(), line);
         assert_eq!(spans.last(), Some(&("  src/main.rs", Plain)));
         assert_eq!(diff_spans("binary  a-b.png").len(), 1);
-        assert!(diff_spans("reading the changes...").iter().all(|s| s.1 == Plain));
+        assert!(
+            diff_spans("reading the changes...")
+                .iter()
+                .all(|s| s.1 == Plain)
+        );
     }
 }
