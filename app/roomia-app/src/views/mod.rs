@@ -34,6 +34,7 @@ use crate::{
         chair_x::ChairPrompt,
         dropdown::Dropdown,
         graph_prepare::PreviewJob,
+        hardware::{HardwareConfig, HardwareSource},
         job_read,
         jobs::JobsTab,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
@@ -139,6 +140,8 @@ pub struct Options {
     pub roomia: Option<PathBuf>,
     /// The first read of settings.json, or why it could not be used.
     pub settings: Result<SettingsFile, String>,
+    /// The first read of hardware.toml (`--hardware` or the config folder's).
+    pub hardware: HardwareConfig,
 }
 
 pub struct RoomiaApp {
@@ -157,6 +160,10 @@ pub struct RoomiaApp {
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
+    /// The hardware file's config, reloaded live; the knobs take effect in later slices.
+    hardware: HardwareConfig,
+    /// The hardware file the app reads and watches (`--hardware` or the config folder's).
+    hardware_path: Option<PathBuf>,
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     shell: Shell,
@@ -238,6 +245,7 @@ impl RoomiaApp {
         theme: Theme,
         source: ThemeSource,
         settings_source: SettingsSource,
+        hardware_source: HardwareSource,
         options: Options,
         window: &Window,
         cx: &mut Context<Self>,
@@ -246,13 +254,14 @@ impl RoomiaApp {
         eprintln!("UI_FONT={}", fonts.ui_family);
         let settings_path = settings_source.path().map(Path::to_owned);
         let theme_path = source.path().map(Path::to_owned);
+        let hardware_path = hardware_source.path().map(Path::to_owned);
         let sidebar_open = theme.layout.sidebar_open;
         let mut tasks = vec![
             Self::watch_rooms(cx),
             Self::watch_selected_room(window, cx),
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
-            Self::watch_files(source, settings_source, cx),
+            Self::watch_files(source, settings_source, hardware_source, cx),
             Self::watch_approvals(cx),
         ];
         if let Some(delay) = options.exit_after {
@@ -307,6 +316,8 @@ impl RoomiaApp {
             roomia_flag: options.roomia,
             settings_window: None,
             theme_path,
+            hardware: options.hardware,
+            hardware_path,
             fonts,
             applied_appearance: None,
             shell,
@@ -739,23 +750,26 @@ impl RoomiaApp {
         });
     }
 
-    /// Checks the theme and settings files every `poll.files_ms` and applies a change.
+    /// Checks the theme, settings and hardware files every `poll.files_ms` and applies a
+    /// change.
     fn watch_files(
         mut theme: ThemeSource,
         mut settings: SettingsSource,
+        mut hardware: HardwareSource,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let (back, loaded, read) = cx
+                let (back, loaded, read, hardware_read) = cx
                     .background_executor()
                     .spawn(async move {
                         let loaded = theme.poll();
                         let read = settings.poll();
-                        ((theme, settings), loaded, read)
+                        let hardware_read = hardware.poll();
+                        ((theme, settings, hardware), loaded, read, hardware_read)
                     })
                     .await;
-                (theme, settings) = back;
+                (theme, settings, hardware) = back;
                 let path = theme.path().map(Path::to_owned);
                 let alive = this.update(cx, |app, cx| {
                     if let Some(loaded) = loaded {
@@ -764,6 +778,10 @@ impl RoomiaApp {
                     }
                     if let Some(read) = read {
                         app.apply_settings(read, cx);
+                        cx.notify();
+                    }
+                    if let Some(config) = hardware_read {
+                        app.apply_hardware(config);
                         cx.notify();
                     }
                     ms(app.settings.poll.files_ms)
@@ -818,6 +836,14 @@ impl RoomiaApp {
                 });
             })
             .detach();
+        }
+    }
+
+    /// A new read of hardware.toml. Parsing is lenient, so every read applies; its warnings
+    /// show on the Performance page.
+    fn apply_hardware(&mut self, config: HardwareConfig) {
+        if config != self.hardware {
+            self.hardware = config;
         }
     }
 

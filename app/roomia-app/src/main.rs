@@ -26,12 +26,13 @@ use gpui::{
 use state::settings::SettingsSource;
 use theme::{Loaded, Theme, ThemeSource};
 
-const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--roomia FILE] [--exit-after-ms MS]
+const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--hardware FILE] [--roomia FILE] [--exit-after-ms MS]
        roomia-app --print-theme
        roomia-app --list-rooms [--all]
 
   --room DIR         select this room at start (its project folder or room folder)
   --theme FILE       theme file to use and watch (default: theme.toml in the roomia config folder)
+  --hardware FILE    hardware file to use and watch (default: hardware.toml in the roomia config folder)
   --roomia FILE      roomia binary for leader starts and quota refresh (default: beside the app, then PATH)
   --exit-after-ms MS quit after MS milliseconds (for start-up checks)
   --print-theme      print the default (V5) theme file and exit
@@ -41,6 +42,7 @@ const USAGE: &str = "usage: roomia-app [--room DIR] [--theme FILE] [--roomia FIL
 struct Args {
     room: Option<PathBuf>,
     theme: Option<PathBuf>,
+    hardware: Option<PathBuf>,
     roomia: Option<PathBuf>,
     exit_after: Option<Duration>,
     print_theme: bool,
@@ -53,6 +55,7 @@ fn parse_args() -> Result<Args, String> {
     let mut parsed = Args {
         room: None,
         theme: None,
+        hardware: None,
         roomia: None,
         exit_after: None,
         print_theme: false,
@@ -64,6 +67,7 @@ fn parse_args() -> Result<Args, String> {
         match flag.as_str() {
             "--room" => parsed.room = Some(value()?.into()),
             "--theme" => parsed.theme = Some(value()?.into()),
+            "--hardware" => parsed.hardware = Some(value()?.into()),
             "--roomia" => parsed.roomia = Some(value()?.into()),
             "--exit-after-ms" => {
                 let ms = value()?
@@ -144,6 +148,17 @@ fn main() -> ExitCode {
     if let Some(problem) = &problem {
         eprintln!("theme: {problem}; using the default theme");
     }
+    // The first hardware read happens here too; parsing is lenient, so warnings ride along
+    // for the Performance page instead of refusing the file.
+    let mut hardware_source = state::hardware::HardwareSource::new(
+        args.hardware
+            .clone()
+            .or_else(state::hardware::default_path),
+    );
+    let hardware = hardware_source.poll().unwrap_or_default();
+    if !hardware.warnings.is_empty() {
+        eprintln!("hardware: {}", hardware.warnings.join("; "));
+    }
     let mut settings_source = SettingsSource::new(roomia_core::settings::path());
     let settings = settings_source
         .poll()
@@ -165,6 +180,7 @@ fn main() -> ExitCode {
         theme_problem: problem,
         roomia: args.roomia,
         settings,
+        hardware,
     };
 
     gpui_platform::application().run(move |cx| {
@@ -196,7 +212,15 @@ fn main() -> ExitCode {
                 let adapter = window.gpu_specs().map(|specs| specs.device_name);
                 eprintln!("GPU={}", gpu_choice.report(adapter.as_deref()));
                 let app = cx.new(|cx| {
-                    views::RoomiaApp::new(theme, source, settings_source, options, window, cx)
+                    views::RoomiaApp::new(
+                        theme,
+                        source,
+                        settings_source,
+                        hardware_source,
+                        options,
+                        window,
+                        cx,
+                    )
                 });
                 // Closing with running jobs or leaders asks first (see `views::close_jobs` and
                 // `views::terminal`).

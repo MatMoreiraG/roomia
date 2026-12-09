@@ -1,5 +1,6 @@
 #![allow(dead_code)]
-//! Hardware presets: pure configuration, no GPUI or view wiring yet.
+//! Hardware presets: pure configuration plus the file watcher; the knobs take effect in
+//! later slices.
 //!
 //! The built-in Light/Medium/High/Max knobs live in `hardware.default.toml`, embedded below.
 //! A user `hardware.toml` may pick a `level` (or `auto`, bounded by `[auto]`), override any
@@ -12,6 +13,8 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+
+use crate::watch::FileWatch;
 
 const DEFAULT_TOML: &str = include_str!("hardware.default.toml");
 
@@ -329,6 +332,33 @@ pub fn load(path: &Path) -> HardwareConfig {
             config.warnings.push(format!("{}: {error}", path.display()));
             config
         }
+    }
+}
+
+/// The hardware file and its watcher (see [`FileWatch`]). Polled from a background task.
+#[derive(Debug)]
+pub struct HardwareSource {
+    watch: FileWatch,
+}
+
+impl HardwareSource {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            watch: FileWatch::new(path),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.watch.path()
+    }
+
+    /// The file's config again when it changed since the last call (always on the first call).
+    /// Parsing is lenient: a bad file reloads as defaults plus warnings, never an error.
+    pub fn poll(&mut self) -> Option<HardwareConfig> {
+        if !self.watch.changed() {
+            return None;
+        }
+        Some(self.watch.path().map_or_else(HardwareConfig::default, load))
     }
 }
 

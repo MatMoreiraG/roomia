@@ -14,6 +14,7 @@ cargo run --release --manifest-path app/Cargo.toml -p roomia-app -- --room ~/pro
 | --- | --- |
 | `--room DIR` | select this room at start (the project folder or its `.roomia`/`room` folder) |
 | `--theme FILE` | use and watch this theme file instead of the default one |
+| `--hardware FILE` | use and watch this hardware file instead of the default one |
 | `--roomia FILE` | the `roomia` binary for leader starts and quota refresh (default: next to the app, then `PATH`) |
 | `--exit-after-ms MS` | quit after MS ms and print what the window held (rooms, selection, theme) |
 | `--print-theme` | print the full default theme file |
@@ -303,12 +304,34 @@ setting and animation time. Views take all of them from it. The defaults are V5'
   the default of `state/agent_icon.rs`. Until the icon audit lands `agent_icon(agent, style)` the
   style is read and checked but every style draws today's icon (`state/icon_style.rs`).
 
+## Hardware
+
+`hardware.toml` says what the app may spend on weaker hardware: a `level`
+(`auto`, `light`, `medium`, `high`, `max`; `auto` is bounded by `[auto] floor`/`ceiling`),
+optional per-level overrides (`[light]`…`[max]`, each a table of the same knobs) and single
+knobs pinned under `[custom]` (`graph.label_limit`, `graph.shadow_limit`, `motion.animations`,
+`effects.shadows`, `live.poll_scale`, `terminal.scrollback`, `memory.body_cache`, and the rest
+of the knob list in `state/hardware.rs`). The built-in presets live in
+`state/hardware.default.toml`.
+
+- File: `--hardware FILE`, else `hardware.toml` in the roomia config folder. Parsing is
+  lenient: a bad value keeps its default, numbers clamp, and every problem becomes a warning
+  naming the key — the file is never rejected, not even on a syntax error (then all defaults
+  apply). Warnings print once at start and show on the Performance page.
+- Reload: the file is checked every `poll.files_ms` like the theme and settings files; a bad
+  edit reloads as defaults plus warnings instead of failing.
+- Settings: the Performance page edits `level` and the `[custom]` pins through
+  `roomia_core::settings::TomlFile`, so comments and key order survive and a save refuses to
+  overwrite an edit made on disk since the read (Reload or Keep mine, as on the other pages).
+  The knobs themselves take effect in later slices (H4b, H5, H6, H8); today only the config
+  is loaded, watched and editable.
+
 ## Settings
 
 The gear at the foot of the sidebar opens the Settings view in the centre; the gear or the X
-closes it. One page is one file: General (`settings.json`), Room, Appearance (`theme.toml`) and
-Misc. Room (profile fields with a `(custom)` marker) and Misc (budgets, routing, accounts, trust)
-are placeholders until plan slices 5 to 7.
+closes it. One page is one file: General (`settings.json`), Room, Appearance (`theme.toml`),
+Performance (`hardware.toml`) and Misc. Room (profile fields with a `(custom)` marker) and
+Misc (budgets, routing, accounts, trust) are placeholders until plan slices 5 to 7.
 
 - **settings.json** lives in the roomia config folder. It is strict JSON with no comments; help
   text is in the view, from `roomia_core::settings::FIELDS`. A missing key keeps its default, a
