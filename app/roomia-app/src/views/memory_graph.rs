@@ -112,8 +112,9 @@ impl RoomiaApp {
         .absolute()
         .size_full();
         let map_level = graph_state.level() == Level::Map;
-        // At the Map level a land is a button: it opens the region.
-        let hovering = if map_level {
+        let sub_map_level = graph_state.is_subregion_map();
+        // At the Map level (or a large region's sub-region map) a land is a button: it drills in.
+        let hovering = if map_level || sub_map_level {
             graph_state.hover_region.is_some()
         } else {
             graph_state.hover.is_some()
@@ -129,11 +130,16 @@ impl RoomiaApp {
         } else {
             visible_counts(&graph_state.visible_mask).0
         };
-        let open = graph_state
-            .region()
-            .map(|open| (open.name.clone(), open.own, open.ghosts()));
+        let open = graph_state.region().map(|open| {
+            (
+                open.name.clone(),
+                open.sub_name().map(str::to_owned),
+                open.own,
+                open.ghosts(),
+            )
+        });
         let mut status = match &open {
-            Some((_, own, ghosts)) => format!(
+            Some((_, _, own, ghosts)) => format!(
                 "{own} notes · {ghosts} linked from other regions · {} links · {:.0}%",
                 graph_state.edges.len(),
                 graph_state.camera.zoom * 100.0
@@ -144,8 +150,14 @@ impl RoomiaApp {
                 graph_state.camera.zoom * 100.0
             ),
         };
-        if map_level
-            && let (Some(id), Some(level)) = (graph_state.hover_region, &graph_state.map_level)
+        let hovered_map = if map_level {
+            graph_state.map_level.as_ref()
+        } else if sub_map_level {
+            graph_state.sub_level()
+        } else {
+            None
+        };
+        if let (Some(id), Some(level)) = (graph_state.hover_region, hovered_map)
             && let (Some(region), Some(notes)) = (
                 level.map.regions.get(id as usize),
                 level.regions.get(id as usize),
@@ -153,6 +165,10 @@ impl RoomiaApp {
         {
             status = format!("{} · {} notes   {status}", region.name, notes.notes);
         }
+        let back_label = match &open {
+            Some((_, Some(_), ..)) => "Back to region",
+            _ => "Back to map",
+        };
         let tools = div()
             .absolute()
             .top(px(s.pad_small))
@@ -163,7 +179,7 @@ impl RoomiaApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(open.is_some(), |tools| {
                 tools.child(
-                    button(&theme, "memory-graph-back", "Back to map", false).on_click(
+                    button(&theme, "memory-graph-back", back_label, false).on_click(
                         cx.listener(|this, _, _, cx| {
                             if this.memory.graph.leave_region() {
                                 cx.notify();
@@ -343,10 +359,10 @@ impl RoomiaApp {
                     .text_color(hsla(c.faint))
                     .child(format!("{visible_total} of {vault_total} visible")),
             );
-        // In an open region the legend starts with where the reader is, `vault / name`; the
-        // "vault" part is a link back to the map, as Esc and "Back to map" are.
-        let path = open.map(|(name, ..)| {
-            div()
+        // In an open region the legend starts with where the reader is: `vault / region` or
+        // `vault / region / sub-region`, with clickable parent segments.
+        let path = open.map(|(name, sub_name, ..)| {
+            let row = div()
                 .flex()
                 .items_center()
                 .gap(px(s.tiny))
@@ -357,13 +373,30 @@ impl RoomiaApp {
                         .cursor_pointer()
                         .child("vault")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if this.memory.graph.leave_region() {
+                            if this.memory.graph.leave_to_map() {
                                 cx.notify();
                             }
                         })),
                 )
-                .child("/")
-                .child(div().text_color(hsla(c.text)).child(name))
+                .child("/");
+            match sub_name {
+                Some(sub_name) => row
+                    .child(
+                        div()
+                            .id("memory-graph-path-region")
+                            .text_color(hsla(c.accent))
+                            .cursor_pointer()
+                            .child(name)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.memory.graph.leave_region() {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child("/")
+                    .child(div().text_color(hsla(c.text)).child(sub_name)),
+                None => row.child(div().text_color(hsla(c.text)).child(name)),
+            }
         });
         let legend = div()
             .flex_none()
@@ -626,10 +659,12 @@ impl RoomiaApp {
     fn graph_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let at = self.graph_point(event.position);
         let graph = &mut self.memory.graph;
-        // The Map level has no note hit-test: a press there always pans.
-        let node = match graph.level() {
-            Level::Map => None,
-            Level::Region => graph.node_at(at),
+        // The Map level and nested sub-region maps have no note hit-test: a press there pans
+        // (and a still click drills into the land under the pointer).
+        let node = if graph.level() == Level::Map || graph.is_subregion_map() {
+            None
+        } else {
+            graph.node_at(at)
         };
         match node {
             Some(node) if event.click_count >= 2 => {

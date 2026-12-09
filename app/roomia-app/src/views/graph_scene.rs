@@ -171,6 +171,20 @@ pub(super) fn build_scene(
     if positions.len() != n || n == 0 {
         return Scene::default();
     }
+    if graph.is_subregion_map()
+        && let Some(level) = graph.sub_level()
+    {
+        let view = MapView {
+            camera: graph.camera,
+            lens: graph.lens,
+            positions: if level.built_for.0 == graph.build_id() {
+                positions
+            } else {
+                &[]
+            },
+        };
+        return build_map_scene(level, &view, graph.hover_region, theme, budget);
+    }
     if graph.level() == Level::Map
         && let Some(level) = &graph.map_level
     {
@@ -2137,5 +2151,83 @@ mod tests {
             "unexpected hidden suffix: {}",
             clean_label.text
         );
+    }
+
+    #[test]
+    fn large_region_renders_subregion_lands_hover_and_drills_in_on_click() {
+        let theme = crate::theme::Theme::default();
+        let high = budget(Density::High);
+        let n_large = crate::state::graph_map::SUBREGION_MIN + 20;
+        let clusters = 6usize;
+        let per_cluster = n_large / clusters;
+        let mut notes = Vec::with_capacity(n_large + 2);
+        for i in 0..n_large {
+            let c = (i / per_cluster).min(clusters - 1);
+            let head = c * per_cluster;
+            let body = if i > head {
+                format!("[[files/n{head}]] [[files/n{}]]", i - 1)
+            } else if c > 0 {
+                format!("[[files/n{}]] [[decisions/d0]]", (c - 1) * per_cluster)
+            } else {
+                "[[decisions/d0]]".to_owned()
+            };
+            notes.push(MemoryNote {
+                path: format!("files/n{i}.md"),
+                note: Note::parse(&format!("---\nsummary: item {i}\n---\n{body}\n")),
+                state: Staleness::Fresh,
+            });
+        }
+        notes.push(MemoryNote {
+            path: "decisions/d0.md".into(),
+            note: Note::parse("---\nsummary: root decision\n---\n"),
+            state: Staleness::Fresh,
+        });
+
+        let mut graph = placed(&notes);
+        caught_up(&mut graph);
+        attach_map(&mut graph);
+
+        let files_id = graph.map().unwrap().region("files").unwrap();
+        assert!(graph.open_region(files_id));
+        settle_camera(&mut graph);
+        assert!(graph.is_subregion_map());
+
+        // Inside the large region (`sub: None`): renders nested sub-region lands and labels,
+        // no per-note edges or note labels.
+        let sub_map = graph.region().unwrap().sub_map.clone().unwrap();
+        assert!(sub_map.regions.len() >= 2, "expected multiple sub-regions");
+        let scene = build_scene(&graph, None, &theme, &high);
+        assert_eq!(scene.lands.len(), sub_map.regions.len());
+        assert!(!scene.region_labels.is_empty());
+        assert!(scene.labels.is_empty());
+        assert!(scene.edges.is_empty());
+
+        // Hovering a sub-region highlights it with a stroke and dims other sub-regions.
+        let target_sub = 0u8;
+        let core = sub_map.regions[target_sub as usize].core;
+        let screen_core = graph.to_screen(core);
+        assert!(graph.hover_at(screen_core));
+        assert_eq!((graph.hover, graph.hover_region), (None, Some(target_sub)));
+        let hovered_scene = build_scene(&graph, None, &theme, &high);
+        let hovered_land = hovered_scene
+            .lands
+            .iter()
+            .find(|l| l.region == target_sub)
+            .expect("hovered sub-region land drawn");
+        assert!(hovered_land.stroke.is_some());
+        for other in hovered_scene.lands.iter().filter(|l| l.region != target_sub) {
+            assert!(other.stroke.is_none());
+            let calm_other = scene.lands.iter().find(|l| l.region == other.region).unwrap();
+            assert!(other.fill.a < calm_other.fill.a);
+        }
+
+        // Clicking the sub-region drills into `sub: Some(target_sub)` and switches to note view.
+        assert!(graph.click_map(screen_core));
+        assert_eq!(graph.region().unwrap().sub, Some(target_sub));
+        assert!(!graph.is_subregion_map());
+        let sub_scene = build_scene(&graph, None, &theme, &high);
+        assert!(sub_scene.lands.is_empty());
+        assert!(sub_scene.region_labels.is_empty());
+        assert!(!sub_scene.nodes.is_empty());
     }
 }

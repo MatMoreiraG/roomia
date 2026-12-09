@@ -420,6 +420,7 @@ pub(crate) mod tests {
             stale: false,
             progress: None,
             error: None,
+            warnings: Vec::new(),
             quota_attempts: Vec::new(),
         }
     }

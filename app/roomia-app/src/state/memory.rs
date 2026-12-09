@@ -22,8 +22,12 @@ use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
-use super::graph_map::{BiomeMap, OCEAN};
-use super::map_level::{Level, MAP_ZOOM, MapLevel, ghost_spot, region_members};
+use super::graph_map::{
+    BiomeMap, OCEAN, SUBREGION_MIN, assign_subregions, label_propagate, subdivide,
+};
+use super::map_level::{
+    Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
+};
 use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -203,17 +207,26 @@ pub struct GraphState {
 }
 
 /// An open region: the graph shows only its notes, and their links to other regions end at
-/// ghosts held still just off its coast.
+/// ghosts held still just off its coast. Large regions (`own > SUBREGION_MIN`) also carry a
+/// nested [`BiomeMap`] of sub-regions and can drill in one level (`sub: Some(sub_id)`).
 #[derive(Debug)]
 pub struct RegionView {
     pub id: u8,
     pub name: String,
-    /// Per node of the region's graph, its node in the whole graph: the region's own notes
-    /// first, then the ghosts.
+    /// Active sub-region id when drilled into a sub-region (`None` at the parent region level).
+    pub sub: Option<u8>,
+    /// Nested biome map built when the region has strictly more than [`SUBREGION_MIN`] notes.
+    pub sub_map: Option<Arc<BiomeMap>>,
+    /// Prepared map level for `sub_map` (used to render nested lands, dots and labels).
+    sub_level: Option<Rc<MapLevel>>,
+    /// Per parent-region own note (`0..parent_own`), its assigned sub-region id.
+    sub_assignments: Vec<u8>,
+    /// Per node of the active graph (the region's, or the open sub-region's), its node in the
+    /// whole graph: own notes first, then ghosts.
     pub nodes: Vec<usize>,
-    /// How many of `nodes` are the region's own notes.
+    /// How many of `nodes` are the active region/sub-region's own notes.
     pub own: usize,
-    /// The whole graph, set aside while the region is open.
+    /// The whole graph, set aside while the region (or any of its sub-regions) is open.
     whole: PreparedGraph,
     /// The whole graph's positions when the region opened (empty if it had none yet): where
     /// everything outside the region is drawn again on the way out.
@@ -222,12 +235,77 @@ pub struct RegionView {
     whole_visible_mask: Vec<bool>,
     /// The camera's centre and zoom before the region opened, glided back to when it closes.
     back: (Vec2, f32),
+    /// Parent region state set aside while a sub-region (`sub: Some(_)`) is open.
+    parent_state: Option<ParentRegionState>,
+}
+
+/// The parent region's graph and camera state, kept while drilled into one of its sub-regions.
+#[derive(Debug)]
+struct ParentRegionState {
+    graph: PreparedGraph,
+    positions: Vec<Vec2>,
+    nodes: Vec<usize>,
+    own: usize,
+    visible_mask: Vec<bool>,
+    /// Local indices in the parent region graph corresponding to the active sub-region's nodes.
+    sub_local_nodes: Vec<usize>,
+    back: (Vec2, f32),
 }
 
 impl RegionView {
     pub fn ghosts(&self) -> usize {
         self.nodes.len() - self.own
     }
+
+    /// Display name of the active sub-region, if drilled into one.
+    pub fn sub_name(&self) -> Option<&str> {
+        let sub = self.sub? as usize;
+        self.sub_map
+            .as_ref()?
+            .regions
+            .get(sub)
+            .map(|region| region.name.as_str())
+    }
+}
+
+/// FNV-1a over a note key, matching `memory_graph::key_hash`.
+fn key_hash(key: &str) -> u64 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Builds a [`MapLevel`] for a nested sub-region [`BiomeMap`] from the parent region's own notes.
+#[allow(clippy::too_many_arguments)]
+fn build_sub_level(
+    sub_map: &Arc<BiomeMap>,
+    sub_assignments: &[u8],
+    info: &[NodeInfo],
+    importance: &Importance,
+    keys: &[String],
+    visible_mask: &[bool],
+    build_id: u64,
+    filter_rev: u64,
+) -> MapLevel {
+    let notes: Vec<MapNote> = info
+        .iter()
+        .enumerate()
+        .map(|(index, item)| MapNote {
+            folder: item.folder.as_ref(),
+            salt: keys.get(index).map_or(index as u64, |k| key_hash(k)),
+            rank: importance.rank_of(index),
+            score: importance.score_of(index),
+            faded: item.faded,
+        })
+        .collect();
+    MapLevel::build_assigned(
+        sub_map.clone(),
+        sub_assignments,
+        &notes,
+        visible_mask,
+        (build_id, sub_map.key),
+        filter_rev,
+    )
 }
 
 /// The per-note facts the graph draws with, so a frame never touches the notes themselves.
@@ -604,14 +682,25 @@ impl GraphState {
     /// reader out), its notes and ghosts where they were; if its land is gone, the view goes back.
     pub fn apply(&mut self, prepared: PreparedGraph) -> PreparedGraph {
         let open = self.region.take();
+        let sub_name = open
+            .as_ref()
+            .and_then(|open| open.sub_name().map(str::to_owned));
+        let sub_back = open
+            .as_ref()
+            .and_then(|open| open.parent_state.as_ref().map(|p| p.back));
         let before: HashMap<String, Vec2> = match &open {
-            Some(_) => self
-                .input
-                .keys
-                .iter()
-                .cloned()
-                .zip(self.positions().iter().copied())
-                .collect(),
+            Some(open) => {
+                let mut map: HashMap<String, Vec2> = HashMap::new();
+                if let Some(parent) = &open.parent_state {
+                    for (key, &pos) in parent.graph.input.keys.iter().zip(&parent.positions) {
+                        map.insert(key.clone(), pos);
+                    }
+                }
+                for (key, &pos) in self.input.keys.iter().zip(self.positions().iter()) {
+                    map.insert(key.clone(), pos);
+                }
+                map
+            }
             None => HashMap::new(),
         };
         let mut retired = self.swap_graph(prepared);
@@ -627,6 +716,16 @@ impl GraphState {
             let id = self.map().and_then(|map| map.region(&open.name));
             if !id.is_some_and(|id| self.enter(id, open.back, &before)) {
                 self.camera.glide_to(open.back.0, open.back.1);
+            } else if let Some(sub_name) = sub_name {
+                let sub_id = self
+                    .region
+                    .as_ref()
+                    .and_then(|r| r.sub_map.as_ref())
+                    .and_then(|m| m.region(&sub_name));
+                if let Some(sub_id) = sub_id {
+                    let back = sub_back.unwrap_or((self.camera.center, self.camera.resting_zoom()));
+                    self.enter_subregion_with_back(sub_id, back);
+                }
             }
         }
         retired
@@ -641,9 +740,11 @@ impl GraphState {
             return;
         }
         let mut fresh: Vec<Option<Vec2>> = vec![None; self.input.keys.len()];
-        let own_keys = open.nodes[..open.own]
-            .iter()
-            .filter_map(|&node| old_keys.get(node));
+        let own_slice = match &open.parent_state {
+            Some(parent) => &parent.nodes[..parent.own],
+            None => &open.nodes[..open.own],
+        };
+        let own_keys = own_slice.iter().filter_map(|&node| old_keys.get(node));
         for (key, &at) in old_keys.iter().zip(&open.whole_positions) {
             if let Some(&node) = self.by_path.get(key) {
                 fresh[node] = Some(at);
@@ -674,9 +775,34 @@ impl GraphState {
         self.region.as_ref()
     }
 
+    /// Whether the view is currently showing a large region's nested sub-region map
+    /// (`Region { id, sub: None }` with `sub_map: Some(_)`).
+    pub fn is_subregion_map(&self) -> bool {
+        self.region
+            .as_ref()
+            .is_some_and(|open| open.sub.is_none() && open.sub_map.is_some())
+    }
+
+    /// The prepared [`MapLevel`] for the open large region's nested sub-region map, if active.
+    pub fn sub_level(&self) -> Option<&Rc<MapLevel>> {
+        let open = self.region.as_ref()?;
+        open.sub.is_none().then_some(open.sub_level.as_ref())?
+    }
+
+    /// The sub-region with notes under `world` when viewing a large region's nested map.
+    pub fn subregion_at(&self, world: Vec2) -> Option<u8> {
+        self.sub_level()?.region_at(world)
+    }
+
     /// A click at `at` (pixels from the graph's top left): at the Map level, on a land with
-    /// notes, it opens that region. Returns whether it did.
+    /// notes, it opens that region; inside a large region's sub-region map, clicking a sub-region
+    /// drills into it. Returns whether it did.
     pub fn click_map(&mut self, at: Vec2) -> bool {
+        if self.is_subregion_map() {
+            return self
+                .subregion_at(self.to_world(at))
+                .is_some_and(|sub_id| self.enter_subregion(sub_id));
+        }
         self.level() == Level::Map
             && self
                 .region_at(self.to_world(at))
@@ -687,14 +813,20 @@ impl GraphState {
     /// alone, their links to other regions ending at ghosts held off its coast. From another
     /// open region it switches. Returns whether it opened (a land with notes).
     pub fn open_region(&mut self, id: u8) -> bool {
-        if self.region.as_ref().is_some_and(|open| open.id == id) {
-            return false;
+        if let Some(open) = &self.region
+            && open.id == id
+        {
+            return if open.sub.is_some() {
+                self.leave_region()
+            } else {
+                false
+            };
         }
         let back = match &self.region {
             Some(open) => open.back,
             None => (self.camera.center, self.camera.resting_zoom()),
         };
-        self.close_region();
+        self.close_all_regions();
         self.hover = None;
         self.hover_region = None;
         self.drag = Drag::None;
@@ -707,10 +839,158 @@ impl GraphState {
         }
     }
 
-    /// Closes the open region: the whole graph comes back with every note where it was (the
-    /// region's own where its physics left them), and the camera glides back to the view from
-    /// before. Returns whether a region was open.
+    /// Drills into sub-region `sub_id` of an open large region: narrows the active view/sim
+    /// subset to that sub-region's nodes + 1-hop ghosts pinned on the sub-region contour, and
+    /// glides the camera to the sub-region's bounding box.
+    pub fn enter_subregion(&mut self, sub_id: u8) -> bool {
+        let back = (self.camera.center, self.camera.resting_zoom());
+        if !self.enter_subregion_with_back(sub_id, back) {
+            return false;
+        }
+        if let Some(bbox) = self
+            .region
+            .as_ref()
+            .and_then(|open| open.sub_map.as_ref())
+            .and_then(|map| map.regions.get(sub_id as usize))
+            .map(|region| region.bbox)
+            && let Some((center, zoom)) = self.camera.fit_for(&[bbox.0, bbox.1], FIT_MARGIN)
+        {
+            self.camera.glide_to(center, zoom);
+        } else {
+            self.camera.fit();
+        }
+        true
+    }
+
+    fn enter_subregion_with_back(&mut self, sub_id: u8, back: (Vec2, f32)) -> bool {
+        let (sub_map, sub_assignments, parent_nodes, parent_own) = {
+            let Some(open) = &self.region else {
+                return false;
+            };
+            if open.sub.is_some() {
+                return false;
+            }
+            let Some(sub_map) = open.sub_map.clone() else {
+                return false;
+            };
+            if (sub_id as usize) >= sub_map.regions.len() {
+                return false;
+            }
+            (
+                sub_map,
+                open.sub_assignments.clone(),
+                open.nodes.clone(),
+                open.own,
+            )
+        };
+        let local_regions: Vec<u8> = (0..parent_nodes.len())
+            .map(|i| {
+                if i < parent_own {
+                    sub_assignments.get(i).copied().unwrap_or(OCEAN)
+                } else {
+                    OCEAN
+                }
+            })
+            .collect();
+        let (local_nodes, sub_own) =
+            region_members(&local_regions, &self.neighbours, &self.entry, sub_id);
+        if sub_own == 0 {
+            return false;
+        }
+        let parent_positions = self.positions().to_vec();
+        let spots: Vec<Vec2> = local_nodes[sub_own..]
+            .iter()
+            .map(|&local_ghost| {
+                let toward = parent_positions.get(local_ghost).copied().unwrap_or_else(|| {
+                    let home = local_regions.get(local_ghost).copied().unwrap_or(OCEAN);
+                    sub_map
+                        .regions
+                        .get(home as usize)
+                        .map_or([0.0, 0.0], |region| region.core)
+                });
+                ghost_spot(&sub_map, sub_id, toward)
+            })
+            .collect();
+        let own_ranks: Vec<u32> = local_nodes[..sub_own]
+            .iter()
+            .map(|&local_idx| self.importance.rank_of(local_idx))
+            .collect();
+        let own_sub_ids = vec![sub_id; sub_own];
+        let own_slots = assigned_slots(&own_sub_ids, sub_map.regions.len(), &own_ranks);
+        let bridge: Vec<Vec2> = local_nodes[..sub_own]
+            .iter()
+            .enumerate()
+            .map(|(slot_i, &local_idx)| {
+                parent_positions
+                    .get(local_idx)
+                    .copied()
+                    .filter(|&p| sub_map.inside(sub_id, p))
+                    .unwrap_or_else(|| {
+                        sub_map.spawn(
+                            sub_id,
+                            key_hash(&self.input.keys[local_idx]),
+                            own_slots[slot_i],
+                        )
+                    })
+            })
+            .chain(spots.iter().copied())
+            .collect();
+
+        let parent_visible_mask = self.visible_mask.clone();
+        let sub_visible_mask: Vec<bool> = local_nodes
+            .iter()
+            .map(|&local_idx| parent_visible_mask.get(local_idx).copied().unwrap_or(true))
+            .collect();
+
+        let mut graph = self.region_graph(&local_nodes, sub_own, &spots);
+        let mut input = (*graph.input).clone();
+        input.map = Some(sub_map.clone());
+        input.regions = (0..local_nodes.len())
+            .map(|i| if i < sub_own { sub_id } else { OCEAN })
+            .collect();
+        input.spawn_rank = (0..local_nodes.len())
+            .map(|i| own_slots.get(i).copied().unwrap_or(0.5))
+            .collect();
+        graph.input = Arc::new(input);
+
+        let sub_whole_nodes: Vec<usize> = local_nodes
+            .iter()
+            .map(|&local_idx| parent_nodes[local_idx])
+            .collect();
+        let parent_graph = self.swap_graph(graph);
+        self.visible_mask = sub_visible_mask;
+        self.bridge = bridge;
+        self.hover = None;
+        self.hover_region = None;
+        self.drag = Drag::None;
+        if let Some(open) = &mut self.region {
+            let old_nodes = std::mem::replace(&mut open.nodes, sub_whole_nodes);
+            let old_own = std::mem::replace(&mut open.own, sub_own);
+            open.sub = Some(sub_id);
+            open.parent_state = Some(ParentRegionState {
+                graph: parent_graph,
+                positions: parent_positions,
+                nodes: old_nodes,
+                own: old_own,
+                visible_mask: parent_visible_mask,
+                sub_local_nodes: local_nodes,
+                back,
+            });
+        }
+        true
+    }
+
+    /// Steps back one level: from an open sub-region (`Region { id, sub: Some(_) }`) back to its
+    /// parent region (`Region { id, sub: None }`); from a parent region (`sub: None`) back to
+    /// `Level::Map`. Returns whether a step back occurred.
     pub fn leave_region(&mut self) -> bool {
+        if let Some(back) = self.close_subregion() {
+            self.hover = None;
+            self.hover_region = None;
+            self.drag = Drag::None;
+            self.camera.glide_to(back.0, back.1);
+            return true;
+        }
         let Some(back) = self.close_region() else {
             return false;
         };
@@ -719,6 +999,63 @@ impl GraphState {
         self.drag = Drag::None;
         self.camera.glide_to(back.0, back.1);
         true
+    }
+
+    /// Leaves directly back to `Level::Map`, closing any open sub-region and its parent region.
+    /// Returns whether a region was open.
+    pub fn leave_to_map(&mut self) -> bool {
+        let Some(back) = self.close_all_regions() else {
+            return false;
+        };
+        self.hover = None;
+        self.hover_region = None;
+        self.drag = Drag::None;
+        self.camera.glide_to(back.0, back.1);
+        true
+    }
+
+    /// Closes an open sub-region back into its parent region, preserving the sub-region's own
+    /// updated positions. Returns the parent camera view to glide back to, if a sub-region was open.
+    fn close_subregion(&mut self) -> Option<(Vec2, f32)> {
+        let has_sub = self
+            .region
+            .as_ref()
+            .is_some_and(|open| open.parent_state.is_some());
+        if !has_sub {
+            return None;
+        }
+        let shown = self.positions().to_vec();
+        let (parent, sub_own) = {
+            let open = self.region.as_mut()?;
+            let sub_own = open.own;
+            let parent = open.parent_state.take()?;
+            open.sub = None;
+            open.nodes = parent.nodes.clone();
+            open.own = parent.own;
+            (parent, sub_own)
+        };
+        let mut bridge = parent.positions;
+        if bridge.len() == parent.graph.input.keys.len()
+            && shown.len() == parent.sub_local_nodes.len()
+        {
+            for (sub_idx, &local_idx) in parent.sub_local_nodes[..sub_own].iter().enumerate() {
+                if local_idx < bridge.len() {
+                    bridge[local_idx] = shown[sub_idx];
+                }
+            }
+        } else {
+            bridge.clear();
+        }
+        drop(self.swap_graph(parent.graph));
+        self.visible_mask = parent.visible_mask;
+        self.bridge = bridge;
+        Some(parent.back)
+    }
+
+    /// Closes any open sub-region and then the parent region, returning the vault map camera view.
+    fn close_all_regions(&mut self) -> Option<(Vec2, f32)> {
+        let _ = self.close_subregion();
+        self.close_region()
     }
 
     /// Swaps the whole graph back in, bridged with the positions it had plus the region's notes
@@ -780,29 +1117,90 @@ impl GraphState {
                 ghost_spot(&map, id, toward)
             })
             .collect();
-        let bridge: Option<Vec<Vec2>> = nodes[..own]
+        let mut bridge: Option<Vec<Vec2>> = nodes[..own]
             .iter()
             .map(|&node| at(node))
             .chain(spots.iter().copied().map(Some))
             .collect();
         let whole_visible_mask = self.visible_mask.clone();
-        let region_visible_mask = nodes
+        let region_visible_mask: Vec<bool> = nodes
             .iter()
             .map(|&node| whole_visible_mask.get(node).copied().unwrap_or(true))
             .collect();
-        let graph = self.region_graph(&nodes, own, &spots);
+        let mut graph = self.region_graph(&nodes, own, &spots);
+
+        // Large regions (`own > SUBREGION_MIN`) subdivide into nested sub-regions via
+        // deterministic label propagation + clipped `BiomeMap`.
+        let (sub_map, sub_level, sub_assignments) = if own > SUBREGION_MIN {
+            let intra: Vec<(usize, usize)> = graph
+                .edges
+                .iter()
+                .copied()
+                .filter(|&(a, b)| a < own && b < own)
+                .collect();
+            let labels = label_propagate(own, &intra, 10);
+            let scores: Vec<f32> = (0..own).map(|i| graph.importance.score_of(i)).collect();
+            let stems: Vec<&str> = (0..own).map(|i| graph.info[i].stem.as_ref()).collect();
+            let plan = assign_subregions(&labels, &scores, Some(&stems));
+            let sub_seed = map.key ^ u64::from(id);
+            let sub_map = Arc::new(subdivide(&map, id, &plan.names, &plan.weights, sub_seed));
+            let own_ranks: Vec<u32> = (0..own).map(|i| graph.importance.rank_of(i)).collect();
+            let sub_slots = assigned_slots(&plan.subregions, sub_map.regions.len(), &own_ranks);
+
+            let mut input = (*graph.input).clone();
+            input.map = Some(sub_map.clone());
+            input.regions = (0..nodes.len())
+                .map(|i| plan.subregions.get(i).copied().unwrap_or(OCEAN))
+                .collect();
+            input.spawn_rank = (0..nodes.len())
+                .map(|i| sub_slots.get(i).copied().unwrap_or(0.5))
+                .collect();
+            graph.input = Arc::new(input);
+
+            if let Some(pos) = &mut bridge {
+                for (i, slot) in pos.iter_mut().take(own).enumerate() {
+                    let sub_id = plan.subregions[i];
+                    if !sub_map.inside(sub_id, *slot) {
+                        *slot = sub_map.spawn(
+                            sub_id,
+                            key_hash(&graph.input.keys[i]),
+                            sub_slots[i],
+                        );
+                    }
+                }
+            }
+            let level = build_sub_level(
+                &sub_map,
+                &plan.subregions,
+                &graph.info[..own],
+                &graph.importance,
+                &graph.input.keys[..own],
+                &region_visible_mask,
+                self.build,
+                self.filter_rev,
+            );
+            (Some(sub_map), Some(Rc::new(level)), plan.subregions)
+        } else {
+            (None, None, Vec::new())
+        };
+
         let whole = self.swap_graph(graph);
         self.visible_mask = region_visible_mask;
         self.bridge = bridge.unwrap_or_default();
         self.region = Some(RegionView {
             id,
             name,
+            sub: None,
+            sub_map,
+            sub_level,
+            sub_assignments,
             nodes,
             own,
             whole,
             whole_positions,
             whole_visible_mask,
             back,
+            parent_state: None,
         });
         true
     }
@@ -957,12 +1355,45 @@ impl GraphState {
 
     /// Replaces the whole graph's visibility mask without touching physics positions or importance.
     pub fn set_visible_mask(&mut self, whole_mask: Vec<bool>) {
+        let next_rev = self.filter_rev.wrapping_add(1);
         if let Some(open) = &mut self.region {
             self.visible_mask = open
                 .nodes
                 .iter()
                 .map(|&node| whole_mask.get(node).copied().unwrap_or(true))
                 .collect();
+            if let Some(parent) = &mut open.parent_state {
+                parent.visible_mask = parent
+                    .nodes
+                    .iter()
+                    .map(|&node| whole_mask.get(node).copied().unwrap_or(true))
+                    .collect();
+                if let Some(sub_map) = &open.sub_map {
+                    let level = build_sub_level(
+                        sub_map,
+                        &open.sub_assignments,
+                        &parent.graph.info[..parent.own],
+                        &parent.graph.importance,
+                        &parent.graph.input.keys[..parent.own],
+                        &parent.visible_mask,
+                        self.build,
+                        next_rev,
+                    );
+                    open.sub_level = Some(Rc::new(level));
+                }
+            } else if let Some(sub_map) = &open.sub_map {
+                let level = build_sub_level(
+                    sub_map,
+                    &open.sub_assignments,
+                    &self.info[..open.own],
+                    &self.importance,
+                    &self.input.keys[..open.own],
+                    &self.visible_mask,
+                    self.build,
+                    next_rev,
+                );
+                open.sub_level = Some(Rc::new(level));
+            }
             open.whole_visible_mask = whole_mask;
         } else {
             self.visible_mask = whole_mask;
@@ -973,7 +1404,7 @@ impl GraphState {
         if matches!(self.drag, Drag::Node { node, .. } if !self.is_visible(node)) {
             self.drag = Drag::None;
         }
-        self.filter_rev = self.filter_rev.wrapping_add(1);
+        self.filter_rev = next_rev;
         self.space_stamp = None;
         self.space.clusters.borrow_mut().clear();
     }
@@ -1167,10 +1598,12 @@ impl GraphState {
         }
     }
 
-    /// The biome map the physics lays the notes out in (prepared with the graph, off the UI
-    /// thread). The world and the map share their units: a node's position is a map point.
+    /// The whole vault's biome map (prepared with the graph, off the UI thread). Always returns
+    /// the whole vault's map even while a region or sub-region is open.
     pub fn map(&self) -> Option<&Arc<BiomeMap>> {
-        self.input.map.as_ref()
+        self.region
+            .as_ref()
+            .map_or(self.input.map.as_ref(), |open| open.whole.input.map.as_ref())
     }
 
     /// The region with notes under a point of the world, at any level.
@@ -1179,12 +1612,16 @@ impl GraphState {
     }
 
     /// Updates the hover for the pointer at `at` (pixels from the graph's top left): the
-    /// region at the Map level, which has no note hit-test, else the note. Returns whether it
-    /// changed.
+    /// region at the Map level (or nested sub-region inside a large region's sub-map), which has
+    /// no note hit-test, else the note. Returns whether it changed.
     pub fn hover_at(&mut self, at: Vec2) -> bool {
-        let (node, region) = match self.level() {
-            Level::Map => (None, self.region_at(self.to_world(at))),
-            Level::Region => (self.node_at(at), None),
+        let (node, region) = if self.is_subregion_map() {
+            (None, self.subregion_at(self.to_world(at)))
+        } else {
+            match self.level() {
+                Level::Map => (None, self.region_at(self.to_world(at))),
+                Level::Region => (self.node_at(at), None),
+            }
         };
         let changed = node != self.hover || region != self.hover_region;
         self.hover = node;
@@ -1368,9 +1805,10 @@ impl GraphState {
     }
 
     /// The note under a point of the graph (pixels from its top left), if any. Never one at the
-    /// Map level (a click there opens a region) and never a ghost.
+    /// Map level or inside a large region's sub-region map (a click there drills in) and never a
+    /// ghost.
     pub fn node_at(&self, at: Vec2) -> Option<usize> {
-        if self.level() == Level::Map {
+        if self.level() == Level::Map || self.is_subregion_map() {
             return None;
         }
         let slack = 4.0;
@@ -3859,5 +4297,147 @@ pub(crate) mod tests {
         assert!(space_due(GRID_MIN, GRID_MIN, false, ago(1), now));
         assert!(space_due(GRID_MIN + 1, GRID_MIN, true, ago(1), now));
         assert!(space_due(GRID_MIN, GRID_MIN, true, None, now));
+    }
+
+    /// Builds `large_count` notes in `files/` grouped into `clusters` tightly linked clusters
+    /// (with cross-cluster links and cross-region links to `decisions/`).
+    fn large_region_notes(large_count: usize, clusters: usize) -> Vec<MemoryNote> {
+        let mut notes = Vec::with_capacity(large_count + 4);
+        let per_cluster = (large_count / clusters).max(1);
+        for i in 0..large_count {
+            let c = (i / per_cluster).min(clusters - 1);
+            let cluster_start = c * per_cluster;
+            let mut body = String::new();
+            // Link to cluster head and previous node in cluster to form tight clusters.
+            if i > cluster_start {
+                body.push_str(&format!("[[files/n{cluster_start}]] "));
+                body.push_str(&format!("[[files/n{}]] ", i - 1));
+            }
+            // Add occasional cross-cluster links so sub-regions have sibling ghosts.
+            if i == cluster_start && c > 0 {
+                let prev_head = (c - 1) * per_cluster;
+                body.push_str(&format!("[[files/n{prev_head}]] "));
+            }
+            // Link cluster heads to another region (`decisions/`) for cross-region ghosts.
+            if i == cluster_start {
+                body.push_str(&format!("[[decisions/d{}]]", c % 4));
+            }
+            notes.push(MemoryNote {
+                path: format!("files/n{i}.md"),
+                note: Note::parse(&format!("---\nsummary: note {i}\n---\n{body}\n")),
+                state: Staleness::Fresh,
+            });
+        }
+        for d in 0..4 {
+            notes.push(MemoryNote {
+                path: format!("decisions/d{d}.md"),
+                note: Note::parse(&format!("---\nsummary: decision {d}\n---\n")),
+                state: Staleness::Fresh,
+            });
+        }
+        notes
+    }
+
+    #[test]
+    fn large_region_builds_sub_map_and_small_region_does_not() {
+        // Exactly `SUBREGION_MIN` (1,500) notes: does NOT build `sub_map`.
+        let small_notes = large_region_notes(SUBREGION_MIN, 6);
+        let mut small = GraphState {
+            lens: Lens::OFF,
+            ..GraphState::default()
+        };
+        small.set_notes(&small_notes, &[]);
+        let files_id = small.map().unwrap().region("files").unwrap();
+        assert!(small.open_region(files_id));
+        let open = small.region().unwrap();
+        assert_eq!(open.own, SUBREGION_MIN);
+        assert!(open.sub_map.is_none());
+        assert!(open.sub.is_none());
+        assert!(!small.is_subregion_map());
+
+        // `SUBREGION_MIN + 1` (1,501) notes: builds `sub_map`.
+        let big_notes = large_region_notes(SUBREGION_MIN + 1, 16);
+        let mut big = GraphState {
+            lens: Lens::OFF,
+            ..GraphState::default()
+        };
+        big.set_notes(&big_notes, &[]);
+        let files_id = big.map().unwrap().region("files").unwrap();
+        assert!(big.open_region(files_id));
+        let open = big.region().unwrap();
+        assert_eq!(open.own, SUBREGION_MIN + 1);
+        assert!(open.sub.is_none());
+        let sub_map = open.sub_map.as_ref().expect("sub_map built for > 1500 notes");
+        assert!(!sub_map.regions.is_empty());
+        assert!(sub_map.regions.len() <= crate::state::graph_map::MAX_SUBREGIONS);
+        assert!(big.is_subregion_map());
+    }
+
+    #[test]
+    fn entering_and_leaving_subregion_steps_back_to_parent_then_map() {
+        let notes = large_region_notes(SUBREGION_MIN + 20, 8);
+        let mut graph = GraphState {
+            lens: Lens::OFF,
+            ..GraphState::default()
+        };
+        graph.viewport.set(Viewport {
+            origin: [0.0, 0.0],
+            size: [1200.0, 800.0],
+        });
+        graph.camera.viewport = [1200.0, 800.0];
+        graph.set_notes(&notes, &[]);
+
+        // Open the large `files` region.
+        let files_id = graph.map().unwrap().region("files").unwrap();
+        assert!(graph.open_region(files_id));
+        let parent_own = graph.region().unwrap().own;
+        let parent_len = graph.len();
+        assert_eq!(parent_own, SUBREGION_MIN + 20);
+        assert!(graph.is_subregion_map());
+        let sub_map = graph.region().unwrap().sub_map.clone().unwrap();
+        assert!(sub_map.regions.len() >= 2);
+
+        // Drill into sub-region 0.
+        assert!(graph.enter_subregion(0));
+        assert!(!graph.is_subregion_map());
+        let open = graph.region().unwrap();
+        assert_eq!(open.id, files_id);
+        assert_eq!(open.sub, Some(0));
+        assert!(open.sub_name().is_some());
+        assert!(open.own > 0 && open.own < parent_own);
+        assert!(open.ghosts() > 0, "cross-cluster / cross-region 1-hop ghosts");
+        // Ghosts are pinned off the sub-region's coast, own nodes are free.
+        let input = graph.input();
+        assert!(input.part);
+        for (i, fixed) in input.fixed.iter().enumerate() {
+            assert_eq!(fixed.is_some(), i >= open.own);
+            if let Some(spot) = fixed {
+                assert!(!sub_map.inside(0, *spot), "ghost {i} sits inside sub-region 0");
+            }
+        }
+        // Cannot drill a second level inside a sub-region.
+        assert!(!graph.enter_subregion(1));
+
+        // First `leave_region`: returns from `Region { id, sub: Some(0) }` to `Region { id, sub: None }`.
+        assert!(graph.leave_region());
+        let open = graph.region().unwrap();
+        assert_eq!(open.id, files_id);
+        assert_eq!(open.sub, None);
+        assert_eq!(open.own, parent_own);
+        assert_eq!(graph.len(), parent_len);
+        assert!(graph.is_subregion_map());
+
+        // Second `leave_region`: returns from `Region { id, sub: None }` back to whole vault / Map.
+        assert!(graph.leave_region());
+        assert!(graph.region().is_none());
+        assert_eq!(graph.len(), notes.len());
+
+        // Re-enter region + sub-region, then `leave_to_map` jumps straight back to Map.
+        assert!(graph.open_region(files_id));
+        assert!(graph.enter_subregion(0));
+        assert_eq!(graph.region().unwrap().sub, Some(0));
+        assert!(graph.leave_to_map());
+        assert!(graph.region().is_none());
+        assert_eq!(graph.len(), notes.len());
     }
 }
