@@ -32,6 +32,7 @@ use gpui::{
 use crate::{
     state::{
         Details, Shell,
+        auto_driver::AutoDriver,
         chair_x::ChairPrompt,
         dropdown::Dropdown,
         graph_prepare::PreviewJob,
@@ -44,6 +45,7 @@ use crate::{
         quota_refresh::Refresh,
         read,
         settings::{self as app_settings, RoomRead, SettingsSource, ms},
+        sysload::{self, PlatformSampler, SysSampler},
     },
     theme::{Loaded, Theme, ThemeSource},
 };
@@ -161,8 +163,13 @@ pub struct RoomiaApp {
     settings_window: Option<gpui::WindowHandle<settings::SettingsWindow>>,
     /// The theme file the app reads and watches, whether or not it exists.
     theme_path: Option<PathBuf>,
-    /// The hardware file's config, reloaded live; the knobs take effect in later slices.
+    /// The hardware file's config, reloaded live.
     hardware: HardwareConfig,
+    /// Auto mode: the controller, the knobs in effect (they follow `hardware` unless the level is
+    /// Auto) and the ones waiting for a gesture to end. Read the knobs from here, not `hardware`.
+    auto: AutoDriver,
+    /// The graph camera at the last render or poll, to tell a pan or zoom still moving.
+    gesture_camera: Option<([f32; 2], f32)>,
     /// The hardware file the app reads and watches (`--hardware` or the config folder's).
     hardware_path: Option<PathBuf>,
     fonts: Fonts,
@@ -317,6 +324,14 @@ impl RoomiaApp {
             roomia_flag: options.roomia,
             settings_window: None,
             theme_path,
+            auto: AutoDriver::new(
+                &options.hardware,
+                (options.hardware.level == crate::state::hardware::HardwareLevel::Auto)
+                    .then(sysload::first_start_probe)
+                    .as_ref(),
+                std::env::var_os("ROOMIA_FRAME_STATS").is_some(),
+            ),
+            gesture_camera: None,
             hardware: options.hardware,
             hardware_path,
             fonts,
@@ -759,18 +774,27 @@ impl RoomiaApp {
         mut hardware: HardwareSource,
         cx: &mut Context<Self>,
     ) -> Task<()> {
+        let mut sampler = PlatformSampler::new();
         cx.spawn(async move |this, cx| {
             loop {
-                let (back, loaded, read, hardware_read) = cx
+                let (back, loaded, read, hardware_read, sample) = cx
                     .background_executor()
                     .spawn(async move {
                         let loaded = theme.poll();
                         let read = settings.poll();
                         let hardware_read = hardware.poll();
-                        ((theme, settings, hardware), loaded, read, hardware_read)
+                        // The load sample rides this poll: no timer of its own.
+                        let sample = sampler.sample();
+                        (
+                            (theme, settings, hardware, sampler),
+                            loaded,
+                            read,
+                            hardware_read,
+                            sample,
+                        )
                     })
                     .await;
-                (theme, settings, hardware) = back;
+                (theme, settings, hardware, sampler) = back;
                 let path = theme.path().map(Path::to_owned);
                 let alive = this.update(cx, |app, cx| {
                     if let Some(loaded) = loaded {
@@ -782,9 +806,10 @@ impl RoomiaApp {
                         cx.notify();
                     }
                     if let Some(config) = hardware_read {
-                        app.apply_hardware(config);
+                        app.apply_hardware(config, cx);
                         cx.notify();
                     }
+                    app.auto_tick(sample, cx);
                     ms(app.settings.poll.files_ms)
                 });
                 let Ok(every) = alive else {
@@ -842,9 +867,53 @@ impl RoomiaApp {
 
     /// A new read of hardware.toml. Parsing is lenient, so every read applies; its warnings
     /// show on the Performance page.
-    fn apply_hardware(&mut self, config: HardwareConfig) {
+    fn apply_hardware(&mut self, config: HardwareConfig, cx: &mut Context<Self>) {
         if config != self.hardware {
             self.hardware = config;
+            if self.auto.reload(&self.hardware).is_some() {
+                self.push_knobs(cx);
+            }
+        }
+    }
+
+    /// Seconds since the app started: the clock Auto's controller runs on.
+    fn auto_now(&self) -> f64 {
+        self.fps_epoch.elapsed().as_secs_f64()
+    }
+
+    /// Whether the graph is being dragged, panned or zoomed: its camera moved since the last poll.
+    fn graph_gesture(&mut self) -> bool {
+        let graph = &self.memory.graph;
+        let camera = (graph.camera.center, graph.camera.zoom);
+        let moved = self.gesture_camera.replace(camera) != Some(camera);
+        moved || !matches!(graph.drag, crate::state::memory::Drag::None)
+    }
+
+    /// The periodic poll: feeds the system sample to Auto and applies knobs that were waiting.
+    fn auto_tick(&mut self, sample: sysload::SysSample, cx: &mut Context<Self>) {
+        let now = self.auto_now();
+        if let Some(line) = self.auto.sys(sample, now, &self.hardware) {
+            eprintln!("{line}");
+        }
+        let gesture = self.graph_gesture();
+        if self.auto.take_pending(gesture).is_some() {
+            self.push_knobs(cx);
+            cx.notify();
+        }
+    }
+
+    /// New effective knobs: the graph reads them at its next render, open terminals now.
+    fn push_knobs(&mut self, cx: &mut Context<Self>) {
+        self.memory.graph.set_knobs(*self.auto.knobs());
+        self.retheme_terminals(cx);
+    }
+
+    /// Ends a render: feeds Auto the frame time and prints a statistics line when one is due.
+    fn finish_frame(&mut self, started: Instant) {
+        let ms = started.elapsed().as_secs_f32() * 1000.0;
+        let now = self.auto_now();
+        if let Some(line) = self.auto.finish_render(ms, now, &self.hardware) {
+            eprintln!("{line}");
         }
     }
 
@@ -1185,7 +1254,8 @@ fn relative_width(fraction: f32) -> gpui::DefiniteLength {
 
 impl Render for RoomiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let frame_started = self.fps.is_some().then(Instant::now);
+        let render_started = Instant::now();
+        let frame_started = self.fps.is_some().then_some(render_started);
         let appearance = if self.theme.transparency.enabled {
             WindowBackgroundAppearance::Transparent
         } else {
@@ -1246,6 +1316,11 @@ impl Render for RoomiaApp {
             .children(self.takeover_overlay(cx))
             .children(self.closing_overlay(cx))
             .children(self.fps_overlay(frame_started))
+            .children({
+                // Last: the render's time is known once the tree is built.
+                self.finish_frame(render_started);
+                None::<gpui::AnyElement>
+            })
     }
 }
 

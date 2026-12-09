@@ -65,8 +65,10 @@ impl RoomiaApp {
             d: theme.graph.lens,
         };
         self.memory.graph.set_density(theme.graph.density);
-        self.memory.graph.set_knobs(self.hardware.knobs);
-        set_label_limit(self.hardware.knobs.graph_label_limit);
+        self.memory.graph.set_knobs(*self.auto.knobs());
+        set_label_limit(self.auto.knobs().graph_label_limit);
+        // The previous paint's cost goes to Auto before the density takes it.
+        self.auto.note_graph_ms(self.memory.graph.frame_ms.get());
         self.memory.graph.take_frame_time();
         let wants_frame = self.memory.graph.advance(Instant::now());
         self.prepare_map_level();
@@ -92,6 +94,9 @@ impl RoomiaApp {
             },
             move |bounds, resized, window, cx| {
                 let started = Instant::now();
+                if let Some(slow) = forced_slow_paint() {
+                    std::thread::sleep(slow);
+                }
                 paint_scene(&scene, bounds, window, cx);
                 let painted = started.elapsed();
                 frame_ms.set((built + painted).as_secs_f32() * 1000.0);
@@ -950,6 +955,20 @@ impl Fit {
             p[1] * self.scale + self.offset[1],
         ]
     }
+}
+
+/// `ROOMIA_FORCE_SLOW_PAINT=<ms>`: sleeps this long in every graph paint, so Auto can be seen
+/// lowering a dial. Read once.
+fn forced_slow_paint() -> Option<std::time::Duration> {
+    static SLOW: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(|| {
+        let ms: u64 = std::env::var("ROOMIA_FORCE_SLOW_PAINT")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        (ms > 0).then(|| std::time::Duration::from_millis(ms))
+    })
 }
 
 #[cfg(test)]

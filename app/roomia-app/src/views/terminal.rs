@@ -339,7 +339,7 @@ impl RoomiaApp {
     ) {
         let room = launch.room.clone();
         self.start_error = None;
-        let config = terminal_config(&self.theme, &self.hardware.knobs, cx);
+        let config = terminal_config(&self.theme, self.auto.knobs(), cx);
         let started = roomia_core::leaders::directory().and_then(|dir| {
             launch
                 .spawn_with(config.answers(), config.settings, &dir)
@@ -458,7 +458,7 @@ impl RoomiaApp {
         if self.leaders.is_empty() {
             return;
         }
-        let config = terminal_config(&self.theme, &self.hardware.knobs, cx);
+        let config = terminal_config(&self.theme, self.auto.knobs(), cx);
         for pane in self.leaders.values() {
             let config = config.clone();
             pane.view.update(cx, |view, cx| view.set_config(config, cx));
