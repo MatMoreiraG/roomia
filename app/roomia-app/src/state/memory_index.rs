@@ -6,7 +6,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    memory::{BulletinEntry, BulletinFilter, MemoryNote, RecentSessions, link_target, md_stem},
+    memory::{BulletinEntry, BulletinFilter, GraphFacts, RecentSessions, link_target, md_stem},
     note_tree::{Row, TreeNode},
 };
 
@@ -45,12 +45,19 @@ impl<K: PartialEq + Clone, V: Clone> Memo<K, V> {
     }
 }
 
+/// Snapshot generation, search text, body-search revision (`note_body::BodySearch::rev`).
+pub type SearchKey = (u64, String, u64);
+
 /// What the tab caches. Keys carry the snapshot generation (see `MemoryTab::generation`).
 #[derive(Default)]
 pub struct Derived {
-    pub search: Memo<(u64, String), Arc<Vec<usize>>>,
-    pub tree: Memo<(u64, String), Arc<Vec<TreeNode>>>,
-    pub rows: Memo<(u64, String, u64), Arc<Vec<Row>>>,
+    /// The stub part of a search: snapshot generation and search text.
+    pub meta: Memo<(u64, String), Arc<Vec<usize>>>,
+    /// The visible notes: generation, search text and the body hits' revision.
+    pub search: Memo<SearchKey, Arc<Vec<usize>>>,
+    pub tree: Memo<SearchKey, Arc<Vec<TreeNode>>>,
+    /// The flattened tree: the search key and the open folders' revision.
+    pub rows: Memo<(SearchKey, u64), Arc<Vec<Row>>>,
     pub backlinks: Memo<u64, Arc<Backlinks>>,
     pub recent: Memo<u64, Arc<RecentSessions>>,
     pub all_entries: Memo<u64, Arc<Vec<BulletinEntry>>>,
@@ -75,18 +82,18 @@ pub struct ResolveIndex<'a> {
 }
 
 impl<'a> ResolveIndex<'a> {
-    pub fn new(notes: &'a [MemoryNote]) -> Self {
+    pub fn new<N: GraphFacts>(notes: &'a [N]) -> Self {
         let mut paths = HashMap::new();
         let mut aliases = HashMap::new();
         let mut stems = HashMap::new();
         let mut summaries = HashMap::new();
         for (index, note) in notes.iter().enumerate() {
-            paths.entry(note.path.as_str()).or_insert(index);
-            for alias in note.note.aliases() {
+            paths.entry(note.path()).or_insert(index);
+            for alias in note.aliases() {
                 aliases.entry(alias.to_ascii_lowercase()).or_insert(index);
             }
-            stems.entry(md_stem(&note.path)).or_insert(index);
-            if let Some(summary) = note.note.summary() {
+            stems.entry(md_stem(note.path())).or_insert(index);
+            if let Some(summary) = note.summary() {
                 summaries
                     .entry(summary.to_ascii_lowercase())
                     .or_insert(index);
@@ -121,15 +128,17 @@ impl<'a> ResolveIndex<'a> {
 pub struct Backlinks(HashMap<String, Vec<usize>>);
 
 impl Backlinks {
-    pub fn build(notes: &[MemoryNote]) -> Self {
+    /// From full notes (links read from the bodies) or from the index's facts of stubs: both
+    /// answer [`GraphFacts`] the same way.
+    pub fn build<N: GraphFacts>(notes: &[N]) -> Self {
         let index = ResolveIndex::new(notes);
         let mut map: HashMap<String, Vec<usize>> = HashMap::new();
         for (from, note) in notes.iter().enumerate() {
-            for link in note.note.links() {
+            for link in note.links() {
                 let Some(to) = index.resolve(&link) else {
                     continue;
                 };
-                let entry = map.entry(notes[to].path.clone()).or_default();
+                let entry = map.entry(notes[to].path().to_owned()).or_default();
                 if entry.last() != Some(&from) {
                     entry.push(from);
                 }

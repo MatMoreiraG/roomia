@@ -141,7 +141,26 @@ fn records_answer_like_the_parsed_note() {
         assert_eq!(note.size(), source.size);
         assert_eq!(note.mtime_ns(), source.mtime_ns);
         assert_eq!(note.content_hash(), hash64(source.text.as_bytes()));
+        // Schema 2: the frontmatter block parses to the note's own frontmatter.
+        let front = note.front().unwrap();
+        assert!(front.starts_with("---\n") && front.ends_with("---\n"));
+        assert_eq!(
+            roomia_core::vault::note::Note::parse(front).frontmatter,
+            parsed.note.frontmatter
+        );
     }
+    // A note without a frontmatter block has none in its record.
+    let plain = SourceNote {
+        path: "plain.md".to_owned(),
+        text: "Just text\n---\nnot: frontmatter\n".to_owned(),
+        state: Staleness::Unknown,
+        size: 31,
+        mtime_ns: 1,
+    };
+    let index = build(&meta(), &[plain]).unwrap();
+    assert_eq!(index.get(0).unwrap().front(), None);
+    assert_eq!(index.get(0).unwrap().entry().front, None);
+    let index = build(&meta(), &notes).unwrap();
     assert_eq!(index.find("missing.md"), None);
     assert!(!index.is_empty());
     assert!(
@@ -518,6 +537,15 @@ fn open_100k_synthetic_index_yields_records_without_any_md() {
             size: 2_500,
             mtime_ns: BUILT_AT - i as i64,
             content_hash: hash64(&i.to_le_bytes()),
+            // A typical agent note's block, about 200 bytes (schema 2).
+            front: Some(format!(
+                "---\ntype: knowledge\nstatus: active\nsummary: Summary line of synthetic note \
+                 number {i}, about one sentence.\nwriter: claude2\ncreated: 2026-{:02}-{:02}\n\
+                 checked: {:040x}\n---\n",
+                1 + i % 12,
+                1 + i % 28,
+                i % 1000
+            )),
         })
         .collect();
 

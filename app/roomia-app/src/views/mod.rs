@@ -660,15 +660,19 @@ impl RoomiaApp {
         include_logs: bool,
         cx: &mut gpui::AsyncApp,
     ) {
-        let Ok((revision, previous)) = this.update(cx, |app, _| {
+        let Ok((revision, previous, staleness_due)) = this.update(cx, |app, _| {
             app.memory.show_room(&path);
-            (app.memory_read_revision, app.memory.latest_snapshot())
+            (
+                app.memory_read_revision,
+                app.memory.latest_snapshot(),
+                app.memory.take_staleness_due(Instant::now()),
+            )
         }) else {
             return;
         };
         // First read of this room: paint the map from the disk index (plan H12) before any
         // `.md` is read. Opening it is one file read off the UI thread; a missing or bad index
-        // only means this step is skipped and the full read below is the first picture.
+        // only means this step is skipped and the refresh below is the first picture.
         if previous.is_none() {
             let index_path = path.clone();
             let early = cx
@@ -694,51 +698,45 @@ impl RoomiaApp {
             }
         }
         let read_path = path.clone();
-        // The read, the comparison with the last one and the freeing of the loser all happen
-        // here, off the UI thread; an unchanged vault costs the UI nothing.
+        // The refresh (plan H13), off the UI thread: the stat walk and `git diff` name the notes
+        // to read again, the disk index is updated, and the snapshot is built from it, stubs
+        // only. The staleness pass (core's full read, every body, dropped at once) runs on the
+        // room's first refresh and then every `STALENESS_EVERY`. An unchanged vault reads no
+        // note and costs the UI nothing.
         let changed = cx
             .background_executor()
             .spawn(async move {
-                let result = crate::state::memory_read::read(&read_path, include_logs);
-                let changed = !previous
-                    .as_deref()
-                    .is_some_and(|old| crate::state::memory::Snapshot::same_read(old, &result));
-                // What the index sync needs of a changed read: the staleness per note.
-                let states = match (&result, changed) {
-                    (Ok(snapshot), true) => Some(crate::state::memory_read::states_of(snapshot)),
-                    _ => None,
-                };
-                changed.then_some((result, states))
+                let states = staleness_due
+                    .then(|| crate::state::memory_read::staleness(&read_path))
+                    .and_then(|states| {
+                        states
+                            .map_err(|error| eprintln!("vault staleness: {error}"))
+                            .ok()
+                    });
+                let latest = previous.as_deref();
+                let stamp = latest.and_then(|latest| latest.as_ref().ok().map(|s| s.stamp));
+                match crate::state::memory_read::refresh(
+                    &read_path,
+                    include_logs,
+                    states.as_ref(),
+                    stamp,
+                ) {
+                    Ok(snapshot) => snapshot.map(Ok),
+                    // The same error again changes nothing on screen.
+                    Err(error) => (latest.and_then(|latest| latest.as_ref().err()) != Some(&error))
+                        .then_some(Err(error)),
+                }
             })
             .await;
-        let mut sync = None;
         let _ = this.update(cx, |app, cx| {
-            if let Some((result, states)) = changed
+            if let Some(result) = changed
                 && app.memory_read_revision == revision
                 && app.shell.selected() == Some(path.as_path())
                 && app.memory.set_snapshot(&path, result)
             {
-                sync = states;
                 app.drive_graph_prep(cx);
             }
         });
-        // The read changed something: bring the disk index up to date for the next open, off
-        // the UI thread, reading again only the changed notes. Awaited, so the poll never
-        // starts a second sync; another app instance is kept out by the index's writer lock.
-        if let Some(states) = sync {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move { crate::state::memory_read::sync_index(&path, &states) })
-                .await;
-            match outcome {
-                Ok(crate::state::memory_read::IndexSync::Rebuilt {
-                    write_error: Some(error),
-                    ..
-                })
-                | Err(error) => eprintln!("vault index: {error}"),
-                Ok(_) => {}
-            }
-        }
     }
 
     /// Starts, or schedules, the next graph rebuild: the work runs on a background thread, at

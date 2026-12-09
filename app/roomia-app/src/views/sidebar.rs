@@ -171,7 +171,7 @@ impl RoomiaApp {
             }));
         let preview = match mode {
             VaultPreview::Graph => self.vault_preview_graph(),
-            VaultPreview::LastNote => self.vault_preview_last_note(),
+            VaultPreview::LastNote => self.vault_preview_last_note(cx),
         };
         let memory = card(
             &theme,

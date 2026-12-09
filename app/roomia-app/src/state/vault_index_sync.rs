@@ -2,17 +2,20 @@
 //! which files belong in it, the stat walk, the `git diff` since the index's HEAD, reading changed
 //! notes from disk, and the pure decision of what a refresh must read again.
 //!
-//! `memory_read::sync_index` runs all of this on a background thread after a read that changed
-//! something; `memory_read::read_from_index` only opens the file.
+//! `memory_read::refresh` runs all of this on a background thread at every poll and builds the
+//! snapshot from the index; `memory_read::read_from_index` only opens the file (the early paint).
 //!
-//! The cut (H12 wiring; H13 removes it): the index paints the first map of a room
-//! (`Snapshot::from_index`: body-less stubs plus `GraphNote` facts, used by `GraphJob`), but the
-//! full read (`memory_read::read`, every body) still follows at once and on every poll, because
-//! the Finder, the note view, backlinks and the filters read `Snapshot::notes`. So the index
-//! makes the first paint independent of the vault size; it does not yet make refreshes cheaper.
-//! A record's staleness is the last full read's: it depends on the project's code, which no
-//! note file shows, so an index opened after code changes can fade the wrong nodes until the
-//! full read lands.
+//! Bodies on demand (H13): a snapshot holds stubs (frontmatter from the index's schema-2 record,
+//! the title line, no body) plus `GraphNote` facts; backlinks, filters and the graph read the
+//! facts. A refresh reads only the notes the stat walk or `git diff` names; an unchanged vault
+//! reads no `.md` at all. The note view and the search read bodies through `note_body` (one
+//! file per open note, held in an LRU sized by `Knobs::memory_body_cache`; search scans chunks
+//! on a background thread). The one lazy full read left is the staleness pass
+//! (`memory_read::staleness`, core's `all_notes`): staleness depends on the project's code,
+//! which no note file shows, so it runs on a room's first refresh and then once a minute
+//! (`STALENESS_EVERY`), and its bodies are dropped once the states are in the index. A note made
+//! between passes shows `Unknown` until the next one. When the index cannot be used, the
+//! refresh falls back to the full read and keeps only stubs from it.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -150,7 +153,7 @@ impl NoteSource for DiskSource<'_> {
         // Stat before reading: an edit during the read leaves a newer mtime for the next walk.
         let meta = fs::metadata(&full).ok().filter(fs::Metadata::is_file)?;
         self.reads += 1;
-        let text = fs::read_to_string(&full).ok()?;
+        let text = super::note_body::read_text(&full).ok()?;
         let state = self
             .states
             .get(path)

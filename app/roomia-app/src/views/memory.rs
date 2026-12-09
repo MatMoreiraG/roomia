@@ -6,7 +6,10 @@ use gpui::{
     AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, SharedString, Styled, Window, div, prelude::*, px, uniform_list,
 };
-use roomia_core::vault::{note::Value, stale::Staleness};
+use roomia_core::vault::{
+    note::{Note, Value},
+    stale::Staleness,
+};
 
 use super::{
     RoomiaApp,
@@ -16,9 +19,10 @@ use super::{
 use crate::state::line_input::{edit_chars, typed};
 use crate::{
     state::memory::{
-        self, BulletinEntry, MemoryNote, MemoryView, OutcomeTone, RecentSessions, is_proposed,
-        is_unverified, note_title, outcome_tone, resolve_link,
+        self, BodyRequest, BodyView, BulletinEntry, MemoryNote, MemoryView, OutcomeTone,
+        RecentSessions, is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
     },
+    state::note_body::{self, SearchJob},
     theme::Color,
 };
 
@@ -393,8 +397,11 @@ impl RoomiaApp {
     }
 
     fn memory_tree_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(job) = self.memory.search_job() {
+            Self::search_note_bodies(job, cx);
+        }
         let count = self.memory.tree_rows().len();
-        uniform_list(
+        let list = uniform_list(
             "memory-tree",
             count,
             cx.processor(|this, range: Range<usize>, _window: &mut Window, cx| {
@@ -403,8 +410,27 @@ impl RoomiaApp {
         )
         .track_scroll(&self.memory_scroll)
         .flex_1()
-        .min_h_0()
-        .into_any_element()
+        .min_h_0();
+        if !self.memory.searching_bodies() {
+            return list.into_any_element();
+        }
+        // Body hits stream in: say so while the background scan runs.
+        let s = &self.theme.sizes;
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(s.pad_small))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(self.theme.colors.faint))
+                    .child("Searching note bodies…"),
+            )
+            .child(list)
+            .into_any_element()
     }
 
     fn memory_tree_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -795,18 +821,43 @@ impl RoomiaApp {
                 .child(note_message(&theme, "Select a note or create a new one."))
                 .into_any_element();
         };
-        if !self.memory.bodies_loaded() {
-            // The map came from the disk index; the note bodies are still being read.
-            return div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(note_message(&theme, "Reading notes…"))
-                .into_any_element();
-        }
-        let note = selected.clone();
+        // The snapshot keeps stubs (plan H13): the body is read from disk now, once, and kept in
+        // the tab's small cache until an edit or the cache's limit drops it.
+        let loaded = match self.memory.body(&selected.path) {
+            BodyView::Loaded(loaded) => loaded,
+            BodyView::Reading => {
+                if let Some(request) = self.memory.request_body(&selected.path) {
+                    Self::load_note_body(request, cx);
+                }
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(note_message(&theme, "Reading note…"))
+                    .into_any_element();
+            }
+            BodyView::Failed(error) => {
+                return div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(note_message(&theme, &error))
+                    .into_any_element();
+            }
+        };
+        // The list's facts (frontmatter, staleness) with the body read from disk.
+        let note = MemoryNote {
+            path: selected.path.clone(),
+            note: Note {
+                frontmatter: selected.note.frontmatter.clone(),
+                body: loaded.note.body.clone(),
+            },
+            state: selected.state,
+        };
         let title = note_title(&note);
         let can_back = self.memory.can_go_back();
         let backlinks = self.memory.backlinks();
@@ -1072,7 +1123,7 @@ impl RoomiaApp {
     }
 
     /// The sidebar card's "Last note" mode: the title and summary of the newest note.
-    pub(super) fn vault_preview_last_note(&self) -> AnyElement {
+    pub(super) fn vault_preview_last_note(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
@@ -1087,15 +1138,28 @@ impl RoomiaApp {
                 .child("No notes yet")
                 .into_any_element();
         };
-        let body = note
-            .note
-            .body
-            .lines()
-            .map(|line| line.trim().trim_start_matches('#').trim())
-            .find(|line| !line.is_empty() && *line != note_title(note))
-            .unwrap_or_default()
-            .to_owned();
-        let summary = note.note.summary().map(str::to_owned).unwrap_or(body);
+        // Without a summary the card shows the body's line after the title: the body is read
+        // for it like for the note view (one note, kept in the same cache).
+        let summary = match note.note.summary() {
+            Some(summary) => summary.to_owned(),
+            None => match self.memory.body(&note.path) {
+                BodyView::Loaded(loaded) => loaded
+                    .note
+                    .body
+                    .lines()
+                    .map(|line| line.trim().trim_start_matches('#').trim())
+                    .find(|line| !line.is_empty() && *line != note_title(note))
+                    .unwrap_or_default()
+                    .to_owned(),
+                BodyView::Reading => {
+                    if let Some(request) = self.memory.request_body(&note.path) {
+                        Self::load_note_body(request, cx);
+                    }
+                    String::new()
+                }
+                BodyView::Failed(_) => String::new(),
+            },
+        };
         div()
             .size_full()
             .overflow_hidden()
@@ -1156,6 +1220,54 @@ impl RoomiaApp {
             }
             super::MemoryInput::None => {}
         }
+    }
+
+    /// Reads one note's body off the UI thread for the note view.
+    fn load_note_body(request: BodyRequest, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (root, path) = (request.root.clone(), request.path.clone());
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { note_body::load(&root, &path) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.memory.finish_body(&request, loaded);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Streams a body search (plan H13): reads the candidates a chunk at a time on a background
+    /// thread and shows each chunk's hits at once. A newer search text or snapshot makes the
+    /// tab refuse the next chunk's hits, and the job stops there.
+    fn search_note_bodies(mut job: SearchJob, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some(chunk) = job.next_chunk(note_body::SEARCH_CHUNK) {
+                let root = job.root.clone();
+                let query = job.key.query.clone();
+                let hits = cx
+                    .background_executor()
+                    .spawn(async move { note_body::scan_bodies(&root, &chunk, &query) })
+                    .await;
+                let alive = this.update(cx, |app, cx| {
+                    let (alive, changed) = app.memory.add_body_hits(&job.key, hits);
+                    if changed {
+                        cx.notify();
+                    }
+                    alive
+                });
+                if !matches!(alive, Ok(true)) {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |app, cx| {
+                if app.memory.finish_body_search(&job.key) {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Removes the empty file "New note" made for a note closed without saving, then reads the
