@@ -9,6 +9,10 @@
 //! - body: an interned string table (end offsets + one UTF-8 blob), one fixed 64-byte record per
 //!   note sorted by path, then the aliases and the link targets as CSR arrays of string ids.
 //!
+//! Schema 2 (plan H13) adds each note's raw frontmatter block (fences included) as a string, so
+//! the Memory tab can answer every frontmatter question (writer, outcome, session fields...) from
+//! the index and read a note's body only when it is opened or searched.
+//!
 //! Open reads the file once, checks both hashes and every offset and id, and then serves the
 //! records straight from the bytes: there is no per-note decode or allocation, which is what makes
 //! a 1M-note open cost one read plus one linear check. Anything wrong is an [`Invalid`], and the
@@ -29,11 +33,13 @@ use roomia_core::vault::{note::Note, stale::Staleness};
 use super::memory::{GraphFacts, GraphNote, MemoryNote};
 
 /// Bump on any change to the layout or to what a record means; an older file is rebuilt.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 const MAGIC: [u8; 8] = *b"RMVXIDX\0";
 /// "No string" in an optional string slot.
 const NONE: u32 = u32::MAX;
 const RECORD_LEN: usize = 64;
+/// Offset in a record of the frontmatter's optional string id (schema 2).
+const FRONT_AT: usize = 36;
 /// A stat-walk mtime this close to the index build time may hide a same-second edit.
 pub const UNTRUSTED_MTIME_NS: i64 = 2_000_000_000;
 
@@ -73,7 +79,7 @@ impl fmt::Display for Invalid {
             Self::HeaderChecksum => f.write_str("the index header checksum does not match"),
             Self::BodyChecksum => f.write_str("the index body checksum does not match"),
             Self::Malformed(what) => write!(f, "malformed index: {what}"),
-            Self::TooLarge => f.write_str("the vault is too large for index v1"),
+            Self::TooLarge => f.write_str("the vault is too large for the index"),
         }
     }
 }
@@ -133,6 +139,8 @@ pub struct IndexEntry {
     pub mtime_ns: i64,
     /// [`hash64`] of the file's bytes.
     pub content_hash: u64,
+    /// The file's frontmatter block as written, `---` fences included; `None` without one.
+    pub front: Option<String>,
 }
 
 impl IndexEntry {
@@ -140,6 +148,11 @@ impl IndexEntry {
     pub fn parse(source: &SourceNote) -> Self {
         let parsed = Note::parse(&source.text);
         let status = parsed.field("status").map(str::to_owned);
+        // `Note::parse` keeps the body as the text's tail, so what precedes it is the block.
+        let front = parsed
+            .frontmatter
+            .is_some()
+            .then(|| source.text[..source.text.len() - parsed.body.len()].to_owned());
         let memory = MemoryNote {
             path: source.path.clone(),
             note: parsed,
@@ -153,6 +166,7 @@ impl IndexEntry {
             size: source.size,
             mtime_ns: source.mtime_ns,
             content_hash: hash64(source.text.as_bytes()),
+            front,
         }
     }
 }
@@ -194,6 +208,8 @@ pub struct VaultIndex {
     alias_ids: usize,
     link_starts: usize,
     link_ids: usize,
+    /// The body checksum from the header: equal bodies mean equal notes and records.
+    body_hash: u64,
 }
 
 impl fmt::Debug for VaultIndex {
@@ -246,6 +262,12 @@ impl VaultIndex {
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The checksum of everything but the header: it changes exactly when a record, a string or a
+    /// list changes, not when only the build time or HEAD moved.
+    pub fn checksum(&self) -> u64 {
+        self.body_hash
     }
 
     pub fn len(&self) -> usize {
@@ -385,6 +407,7 @@ impl VaultIndex {
             alias_ids: layout.alias_ids,
             link_starts: layout.link_starts,
             link_ids: layout.link_ids,
+            body_hash,
             bytes,
         })
     }
@@ -494,8 +517,11 @@ impl Layout {
             if decode_state(record[32]).is_none() {
                 return Err(Invalid::Malformed("state"));
             }
-            if record[33] & !FLAGS_ALL != 0 || record[34..40].iter().any(|byte| *byte != 0) {
+            if record[33] & !FLAGS_ALL != 0 || record[34..36].iter().any(|byte| *byte != 0) {
                 return Err(Invalid::Malformed("flags"));
+            }
+            if !string_ok(read_u32(record, FRONT_AT), true) {
+                return Err(Invalid::Malformed("frontmatter id"));
             }
             let path = string_at(read_u32(record, 0));
             if previous_path.is_some_and(|previous| previous >= path) {
@@ -562,6 +588,12 @@ impl<'a> NoteRef<'a> {
         self.slot(4)
     }
 
+    /// The raw frontmatter block, fences included (see [`IndexEntry::front`]).
+    pub fn front(&self) -> Option<&'a str> {
+        let index = self.index;
+        index.string(index.u32_at(index.record(self.at) + FRONT_AT))
+    }
+
     pub fn state(&self) -> Staleness {
         let byte = self.index.bytes[self.index.record(self.at) + 32];
         decode_state(byte).unwrap_or(Staleness::Unknown)
@@ -603,6 +635,7 @@ impl<'a> NoteRef<'a> {
             size: self.size(),
             mtime_ns: self.mtime_ns(),
             content_hash: self.content_hash(),
+            front: self.front().map(str::to_owned),
         }
     }
 
@@ -971,7 +1004,8 @@ fn encode(meta: &BuildMeta, entries: &[IndexEntry]) -> Result<Vec<u8>, Invalid> 
         .fold(0, |all, (_, flag)| all | flag);
         records.push(encode_state(entry.state));
         records.push(flags);
-        records.extend_from_slice(&[0; 6]);
+        records.extend_from_slice(&[0; 2]);
+        records.extend_from_slice(&strings.optional(entry.front.as_deref())?.to_le_bytes());
         records.extend_from_slice(&entry.size.to_le_bytes());
         records.extend_from_slice(&entry.mtime_ns.to_le_bytes());
         records.extend_from_slice(&entry.content_hash.to_le_bytes());

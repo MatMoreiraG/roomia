@@ -135,7 +135,7 @@ fn cached_lists_equal_the_plain_functions_and_search_is_unchanged() {
     assert_eq!(*tab.recent_sessions(), recent_sessions(tab.notes()));
     assert_eq!(
         *tab.bulletin_entries(),
-        bulletin_entries(tab.notes(), &tab.bulletin_filter)
+        bulletin_entries(tab.notes(), None, &tab.bulletin_filter)
     );
 }
 
@@ -189,14 +189,14 @@ fn bulletin_caches_follow_the_filter_and_the_snapshot() {
     ]);
     assert_eq!(
         *tab.all_bulletin_entries(),
-        bulletin_entries(tab.notes(), &Default::default())
+        bulletin_entries(tab.notes(), None, &Default::default())
     );
     let all = tab.all_bulletin_entries().len();
     assert_eq!(tab.bulletin_agents().len(), if all == 0 { 0 } else { 2 });
     tab.bulletin_filter.agent = Some("x".into());
     assert_eq!(
         *tab.bulletin_entries(),
-        bulletin_entries(tab.notes(), &tab.bulletin_filter)
+        bulletin_entries(tab.notes(), None, &tab.bulletin_filter)
     );
     tab.bulletin_filter.clear();
     assert_eq!(tab.bulletin_entries().len(), all);
@@ -205,7 +205,7 @@ fn bulletin_caches_follow_the_filter_and_the_snapshot() {
     tab.settle_graph();
     assert_eq!(
         *tab.all_bulletin_entries(),
-        bulletin_entries(tab.notes(), &Default::default())
+        bulletin_entries(tab.notes(), None, &Default::default())
     );
     assert!(tab.bulletin_agents().iter().all(|agent| agent == "z"));
 }
@@ -273,7 +273,7 @@ fn render_work_5k() {
         Box::new(|| {
             std::hint::black_box(recent_sessions(tab.notes()));
             for _ in 0..3 {
-                std::hint::black_box(bulletin_entries(tab.notes(), &tab.bulletin_filter));
+                std::hint::black_box(bulletin_entries(tab.notes(), None, &tab.bulletin_filter));
             }
         }),
     );

@@ -34,6 +34,7 @@ mod memory_index_tests;
 pub mod memory_read;
 pub mod merge;
 pub mod model_menu;
+pub mod note_body;
 pub mod note_tree;
 pub mod plan_label;
 pub mod quota_refresh;

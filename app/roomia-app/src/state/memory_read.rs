@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
+    hash::{Hash, Hasher},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -10,14 +11,10 @@ use std::{
 use chrono::Utc;
 use roomia_core::{
     room::Room,
-    vault::{
-        NoteActor, Vault,
-        note::{Frontmatter, Note, Value},
-        stale::Staleness,
-    },
+    vault::{NoteActor, Vault, note::Note, stale::Staleness},
 };
 
-use super::memory::{GraphFacts, MemoryNote, Snapshot, is_log_path};
+use super::memory::{GraphFacts, IndexedNotes, MemoryNote, Snapshot, is_log_path, stub_note};
 use super::vault_index::{
     self, BuildMeta, Expect, IndexEntry, Invalid, NoteRef, Opened, UpdateStats, VaultIndex,
 };
@@ -109,11 +106,9 @@ pub fn map_seed(first_commit: Option<&str>, top_folders: &[String]) -> u64 {
     hash
 }
 
-/// What [`sync_index`] did with the disk index.
+/// What the index sync of a [`refresh`] did with the disk index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IndexSync {
-    /// No vault yet, or no cache folder: nothing to index.
-    Skipped,
     /// Another writer holds the lock (a second app instance, or a sync still running here); the
     /// next refresh tries again.
     Busy,
@@ -152,8 +147,9 @@ impl IndexKey {
 
 /// Opens the Memory tab from the disk index (plan H12) without reading a single `.md`: a
 /// [`Snapshot`] of body-less stubs plus their graph facts, so the map paints first. `Ok(None)`
-/// when there is no index yet (the full read builds one) or no vault; `Err` when the file is
-/// unusable (the next [`sync_index`] rebuilds it). Either way the caller goes on with [`read`].
+/// when there is no index yet (the first [`refresh`] builds one) or no vault; `Err` when the
+/// file is unusable (the next [`refresh`] rebuilds it). Either way the caller goes on with
+/// [`refresh`], which always replaces this snapshot (`Snapshot::early`).
 pub fn read_from_index(room_path: &Path, include_logs: bool) -> Result<Option<Snapshot>, String> {
     match vault_index::cache_root() {
         Some(cache) => read_from_index_in(room_path, include_logs, &cache),
@@ -178,16 +174,40 @@ fn read_from_index_in(
         Err(reason) => return Err(format!("{}: {reason}", key.path.display())),
     };
     if index.is_empty() {
-        // Nothing to paint early; the full read of an empty vault costs nothing.
+        // Nothing to paint early; the refresh of an empty vault costs nothing.
         return Ok(None);
     }
-    Ok(Some(snapshot_from_index(
+    let mut snapshot = snapshot_from_index(
         &index,
         vault.root(),
         key.first_commit.as_deref(),
         include_logs,
         vault.critical_paths(),
-    )))
+    );
+    snapshot.early = true;
+    snapshot.stamp = !snapshot.stamp;
+    Ok(Some(snapshot))
+}
+
+/// Everything a snapshot from `index` depends on, hashed: the index body (every record, string
+/// and list), the read options and the room settings. Equal stamps mean the snapshot would be
+/// the same, so an unchanged vault costs no stub building.
+fn index_stamp(
+    index: &VaultIndex,
+    root: &Path,
+    first_commit: Option<&str>,
+    include_logs: bool,
+    obsidian: bool,
+    critical: &[String],
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    index.checksum().hash(&mut hasher);
+    root.hash(&mut hasher);
+    first_commit.hash(&mut hasher);
+    include_logs.hash(&mut hasher);
+    obsidian.hash(&mut hasher);
+    critical.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The index's notes as a [`Snapshot::from_index`], filtered and seeded the way [`read`] does.
@@ -198,85 +218,161 @@ fn snapshot_from_index(
     include_logs: bool,
     critical: Vec<String>,
 ) -> Snapshot {
-    let mut notes = Vec::with_capacity(index.len());
-    let mut facts = Vec::with_capacity(index.len());
+    let obsidian = find_obsidian().is_some();
+    let stamp = index_stamp(index, root, first_commit, include_logs, obsidian, &critical);
+    let mut indexed = IndexedNotes {
+        notes: Vec::with_capacity(index.len()),
+        facts: Vec::with_capacity(index.len()),
+        hashes: Vec::with_capacity(index.len()),
+    };
     for note in index
         .notes()
         .filter(|note| include_logs || !is_log_path(note.path()))
     {
-        notes.push(stub_note(&note));
-        facts.push(note.graph_note());
+        indexed.notes.push(stub_of(&note));
+        indexed.facts.push(note.graph_note());
+        indexed.hashes.push(note.content_hash());
     }
-    let folders: Vec<String> = notes
+    let folders: Vec<String> = indexed
+        .notes
         .iter()
         .filter_map(|note| note.path.split_once('/').map(|(top, _)| top.to_owned()))
         .collect();
     Snapshot::from_index(
         root.to_owned(),
-        notes,
-        facts,
-        find_obsidian().is_some(),
+        indexed,
+        obsidian,
         critical,
         map_seed(first_commit, &folders),
+        stamp,
     )
 }
 
-/// A note with the frontmatter facts the index keeps and no body, for the lists and filters
-/// until the full read lands. Without a summary the body is the indexed title alone, so
-/// `note_title` gives the same title as for the real note.
-fn stub_note(note: &NoteRef<'_>) -> MemoryNote {
-    let mut front = Frontmatter::default();
-    let scalars = [
-        ("type", note.note_type()),
-        ("status", note.status()),
-        ("summary", note.summary()),
-        ("created", note.created()),
-        ("checked", note.checked()),
-    ];
-    for (key, value) in scalars {
-        if let Some(value) = value {
-            front.set(key, Value::Text(value.to_owned()));
-        }
-    }
-    let aliases: Vec<String> = note.alias_list().map(str::to_owned).collect();
-    if !aliases.is_empty() {
-        front.set("aliases", Value::List(aliases));
-    }
-    if note.entry_flag() {
-        front.set("entry", Value::Text("true".to_owned()));
-    }
-    if note.rebuilt() {
-        front.set("tags", Value::List(vec!["rebuild".to_owned()]));
-    }
-    let body = match note.summary() {
-        Some(_) => String::new(),
-        None => format!("{}\n", note.title()),
-    };
-    MemoryNote {
-        path: note.path().to_owned(),
-        note: Note {
-            frontmatter: Some(front),
-            body,
-        },
-        state: note.state(),
-    }
+/// A note as the snapshot keeps it: the frontmatter the index stores (schema 2), the indexed
+/// title and staleness, no body.
+fn stub_of(note: &NoteRef<'_>) -> MemoryNote {
+    let frontmatter = note
+        .front()
+        .and_then(|block| Note::parse(block).frontmatter);
+    stub_note(
+        note.path().to_owned(),
+        frontmatter,
+        &note.title(),
+        note.state(),
+    )
 }
 
-/// Brings the disk index up to date; runs on a background thread after a read that changed
-/// something. Under the writer lock: open the file (missing or bad → rebuild from every note
-/// and save), else read again only what [`refresh_plan`] names (the `git diff` since the
-/// index's HEAD, the stat walk, staleness changes from `states`) and save atomically. `states`
-/// is the staleness the last full read computed, by path.
-pub fn sync_index(
+/// The periodic read of the Memory tab (plan H13): bring the disk index up to date and build the
+/// snapshot from it. Under the index's writer lock it stats every note and reads again only
+/// what [`refresh_plan`] names (the `git diff` since the index's HEAD, the files whose size or
+/// mtime moved, the notes whose staleness in `states` differs); an unchanged vault reads no
+/// `.md` at all. `states` comes from a [`staleness`] pass when one ran; without it each record
+/// keeps its staleness.
+///
+/// `Ok(None)` when the snapshot would have the stamp `previous` (nothing changed). Without a
+/// cache folder, or when the index can be neither written nor opened, it falls back to the full
+/// read ([`read`]) and keeps only its stubs.
+pub fn refresh(
     room_path: &Path,
-    states: &HashMap<String, Staleness>,
-) -> Result<IndexSync, String> {
+    include_logs: bool,
+    states: Option<&HashMap<String, Staleness>>,
+    previous: Option<u64>,
+) -> Result<Option<Snapshot>, String> {
     match vault_index::cache_root() {
-        Some(cache) => sync_index_in(room_path, states, &cache),
-        None => Ok(IndexSync::Skipped),
+        Some(cache) => refresh_in(room_path, include_logs, states, previous, &cache),
+        None => refresh_by_full_read(room_path, include_logs, previous),
     }
 }
 
+fn refresh_in(
+    room_path: &Path,
+    include_logs: bool,
+    states: Option<&HashMap<String, Staleness>>,
+    previous: Option<u64>,
+    cache_root: &Path,
+) -> Result<Option<Snapshot>, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    if !vault.exists() {
+        return refresh_by_full_read(room_path, include_logs, previous);
+    }
+    let key = IndexKey::of(&vault, cache_root);
+    let empty = HashMap::new();
+    let index = match sync_locked(&vault, &key, states.unwrap_or(&empty)) {
+        Ok((sync, Some(index))) => {
+            if let IndexSync::Rebuilt {
+                reason,
+                write_error,
+            } = sync
+            {
+                eprintln!("vault index rebuilt ({reason})");
+                if let Some(error) = write_error {
+                    eprintln!("vault index: {error}");
+                }
+            }
+            index
+        }
+        // Another writer is busy with the file: read what it last saved.
+        Ok((_, None)) => match VaultIndex::open(&key.path, &key.expect) {
+            Ok(index) => index,
+            Err(_) => return refresh_by_full_read(room_path, include_logs, previous),
+        },
+        Err(error) => {
+            eprintln!("vault index: {error}; reading every note");
+            return refresh_by_full_read(room_path, include_logs, previous);
+        }
+    };
+    let critical = vault.critical_paths();
+    let stamp = index_stamp(
+        &index,
+        vault.root(),
+        key.first_commit.as_deref(),
+        include_logs,
+        find_obsidian().is_some(),
+        &critical,
+    );
+    if previous == Some(stamp) {
+        return Ok(None);
+    }
+    Ok(Some(snapshot_from_index(
+        &index,
+        vault.root(),
+        key.first_commit.as_deref(),
+        include_logs,
+        critical,
+    )))
+}
+
+/// The fallback without a usable index: the full read, every body, cut down to stubs at once.
+fn refresh_by_full_read(
+    room_path: &Path,
+    include_logs: bool,
+    previous: Option<u64>,
+) -> Result<Option<Snapshot>, String> {
+    let full = read(room_path, include_logs)?;
+    if previous == Some(full.stamp) {
+        return Ok(None);
+    }
+    Ok(Some(full.into_stubs()))
+}
+
+/// The staleness pass: core's full scan of the vault (`Vault::all_notes`), which reads every
+/// note and compares its anchors with the project's code, reduced to each note's staleness.
+/// The bodies it read are dropped before it returns. It is the one remaining full read; the
+/// Memory tab runs it on a room's first refresh and then every `memory::STALENESS_EVERY`.
+pub fn staleness(room_path: &Path) -> Result<HashMap<String, Staleness>, String> {
+    let room = open_room(room_path)?;
+    let vault = Vault::at(room.path(), &room.workspace());
+    Ok(vault
+        .all_notes(false)
+        .map_err(|error| format!("{error:#}"))?
+        .into_iter()
+        .map(|note| (note.path, note.state))
+        .collect())
+}
+
+/// Brings the disk index up to date (see [`refresh`]); the tests' entry point.
+#[cfg(test)]
 fn sync_index_in(
     room_path: &Path,
     states: &HashMap<String, Staleness>,
@@ -285,13 +381,24 @@ fn sync_index_in(
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
     if !vault.exists() {
-        return Ok(IndexSync::Skipped);
+        return Err("no vault".into());
     }
     let key = IndexKey::of(&vault, cache_root);
+    sync_locked(&vault, &key, states).map(|(sync, _)| sync)
+}
+
+/// Under the writer lock: open the file (missing or bad → rebuild from every note and save),
+/// else read again only what [`refresh_plan`] names and save atomically. Returns the index as
+/// it now is, or `None` with [`IndexSync::Busy`] when another writer holds the lock.
+fn sync_locked(
+    vault: &Vault,
+    key: &IndexKey,
+    states: &HashMap<String, Staleness>,
+) -> Result<(IndexSync, Option<VaultIndex>), String> {
     let Some(_lock) = IndexLock::try_acquire(&key.path)
         .map_err(|error| format!("cannot lock the vault index: {error}"))?
     else {
-        return Ok(IndexSync::Busy);
+        return Ok((IndexSync::Busy, None));
     };
     let root = vault.root();
     let rows = stat_walk(root);
@@ -327,15 +434,16 @@ fn sync_index_in(
         write_error,
     } = opened
     {
-        return Ok(IndexSync::Rebuilt {
+        let sync = IndexSync::Rebuilt {
             reason,
             write_error,
-        });
+        };
+        return Ok((sync, Some(index)));
     }
     let diff = needs_git_diff(index.header().meta.head.as_deref(), meta.head.as_deref())
         .and_then(|old| git_changed(root, old, meta.head.as_deref()?));
     match refresh_plan(&index, &meta, diff.as_deref(), &rows, states) {
-        Refresh::Keep => Ok(IndexSync::Kept),
+        Refresh::Keep => Ok((IndexSync::Kept, Some(index))),
         Refresh::Update(changed) => {
             let mut source = DiskSource {
                 root,
@@ -348,12 +456,13 @@ fn sync_index_in(
                 .map_err(|error| error.to_string())?;
             vault_index::write_atomic(&key.path, &new)
                 .map_err(|error| format!("cannot save the vault index: {error}"))?;
-            Ok(IndexSync::Updated(stats))
+            Ok((IndexSync::Updated(stats), Some(new)))
         }
     }
 }
 
-/// The staleness of every note of a full read, for [`sync_index`].
+/// The staleness of every note of a full read.
+#[cfg(test)]
 pub fn states_of(snapshot: &Snapshot) -> HashMap<String, Staleness> {
     snapshot
         .notes
@@ -787,6 +896,127 @@ mod tests {
         };
         assert_eq!(stats.removed, 1);
         assert_eq!(stats.reparsed, 0);
+    }
+
+    /// Acceptance (H13): the periodic refresh keeps stubs only, reads no `.md` when nothing
+    /// changed, and reads exactly the edited note when one changed.
+    #[test]
+    fn a_refresh_reads_only_changed_notes_and_keeps_no_bodies() {
+        use crate::state::note_body;
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let (room_path, root) = indexed_vault(temp.path());
+
+        // First refresh: no index yet, so it is built from every note.
+        let first = refresh_in(&room_path, true, None, None, &cache)
+            .unwrap()
+            .expect("a first snapshot");
+        assert!(!first.has_bodies());
+        assert!(!first.early);
+        assert_eq!(first.hashes.len(), first.notes.len());
+        let full = read(&room_path, true).unwrap();
+        let paths = |s: &Snapshot| s.notes.iter().map(|n| n.path.clone()).collect::<Vec<_>>();
+        assert_eq!(paths(&first), paths(&full));
+        for (stub, real) in first.notes.iter().zip(&full.notes) {
+            assert_eq!(
+                stub.note.frontmatter, real.note.frontmatter,
+                "{}",
+                real.path
+            );
+            assert_eq!(stub.title(), real.title());
+            assert!(
+                stub.note.body.len() <= stub.title().len() + 1,
+                "no body kept"
+            );
+            assert_eq!(
+                first.hash_of(&stub.path),
+                Some(vault_index::hash64(
+                    &fs::read(root.join(&stub.path)).unwrap()
+                ))
+            );
+        }
+
+        // Nothing changed: no `.md` read, no snapshot built.
+        let reads = note_body::reads();
+        assert_eq!(
+            refresh_in(&room_path, true, None, Some(first.stamp), &cache),
+            Ok(None)
+        );
+        assert_eq!(
+            note_body::reads(),
+            reads,
+            "an unchanged vault reads no note"
+        );
+
+        // One uncommitted edit (another program writing the file): one read.
+        fs::write(
+            root.join("knowledge/two.md"),
+            "---\ntype: trap\nstatus: active\nwriter: user\n---\n# Second title\n\nLong body.\n",
+        )
+        .unwrap();
+        // Out of the untrusted window around the build, without touching the other notes.
+        fs::File::options()
+            .write(true)
+            .open(root.join("knowledge/two.md"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1800))
+            .unwrap();
+        let reads = note_body::reads();
+        let second = refresh_in(&room_path, true, None, Some(first.stamp), &cache)
+            .unwrap()
+            .expect("the edit shows");
+        assert_eq!(
+            note_body::reads() - reads,
+            1,
+            "only the edited note is read"
+        );
+        let two = second
+            .notes
+            .iter()
+            .find(|note| note.path == "knowledge/two.md")
+            .unwrap();
+        assert_eq!(two.note.field("writer"), Some("user"));
+        assert_eq!(two.note.body, "Second title\n");
+        assert_ne!(
+            second.hash_of("knowledge/two.md"),
+            first.hash_of("knowledge/two.md")
+        );
+        assert_eq!(
+            second.hash_of("knowledge/one.md"),
+            first.hash_of("knowledge/one.md")
+        );
+
+        // Without logs the same index answers, filtered.
+        let no_logs = refresh_in(&room_path, false, None, Some(second.stamp), &cache)
+            .unwrap()
+            .unwrap();
+        assert!(no_logs.notes.iter().all(|note| !is_log_path(&note.path)));
+    }
+
+    #[test]
+    fn the_staleness_pass_feeds_the_index_without_keeping_bodies() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = temp.path().join("cache");
+        let (room_path, _root) = indexed_vault(temp.path());
+        let states = staleness(&room_path).unwrap();
+        assert!(states.contains_key("knowledge/one.md"));
+        assert!(!states.keys().any(|path| is_log_path(path)));
+        let mut changed = states.clone();
+        changed.insert("knowledge/one.md".into(), Staleness::AnchorLost);
+        let snapshot = refresh_in(&room_path, true, Some(&changed), None, &cache)
+            .unwrap()
+            .unwrap();
+        let one = snapshot
+            .notes
+            .iter()
+            .find(|note| note.path == "knowledge/one.md")
+            .unwrap();
+        assert_eq!(one.state, Staleness::AnchorLost);
+        // The next refresh without a pass keeps the recorded staleness.
+        let again = refresh_in(&room_path, true, None, None, &cache)
+            .unwrap()
+            .unwrap();
+        assert_eq!(again.stamp, snapshot.stamp);
     }
 
     #[test]

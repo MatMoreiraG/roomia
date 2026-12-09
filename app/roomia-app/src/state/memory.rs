@@ -11,7 +11,12 @@ use std::{
 };
 
 use chrono::Utc;
-use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness};
+use roomia_core::vault::{
+    Listed,
+    note::{Frontmatter, Note},
+    schema::Ownership,
+    stale::Staleness,
+};
 
 use gpui::SharedString;
 
@@ -31,6 +36,7 @@ use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
 use super::memory_index::{Backlinks, Derived};
+use super::note_body::{self, BodyCache, BodySearch, LoadedBody, SearchJob, SearchKey};
 use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -240,11 +246,42 @@ pub struct Snapshot {
     /// A cheap fingerprint of everything above (see [`Snapshot::new`]): two reads with the same
     /// stamp are the same read, so the poll compares one number instead of every note body.
     pub stamp: u64,
-    /// Set only on a snapshot opened from the disk index (`memory_read::read_from_index`, plan
-    /// H12) before any `.md` was read: the graph facts of `notes`, same order. Its `notes` are
-    /// then stubs (frontmatter facts, no body), so the map can paint first; the full read that
-    /// follows replaces it with a normal snapshot (`None` here).
+    /// The graph facts of `notes`, same order, on every snapshot the app reads (plan H13): its
+    /// `notes` are then stubs (the frontmatter, the title as the only body line when there is no
+    /// summary, no body), and the links, backlinks and the graph come from here. `None` only on
+    /// a snapshot of full notes ([`Snapshot::new`], the tests' reference).
     pub facts: Option<Arc<Vec<GraphNote>>>,
+    /// The index's content hash of each note, same order (`NoteRef::content_hash`): a body read
+    /// for the note view is kept while it matches. Empty when unknown (no index).
+    pub hashes: Vec<u64>,
+    /// Painted from the disk index before this room's first refresh (`read_from_index`); the
+    /// refresh that follows always replaces it.
+    pub early: bool,
+}
+
+/// The parts of a [`Snapshot::from_index`] taken from the index, same length and order.
+pub struct IndexedNotes {
+    pub notes: Vec<MemoryNote>,
+    pub facts: Vec<GraphNote>,
+    pub hashes: Vec<u64>,
+}
+
+/// A note as the snapshot keeps it (plan H13): its frontmatter and staleness, no body. When it
+/// has no summary its one body line is `title`, so [`note_title`] answers as for the read note.
+pub fn stub_note(
+    path: String,
+    frontmatter: Option<Frontmatter>,
+    title: &str,
+    state: Staleness,
+) -> MemoryNote {
+    let mut note = Note {
+        frontmatter,
+        body: String::new(),
+    };
+    if note.summary().is_none() {
+        note.body = format!("{title}\n");
+    }
+    MemoryNote { path, note, state }
 }
 
 impl Snapshot {
@@ -274,34 +311,82 @@ impl Snapshot {
             map_seed,
             stamp: hasher.finish(),
             facts: None,
+            hashes: Vec::new(),
+            early: false,
         }
     }
 
-    /// A snapshot from the disk index: `notes` are body-less stubs and `facts` their graph facts
-    /// (same length and order). Its stamp never equals a full read's, so the first full read
-    /// always replaces it.
+    /// A snapshot of stubs from the disk index. `stamp` fingerprints the index and the read
+    /// options (`memory_read`), so an unchanged index is told apart without building this.
     pub fn from_index(
         vault_root: PathBuf,
-        notes: Vec<MemoryNote>,
-        facts: Vec<GraphNote>,
+        indexed: IndexedNotes,
         obsidian_installed: bool,
         critical: Vec<String>,
         map_seed: u64,
+        stamp: u64,
     ) -> Self {
+        let IndexedNotes {
+            notes,
+            facts,
+            hashes,
+        } = indexed;
         debug_assert_eq!(notes.len(), facts.len());
-        let mut snapshot = Self::new(vault_root, notes, obsidian_installed, critical, map_seed);
-        snapshot.stamp = !snapshot.stamp;
-        snapshot.facts = Some(Arc::new(facts));
-        snapshot
+        debug_assert_eq!(notes.len(), hashes.len());
+        Self {
+            vault_root,
+            notes,
+            obsidian_installed,
+            critical,
+            map_seed,
+            stamp,
+            facts: Some(Arc::new(facts)),
+            hashes,
+            early: false,
+        }
     }
 
-    /// Whether the note bodies were read (false for a snapshot from the disk index).
+    /// The same read without its bodies: stubs plus facts, as the app keeps it when there is no
+    /// disk index. The stamp stays the full read's; the content hashes are unknown.
+    pub fn into_stubs(self) -> Self {
+        let facts = GraphNote::from_notes(&self.notes);
+        let notes = self
+            .notes
+            .into_iter()
+            .zip(&facts)
+            .map(|(note, fact)| {
+                stub_note(note.path, note.note.frontmatter, &fact.title, note.state)
+            })
+            .collect();
+        Self {
+            notes,
+            facts: Some(Arc::new(facts)),
+            hashes: Vec::new(),
+            ..self
+        }
+    }
+
+    /// Whether the notes carry their bodies (only a [`Snapshot::new`] of full notes does).
+    #[cfg(test)]
     pub fn has_bodies(&self) -> bool {
         self.facts.is_none()
     }
 
+    /// The index's content hash of `path`, when known. The notes are sorted by path.
+    pub fn hash_of(&self, path: &str) -> Option<u64> {
+        if self.hashes.len() != self.notes.len() {
+            return None;
+        }
+        let at = self
+            .notes
+            .binary_search_by(|note| note.path.as_str().cmp(path))
+            .ok()?;
+        Some(self.hashes[at])
+    }
+
     /// Whether two reads are the same: one stamp compare for a pair of snapshots, else plain
     /// equality (an error text, or a snapshot against an error).
+    #[cfg(test)]
     pub fn same_read(a: &Result<Snapshot, String>, b: &Result<Snapshot, String>) -> bool {
         match (a, b) {
             (Ok(a), Ok(b)) => a.stamp == b.stamp,
@@ -1758,6 +1843,11 @@ impl GraphState {
         }
     }
 
+    /// The hardware knobs in effect, once the app has set them.
+    pub fn knobs(&self) -> Option<&Knobs> {
+        self.knobs.as_ref()
+    }
+
     /// The draw and physics limits: from the hardware knobs when set, else from the density.
     pub fn budget(&self) -> Budget {
         match &self.knobs {
@@ -2329,6 +2419,36 @@ pub struct MemoryTab {
     open_folders: HashSet<String>,
     /// The selection whose parents were last opened (see `reveal_selected`).
     revealed: Option<String>,
+    /// Bodies read for the note view (plan H13); the snapshot keeps none.
+    bodies: RefCell<BodyCache>,
+    /// The body hits of the current search, streamed in by the view's search job.
+    body_search: BodySearch,
+    /// When this room's last staleness pass started (see [`MemoryTab::take_staleness_due`]).
+    staleness_at: Option<Instant>,
+}
+
+/// A body the note view needs, for the view to read off the UI thread with
+/// [`note_body::load`] and hand back to [`MemoryTab::finish_body`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyRequest {
+    pub root: PathBuf,
+    pub path: String,
+    epoch: u64,
+}
+
+/// How often the full read that computes staleness runs while a room stays open. The refresh
+/// between two passes reads only the notes the stat walk or `git diff` names; a new note shows
+/// `Unknown` until the next pass. TODO(H13): no hardware knob sets this yet.
+pub const STALENESS_EVERY: Duration = Duration::from_secs(60);
+
+/// What the note view shows for the selected note's body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BodyView {
+    /// Read and current: the note with its frontmatter from disk.
+    Loaded(Arc<LoadedBody>),
+    /// Being read (or not asked yet).
+    Reading,
+    Failed(String),
 }
 
 impl Default for MemoryTab {
@@ -2360,6 +2480,9 @@ impl Default for MemoryTab {
             preview: VaultPreview::default(),
             open_folders: HashSet::new(),
             revealed: None,
+            bodies: RefCell::default(),
+            body_search: BodySearch::default(),
+            staleness_at: None,
         }
     }
 }
@@ -2427,6 +2550,144 @@ impl MemoryTab {
         self.saving = false;
         self.error = None;
         self.graph = GraphState::default();
+        self.bodies.get_mut().clear();
+        self.body_search.clear();
+        self.staleness_at = None;
+    }
+
+    /// Whether the refresh about to start should also run the staleness pass: the room's first
+    /// refresh, then every [`STALENESS_EVERY`]. Marks it started, so overlapping refreshes run
+    /// one pass.
+    pub fn take_staleness_due(&mut self, now: Instant) -> bool {
+        let due = self
+            .staleness_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= STALENESS_EVERY);
+        if due {
+            self.staleness_at = Some(now);
+        }
+        due
+    }
+
+    /// Bodies the cache may hold: the hardware level's `memory.body_cache`.
+    fn body_capacity(&self) -> usize {
+        self.graph
+            .knobs()
+            .map_or(note_body::DEFAULT_CAPACITY, |knobs| knobs.memory_body_cache)
+    }
+
+    /// The body of `path` for the note view, marking it as just used.
+    pub fn body(&self, path: &str) -> BodyView {
+        match self.bodies.borrow_mut().get(path) {
+            Some(Ok(body)) => BodyView::Loaded(body),
+            Some(Err(error)) => BodyView::Failed(error),
+            None => BodyView::Reading,
+        }
+    }
+
+    /// A read the view should start for `path`: `None` when it is cached, already being read,
+    /// not a note of the snapshot, or there is no vault.
+    pub fn request_body(&self, path: &str) -> Option<BodyRequest> {
+        let root = self.vault_root()?.to_owned();
+        if !self.notes().iter().any(|note| note.path == path) {
+            return None;
+        }
+        self.bodies
+            .borrow_mut()
+            .begin_load(path)
+            .then(|| BodyRequest {
+                root,
+                path: path.to_owned(),
+                epoch: self.epoch,
+            })
+    }
+
+    /// Keeps a finished read. One for a room that has been left is dropped.
+    pub fn finish_body(&mut self, request: &BodyRequest, result: Result<LoadedBody, String>) {
+        if request.epoch != self.epoch {
+            return;
+        }
+        let capacity = self.body_capacity();
+        self.bodies
+            .get_mut()
+            .insert(&request.path, result.map(Arc::new), capacity);
+    }
+
+    /// Bodies held now, and their bytes (tests and reports).
+    #[cfg(test)]
+    pub fn body_cache_stats(&self) -> (usize, usize) {
+        let bodies = self.bodies.borrow();
+        (bodies.len(), bodies.resident_bytes())
+    }
+
+    /// Drops the bodies the new snapshot no longer vouches for: gone, edited (another content
+    /// hash), unknown hash, or a failed read (tried again on the next view).
+    fn check_bodies(&mut self) {
+        let snapshot = match self.snapshot.as_deref() {
+            Some(Ok(snapshot)) => snapshot,
+            _ => {
+                self.bodies.get_mut().clear();
+                return;
+            }
+        };
+        self.bodies.get_mut().retain(|path, body| {
+            body.as_ref()
+                .is_ok_and(|body| snapshot.hash_of(path) == Some(body.hash))
+        });
+    }
+
+    /// The current search's key, `None` without a search.
+    fn search_key(&self) -> Option<SearchKey> {
+        let query = note_body::query_key(&self.search);
+        (!query.is_empty()).then_some(SearchKey {
+            generation: self.generation,
+            query,
+        })
+    }
+
+    /// The body search the view should run now: once per search text and snapshot, over the
+    /// notes the stub match left out. The stub matches show at once; the body hits stream in
+    /// through [`MemoryTab::add_body_hits`] while the user keeps typing.
+    pub fn search_job(&mut self) -> Option<SearchJob> {
+        let Some(key) = self.search_key() else {
+            self.body_search.clear();
+            return None;
+        };
+        self.body_search.follow(&key);
+        let root = self.vault_root()?.to_owned();
+        if !self.body_search.start() {
+            return None;
+        }
+        let meta = self.meta_cached();
+        let mut meta = meta.iter().copied().peekable();
+        let candidates: Vec<(usize, String)> = self
+            .notes()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| meta.next_if_eq(index).is_none())
+            .map(|(index, note)| (index, note.path.clone()))
+            .collect();
+        Some(SearchJob::new(key, root, candidates))
+    }
+
+    /// Takes one chunk's hits. Returns `(alive, changed)`; a job whose search is no longer the
+    /// current one gets `alive == false` and stops.
+    pub fn add_body_hits(&mut self, key: &SearchKey, hits: Vec<usize>) -> (bool, bool) {
+        // The text may have changed since the last render, before anything followed it.
+        if self.search_key().as_ref() != Some(key) {
+            return (false, false);
+        }
+        self.body_search.add(key, hits)
+    }
+
+    /// The job for `key` read every candidate. Returns whether that is news.
+    pub fn finish_body_search(&mut self, key: &SearchKey) -> bool {
+        self.body_search.finish(key)
+    }
+
+    /// Whether note bodies are still being searched for the current search text.
+    pub fn searching_bodies(&self) -> bool {
+        self.search_key()
+            .is_some_and(|key| self.body_search.running(&key))
     }
 
     /// Takes a read of the vault. O(1): the notes are not compared, copied or turned into a
@@ -2450,11 +2711,11 @@ impl MemoryTab {
         self.pending.clone().or_else(|| self.snapshot.clone())
     }
 
-    /// Whether a full read (bodies included) has arrived: a snapshot from the disk index alone
+    /// Whether a refresh has landed for this room: the early paint from the disk index alone
     /// does not count.
     pub fn has_full_read(&self) -> bool {
         self.latest_snapshot().is_some_and(|latest| match &*latest {
-            Ok(snapshot) => snapshot.has_bodies(),
+            Ok(snapshot) => !snapshot.early,
             Err(_) => true,
         })
     }
@@ -2627,6 +2888,7 @@ impl MemoryTab {
         let old_graph = self.graph.apply(graph);
         let old_snapshot = self.snapshot.replace(snapshot);
         self.generation += 1;
+        self.check_bodies();
         self.recompute_visible_mask();
         Some(Retired {
             _snapshot: old_snapshot,
@@ -2667,12 +2929,6 @@ impl MemoryTab {
 
     pub fn snapshot(&self) -> Option<&Result<Snapshot, String>> {
         self.snapshot.as_deref()
-    }
-
-    /// False while the notes shown come from the disk index (stubs without bodies): the note
-    /// view waits, and nothing may edit or copy a body.
-    pub fn bodies_loaded(&self) -> bool {
-        !matches!(self.snapshot.as_deref(), Some(Ok(snapshot)) if !snapshot.has_bodies())
     }
 
     pub fn notes(&self) -> &[MemoryNote] {
@@ -2762,12 +3018,39 @@ impl MemoryTab {
         self.visible_cached().as_ref().clone()
     }
 
-    fn visible_cached(&self) -> Arc<Vec<usize>> {
+    /// The notes the stub part of the search keeps (no file read), per snapshot and text.
+    fn meta_cached(&self) -> Arc<Vec<usize>> {
         let key = (self.generation, self.search.clone());
-        self.derived
-            .borrow_mut()
-            .search
-            .get(&key, || Arc::new(search(self.notes(), &self.search)))
+        self.derived.borrow_mut().meta.get(&key, || {
+            let query = note_body::query_key(&self.search);
+            Arc::new(
+                self.notes()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, note)| note_body::meta_matches(note, &query))
+                    .map(|(index, _)| index)
+                    .collect(),
+            )
+        })
+    }
+
+    /// The search's notes in vault order: the stub matches plus the body hits streamed so far.
+    fn visible_cached(&self) -> Arc<Vec<usize>> {
+        let key = (self.generation, self.search.clone(), self.body_search.rev());
+        let cached = self.derived.borrow().search.get_hit(&key);
+        if let Some(visible) = cached {
+            return visible;
+        }
+        let meta = self.meta_cached();
+        let visible = match self
+            .search_key()
+            .and_then(|search| self.body_search.hits_for(&search))
+        {
+            Some(hits) if !hits.is_empty() => Arc::new(note_body::merge_hits(&meta, hits)),
+            _ => meta,
+        };
+        self.derived.borrow_mut().search.put(&key, visible.clone());
+        visible
     }
 
     /// The note list as drawn: the tree of the notes the search keeps, folders closed except the
@@ -2775,12 +3058,12 @@ impl MemoryTab {
     /// snapshot, search text and set of open folders.
     pub fn tree_rows(&mut self) -> Arc<Vec<note_tree::Row>> {
         self.reveal_selected();
-        let key = (self.generation, self.search.clone(), self.folders_rev);
+        let tree_key = (self.generation, self.search.clone(), self.body_search.rev());
+        let key = (tree_key.clone(), self.folders_rev);
         let cached = self.derived.borrow().rows.get_hit(&key);
         if let Some(rows) = cached {
             return rows;
         }
-        let tree_key = (self.generation, self.search.clone());
         let cached = self.derived.borrow().tree.get_hit(&tree_key);
         let tree = cached.unwrap_or_else(|| {
             let visible = self.visible_cached();
@@ -2833,15 +3116,35 @@ impl MemoryTab {
             .borrow_mut()
             .all_entries
             .get(&self.generation, || {
-                Arc::new(bulletin_entries(self.notes(), &BulletinFilter::default()))
+                Arc::new(bulletin_entries(
+                    self.notes(),
+                    self.facts(),
+                    &BulletinFilter::default(),
+                ))
             })
     }
 
     pub fn bulletin_entries(&self) -> Arc<Vec<BulletinEntry>> {
         let key = (self.generation, self.bulletin_filter.clone());
         self.derived.borrow_mut().entries.get(&key, || {
-            Arc::new(bulletin_entries(self.notes(), &self.bulletin_filter))
+            Arc::new(bulletin_entries(
+                self.notes(),
+                self.facts(),
+                &self.bulletin_filter,
+            ))
         })
+    }
+
+    /// The graph facts of [`MemoryTab::notes`] when the notes are stubs.
+    fn facts(&self) -> Option<&[GraphNote]> {
+        match self.snapshot.as_deref() {
+            Some(Ok(snapshot)) => snapshot
+                .facts
+                .as_deref()
+                .map(Vec::as_slice)
+                .filter(|facts| facts.len() == snapshot.notes.len()),
+            _ => None,
+        }
     }
 
     pub fn bulletin_agents(&self) -> Arc<Vec<String>> {
@@ -2880,8 +3183,9 @@ impl MemoryTab {
             .derived
             .borrow_mut()
             .backlinks
-            .get(&self.generation, || {
-                Arc::new(Backlinks::build(self.notes()))
+            .get(&self.generation, || match self.facts() {
+                Some(facts) => Arc::new(Backlinks::build(facts)),
+                None => Arc::new(Backlinks::build(self.notes())),
             });
         index.to(&selected.path)
     }
@@ -3132,8 +3436,14 @@ pub fn recent_sessions(notes: &[MemoryNote]) -> RecentSessions {
     RecentSessions { leader, jobs }
 }
 
-/// Session entries in newest-first order, filtered by `filter`.
-pub fn bulletin_entries(notes: &[MemoryNote], filter: &BulletinFilter) -> Vec<BulletinEntry> {
+/// Session entries in newest-first order, filtered by `filter`. `facts` (same order) give the
+/// links of stub notes; without them the links are read from the bodies. The "about" text is
+/// matched against the summary, path, anchors and body: a stub's body is its title line only.
+pub fn bulletin_entries(
+    notes: &[MemoryNote],
+    facts: Option<&[GraphNote]>,
+    filter: &BulletinFilter,
+) -> Vec<BulletinEntry> {
     let agent_filter = filter
         .agent
         .as_deref()
@@ -3191,8 +3501,11 @@ pub fn bulletin_entries(notes: &[MemoryNote], filter: &BulletinFilter) -> Vec<Bu
                         .iter()
                         .any(|path| path.to_ascii_lowercase().contains(&about_lower));
                 let link_match = about_target.is_some_and(|target| {
-                    note.note
-                        .links()
+                    let links = match facts.and_then(|facts| facts.get(entry.index)) {
+                        Some(fact) => fact.links.clone(),
+                        None => note.note.links(),
+                    };
+                    links
                         .iter()
                         .any(|link| resolve_link(notes, link) == Some(target))
                 });
@@ -3208,6 +3521,9 @@ pub fn bulletin_entries(notes: &[MemoryNote], filter: &BulletinFilter) -> Vec<Bu
     entries
 }
 
+/// The search over full notes, bodies included: the reference the streamed search
+/// (`note_body`) is tested against.
+#[cfg(test)]
 pub fn search(notes: &[MemoryNote], query: &str) -> Vec<usize> {
     let query = query.trim().to_lowercase();
     notes
@@ -4617,7 +4933,7 @@ pub(crate) mod tests {
             ),
         ];
 
-        let all = bulletin_entries(&notes, &BulletinFilter::default());
+        let all = bulletin_entries(&notes, None, &BulletinFilter::default());
         assert_eq!(
             all.iter().map(|e| e.summary.as_str()).collect::<Vec<_>>(),
             ["Merge conflict", "Sandbox check failed", "Fixed deadlock"]
@@ -4625,6 +4941,7 @@ pub(crate) mod tests {
 
         let by_agent = bulletin_entries(
             &notes,
+            None,
             &BulletinFilter {
                 agent: Some("claude2".into()),
                 ..Default::default()
@@ -4636,6 +4953,7 @@ pub(crate) mod tests {
 
         let by_outcome = bulletin_entries(
             &notes,
+            None,
             &BulletinFilter {
                 outcome: Some("failed".into()),
                 ..Default::default()
@@ -4647,6 +4965,7 @@ pub(crate) mod tests {
         // "about" matches both text and wikilink targets resolved by alias.
         let by_about = bulletin_entries(
             &notes,
+            None,
             &BulletinFilter {
                 about: "crates/roomia-core/src/merge_queue.rs".into(),
                 ..Default::default()
@@ -4657,6 +4976,7 @@ pub(crate) mod tests {
 
         let combined = bulletin_entries(
             &notes,
+            None,
             &BulletinFilter {
                 agent: Some("claude2".into()),
                 outcome: Some("blocked".into()),
@@ -4771,20 +5091,25 @@ pub(crate) mod tests {
                 state: note.state,
             })
             .collect();
-        let early = Snapshot::from_index(
+        let hashes = vec![0; stubs.len()];
+        let mut early = Snapshot::from_index(
             PathBuf::from("/tmp/vault"),
-            stubs,
-            GraphNote::from_notes(&notes),
+            IndexedNotes {
+                notes: stubs,
+                facts: GraphNote::from_notes(&notes),
+                hashes,
+            },
             false,
             Vec::new(),
             0,
+            1,
         );
+        early.early = true;
         let mut tab = MemoryTab::default();
         tab.show_room(room);
         assert!(tab.set_snapshot(room, Ok(early)));
         assert!(!tab.has_full_read(), "an index snapshot is not a full read");
         tab.settle_graph();
-        assert!(!tab.bodies_loaded());
         assert_eq!(tab.graph.len(), notes.len());
         let early_edges = tab.graph.edges.clone();
         assert!(!early_edges.is_empty(), "links came from the facts");
@@ -4792,8 +5117,242 @@ pub(crate) mod tests {
         assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
         assert!(tab.has_full_read());
         tab.settle_graph();
-        assert!(tab.bodies_loaded());
         assert_eq!(tab.graph.edges, early_edges);
+    }
+
+    /// A vault on disk, its full notes, and the snapshot the app keeps of it: stubs plus facts
+    /// with the content hash of each file (what `memory_read` builds from the index).
+    fn stub_vault(dir: &Path, n: usize) -> (Vec<MemoryNote>, Snapshot) {
+        let mut files: Vec<(String, String)> = (0..n)
+            .map(|i| {
+                let path = format!("knowledge/n{i:03}.md");
+                let text = if i % 2 == 0 {
+                    format!(
+                        "---\ntype: knowledge\nwriter: w{}\nsummary: Note {i}\n---\nLinks [[n{:03}]]. Secret{i}\n",
+                        i % 3,
+                        (i + 1) % n
+                    )
+                } else {
+                    format!("# Heading {i}\n\nSee [[n{:03}]] and body word{i}.\n", (i + 2) % n)
+                };
+                (path, text)
+            })
+            .collect();
+        files.sort();
+        let mut full = Vec::new();
+        let mut hashes = Vec::new();
+        for (path, text) in &files {
+            let at = dir.join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, text).unwrap();
+            full.push(MemoryNote {
+                path: path.clone(),
+                note: Note::parse(text),
+                state: Staleness::Fresh,
+            });
+            hashes.push(crate::state::vault_index::hash64(text.as_bytes()));
+        }
+        let mut stubbed =
+            Snapshot::new(dir.to_owned(), full.clone(), false, Vec::new(), 0).into_stubs();
+        stubbed.hashes = hashes;
+        (full, stubbed)
+    }
+
+    #[test]
+    fn stubs_answer_lists_filters_and_backlinks_like_the_full_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, stubbed) = stub_vault(dir.path(), 40);
+        assert!(!stubbed.has_bodies());
+        for (stub, real) in stubbed.notes.iter().zip(&full) {
+            assert_eq!(note_title(stub), note_title(real));
+            assert_eq!(stub.note.frontmatter, real.note.frontmatter);
+            assert!(
+                stub.note.body.len() <= note_title(real).len() + 1,
+                "no body kept"
+            );
+        }
+        let room = Path::new("/tmp/room-h13-stubs");
+        let mut stub_tab = MemoryTab::default();
+        stub_tab.show_room(room);
+        stub_tab.set_snapshot(room, Ok(stubbed));
+        stub_tab.settle_graph();
+        let mut full_tab = MemoryTab::default();
+        full_tab.show_room(room);
+        full_tab.set_snapshot(room, Ok(snapshot(full.clone())));
+        full_tab.settle_graph();
+        assert_eq!(stub_tab.graph_writers(), full_tab.graph_writers());
+        assert_eq!(stub_tab.graph.edges, full_tab.graph.edges);
+        for note in &full {
+            stub_tab.select(&note.path);
+            full_tab.select(&note.path);
+            assert_eq!(stub_tab.backlinks(), full_tab.backlinks(), "{}", note.path);
+            assert_eq!(stub_tab.backlinks(), backlinks(&full, &note.path));
+        }
+    }
+
+    #[test]
+    fn the_note_view_reads_its_body_on_demand_and_a_new_hash_drops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, stubbed) = stub_vault(dir.path(), 12);
+        let room = Path::new("/tmp/room-h13-body");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        tab.set_snapshot(room, Ok(stubbed.clone()));
+        tab.settle_graph();
+        let path = full[3].path.clone();
+        tab.select(&path);
+        assert_eq!(tab.body(&path), BodyView::Reading, "a stub until read");
+        let reads = note_body::reads();
+        let request = tab.request_body(&path).unwrap();
+        assert_eq!(tab.request_body(&path), None, "asked once");
+        assert_eq!(tab.request_body("not/a/note.md"), None);
+        let loaded = note_body::load(&request.root, &request.path);
+        tab.finish_body(&request, loaded);
+        assert_eq!(note_body::reads() - reads, 1, "one file read, no other");
+        let BodyView::Loaded(body) = tab.body(&path) else {
+            panic!("expected the body");
+        };
+        assert_eq!(body.note, full[3].note);
+        assert_eq!(tab.request_body(&path), None, "cached");
+
+        // The same snapshot again (same hashes) keeps it.
+        tab.set_snapshot(room, Ok(stubbed.clone()));
+        tab.settle_graph();
+        assert!(matches!(tab.body(&path), BodyView::Loaded(_)));
+        // The index saw an edit: another content hash for the path drops it.
+        let mut edited = stubbed.clone();
+        edited.hashes[3] ^= 1;
+        edited.stamp ^= 1;
+        tab.set_snapshot(room, Ok(edited));
+        tab.settle_graph();
+        assert_eq!(tab.body(&path), BodyView::Reading);
+        assert!(tab.request_body(&path).is_some());
+
+        // A read for a room that was left is dropped.
+        let stale = tab.request_body(&full[4].path).unwrap();
+        tab.show_room(Path::new("/tmp/other-room"));
+        tab.finish_body(&stale, Err("late".into()));
+        assert_eq!(tab.body_cache_stats(), (0, 0));
+    }
+
+    #[test]
+    fn the_body_cache_holds_the_hardware_levels_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, stubbed) = stub_vault(dir.path(), 30);
+        let room = Path::new("/tmp/room-h13-lru");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        tab.set_snapshot(room, Ok(stubbed));
+        tab.settle_graph();
+        let mut knobs = crate::state::hardware::presets()[1].1;
+        knobs.memory_body_cache = 5;
+        tab.graph.set_knobs(knobs);
+        for note in &full {
+            let request = tab.request_body(&note.path).unwrap();
+            let loaded = note_body::load(&request.root, &request.path);
+            tab.finish_body(&request, loaded);
+        }
+        let (count, bytes) = tab.body_cache_stats();
+        assert_eq!(count, 5);
+        let biggest = full.iter().map(|note| note.note.body.len()).max().unwrap();
+        assert!(bytes <= 5 * biggest);
+        // The newest five stay.
+        for note in &full[25..] {
+            assert!(matches!(tab.body(&note.path), BodyView::Loaded(_)));
+        }
+        assert_eq!(tab.body(&full[0].path), BodyView::Reading);
+    }
+
+    #[test]
+    fn search_shows_stub_matches_at_once_and_streams_body_hits_while_typing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, stubbed) = stub_vault(dir.path(), 60);
+        let room = Path::new("/tmp/room-h13-search");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        tab.set_snapshot(room, Ok(stubbed));
+        tab.settle_graph();
+
+        // The word is in bodies only: nothing shows until a chunk is read.
+        tab.search = "secret1".into();
+        let reads = note_body::reads();
+        assert!(tab.visible_indices().is_empty(), "no stub has the word");
+        let mut job = tab.search_job().expect("a body search");
+        assert!(tab.search_job().is_none(), "one job per text");
+        assert!(tab.searching_bodies());
+        assert_eq!(note_body::reads(), reads, "starting a search reads nothing");
+        let chunk = job.next_chunk(20).unwrap();
+        let hits = note_body::scan_bodies(&job.root, &chunk, &job.key.query);
+        assert_eq!(tab.add_body_hits(&job.key, hits), (true, true));
+        let after_one_chunk = tab.visible_indices();
+        assert!(
+            !after_one_chunk.is_empty(),
+            "hits show before the search ends"
+        );
+
+        // The user types on: the old job's next chunk is refused and it stops.
+        tab.search = "secret10".into();
+        let chunk = job.next_chunk(8).unwrap();
+        let hits = note_body::scan_bodies(&job.root, &chunk, &job.key.query);
+        assert!(
+            !tab.add_body_hits(&job.key, hits).0,
+            "a chunk of the old text is refused"
+        );
+        let mut job = tab.search_job().expect("the new text gets its own job");
+        while let Some(chunk) = job.next_chunk(note_body::SEARCH_CHUNK) {
+            let hits = note_body::scan_bodies(&job.root, &chunk, &job.key.query);
+            assert!(tab.add_body_hits(&job.key, hits).0);
+        }
+        assert!(tab.finish_body_search(&job.key));
+        assert!(!tab.searching_bodies());
+        assert_eq!(tab.visible_indices(), search(&full, "secret10"));
+        assert_ne!(tab.tree_rows().len(), 0);
+
+        // A title match needs no body read at all.
+        tab.search = "heading 7".into();
+        assert_eq!(tab.visible_indices(), search(&full, "heading 7"));
+        // Clearing the search shows everything and runs no job.
+        tab.search.clear();
+        assert!(tab.search_job().is_none());
+        assert_eq!(tab.visible_indices().len(), full.len());
+    }
+
+    #[test]
+    fn a_staleness_pass_runs_first_then_once_a_minute() {
+        let mut tab = MemoryTab::default();
+        let start = Instant::now();
+        tab.show_room(Path::new("/tmp/a"));
+        assert!(tab.take_staleness_due(start));
+        assert!(!tab.take_staleness_due(start + Duration::from_secs(2)));
+        assert!(tab.take_staleness_due(start + STALENESS_EVERY));
+        tab.show_room(Path::new("/tmp/b"));
+        assert!(
+            tab.take_staleness_due(start + STALENESS_EVERY),
+            "a new room starts over"
+        );
+    }
+
+    /// RAM evidence: what a snapshot keeps per note, full notes against stubs. Prints with
+    /// `--nocapture`.
+    #[test]
+    fn stub_snapshot_keeps_no_body_bytes() {
+        let notes = lite_vault(5_000);
+        let body_bytes =
+            |notes: &[MemoryNote]| -> usize { notes.iter().map(|note| note.note.body.len()).sum() };
+        let full_bytes = body_bytes(&notes);
+        let stubbed = Snapshot::new(PathBuf::new(), notes, false, Vec::new(), 0).into_stubs();
+        let stub_bytes = body_bytes(&stubbed.notes);
+        let title_bytes: usize = stubbed
+            .facts
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|fact| fact.title.len() + 1)
+            .sum();
+        assert!(stub_bytes <= title_bytes);
+        eprintln!(
+            "h13 5k notes: body bytes full {full_bytes}, stubs {stub_bytes} (title lines only)"
+        );
     }
 
     const CARD: CardLimits = CardLimits {
