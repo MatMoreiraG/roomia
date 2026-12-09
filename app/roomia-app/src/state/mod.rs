@@ -11,6 +11,7 @@ pub mod frame_stats;
 pub mod free_tokens;
 pub mod graph_density;
 pub mod graph_entry;
+pub mod graph_filter;
 pub mod graph_importance;
 pub mod graph_lens;
 pub mod graph_map;
