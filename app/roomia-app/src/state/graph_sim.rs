@@ -651,9 +651,12 @@ enum Command {
     Wake,
     Reset,
     Pause(bool),
+    /// Physics steps per second, and the node count above which the sim does not run.
+    Rate(u32, usize),
 }
 
-/// A [`GraphSim`] on its own thread, stepped `TICKS_PER_SECOND` times a second while awake.
+/// A [`GraphSim`] on its own thread, stepped `TICKS_PER_SECOND` times a second while awake (or the rate set by
+/// [`SimRunner::set_rate`]).
 pub struct SimRunner {
     commands: Sender<Command>,
     frame: Arc<Mutex<Frame>>,
@@ -735,6 +738,12 @@ impl SimRunner {
         self.send(Command::Reset, true);
     }
 
+    /// Sets the step rate (clamped to 1..=240 a second) and the node count above which whole-graph
+    /// physics does not run: the nodes keep the positions they have.
+    pub fn set_rate(&self, ticks_per_second: u32, node_cap: usize) {
+        self.send(Command::Rate(ticks_per_second, node_cap), true);
+    }
+
     /// A paused runner takes commands but does not step (the graph is not shown).
     pub fn pause(&self, paused: bool) {
         self.send(Command::Pause(paused), !paused);
@@ -785,6 +794,9 @@ struct Worker {
     paused: bool,
     /// The positions changed since they were last published.
     stale: bool,
+    tick: Duration,
+    /// Above this many nodes the sim does not step.
+    node_cap: usize,
 }
 
 impl Worker {
@@ -803,11 +815,15 @@ impl Worker {
                 self.stale = true;
             }
             Command::Pause(paused) => self.paused = paused,
+            Command::Rate(ticks_per_second, node_cap) => {
+                self.tick = tick_for(ticks_per_second);
+                self.node_cap = node_cap;
+            }
         }
     }
 
     fn idle(&self) -> bool {
-        self.paused || self.sim.asleep()
+        self.paused || self.sim.asleep() || self.sim.pos.len() > self.node_cap
     }
 
     /// Publishes the state. The positions are copied (and the version bumped, which makes the
@@ -826,13 +842,18 @@ impl Worker {
     }
 }
 
+fn tick_for(ticks_per_second: u32) -> Duration {
+    Duration::from_secs(1) / ticks_per_second.clamp(1, 240)
+}
+
 fn run(sim: GraphSim, commands: &Receiver<Command>, frame: &Mutex<Frame>) {
-    let tick = Duration::from_secs(1) / TICKS_PER_SECOND;
     let mut worker = Worker {
         sim,
         generation: 1,
         paused: false,
         stale: true,
+        tick: tick_for(TICKS_PER_SECOND),
+        node_cap: usize::MAX,
     };
     let mut next = Instant::now();
     loop {
@@ -859,7 +880,7 @@ fn run(sim: GraphSim, commands: &Receiver<Command>, frame: &Mutex<Frame>) {
         worker.sim.step();
         worker.stale = true;
         worker.publish(frame);
-        next += tick;
+        next += worker.tick;
         let now = Instant::now();
         if next < now {
             next = now;
@@ -1341,6 +1362,39 @@ mod tests {
         sim.step();
         fresh.step();
         assert_eq!(sim.positions(), fresh.positions());
+    }
+
+    #[test]
+    fn the_runner_follows_the_rate_and_skips_graphs_over_the_node_cap() {
+        let input = synthetic(60, 3, 8);
+        // Over the cap: never steps, never awake.
+        let runner = SimRunner::start(input.clone(), 1, Params::default());
+        runner.set_rate(60, 10);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut frame = Frame::default();
+        assert!(!runner.latest(&mut frame), "ran over the cap");
+        assert!(frame.steps <= 1, "{} steps over the cap", frame.steps);
+        // Raising the cap lets it run.
+        runner.set_rate(60, 1000);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while runner.latest(&mut frame) {
+            assert!(Instant::now() < deadline, "never slept");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(frame.steps > 3);
+        // A slower rate takes more time for the same ticks.
+        let timed = |rate: u32| {
+            let runner = SimRunner::start(input.clone(), 1, Params::default());
+            runner.set_rate(rate, usize::MAX);
+            let began = Instant::now();
+            let mut frame = Frame::default();
+            while runner.latest(&mut frame) {
+                assert!(began.elapsed() < Duration::from_secs(30), "never slept");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            began.elapsed()
+        };
+        assert!(timed(20) > timed(240));
     }
 
     #[test]

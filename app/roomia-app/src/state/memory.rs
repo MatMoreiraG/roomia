@@ -14,6 +14,7 @@ use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness
 use gpui::SharedString;
 
 use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
+use super::graph_density::{AutoDensity, Budget, Density, budget};
 use super::graph_lens::Lens;
 use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
@@ -165,6 +166,14 @@ pub struct GraphState {
     /// Where the nodes are, indexed; rebuilt only when the positions change.
     pub space: Space,
     space_stamp: Option<(u64, u64)>,
+    /// The density the theme asks for; `Auto` is resolved by `auto` from measured frames.
+    density: Density,
+    auto: AutoDensity,
+    /// The rate last sent to the runner, so only a change is sent.
+    rate_sent: Option<(u32, usize)>,
+    /// Build plus paint time of the last frame in milliseconds, set by the graph's paint
+    /// closure and taken by the next frame (0 when there is none).
+    pub frame_ms: Rc<Cell<f32>>,
     /// How many points `space` was built for, and when.
     space_len: usize,
     space_at: Option<Instant>,
@@ -598,9 +607,58 @@ impl GraphState {
                     GRAPH_SEED,
                     Params::for_nodes(self.input.keys.len()),
                 ));
+                self.rate_sent = None;
+                self.apply_rate();
             }
         }
         self.shown = true;
+    }
+
+    /// Sets the density the theme asks for.
+    pub fn set_density(&mut self, density: Density) {
+        if self.density != density {
+            self.density = density;
+            self.apply_rate();
+        }
+    }
+
+    /// The level in effect: the chosen one, or what `Auto` stepped to. Never `Auto`.
+    pub fn effective_density(&self) -> Density {
+        match self.density {
+            Density::Auto => self.auto.level(),
+            chosen => chosen,
+        }
+    }
+
+    pub fn budget(&self) -> Budget {
+        budget(self.effective_density())
+    }
+
+    /// Feeds one measured frame (milliseconds) to the `Auto` stepping. A level change applies
+    /// its physics rate at once; a chosen level ignores frame times.
+    pub fn density_frame(&mut self, frame_ms: f32) {
+        if self.density == Density::Auto && self.auto.frame(frame_ms).is_some() {
+            self.apply_rate();
+        }
+    }
+
+    /// Takes the last frame's measured time into `density_frame`.
+    pub fn take_frame_time(&mut self) {
+        let ms = self.frame_ms.replace(0.0);
+        if ms > 0.0 {
+            self.density_frame(ms);
+        }
+    }
+
+    fn apply_rate(&mut self) {
+        let budget = self.budget();
+        let rate = (budget.sim_ticks_per_second, budget.sim_node_cap);
+        if let Some(runner) = &self.runner
+            && self.rate_sent != Some(rate)
+        {
+            runner.set_rate(rate.0, rate.1);
+            self.rate_sent = Some(rate);
+        }
     }
 
     /// The graph left the screen (another tab, another view, no notes): the physics stops
@@ -1926,6 +1984,32 @@ pub(crate) mod tests {
             note: Note::parse(&format!("---\n{front}\n---\n{body}")),
             state: Staleness::Fresh,
         }
+    }
+
+    #[test]
+    fn auto_density_follows_measured_frames_and_a_chosen_level_ignores_them() {
+        let mut graph = GraphState::default();
+        assert_eq!(graph.effective_density(), Density::High);
+        for _ in 0..29 {
+            graph.frame_ms.set(30.0);
+            graph.take_frame_time();
+        }
+        assert_eq!(graph.effective_density(), Density::High);
+        graph.frame_ms.set(30.0);
+        graph.take_frame_time();
+        assert_eq!(graph.effective_density(), Density::Medium);
+        assert_eq!(graph.budget(), budget(Density::Medium));
+        // A taken measurement is not counted twice.
+        graph.take_frame_time();
+        assert_eq!(graph.frame_ms.get(), 0.0);
+        // A chosen level is used as is and never reports Auto.
+        graph.set_density(Density::Max);
+        for _ in 0..100 {
+            graph.density_frame(40.0);
+        }
+        assert_eq!(graph.effective_density(), Density::Max);
+        graph.set_density(Density::Auto);
+        assert_ne!(graph.effective_density(), Density::Auto);
     }
 
     #[test]

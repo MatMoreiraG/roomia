@@ -15,6 +15,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use crate::state::graph_density::Density;
 use crate::watch::FileWatch;
 
 /// An sRGB colour with straight alpha (0.0 to 1.0).
@@ -500,11 +501,17 @@ pub struct Motion {
 pub struct GraphTheme {
     /// Fisheye lens strength: the middle looks bigger than the corners. 0 turns it off.
     pub lens: f32,
+    /// How much the graph draws and simulates: light, medium, high, max, or auto (steps down
+    /// when frames are slow).
+    pub density: Density,
 }
 
 impl Default for GraphTheme {
     fn default() -> Self {
-        Self { lens: 0.6 }
+        Self {
+            lens: 0.6,
+            density: Density::Auto,
+        }
     }
 }
 
@@ -1213,6 +1220,13 @@ mod tests {
         assert_eq!(lensed.graph.lens, 0.25);
         assert_eq!(Theme::parse(&lensed.to_toml()).unwrap().graph, lensed.graph);
         assert_eq!(Theme::parse("[graph]\nlens = 0\n").unwrap().graph.lens, 0.0);
+        assert_eq!(Theme::default().graph.density, Density::Auto);
+        for d in ["light", "medium", "high", "max", "auto"] {
+            let theme = Theme::parse(&format!("[graph]\ndensity = \"{d}\"\n")).unwrap();
+            assert_eq!(crate::state::graph_density::name(theme.graph.density), d);
+            assert_eq!(Theme::parse(&theme.to_toml()).unwrap().graph, theme.graph);
+        }
+        assert!(Theme::parse("[graph]\ndensity = \"ultra\"\n").is_err());
         for bad in [
             "[graph]\nlens = -0.1\n",
             "[graph]\nlens = 1.5\n",

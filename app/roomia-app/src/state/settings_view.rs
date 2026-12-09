@@ -182,6 +182,12 @@ pub const APPEARANCE: &[Row] = &[
         "0 to 1: how much the middle of the graph looks bigger than the corners. 0 is off.",
     ),
     row(
+        "graph.density",
+        "Memory graph detail",
+        RowKind::Choice(&["auto", "light", "medium", "high", "max"]),
+        "How much the graph draws and simulates. Auto starts at high and steps down while frames are slow.",
+    ),
+    row(
         "transparency.enabled",
         "See-through window",
         RowKind::Toggle,

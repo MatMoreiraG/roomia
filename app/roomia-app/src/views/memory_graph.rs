@@ -62,6 +62,8 @@ impl RoomiaApp {
         self.memory.graph.lens = Lens {
             d: theme.graph.lens,
         };
+        self.memory.graph.set_density(theme.graph.density);
+        self.memory.graph.take_frame_time();
         let wants_frame = self.memory.graph.advance(Instant::now());
         let graph_state = &self.memory.graph;
         let selected = self
@@ -69,9 +71,10 @@ impl RoomiaApp {
             .selected_path()
             .and_then(|path| graph_state.index_of(path));
         let started = Instant::now();
-        let scene = build_scene(graph_state, selected, &theme);
+        let scene = build_scene(graph_state, selected, &theme, &graph_state.budget());
         let built = started.elapsed();
         let viewport = graph_state.viewport.clone();
+        let frame_ms = graph_state.frame_ms.clone();
         let graph = canvas(
             move |bounds, _, _| {
                 let now = Viewport {
@@ -84,7 +87,9 @@ impl RoomiaApp {
             move |bounds, resized, window, cx| {
                 let started = Instant::now();
                 paint_scene(&scene, bounds, window, cx);
-                frame_timing(built, started.elapsed(), &scene);
+                let painted = started.elapsed();
+                frame_ms.set((built + painted).as_secs_f32() * 1000.0);
+                frame_timing(built, painted, &scene);
                 if (wants_frame || resized) && window.is_visible() {
                     window.request_animation_frame();
                 }

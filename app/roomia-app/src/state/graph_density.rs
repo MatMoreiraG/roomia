@@ -2,7 +2,7 @@
 //!
 //! Each preset turns into a [`Budget`] of draw and simulation limits. [`Density::Auto`] starts at
 //! [`Density::High`] and steps down or back up via [`AutoDensity`] based on consecutive slow or
-//! fast frames, never rising above [`Density::High`].
+//! fast frames (30 slow ones drop a level, 180 fast ones raise it), never rising above [`Density::High`].
 
 /// Thresholds for [`AutoDensity`]: strictly above `SLOW_FRAME_MS` counts as slow, strictly below
 /// `FAST_FRAME_MS` counts as fast, and anything in between (inclusive) is "ok".
@@ -11,7 +11,8 @@ const FAST_FRAME_MS: f32 = 8.0;
 const SLOW_FRAMES_TO_DROP: u32 = 30;
 const FAST_FRAMES_TO_RAISE: u32 = 180;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Density {
     #[default]
     Auto,
@@ -127,7 +128,7 @@ impl AutoDensity {
         if frame_ms > SLOW_FRAME_MS {
             self.fast = 0;
             self.slow = self.slow.saturating_add(1);
-            if self.slow > SLOW_FRAMES_TO_DROP {
+            if self.slow >= SLOW_FRAMES_TO_DROP {
                 let next = match self.level {
                     Density::Max => Density::High,
                     Density::High | Density::Auto => Density::Medium,
@@ -143,7 +144,7 @@ impl AutoDensity {
         } else if frame_ms < FAST_FRAME_MS {
             self.slow = 0;
             self.fast = self.fast.saturating_add(1);
-            if self.fast > FAST_FRAMES_TO_RAISE {
+            if self.fast >= FAST_FRAMES_TO_RAISE {
                 let next = match self.level {
                     Density::Light => Density::Medium,
                     Density::Medium | Density::High | Density::Auto => Density::High,
@@ -165,6 +166,7 @@ impl AutoDensity {
 }
 
 /// Parses a density preset name, ignoring ASCII case and surrounding whitespace.
+#[allow(dead_code)] // the theme reads the name through serde
 pub fn parse(s: &str) -> Option<Density> {
     let trimmed = s.trim();
     if trimmed.eq_ignore_ascii_case("auto") {
@@ -183,6 +185,7 @@ pub fn parse(s: &str) -> Option<Density> {
 }
 
 /// Canonical lowercase name for a density preset.
+#[allow(dead_code)] // the theme writes the name through serde
 pub fn name(d: Density) -> &'static str {
     match d {
         Density::Auto => "auto",
@@ -231,12 +234,10 @@ mod tests {
             assert_eq!(auto.frame(25.0), None);
         }
         assert_eq!(auto.level(), Density::High);
-        assert_eq!(auto.frame(25.0), None); // 30th slow frame
-        assert_eq!(auto.level(), Density::High);
-        assert_eq!(auto.frame(25.0), Some(Density::Medium)); // 31st slow frame
+        assert_eq!(auto.frame(25.0), Some(Density::Medium)); // 30th slow frame
         assert_eq!(auto.level(), Density::Medium);
 
-        for _ in 0..30 {
+        for _ in 0..29 {
             assert_eq!(auto.frame(25.0), None);
         }
         assert_eq!(auto.frame(25.0), Some(Density::Light));
@@ -258,7 +259,7 @@ mod tests {
         assert_eq!(auto.level(), Density::High);
 
         // Step down to Light first.
-        for _ in 0..62 {
+        for _ in 0..60 {
             auto.frame(25.0);
         }
         assert_eq!(auto.level(), Density::Light);
@@ -267,12 +268,10 @@ mod tests {
             assert_eq!(auto.frame(5.0), None);
         }
         assert_eq!(auto.level(), Density::Light);
-        assert_eq!(auto.frame(5.0), None); // 180th fast frame
-        assert_eq!(auto.level(), Density::Light);
-        assert_eq!(auto.frame(5.0), Some(Density::Medium)); // 181st fast frame
+        assert_eq!(auto.frame(5.0), Some(Density::Medium)); // 180th fast frame
         assert_eq!(auto.level(), Density::Medium);
 
-        for _ in 0..180 {
+        for _ in 0..179 {
             assert_eq!(auto.frame(5.0), None);
         }
         assert_eq!(auto.frame(5.0), Some(Density::High));
@@ -292,7 +291,7 @@ mod tests {
         }
         // Boundary values 8.0 and 20.0 are in the ok band and reset the streak.
         assert_eq!(auto.frame(20.0), None);
-        for _ in 0..30 {
+        for _ in 0..29 {
             assert_eq!(auto.frame(25.0), None);
         }
         assert_eq!(auto.level(), Density::High);
@@ -303,7 +302,7 @@ mod tests {
             assert_eq!(auto.frame(4.0), None);
         }
         assert_eq!(auto.frame(8.0), None);
-        for _ in 0..180 {
+        for _ in 0..179 {
             assert_eq!(auto.frame(4.0), None);
         }
         assert_eq!(auto.level(), Density::Medium);

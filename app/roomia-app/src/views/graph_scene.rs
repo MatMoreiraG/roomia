@@ -10,28 +10,25 @@ use gpui::{
 use super::widgets::hsla;
 use crate::{
     state::{
+        graph_density::Budget,
         graph_sim::Vec2,
         memory::{self, Drag, GraphState, MemoryNote},
     },
     theme::Color,
 };
 
-/// More nodes than this on screen: straight edges, no drop shadows on nodes.
-const CURVED_EDGE_LIMIT: usize = 1500;
-const SHADOW_LIMIT: usize = 800;
-/// More nodes than this on screen: each screen cell of nodes draws one plain point (no ring,
-/// shadow or label), and links are drawn once per pair of cells. The hovered node, its
-/// neighbours and the selected one still draw in full on top.
+// The scene limits (`max_nodes`, `point_limit`, `point_cells`, `point_edges`, `label_limit`,
+// `curved_edge_limit`, `shadow_limit`) come from the `Budget` passed to `build_scene`.
+// More nodes than `max_nodes.min(point_limit)` on screen: each screen cell of nodes draws one
+// plain point (no ring, shadow or label), and links are drawn once per pair of cells. The
+// hovered node, its neighbours and the selected one still draw in full on top.
+/// The High-density point limits, kept for the sidebar card, which has its own fixed budget.
 pub(super) const POINT_LIMIT: usize = 4_000;
-/// About how many screen cells the points use at most.
-const POINT_CELLS: f32 = 12_000.0;
-/// At most this many links in point mode.
 pub(super) const POINT_EDGES: usize = 12_000;
-/// From this zoom every label on screen shows in full, up to `LABEL_LIMIT` of them.
+/// From this zoom every label on screen shows in full, up to `Budget::label_limit` of them.
 const LABEL_ZOOM: f32 = 1.15;
-/// The hard cap on labels per frame. Past it the hovered node, its neighbours, the selected
-/// note and then the best linked notes win, and the last ones fade out.
-const LABEL_LIMIT: usize = 300;
+// The label cap per frame is `Budget::label_limit`. Past it the hovered node, its neighbours,
+// the selected note and then the best linked notes win, and the last ones fade out.
 /// Below `LABEL_ZOOM` labels fade in over this much zoom, the best linked first, instead of
 /// all appearing at once.
 const LABEL_FADE: f32 = 0.2;
@@ -124,6 +121,7 @@ pub(super) fn build_scene(
     graph: &GraphState,
     selected: Option<usize>,
     theme: &crate::theme::Theme,
+    budget: &Budget,
 ) -> Scene {
     let c = &theme.colors;
     let s = &theme.sizes;
@@ -190,7 +188,7 @@ pub(super) fn build_scene(
     let points = graph
         .space
         .count_near(lo, hi)
-        .is_some_and(|count| count > POINT_LIMIT);
+        .is_some_and(|count| count > budget.point_limit.min(budget.max_nodes));
     let hover = graph.hover;
 
     // The nodes drawn one by one: every one on screen (in index order for small graphs, in
@@ -234,7 +232,7 @@ pub(super) fn build_scene(
     }
     let shown = |index: usize| mask.get(index).copied().unwrap_or(false);
     let visible_count = visible.len();
-    let curved = !points && visible_count <= CURVED_EDGE_LIMIT && zoom >= 0.2;
+    let curved = !points && visible_count <= budget.curved_edge_limit && zoom >= 0.2;
     let color = |index: usize| c.folder_color(&graph.info[index].folder);
     let base = theme.backdrop(c.base);
 
@@ -298,12 +296,12 @@ pub(super) fn build_scene(
         candidates.extend(0..graph.edges.len());
     }
 
-    // Point mode: the cluster level whose cells are about `POINT_CELLS` to the screen, and the
+    // Point mode: the cluster level whose cells are about `Budget::point_cells` to the screen, and the
     // clusters on screen (in cluster order, so a binary search finds them).
     let mut clusters = None;
     let mut shown_clusters: Vec<usize> = Vec::new();
     if points {
-        let cell = (size[0] * size[1] / POINT_CELLS).sqrt().max(3.0);
+        let cell = (size[0] * size[1] / budget.point_cells).sqrt().max(3.0);
         let level = (cell / zoom).log2().ceil() as i32;
         let level_clusters = graph.clusters(level);
         level_clusters.near(lo, hi, |cluster| shown_clusters.push(cluster));
@@ -355,7 +353,7 @@ pub(super) fn build_scene(
             for &(other, node) in clusters.links(cluster) {
                 let other = other as usize;
                 if cluster < other || shown_clusters.binary_search(&other).is_err() {
-                    if drawn >= POINT_EDGES {
+                    if drawn >= budget.point_edges {
                         break 'links;
                     }
                     drawn += 1;
@@ -371,7 +369,7 @@ pub(super) fn build_scene(
     edges.append(&mut lit);
 
     // One node drawn in full: ring, glow and shadow as the view allows.
-    let shadows = !points && visible_count <= SHADOW_LIMIT;
+    let shadows = !points && visible_count <= budget.shadow_limit;
     let full_node = |index: usize| -> NodeDraw {
         let info = &graph.info[index];
         let dimmed = hover.is_some() && !graph.lit(index);
@@ -449,7 +447,7 @@ pub(super) fn build_scene(
     nodes.reserve(order.len());
     nodes.extend(order.into_iter().map(full_node));
 
-    // Labels: at most `LABEL_LIMIT`, by priority (hovered, its neighbours, the selected note,
+    // Labels: at most `budget.label_limit`, by priority (hovered, its neighbours, the selected note,
     // then links), fading in with zoom (hubs first) and out at the end of the budget.
     let label_size = (s.text_small * zoom.powf(0.2).clamp(0.9, 1.25) / LABEL_SIZE_STEP).round()
         * LABEL_SIZE_STEP;
@@ -484,9 +482,9 @@ pub(super) fn build_scene(
         })
         .collect();
     let candidates = picks.len();
-    if picks.len() > LABEL_LIMIT {
-        picks.select_nth_unstable_by(LABEL_LIMIT - 1, |a, b| b.cmp(a));
-        picks.truncate(LABEL_LIMIT);
+    if picks.len() > budget.label_limit {
+        picks.select_nth_unstable_by(budget.label_limit - 1, |a, b| b.cmp(a));
+        picks.truncate(budget.label_limit);
     }
     picks.sort_unstable_by(|a, b| b.cmp(a));
     let lit_count = picks.iter().filter(|pick| pick.0 >= 2).count();
@@ -499,8 +497,8 @@ pub(super) fn build_scene(
             let q = (rank - lit_count) as f32 / plain;
             let start = LABEL_ZOOM - 0.1 - LABEL_FADE * (1.0 - q);
             alpha *= ((zoom - start) / 0.1).clamp(0.0, 1.0);
-            if candidates > LABEL_LIMIT {
-                alpha *= ((LABEL_LIMIT - rank) as f32 / 40.0).clamp(0.0, 1.0);
+            if candidates > budget.label_limit {
+                alpha *= ((budget.label_limit - rank) as f32 / 40.0).clamp(0.0, 1.0);
             }
             // A few steps of fade, so shaped lines are reused while it changes.
             alpha = (alpha * 8.0).round() / 8.0;
@@ -734,7 +732,7 @@ struct LabelLines {
 }
 
 /// Lines kept before old ones are dropped.
-const LABEL_LINES_KEEP: usize = 4 * LABEL_LIMIT;
+const LABEL_LINES_KEEP: usize = 4 * 600; // four frames of the Max label limit
 
 impl LabelLines {
     fn line(
@@ -823,8 +821,9 @@ fn paint_label(label: &LabelDraw, origin: Point<Pixels>, window: &mut Window, cx
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
+    use crate::state::graph_density::{Density, budget};
     use crate::state::graph_lens::Lens;
+    use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
     use crate::state::memory::{Viewport, note_title};
     use std::time::Instant;
 
@@ -858,12 +857,30 @@ mod tests {
     }
 
     #[test]
+    fn a_light_scene_has_no_shadows_and_at_most_label_limit_labels() {
+        let notes = synthetic_notes(300, 4);
+        let theme = crate::theme::Theme::default();
+        let mut graph = settled(&notes);
+        let light = budget(Density::Light);
+        // Zoomed in until the labels are all shown, so only the limit holds them back.
+        graph.camera.zoom_at([600.0, 400.0], 3.0);
+        settle_camera(&mut graph);
+        let scene = build_scene(&graph, None, &theme, &light);
+        assert!(!scene.nodes.is_empty());
+        assert!(scene.nodes.iter().all(|node| node.shadow.is_none()));
+        assert!(scene.labels.len() <= light.label_limit);
+        // The same view at High has more detail to draw.
+        let high = build_scene(&graph, None, &theme, &budget(Density::High));
+        assert!(high.labels.len() >= scene.labels.len());
+    }
+
+    #[test]
     fn a_scene_draws_every_note_in_view_and_labels_the_hovered_one() {
         let notes = synthetic_notes(60, 3);
         let theme = crate::theme::Theme::default();
         let mut graph = settled(&notes);
         assert_eq!(graph.positions().len(), 60);
-        let scene = build_scene(&graph, None, &theme);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
         // Fit all keeps every note on screen.
         assert_eq!(scene.nodes.len(), 60);
         let links: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
@@ -876,7 +893,7 @@ mod tests {
             .min_by_key(|&index| graph.importance.rank_of(index))
             .unwrap();
         graph.hover = Some(hovered);
-        let lit = build_scene(&graph, None, &theme);
+        let lit = build_scene(&graph, None, &theme, &budget(Density::High));
         let title = note_title(&notes[hovered]);
         assert!(lit.labels.iter().any(|label| label.text.as_ref() == title));
         // The hovered note is drawn last, on top.
@@ -929,10 +946,14 @@ mod tests {
         };
         // Far out: no names.
         zoom_to(&mut graph, 0.5);
-        assert!(build_scene(&graph, None, &theme).labels.is_empty());
+        assert!(
+            build_scene(&graph, None, &theme, &budget(Density::High))
+                .labels
+                .is_empty()
+        );
         // Halfway through the fade: some names, the best linked first.
         zoom_to(&mut graph, LABEL_ZOOM - 0.1 - LABEL_FADE * 0.5);
-        let scene = build_scene(&graph, None, &theme);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
         let visible = scene.nodes.len();
         assert!(!scene.labels.is_empty() && scene.labels.len() < visible);
         let rank_of = |text: &str| {
@@ -961,7 +982,7 @@ mod tests {
         assert!(shown_worst <= hidden_best, "{shown_worst} > {hidden_best}");
         // Zoomed in: every visible name, in full, as before.
         zoom_to(&mut graph, LABEL_ZOOM);
-        let scene = build_scene(&graph, None, &theme);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
         assert_eq!(scene.labels.len(), scene.nodes.len());
         assert!(
             label_alpha(&scene, &theme)
@@ -976,31 +997,31 @@ mod tests {
 
     #[test]
     fn a_crowded_view_draws_points_within_budgets_and_keeps_the_hover_on_top() {
-        let notes = synthetic_notes(POINT_LIMIT * 2, 5);
+        let notes = synthetic_notes(budget(Density::High).point_limit * 2, 5);
         let theme = crate::theme::Theme::default();
         let mut graph = placed(&notes);
-        let scene = build_scene(&graph, None, &theme);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
         let edges: usize = scene.edges.iter().map(|batch| batch.edges.len()).sum();
         assert!(
             scene.nodes.len() < notes.len(),
             "not binned: {}",
             scene.nodes.len()
         );
-        assert!(scene.nodes.len() as f32 <= POINT_CELLS * 1.2);
+        assert!(scene.nodes.len() as f32 <= budget(Density::High).point_cells * 1.2);
         assert!(
             scene
                 .nodes
                 .iter()
                 .all(|node| node.shadow.is_none() && node.ring_width == 0.0)
         );
-        assert!(edges <= POINT_EDGES);
-        assert!(scene.labels.len() <= LABEL_LIMIT);
+        assert!(edges <= budget(Density::High).point_edges);
+        assert!(scene.labels.len() <= budget(Density::High).label_limit);
 
         let hub = (0..notes.len())
             .min_by_key(|&index| graph.importance.rank_of(index))
             .unwrap();
         graph.hover = Some(hub);
-        let scene = build_scene(&graph, Some(hub), &theme);
+        let scene = build_scene(&graph, Some(hub), &theme, &budget(Density::High));
         let top = scene.nodes.last().unwrap();
         let at = graph.camera.to_screen(graph.positions()[hub]);
         assert!((top.at[0] - at[0]).abs() < 0.01 && (top.at[1] - at[1]).abs() < 0.01);
@@ -1016,9 +1037,9 @@ mod tests {
         graph.hover = None;
         graph.camera.zoom_at([600.0, 400.0], 6.0);
         settle_camera(&mut graph);
-        let scene = build_scene(&graph, None, &theme);
-        assert!(scene.nodes.len() < POINT_LIMIT);
-        assert!(scene.labels.len() <= LABEL_LIMIT);
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+        assert!(scene.nodes.len() < budget(Density::High).point_limit);
+        assert!(scene.labels.len() <= budget(Density::High).label_limit);
         let brute = (0..notes.len())
             .filter(|&index| {
                 let p = graph.camera.to_screen(graph.positions()[index]);
@@ -1054,12 +1075,14 @@ mod tests {
         Some((text, id))
     }
 
-    /// Zooms in around the middle until no more than `LABEL_LIMIT` notes are on screen and the
+    /// Zooms in around the middle until no more than the High `label_limit` notes are on screen and the
     /// zoom is past `LABEL_ZOOM`: the view where every name shows.
     fn zoom_to_labels(graph: &mut GraphState, theme: &crate::theme::Theme) {
         for _ in 0..80 {
-            let scene = build_scene(graph, None, theme);
-            if graph.camera.zoom >= LABEL_ZOOM && scene.nodes.len() <= LABEL_LIMIT {
+            let scene = build_scene(graph, None, theme, &budget(Density::High));
+            if graph.camera.zoom >= LABEL_ZOOM
+                && scene.nodes.len() <= budget(Density::High).label_limit
+            {
                 return;
             }
             graph.camera.zoom_at([600.0, 400.0], 1.15);
@@ -1111,7 +1134,7 @@ mod tests {
             let selected = graph.index_of(&notes[0].path);
             cost.prep += ms(started);
             let started = Instant::now();
-            let scene = build_scene(graph, selected, theme);
+            let scene = build_scene(graph, selected, theme, &budget(Density::High));
             cost.scene += ms(started);
             let started = Instant::now();
             for batch in &scene.edges {
