@@ -1,8 +1,9 @@
 //! Memory tab data and pure note navigation, search and graph logic.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -29,6 +30,7 @@ use super::hardware::Knobs;
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
+use super::memory_index::{Backlinks, Derived};
 use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -96,6 +98,48 @@ pub struct Snapshot {
     pub critical: Vec<String>,
     /// Stable per-vault seed for the region map (see `memory_read::map_seed`).
     pub map_seed: u64,
+    /// A cheap fingerprint of everything above (see [`Snapshot::new`]): two reads with the same
+    /// stamp are the same read, so the poll compares one number instead of every note body.
+    pub stamp: u64,
+}
+
+impl Snapshot {
+    pub fn new(
+        vault_root: PathBuf,
+        notes: Vec<MemoryNote>,
+        obsidian_installed: bool,
+        critical: Vec<String>,
+        map_seed: u64,
+    ) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        vault_root.hash(&mut hasher);
+        notes.len().hash(&mut hasher);
+        for note in &notes {
+            note.path.hash(&mut hasher);
+            note.state.hash(&mut hasher);
+            note.note.render().hash(&mut hasher);
+        }
+        obsidian_installed.hash(&mut hasher);
+        critical.hash(&mut hasher);
+        map_seed.hash(&mut hasher);
+        Self {
+            vault_root,
+            notes,
+            obsidian_installed,
+            critical,
+            map_seed,
+            stamp: hasher.finish(),
+        }
+    }
+
+    /// Whether two reads are the same: one stamp compare for a pair of snapshots, else plain
+    /// equality (an error text, or a snapshot against an error).
+    pub fn same_read(a: &Result<Snapshot, String>, b: &Result<Snapshot, String>) -> bool {
+        match (a, b) {
+            (Ok(a), Ok(b)) => a.stamp == b.stamp,
+            _ => a == b,
+        }
+    }
 }
 
 /// Where the graph was last painted, in window pixels. The paint writes it; pointer events and
@@ -2083,6 +2127,12 @@ pub struct MemoryTab {
     pending: Option<Arc<Result<Snapshot, String>>>,
     /// A pending read replaced by a newer one before it was used; freed by the next job.
     displaced: Vec<Arc<Result<Snapshot, String>>>,
+    /// Counts the snapshots applied (and room changes); keys the caches in `derived`.
+    generation: u64,
+    /// Counts changes to `open_folders`; keys the flattened tree.
+    folders_rev: u64,
+    /// Per-snapshot caches of what the views used to recompute every render.
+    derived: RefCell<Derived>,
     /// Starts graph rebuilds, ten a second at most.
     gate: RebuildGate,
     /// Counts rooms shown, so a rebuild for a room that has been left is dropped.
@@ -2120,6 +2170,9 @@ impl Default for MemoryTab {
             snapshot: None,
             pending: None,
             displaced: Vec::new(),
+            generation: 0,
+            folders_rev: 0,
+            derived: RefCell::default(),
             gate: RebuildGate::default(),
             epoch: 0,
             selected: None,
@@ -2189,6 +2242,7 @@ impl MemoryTab {
         self.room = Some(room.to_owned());
         self.epoch += 1;
         self.snapshot = None;
+        self.generation += 1;
         self.pending = None;
         self.displaced.clear();
         self.gate = RebuildGate::default();
@@ -2347,13 +2401,7 @@ impl MemoryTab {
     }
 
     fn empty_snapshot(&self) -> Snapshot {
-        Snapshot {
-            vault_root: PathBuf::new(),
-            notes: Vec::new(),
-            obsidian_installed: false,
-            critical: Vec::new(),
-            map_seed: 0,
-        }
+        Snapshot::new(PathBuf::new(), Vec::new(), false, Vec::new(), 0)
     }
 
     /// The timer a [`GraphStep::Wait`] asked for ran out.
@@ -2401,6 +2449,7 @@ impl MemoryTab {
         self.graph_indices = std::mem::take(&mut graph.indices);
         let old_graph = self.graph.apply(graph);
         let old_snapshot = self.snapshot.replace(snapshot);
+        self.generation += 1;
         self.recompute_visible_mask();
         Some(Retired {
             _snapshot: old_snapshot,
@@ -2525,23 +2574,48 @@ impl MemoryTab {
         self.selected.as_deref()
     }
 
+    #[cfg(test)]
     pub fn visible_indices(&self) -> Vec<usize> {
-        search(self.notes(), &self.search)
+        self.visible_cached().as_ref().clone()
+    }
+
+    fn visible_cached(&self) -> Arc<Vec<usize>> {
+        let key = (self.generation, self.search.clone());
+        self.derived
+            .borrow_mut()
+            .search
+            .get(&key, || Arc::new(search(self.notes(), &self.search)))
     }
 
     /// The note list as drawn: the tree of the notes the search keeps, folders closed except the
-    /// ones in `open_folders`, and every folder open while a search is active.
-    pub fn tree_rows(&mut self) -> Vec<note_tree::Row> {
+    /// ones in `open_folders`, and every folder open while a search is active. Built once per
+    /// snapshot, search text and set of open folders.
+    pub fn tree_rows(&mut self) -> Arc<Vec<note_tree::Row>> {
         self.reveal_selected();
-        let visible = self.visible_indices();
-        let notes = self.notes();
-        let paths: Vec<String> = visible.iter().map(|&i| notes[i].path.clone()).collect();
+        let key = (self.generation, self.search.clone(), self.folders_rev);
+        let cached = self.derived.borrow().rows.get_hit(&key);
+        if let Some(rows) = cached {
+            return rows;
+        }
+        let tree_key = (self.generation, self.search.clone());
+        let cached = self.derived.borrow().tree.get_hit(&tree_key);
+        let tree = cached.unwrap_or_else(|| {
+            let visible = self.visible_cached();
+            let notes = self.notes();
+            let paths: Vec<String> = visible.iter().map(|&i| notes[i].path.clone()).collect();
+            let tree = Arc::new(note_tree::build_tree(&paths));
+            self.derived.borrow_mut().tree.put(&tree_key, tree.clone());
+            tree
+        });
         let filtering = !self.search.trim().is_empty();
-        note_tree::flatten(
-            &note_tree::build_tree(&paths),
-            &self.open_folders,
-            filtering,
-        )
+        let rows = Arc::new(note_tree::flatten(&tree, &self.open_folders, filtering));
+        self.derived.borrow_mut().rows.put(&key, rows.clone());
+        rows
+    }
+
+    #[cfg(test)]
+    pub fn open_folders_for_test(&self) -> HashSet<String> {
+        self.open_folders.clone()
     }
 
     /// Opens the parents of the selected note once per selection, so the open note is always in
@@ -2552,6 +2626,7 @@ impl MemoryTab {
         }
         if let Some(path) = &self.selected {
             self.open_folders.extend(note_tree::ancestors(path));
+            self.folders_rev += 1;
         }
         self.revealed = self.selected.clone();
     }
@@ -2560,44 +2635,72 @@ impl MemoryTab {
         if !self.open_folders.remove(path) {
             self.open_folders.insert(path.to_owned());
         }
+        self.folders_rev += 1;
     }
 
-    pub fn recent_sessions(&self) -> RecentSessions {
-        recent_sessions(self.notes())
+    pub fn recent_sessions(&self) -> Arc<RecentSessions> {
+        self.derived
+            .borrow_mut()
+            .recent
+            .get(&self.generation, || Arc::new(recent_sessions(self.notes())))
     }
 
-    pub fn all_bulletin_entries(&self) -> Vec<BulletinEntry> {
-        bulletin_entries(self.notes(), &BulletinFilter::default())
+    pub fn all_bulletin_entries(&self) -> Arc<Vec<BulletinEntry>> {
+        self.derived
+            .borrow_mut()
+            .all_entries
+            .get(&self.generation, || {
+                Arc::new(bulletin_entries(self.notes(), &BulletinFilter::default()))
+            })
     }
 
-    pub fn bulletin_entries(&self) -> Vec<BulletinEntry> {
-        bulletin_entries(self.notes(), &self.bulletin_filter)
+    pub fn bulletin_entries(&self) -> Arc<Vec<BulletinEntry>> {
+        let key = (self.generation, self.bulletin_filter.clone());
+        self.derived.borrow_mut().entries.get(&key, || {
+            Arc::new(bulletin_entries(self.notes(), &self.bulletin_filter))
+        })
     }
 
-    pub fn bulletin_agents(&self) -> Vec<String> {
-        let mut agents: BTreeSet<String> = BTreeSet::new();
-        for entry in self.all_bulletin_entries() {
-            if !entry.agent.is_empty() {
-                agents.insert(entry.agent);
-            }
-        }
-        agents.into_iter().collect()
+    pub fn bulletin_agents(&self) -> Arc<Vec<String>> {
+        let all = self.all_bulletin_entries();
+        self.derived.borrow_mut().agents.get(&self.generation, || {
+            let agents: BTreeSet<String> = all
+                .iter()
+                .filter(|entry| !entry.agent.is_empty())
+                .map(|entry| entry.agent.clone())
+                .collect();
+            Arc::new(agents.into_iter().collect())
+        })
     }
 
-    pub fn bulletin_outcomes(&self) -> Vec<String> {
-        let mut outcomes: BTreeSet<String> = BTreeSet::new();
-        for entry in self.all_bulletin_entries() {
-            if !entry.outcome.is_empty() {
-                outcomes.insert(entry.outcome);
-            }
-        }
-        outcomes.into_iter().collect()
+    pub fn bulletin_outcomes(&self) -> Arc<Vec<String>> {
+        let all = self.all_bulletin_entries();
+        self.derived
+            .borrow_mut()
+            .outcomes
+            .get(&self.generation, || {
+                let outcomes: BTreeSet<String> = all
+                    .iter()
+                    .filter(|entry| !entry.outcome.is_empty())
+                    .map(|entry| entry.outcome.clone())
+                    .collect();
+                Arc::new(outcomes.into_iter().collect())
+            })
     }
 
+    /// The notes linking to the selected one, from a reverse index built once per snapshot.
     pub fn backlinks(&self) -> Vec<usize> {
-        self.selected()
-            .map(|selected| backlinks(self.notes(), &selected.path))
-            .unwrap_or_default()
+        let Some(selected) = self.selected() else {
+            return Vec::new();
+        };
+        let index = self
+            .derived
+            .borrow_mut()
+            .backlinks
+            .get(&self.generation, || {
+                Arc::new(Backlinks::build(self.notes()))
+            });
+        index.to(&selected.path)
     }
 
     pub fn vault_root(&self) -> Option<&Path> {
@@ -2940,12 +3043,13 @@ pub fn search(notes: &[MemoryNote], query: &str) -> Vec<usize> {
         .collect()
 }
 
-fn md_stem(path: &str) -> &str {
+pub(super) fn md_stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.strip_suffix(".md").unwrap_or(name)
 }
 
-pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
+/// A link target without its `|alias` / `#heading` and `./`, and the same with `.md`.
+pub(super) fn link_target(target: &str) -> Option<(&str, String)> {
     let target = target
         .split(['|', '#'])
         .next()
@@ -2960,6 +3064,11 @@ pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
     } else {
         format!("{target}.md")
     };
+    Some((target, with_extension))
+}
+
+pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
+    let (target, with_extension) = link_target(target)?;
     let stem = md_stem(target);
     notes
         .iter()
@@ -2982,6 +3091,8 @@ pub fn resolve_link(notes: &[MemoryNote], target: &str) -> Option<usize> {
         })
 }
 
+/// The plain O(n²·L) backlinks, kept as the reference the cached index is tested against.
+#[cfg(test)]
 pub fn backlinks(notes: &[MemoryNote], path: &str) -> Vec<usize> {
     notes
         .iter()
@@ -3754,13 +3865,7 @@ pub(crate) mod tests {
     }
 
     fn snapshot(notes: Vec<MemoryNote>) -> Snapshot {
-        Snapshot {
-            vault_root: PathBuf::from("/tmp/vault"),
-            notes,
-            obsidian_installed: false,
-            critical: Vec::new(),
-            map_seed: 0,
-        }
+        Snapshot::new(PathBuf::from("/tmp/vault"), notes, false, Vec::new(), 0)
     }
 
     /// Timing of what the UI thread pays for a vault read and a sessions toggle (`set_snapshot`,
@@ -4345,9 +4450,10 @@ pub(crate) mod tests {
         let room = Path::new("/tmp/room-t45");
         let mut tab = MemoryTab::default();
         tab.show_room(room);
-        let notes = synthetic_notes(N, 5);
+        // Built (and stamped) by the read, off the UI thread, before `set_snapshot` is called.
+        let read = snapshot(synthetic_notes(N, 5));
         let start = Instant::now();
-        assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+        assert!(tab.set_snapshot(room, Ok(read)));
         let set = start.elapsed();
         // Nothing was built or copied: the graph and the notes are still the old (empty) ones.
         assert_eq!(tab.graph.len(), 0);

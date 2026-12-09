@@ -28,6 +28,9 @@ pub mod leader_status;
 pub mod line_input;
 pub mod map_level;
 pub mod memory;
+pub mod memory_index;
+#[cfg(test)]
+mod memory_index_tests;
 pub mod memory_read;
 pub mod merge;
 pub mod model_menu;

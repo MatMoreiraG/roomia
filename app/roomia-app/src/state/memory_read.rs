@@ -50,13 +50,13 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
         .collect();
     let first_commit = first_commit(vault.root());
     let map_seed = map_seed(first_commit.as_deref(), &folders);
-    Ok(Snapshot {
-        vault_root: vault.root().to_owned(),
+    Ok(Snapshot::new(
+        vault.root().to_owned(),
         notes,
-        obsidian_installed: find_obsidian().is_some(),
-        critical: vault.critical_paths(),
+        find_obsidian().is_some(),
+        vault.critical_paths(),
         map_seed,
-    })
+    ))
 }
 
 /// First line of `git rev-list --max-parents=0 HEAD` in `dir`; `None` if git fails.
