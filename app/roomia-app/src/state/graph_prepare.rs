@@ -25,7 +25,7 @@ use super::graph_entry::{entry_flags, without_entry_edges};
 use super::graph_importance::{Importance, ImportanceParams, WORLD_RADIUS, importance};
 use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
-use super::map_level::{MapNote, map_input, region_slots};
+use super::map_level::{MapNote, map_input_with_links, region_slots};
 use super::memory::{
     Clusters, FOLDERS, GRAPH_SEED, MemoryNote, NodeInfo, Snapshot, default_selection, folder_group,
     graph_edges, is_faded, is_rebuilt, is_thick_border, note_folder, note_title,
@@ -38,9 +38,14 @@ pub const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
 /// in its 5% step (most edits) reuses it instead of building the map again.
 static GRAPH_MAPS: Mutex<MapCache> = Mutex::new(MapCache::new());
 
-/// The biome map for `notes`: one region per folder, weighted by importance, the same input the
-/// Map level and the sidebar card use (`map_level::map_input`), so all three share one map.
-fn graph_map(notes: &[MemoryNote], importance: &Importance, seed: u64) -> Option<Arc<BiomeMap>> {
+/// The biome map for `notes`: one region per folder, weighted by importance, with inter-folder
+/// link counts for subtle directional continent growth.
+fn graph_map(
+    notes: &[MemoryNote],
+    edges: &[(usize, usize)],
+    importance: &Importance,
+    seed: u64,
+) -> Option<Arc<BiomeMap>> {
     if notes.is_empty() {
         return None;
     }
@@ -55,7 +60,7 @@ fn graph_map(notes: &[MemoryNote], importance: &Importance, seed: u64) -> Option
             faded: false,
         })
         .collect();
-    let input = map_input(seed, &map_notes);
+    let input = map_input_with_links(seed, &map_notes, edges);
     let mut cache = GRAPH_MAPS.lock().unwrap_or_else(|poison| poison.into_inner());
     Some(cache.get(&input))
 }
@@ -143,7 +148,7 @@ impl PreparedGraph {
                     .any(|date| (today - date).num_days() <= 1)
             })
             .collect();
-        let map = graph_map(notes, &importance, map_seed);
+        let map = graph_map(notes, &edges, &importance, map_seed);
         let (regions, spawn_rank) = map.as_deref().map_or_else(Default::default, |map| {
             let folders: Vec<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();
             let ranks: Vec<u32> = (0..notes.len()).map(|i| importance.rank_of(i)).collect();
@@ -375,8 +380,10 @@ pub struct PreviewJob {
     pub(super) importance: Arc<Importance>,
 }
 
-/// The card's picture, computed once per graph.
+/// The card's picture, computed once per graph. The card now draws the biome map, so only the
+/// tests read this layout.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct PreviewLayout {
     pub(super) build: u64,
     pub dots: CardDots,
@@ -394,6 +401,7 @@ pub struct CardLimits {
 /// What the card draws: dots as (world position, node whose colour and size it takes) and links
 /// between dots.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub struct CardDots {
     pub nodes: Vec<(Vec2, usize)>,
     pub edges: Vec<(usize, usize)>,

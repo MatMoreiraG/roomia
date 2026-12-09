@@ -52,7 +52,7 @@ pub fn budget(d: Density) -> Budget {
             shadow_limit: 0,
             sim_ticks_per_second: 20,
             sim_node_cap: 3000,
-            map_dots_per_region: 20,
+            map_dots_per_region: 150,
         },
         Density::Medium => Budget {
             max_nodes: 1500,
@@ -64,7 +64,7 @@ pub fn budget(d: Density) -> Budget {
             shadow_limit: 200,
             sim_ticks_per_second: 30,
             sim_node_cap: 10000,
-            map_dots_per_region: 60,
+            map_dots_per_region: 600,
         },
         Density::High | Density::Auto => Budget {
             max_nodes: 4000,
@@ -76,7 +76,7 @@ pub fn budget(d: Density) -> Budget {
             shadow_limit: 800,
             sim_ticks_per_second: 60,
             sim_node_cap: 30000,
-            map_dots_per_region: 150,
+            map_dots_per_region: 2000,
         },
         Density::Max => Budget {
             max_nodes: 10000,
@@ -88,7 +88,7 @@ pub fn budget(d: Density) -> Budget {
             shadow_limit: 2000,
             sim_ticks_per_second: 60,
             sim_node_cap: 80000,
-            map_dots_per_region: 400,
+            map_dots_per_region: 4000,
         },
     }
 }

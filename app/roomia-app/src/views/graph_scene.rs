@@ -91,7 +91,8 @@ struct Halo {
     color: Color,
 }
 
-/// One region's land at the Map level: its coast rings on screen, filled, maybe outlined.
+/// One region's land at the Map level: its coast rings on screen, outlined (and softly tinted on
+/// hover; dots provide the interior colour).
 #[derive(Debug)]
 pub(super) struct LandDraw {
     /// The region id in the map (read by the tests; the region click of T51 will need it).
@@ -99,8 +100,9 @@ pub(super) struct LandDraw {
     region: u8,
     /// Closed rings in pixels; holes run the other way, so a non-zero fill leaves them open.
     contours: Vec<Vec<Vec2>>,
-    fill: Color,
-    /// Drawn `LAND_STROKE` pixels wide; only the hovered region has one.
+    /// Optional faint hover tint; `None` when calm so the dots colour the continent.
+    fill: Option<Color>,
+    /// Coastline outline drawn `LAND_STROKE` pixels wide.
     stroke: Option<Color>,
 }
 
@@ -118,13 +120,14 @@ pub(super) struct Scene {
     region_labels: Vec<LabelDraw>,
 }
 
-/// How much of the folder colour a land mixes over the base, and a hovered one.
-const LAND_MIX: f32 = 0.18;
-const LAND_HOVER_MIX: f32 = 0.3;
-/// The other lands' fill alpha while one is hovered.
+/// Coastline alpha when calm and when hovered, plus the faint hover tint.
+const LAND_COAST_ALPHA: f32 = 0.34;
+const LAND_HOVER_COAST_ALPHA: f32 = 0.9;
+const LAND_HOVER_TINT: f32 = 0.06;
+/// The other lands' coast and dot alpha while one is hovered.
 const LAND_DIM: f32 = 0.4;
-/// The hovered land's outline, pixels.
-const LAND_STROKE: f32 = 1.5;
+/// The continent coastline width, pixels.
+const LAND_STROKE: f32 = 1.4;
 /// Region name size per pixel of the square root of its area on screen, and its limits as
 /// multiples of the small text size.
 const REGION_LABEL_SCALE: f32 = 0.075;
@@ -182,6 +185,7 @@ pub(super) fn build_scene(
             } else {
                 &[]
             },
+            edges: &graph.edges,
         };
         return build_map_scene(level, &view, graph.hover_region, theme, budget);
     }
@@ -198,6 +202,7 @@ pub(super) fn build_scene(
             } else {
                 &[]
             },
+            edges: &graph.edges,
         };
         return build_map_scene(level, &view, graph.hover_region, theme, budget);
     }
@@ -662,6 +667,8 @@ pub(super) struct MapView<'a> {
     /// The nodes' positions; a dot is drawn on its node, so it does not jump when the zoom
     /// crosses into the Region level. Empty (or stale) falls back to the map's spawn point.
     pub(super) positions: &'a [Vec2],
+    /// Graph edges `(from, to)` by node index; drawn softly under the dots on the full map.
+    pub(super) edges: &'a [(usize, usize)],
 }
 
 /// The box a region name takes on screen: `[left, top, right, bottom]`, from the label's top
@@ -705,7 +712,6 @@ pub(super) fn build_map_scene(
         a[0] <= size[0] && a[1] <= size[1] && b[0] >= 0.0 && b[1] >= 0.0
     };
     let base = theme.backdrop(c.base);
-    let mix = |color: Color, amount: f32| Color::rgba(color.alpha(amount).over(c.base), base.a);
     let has_notes = |id: usize| level.regions.get(id).is_some_and(|r| r.notes > 0);
 
     let mut lands = Vec::new();
@@ -715,13 +721,14 @@ pub(super) fn build_map_scene(
         }
         let color = c.folder_color(&region.name);
         let hovered = hover == Some(id as u8);
-        let fill = if hovered {
-            mix(color, LAND_HOVER_MIX)
+        let fill = hovered.then(|| color.alpha(LAND_HOVER_TINT));
+        let stroke = Some(if hovered {
+            color.alpha(LAND_HOVER_COAST_ALPHA)
         } else if hover.is_some() {
-            mix(color, LAND_MIX).fade(LAND_DIM)
+            color.alpha(LAND_COAST_ALPHA * LAND_DIM)
         } else {
-            mix(color, LAND_MIX)
-        };
+            color.alpha(LAND_COAST_ALPHA)
+        });
         lands.push(LandDraw {
             region: id as u8,
             contours: region
@@ -730,7 +737,7 @@ pub(super) fn build_map_scene(
                 .map(|ring| ring.iter().map(|&p| screen(p)).collect())
                 .collect(),
             fill,
-            stroke: hovered.then(|| color.alpha(0.9)),
+            stroke,
         });
     }
 
@@ -738,6 +745,17 @@ pub(super) fn build_map_scene(
     let zoom = camera.zoom;
     let per_region = budget.map_dots_per_region;
     let mut dots: Vec<(u32, NodeDraw)> = Vec::new();
+    let max_node = if view.edges.is_empty() {
+        0
+    } else {
+        level
+            .regions
+            .iter()
+            .flat_map(|r| r.dots.iter().take(per_region).map(|d| d.node + 1))
+            .max()
+            .unwrap_or(0)
+    };
+    let mut dot_pos: Vec<Option<(Vec2, u8)>> = vec![None; max_node];
     for (id, notes) in level.regions.iter().enumerate() {
         let Some(region) = map.regions.get(id) else {
             continue;
@@ -756,6 +774,9 @@ pub(super) fn build_map_scene(
             );
             if !inside(at, r + 2.0) {
                 continue;
+            }
+            if let Some(slot) = dot_pos.get_mut(dot.node) {
+                *slot = Some((at, id as u8));
             }
             let mut fill = color;
             if dot.faded {
@@ -776,6 +797,54 @@ pub(super) fn build_map_scene(
                     shadow: None,
                 },
             ));
+        }
+    }
+    let mut edges: Vec<EdgeBatch> = Vec::new();
+    if !view.edges.is_empty() && budget.point_edges > 0 {
+        let mut drawn_edges = 0usize;
+        for &(from, to) in view.edges {
+            if drawn_edges >= budget.point_edges {
+                break;
+            }
+            let (Some(Some((a, ra))), Some(Some((b, rb)))) =
+                (dot_pos.get(from), dot_pos.get(to))
+            else {
+                continue;
+            };
+            let same = ra == rb;
+            let touches_hover = hover.is_some_and(|h| h == *ra || h == *rb);
+            let alpha = if same {
+                if touches_hover {
+                    0.42
+                } else if hover.is_some() {
+                    0.06
+                } else {
+                    0.22
+                }
+            } else if touches_hover {
+                0.28
+            } else if hover.is_some() {
+                0.03
+            } else {
+                0.11
+            };
+            let color = if same {
+                c.folder_color(&map.regions[*ra as usize].name).alpha(alpha)
+            } else {
+                c.muted.alpha(alpha)
+            };
+            push_edge(
+                &mut edges,
+                color,
+                EdgeShape {
+                    from: *a,
+                    to: *b,
+                    start_width: 0.75,
+                    end_width: 0.75,
+                    bow: 0.0,
+                },
+            );
+            drawn_edges += 1;
         }
     }
     dots.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
@@ -838,13 +907,13 @@ pub(super) fn build_map_scene(
             color: if hovered {
                 c.text
             } else if hover.is_some() {
-                c.muted.fade(0.6)
+                c.muted.fade(0.55)
             } else {
-                c.muted
+                c.text.fade(0.85)
             },
             size,
             bold: true,
-            backing: None,
+            backing: Some(base.alpha(0.75)),
         };
         let b = region_label_box(&label);
         let g = REGION_LABEL_GAP;
@@ -859,6 +928,7 @@ pub(super) fn build_map_scene(
 
     Scene {
         lands,
+        edges,
         nodes,
         region_labels,
         ..Scene::default()
@@ -983,8 +1053,10 @@ pub(super) fn paint_scene(
     let origin = bounds.origin;
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for land in &scene.lands {
-            if let Some(path) = land_path(land, origin) {
-                window.paint_path(path, hsla(land.fill));
+            if let Some(fill_color) = land.fill
+                && let Some(path) = land_path(land, origin)
+            {
+                window.paint_path(path, hsla(fill_color));
             }
         }
         for land in &scene.lands {
@@ -1508,6 +1580,7 @@ mod tests {
             camera,
             lens: Lens::OFF,
             positions: &[],
+            edges: &[],
         }
     }
 
@@ -1743,10 +1816,10 @@ mod tests {
         let scene = build_scene(&graph, Some(0), &theme, &budget(Density::High));
         assert_eq!(scene.lands.len(), regions);
         assert!(scene.labels.is_empty(), "note names at the Map level");
-        assert!(scene.edges.is_empty() && scene.halos.is_empty() && scene.folders.is_empty());
+        assert!(scene.halos.is_empty() && scene.folders.is_empty());
         assert!(!scene.region_labels.is_empty());
         assert!(!scene.nodes.is_empty());
-        assert!(scene.lands.iter().all(|land| land.stroke.is_none()));
+        assert!(scene.lands.iter().all(|land| land.fill.is_none() && land.stroke.is_some()));
         graph.hover = None;
 
         // The pointer over a region's core hovers that region, not a note.
@@ -1758,12 +1831,11 @@ mod tests {
         assert_eq!((graph.hover, graph.hover_region), (None, Some(id)));
         let scene = build_scene(&graph, None, &theme, &budget(Density::High));
         let hovered = scene.lands.iter().find(|land| land.region == id).unwrap();
-        assert!(hovered.stroke.is_some());
+        assert!(hovered.fill.is_some());
+        assert!(hovered.stroke.is_some_and(|s| s.a > LAND_COAST_ALPHA));
 
-        // Zoomed in: the Region level, note by note, as before.
-        graph
-            .camera
-            .zoom_at([600.0, 400.0], 2.0 / graph.camera.zoom);
+        // Zoomed in on a continent: the Region level, note by note, as before.
+        graph.camera.zoom_at(at, 2.0 / graph.camera.zoom);
         settle_camera(&mut graph);
         assert_eq!(graph.level(), Level::Region);
         graph.hover_region = None;
@@ -1789,13 +1861,12 @@ mod tests {
         assert!(scene.labels.is_empty());
         for land in &scene.lands {
             assert!(!land.contours.is_empty());
-            assert!(land.stroke.is_none());
-            // 18% of the folder colour over the base: not the base, not the folder colour.
+            assert!(land.fill.is_none());
+            let stroke = land.stroke.expect("coastline stroke");
             let folder = theme
                 .colors
                 .folder_color(&level.map.regions[land.region as usize].name);
-            assert_ne!(land.fill.rgb_u32(), folder.rgb_u32());
-            assert_ne!(land.fill.rgb_u32(), theme.colors.base.rgb_u32());
+            assert_eq!(stroke.rgb_u32(), folder.rgb_u32());
         }
     }
 
@@ -1841,13 +1912,12 @@ mod tests {
         for (before, after) in calm.lands.iter().zip(&lit.lands) {
             assert_eq!(before.region, after.region);
             if after.region == k {
-                assert!(after.stroke.is_some());
-                assert!(after.fill.a >= before.fill.a);
-                assert_ne!(after.fill.rgb_u32(), before.fill.rgb_u32(), "raised fill");
+                assert!(after.fill.is_some());
+                assert!(after.stroke.unwrap().a > before.stroke.unwrap().a);
             } else {
-                assert!(after.stroke.is_none());
+                assert!(after.fill.is_none());
                 assert!(
-                    after.fill.a < before.fill.a,
+                    after.stroke.unwrap().a < before.stroke.unwrap().a,
                     "region {} not dimmed",
                     after.region
                 );
@@ -1865,9 +1935,11 @@ mod tests {
                 .nodes
                 .len()
         };
+        // A 1k-note vault shows all its dots; huge vaults stay bounded by the screen-cell budget.
         let small = count(1_000);
-        assert_eq!(small, MAP_FOLDERS.len() * high.map_dots_per_region);
-        assert_eq!(count(100_000), small);
+        assert_eq!(small, 1_000);
+        let huge = count(100_000);
+        assert!(huge > 0 && huge <= high.point_cells as usize);
     }
 
     #[test]
@@ -2204,7 +2276,6 @@ mod tests {
         assert_eq!(scene.lands.len(), sub_map.regions.len());
         assert!(!scene.region_labels.is_empty());
         assert!(scene.labels.is_empty());
-        assert!(scene.edges.is_empty());
 
         // Hovering a sub-region highlights it with a stroke and dims other sub-regions.
         let target_sub = 0u8;
@@ -2218,11 +2289,12 @@ mod tests {
             .iter()
             .find(|l| l.region == target_sub)
             .expect("hovered sub-region land drawn");
-        assert!(hovered_land.stroke.is_some());
+        assert!(hovered_land.fill.is_some());
+        assert!(hovered_land.stroke.unwrap().a > LAND_COAST_ALPHA);
         for other in hovered_scene.lands.iter().filter(|l| l.region != target_sub) {
-            assert!(other.stroke.is_none());
+            assert!(other.fill.is_none());
             let calm_other = scene.lands.iter().find(|l| l.region == other.region).unwrap();
-            assert!(other.fill.a < calm_other.fill.a);
+            assert!(other.stroke.unwrap().a < calm_other.stroke.unwrap().a);
         }
 
         // Clicking the sub-region drills into `sub: Some(target_sub)` and switches to note view.

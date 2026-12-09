@@ -133,12 +133,15 @@ pub struct GraphInput {
 /// Alpha after new data arrives in a running layout: warm enough to place new nodes, cool
 /// enough to keep the rest where the eye left it.
 const REHEAT: f32 = 0.4;
-/// Share of a region's equal-area radius its notes fill when they settle: the rest is a margin
-/// to the coast, so the wall holds back only the notes links pull outward.
-const REGION_FILL: f32 = 0.8;
-/// Bounds on a region's repulsion scale. Below 1 a crowded region packs tighter; above, a sparse
-/// one spreads out (links up to √1.5 ≈ 1.22 times longer).
+/// Share of a region's equal-area radius its notes fill when they settle: snug interior fill
+/// with almost no empty margin inside the coastline.
+const REGION_FILL: f32 = 0.90;
+/// Bounds on a region's repulsion scale on the whole map and when opened as a section.
 const REGION_CHARGE: (f32, f32) = (1e-3, 1.5);
+const OPEN_REGION_CHARGE_MAX: f32 = 6.0;
+/// Desired centre-to-centre node separation (world units) before allowing overlap when full.
+const MAP_MIN_SEP: f32 = 14.0;
+const OPEN_MIN_SEP: f32 = 28.0;
 /// The most a link across regions is stretched for its pull, in units of its rest length:
 /// enough to lean the two notes toward the facing coasts, not to drag them onto the coast.
 const CROSS_STRETCH: f32 = 1.0;
@@ -504,20 +507,25 @@ impl GraphSim {
                 // A region's notes settle into a disc of radius √(N·|charge|·scale / pull)
                 // around the core (2D repulsion against a linear pull fills a disc evenly), so
                 // the scale that fills `REGION_FILL` of the region's equal-area radius is:
+                let (fill, pull, charge_max) = if self.part {
+                    (0.92_f32, self.params.core_strength * 0.55, OPEN_REGION_CHARGE_MAX)
+                } else {
+                    (REGION_FILL, self.params.core_strength, REGION_CHARGE.1)
+                };
                 self.zones = map
                     .regions
                     .iter()
                     .enumerate()
                     .map(|(id, region)| {
                         let area = region.cells as f32 * map.cell * map.cell;
-                        let radius2 = area / std::f32::consts::PI * REGION_FILL * REGION_FILL;
+                        let radius2 = area / std::f32::consts::PI * fill * fill;
                         let notes = self.members[id].len().max(1) as f32;
                         Zone {
                             region: Some(id as u8),
                             core: region.core,
-                            pull: self.params.core_strength,
-                            charge: (radius2 * self.params.core_strength / (notes * charge))
-                                .clamp(REGION_CHARGE.0, REGION_CHARGE.1),
+                            pull,
+                            charge: (radius2 * pull / (notes * charge))
+                                .clamp(REGION_CHARGE.0, charge_max),
                         }
                     })
                     .collect();
@@ -528,15 +536,24 @@ impl GraphSim {
                 .get(zone as usize)
                 .map_or(1.0, |zone| zone.charge.sqrt())
         };
+        let link_mult = if self.part { 1.4 } else { 1.0 };
         let (rest, reach): (Vec<f32>, Vec<f32>) = self
             .edges
             .iter()
-            .map(|&(from, to)| {
+            .enumerate()
+            .map(|(link, &(from, to))| {
                 let (a, b) = (self.zone_of[from as usize], self.zone_of[to as usize]);
                 if a == b {
-                    (self.params.link_distance * scale(a), f32::INFINITY)
+                    (self.params.link_distance * link_mult * scale(a), f32::INFINITY)
                 } else {
-                    let rest = self.params.link_distance * scale(if a == NONE { b } else { a });
+                    // On the whole biome map, cross-continent links must not drag notes onto the
+                    // facing coast (continent shape already carries a subtle link tendency). In an
+                    // open region (`self.part`), fixed ghosts off the coast still pull gently.
+                    if self.map.is_some() && !self.part {
+                        self.link_strength[link] = 0.0;
+                    }
+                    let rest =
+                        self.params.link_distance * link_mult * scale(if a == NONE { b } else { a });
                     (rest, rest * CROSS_STRETCH)
                 }
             })
@@ -656,6 +673,60 @@ impl GraphSim {
             self.vel[to][1] -= y * bias;
             self.vel[from][0] += x * (1.0 - bias);
             self.vel[from][1] += y * (1.0 - bias);
+        }
+        // Soft node-separation pass: keeps nodes from overlapping when there is room inside the
+        // continent; when a region is genuinely packed, the continent wall wins and allows overlap.
+        let min_sep = if self.part { OPEN_MIN_SEP } else { MAP_MIN_SEP };
+        let min_sep2 = min_sep * min_sep;
+        let sep_push = 0.25 * alpha;
+        if sep_push > 0.0 {
+            let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+            for members in &self.members {
+                if members.len() < 2 || members.len() > 2_500 {
+                    continue;
+                }
+                grid.clear();
+                for &node in members {
+                    let i = node as usize;
+                    let cx = (self.pos[i][0] / min_sep).floor() as i32;
+                    let cy = (self.pos[i][1] / min_sep).floor() as i32;
+                    grid.entry((cx, cy)).or_default().push(i);
+                }
+                for &node in members {
+                    let a = node as usize;
+                    let ax = self.pos[a][0];
+                    let ay = self.pos[a][1];
+                    let cx = (ax / min_sep).floor() as i32;
+                    let cy = (ay / min_sep).floor() as i32;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let Some(bucket) = grid.get(&(cx + dx, cy + dy)) else {
+                                continue;
+                            };
+                            for &b in bucket {
+                                if b <= a {
+                                    continue;
+                                }
+                                let mut rx = self.pos[b][0] - ax;
+                                let mut ry = self.pos[b][1] - ay;
+                                let d2 = rx * rx + ry * ry;
+                                if d2 >= min_sep2 {
+                                    continue;
+                                }
+                                if d2 < 1e-6 {
+                                    (rx, ry) = jiggle((a as u64) << 32 | b as u64);
+                                }
+                                let d = (rx * rx + ry * ry).sqrt().max(1e-3);
+                                let f = (min_sep - d) / d * sep_push;
+                                self.vel[a][0] -= rx * f;
+                                self.vel[a][1] -= ry * f;
+                                self.vel[b][0] += rx * f;
+                                self.vel[b][1] += ry * f;
+                            }
+                        }
+                    }
+                }
+            }
         }
         // The pull toward the core (or the origin). A node outside its region is pulled home
         // whether the layout has cooled or not.
@@ -1507,7 +1578,11 @@ mod tests {
                 }
             })
             .collect();
-        let map = Arc::new(build(&MapInput { seed, cats }));
+        let map = Arc::new(build(&MapInput {
+            seed,
+            cats,
+            links: Vec::new(),
+        }));
         let ranks: Vec<u32> = (0..n as u32).collect();
         let (regions, spawn_rank) = region_slots(&map, &folders, &ranks);
         input.map = Some(map);

@@ -6,6 +6,7 @@ mod close_jobs;
 mod existing;
 mod fps_overlay;
 mod jobs;
+mod globe;
 mod graph_scene;
 mod marquee;
 mod memory;

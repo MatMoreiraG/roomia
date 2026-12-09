@@ -10,7 +10,7 @@ use std::{
 use gpui::{
     AnyElement, ContentMask, Context, ElementId, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    ScrollEvent, Styled, canvas, div, fill, prelude::*, px,
+    ScrollEvent, Styled, canvas, div, fill, point, prelude::*, px,
 };
 
 use super::{
@@ -19,6 +19,7 @@ use super::{
         EdgeBatch, EdgeShape, POINT_EDGES, POINT_LIMIT, build_scene, disc, edge_path, frame_timing,
         paint_scene, push_edge,
     },
+    globe,
     widgets::{button, hsla, note as note_message},
 };
 use crate::state::frame_stats::Drawn;
@@ -35,6 +36,8 @@ use crate::theme::Color;
 
 /// Space kept free around the card's map, in pixels.
 const CARD_MARGIN: f32 = 5.0;
+/// Radius of the globe turning in the sidebar card's corner.
+const CARD_GLOBE: f32 = 13.0;
 
 thread_local! {
     /// The card's biome map; the UI thread is the only one that paints.
@@ -460,6 +463,13 @@ impl RoomiaApp {
                     .when(hovering && !dragging, |el| el.cursor_pointer())
                     .when(dragging, |el| el.cursor_grabbing())
                     .child(graph)
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(s.pad_small))
+                            .bottom(px(s.pad_small))
+                            .child(globe::globe(c.accent)),
+                    )
                     .child(status)
                     .child(tools)
                     // A press gives the graph the keys, so Escape leaves an open region.
@@ -533,10 +543,12 @@ impl RoomiaApp {
                 .into_any_element();
         };
         let notes = card_notes(snapshot, graph);
-        let map = CARD_MAPS.with(|cache| {
-            cache
-                .borrow_mut()
-                .get(&card_map_input(snapshot.map_seed, &notes))
+        let map = graph.map().cloned().unwrap_or_else(|| {
+            CARD_MAPS.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .get(&card_map_input(snapshot.map_seed, &notes))
+            })
         });
         let layout = card_layout(&map, &notes);
         let coasts: Vec<(Color, Vec<Vec<Vec2>>)> = layout
@@ -557,6 +569,7 @@ impl RoomiaApp {
             })
             .collect();
         let extent = layout.bounds;
+        let globe_color = c.accent;
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -593,6 +606,12 @@ impl RoomiaApp {
                                 .corner_radii(px(*radius)),
                         );
                     }
+                    let r = CARD_GLOBE;
+                    let at = point(
+                        bounds.origin.x + bounds.size.width - px(r + 6.0),
+                        bounds.origin.y + px(r + 6.0),
+                    );
+                    globe::paint(window, at, r, globe_color);
                 });
             },
         )

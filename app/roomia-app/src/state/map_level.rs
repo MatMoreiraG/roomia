@@ -20,7 +20,7 @@ use super::{
 pub const MAP_ZOOM: f32 = 0.85;
 
 /// The most dots a region keeps: the largest `Budget::map_dots_per_region` (density Max).
-pub const MAX_DOTS_PER_REGION: usize = 400;
+pub const MAX_DOTS_PER_REGION: usize = 4_000;
 
 /// How far past its coast an open region's ghosts sit, in map cells.
 pub const GHOST_OFFSET: f32 = 1.5;
@@ -85,14 +85,15 @@ pub fn ghost_spot(map: &BiomeMap, open: u8, toward: Vec2) -> Vec2 {
     let reach = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2)).sqrt() + map.cell;
     let along = |t: f32| [core[0] + dir[0] * t, core[1] + dir[1] * t];
     let step = map.cell * 0.5;
-    let mut t = 0.0;
+    let mut last_inside = 0.0_f32;
+    let mut t = 0.0_f32;
     while t < reach {
-        if !map.inside(open, along(t)) {
-            return along(t + GHOST_OFFSET * map.cell);
+        if map.inside(open, along(t)) {
+            last_inside = t;
         }
         t += step;
     }
-    along(reach)
+    along(last_inside + GHOST_OFFSET * map.cell)
 }
 
 /// What the Map level needs to know about one note.
@@ -156,6 +157,12 @@ impl std::fmt::Debug for MapLevel {
 /// The map's input for these notes: one category per folder, weighted by importance. The
 /// sidebar card groups notes the same way, so both get the same map (and share its cache).
 pub fn map_input(seed: u64, notes: &[MapNote]) -> MapInput {
+    map_input_with_links(seed, notes, &[])
+}
+
+/// Like [`map_input`], also summarizing inter-folder link counts so each continent gets a subtle
+/// growth tendency toward the continents it references most.
+pub fn map_input_with_links(seed: u64, notes: &[MapNote], edges: &[(usize, usize)]) -> MapInput {
     let mut cats: BTreeMap<&str, CatInput> = BTreeMap::new();
     for note in notes {
         let cat = cats.entry(note.folder).or_insert_with(|| CatInput {
@@ -166,9 +173,23 @@ pub fn map_input(seed: u64, notes: &[MapNote]) -> MapInput {
         cat.weight += note.score.max(0.0);
         cat.notes += 1;
     }
+    let mut pair_counts: BTreeMap<(&str, &str), u32> = BTreeMap::new();
+    for &(from, to) in edges {
+        let (Some(a), Some(b)) = (notes.get(from), notes.get(to)) else {
+            continue;
+        };
+        if a.folder != b.folder {
+            *pair_counts.entry((a.folder, b.folder)).or_insert(0) += 1;
+        }
+    }
+    let links = pair_counts
+        .into_iter()
+        .map(|((a, b), count)| (a.to_owned(), b.to_owned(), count))
+        .collect();
     MapInput {
         seed,
         cats: cats.into_values().collect(),
+        links,
     }
 }
 
@@ -414,11 +435,12 @@ pub(crate) mod tests {
 
     #[test]
     fn every_region_with_notes_keeps_its_best_dots_inside_its_land() {
-        let notes = notes(3_000, &FOLDERS);
+        let per_folder = MAX_DOTS_PER_REGION + 100;
+        let notes = notes(FOLDERS.len() * per_folder, &FOLDERS);
         let level = level(&notes);
         assert_eq!(level.map.regions.len(), FOLDERS.len());
         for (id, region) in level.regions.iter().enumerate() {
-            assert_eq!(region.notes, 500);
+            assert_eq!(region.notes, per_folder as u32);
             assert_eq!(region.dots.len(), MAX_DOTS_PER_REGION);
             assert!(region.dots.windows(2).all(|w| w[0].rank < w[1].rank));
             // The best of the region, not any 400.
