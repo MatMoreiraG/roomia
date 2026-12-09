@@ -181,12 +181,6 @@ pub const APPEARANCE: &[Row] = &[
         RowKind::Decimal,
         "0 to 1, used when see-through is on.",
     ),
-    row(
-        "colors.writers",
-        "Memory writer colours",
-        RowKind::List,
-        "Colours separated by commas; each agent writer gets one by its name.",
-    ),
     icon_row("icons.claude", "Icon for claude"),
     icon_row("icons.claude2", "Icon for claude2"),
     icon_row("icons.claude3", "Icon for claude3"),

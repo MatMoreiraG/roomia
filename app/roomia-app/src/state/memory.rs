@@ -13,7 +13,6 @@ use roomia_core::vault::{Listed, note::Note, schema::Ownership, stale::Staleness
 use gpui::SharedString;
 
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
-use crate::theme::Color;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
 pub const FOLDERS: [&str; 16] = [
@@ -132,8 +131,8 @@ pub struct GraphState {
     pub click: u64,
     /// What each node draws, worked out once per note list instead of every frame.
     pub info: Vec<NodeInfo>,
-    /// Every writer in the graph, for the legend.
-    pub writers: BTreeSet<String>,
+    /// Every folder in the graph (first path segment), in vault order, for the legend.
+    pub folders: Vec<String>,
     /// Indices into `edges` touching each node.
     pub incident: Vec<Vec<u32>>,
     by_path: HashMap<String, usize>,
@@ -149,7 +148,8 @@ pub struct NodeInfo {
     pub stem: SharedString,
     /// The summary or first line: the hovered label.
     pub title: SharedString,
-    pub writer: Option<SharedString>,
+    /// The note's folder (first path segment), which picks its colour.
+    pub folder: SharedString,
     pub faded: bool,
     pub thick: bool,
 }
@@ -503,14 +503,18 @@ impl GraphState {
                     .to_owned()
                     .into(),
                 title: note_title(note).into(),
-                writer: note.note.writer().map(|writer| writer.to_owned().into()),
+                folder: note_folder(&note.path).to_owned().into(),
                 faded: is_faded(note),
                 thick: is_thick_border(note),
             })
             .collect();
-        self.writers = notes
+        let present: BTreeSet<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();
+        self.folders = FOLDERS
             .iter()
-            .map(|note| note.note.writer().unwrap_or("user").to_owned())
+            .copied()
+            .filter(|folder| present.contains(folder))
+            .chain(present.iter().copied().filter(|f| !FOLDERS.contains(f)))
+            .map(str::to_owned)
             .collect();
         self.by_path = notes
             .iter()
@@ -1628,20 +1632,11 @@ pub fn backlinks(notes: &[MemoryNote], path: &str) -> Vec<usize> {
         .collect()
 }
 
-/// `palette` is the theme's `colors.writers`, never empty.
-pub fn writer_color(writer: Option<&str>, palette: &[Color]) -> Color {
-    match writer {
-        None | Some("user") => Color::rgb(0xb7bac2),
-        Some("roomia") => Color::rgb(0x777d88),
-        Some(writer) => {
-            let hash = writer.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-            });
-            palette
-                .get(hash as usize % palette.len().max(1))
-                .copied()
-                .unwrap_or(Color::rgb(0xb7bac2))
-        }
+/// The folder a note lives in: the first segment of its path, or `other` at the root.
+pub fn note_folder(path: &str) -> &str {
+    match path.split_once('/') {
+        Some((folder, _)) if !folder.is_empty() => folder,
+        _ => "other",
     }
 }
 
@@ -1792,21 +1787,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn graph_positions_and_writer_colours_are_stable() {
+    fn graph_positions_and_folder_colours_are_stable() {
         let notes = vec![
             note("knowledge/a.md", "[[decisions/b]]", "writer: one"),
             note("decisions/b.md", "", "writer: two"),
             note("log/today.md", "", ""),
         ];
         assert_eq!(graph_edges(&notes), [(0, 1)]);
-        let palette = crate::theme::Theme::default().colors.writers;
-        let color = |writer| writer_color(Some(writer), &palette);
-        assert_eq!(color("roomia"), color("roomia"));
-        assert_ne!(color("user"), color("roomia"));
-        assert_ne!(color("one"), color("two"));
-        // A theme's own colours are used.
-        let mine = [crate::theme::Color::rgb(0x010203)];
-        assert_eq!(writer_color(Some("one"), &mine), mine[0]);
+        let colors = crate::theme::Theme::default().colors;
+        // The colour follows the folder, whoever wrote the note.
+        assert_eq!(note_folder("knowledge/a.md"), "knowledge");
+        assert_eq!(note_folder("Start.md"), "other");
+        assert_ne!(
+            colors.folder_color(note_folder(&notes[0].path)),
+            colors.folder_color(note_folder(&notes[1].path))
+        );
+        let mut graph = GraphState::default();
+        graph.set_notes(&notes);
+        assert_eq!(graph.folders, ["decisions", "knowledge", "log"]);
+        assert_eq!(&*graph.info[0].folder, "knowledge");
     }
 
     #[test]

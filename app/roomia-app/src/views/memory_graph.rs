@@ -18,7 +18,7 @@ use super::{
 };
 use crate::state::{
     graph_sim::Vec2,
-    memory::{Drag, MemoryView, Viewport, writer_color},
+    memory::{Drag, MemoryView, Viewport},
 };
 use crate::theme::Color;
 
@@ -107,7 +107,7 @@ impl RoomiaApp {
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
             .child(status);
-        let writers = graph_state.writers.clone();
+        let folders = graph_state.folders.clone();
         let legend = div()
             .flex_none()
             .flex()
@@ -117,14 +117,14 @@ impl RoomiaApp {
             .pb(px(s.pad_small))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
-            .children(writers.into_iter().map(|writer| {
-                let color = writer_color(Some(&writer), &c.writers);
+            .children(folders.into_iter().map(|folder| {
+                let color = c.folder_color(&folder);
                 div()
                     .flex()
                     .items_center()
                     .gap(px(s.tiny))
                     .child(div().size(px(s.status_dot)).rounded_full().bg(hsla(color)))
-                    .child(writer)
+                    .child(folder)
             }));
         div()
             .flex_1()
@@ -173,7 +173,7 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    /// The sidebar card's small graph: the same notes, links and writer colours as the Memory
+    /// The sidebar card's small graph: the same notes, links and folder colours as the Memory
     /// tab's graph, fitted to its box and not interactive.
     pub(super) fn vault_preview_graph(&self, moving: bool) -> AnyElement {
         let theme = self.theme.clone();
@@ -199,7 +199,7 @@ impl RoomiaApp {
         let (lo, hi) = graph.space.bounds;
         let node = |index: usize, at: Vec2| {
             let info = &graph.info[index];
-            let mut color = writer_color(info.writer.as_deref(), &c.writers);
+            let mut color = c.folder_color(&info.folder);
             if info.faded {
                 color = color.fade(theme.opacity.missing);
             }

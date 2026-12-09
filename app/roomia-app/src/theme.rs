@@ -257,8 +257,66 @@ pub struct Colors {
     /// Drop shadow under cards.
     pub shadow: Color,
     pub neutral: Color,
-    /// The Memory tab's writer colours; each agent writer gets one by a hash of its name.
-    pub writers: Vec<Color>,
+    /// The Memory graph's colour per vault folder; a folder not listed gets one by a hash of
+    /// its name (see [`Colors::folder_color`]).
+    pub folders: std::collections::BTreeMap<String, Color>,
+}
+
+/// The default colour of each known vault folder: fixed, distinct, readable on the dark graph.
+pub const FOLDER_COLORS: [(&str, u32); 16] = [
+    ("modules", 0x4e9af1),
+    ("files", 0x8aa4c8),
+    ("commands", 0x2ec4b6),
+    ("settings", 0xb0b84a),
+    ("screens", 0xe76f9a),
+    ("programs", 0xa78bfa),
+    ("agents", 0xf4a259),
+    ("concepts", 0x5bd18b),
+    ("decisions", 0xf2cc4d),
+    ("problems", 0xef5b5b),
+    ("sessions", 0x56d4f0),
+    ("bulletin", 0xd98cf0),
+    ("knowledge", 0x9ccc65),
+    ("open", 0xc58a5a),
+    ("log", 0x7d8590),
+    ("user", 0xe8e8ee),
+];
+
+impl Colors {
+    /// The colour of a vault folder: the theme's own, else one derived from a stable hash of the
+    /// name (the same name always gives the same colour).
+    pub fn folder_color(&self, folder: &str) -> Color {
+        if let Some(&color) = self.folders.get(folder) {
+            return color;
+        }
+        let hash = folder.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        // Mix the bits so near names (`a1`, `a2`) land far apart on the hue wheel.
+        let hash = (hash ^ (hash >> 29)).wrapping_mul(0xbf58476d1ce4e5b9);
+        hsl_color(((hash >> 20) % 360) as f32, 0.6, 0.62)
+    }
+}
+
+fn hsl_color(hue: f32, s: f32, l: f32) -> Color {
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
+    let m = l - c / 2.0;
+    let (r, g, b) = match (hue / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let byte = |v: f32| ((v + m) * 255.0).round() as u8;
+    Color {
+        r: byte(r),
+        g: byte(g),
+        b: byte(b),
+        a: 1.0,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -582,16 +640,10 @@ impl Default for Colors {
             region: Color::rgba(0x121315, 0.35),
             shadow: Color::rgba(0x000000, 0.30),
             neutral: Color::rgb(0x9698a0),
-            writers: vec![
-                Color::rgb(0x0072b2),
-                Color::rgb(0xe69f00),
-                Color::rgb(0x009e73),
-                Color::rgb(0xd55e00),
-                Color::rgb(0xcc79a7),
-                Color::rgb(0x56b4e9),
-                Color::rgb(0x882255),
-                Color::rgb(0x44aa99),
-            ],
+            folders: FOLDER_COLORS
+                .iter()
+                .map(|&(name, hex)| (name.to_owned(), Color::rgb(hex)))
+                .collect(),
         }
     }
 }
@@ -886,9 +938,6 @@ impl Theme {
         if self.fonts.ui.is_empty() || self.fonts.mono.is_empty() {
             return Err("fonts.ui and fonts.mono need at least one family".into());
         }
-        if self.colors.writers.is_empty() {
-            return Err("colors.writers needs at least one colour".into());
-        }
         let layout = &self.layout;
         names_from(&layout.tabs, &TAB_NAMES, "layout.tabs")?;
         if layout.tabs.is_empty() {
@@ -1059,7 +1108,7 @@ mod tests {
         assert_eq!(back.terminal, theme.terminal);
         assert_eq!(back.layout, theme.layout);
         assert_eq!(back.icons, theme.icons);
-        assert_eq!(back.colors.writers, theme.colors.writers);
+        assert_eq!(back.colors.folders, theme.colors.folders);
         assert!(!back.transparency.enabled);
     }
 
@@ -1110,7 +1159,7 @@ mod tests {
     fn layout_writers_and_icons_round_trip_and_are_checked() {
         let text = "[layout]\nsidebar_side = \"right\"\ntabs = [\"jobs\", \"leader\"]\n\
                     top_cards = []\nquota_card = false\n[motion]\nchair_marquee = false\n\
-                    [colors]\nwriters = [\"#010203\"]\n[icons]\nClaude2 = \"ai\"\nclaude = \"cli\"\n";
+                    [colors.folders]\nlog = \"#010203\"\n[icons]\nClaude2 = \"ai\"\nclaude = \"cli\"\n";
         let theme = Theme::parse(text).unwrap();
         assert_eq!(theme.layout.sidebar_side, Side::Right);
         assert_eq!(theme.tabs().collect::<Vec<_>>(), ["jobs", "leader"]);
@@ -1124,7 +1173,7 @@ mod tests {
         assert!(theme.layout.sidebar_open);
         assert_eq!(theme.layout.jobs_panel, Side::Right);
         assert!(!theme.motion.chair_marquee);
-        assert_eq!(theme.colors.writers, [Color::rgb(0x010203)]);
+        assert_eq!(theme.colors.folder_color("log"), Color::rgb(0x010203));
         // The account name wins over the program; names match without case.
         assert_eq!(theme.icon_style("claude2", "claude"), Some(IconStyle::Ai));
         assert_eq!(theme.icon_style("claude3", "Claude"), Some(IconStyle::Cli));
@@ -1133,7 +1182,7 @@ mod tests {
         let back = Theme::parse(&theme.to_toml()).unwrap();
         assert_eq!(back.layout, theme.layout);
         assert_eq!(back.icons, theme.icons);
-        assert_eq!(back.colors.writers, theme.colors.writers);
+        assert_eq!(back.colors.folders, theme.colors.folders);
         assert_eq!(back.motion, theme.motion);
         for bad in [
             "[layout]\nsidebar_side = \"top\"\n",
@@ -1142,10 +1191,59 @@ mod tests {
             "[layout]\ntabs = [\"plans\"]\n",
             "[layout]\ntop_cards = [\"quota\"]\n",
             "[layout]\nsidebar = true\n",
-            "[colors]\nwriters = []\n",
+            "[colors.folders]\nlog = \"nothex\"\n",
             "[icons]\nclaude = \"robot\"\n",
         ] {
             assert!(Theme::parse(bad).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn known_folders_have_fixed_distinct_colours() {
+        use crate::state::memory::FOLDERS;
+        let table = [
+            ("modules", 0x4e9af1),
+            ("files", 0x8aa4c8),
+            ("commands", 0x2ec4b6),
+            ("settings", 0xb0b84a),
+            ("screens", 0xe76f9a),
+            ("programs", 0xa78bfa),
+            ("agents", 0xf4a259),
+            ("concepts", 0x5bd18b),
+            ("decisions", 0xf2cc4d),
+            ("problems", 0xef5b5b),
+            ("sessions", 0x56d4f0),
+            ("bulletin", 0xd98cf0),
+            ("knowledge", 0x9ccc65),
+            ("open", 0xc58a5a),
+            ("log", 0x7d8590),
+            ("user", 0xe8e8ee),
+        ];
+        let colors = Colors::default();
+        assert_eq!(table.len(), FOLDERS.len());
+        for folder in FOLDERS {
+            let (_, hex) = table.iter().find(|(name, _)| *name == folder).unwrap();
+            assert_eq!(colors.folder_color(folder), Color::rgb(*hex), "{folder}");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (_, hex) in table {
+            assert!(seen.insert(hex), "{hex:06x} is used twice");
+        }
+    }
+
+    #[test]
+    fn unknown_folders_get_a_stable_hashed_colour() {
+        let colors = Colors::default();
+        assert_eq!(colors.folder_color("other"), colors.folder_color("other"));
+        let names = ["other", "inbox", "drafts", "archive", "x1", "x2"];
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            let color = colors.folder_color(name);
+            assert!(seen.insert(color.rgb_u32()), "{name} repeats a colour");
+            assert!(
+                !colors.folders.values().any(|known| *known == color),
+                "{name} equals a known folder colour"
+            );
         }
     }
 

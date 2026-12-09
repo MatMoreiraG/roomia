@@ -11,7 +11,7 @@ use super::widgets::hsla;
 use crate::{
     state::{
         graph_sim::Vec2,
-        memory::{self, Drag, GraphState, MemoryNote, writer_color},
+        memory::{self, Drag, GraphState, MemoryNote},
     },
     theme::Color,
 };
@@ -208,7 +208,7 @@ pub(super) fn build_scene(
     let shown = |index: usize| mask.get(index).copied().unwrap_or(false);
     let visible_count = visible.len();
     let curved = !points && visible_count <= CURVED_EDGE_LIMIT && zoom >= 0.2;
-    let color = |index: usize| writer_color(graph.info[index].writer.as_deref(), &c.writers);
+    let color = |index: usize| c.folder_color(&graph.info[index].folder);
     let base = theme.backdrop(c.base);
 
     // Folder halos and names, from where each folder's notes are (kept per physics frame).
@@ -1078,8 +1078,8 @@ mod tests {
             }
             let started = Instant::now();
             // What `memory_graph_view` does every frame before the scene.
-            let writers = graph.writers.clone();
-            assert!(!writers.is_empty());
+            let folders = graph.folders.clone();
+            assert!(!folders.is_empty());
             let selected = graph.index_of(&notes[0].path);
             cost.prep += ms(started);
             let started = Instant::now();
