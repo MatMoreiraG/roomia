@@ -210,6 +210,20 @@ pub fn record(path: &Path, found: &[Unexplained]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The kept entries of `accounts` whose rise ended in the last [`SHOW_HOURS`]: the ones the
+/// briefing warns about and the room's event log records.
+pub fn recent<'a>(
+    entries: &'a [Unexplained],
+    accounts: &[String],
+    now: DateTime<Utc>,
+) -> Vec<&'a Unexplained> {
+    entries
+        .iter()
+        .filter(|entry| accounts.contains(&entry.account))
+        .filter(|entry| entry.to <= now && now - entry.to <= TimeDelta::hours(SHOW_HOURS))
+        .collect()
+}
+
 /// One briefing line for the kept entries of `accounts` whose rise ended in the last
 /// [`SHOW_HOURS`], newest first; `None` when there are none. `show` turns an id into its name.
 pub fn briefing_line(
@@ -218,11 +232,7 @@ pub fn briefing_line(
     show: impl Fn(&str) -> String,
     now: DateTime<Utc>,
 ) -> Option<String> {
-    let mut recent: Vec<_> = entries
-        .iter()
-        .filter(|entry| accounts.contains(&entry.account))
-        .filter(|entry| entry.to <= now && now - entry.to <= TimeDelta::hours(SHOW_HOURS))
-        .collect();
+    let mut recent = recent(entries, accounts, now);
     if recent.is_empty() {
         return None;
     }

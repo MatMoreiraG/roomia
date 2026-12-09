@@ -5,7 +5,7 @@ use std::{env, path::PathBuf};
 use anyhow::Result;
 use chrono::Utc;
 use roomia_core::{
-    action_cost, burn, instances,
+    action_cost, burn, events, instances,
     posture::{self, Account, Posture, Rules, Setup},
     quota::{self, Budgets},
     room::{CostEntry, Room},
@@ -174,12 +174,15 @@ fn spend_line(room: &Room, watched: &[Watched], now: chrono::DateTime<Utc>) -> O
         .map(|account| account.account.clone())
         .collect();
     let names = Names::load();
-    spend::briefing_line(
-        &spend::load(&spend::path(&home)),
-        &ids,
-        |id| names.show(id).to_owned(),
-        now,
-    )
+    let kept = spend::load(&spend::path(&home));
+    // Each warning also reaches the leader's inbox once, through the room's event log.
+    let _ = events::append(
+        room.path(),
+        events::spend(&spend::recent(&kept, &ids, now), |id| {
+            names.show(id).to_owned()
+        }),
+    );
+    spend::briefing_line(&kept, &ids, |id| names.show(id).to_owned(), now)
 }
 
 fn is_free_plan(quota: &quota::Quota, adapter: &str) -> bool {

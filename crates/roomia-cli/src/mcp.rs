@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     env,
     io::{BufRead, Write},
     sync::{
@@ -20,7 +20,7 @@ use roomia_core::{
     action_cost,
     adapter::Effort,
     call_policy::{RoomPolicy, parse_duration},
-    instances,
+    events, instances,
     jobs::{JobPolls, JobWait, Jobs},
     leader_switch,
     names::Names,
@@ -56,6 +56,8 @@ const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
 const MAX_WAIT_SECONDS: u64 = 600;
 const MAX_WAIT_JOBS: usize = 8;
+const DEFAULT_INBOX_EVENTS: u64 = 20;
+const MAX_INBOX_EVENTS: u64 = 100;
 
 #[derive(Default)]
 struct Connection {
@@ -69,8 +71,8 @@ struct Connection {
     client: Mutex<Option<String>>,
     /// The posture the leader last saw on this connection, and when.
     shown: Mutex<Option<(Mode, DateTime<Utc>)>>,
-    /// Serialize replies and remember the unread batch last shown on this connection.
-    replies: Mutex<HashSet<String>>,
+    /// Serialize replies.
+    replies: Mutex<()>,
     /// Set by initialize: only a client that connected properly leads and gets reminders.
     initialized: AtomicBool,
     closed: AtomicBool,
@@ -113,6 +115,24 @@ impl Connection {
         let line = posture::reminder(&posture, *shown, &rules, now)?;
         *shown = Some((posture.mode, now));
         Some(line)
+    }
+
+    /// The persistent inbox footer: unread events past the leader's cursor, on every tool reply
+    /// while there are any, leaving out the job results this reply delivers (`id X` selectors).
+    /// Called agents do not lead and get none.
+    fn inbox(&self, room: &Room, delivered: &[String]) -> Option<String> {
+        if self.called_agent {
+            return None;
+        }
+        let mut inbox = Jobs::new(room).inbox(false).ok()?;
+        inbox.unread.retain(|event| {
+            event.job.as_ref().is_none_or(|id| {
+                !delivered
+                    .iter()
+                    .any(|selector| selector.strip_prefix("id ") == Some(id))
+            })
+        });
+        inbox.footer(Utc::now())
     }
 
     fn ask(&self, message: &str, write: &impl Fn(Option<Value>)) -> Option<bool> {
@@ -279,9 +299,11 @@ fn dispatch(
     let mut active_wait = None;
     // Job results this reply carries; they count as read only once the write succeeds.
     let mut delivered: Vec<String> = Vec::new();
+    // The last event seq an inbox reply carries; the cursor moves there once it is written.
+    let mut inbox_through = None;
     let tool_reply = (method == "tools/call")
         .then(|| call_tool(room, params, connection, write, &rpc_id, &mut active_wait));
-    let mut reported = connection.replies.lock().unwrap();
+    let _replies = connection.replies.lock().unwrap();
     let is_wait = method == "tools/call" && params["name"] == "job_wait";
     if is_wait && connection.wait_cancelled(&rpc_id) {
         return;
@@ -338,6 +360,10 @@ fn dispatch(
                 .collect();
             }
             let is_status = params["name"] == "room_status";
+            let is_inbox = params["name"] == "inbox";
+            if is_inbox && let Ok(reply) = &reply {
+                inbox_through = reply["through_seq"].as_u64();
+            }
             let reminder = if is_status {
                 if let Ok(Value::Object(status)) = &mut reply {
                     status.insert(
@@ -352,7 +378,9 @@ fn dispatch(
             let (text, is_error) = reply_text(
                 reply,
                 reminder,
-                Jobs::new(room).owed_notice(&mut reported, is_status),
+                (!is_inbox)
+                    .then(|| connection.inbox(room, &delivered))
+                    .flatten(),
                 lesson_log::notices(room.path()),
             );
             json!({"content": [{"type": "text", "text": text}], "isError": is_error})
@@ -363,6 +391,9 @@ fn dispatch(
         let jobs = Jobs::new(room);
         for selector in &delivered {
             let _ = jobs.mark_selected_seen(selector);
+        }
+        if let Some(seq) = inbox_through {
+            let _ = events::advance(room.path(), seq);
         }
     }
 }
@@ -413,7 +444,7 @@ fn instructions(room: &Room, connection: &Connection) -> String {
 fn reply_text(
     reply: Result<Value>,
     reminder: Option<String>,
-    owed: Option<String>,
+    inbox: Option<String>,
     lesson_notices: Vec<String>,
 ) -> (String, bool) {
     let (mut text, is_error) = match reply {
@@ -421,8 +452,8 @@ fn reply_text(
             if let Some(line) = reminder {
                 object.insert("posture".into(), line.into());
             }
-            if let Some(line) = owed {
-                object.insert("owed".into(), line.into());
+            if let Some(line) = inbox {
+                object.insert("inbox".into(), line.into());
             }
             if !lesson_notices.is_empty() {
                 object.insert("lesson_notices".into(), json!(lesson_notices));
@@ -436,8 +467,8 @@ fn reply_text(
     if let Some(line) = reminder {
         text.push_str(&format!("\n\n{line}"));
     }
-    if let Some(line) = owed {
-        text.push_str(&format!("\nowed: {line}"));
+    if let Some(line) = inbox {
+        text.push_str(&format!("\ninbox: {line}"));
     }
     for notice in lesson_notices {
         text.push('\n');
@@ -524,6 +555,36 @@ fn complete_wait(jobs: &Jobs, reply: &mut Value) {
         reply["note"] =
             "Use job_result to reread delivered jobs. Wait again only on pending IDs.".into();
     }
+}
+
+/// The `inbox` reply: up to `limit` unread events, and `through_seq`, where the leader's cursor
+/// moves once the reply is written.
+fn inbox_reply(inbox: roomia_core::jobs::Inbox, limit: usize) -> Result<Value> {
+    let more = inbox.unread.len() > limit;
+    let events: Vec<_> = inbox.unread.into_iter().take(limit).collect();
+    let through = match events.last() {
+        Some(event) if more => event.seq,
+        _ => inbox.last_seq,
+    };
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let mut value = serde_json::to_value(event)?;
+            if let Some(object) = value.as_object_mut() {
+                object.remove("key");
+            }
+            Ok(value)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut reply = json!({"events": events, "through_seq": through});
+    if !inbox.already_delivered.is_empty() {
+        reply["already_delivered"] = json!(inbox.already_delivered);
+    }
+    if more {
+        reply["more"] = true.into();
+        reply["note"] = "More events are unread: call inbox again.".into();
+    }
+    Ok(reply)
 }
 
 fn job_selector(value: &Value) -> Result<String> {
@@ -708,6 +769,12 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             "Wait in this request for a new result from the selected jobs. Read all ready results together. Already-read jobs are listed by ID only and do not end a wait on pending jobs. Repeat only with pending IDs. Use job_result to reread a job.",
             json!({"ids": {"type": "array", "items": job, "minItems": 1, "maxItems": MAX_WAIT_JOBS}, "timeout_seconds": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_SECONDS, "default": DEFAULT_WAIT_SECONDS}}),
             &["ids"],
+        ),
+        tool(
+            "inbox",
+            "Leader only. Read the room's events you have not received yet: jobs that finished, were blocked, failed or were cancelled, handoffs, and spend warnings, one line each, oldest first. Each event is delivered once, across restarts too; jobs whose result you already read are listed by ID only. Read a job's full result with job_result.",
+            json!({"limit": {"type": "integer", "minimum": 1, "maximum": MAX_INBOX_EVENTS, "default": DEFAULT_INBOX_EVENTS}}),
+            &[],
         ),
         tool(
             "job_cancel",
@@ -1165,6 +1232,19 @@ fn call_tool(
             Ok(result)
         }
         "job_cancel" => Jobs::new(room).cancel(&job()?),
+        "inbox" => {
+            human_command()?;
+            let limit = match args.get("limit") {
+                Some(value) => value
+                    .as_u64()
+                    .filter(|limit| (1..=MAX_INBOX_EVENTS).contains(limit))
+                    .with_context(|| {
+                        format!("limit must be an integer from 1 to {MAX_INBOX_EVENTS}")
+                    })?,
+                None => DEFAULT_INBOX_EVENTS,
+            };
+            inbox_reply(Jobs::new(room).inbox(true)?, limit as usize)
+        }
         "job_dismiss" => {
             human_command()?;
             let mut result = Jobs::new(room).dismiss(&job()?)?;
@@ -1653,6 +1733,94 @@ mod tests {
                     true,
                 );
                 assert_eq!(unread(&room), 0);
+            },
+        );
+    }
+
+    #[test]
+    fn the_inbox_cursor_moves_only_after_the_reply_is_written() {
+        crate::with_test_home(
+            "mcp::tests::the_inbox_cursor_moves_only_after_the_reply_is_written",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                // Written straight to disk, as an older binary would: the inbox logs it.
+                finished_fixture(&room, "inb1");
+                let footer = Jobs::new(&room).inbox(true).unwrap().footer(Utc::now());
+                assert!(footer.unwrap().starts_with("1 unread (inb1 done)"));
+                ask(&room, "inbox", json!({}), false);
+                assert_eq!(events::cursor(room.path()), 0);
+                let connection = Connection::default();
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "inbox", "arguments": {}},
+                });
+                let reply = std::cell::RefCell::new(Value::Null);
+                dispatch(&room, request, &connection, &|written| {
+                    // The events are built and being written, yet not delivered.
+                    assert_eq!(events::cursor(room.path()), 0);
+                    *reply.borrow_mut() = written.unwrap();
+                    true
+                });
+                let text = reply.borrow()["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let reply: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(reply["events"][0]["job"], "inb1");
+                assert_eq!(reply["events"][0]["kind"], "finished");
+                assert!(reply.get("inbox").is_none());
+                assert_eq!(events::cursor(room.path()), 1);
+                // Delivered is not read: the result stays unread for job_result.
+                assert_eq!(unread(&room), 1);
+                let inbox = Jobs::new(&room).inbox(true).unwrap();
+                assert!(inbox.unread.is_empty() && inbox.footer(Utc::now()).is_none());
+                assert_eq!(events::load(room.path()).len(), 1);
+            },
+        );
+    }
+
+    #[test]
+    fn a_reply_that_delivers_a_result_leaves_it_out_of_its_footer() {
+        crate::with_test_home(
+            "mcp::tests::a_reply_that_delivers_a_result_leaves_it_out_of_its_footer",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                finished_fixture(&room, "inb4");
+                finished_fixture(&room, "inb5");
+                let connection = Connection::default();
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "job_result", "arguments": {"id": "id inb4"}},
+                });
+                let footer = std::cell::RefCell::new(Value::Null);
+                dispatch(&room, request, &connection, &|written| {
+                    let written = written.unwrap();
+                    let text = written["result"]["content"][0]["text"].as_str().unwrap();
+                    *footer.borrow_mut() =
+                        serde_json::from_str::<Value>(text).unwrap()["inbox"].clone();
+                    true
+                });
+                let footer = footer.borrow().as_str().unwrap().to_owned();
+                assert!(footer.starts_with("1 unread (inb5 done)"), "{footer}");
+            },
+        );
+    }
+
+    #[test]
+    fn a_read_result_leaves_the_inbox_as_already_delivered() {
+        crate::with_test_home(
+            "mcp::tests::a_read_result_leaves_the_inbox_as_already_delivered",
+            |home| {
+                let room = Room::init(home.join("room")).unwrap();
+                finished_fixture(&room, "inb2");
+                finished_fixture(&room, "inb3");
+                Jobs::new(&room).sync_events(true).unwrap();
+                ask(&room, "job_result", json!({"id": "id inb2"}), true);
+                let inbox = Jobs::new(&room).inbox(true).unwrap();
+                assert_eq!(inbox.already_delivered, ["inb2"]);
+                assert_eq!(inbox.unread.len(), 1);
+                assert_eq!(inbox.unread[0].job.as_deref(), Some("inb3"));
+                assert_eq!(inbox.last_seq, 2);
             },
         );
     }

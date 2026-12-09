@@ -10,6 +10,7 @@ pub mod check;
 pub mod cost_summary;
 pub mod estimates;
 pub mod estimates_backtest;
+pub mod events;
 pub mod instances;
 pub mod jobs;
 pub mod leader_switch;

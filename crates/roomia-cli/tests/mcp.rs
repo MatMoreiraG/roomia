@@ -467,6 +467,96 @@ echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
     Ok(())
 }
 
+#[test]
+fn a_finish_survives_a_server_restart_and_reaches_the_inbox_once() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[calls]\nnotes = 'none'\nreply_lines = 0\n",
+    )?;
+    let fake = dir.path().join("codex");
+    write_fixture_script(
+        &fake,
+        r#"#!/bin/sh
+until [ -f "release" ]; do /bin/sleep 0.02; done
+echo '{"type":"thread.started","thread_id":"fixture"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"Finished."}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}'
+"#,
+    )?;
+    let mcp = |lines: &[Value]| transcript(&room, dir.path(), lines, false);
+    let call = tool(
+        1,
+        "call_agent",
+        json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Fix the parser","background":true,"timeout":"8s"}),
+    );
+    let id = data(&mcp(&[call])?[0])["id"].as_str().unwrap().to_owned();
+    // The job finishes while no server runs: its runner logs the event.
+    fs::write(room.path().join("release"), "")?;
+    wait_for_job_status(&room, &id, "done")?;
+    let logged = fs::read_to_string(room.path().join("events.jsonl"))?;
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+    let event: Value = serde_json::from_str(logged.trim())?;
+    assert_eq!(
+        (event["seq"].as_u64(), &event["job"]),
+        (Some(1), &json!(id))
+    );
+    assert_eq!(event["kind"], "finished");
+
+    // A server shows the event in its footer, on every reply, then stops before the leader
+    // reads it.
+    let replies = mcp(&[
+        tool(2, "room_status", json!({"compact":true})),
+        tool(3, "job_status", json!({})),
+    ])?;
+    for reply in &replies {
+        let footer = data(reply)["inbox"].as_str().unwrap().to_owned();
+        assert!(
+            footer.starts_with(&format!("1 unread ({id} done)")),
+            "{footer}"
+        );
+        assert!(footer.ends_with("last seq 1. Call inbox."), "{footer}");
+    }
+    assert!(!room.path().join("leader-inbox.json").exists());
+
+    // The restarted server delivers it, once.
+    let replies = mcp(&[
+        tool(4, "inbox", json!({})),
+        tool(5, "room_status", json!({"compact":true})),
+    ])?;
+    let inbox = data(&replies[0]);
+    let events = inbox["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{inbox}");
+    assert_eq!(events[0]["job"], id);
+    assert!(
+        events[0]["line"]
+            .as_str()
+            .unwrap()
+            .contains("Fix the parser")
+    );
+    assert_eq!(inbox["through_seq"], 1);
+    let status = data(&replies[1]);
+    assert!(status.get("inbox").is_none(), "{status}");
+    // Delivered is not read: the result still waits for job_result.
+    assert_eq!(status["unread_jobs"][0]["id"], id);
+    let cursor: Value = serde_json::from_slice(&fs::read(room.path().join("leader-inbox.json"))?)?;
+    assert_eq!(cursor["seq"], 1);
+
+    let again = data(&mcp(&[tool(6, "inbox", json!({}))])?[0]);
+    assert_eq!(again["events"], json!([]));
+    assert!(again.get("already_delivered").is_none());
+    // Reading the result logs nothing new.
+    data(&mcp(&[tool(7, "job_result", json!({"id": format!("id {id}")}))])?[0]);
+    assert_eq!(
+        fs::read_to_string(room.path().join("events.jsonl"))?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn room_chairs_queue_in_order_and_reuse_the_lowest_free_seat() -> Result<()> {
@@ -2317,7 +2407,7 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
     assert_eq!(status["jobs"], json!([]));
     // The cancel confirmed itself, so only the third finish is still unread.
     let unread = status["unread_jobs"].as_array().unwrap();
-    assert_eq!(unread.len(), 1);
+    assert_eq!(unread.len(), 1, "{unread:?}");
     assert!(unread.iter().any(|job| job["id"] == third));
     let batch = data(&replies[1]);
     assert_eq!(batch["pending"], json!([]));
@@ -7609,7 +7699,8 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"d
 }
 
 #[test]
-fn owed_batches_new_finishes_and_status_still_shows_the_unread_results() -> Result<()> {
+fn the_inbox_footer_stays_until_delivered_and_status_still_shows_the_unread_results() -> Result<()>
+{
     let dir = fixture_dir()?;
     let home = dir.path();
     let room = Room::init(home.join("room"))?;
@@ -7681,19 +7772,29 @@ fn owed_batches_new_finishes_and_status_still_shows_the_unread_results() -> Resu
         writeln!(input, "{}", tool(id, name, args))?;
         response(&mut output)
     };
+    // The records were written behind Roomia's back, as by an older binary: the first reply
+    // logs them, oldest finish first. The footer then stays on every reply, not only when a
+    // new finish arrives, until the inbox delivers the events.
+    let inbox = format!(
+        "3 unread ({old} done, {fresh} done, {failed} failed), oldest 8m, 1 failed, last seq 3. \
+         Call inbox."
+    );
     assert_eq!(
-        data(&call(1, "agent_manual", json!({"agent":"codex"}))?)["owed"],
-        owed
+        data(&call(1, "agent_manual", json!({"agent":"codex"}))?)["inbox"],
+        inbox
     );
     let status = data(&call(2, "room_status", json!({"compact":true}))?);
-    assert_eq!(status["owed"], owed);
+    assert_eq!(status["inbox"], inbox);
+    assert!(status.get("owed").is_none());
     assert!(status.get("board").is_none());
-    assert!(!content(&call(3, "cost", json!({}))?).contains("owed:"));
-    assert!(!content(&call(4, "missing_tool", json!({}))?).contains("owed:"));
-    assert!(
-        data(&call(5, "job_result", json!({"id":old}))?)
-            .get("owed")
-            .is_none()
+    assert!(content(&call(3, "cost", json!({}))?).ends_with(&format!("\ninbox: {inbox}")));
+    assert!(content(&call(4, "missing_tool", json!({}))?).ends_with(&format!("\ninbox: {inbox}")));
+    // A reply that delivers a result leaves it out of its own footer.
+    assert_eq!(
+        data(&call(5, "job_result", json!({"id":old}))?)["inbox"],
+        format!(
+            "2 unread ({fresh} done, {failed} failed), oldest 1m, 1 failed, last seq 3. Call inbox."
+        )
     );
     for id in [6, 7] {
         let reply = call(id, "job_result", json!({"id":failed}))?;
@@ -7706,23 +7807,41 @@ fn owed_batches_new_finishes_and_status_still_shows_the_unread_results() -> Resu
             result["partial_reply"],
             json!(room.path().join(format!("jobs/{failed}.md")))
         );
-        assert!(result.get("owed").is_none());
+        assert_eq!(
+            result["inbox"],
+            format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
+        );
     }
     assert!(bar()?.contains("1 unread"));
     let status = data(&call(8, "room_status", json!({"compact":true}))?);
-    assert_eq!(status["owed"], format!("1 unread ({fresh}), oldest 1m"));
+    assert_eq!(
+        status["inbox"],
+        format!("1 unread ({fresh} done), oldest 1m, last seq 3. Call inbox.")
+    );
     assert_eq!(status["unread_jobs"][0]["id"], fresh);
     let later = fixture("later", "done", 0)?;
     let notice = data(&call(9, "agent_manual", json!({"agent":"codex"}))?);
     assert_eq!(
-        notice["owed"],
-        format!("2 unread ({fresh},{later}), oldest 1m")
+        notice["inbox"],
+        format!("2 unread ({fresh} done, {later} done), oldest 1m, last seq 4. Call inbox.")
     );
+    let delivered = data(&call(10, "inbox", json!({}))?);
+    let events: Vec<_> = delivered["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["job"].clone())
+        .collect();
+    assert_eq!(events, [json!(fresh), json!(later)]);
+    assert_eq!(delivered["already_delivered"], json!([old, failed]));
+    assert_eq!(delivered["through_seq"], 4);
     assert!(
-        data(&call(10, "agent_manual", json!({"agent":"codex"}))?)
-            .get("owed")
+        data(&call(11, "agent_manual", json!({"agent":"codex"}))?)
+            .get("inbox")
             .is_none()
     );
+    // Delivered is not read: both results still count as unread.
+    assert!(bar()?.contains("2 unread"));
     drop(input);
     assert!(child.wait()?.success());
     assert!(!room.path().join("agents/codex.lessons.log").exists());

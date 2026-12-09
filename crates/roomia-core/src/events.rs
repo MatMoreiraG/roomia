@@ -1,0 +1,294 @@
+//! The room's event log and the leader's cursor on it.
+//!
+//! `events.jsonl` in the room state dir is append-only: one JSON line per event, each with a
+//! `seq` one above the last. A job adds one event when it ends unread (finished, blocked,
+//! failed, a finished or expired handoff) or when the leader cancels it, and the briefing adds
+//! one for each spend without job it warns about. An event's `key` (a job's id and finish time,
+//! or a spend rise) is never logged twice, so a retried merge that ends again adds a new event.
+//!
+//! `leader-inbox.json` keeps the last `seq` delivered to the leader. It moves only forward, and
+//! only after a reply that carried the events was written (MCP `inbox`), so a restart of the
+//! MCP server between a finish and the leader's read loses nothing.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{room::atomic_write, state::UnlockOnDrop};
+
+pub const LOG: &str = "events.jsonl";
+pub const CURSOR: &str = "leader-inbox.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Finished,
+    Blocked,
+    Failed,
+    Cancelled,
+    Handoff,
+    Spend,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Handoff => "handoff",
+            Self::Spend => "spend",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// Set by [`append`]: one above the last event of the log.
+    #[serde(default)]
+    pub seq: u64,
+    /// When the event was logged.
+    pub at: DateTime<Utc>,
+    pub kind: Kind,
+    /// What the event is about, logged once: `job:<id>@<finish time>` or `spend:<rise>`.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// The job's finish time, which tells a later finish of the same job from this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chair: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// One line for the leader.
+    pub line: String,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+struct Cursor {
+    /// The last `seq` delivered to the leader.
+    seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated: Option<DateTime<Utc>>,
+}
+
+pub fn log_path(room: &Path) -> PathBuf {
+    room.join(LOG)
+}
+
+pub fn cursor_path(room: &Path) -> PathBuf {
+    room.join(CURSOR)
+}
+
+/// Every readable event, in log order. A torn or foreign line is skipped.
+pub fn load(room: &Path) -> Vec<Event> {
+    parse(&fs::read_to_string(log_path(room)).unwrap_or_default())
+}
+
+fn parse(text: &str) -> Vec<Event> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Open the log for appending and hold its lock: appends and cursor moves are serialized.
+fn locked(room: &Path) -> Result<(File, UnlockOnDrop)> {
+    let path = log_path(room);
+    let open = || {
+        OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(&path)
+    };
+    let lock = open()?;
+    lock.lock()?;
+    Ok((open()?, UnlockOnDrop(lock)))
+}
+
+/// Append the events whose `key` is not logged yet, numbering them after the last `seq`.
+/// Returns the events it added.
+pub fn append(room: &Path, events: impl IntoIterator<Item = Event>) -> Result<Vec<Event>> {
+    let mut events = events.into_iter().peekable();
+    if events.peek().is_none() || !room.is_dir() {
+        return Ok(Vec::new());
+    }
+    let (mut file, _lock) = locked(room)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let old = parse(&text);
+    let mut seq = old.iter().map(|event| event.seq).max().unwrap_or(0);
+    let mut keys: std::collections::HashSet<String> =
+        old.into_iter().map(|event| event.key).collect();
+    let now = Utc::now();
+    let mut added = Vec::new();
+    for mut event in events {
+        if !keys.insert(event.key.clone()) {
+            continue;
+        }
+        seq += 1;
+        event.seq = seq;
+        event.at = now;
+        added.push(event);
+    }
+    if added.is_empty() {
+        return Ok(added);
+    }
+    // A crash can leave a torn last line; start on a fresh one.
+    let mut out = String::new();
+    if !text.is_empty() && !text.ends_with('\n') {
+        out.push('\n');
+    }
+    for event in &added {
+        out.push_str(&serde_json::to_string(event)?);
+        out.push('\n');
+    }
+    file.write_all(out.as_bytes())?;
+    file.sync_data()?;
+    Ok(added)
+}
+
+/// The last `seq` delivered to the leader; 0 before the first delivery.
+pub fn cursor(room: &Path) -> u64 {
+    fs::read(cursor_path(room))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Cursor>(&bytes).ok())
+        .map_or(0, |cursor| cursor.seq)
+}
+
+/// Record that the leader received every event up to `seq`. Never moves back, and a called
+/// agent (`ROOMIA_ROLE`) moves nothing, like `Jobs::mark_selected_seen`.
+pub fn advance(room: &Path, seq: u64) -> Result<()> {
+    advance_for(room, seq, std::env::var_os("ROOMIA_ROLE").is_none())
+}
+
+fn advance_for(room: &Path, seq: u64, leader: bool) -> Result<()> {
+    if !leader || !room.is_dir() {
+        return Ok(());
+    }
+    let _lock = locked(room)?;
+    if seq <= cursor(room) {
+        return Ok(());
+    }
+    let cursor = Cursor {
+        seq,
+        updated: Some(Utc::now()),
+    };
+    atomic_write(&cursor_path(room), &serde_json::to_vec_pretty(&cursor)?)
+}
+
+/// Clip `text` to its first line of at most `max` characters.
+pub fn first_line(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty());
+    let line = line.unwrap_or_default();
+    if line.chars().count() <= max {
+        return line.to_owned();
+    }
+    let mut clipped: String = line.chars().take(max.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+/// One event per spend-without-job warning of the briefing.
+pub fn spend(entries: &[&crate::spend::Unexplained], show: impl Fn(&str) -> String) -> Vec<Event> {
+    entries
+        .iter()
+        .map(|entry| Event {
+            seq: 0,
+            at: Utc::now(),
+            kind: Kind::Spend,
+            key: format!(
+                "spend:{}:{}:{}:{}",
+                entry.account,
+                entry.window,
+                entry.from.to_rfc3339(),
+                entry.to.to_rfc3339()
+            ),
+            job: None,
+            finished: None,
+            agent: Some(entry.account.clone()),
+            chair: None,
+            status: None,
+            line: format!(
+                "spend without job: {} {} +{:.0}% between {} and {} UTC",
+                show(&entry.account),
+                entry.window,
+                entry.after - entry.before,
+                entry.from.format("%H:%M"),
+                entry.to.format("%H:%M")
+            ),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(key: &str) -> Event {
+        Event {
+            seq: 0,
+            at: Utc::now(),
+            kind: Kind::Finished,
+            key: key.into(),
+            job: None,
+            finished: None,
+            agent: None,
+            chair: None,
+            status: None,
+            line: key.into(),
+        }
+    }
+
+    #[test]
+    fn appends_number_after_the_last_seq_and_skip_logged_keys() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        let added = append(room.path(), [event("a"), event("b"), event("a")])?;
+        assert_eq!(
+            added.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(append(room.path(), [event("b")])?.is_empty());
+        // A torn last line from a crash is skipped and the next event starts a new line.
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(log_path(room.path()))?;
+        file.write_all(b"{\"seq\":9,\"at")?;
+        assert_eq!(append(room.path(), [event("c")])?[0].seq, 3);
+        let keys: Vec<_> = load(room.path())
+            .into_iter()
+            .map(|event| event.key)
+            .collect();
+        assert_eq!(keys, ["a", "b", "c"]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_cursor_only_moves_forward() -> Result<()> {
+        let room = tempfile::tempdir()?;
+        assert_eq!(cursor(room.path()), 0);
+        advance_for(room.path(), 4, true)?;
+        advance_for(room.path(), 2, true)?;
+        assert_eq!(cursor(room.path()), 4);
+        // A called agent reads the inbox without moving the leader's cursor.
+        advance_for(room.path(), 9, false)?;
+        assert_eq!(cursor(room.path()), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn first_line_clips_to_one_short_line() {
+        assert_eq!(first_line("\n  Fix the bug  \nmore", 80), "Fix the bug");
+        assert_eq!(first_line("abcdef", 4), "abc…");
+    }
+}

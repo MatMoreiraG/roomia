@@ -24,6 +24,7 @@ use crate::{
     call_policy::{Continue, DEFAULT_PROGRESS_CHARS, DEFAULT_TIMEOUT, RoomPolicy},
     cost_summary::{self, Comparison},
     estimates::{Estimates, History, dirty_done},
+    events,
     lessons::{self, Entry, JobContext},
     merge_queue::{MergeOutcome, MergeState, PendingMerge},
     names::Names,
@@ -378,6 +379,48 @@ impl Job {
             self.seen_at,
             self.dismissed,
         )
+    }
+
+    /// The event log entry for this job's end: an unread finish (the same rule as the unread
+    /// list) or the leader's own cancel, which confirmed itself. `None` while it runs.
+    fn event(&self) -> Option<events::Event> {
+        let finished = self.finished?;
+        let cancelled = self.error.as_deref() == Some(CANCELLED_ERROR);
+        let logged = self.unread_at(finished)
+            || (cancelled && self.background != Some(false) && !self.status.pending());
+        if !logged {
+            return None;
+        }
+        let kind = match self.status {
+            _ if self.handoff => events::Kind::Handoff,
+            _ if cancelled => events::Kind::Cancelled,
+            Status::Done => events::Kind::Finished,
+            Status::Blocked => events::Kind::Blocked,
+            _ => events::Kind::Failed,
+        };
+        let mut line = format!(
+            "{} {}: {}",
+            self.id,
+            self.label(),
+            events::first_line(&self.task, 80)
+        );
+        if self.status != Status::Done
+            && let Some(error) = &self.error
+        {
+            line.push_str(&format!(" ({})", events::first_line(error, 120)));
+        }
+        Some(events::Event {
+            seq: 0,
+            at: finished,
+            kind,
+            key: format!("job:{}@{}", self.id, finished.to_rfc3339()),
+            job: Some(self.id.clone()),
+            finished: Some(finished),
+            agent: Some(self.agent.clone()),
+            chair: self.chair,
+            status: Some(self.status.label(None)),
+            line,
+        })
     }
 
     fn registry_event(&self) -> registry::Event<'_> {
@@ -773,6 +816,65 @@ pub struct JobWait {
     _locks: Vec<File>,
 }
 
+/// What the event log holds for the leader past its cursor, see [`Jobs::inbox`].
+#[derive(Debug, Default)]
+pub struct Inbox {
+    /// The last `seq` delivered to the leader.
+    pub cursor: u64,
+    /// The highest `seq` after the cursor, or the cursor when there is none: delivering this
+    /// inbox moves the cursor here.
+    pub last_seq: u64,
+    /// Events the leader still needs, oldest first.
+    pub unread: Vec<events::Event>,
+    /// Jobs with an event after the cursor whose result the leader already read.
+    pub already_delivered: Vec<String>,
+}
+
+impl Inbox {
+    /// One footer line for every tool reply while events are unread: how many, the first few,
+    /// the oldest age and the last `seq`.
+    pub fn footer(&self, now: DateTime<Utc>) -> Option<String> {
+        let oldest = self
+            .unread
+            .iter()
+            .map(|event| event.finished.unwrap_or(event.at))
+            .min()?;
+        let count = self.unread.len();
+        let mut shown: Vec<String> = self
+            .unread
+            .iter()
+            .take(OWED_IDS)
+            .map(|event| match (&event.job, &event.status) {
+                (Some(id), Some(status)) => format!("{id} {status}"),
+                _ => format!(
+                    "{} {}",
+                    event.kind.name(),
+                    event.agent.as_deref().unwrap_or_default()
+                ),
+            })
+            .collect();
+        if count > shown.len() {
+            shown.push("…".into());
+        }
+        let age = (now - oldest).num_minutes().max(0);
+        let failed = self
+            .unread
+            .iter()
+            .filter(|event| matches!(event.kind, events::Kind::Failed | events::Kind::Blocked))
+            .count();
+        let failed = if failed > 0 {
+            format!(", {failed} failed")
+        } else {
+            String::new()
+        };
+        Some(format!(
+            "{count} unread ({}), oldest {age}m{failed}, last seq {}. Call inbox.",
+            shown.join(", "),
+            self.last_seq
+        ))
+    }
+}
+
 pub(crate) struct JobSnapshot {
     pub visible: Vec<Job>,
     pub unread: Vec<Job>,
@@ -816,20 +918,64 @@ impl Jobs {
         owed_line(&statusline_jobs(room), Utc::now())
     }
 
-    /// Show the current batch on request or when a new result joins it.
-    pub fn owed_notice(&self, previous: &mut HashSet<String>, requested: bool) -> Option<String> {
-        let room = self.0.parent()?;
+    /// Log the end of every job that should have an event and has none yet: finishes a save
+    /// missed (records from before the log, or written by an older binary) and handoffs and
+    /// dead runners that only reconciling persists. With `wait` false it gives up at once when
+    /// another process holds the jobs lock; the next call catches up.
+    pub fn sync_events(&self, wait: bool) -> Result<()> {
+        let Some(room) = self.0.parent() else {
+            return Ok(());
+        };
+        if !self.0.is_dir() {
+            return Ok(());
+        }
+        let lock = File::open(&self.0)?;
+        if wait {
+            lock.lock()?;
+        } else if lock.try_lock().is_err() {
+            return Ok(());
+        }
+        let _lock = UnlockOnDrop(lock);
+        let mut found: Vec<_> = self.refreshed()?.iter().filter_map(Job::event).collect();
+        // Older finishes first, so `seq` follows finish order.
+        found.sort_by(|a, b| a.finished.cmp(&b.finished).then_with(|| a.job.cmp(&b.job)));
+        events::append(room, found)?;
+        Ok(())
+    }
+
+    /// The leader's inbox: the logged events after its cursor, split into those it still needs
+    /// and job events whose result it already read (job_result, job_wait, job_dismiss, or its
+    /// own cancel). The unread rule is the one of the unread list.
+    pub fn inbox(&self, wait: bool) -> Result<Inbox> {
+        self.sync_events(wait)?;
+        let room = self.0.parent().context("missing room")?;
         let jobs = statusline_jobs(room);
-        let unread: HashSet<_> = jobs
+        let unread: HashMap<&str, Option<DateTime<Utc>>> = jobs
             .iter()
             .filter(|job| job.unread_finish())
-            .map(|job| job.id.clone())
+            .map(|job| (job.id.as_str(), job.finished))
             .collect();
-        let arrived = !unread.is_subset(previous);
-        *previous = unread;
-        (requested || arrived)
-            .then(|| owed_line(&jobs, Utc::now()))
-            .flatten()
+        let cursor = events::cursor(room);
+        let mut inbox = Inbox {
+            cursor,
+            last_seq: cursor,
+            ..Inbox::default()
+        };
+        for event in events::load(room) {
+            if event.seq <= cursor {
+                continue;
+            }
+            inbox.last_seq = inbox.last_seq.max(event.seq);
+            match &event.job {
+                Some(id) if unread.get(id.as_str()) != Some(&event.finished) => {
+                    if !inbox.already_delivered.contains(id) {
+                        inbox.already_delivered.push(id.clone());
+                    }
+                }
+                _ => inbox.unread.push(event),
+            }
+        }
+        Ok(inbox)
     }
 
     pub fn new(room: &Room) -> Self {
@@ -913,6 +1059,10 @@ impl Jobs {
         if let Some(room) = self.0.parent() {
             // Best effort: the status lines of other rooms read this registry.
             let _ = registry::record(room, &[job.registry_event()], Utc::now());
+            // Best effort too: `sync_events` logs a finish this misses.
+            if let Some(event) = job.event() {
+                let _ = events::append(room, [event]);
+            }
         }
         Ok(())
     }
