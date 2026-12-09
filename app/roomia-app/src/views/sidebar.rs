@@ -232,7 +232,7 @@ impl RoomiaApp {
             .bg(hsla(theme.backdrop(c.sidebar)))
             .border_color(hsla(c.line))
             .child(inner);
-        if self.sidebar_moves == 0 {
+        if self.sidebar_moves == 0 || !super::motion::moving() {
             return shell
                 .w(px(if open { width } else { 0. }))
                 .when(open, border)
@@ -381,6 +381,21 @@ impl RoomiaApp {
                 let raised = c.raised;
                 let accent = c.accent_2;
                 let top = (s.row_height - mark_height) / 2.;
+                if !super::motion::moving() {
+                    return element
+                        .bg(hsla(raised))
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(s.marker))
+                                .top(px(top))
+                                .w(px(s.marker))
+                                .h(px(mark_height))
+                                .rounded(px(s.tiny))
+                                .bg(hsla(accent)),
+                        )
+                        .into_any_element();
+                }
                 element
                     .child(
                         div()

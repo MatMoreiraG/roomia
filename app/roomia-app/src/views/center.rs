@@ -338,10 +338,12 @@ impl RoomiaApp {
             .border(px(s.card_border_width))
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(style.shadow_blur)),
-            ])
+            .when(!super::motion::flat(), |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(style.shadow_blur)),
+                ])
+            })
             .occlude()
             .child(caption(head))
             .children(
@@ -366,7 +368,7 @@ impl RoomiaApp {
             .size(px(s.status_dot))
             .rounded_full()
             .bg(hsla(row.color));
-        let dot = if row.pulse {
+        let dot = if row.pulse && super::motion::pulsing() {
             dot.with_animation(
                 ElementId::NamedInteger("merge-pulse".into(), index as u64),
                 Animation::new(Duration::from_millis(theme.motion.merge_pulse_ms))
@@ -665,12 +667,14 @@ impl RoomiaApp {
             .border_1()
             .border_color(hsla(tint.alpha(style.pane_border)))
             .bg(hsla(c.card_base))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.pane_glow)))
-                    .blur_radius(px(style.pane_glow_blur)),
-                BoxShadow::new(px(0.), px(style.pane_shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(style.pane_shadow_blur)),
-            ])
+            .when(!super::motion::flat(), |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.pane_glow)))
+                        .blur_radius(px(style.pane_glow_blur)),
+                    BoxShadow::new(px(0.), px(style.pane_shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(style.pane_shadow_blur)),
+                ])
+            })
             .child(
                 div()
                     .absolute()
@@ -805,10 +809,12 @@ impl RoomiaApp {
             .border(px(s.card_border_width))
             .border_color(hsla(c.line))
             .bg(hsla(c.card_base))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
-                    .blur_radius(px(style.shadow_blur)),
-            ])
+            .when(!super::motion::flat(), |el| {
+                el.shadow(vec![
+                    BoxShadow::new(px(0.), px(style.shadow_offset), hsla(c.shadow))
+                        .blur_radius(px(style.shadow_blur)),
+                ])
+            })
             .occlude()
             .child(
                 div()
@@ -1393,16 +1399,24 @@ impl RoomiaApp {
                                         self.fonts.ui.clone(),
                                         s.chair_tooltip_width,
                                     ))
-                                    .when(finished || !theme.motion.chair_marquee, |el| {
-                                        el.text_ellipsis().child(job_text.clone())
-                                    })
-                                    .when(!finished && theme.motion.chair_marquee, |el| {
-                                        el.child(marquee::line(
-                                            job_text.into(),
-                                            theme,
-                                            frame_requested,
-                                        ))
-                                    }),
+                                    .when(
+                                        finished
+                                            || !theme.motion.chair_marquee
+                                            || !super::motion::moving(),
+                                        |el| el.text_ellipsis().child(job_text.clone()),
+                                    )
+                                    .when(
+                                        !finished
+                                            && theme.motion.chair_marquee
+                                            && super::motion::moving(),
+                                        |el| {
+                                            el.child(marquee::line(
+                                                job_text.into(),
+                                                theme,
+                                                frame_requested,
+                                            ))
+                                        },
+                                    ),
                             ),
                         )
                     }),

@@ -51,7 +51,8 @@ pub(super) fn line(
                 &[run],
                 None,
             );
-            let moving = line.width() > bounds.size.width && !cx.reduce_motion();
+            let moving =
+                line.width() > bounds.size.width && !cx.reduce_motion() && super::motion::moving();
             let offset = if moving {
                 let start = window.use_keyed_state("marquee-start", cx, |_, _| Instant::now());
                 motion.offset(

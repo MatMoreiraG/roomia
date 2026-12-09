@@ -11,6 +11,7 @@ mod jobs;
 mod marquee;
 mod memory;
 mod memory_graph;
+mod motion;
 mod quota;
 mod settings;
 mod sidebar;
@@ -1275,11 +1276,13 @@ impl Render for RoomiaApp {
         let render_started = Instant::now();
         self.window_active = window.is_window_active();
         let frame_started = self.fps.is_some().then_some(render_started);
-        let appearance = if self.theme.transparency.enabled {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        };
+        motion::apply(self.auto.knobs(), cx.reduce_motion());
+        let appearance =
+            if motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled) {
+                WindowBackgroundAppearance::Transparent
+            } else {
+                WindowBackgroundAppearance::Opaque
+            };
         if self.applied_appearance != Some(appearance) {
             window.set_background_appearance(appearance);
             self.applied_appearance = Some(appearance);
