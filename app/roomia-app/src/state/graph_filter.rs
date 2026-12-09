@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! The graph filter: which vault notes the Memory graph shows, and the per-person TOML file
 //! that remembers the choice (`graph-filters.toml` in the roomia config folder).
 //!
@@ -30,7 +28,15 @@ pub enum SessionAge {
 }
 
 impl SessionAge {
-    fn as_str(self) -> &'static str {
+    pub const ALL: [Self; 5] = [
+        Self::None,
+        Self::Days3,
+        Self::Days7,
+        Self::Days30,
+        Self::All,
+    ];
+
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Days3 => "3d",

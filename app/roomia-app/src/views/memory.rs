@@ -34,7 +34,6 @@ impl RoomiaApp {
         let graph_view = graph.then(|| self.memory_graph_view(cx));
         let search = &self.memory.search;
         let list_open = theme.layout.memory_list_open;
-        let graph_show_sessions = self.memory.graph_show_sessions;
         let editor_open = self.memory.editor.is_some();
 
         let heading = div()
@@ -84,25 +83,6 @@ impl RoomiaApp {
                     },
                 )),
             )
-            .when(graph, |el| {
-                el.child(
-                    button(
-                        &theme,
-                        "memory-sessions",
-                        if graph_show_sessions {
-                            "Hide sessions"
-                        } else {
-                            "Show sessions"
-                        },
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.memory.toggle_graph_sessions();
-                        this.drive_graph_prep(cx);
-                        cx.notify();
-                    })),
-                )
-            })
             .child(
                 button(&theme, "memory-list-toggle", "List", list_open).on_click(cx.listener(
                     |this, _, _, cx| this.toggle_memory_list(cx),

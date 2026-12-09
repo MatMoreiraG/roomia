@@ -321,7 +321,7 @@ impl RoomiaApp {
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
-            memory: MemoryTab::default(),
+            memory: MemoryTab::with_persisted_filter(),
             memory_scroll: UniformListScrollHandle::new(),
             memory_read_revision: 0,
             memory_read: None,

@@ -139,6 +139,8 @@ pub struct MapLevel {
     pub bounds: (Vec2, Vec2),
     /// What it was built for (the graph's build and the vault seed), so it is built once.
     pub built_for: (u64, u64),
+    /// The graph filter revision this map level was built for.
+    pub filter_rev: u64,
 }
 
 impl std::fmt::Debug for MapLevel {
@@ -208,12 +210,28 @@ impl MapLevel {
     /// Sorts the notes into regions and places each region's best ones. Notes whose folder has
     /// no land are left out. Within a region the most important notes sit nearest the core,
     /// as on the sidebar card (`BiomeMap::spawn` with the place in the region's order).
+    #[cfg(test)]
     pub fn build(map: Arc<BiomeMap>, notes: &[MapNote], built_for: (u64, u64)) -> Self {
+        Self::build_visible(map, notes, &[], built_for, 0)
+    }
+
+    /// Like [`Self::build`], but includes only notes marked visible in `visible_mask` (an empty
+    /// mask treats every note as visible). `MapDot::node` keeps its original index into `notes`.
+    pub fn build_visible(
+        map: Arc<BiomeMap>,
+        notes: &[MapNote],
+        visible_mask: &[bool],
+        built_for: (u64, u64),
+        filter_rev: u64,
+    ) -> Self {
         let count = map.regions.len();
         let mut members: Vec<Vec<(u32, usize)>> = vec![Vec::new(); count];
         let mut regions = vec![RegionNotes::default(); count];
         let mut last: Option<(&str, Option<u8>)> = None;
         for (node, note) in notes.iter().enumerate() {
+            if !visible_mask.get(node).copied().unwrap_or(true) {
+                continue;
+            }
             let region = match last {
                 Some((folder, region)) if folder == note.folder => region,
                 _ => {
@@ -269,6 +287,7 @@ impl MapLevel {
             regions,
             bounds,
             built_for,
+            filter_rev,
         }
     }
 

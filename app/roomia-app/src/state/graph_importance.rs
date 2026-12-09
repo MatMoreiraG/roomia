@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use chrono::NaiveDate;
 
-use super::memory::{MemoryNote, note_folder};
+use super::memory::{MemoryNote, is_session_path, note_folder};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportanceParams {
@@ -24,6 +24,8 @@ pub struct ImportanceParams {
     pub weight_file: f32,
     /// Session, log, bulletin.
     pub weight_chronicle: f32,
+    /// Backlink weight for incoming links from `sessions/` or `log/` notes ("heat without node").
+    pub session_backlink_weight: f32,
     /// Freshness stops counting from this many backlinks.
     pub fresh_until_backlinks: u32,
     pub fresh_weight: f32,
@@ -40,6 +42,7 @@ impl Default for ImportanceParams {
             weight_low: 0.6,
             weight_file: 0.3,
             weight_chronicle: 0.2,
+            session_backlink_weight: 0.25,
             fresh_until_backlinks: 5,
             fresh_weight: 0.6,
             fresh_half_life_days: 14.0,
@@ -95,26 +98,38 @@ pub fn importance(
     p: &ImportanceParams,
 ) -> Importance {
     let entry = super::graph_entry::entry_flags(notes);
-    let mut backlinks = vec![0u32; notes.len()];
+    let mut backlinks = vec![0.0f32; notes.len()];
+    let mut raw_backlinks = vec![0u32; notes.len()];
     for &(from, to) in edges {
         // Links from entry pages are not references.
         if from != to
             && !entry.get(from).copied().unwrap_or(false)
-            && let Some(count) = backlinks.get_mut(to)
+            && let Some(weight_sum) = backlinks.get_mut(to)
         {
-            *count += 1;
+            let link_weight = notes.get(from).map_or(1.0, |src| {
+                if is_session_path(&src.path)
+                    || matches!(src.note.note_type(), Some("session" | "log"))
+                {
+                    p.session_backlink_weight
+                } else {
+                    1.0
+                }
+            });
+            *weight_sum += link_weight;
+            raw_backlinks[to] += 1;
         }
     }
     let mut score: Vec<f32> = notes
         .iter()
-        .zip(&backlinks)
-        .map(|(note, &links)| {
-            let mut score = p.log_base_weight * (1.0 + links as f32).ln()
+        .enumerate()
+        .map(|(index, note)| {
+            let links = backlinks[index];
+            let mut score = p.log_base_weight * (1.0 + links).ln()
                 + type_weight(note.note.note_type(), &note.path, p);
             if let Some(&count) = lookups.and_then(|map| map.get(&note.path)) {
                 score += p.lookup_weight * (1.0 + count as f32).ln();
             }
-            if links < p.fresh_until_backlinks
+            if raw_backlinks[index] < p.fresh_until_backlinks
                 && let Some(date) = [note.note.created(), note.note.checked()]
                     .into_iter()
                     .flatten()
@@ -141,7 +156,7 @@ pub fn importance(
             .map(|i| score[i])
             .fold(0.0f32, f32::max);
         for i in critical_notes {
-            score[i] = top + 1.0 + (1.0 + backlinks[i] as f32).ln();
+            score[i] = top + 1.0 + (1.0 + backlinks[i]).ln();
         }
     }
     // Entry pages are the least important, whatever their type or date: minimum size, last rank.
@@ -319,5 +334,26 @@ mod tests {
         assert_eq!(world_radius(0.0), 4.0);
         assert!(world_radius(2.0) > 4.0 && world_radius(2.0) < 18.0);
         assert_eq!(world_radius(100.0), 18.0);
+    }
+
+    #[test]
+    fn session_backlinks_contribute_lightly() {
+        let notes = vec![
+            note("files/none.md", "type: file"),
+            note("files/from_session.md", "type: file"),
+            note("files/from_note.md", "type: file"),
+            note("sessions/2026-12-08-s.md", "type: session"),
+            note("decisions/d.md", "type: decision"),
+        ];
+        let edges = [(3, 1), (4, 2)];
+        let got = run(&notes, &edges, &[]);
+        assert!(
+            got.score[1] > got.score[0],
+            "session backlink still adds heat"
+        );
+        assert!(
+            got.score[2] > got.score[1],
+            "regular backlink outweighs session backlink"
+        );
     }
 }
