@@ -80,6 +80,8 @@ pub struct Snapshot {
     pub obsidian_installed: bool,
     /// `[vault] critical_paths` from room.toml: path prefixes whose notes lead the graph.
     pub critical: Vec<String>,
+    /// Stable per-vault seed for the region map (see `memory_read::map_seed`).
+    pub map_seed: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2062,6 +2064,7 @@ pub(crate) mod tests {
             notes,
             obsidian_installed: false,
             critical: Vec::new(),
+            map_seed: 0,
         }
     }
 

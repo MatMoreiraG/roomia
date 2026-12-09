@@ -44,12 +44,58 @@ pub fn read(room_path: &Path, include_logs: bool) -> Result<Snapshot, String> {
         }
         notes.sort_by(|a, b| a.path.cmp(&b.path));
     }
+    let folders: Vec<String> = notes
+        .iter()
+        .filter_map(|note| note.path.split_once('/').map(|(top, _)| top.to_owned()))
+        .collect();
+    let first_commit = first_commit(vault.root());
+    let map_seed = map_seed(first_commit.as_deref(), &folders);
     Ok(Snapshot {
         vault_root: vault.root().to_owned(),
         notes,
         obsidian_installed: find_obsidian().is_some(),
         critical: vault.critical_paths(),
+        map_seed,
     })
+}
+
+/// First line of `git rev-list --max-parents=0 HEAD` in `dir`; `None` if git fails.
+fn first_commit(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// FNV-1a 64 over `first_commit` (or "") + `\0` + folder names joined by `\0`.
+/// The function sorts and dedups the names itself, so input order never matters.
+pub fn map_seed(first_commit: Option<&str>, top_folders: &[String]) -> u64 {
+    let mut names: Vec<&str> = top_folders.iter().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    feed(first_commit.unwrap_or("").as_bytes());
+    feed(&[0]);
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            feed(&[0]);
+        }
+        feed(name.as_bytes());
+    }
+    hash
 }
 
 pub fn create_user_note(room_path: &Path) -> Result<String, String> {
@@ -153,6 +199,19 @@ fn open_room(path: &Path) -> Result<Room, String> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+
+    #[test]
+    fn map_seed_is_deterministic_and_sensitive() {
+        let f = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = super::map_seed(Some("abc"), &f(&["notes", "user"]));
+        assert_eq!(a, super::map_seed(Some("abc"), &f(&["notes", "user"])));
+        assert_ne!(a, super::map_seed(Some("abd"), &f(&["notes", "user"])));
+        assert_ne!(a, super::map_seed(Some("abc"), &f(&["notes", "users"])));
+        assert_eq!(a, super::map_seed(Some("abc"), &f(&["user", "notes", "user"])));
+        let none = super::map_seed(None, &f(&["notes", "user"]));
+        assert_eq!(none, super::map_seed(None, &f(&["notes", "user"])));
+        assert_ne!(none, a);
+    }
 
     use super::*;
 
