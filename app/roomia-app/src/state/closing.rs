@@ -178,6 +178,7 @@ mod tests {
             estimate_minutes: None,
             handoff: false,
             unread: false,
+            chair_freed: false,
             stale: false,
             progress: None,
             error: None,

@@ -134,6 +134,10 @@ pub struct JobView {
     pub estimate_minutes: Option<f64>,
     pub handoff: bool,
     pub unread: bool,
+    /// The user cleared this finished job from its chair tile (`roomia job dismiss`). The
+    /// result may still be unread; only the chair shows free.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub chair_freed: bool,
     /// The projected status differs from the record on disk.
     pub stale: bool,
     pub progress: Option<String>,

@@ -31,6 +31,7 @@ use gpui::{
 use crate::{
     state::{
         Details, Shell,
+        chair_x::ChairPrompt,
         dropdown::Dropdown,
         graph_prepare::PreviewJob,
         job_read,
@@ -171,6 +172,8 @@ pub struct RoomiaApp {
     room_read_revision: u64,
     /// The Jobs tab: history rows, the open panel and loaded details.
     jobs: JobsTab,
+    /// The chair tile asking "Cancel this job?" after its X was pressed.
+    chair_prompt: ChairPrompt,
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
@@ -312,6 +315,7 @@ impl RoomiaApp {
             room_read: None,
             room_read_revision: 0,
             jobs: JobsTab::default(),
+            chair_prompt: ChairPrompt::default(),
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,

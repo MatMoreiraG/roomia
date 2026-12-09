@@ -67,10 +67,31 @@ fn read_capped(path: &Path, limit: u64) -> Option<(String, bool)> {
     Some((text, cut))
 }
 
-fn cancel_command(binary: &Path, room: &Path, id: &str) -> Command {
-    let mut command = Command::new(binary);
-    command.arg("--room").arg(room).args(["job", "cancel", id]);
-    command
+/// The two job commands the app runs: `roomia job cancel` and `roomia job dismiss`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobCommand {
+    /// Stop a running, waiting or queued job.
+    Cancel,
+    /// Free the chair a finished job still shows in. The result stays unread for the leader.
+    Dismiss,
+}
+
+impl JobCommand {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Dismiss => "dismiss",
+        }
+    }
+}
+
+fn job_command(binary: &Path, room: &Path, command: JobCommand, id: &str) -> Command {
+    let mut child = Command::new(binary);
+    child
+        .arg("--room")
+        .arg(room)
+        .args(["job", command.verb(), id]);
+    child
 }
 
 /// `roomia --room ROOM job cancel ID`. Blocks until the child exits or `timeout`
@@ -81,9 +102,21 @@ pub fn cancel(
     id: &str,
     timeout: Duration,
 ) -> Result<(), String> {
+    run(binary, room, JobCommand::Cancel, id, timeout)
+}
+
+/// `roomia --room ROOM job cancel|dismiss ID`. Blocks until the child exits or `timeout` runs
+/// out.
+pub fn run(
+    binary: Result<PathBuf, String>,
+    room: &Path,
+    command: JobCommand,
+    id: &str,
+    timeout: Duration,
+) -> Result<(), String> {
     let binary = binary.map_err(|error| format!("No roomia binary\n{error}"))?;
     let binary = std::path::absolute(binary).map_err(|error| error.to_string())?;
-    let output = capture(cancel_command(&binary, room, id), timeout)
+    let output = capture(job_command(&binary, room, command, id), timeout)
         .map_err(|error| format!("{error:#}"))?;
     output
         .ensure_success("roomia")
@@ -100,11 +133,23 @@ mod tests {
     fn cancel_passes_room_and_id_as_separate_arguments() {
         let binary = Path::new("/opt/roomia app/roomia");
         let room = Path::new("/work/room $(foo)");
-        let command = cancel_command(binary, room, "ab12c");
+        let command = job_command(binary, room, JobCommand::Cancel, "ab12c");
         assert_eq!(command.get_program(), binary.as_os_str());
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["--room", room.to_str().unwrap(), "job", "cancel", "ab12c"].map(OsStr::new),
+        );
+    }
+
+    #[test]
+    fn dismiss_passes_room_and_id_as_separate_arguments() {
+        let binary = Path::new("/opt/roomia app/roomia");
+        let room = Path::new("/work/room; rm -rf x");
+        let command = job_command(binary, room, JobCommand::Dismiss, "ab12c");
+        assert_eq!(command.get_program(), binary.as_os_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--room", room.to_str().unwrap(), "job", "dismiss", "ab12c"].map(OsStr::new),
         );
     }
 
