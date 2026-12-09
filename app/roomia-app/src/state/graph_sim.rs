@@ -1,10 +1,26 @@
 //! The Memory tab graph's physics and camera, with no GPUI types.
 //!
 //! [`GraphSim`] is a force-directed layout: springs along links, many-body repulsion through a
-//! Barnes-Hut quadtree, a pull of each node toward its folder's anchor, a weak pull toward the
-//! centre, velocity damping and cooling (`alpha`). One [`GraphSim::step`] is one fixed tick; the
-//! same seed, graph and inputs always give the same positions. It falls asleep when it has cooled
-//! and its nodes barely move, and stays asleep until it is woken (drag, new data, resize).
+//! Barnes-Hut quadtree, velocity damping and cooling (`alpha`). One [`GraphSim::step`] is one
+//! fixed tick; the same seed, graph and inputs always give the same positions. It falls asleep
+//! when it has cooled and its nodes barely move, and stays asleep until it is woken (drag, new
+//! data, resize).
+//!
+//! With a biome map (`GraphInput::map`, the normal case) the layout works in map units and every
+//! note lives in its folder's region:
+//! - a new note is born at [`BiomeMap::spawn`] inside its region (important notes nearer the
+//!   core), so a graph too big for physics is already laid out, without a single step;
+//! - repulsion acts within a region only, and a weak pull draws each note toward its region's
+//!   core;
+//! - the coast is a wall: a step that would leave the region slides along it or stops, and a
+//!   note outside (dropped there by a drag) is pulled back in, cooled or not;
+//! - a link across regions pulls with a capped force, so linked notes lean toward the facing
+//!   coasts instead of dragging regions together;
+//! - each region scales its repulsion and link length to its note count and area, so a crowded
+//!   region packs tighter instead of spilling over and a sparse one spreads out.
+//!
+//! Without a map (tests, a graph with no notes yet) the nodes are laid out freely around the
+//! origin with a weak centre pull.
 //!
 //! [`SimRunner`] steps a sim on its own thread at a fixed rate and publishes positions. While the
 //! sim sleeps the thread blocks on its command channel, so an idle graph costs nothing.
@@ -22,6 +38,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::graph_map::{BiomeMap, OCEAN};
+
 pub type Vec2 = [f32; 2];
 
 /// Tuning of the forces. World units are roughly logical pixels at zoom 1.
@@ -33,9 +51,9 @@ pub struct Params {
     pub charge: f32,
     /// Barnes-Hut opening angle: a cell is treated as one body when `size / distance < theta`.
     pub theta: f32,
-    /// Pull toward the folder's anchor.
-    pub anchor_strength: f32,
-    /// Pull toward the origin.
+    /// Pull toward the region's core (with a map).
+    pub core_strength: f32,
+    /// Pull toward the origin (without a map).
     pub center_strength: f32,
     /// Share of the velocity lost every tick.
     pub velocity_decay: f32,
@@ -72,7 +90,7 @@ impl Default for Params {
             link_distance: 42.0,
             charge: -70.0,
             theta: 0.9,
-            anchor_strength: 0.05,
+            core_strength: 0.05,
             center_strength: 0.012,
             velocity_decay: 0.4,
             // About 300 ticks (five seconds at 60 Hz) from 1 to `alpha_min`.
@@ -84,21 +102,44 @@ impl Default for Params {
     }
 }
 
-/// The graph handed to a sim: one key and folder group per node, and links by node index.
+/// The graph handed to a sim: one key per node, links by node index and, normally, the biome map
+/// the nodes live in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GraphInput {
     pub keys: Vec<String>,
-    pub groups: Vec<usize>,
-    /// How many groups there are; anchors sit evenly on a circle.
-    pub group_count: usize,
     pub edges: Vec<(usize, usize)>,
-    /// Nodes born at the centre of the map instead of near their folder anchor.
+    /// Entry pages: born at the map's centre, and with a map no force moves them (they have no
+    /// links either, see `graph_entry`).
     pub center: Vec<bool>,
+    /// The biome map, in the same world units as the positions. `None` lays the nodes out
+    /// freely around the origin.
+    pub map: Option<Arc<BiomeMap>>,
+    /// Per node, its region in `map` ([`OCEAN`] for none, which holds it still like an entry
+    /// page). Missing entries count as none.
+    pub regions: Vec<u8>,
+    /// Per node, its place among its region's notes by importance, 0 (the best) to 1: where
+    /// [`BiomeMap::spawn`] puts it. See `map_level::region_slots`.
+    pub spawn_rank: Vec<f32>,
 }
 
 /// Alpha after new data arrives in a running layout: warm enough to place new nodes, cool
 /// enough to keep the rest where the eye left it.
 const REHEAT: f32 = 0.4;
+/// Share of a region's equal-area radius its notes fill when they settle: the rest is a margin
+/// to the coast, so the wall holds back only the notes links pull outward.
+const REGION_FILL: f32 = 0.8;
+/// Bounds on a region's repulsion scale. Below 1 a crowded region packs tighter; above, a sparse
+/// one spreads out (links up to √1.5 ≈ 1.22 times longer).
+const REGION_CHARGE: (f32, f32) = (1e-3, 1.5);
+/// The most a link across regions is stretched for its pull, in units of its rest length:
+/// enough to lean the two notes toward the facing coasts, not to drag them onto the coast.
+const CROSS_STRETCH: f32 = 1.0;
+/// Pull per tick toward the core for a note outside its region. Not cooled by `alpha`, so a note
+/// dropped in the ocean always goes home.
+const WALL_PULL: f32 = 0.02;
+/// Ticks a woken sim may keep stepping because a note is still outside its region, after it
+/// has otherwise cooled. A guard: a note pulled home gets there in well under a hundred.
+const HOMING_TICKS: u32 = 600;
 /// Alpha kept while a node is held.
 const DRAG_ALPHA: f32 = 0.3;
 /// Deepest quadtree level; deeper points share a cell.
@@ -108,6 +149,21 @@ const NONE: u32 = u32::MAX;
 /// single quiet tick can be a turning point; a few in a row is a layout that has settled.
 pub const SETTLE_TICKS: u32 = 8;
 
+/// A set of nodes that repel each other and are pulled toward one point: a region of the map,
+/// or the whole graph without a map.
+#[derive(Clone, Debug)]
+struct Zone {
+    /// The region of the map, `None` without a map.
+    region: Option<u8>,
+    /// Where the pull draws the nodes: the region's core, or the origin.
+    core: Vec2,
+    /// Pull toward `core` per unit of distance, before cooling.
+    pull: f32,
+    /// Repulsion scale; link rest lengths scale with its square root, so the layout keeps its
+    /// shape and only its size changes.
+    charge: f32,
+}
+
 #[derive(Clone)]
 pub struct GraphSim {
     params: Params,
@@ -115,13 +171,23 @@ pub struct GraphSim {
     keys: Vec<String>,
     pos: Vec<Vec2>,
     vel: Vec<Vec2>,
-    groups: Vec<usize>,
-    anchors: Vec<Vec2>,
     edges: Vec<(u32, u32)>,
     center: Vec<bool>,
+    map: Option<Arc<BiomeMap>>,
+    /// Per node, as given (see [`GraphInput::regions`]).
+    regions: Vec<u8>,
+    spawn_rank: Vec<f32>,
+    zones: Vec<Zone>,
+    /// Per node, its index in `zones`, or `NONE` for a node no force moves.
+    zone_of: Vec<u32>,
+    /// Per zone, its nodes in index order.
+    members: Vec<Vec<u32>>,
     /// Per link: its strength and the share of the correction the target takes.
     link_strength: Vec<f32>,
     link_bias: Vec<f32>,
+    /// Per link: its rest length, and the most stretch its pull counts (links across regions).
+    link_rest: Vec<f32>,
+    link_reach: Vec<f32>,
     degree: Vec<u32>,
     alpha: f32,
     alpha_target: f32,
@@ -131,7 +197,14 @@ pub struct GraphSim {
     /// Ticks in a row with the nodes under `sleep_energy` while cool (see [`SETTLE_TICKS`]).
     quiet: u32,
     steps: u64,
+    /// Notes outside their region at the last tick, and the ticks spent cooled waiting for
+    /// them (see [`HOMING_TICKS`]).
+    outside: usize,
+    homing: u32,
     tree: QuadTree,
+    /// Per-tick scratch: one zone's positions, and whether each node was inside its region.
+    scratch: Vec<Vec2>,
+    inside: Vec<bool>,
 }
 
 impl fmt::Debug for GraphSim {
@@ -139,6 +212,7 @@ impl fmt::Debug for GraphSim {
         f.debug_struct("GraphSim")
             .field("nodes", &self.pos.len())
             .field("edges", &self.edges.len())
+            .field("map", &self.map.is_some())
             .field("alpha", &self.alpha)
             .field("asleep", &self.asleep)
             .field("steps", &self.steps)
@@ -154,12 +228,18 @@ impl GraphSim {
             keys: Vec::new(),
             pos: Vec::new(),
             vel: Vec::new(),
-            groups: Vec::new(),
-            anchors: Vec::new(),
             edges: Vec::new(),
             center: Vec::new(),
+            map: None,
+            regions: Vec::new(),
+            spawn_rank: Vec::new(),
+            zones: Vec::new(),
+            zone_of: Vec::new(),
+            members: Vec::new(),
             link_strength: Vec::new(),
             link_bias: Vec::new(),
+            link_rest: Vec::new(),
+            link_reach: Vec::new(),
             degree: Vec::new(),
             alpha: 1.0,
             alpha_target: 0.0,
@@ -168,7 +248,11 @@ impl GraphSim {
             energy: 0.0,
             quiet: 0,
             steps: 0,
+            outside: 0,
+            homing: 0,
             tree: QuadTree::default(),
+            scratch: Vec::new(),
+            inside: Vec::new(),
         };
         sim.set_graph(input, false);
         sim.alpha = 1.0;
@@ -176,11 +260,13 @@ impl GraphSim {
     }
 
     /// Replaces the graph. With `keep`, nodes whose key is already here keep their position and
-    /// speed; new ones start next to a placed neighbour, else near their folder's anchor.
+    /// speed; new ones start next to a placed neighbour (in the same region), else where the map
+    /// spawns them (without a map, around the origin).
     pub fn set_graph(&mut self, input: &GraphInput, keep: bool) {
         let n = input.keys.len();
+        let old_keys = std::mem::take(&mut self.keys);
         let old: HashMap<&str, usize> = if keep {
-            self.keys
+            old_keys
                 .iter()
                 .enumerate()
                 .map(|(index, key)| (key.as_str(), index))
@@ -188,24 +274,15 @@ impl GraphSim {
         } else {
             HashMap::new()
         };
-        let group_count = input.group_count.max(1);
-        let radius = 70.0 + 16.0 * (n as f32).sqrt();
-        self.anchors = (0..group_count)
-            .map(|group| {
-                if group_count == 1 {
-                    return [0.0, 0.0];
-                }
-                let angle = -std::f32::consts::FRAC_PI_2
-                    + std::f32::consts::TAU * group as f32 / group_count as f32;
-                [angle.cos() * radius, angle.sin() * radius]
-            })
+        self.map = input.map.clone();
+        self.regions = (0..n)
+            .map(|index| input.regions.get(index).copied().unwrap_or(OCEAN))
             .collect();
-        self.groups = input
-            .groups
-            .iter()
-            .map(|group| (*group).min(group_count - 1))
-            .chain(std::iter::repeat(0))
-            .take(n)
+        self.spawn_rank = (0..n)
+            .map(|index| input.spawn_rank.get(index).copied().unwrap_or(0.5))
+            .collect();
+        self.center = (0..n)
+            .map(|index| input.center.get(index).copied().unwrap_or(false))
             .collect();
         self.edges = input
             .edges
@@ -236,54 +313,82 @@ impl GraphSim {
                 from / (from + to)
             })
             .collect();
+        self.build_zones(n);
 
         let mut pos = vec![[f32::NAN, f32::NAN]; n];
         let mut vel = vec![[0.0, 0.0]; n];
+        let mut known = 0;
         for (index, key) in input.keys.iter().enumerate() {
             if let Some(&before) = old.get(key.as_str())
                 && let Some(&point) = self.pos.get(before)
             {
                 pos[index] = point;
                 vel[index] = self.vel[before];
+                known += 1;
             }
         }
-        // New nodes: beside a placed neighbour if there is one, else near the folder anchor.
+        // Linked nodes, in link order, to start a new node beside a placed neighbour. With a
+        // map, a whole new graph is spawned by the map instead, the same layout a graph over the
+        // physics cap keeps.
+        let neighbours = (known < n && (known > 0 || self.map.is_none())).then(|| {
+            let mut lists = vec![Vec::new(); n];
+            for &(from, to) in &self.edges {
+                lists[from as usize].push(to);
+                lists[to as usize].push(from);
+            }
+            lists
+        });
         for index in 0..n {
             if !pos[index][0].is_nan() {
                 continue;
             }
-            let mut random = Random::new(self.seed ^ hash(&input.keys[index]));
-            let neighbour = self.edges.iter().find_map(|&(from, to)| {
-                let other = if from as usize == index {
-                    to as usize
-                } else if to as usize == index {
-                    from as usize
-                } else {
-                    return None;
-                };
-                (!pos[other][0].is_nan()).then_some(pos[other])
+            let key_hash = hash(&input.keys[index]);
+            let mut random = Random::new(self.seed ^ key_hash);
+            let neighbour = neighbours.as_ref().and_then(|lists| {
+                lists[index].iter().find_map(|&other| {
+                    let other = other as usize;
+                    (!pos[other][0].is_nan() && self.zone_of[other] == self.zone_of[index])
+                        .then_some(pos[other])
+                })
             });
-            let (base, spread) = match neighbour {
-                Some(point) => (point, self.params.link_distance * 0.5),
-                None if input.center.get(index).copied().unwrap_or(false) => {
-                    ([0.0, 0.0], self.params.link_distance * 0.5)
-                }
-                None => (
-                    self.anchors[self.groups[index]],
-                    self.params.link_distance * (1.0 + (n as f32).sqrt() * 0.15),
-                ),
+            let zone = self.zone_of[index];
+            let scale = self
+                .zones
+                .get(zone as usize)
+                .map_or(1.0, |zone| zone.charge.sqrt());
+            let jitter = |base: Vec2, spread: f32, random: &mut Random| {
+                let angle = random.next() * std::f32::consts::TAU;
+                let distance = spread * random.next().sqrt();
+                [
+                    base[0] + angle.cos() * distance,
+                    base[1] + angle.sin() * distance,
+                ]
             };
-            let angle = random.next() * std::f32::consts::TAU;
-            let distance = spread * random.next().sqrt();
-            pos[index] = [
-                base[0] + angle.cos() * distance,
-                base[1] + angle.sin() * distance,
-            ];
+            let near = self.params.link_distance * 0.5 * scale;
+            pos[index] = match (&self.map, self.zone(index)) {
+                // In a region: beside a placed neighbour if that spot is on the land, else
+                // where the map spawns the note.
+                (Some(map), Some(region)) => neighbour
+                    .map(|point| jitter(point, near, &mut random))
+                    .filter(|&point| map.inside(region, point))
+                    .unwrap_or_else(|| map.spawn(region, key_hash, self.spawn_rank[index])),
+                // Entry pages and notes without land: the map's centre.
+                (Some(_), None) => jitter([0.0, 0.0], near, &mut random),
+                (None, _) => match neighbour {
+                    Some(point) => jitter(point, near, &mut random),
+                    None if self.center[index] => jitter([0.0, 0.0], near, &mut random),
+                    None => jitter(
+                        [0.0, 0.0],
+                        self.params.link_distance * (1.0 + (n as f32).sqrt() * 0.15),
+                        &mut random,
+                    ),
+                },
+            };
         }
         self.pos = pos;
         self.vel = vel;
+        self.inside = vec![true; n];
         self.keys = input.keys.clone();
-        self.center = input.center.clone();
         if self.pinned.is_some_and(|(node, _)| node >= n) {
             self.pinned = None;
         }
@@ -293,18 +398,96 @@ impl GraphSim {
         self.wake();
     }
 
+    /// The region a node lives in, if it is held in one (with a map, not an entry page).
+    fn zone(&self, node: usize) -> Option<u8> {
+        self.zones
+            .get(self.zone_of[node] as usize)
+            .and_then(|zone| zone.region)
+    }
+
+    /// Sorts the nodes into zones and sets each link's rest length and reach. Needs `map`,
+    /// `regions`, `center` and `edges` for `n` nodes.
+    fn build_zones(&mut self, n: usize) {
+        let charge = self.params.charge.abs().max(1e-6);
+        match &self.map {
+            None => {
+                self.zones = vec![Zone {
+                    region: None,
+                    core: [0.0, 0.0],
+                    pull: self.params.center_strength,
+                    charge: 1.0,
+                }];
+                self.zone_of = vec![0; n];
+                self.members = vec![(0..n as u32).collect()];
+            }
+            Some(map) => {
+                let count = map.regions.len();
+                self.zone_of = vec![NONE; n];
+                self.members = vec![Vec::new(); count];
+                for node in 0..n {
+                    let region = self.regions[node] as usize;
+                    if !self.center[node] && region < count {
+                        self.zone_of[node] = region as u32;
+                        self.members[region].push(node as u32);
+                    }
+                }
+                // A region's notes settle into a disc of radius √(N·|charge|·scale / pull)
+                // around the core (2D repulsion against a linear pull fills a disc evenly), so
+                // the scale that fills `REGION_FILL` of the region's equal-area radius is:
+                self.zones = map
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .map(|(id, region)| {
+                        let area = region.cells as f32 * map.cell * map.cell;
+                        let radius2 = area / std::f32::consts::PI * REGION_FILL * REGION_FILL;
+                        let notes = self.members[id].len().max(1) as f32;
+                        Zone {
+                            region: Some(id as u8),
+                            core: region.core,
+                            pull: self.params.core_strength,
+                            charge: (radius2 * self.params.core_strength / (notes * charge))
+                                .clamp(REGION_CHARGE.0, REGION_CHARGE.1),
+                        }
+                    })
+                    .collect();
+            }
+        }
+        let scale = |zone: u32| {
+            self.zones
+                .get(zone as usize)
+                .map_or(1.0, |zone| zone.charge.sqrt())
+        };
+        let (rest, reach): (Vec<f32>, Vec<f32>) = self
+            .edges
+            .iter()
+            .map(|&(from, to)| {
+                let (a, b) = (self.zone_of[from as usize], self.zone_of[to as usize]);
+                if a == b {
+                    (self.params.link_distance * scale(a), f32::INFINITY)
+                } else {
+                    let rest = self.params.link_distance * scale(if a == NONE { b } else { a });
+                    (rest, rest * CROSS_STRETCH)
+                }
+            })
+            .unzip();
+        self.link_rest = rest;
+        self.link_reach = reach;
+    }
+
     /// Starts again from the seeded layout.
     pub fn reset(&mut self) {
         let input = GraphInput {
             keys: std::mem::take(&mut self.keys),
-            groups: self.groups.clone(),
-            group_count: self.anchors.len(),
             edges: self
                 .edges
                 .iter()
                 .map(|&(from, to)| (from as usize, to as usize))
                 .collect(),
             center: self.center.clone(),
+            map: self.map.clone(),
+            regions: self.regions.clone(),
+            spawn_rank: self.spawn_rank.clone(),
         };
         self.pos.clear();
         self.vel.clear();
@@ -329,6 +512,7 @@ impl GraphSim {
     pub fn wake(&mut self) {
         self.asleep = false;
         self.quiet = 0;
+        self.homing = 0;
         self.alpha = self.alpha.max(self.params.alpha_min * 20.0);
     }
 
@@ -342,6 +526,7 @@ impl GraphSim {
         self.alpha = self.alpha.max(DRAG_ALPHA);
         self.asleep = false;
         self.quiet = 0;
+        self.homing = 0;
     }
 
     /// Lets the held node go with the speed it was dragged at.
@@ -363,14 +548,23 @@ impl GraphSim {
         let n = self.pos.len();
         let alpha = self.alpha;
         let params = self.params;
-        if n > 1 {
-            self.tree.build(&self.pos);
-            let strength = params.charge * alpha;
-            let theta2 = params.theta * params.theta;
-            for index in 0..n {
-                let push = self.tree.force(index, self.pos[index], strength, theta2);
-                self.vel[index][0] += push[0];
-                self.vel[index][1] += push[1];
+        let theta2 = params.theta * params.theta;
+        // Repulsion, within each zone: one quadtree per zone, built into the same storage.
+        for (zone, members) in self.zones.iter().zip(&self.members) {
+            if members.len() < 2 {
+                continue;
+            }
+            self.scratch.clear();
+            self.scratch
+                .extend(members.iter().map(|&node| self.pos[node as usize]));
+            self.tree.build(&self.scratch);
+            let strength = params.charge * alpha * zone.charge;
+            for (local, &node) in members.iter().enumerate() {
+                let push = self
+                    .tree
+                    .force(local, self.scratch[local], strength, theta2);
+                self.vel[node as usize][0] += push[0];
+                self.vel[node as usize][1] += push[1];
             }
         }
         for (link, &(from, to)) in self.edges.iter().enumerate() {
@@ -381,7 +575,8 @@ impl GraphSim {
                 (x, y) = jiggle(link as u64);
             }
             let length = (x * x + y * y).sqrt();
-            let pull = (length - params.link_distance) / length * alpha * self.link_strength[link];
+            let stretch = (length - self.link_rest[link]).min(self.link_reach[link]);
+            let pull = stretch / length * alpha * self.link_strength[link];
             x *= pull;
             y *= pull;
             let bias = self.link_bias[link];
@@ -390,13 +585,27 @@ impl GraphSim {
             self.vel[from][0] += x * (1.0 - bias);
             self.vel[from][1] += y * (1.0 - bias);
         }
-        let anchor = params.anchor_strength * alpha;
-        let center = params.center_strength * alpha;
+        // The pull toward the core (or the origin). A node outside its region is pulled home
+        // whether the layout has cooled or not.
+        let mut outside = 0;
         for index in 0..n {
-            let home = self.anchors[self.groups[index]];
-            let [x, y] = self.pos[index];
-            self.vel[index][0] += (home[0] - x) * anchor - x * center;
-            self.vel[index][1] += (home[1] - y) * anchor - y * center;
+            let Some(zone) = self.zones.get(self.zone_of[index] as usize) else {
+                continue;
+            };
+            let p = self.pos[index];
+            let inside = match (&self.map, zone.region) {
+                (Some(map), Some(region)) => map.inside(region, p),
+                _ => true,
+            };
+            self.inside[index] = inside;
+            let pull = if inside {
+                zone.pull * alpha
+            } else {
+                outside += 1;
+                WALL_PULL.max(zone.pull * alpha)
+            };
+            self.vel[index][0] += (zone.core[0] - p[0]) * pull;
+            self.vel[index][1] += (zone.core[1] - p[1]) * pull;
         }
         let mut energy = 0.0;
         let keep = 1.0 - params.velocity_decay;
@@ -416,6 +625,13 @@ impl GraphSim {
                 let scale = params.max_speed / speed2.sqrt();
                 v = [v[0] * scale, v[1] * scale];
             }
+            if self.inside[index]
+                && let Some(map) = &self.map
+                && let Some(zone) = self.zones.get(self.zone_of[index] as usize)
+                && let Some(region) = zone.region
+            {
+                v = wall(map, region, zone.core, self.pos[index], v);
+            }
             self.vel[index] = v;
             self.pos[index][0] += v[0];
             self.pos[index][1] += v[1];
@@ -424,16 +640,28 @@ impl GraphSim {
         self.energy = if n == 0 { 0.0 } else { energy / n as f32 };
         self.alpha += (self.alpha_target - self.alpha) * params.alpha_decay;
         self.steps += 1;
+        self.outside = outside;
         if self.alpha < 0.05 && self.energy < params.sleep_energy {
             self.quiet += 1;
         } else {
             self.quiet = 0;
         }
-        let cooled = self.alpha < params.alpha_min || self.quiet >= SETTLE_TICKS;
+        let mut cooled = self.alpha < params.alpha_min || self.quiet >= SETTLE_TICKS;
+        // Cooled with a note still outside its region: keep going until it is home (bounded).
+        if cooled && outside > 0 && self.homing < HOMING_TICKS {
+            self.homing += 1;
+            cooled = false;
+        }
         if self.pinned.is_none() && cooled {
             self.asleep = true;
             self.vel.fill([0.0, 0.0]);
         }
+    }
+
+    /// Nodes outside their region at the last step.
+    #[cfg(test)]
+    pub fn outside(&self) -> usize {
+        self.outside
     }
 
     /// Repulsion on one node computed against every other node, for checking the quadtree.
@@ -453,6 +681,28 @@ impl GraphSim {
         }
         push
     }
+}
+
+/// The coast as a wall for a node inside `region` at `at` about to move by `step`: a step that
+/// stays on the land is kept; one that would leave it loses its part pointing away from the
+/// core, so the node slides along the coast; if even that leaves, the node stops.
+fn wall(map: &BiomeMap, region: u8, core: Vec2, at: Vec2, step: Vec2) -> Vec2 {
+    if map.inside(region, [at[0] + step[0], at[1] + step[1]]) {
+        return step;
+    }
+    let out = [at[0] - core[0], at[1] - core[1]];
+    let length = (out[0] * out[0] + out[1] * out[1]).sqrt();
+    if length > 0.0 {
+        let unit = [out[0] / length, out[1] / length];
+        let away = step[0] * unit[0] + step[1] * unit[1];
+        if away > 0.0 {
+            let slide = [step[0] - away * unit[0], step[1] - away * unit[1]];
+            if map.inside(region, [at[0] + slide[0], at[1] + slide[1]]) {
+                return slide;
+            }
+        }
+    }
+    [0.0, 0.0]
 }
 
 /// A deterministic nudge for points on top of each other.
@@ -1094,11 +1344,65 @@ mod tests {
         }
         GraphInput {
             keys,
-            groups: node_groups,
-            group_count: groups,
             edges,
-            center: Vec::new(),
+            ..GraphInput::default()
         }
+    }
+
+    /// The folder `synthetic` gives node `index`.
+    fn group_of(index: usize, groups: usize) -> usize {
+        index % groups
+    }
+
+    /// Folder names with fixed anchors, in lattice order (centre, then ring 1).
+    const MAP_FOLDERS: [&str; 7] = [
+        "concepts",
+        "decisions",
+        "problems",
+        "agents",
+        "files",
+        "modules",
+        "knowledge",
+    ];
+
+    /// `input` (from [`synthetic`] with `groups` folders) laid out on a biome map: one region
+    /// per folder, weighted by note count, importance in index order.
+    pub(crate) fn mapped(mut input: GraphInput, groups: usize, seed: u64) -> GraphInput {
+        use crate::state::graph_map::{CatInput, MapInput, build};
+        use crate::state::map_level::region_slots;
+        let n = input.keys.len();
+        let folders: Vec<&str> = (0..n)
+            .map(|index| MAP_FOLDERS[group_of(index, groups)])
+            .collect();
+        let cats = (0..groups)
+            .map(|group| {
+                let notes = (0..n).filter(|&i| group_of(i, groups) == group).count() as u32;
+                CatInput {
+                    name: MAP_FOLDERS[group].to_owned(),
+                    weight: notes as f32,
+                    notes,
+                }
+            })
+            .collect();
+        let map = Arc::new(build(&MapInput { seed, cats }));
+        let ranks: Vec<u32> = (0..n as u32).collect();
+        let (regions, spawn_rank) = region_slots(&map, &folders, &ranks);
+        input.map = Some(map);
+        input.regions = regions;
+        input.spawn_rank = spawn_rank;
+        input
+    }
+
+    /// Share of the nodes that sit on their own region's land.
+    fn share_inside(sim: &GraphSim, input: &GraphInput) -> f32 {
+        let map = input.map.as_ref().unwrap();
+        let inside = sim
+            .positions()
+            .iter()
+            .zip(&input.regions)
+            .filter(|(p, region)| map.owner_at(**p) == Some(**region))
+            .count();
+        inside as f32 / sim.positions().len() as f32
     }
 
     fn distance(a: Vec2, b: Vec2) -> f32 {
@@ -1193,7 +1497,6 @@ mod tests {
         assert!(!woken.asleep());
         let mut grown = input.clone();
         grown.keys.push("late".into());
-        grown.groups.push(0);
         sim.set_graph(&grown, true);
         assert!(!sim.asleep());
         // And it settles again once the event is over.
@@ -1204,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn links_pull_together_and_folders_cluster() {
+    fn links_pull_together_without_a_map() {
         let input = synthetic(300, 5, 3);
         let mut sim = GraphSim::new(&input, 9, Params::default());
         settle(&mut sim, 2000);
@@ -1228,33 +1531,181 @@ mod tests {
             linked * 2.0 < unlinked,
             "linked {linked}, random {unlinked}"
         );
+    }
 
-        // Each node is nearer its own folder's centroid than the other folders' on average.
-        let mut centroids = [[0.0f32; 3]; 5];
-        for (index, group) in input.groups.iter().enumerate() {
-            centroids[*group][0] += pos[index][0];
-            centroids[*group][1] += pos[index][1];
-            centroids[*group][2] += 1.0;
+    #[test]
+    fn notes_settle_inside_their_regions() {
+        // About a third of the links cross folders, and every region is crowded or sparse.
+        for (n, groups) in [(300, 5), (1_500, 7), (40, 3)] {
+            let input = mapped(synthetic(n, groups, 3), groups, 11);
+            let mut sim = GraphSim::new(&input, 9, Params::for_nodes(n));
+            // Born inside.
+            assert_eq!(share_inside(&sim, &input), 1.0, "{n} spawned off their land");
+            let steps = settle(&mut sim, 5000);
+            assert!(sim.asleep(), "{n}: still awake after {steps} steps");
+            let inside = share_inside(&sim, &input);
+            assert!(inside >= 0.98, "{n}: {:.1}% inside", inside * 100.0);
+            assert_eq!(sim.outside(), 0);
+            // Linked notes still sit closer than random pairs of the same region.
+            let pos = sim.positions();
+            let same: Vec<&(usize, usize)> = input
+                .edges
+                .iter()
+                .filter(|(a, b)| input.regions[*a] == input.regions[*b])
+                .collect();
+            let linked =
+                same.iter().map(|&&(a, b)| distance(pos[a], pos[b])).sum::<f32>() / same.len() as f32;
+            let mut random = Random::new(5);
+            let mut pairs = 0.0;
+            let mut apart = 0.0;
+            while pairs < 500.0 {
+                let a = (random.next() * n as f32) as usize;
+                let b = (random.next() * n as f32) as usize;
+                if a != b && input.regions[a] == input.regions[b] {
+                    apart += distance(pos[a], pos[b]);
+                    pairs += 1.0;
+                }
+            }
+            assert!(linked < apart / pairs, "{n}: linked {linked}, random {}", apart / pairs);
         }
-        let centroids: Vec<Vec2> = centroids
-            .iter()
-            .map(|c| [c[0] / c[2], c[1] / c[2]])
-            .collect();
-        let nearest_own = input
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|(index, group)| {
-                let own = distance(pos[*index], centroids[**group]);
-                centroids
-                    .iter()
-                    .enumerate()
-                    .all(|(other, c)| other == **group || own <= distance(pos[*index], *c))
+    }
+
+    #[test]
+    fn an_isolated_note_sits_near_its_core_not_on_a_ring() {
+        // A crowded region of linked notes, with a few notes linked to nothing.
+        let mut input = synthetic(600, 3, 4);
+        let isolated: Vec<usize> = (0..600).step_by(37).collect();
+        input
+            .edges
+            .retain(|(a, b)| !isolated.contains(a) && !isolated.contains(b));
+        let input = mapped(input, 3, 5);
+        let map = input.map.clone().unwrap();
+        let mut sim = GraphSim::new(&input, 2, Params::default());
+        settle(&mut sim, 5000);
+        assert!(sim.asleep());
+        for &node in &isolated {
+            let region = &map.regions[input.regions[node] as usize];
+            let from_core = distance(sim.positions()[node], region.core);
+            assert!(
+                from_core <= region.radius,
+                "note {node} is {from_core} from the core of {} (radius {})",
+                region.name,
+                region.radius
+            );
+        }
+        // And no note is pushed onto the coast by its own region: the notes farther out than
+        // the radius are the ones a link to another region leans toward the facing coast.
+        let crosses = |node: usize| {
+            input.edges.iter().any(|&(a, b)| {
+                (a == node || b == node) && input.regions[a] != input.regions[b]
             })
+        };
+        let far: Vec<usize> = (0..600)
+            .filter(|&node| {
+                let region = &map.regions[input.regions[node] as usize];
+                distance(sim.positions()[node], region.core) > region.radius
+            })
+            .collect();
+        let far_home = far.iter().filter(|&&node| !crosses(node)).count();
+        assert!(far_home * 50 <= 600, "{far_home} of 600 notes on the coast");
+    }
+
+    #[test]
+    fn the_same_seed_gives_the_same_layout_on_the_map() {
+        let input = mapped(synthetic(240, 4, 7), 4, 3);
+        let mut first = GraphSim::new(&input, 42, Params::default());
+        let mut second = GraphSim::new(&input, 42, Params::default());
+        assert_eq!(first.positions(), second.positions());
+        for _ in 0..150 {
+            first.step();
+            second.step();
+        }
+        assert_eq!(first.positions(), second.positions());
+        // Another vault seed draws another map, so another layout.
+        let other_map = mapped(synthetic(240, 4, 7), 4, 4);
+        let mut other = GraphSim::new(&other_map, 42, Params::default());
+        for _ in 0..150 {
+            other.step();
+        }
+        assert_ne!(first.positions(), other.positions());
+    }
+
+    #[test]
+    fn over_the_node_cap_the_map_places_every_note_without_a_step() {
+        let input = mapped(synthetic(3_000, 6, 2), 6, 9);
+        let map = input.map.clone().unwrap();
+        // The layout a sim starts from, before any step, is the map's placement: every note on
+        // its land, where the map spawns it, the same every time.
+        let sim = GraphSim::new(&input, 1, Params::for_nodes(3_000));
+        assert_eq!(sim.steps(), 0);
+        for (node, p) in sim.positions().iter().enumerate() {
+            let region = input.regions[node];
+            assert!(map.inside(region, *p), "note {node} off its land");
+            let key = hash(&input.keys[node]);
+            assert_eq!(*p, map.spawn(region, key, input.spawn_rank[node]));
+        }
+        let again = GraphSim::new(&input, 7, Params::for_nodes(3_000));
+        assert_eq!(again.positions(), sim.positions());
+        // Over the cap the runner publishes that placement and never steps.
+        let runner = SimRunner::start(input.clone(), 1, Params::for_nodes(3_000));
+        runner.set_rate(60, 1_000);
+        let mut frame = Frame::default();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while frame.positions.len() != 3_000 || runner.latest(&mut frame) {
+            runner.latest(&mut frame);
+            assert!(Instant::now() < deadline, "no settled positions published");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!runner.latest(&mut frame), "ran over the cap");
+        assert!(frame.steps <= 1, "{} steps over the cap", frame.steps);
+        let inside = frame
+            .positions
+            .iter()
+            .zip(&input.regions)
+            .filter(|(p, region)| map.inside(**region, **p))
             .count();
-        // About a third of the links cross folders and chance would give one in five, so
-        // seven in ten shows the anchors at work.
-        assert!(nearest_own * 10 >= 300 * 7, "{nearest_own} of 300");
+        assert!(inside * 100 >= 3_000 * 98, "{inside} of 3000 inside");
+    }
+
+    #[test]
+    fn a_note_dropped_in_the_ocean_goes_home_and_the_coast_holds() {
+        let input = mapped(synthetic(200, 4, 6), 4, 2);
+        let map = input.map.clone().unwrap();
+        let mut sim = GraphSim::new(&input, 3, Params::default());
+        settle(&mut sim, 5000);
+        // Drag a note far out to sea and let go.
+        let (lo, _) = map.regions.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |acc, r| {
+            ([acc.0[0].min(r.bbox.0[0]), acc.0[1].min(r.bbox.0[1])], acc.1)
+        });
+        let sea = [lo[0] - 200.0, lo[1] - 200.0];
+        assert_eq!(map.owner_at(sea), None);
+        sim.pin(7, sea);
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert!(sim.outside() >= 1);
+        sim.release();
+        settle(&mut sim, 5000);
+        assert!(sim.asleep());
+        assert!(map.inside(input.regions[7], sim.positions()[7]), "note 7 did not go home");
+        assert!(share_inside(&sim, &input) >= 0.98);
+    }
+
+    #[test]
+    fn entry_pages_rest_at_the_map_centre() {
+        let mut input = mapped(synthetic(120, 3, 1), 3, 1);
+        input.keys.push("index.md".into());
+        input.regions.push(OCEAN);
+        input.spawn_rank.push(1.0);
+        input.center = vec![false; 121];
+        input.center[120] = true;
+        let mut sim = GraphSim::new(&input, 1, Params::default());
+        let start = sim.positions()[120];
+        assert!(distance(start, [0.0, 0.0]) <= Params::default().link_distance);
+        settle(&mut sim, 5000);
+        // No force moves it.
+        assert_eq!(sim.positions()[120], start);
     }
 
     #[test]
@@ -1285,10 +1736,8 @@ mod tests {
     fn coincident_points_do_not_break_the_tree() {
         let input = GraphInput {
             keys: (0..5).map(|i| i.to_string()).collect(),
-            groups: vec![0; 5],
-            group_count: 1,
             edges: vec![(0, 1)],
-            center: Vec::new(),
+            ..GraphInput::default()
         };
         let mut sim = GraphSim::new(&input, 1, Params::default());
         sim.pos.fill([3.0, 3.0]);
@@ -1341,7 +1790,6 @@ mod tests {
         let before = sim.positions().to_vec();
         let mut bigger = input.clone();
         bigger.keys.push("new".into());
-        bigger.groups.push(1);
         bigger.edges.push((80, 10));
         sim.set_graph(&bigger, true);
         assert!(!sim.asleep());
@@ -1350,7 +1798,6 @@ mod tests {
         // Removing a node maps the rest by key.
         let mut smaller = input.clone();
         smaller.keys.remove(0);
-        smaller.groups.remove(0);
         smaller.edges = Vec::new();
         sim.set_graph(&smaller, true);
         assert_eq!(sim.positions()[0], before[1]);
@@ -1426,7 +1873,6 @@ mod tests {
         runner.release();
         let mut more = input;
         more.keys.push("late".into());
-        more.groups.push(0);
         runner.set_graph(more);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -1514,21 +1960,29 @@ mod tests {
     #[ignore = "timing; run by hand in release"]
     fn sim_step_cost() {
         for n in [300, 5_000, 50_000] {
-            let input = synthetic(n, 5, 1);
-            let mut sim = GraphSim::new(&input, 1, Params::default());
-            let started = Instant::now();
-            let mut steps = 0;
-            while steps < 120 {
-                sim.step();
-                steps += 1;
+            let free = synthetic(n, 5, 1);
+            let on_map = mapped(free.clone(), 5, 1);
+            for (name, input) in [("free", free), ("map", on_map)] {
+                let mut sim = GraphSim::new(&input, 1, Params::default());
+                let started = Instant::now();
+                let mut steps = 0;
+                while steps < 120 {
+                    sim.step();
+                    steps += 1;
+                }
+                let per = started.elapsed() / steps;
+                let settled = settle(&mut sim, 5000) + steps as usize;
+                let inside = if input.map.is_some() {
+                    format!(", {:.1}% inside", share_inside(&sim, &input) * 100.0)
+                } else {
+                    String::new()
+                };
+                println!(
+                    "{name} {n} notes, {} links: {:.2} ms per step, asleep after {settled} steps{inside}",
+                    input.edges.len(),
+                    per.as_secs_f64() * 1000.0
+                );
             }
-            let per = started.elapsed() / steps;
-            let settled = settle(&mut sim, 5000) + steps as usize;
-            println!(
-                "{n} notes, {} links: {:.2} ms per step, asleep after {settled} steps",
-                input.edges.len(),
-                per.as_secs_f64() * 1000.0
-            );
         }
     }
 }

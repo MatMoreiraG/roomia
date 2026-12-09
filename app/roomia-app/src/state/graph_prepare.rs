@@ -17,13 +17,15 @@ use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use super::graph_entry::{entry_flags, without_entry_edges};
 use super::graph_importance::{Importance, ImportanceParams, WORLD_RADIUS, importance};
+use super::graph_map::{BiomeMap, MapCache};
 use super::graph_sim::{GraphInput, GraphSim, Params, Vec2};
+use super::map_level::{MapNote, map_input, region_slots};
 use super::memory::{
     Clusters, FOLDERS, GRAPH_SEED, MemoryNote, NodeInfo, Snapshot, default_selection, folder_group,
     graph_edges, is_faded, is_session_path, is_thick_border, note_folder, note_title,
@@ -31,6 +33,32 @@ use super::memory::{
 
 /// The shortest time between two graph rebuilds: ten a second at most.
 pub const REBUILD_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The last biome map the graph was prepared with: a rebuild that leaves every folder's weight
+/// in its 5% step (most edits) reuses it instead of building the map again.
+static GRAPH_MAPS: Mutex<MapCache> = Mutex::new(MapCache::new());
+
+/// The biome map for `notes`: one region per folder, weighted by importance, the same input the
+/// Map level and the sidebar card use (`map_level::map_input`), so all three share one map.
+fn graph_map(notes: &[MemoryNote], importance: &Importance, seed: u64) -> Option<Arc<BiomeMap>> {
+    if notes.is_empty() {
+        return None;
+    }
+    let map_notes: Vec<MapNote> = notes
+        .iter()
+        .enumerate()
+        .map(|(index, note)| MapNote {
+            folder: note_folder(&note.path),
+            salt: 0,
+            rank: importance.rank_of(index),
+            score: importance.score_of(index),
+            faded: false,
+        })
+        .collect();
+    let input = map_input(seed, &map_notes);
+    let mut cache = GRAPH_MAPS.lock().unwrap_or_else(|poison| poison.into_inner());
+    Some(cache.get(&input))
+}
 
 /// Everything a graph derives from its note list. Built by [`PreparedGraph::build`] on any
 /// thread, then swapped into a `GraphState` by `GraphState::apply`.
@@ -54,8 +82,13 @@ pub struct PreparedGraph {
 
 impl PreparedGraph {
     /// The graph of `notes` (already filtered); `indices[i]` is where `notes[i]` sits in the
-    /// snapshot it was taken from.
-    pub fn build(notes: &[MemoryNote], critical: &[String], indices: Vec<usize>) -> Self {
+    /// snapshot it was taken from. `map_seed` is the vault's (`Snapshot::map_seed`).
+    pub fn build(
+        notes: &[MemoryNote],
+        critical: &[String],
+        indices: Vec<usize>,
+        map_seed: u64,
+    ) -> Self {
         let entry = entry_flags(notes);
         let edges = without_entry_edges(graph_edges(notes), &entry);
         let mut degree = vec![0u32; notes.len()];
@@ -130,17 +163,19 @@ impl PreparedGraph {
                     .any(|date| (today - date).num_days() <= 1)
             })
             .collect();
-        let group_count = if groups.contains(&FOLDERS.len()) {
-            FOLDERS.len() + 1
-        } else {
-            FOLDERS.len()
-        };
+        let map = graph_map(notes, &importance, map_seed);
+        let (regions, spawn_rank) = map.as_deref().map_or_else(Default::default, |map| {
+            let folders: Vec<&str> = notes.iter().map(|note| note_folder(&note.path)).collect();
+            let ranks: Vec<u32> = (0..notes.len()).map(|i| importance.rank_of(i)).collect();
+            region_slots(map, &folders, &ranks)
+        });
         let input = Arc::new(GraphInput {
             keys: notes.iter().map(|note| note.path.clone()).collect(),
-            groups: groups.clone(),
-            group_count,
             edges: edges.clone(),
             center: entry.clone(),
+            map,
+            regions,
+            spawn_rank,
         });
         Self {
             indices,
@@ -211,9 +246,9 @@ impl GraphJob {
             discard,
         } = self;
         drop(discard);
-        let (notes, critical): (&[MemoryNote], &[String]) = match &*snapshot {
-            Ok(snapshot) => (&snapshot.notes, &snapshot.critical),
-            Err(_) => (&[], &[]),
+        let (notes, critical, map_seed): (&[MemoryNote], &[String], u64) = match &*snapshot {
+            Ok(snapshot) => (&snapshot.notes, &snapshot.critical, snapshot.map_seed),
+            Err(_) => (&[], &[], 0),
         };
         let (indices, filtered): (Vec<usize>, Vec<MemoryNote>) = notes
             .iter()
@@ -221,7 +256,7 @@ impl GraphJob {
             .filter(|(_, note)| show_sessions || !is_session_path(&note.path))
             .map(|(index, note)| (index, note.clone()))
             .unzip();
-        let graph = PreparedGraph::build(&filtered, critical, indices);
+        let graph = PreparedGraph::build(&filtered, critical, indices, map_seed);
         drop(filtered);
         let keep_selected = selected
             .as_ref()

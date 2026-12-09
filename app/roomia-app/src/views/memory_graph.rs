@@ -322,11 +322,14 @@ impl RoomiaApp {
     }
 
     /// Builds the graph's Map level once per layout: the notes sorted into regions and each
-    /// region's best dots placed. The biome map comes from the card's cache, so the card and
-    /// the graph share one map (same input, same key).
+    /// region's best dots placed. The biome map is the one the physics lays the notes out in
+    /// (prepared with the graph, off the UI thread), so lands and nodes share their units.
     fn prepare_map_level(&mut self) {
         let graph = &self.memory.graph;
         let Some(Ok(snapshot)) = self.memory.snapshot() else {
+            return;
+        };
+        let Some(map) = graph.map().cloned() else {
             return;
         };
         if graph.len() == 0 {
@@ -352,11 +355,6 @@ impl RoomiaApp {
                 faded: graph.info[index].faded,
             })
             .collect();
-        let map = CARD_MAPS.with(|cache| {
-            cache
-                .borrow_mut()
-                .get(&map_input(snapshot.map_seed, &notes))
-        });
         let level = MapLevel::build(map, &notes, stamp);
         self.memory.graph.map_level = Some(Rc::new(level));
     }

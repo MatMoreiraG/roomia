@@ -13,10 +13,7 @@
 //! quantized in 5% steps, so a new note moves a coast by a cell or two at most and the same
 //! input gives the same map, bit for bit.
 
-// Wired into the graph scene by a later task.
-#![cfg_attr(not(test), allow(dead_code))]
-
-use std::{collections::BTreeMap, rc::Rc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use super::graph_sim::Vec2;
 
@@ -147,14 +144,35 @@ pub struct BiomeMap {
     order: Vec<Vec<u32>>,
 }
 
+impl fmt::Debug for BiomeMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BiomeMap")
+            .field("regions", &self.regions.len())
+            .field("cell", &self.cell)
+            .field("key", &self.key)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two maps are equal when their keys are: the key hashes everything a map is built from.
+impl PartialEq for BiomeMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
 /// Builds the map again only when the quantized input changes.
 #[derive(Default)]
 pub struct MapCache {
-    last: Option<Rc<BiomeMap>>,
+    last: Option<Arc<BiomeMap>>,
 }
 
 impl MapCache {
-    pub fn get(&mut self, input: &MapInput) -> Rc<BiomeMap> {
+    pub const fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub fn get(&mut self, input: &MapInput) -> Arc<BiomeMap> {
         let sites = resolve(input);
         let key = key_of(input.seed, &sites);
         if let Some(map) = &self.last
@@ -162,7 +180,7 @@ impl MapCache {
         {
             return map.clone();
         }
-        let map = Rc::new(build_sites(input.seed, &sites, key));
+        let map = Arc::new(build_sites(input.seed, &sites, key));
         self.last = Some(map.clone());
         map
     }
@@ -255,10 +273,13 @@ fn key_of(seed: u64, sites: &[Site]) -> u64 {
 }
 
 /// Hash of the quantized input, the [`BiomeMap::key`] [`build`] would produce.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn key(input: &MapInput) -> u64 {
     key_of(input.seed, &resolve(input))
 }
 
+/// Builds the map without a cache (the app goes through [`MapCache`]).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build(input: &MapInput) -> BiomeMap {
     let sites = resolve(input);
     let key = key_of(input.seed, &sites);
@@ -469,6 +490,7 @@ impl BiomeMap {
     }
 
     /// Region id per cell, row by row, [`OCEAN`] for none.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn owners(&self) -> &[u8] {
         &self.owner
     }
@@ -1400,11 +1422,11 @@ mod tests {
         let mut nudged = vault(4);
         nudged.cats[0].weight *= 1.004;
         assert_eq!(key(&nudged), a.key);
-        assert!(Rc::ptr_eq(&a, &cache.get(&nudged)));
+        assert!(Arc::ptr_eq(&a, &cache.get(&nudged)));
         let mut moved = vault(4);
         moved.cats[0].weight *= 1.2;
         let b = cache.get(&moved);
-        assert!(!Rc::ptr_eq(&a, &b));
+        assert!(!Arc::ptr_eq(&a, &b));
         assert_ne!(a.key, b.key);
     }
 
