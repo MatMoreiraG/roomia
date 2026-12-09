@@ -230,10 +230,9 @@ pub fn serve(
                             && connection.claude_channel()
                             && channel.is_none() =>
                     {
-                        let started = Utc::now();
-                        let (connection, write) = (&connection, &write);
+                        let (connection, send) = (&connection, &send);
                         channel = Some(scope.spawn(move || {
-                            job_channel::watch(room, &connection.closed, started, write);
+                            job_channel::watch(room, &connection.closed, send);
                         }));
                     }
                     Ok(reply)

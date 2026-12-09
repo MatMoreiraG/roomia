@@ -215,7 +215,7 @@ fn handoff_done_requires_a_request_and_refuses_unread_finishes_until_dismissed()
 }
 
 #[test]
-fn batches_only_new_unread_background_finishes_without_reading_them() -> Result<()> {
+fn batches_unacknowledged_unread_background_finishes_without_reading_them() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
     let other = Room::init(dir.path().join("other"))?;
@@ -231,6 +231,20 @@ fn batches_only_new_unread_background_finishes_without_reading_them() -> Result<
     client.expect_quiet();
     client.initialized()?;
     client.initialized()?; // A duplicate handshake must leave just one sender.
+    // Finishes from before the connection are not acknowledged yet, so they come first.
+    let notice = client.receive()?;
+    assert_eq!(
+        notice["params"]["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "Background jobs finished:",
+            &line("old", "done"),
+            &line("before-init", "done")
+        ]
+    );
 
     record(&room, "waiting", "merging", json!({}))?;
     record(&room, "pending", "merging", json!({}))?;
@@ -281,8 +295,8 @@ fn batches_only_new_unread_background_finishes_without_reading_them() -> Result<
         content.lines().collect::<Vec<_>>(),
         [
             "Background jobs finished:",
-            "ready-failed: failed",
-            "ready-done: done"
+            &line("ready-done", "done"),
+            &line("ready-failed", "failed")
         ]
     );
     assert!(
@@ -292,14 +306,81 @@ fn batches_only_new_unread_background_finishes_without_reading_them() -> Result<
     assert_eq!((fs::read(done)?, fs::read(failed)?), before);
     record(&room, "pending", "done", json!({}))?;
     assert!(wait.wait_with_output()?.status.success());
-    client.expect_quiet(); // The original two jobs are still unread.
+    client.expect_quiet(); // Each unread finish was sent once on this connection.
     client.close()?;
 
+    // A new connection sends again what the leader has not acknowledged with inbox.
     let mut next = Client::start(&room, dir.path(), channel, false)?;
     next.initialize("claude-code")?;
     next.initialized()?;
+    let notice = next.receive()?;
+    let content = notice["params"]["content"].as_str().unwrap();
+    let ids: Vec<_> = content
+        .lines()
+        .skip(1)
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(ids, ["old", "before-init", "ready-done", "ready-failed"]);
     next.expect_quiet();
     next.close()
+}
+
+/// The channel line of a test job: its event line.
+fn line(id: &str, status: &str) -> String {
+    let error = if status == "done" {
+        ""
+    } else {
+        " (Job error outside the channel)"
+    };
+    format!("{id} {status}: Job task outside the channel{error}")
+}
+
+#[test]
+fn a_reconnected_channel_sends_a_missed_finish_once() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let channel = &["--claude-channel"];
+    let mut first = Client::start(&room, dir.path(), channel, false)?;
+    first.initialize("claude-code")?;
+    first.initialized()?;
+    first.expect_quiet();
+    first.close()?;
+
+    // The job finishes while Claude Code is disconnected: no channel sees it.
+    record(&room, "missed", "done", json!({}))?;
+
+    let mut second = Client::start(&room, dir.path(), channel, false)?;
+    second.initialize("claude-code")?;
+    second.initialized()?;
+    let notice = second.receive()?;
+    assert_eq!(notice["method"], "notifications/claude/channel");
+    assert_eq!(
+        notice["params"]["content"],
+        format!("Background jobs finished:\n{}", line("missed", "done"))
+    );
+    second.expect_quiet(); // Once, not on every poll.
+
+    // inbox acknowledges it, so the next connection has nothing to resend.
+    second.send(tool(3, "inbox", json!({})))?;
+    let reply = second.receive()?;
+    assert_eq!(reply["id"], 3);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missed"),
+        "{reply}"
+    );
+    second.expect_quiet();
+    second.close()?;
+    assert_eq!(roomia_core::events::cursor(room.path()), 1);
+
+    let mut third = Client::start(&room, dir.path(), channel, false)?;
+    third.initialize("claude-code")?;
+    third.initialized()?;
+    third.expect_quiet();
+    third.close()
 }
 
 #[test]
