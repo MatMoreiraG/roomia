@@ -25,6 +25,7 @@ use super::graph_prepare::{
     BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
+use super::hardware::Knobs;
 use super::map_level::{
     Level, MAP_ZOOM, MapLevel, MapNote, assigned_slots, ghost_spot, region_members,
 };
@@ -190,6 +191,8 @@ pub struct GraphState {
     /// The density the theme asks for; `Auto` is resolved by `auto` from measured frames.
     density: Density,
     auto: AutoDensity,
+    /// The hardware knobs in effect, once the app has set them: they replace the density's budget.
+    knobs: Option<Knobs>,
     /// The rate last sent to the runner, so only a change is sent.
     rate_sent: Option<(u32, usize)>,
     /// Build plus paint time of the last frame in milliseconds, set by the graph's paint
@@ -1535,8 +1538,20 @@ impl GraphState {
         }
     }
 
+    /// Sets the hardware knobs the budget follows from now on (and, while shown, the physics rate).
+    pub fn set_knobs(&mut self, knobs: Knobs) {
+        if self.knobs != Some(knobs) {
+            self.knobs = Some(knobs);
+            self.apply_rate();
+        }
+    }
+
+    /// The draw and physics limits: from the hardware knobs when set, else from the density.
     pub fn budget(&self) -> Budget {
-        budget(self.effective_density())
+        match &self.knobs {
+            Some(knobs) => Budget::from_knobs(knobs),
+            None => budget(self.effective_density()),
+        }
     }
 
     /// Feeds one measured frame (milliseconds) to the `Auto` stepping. A level change applies
@@ -1690,7 +1705,15 @@ impl GraphState {
         let stamp = (self.frame.generation, self.frame.version);
         if self.space_stamp != Some(stamp) {
             let len = self.positions().len();
-            if space_due(len, self.space_len, awake, self.space_at, Instant::now()) {
+            let interval = self.budget().space_interval();
+            if space_due(
+                len,
+                self.space_len,
+                awake,
+                self.space_at,
+                Instant::now(),
+                interval,
+            ) {
                 self.space_stamp = Some(stamp);
                 self.space_len = len;
                 self.space_at = Some(Instant::now());
@@ -1859,12 +1882,14 @@ impl GraphState {
     }
 }
 
-/// The longest a big graph's position index may lag the physics while it moves: the index is a
-/// sort of every node, so it is rebuilt ten times a second at most, not every frame.
+/// The longest a big graph's position index may lag the physics while it moves at the default
+/// rate: the index is a sort of every node, so it is rebuilt ten times a second at most, not
+/// every frame. The hardware knobs change it (`Budget::space_hz`).
+#[cfg(test)]
 pub const SPACE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Whether the position index should be rebuilt now. Small graphs always (it is cheap and the
-/// folder labels follow the nodes); big ones while moving at most every [`SPACE_INTERVAL`], and
+/// folder labels follow the nodes); big ones while moving at most every `interval`, and
 /// at once when they stop or when the number of nodes changed (the old index would point past
 /// the end).
 fn space_due(
@@ -1873,11 +1898,12 @@ fn space_due(
     awake: bool,
     built_at: Option<Instant>,
     now: Instant,
+    interval: Duration,
 ) -> bool {
     len < GRID_MIN
         || !awake
         || len != built_for
-        || built_at.is_none_or(|at| now.saturating_duration_since(at) >= SPACE_INTERVAL)
+        || built_at.is_none_or(|at| now.saturating_duration_since(at) >= interval)
 }
 
 /// Screen pixels kept free around a fitted graph.
@@ -4503,18 +4529,63 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_position_index_interval_follows_the_knob_rate() {
+        let now = Instant::now();
+        let ago = Some(now - Duration::from_millis(80));
+        let slow = Duration::from_millis(200);
+        let fast = Duration::from_millis(50);
+        assert!(!space_due(GRID_MIN, GRID_MIN, true, ago, now, slow));
+        assert!(space_due(GRID_MIN, GRID_MIN, true, ago, now, fast));
+    }
+
+    #[test]
     fn the_position_index_of_a_big_moving_graph_is_rebuilt_ten_times_a_second_at_most() {
         let now = Instant::now();
         let ago = |ms: u64| Some(now - Duration::from_millis(ms));
         // Small graphs always follow the nodes.
-        assert!(space_due(300, 300, true, ago(1), now));
+        assert!(space_due(300, 300, true, ago(1), now, SPACE_INTERVAL));
         // Big and moving: not before the interval has passed.
-        assert!(!space_due(GRID_MIN, GRID_MIN, true, ago(30), now));
-        assert!(space_due(GRID_MIN, GRID_MIN, true, ago(100), now));
+        assert!(!space_due(
+            GRID_MIN,
+            GRID_MIN,
+            true,
+            ago(30),
+            now,
+            SPACE_INTERVAL
+        ));
+        assert!(space_due(
+            GRID_MIN,
+            GRID_MIN,
+            true,
+            ago(100),
+            now,
+            SPACE_INTERVAL
+        ));
         // At rest, a new index at once; so when the node count changed or none was built.
-        assert!(space_due(GRID_MIN, GRID_MIN, false, ago(1), now));
-        assert!(space_due(GRID_MIN + 1, GRID_MIN, true, ago(1), now));
-        assert!(space_due(GRID_MIN, GRID_MIN, true, None, now));
+        assert!(space_due(
+            GRID_MIN,
+            GRID_MIN,
+            false,
+            ago(1),
+            now,
+            SPACE_INTERVAL
+        ));
+        assert!(space_due(
+            GRID_MIN + 1,
+            GRID_MIN,
+            true,
+            ago(1),
+            now,
+            SPACE_INTERVAL
+        ));
+        assert!(space_due(
+            GRID_MIN,
+            GRID_MIN,
+            true,
+            None,
+            now,
+            SPACE_INTERVAL
+        ));
     }
 
     /// Builds `large_count` notes in `files/` grouped into `clusters` tightly linked clusters

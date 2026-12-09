@@ -451,7 +451,7 @@ pub(super) fn build_scene(
     edges.append(&mut lit);
 
     // One node drawn in full: ring, glow and shadow as the view allows.
-    let shadows = !points && visible_count <= budget.shadow_limit;
+    let shadows = !points && budget.shadows && visible_count <= budget.shadow_limit;
     let full_node = |index: usize| -> NodeDraw {
         let info = &graph.info[index];
         let dimmed = hover.is_some() && !graph.lit(index);
@@ -1180,10 +1180,20 @@ struct LabelLines {
     lines: std::collections::HashMap<LabelKey, (gpui::ShapedLine, u64)>,
     hits: u64,
     misses: u64,
+    /// Lines kept before old ones are dropped; 0 means [`LABEL_LINES_KEEP`].
+    keep: usize,
 }
 
-/// Lines kept before old ones are dropped.
-const LABEL_LINES_KEEP: usize = 4 * 600; // four frames of the Max label limit
+/// Lines kept before old ones are dropped, until a label limit is set: four frames of the Max
+/// label limit.
+const LABEL_LINES_KEEP: usize = 4 * 600;
+/// Frames of labels the cache keeps, as a multiple of the label limit.
+const LABEL_CACHE_FRAMES: usize = 4;
+
+/// Sizes the shaped-line cache for a label limit: four frames of labels.
+pub(super) fn set_label_limit(limit: usize) {
+    LABEL_LINES.with_borrow_mut(|lines| lines.keep = LABEL_CACHE_FRAMES * limit.max(1));
+}
 
 impl LabelLines {
     fn line(
@@ -1204,11 +1214,16 @@ impl LabelLines {
     }
 
     fn end_frame(&mut self) {
-        if self.lines.len() > LABEL_LINES_KEEP {
+        let keep = if self.keep == 0 {
+            LABEL_LINES_KEEP
+        } else {
+            self.keep
+        };
+        if self.lines.len() > keep {
             let frame = self.frame;
             // Keep what was used in the last second or so, else only this frame's.
             self.lines.retain(|_, (_, used)| frame - *used < 60);
-            if self.lines.len() > 2 * LABEL_LINES_KEEP {
+            if self.lines.len() > 2 * keep {
                 self.lines.retain(|_, (_, used)| *used == frame);
             }
         }
@@ -1332,6 +1347,57 @@ mod tests {
         // The same view at High has more detail to draw.
         let high = build_scene(&graph, None, &theme, &budget(Density::High));
         assert!(high.labels.len() >= scene.labels.len());
+    }
+
+    fn knob_budget(preset: crate::state::hardware::Preset) -> Budget {
+        let knobs = crate::state::hardware::presets()
+            .into_iter()
+            .find(|entry| entry.0 == preset)
+            .map(|entry| entry.1)
+            .unwrap();
+        Budget::from_knobs(&knobs)
+    }
+
+    #[test]
+    fn a_scene_built_from_light_knobs_has_no_shadows_and_at_most_60_labels() {
+        use crate::state::hardware::Preset;
+        let notes = synthetic_notes(300, 4);
+        let theme = crate::theme::Theme::default();
+        let mut graph = settled(&notes);
+        graph.camera.zoom_at([600.0, 400.0], 3.0);
+        settle_camera(&mut graph);
+        let light = knob_budget(Preset::Light);
+        assert!(!light.shadows);
+        let scene = build_scene(&graph, None, &theme, &light);
+        assert!(!scene.nodes.is_empty());
+        assert!(scene.nodes.iter().all(|node| node.shadow.is_none()));
+        assert!(scene.labels.len() <= 60);
+        // High knobs give the High density's budget.
+        assert_eq!(knob_budget(Preset::High), budget(Density::High));
+    }
+
+    #[test]
+    fn the_shadows_flag_turns_every_shadow_off() {
+        let notes = synthetic_notes(40, 3);
+        let theme = crate::theme::Theme::default();
+        let graph = settled(&notes);
+        let high = budget(Density::High);
+        let lit = build_scene(&graph, None, &theme, &high);
+        assert!(lit.nodes.iter().any(|node| node.shadow.is_some()));
+        let flat = Budget {
+            shadows: false,
+            ..high
+        };
+        let scene = build_scene(&graph, None, &theme, &flat);
+        assert!(scene.nodes.iter().all(|node| node.shadow.is_none()));
+    }
+
+    #[test]
+    fn the_label_cache_holds_four_times_the_label_limit() {
+        set_label_limit(60);
+        assert_eq!(LABEL_LINES.with_borrow(|lines| lines.keep), 240);
+        set_label_limit(0);
+        assert_eq!(LABEL_LINES.with_borrow(|lines| lines.keep), 4);
     }
 
     #[test]

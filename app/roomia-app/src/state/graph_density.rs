@@ -4,6 +4,10 @@
 //! [`Density::High`] and steps down or back up via [`AutoDensity`] based on consecutive slow or
 //! fast frames (30 slow ones drop a level, 180 fast ones raise it), never rising above [`Density::High`].
 
+use std::time::Duration;
+
+use super::hardware::{Knobs, ShadowStyle};
+
 /// Thresholds for [`AutoDensity`]: strictly above `SLOW_FRAME_MS` counts as slow, strictly below
 /// `FAST_FRAME_MS` counts as fast, and anything in between (inclusive) is "ok".
 const SLOW_FRAME_MS: f32 = 20.0;
@@ -36,6 +40,64 @@ pub struct Budget {
     /// Above this node count, skip whole-vault physics.
     pub sim_node_cap: usize,
     pub map_dots_per_region: usize,
+    /// Nodes may cast a shadow (the `shadows` knob is not `Flat`); `shadow_limit` still caps how many.
+    pub shadows: bool,
+    /// How often a moving big graph rebuilds its position index, per second.
+    pub space_hz: u32,
+}
+
+impl Budget {
+    /// The budget for hardware `knobs`. The point-mode limits follow `graph_max_nodes` in the
+    /// High preset's proportions; the map dots interpolate between the presets' knob and budget
+    /// values; the position-index rate has no knob and follows the node limit (5 Hz up to the
+    /// Light limit, 10 Hz up to High, 20 Hz above).
+    pub fn from_knobs(knobs: &Knobs) -> Self {
+        let nodes = knobs.graph_max_nodes;
+        Self {
+            max_nodes: nodes,
+            point_limit: nodes,
+            point_cells: (nodes as f32 * 3.0).max(1000.0),
+            point_edges: nodes * 3,
+            label_limit: knobs.graph_label_limit,
+            curved_edge_limit: knobs.graph_curved_edge_limit,
+            shadow_limit: knobs.graph_shadow_limit,
+            sim_ticks_per_second: knobs.graph_sim_ticks_per_second,
+            sim_node_cap: knobs.graph_sim_node_cap,
+            map_dots_per_region: map_dots(knobs.graph_map_dots_per_region),
+            shadows: knobs.shadows != ShadowStyle::Flat,
+            space_hz: match nodes {
+                0..=600 => 5,
+                601..=4000 => 10,
+                _ => 20,
+            },
+        }
+    }
+
+    /// How long a moving big graph's position index may lag the physics.
+    pub fn space_interval(&self) -> Duration {
+        Duration::from_secs(1) / self.space_hz.max(1)
+    }
+}
+
+/// Dots a region keeps for the knob value `knob`: the presets' (knob, budget) pairs, joined by
+/// straight lines and extended past the ends by the last slope.
+fn map_dots(knob: usize) -> usize {
+    const PAIRS: [(f32, f32); 4] = [
+        (20.0, 150.0),
+        (60.0, 600.0),
+        (150.0, 2000.0),
+        (400.0, 4000.0),
+    ];
+    let x = knob as f32;
+    let (a, b) = if x <= PAIRS[1].0 {
+        (PAIRS[0], PAIRS[1])
+    } else if x <= PAIRS[2].0 {
+        (PAIRS[1], PAIRS[2])
+    } else {
+        (PAIRS[2], PAIRS[3])
+    };
+    let y = a.1 + (x - a.0) * (b.1 - a.1) / (b.0 - a.0);
+    y.max(0.0).round() as usize
 }
 
 /// Returns the rendering and simulation budget for `d`. [`Density::Auto`] resolves to
@@ -53,6 +115,8 @@ pub fn budget(d: Density) -> Budget {
             sim_ticks_per_second: 20,
             sim_node_cap: 3000,
             map_dots_per_region: 150,
+            shadows: false,
+            space_hz: 5,
         },
         Density::Medium => Budget {
             max_nodes: 1500,
@@ -65,6 +129,8 @@ pub fn budget(d: Density) -> Budget {
             sim_ticks_per_second: 30,
             sim_node_cap: 10000,
             map_dots_per_region: 600,
+            shadows: true,
+            space_hz: 10,
         },
         Density::High | Density::Auto => Budget {
             max_nodes: 4000,
@@ -77,6 +143,8 @@ pub fn budget(d: Density) -> Budget {
             sim_ticks_per_second: 60,
             sim_node_cap: 30000,
             map_dots_per_region: 2000,
+            shadows: true,
+            space_hz: 10,
         },
         Density::Max => Budget {
             max_nodes: 10000,
@@ -89,6 +157,8 @@ pub fn budget(d: Density) -> Budget {
             sim_ticks_per_second: 60,
             sim_node_cap: 80000,
             map_dots_per_region: 4000,
+            shadows: true,
+            space_hz: 20,
         },
     }
 }
@@ -223,6 +293,24 @@ mod tests {
         }
         assert_eq!(budget(Density::Auto), budget(Density::High));
         assert_eq!(Density::default(), Density::Auto);
+    }
+
+    #[test]
+    fn knob_budgets_match_the_density_budget_at_high_and_follow_the_light_knobs() {
+        use super::super::hardware::{Preset, presets};
+        let knobs = |preset| presets().into_iter().find(|e| e.0 == preset).unwrap().1;
+        assert_eq!(
+            Budget::from_knobs(&knobs(Preset::High)),
+            budget(Density::High)
+        );
+        let light = Budget::from_knobs(&knobs(Preset::Light));
+        assert_eq!(light.label_limit, 60);
+        assert_eq!(light.shadow_limit, 0);
+        assert_eq!(light.sim_ticks_per_second, 20);
+        assert!(!light.shadows);
+        assert_eq!(light.space_interval(), Duration::from_millis(200));
+        let max = Budget::from_knobs(&knobs(Preset::Max));
+        assert_eq!(max.space_interval(), Duration::from_millis(50));
     }
 
     #[test]
