@@ -44,7 +44,7 @@ use crate::{
         merge::MergeDiffs,
         quota_refresh::Refresh,
         read,
-        settings::{self as app_settings, RoomRead, SettingsSource, ms},
+        settings::{self as app_settings, RoomRead, SettingsSource},
         sysload::{self, PlatformSampler, SysSampler},
     },
     theme::{Loaded, Theme, ThemeSource},
@@ -168,6 +168,8 @@ pub struct RoomiaApp {
     /// Auto mode: the controller, the knobs in effect (they follow `hardware` unless the level is
     /// Auto) and the ones waiting for a gesture to end. Read the knobs from here, not `hardware`.
     auto: AutoDriver,
+    /// Whether the window was active at the last render; unfocused polls slow down.
+    window_active: bool,
     /// The graph camera at the last render or poll, to tell a pan or zoom still moving.
     gesture_camera: Option<([f32; 2], f32)>,
     /// The hardware file the app reads and watches (`--hardware` or the config folder's).
@@ -324,6 +326,7 @@ impl RoomiaApp {
             roomia_flag: options.roomia,
             settings_window: None,
             theme_path,
+            window_active: true,
             auto: AutoDriver::new(
                 &options.hardware,
                 (options.hardware.level == crate::state::hardware::HardwareLevel::Auto)
@@ -431,7 +434,8 @@ impl RoomiaApp {
                 if alive.is_err() {
                     break;
                 }
-                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.registry_ms))
+                let Ok(every) =
+                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.registry_ms))
                 else {
                     break;
                 };
@@ -443,7 +447,9 @@ impl RoomiaApp {
     fn watch_selected_room(window: &Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.room_ms)) else {
+                let Ok(every) =
+                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.room_ms))
+                else {
                     break;
                 };
                 cx.background_executor().timer(every).await;
@@ -559,7 +565,9 @@ impl RoomiaApp {
     fn watch_jobs(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.jobs_ms)) else {
+                let Ok(every) =
+                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.jobs_ms))
+                else {
                     break;
                 };
                 cx.background_executor().timer(every).await;
@@ -580,7 +588,9 @@ impl RoomiaApp {
     fn watch_memory(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(every) = this.read_with(cx, |app, _| ms(app.settings.poll.memory_ms)) else {
+                let Ok(every) =
+                    this.read_with(cx, |app, _| app.poll_every(app.settings.poll.memory_ms))
+                else {
                     break;
                 };
                 cx.background_executor().timer(every).await;
@@ -810,7 +820,7 @@ impl RoomiaApp {
                         cx.notify();
                     }
                     app.auto_tick(sample, cx);
-                    ms(app.settings.poll.files_ms)
+                    app.poll_every(app.settings.poll.files_ms)
                 });
                 let Ok(every) = alive else {
                     break;
@@ -877,6 +887,14 @@ impl RoomiaApp {
     }
 
     /// Seconds since the app started: the clock Auto's controller runs on.
+    fn poll_every(&self, base_ms: u64) -> std::time::Duration {
+        crate::state::settings::effective_interval(
+            base_ms,
+            self.auto.knobs().poll_scale,
+            self.window_active,
+        )
+    }
+
     fn auto_now(&self) -> f64 {
         self.fps_epoch.elapsed().as_secs_f64()
     }
@@ -1255,6 +1273,7 @@ fn relative_width(fraction: f32) -> gpui::DefiniteLength {
 impl Render for RoomiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
+        self.window_active = window.is_window_active();
         let frame_started = self.fps.is_some().then_some(render_started);
         let appearance = if self.theme.transparency.enabled {
             WindowBackgroundAppearance::Transparent

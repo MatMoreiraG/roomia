@@ -44,6 +44,22 @@ pub fn ms(value: u64) -> Duration {
     Duration::from_millis(value)
 }
 
+/// A poll interval under the hardware level: `base_ms` times `scale` (never below 1), times
+/// `UNFOCUSED_FACTOR` while the window is not active. Never shorter than `base_ms`.
+/// The approvals poll and the crash heartbeat do not go through this.
+pub fn effective_interval(base_ms: u64, scale: f64, focused: bool) -> Duration {
+    let scale = if scale.is_finite() {
+        scale.max(1.0)
+    } else {
+        1.0
+    };
+    let factor = if focused { 1.0 } else { UNFOCUSED_FACTOR };
+    let value = (base_ms as f64 * scale * factor).round();
+    Duration::from_millis((value as u64).max(base_ms))
+}
+
+const UNFOCUSED_FACTOR: f64 = 2.0;
+
 pub fn secs(value: u64) -> Duration {
     Duration::from_secs(value)
 }
@@ -111,6 +127,17 @@ pub fn remember_room(room: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effective_interval_scales_and_never_drops_below_base() {
+        use super::effective_interval as e;
+        assert_eq!(e(1000, 1.0, true).as_millis(), 1000);
+        assert_eq!(e(1000, 2.0, true).as_millis(), 2000);
+        assert_eq!(e(1000, 0.2, true).as_millis(), 1000);
+        assert_eq!(e(1000, f64::NAN, true).as_millis(), 1000);
+        assert_eq!(e(1000, 1.5, false).as_millis(), 3000);
+        assert!(e(1000, 1.0, false) > e(1000, 1.0, true));
+    }
+
     use super::*;
 
     #[test]
