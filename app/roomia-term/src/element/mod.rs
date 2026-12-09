@@ -30,8 +30,8 @@ use crate::{
     keys,
     palette::Palette,
     program::{Program, SpawnOptions},
-    settings::TermSettings,
     pty::{Exit, GridSize, Session, Updates},
+    settings::TermSettings,
 };
 use alacritty_terminal::{
     grid::Scroll,

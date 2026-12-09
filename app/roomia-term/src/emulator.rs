@@ -83,7 +83,11 @@ pub fn term_config(settings: &TermSettings) -> Config {
 }
 
 /// Like [`new_term`], with the scrollback of `settings`.
-pub fn new_term_with(size: GridSize, listener: Listener, settings: &TermSettings) -> Term<Listener> {
+pub fn new_term_with(
+    size: GridSize,
+    listener: Listener,
+    settings: &TermSettings,
+) -> Term<Listener> {
     Term::new(term_config(settings), &size, listener)
 }
 
@@ -173,7 +177,11 @@ mod tests {
             ..TermSettings::default()
         };
         let listener = Listener::default();
-        let term = Mutex::new(new_term_with(GridSize::new(80, 24), listener.clone(), &settings));
+        let term = Mutex::new(new_term_with(
+            GridSize::new(80, 24),
+            listener.clone(),
+            &settings,
+        ));
         let lines: String = (0..1000).map(|n| format!("line {n}\r\n")).collect();
         advance(
             &term,

@@ -31,10 +31,10 @@ use super::{
 };
 use crate::{
     state::{
+        hardware::Knobs,
         leader::{self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching},
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
-        hardware::Knobs,
         settings::ms,
     },
     theme::{Color, Theme},

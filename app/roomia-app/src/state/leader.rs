@@ -360,6 +360,7 @@ shift 2
         }
     }
 
+    #[cfg(test)]
     pub fn spawn(
         &self,
         answers: Answers,
@@ -382,7 +383,8 @@ shift 2
             ));
         }
         let status = StatusRecord::new(leaders_dir)?;
-        let (session, updates) = Session::spawn(&self.program(), &self.options(answers, settings, &status))?;
+        let (session, updates) =
+            Session::spawn(&self.program(), &self.options(answers, settings, &status))?;
         Ok((session, updates, status))
     }
 }

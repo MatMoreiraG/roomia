@@ -167,7 +167,11 @@ impl Session {
         let reader = pair.master.try_clone_reader().map_err(other)?;
 
         let listener = Listener::default();
-        let term = Arc::new(Mutex::new(emulator::new_term_with(size, listener.clone(), &options.settings)));
+        let term = Arc::new(Mutex::new(emulator::new_term_with(
+            size,
+            listener.clone(),
+            &options.settings,
+        )));
         let shared = Arc::new(Shared::default());
         let (wake, updates) = Wake::channel();
         let (input, queue) = mpsc::channel();
