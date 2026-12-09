@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     state::{
-        hardware::Knobs,
+        hardware::{Knobs, ShadowStyle},
         leader::{self, Launch, StartChoice, StatusRecord, SwitchEvent, SwitchPhase, Switching},
         leader_status::LeaderStatus,
         room::{Leader, RoomDetails},
@@ -87,13 +87,31 @@ pub fn palette(theme: &Theme) -> Palette {
     }
 }
 
+/// Most redraws per second PTY output may cause, per hardware level. 0 means no cap (the display
+/// rate). These are the terminal's own numbers: no graph knob feeds them.
+pub const REDRAWS_LIGHT: u32 = 30;
+pub const REDRAWS_MEDIUM: u32 = 60;
+pub const REDRAWS_UNCAPPED: u32 = 0;
+
+/// The redraw cap for the level the knobs stand for: Light is the level without animations,
+/// Medium the one with soft shadows, High and Max (full shadows) are uncapped.
+pub fn redraws_per_second(knobs: &Knobs) -> u32 {
+    if !knobs.animations {
+        REDRAWS_LIGHT
+    } else if knobs.shadows == ShadowStyle::Soft {
+        REDRAWS_MEDIUM
+    } else {
+        REDRAWS_UNCAPPED
+    }
+}
+
 /// The terminal's tunables from the hardware knobs. Light (no animations) ticks every 100 ms
-/// and never blinks the cursor; the redraw cap follows the graph's tick rate.
+/// and never blinks the cursor; the redraw cap is [`redraws_per_second`].
 pub fn term_settings(knobs: &Knobs) -> TermSettings {
     TermSettings {
         scrollback: knobs.terminal_scrollback,
         cursor_blink: knobs.animations,
-        max_redraws_per_second: knobs.graph_sim_ticks_per_second,
+        max_redraws_per_second: redraws_per_second(knobs),
         housekeeping: Duration::from_millis(if knobs.animations { 50 } else { 100 }),
     }
 }
@@ -892,5 +910,27 @@ impl RoomiaApp {
             // Keys must not reach a terminal that is no longer shown.
             window.blur(cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::hardware::{Preset, presets};
+
+    fn knobs(preset: Preset) -> Knobs {
+        presets().into_iter().find(|(p, _)| *p == preset).unwrap().1
+    }
+
+    #[test]
+    fn the_terminal_redraw_cap_is_per_level_and_ignores_the_graph_rate() {
+        assert_eq!(redraws_per_second(&knobs(Preset::Light)), REDRAWS_LIGHT);
+        assert_eq!(redraws_per_second(&knobs(Preset::Medium)), REDRAWS_MEDIUM);
+        assert_eq!(redraws_per_second(&knobs(Preset::High)), REDRAWS_UNCAPPED);
+        assert_eq!(redraws_per_second(&knobs(Preset::Max)), REDRAWS_UNCAPPED);
+        assert_eq!((REDRAWS_LIGHT, REDRAWS_MEDIUM), (30, 60));
+        let mut pinned = knobs(Preset::High);
+        pinned.graph_sim_ticks_per_second = 5;
+        assert_eq!(term_settings(&pinned).max_redraws_per_second, 0);
     }
 }

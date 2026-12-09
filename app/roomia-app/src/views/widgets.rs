@@ -541,13 +541,19 @@ fn card_frame(theme: &Theme, tint: Color) -> Div {
         .border(px(theme.sizes.card_border_width))
         .border_color(hsla(tint.alpha(style.border)))
         .bg(hsla(theme.colors.card_base))
-        .when(!super::motion::flat(), |el| {
-            el.shadow(vec![
-                BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.glow)))
-                    .blur_radius(px(style.glow_blur)),
+        .when(super::motion::shadow(), |el| {
+            let mut shadows = Vec::with_capacity(2);
+            if super::motion::glow() {
+                shadows.push(
+                    BoxShadow::new(px(0.), px(0.), hsla(tint.alpha(style.glow)))
+                        .blur_radius(px(style.glow_blur)),
+                );
+            }
+            shadows.push(
                 BoxShadow::new(px(0.), px(style.shadow_offset), hsla(theme.colors.shadow))
                     .blur_radius(px(style.shadow_blur)),
-            ])
+            );
+            el.shadow(shadows)
         })
         .child(wash(tint, style.wash, style.wash_middle))
 }
