@@ -120,6 +120,14 @@ pub struct GraphInput {
     /// Per node, its place among its region's notes by importance, 0 (the best) to 1: where
     /// [`BiomeMap::spawn`] puts it. See `map_level::region_slots`.
     pub spawn_rank: Vec<f32>,
+    /// Per node, a spot it is held at: no force moves it and it pushes nothing, but its links
+    /// still pull the other end. These are an open region's ghosts (`map_level::ghost_spot`).
+    /// Missing entries are free.
+    pub fixed: Vec<Option<Vec2>>,
+    /// This graph is a part of a bigger one (an open region). The nodes it leaves out keep
+    /// their positions aside, by key, for when the whole graph comes back; a graph that is not
+    /// a part takes them back and forgets the rest.
+    pub part: bool,
 }
 
 /// Alpha after new data arrives in a running layout: warm enough to place new nodes, cool
@@ -177,6 +185,11 @@ pub struct GraphSim {
     /// Per node, as given (see [`GraphInput::regions`]).
     regions: Vec<u8>,
     spawn_rank: Vec<f32>,
+    /// Per node, as given (see [`GraphInput::fixed`]).
+    fixed: Vec<Option<Vec2>>,
+    part: bool,
+    /// Where the nodes a part left out were, by key (see [`GraphInput::part`]).
+    parked: HashMap<String, Vec2>,
     zones: Vec<Zone>,
     /// Per node, its index in `zones`, or `NONE` for a node no force moves.
     zone_of: Vec<u32>,
@@ -233,6 +246,9 @@ impl GraphSim {
             map: None,
             regions: Vec::new(),
             spawn_rank: Vec::new(),
+            fixed: Vec::new(),
+            part: false,
+            parked: HashMap::new(),
             zones: Vec::new(),
             zone_of: Vec::new(),
             members: Vec::new(),
@@ -260,11 +276,14 @@ impl GraphSim {
     }
 
     /// Replaces the graph. With `keep`, nodes whose key is already here keep their position and
-    /// speed; new ones start next to a placed neighbour (in the same region), else where the map
-    /// spawns them (without a map, around the origin).
+    /// speed, and nodes a part left out (see [`GraphInput::part`]) come back where they were;
+    /// new ones start next to a placed neighbour (in the same region), else where the map
+    /// spawns them (without a map, around the origin). A fixed node sits at its spot, and the
+    /// spot is never carried into the next graph.
     pub fn set_graph(&mut self, input: &GraphInput, keep: bool) {
         let n = input.keys.len();
         let old_keys = std::mem::take(&mut self.keys);
+        let old_fixed = std::mem::take(&mut self.fixed);
         let old: HashMap<&str, usize> = if keep {
             old_keys
                 .iter()
@@ -284,6 +303,10 @@ impl GraphSim {
         self.center = (0..n)
             .map(|index| input.center.get(index).copied().unwrap_or(false))
             .collect();
+        self.fixed = (0..n)
+            .map(|index| input.fixed.get(index).copied().flatten())
+            .collect();
+        self.part = input.part;
         self.edges = input
             .edges
             .iter()
@@ -313,19 +336,57 @@ impl GraphSim {
                 from / (from + to)
             })
             .collect();
+        // A fixed end takes none of a link's correction: the free end takes all of it.
+        for (link, &(from, to)) in self.edges.iter().enumerate() {
+            match (
+                self.fixed[from as usize].is_some(),
+                self.fixed[to as usize].is_some(),
+            ) {
+                (true, false) => self.link_bias[link] = 1.0,
+                (false, true) => self.link_bias[link] = 0.0,
+                _ => {}
+            }
+        }
         self.build_zones(n);
 
         let mut pos = vec![[f32::NAN, f32::NAN]; n];
         let mut vel = vec![[0.0, 0.0]; n];
         let mut known = 0;
+        // Old nodes whose free position went on into this graph.
+        let mut carried = vec![false; old_keys.len()];
+        let was_free = |before: usize| old_fixed.get(before).is_none_or(Option::is_none);
         for (index, key) in input.keys.iter().enumerate() {
+            if let Some(spot) = self.fixed[index] {
+                pos[index] = spot;
+                known += 1;
+                continue;
+            }
             if let Some(&before) = old.get(key.as_str())
+                && was_free(before)
                 && let Some(&point) = self.pos.get(before)
             {
                 pos[index] = point;
                 vel[index] = self.vel[before];
+                carried[before] = true;
+                known += 1;
+            } else if keep && let Some(point) = self.parked.remove(key.as_str()) {
+                pos[index] = point;
                 known += 1;
             }
+        }
+        // Free nodes that did not go on (left out, or held as a ghost now) wait aside.
+        if keep {
+            for (before, key) in old_keys.iter().enumerate() {
+                if !carried[before]
+                    && was_free(before)
+                    && let Some(&point) = self.pos.get(before)
+                {
+                    self.parked.insert(key.clone(), point);
+                }
+            }
+        }
+        if !self.part {
+            self.parked.clear();
         }
         // Linked nodes, in link order, to start a new node beside a placed neighbour. With a
         // map, a whole new graph is spawned by the map instead, the same layout a graph over the
@@ -389,7 +450,10 @@ impl GraphSim {
         self.vel = vel;
         self.inside = vec![true; n];
         self.keys = input.keys.clone();
-        if self.pinned.is_some_and(|(node, _)| node >= n) {
+        if self
+            .pinned
+            .is_some_and(|(node, _)| node >= n || self.fixed[node].is_some())
+        {
             self.pinned = None;
         }
         if keep {
@@ -417,8 +481,14 @@ impl GraphSim {
                     pull: self.params.center_strength,
                     charge: 1.0,
                 }];
-                self.zone_of = vec![0; n];
-                self.members = vec![(0..n as u32).collect()];
+                self.zone_of = (0..n)
+                    .map(|node| if self.fixed[node].is_some() { NONE } else { 0 })
+                    .collect();
+                self.members = vec![
+                    (0..n as u32)
+                        .filter(|&node| self.fixed[node as usize].is_none())
+                        .collect(),
+                ];
             }
             Some(map) => {
                 let count = map.regions.len();
@@ -426,7 +496,7 @@ impl GraphSim {
                 self.members = vec![Vec::new(); count];
                 for node in 0..n {
                     let region = self.regions[node] as usize;
-                    if !self.center[node] && region < count {
+                    if !self.center[node] && region < count && self.fixed[node].is_none() {
                         self.zone_of[node] = region as u32;
                         self.members[region].push(node as u32);
                     }
@@ -488,6 +558,8 @@ impl GraphSim {
             map: self.map.clone(),
             regions: self.regions.clone(),
             spawn_rank: self.spawn_rank.clone(),
+            fixed: self.fixed.clone(),
+            part: self.part,
         };
         self.pos.clear();
         self.vel.clear();
@@ -518,7 +590,7 @@ impl GraphSim {
 
     /// Holds `node` at `at` until [`release`](Self::release).
     pub fn pin(&mut self, node: usize, at: Vec2) {
-        if node >= self.pos.len() {
+        if node >= self.pos.len() || self.fixed[node].is_some() {
             return;
         }
         self.pinned = Some((node, at));
@@ -608,8 +680,14 @@ impl GraphSim {
             self.vel[index][1] += (zone.core[1] - p[1]) * pull;
         }
         let mut energy = 0.0;
+        let mut free = 0;
         let keep = 1.0 - params.velocity_decay;
         for index in 0..n {
+            if self.fixed[index].is_some() {
+                self.vel[index] = [0.0, 0.0];
+                continue;
+            }
+            free += 1;
             if let Some((node, at)) = self.pinned
                 && node == index
             {
@@ -637,7 +715,12 @@ impl GraphSim {
             self.pos[index][1] += v[1];
             energy += v[0] * v[0] + v[1] * v[1];
         }
-        self.energy = if n == 0 { 0.0 } else { energy / n as f32 };
+        // Held ghosts never move: averaging over them would put a small region to sleep early.
+        self.energy = if free == 0 {
+            0.0
+        } else {
+            energy / free as f32
+        };
         self.alpha += (self.alpha_target - self.alpha) * params.alpha_decay;
         self.steps += 1;
         self.outside = outside;
@@ -1166,6 +1249,8 @@ pub struct Camera {
     target_center: Option<Vec2>,
     /// Keep fitting the whole graph until the user moves the view.
     pub follow: bool,
+    /// A view (centre and zoom) to glide to with the fit's easing, then stop.
+    glide: Option<(Vec2, f32)>,
 }
 
 impl Default for Camera {
@@ -1179,6 +1264,7 @@ impl Default for Camera {
             velocity: [0.0, 0.0],
             target_center: None,
             follow: true,
+            glide: None,
         }
     }
 }
@@ -1204,6 +1290,7 @@ impl Camera {
         self.center[1] -= delta[1] / self.zoom;
         self.follow = false;
         self.target_center = None;
+        self.glide = None;
         self.velocity = [0.0, 0.0];
     }
 
@@ -1217,6 +1304,7 @@ impl Camera {
         self.target_zoom = (self.target_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         self.zoom_anchor = at;
         self.follow = false;
+        self.glide = None;
         self.velocity = [0.0, 0.0];
     }
 
@@ -1224,6 +1312,7 @@ impl Camera {
     pub fn center_on(&mut self, world: Vec2) {
         self.target_center = Some(world);
         self.follow = false;
+        self.glide = None;
         self.velocity = [0.0, 0.0];
     }
 
@@ -1231,7 +1320,38 @@ impl Camera {
     pub fn fit(&mut self) {
         self.follow = true;
         self.target_center = None;
+        self.glide = None;
         self.velocity = [0.0, 0.0];
+    }
+
+    /// Glides to a centre and zoom with the fit's easing, then stays there.
+    pub fn glide_to(&mut self, center: Vec2, zoom: f32) {
+        self.glide = Some((center, zoom.clamp(MIN_ZOOM, MAX_ZOOM)));
+        self.follow = false;
+        self.target_center = None;
+        self.target_zoom = self.zoom;
+        self.velocity = [0.0, 0.0];
+    }
+
+    /// The zoom the camera is heading for: a glide's, else the current one.
+    pub fn resting_zoom(&self) -> f32 {
+        self.glide.map_or(self.zoom, |(_, zoom)| zoom)
+    }
+
+    /// Moves one eased step toward `center` and `zoom`. Returns how far that moved on screen.
+    fn ease_toward(&mut self, center: Vec2, zoom: f32, ease: f32) -> f32 {
+        let next_zoom = (self.zoom.ln() + (zoom.ln() - self.zoom.ln()) * ease).exp();
+        let next_center = [
+            self.center[0] + (center[0] - self.center[0]) * ease,
+            self.center[1] + (center[1] - self.center[1]) * ease,
+        ];
+        let delta = ((next_zoom - self.zoom) * self.viewport[0]).abs()
+            + ((next_center[0] - self.center[0]) * self.zoom).abs()
+            + ((next_center[1] - self.center[1]) * self.zoom).abs();
+        self.zoom = next_zoom;
+        self.target_zoom = next_zoom;
+        self.center = next_center;
+        delta
     }
 
     /// The centre and zoom that show every point with a margin of `margin` screen pixels.
@@ -1264,22 +1384,25 @@ impl Camera {
         let dt = dt.clamp(0.0, 0.1);
         let ease = 1.0 - (-dt * 14.0).exp();
         let mut moving = false;
+        let fit_ease = 1.0 - (-dt * 6.0).exp();
         if self.follow
             && let Some((center, zoom)) = fit
         {
-            let ease = 1.0 - (-dt * 6.0).exp();
-            let next_zoom = (self.zoom.ln() + (zoom.ln() - self.zoom.ln()) * ease).exp();
-            let next_center = [
-                self.center[0] + (center[0] - self.center[0]) * ease,
-                self.center[1] + (center[1] - self.center[1]) * ease,
-            ];
-            let delta = ((next_zoom - self.zoom) * self.viewport[0]).abs()
-                + ((next_center[0] - self.center[0]) * self.zoom).abs()
-                + ((next_center[1] - self.center[1]) * self.zoom).abs();
-            self.zoom = next_zoom;
-            self.target_zoom = next_zoom;
-            self.center = next_center;
-            moving |= delta > 0.05;
+            moving |= self.ease_toward(center, zoom, fit_ease) > 0.05;
+        } else if let Some((center, zoom)) = self.glide {
+            self.ease_toward(center, zoom, fit_ease);
+            // What is left of the way, in pixels (the first frame, with no `dt`, moves nothing).
+            let gap = ((zoom - self.zoom) * self.viewport[0]).abs()
+                + ((center[0] - self.center[0]) * self.zoom).abs()
+                + ((center[1] - self.center[1]) * self.zoom).abs();
+            if gap > 0.5 {
+                moving = true;
+            } else {
+                self.center = center;
+                self.zoom = zoom;
+                self.target_zoom = zoom;
+                self.glide = None;
+            }
         }
         if self.zoom != self.target_zoom {
             let anchor = self.to_world(self.zoom_anchor);
@@ -1984,5 +2107,138 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Region `open`'s graph of `whole` (as `GraphState` builds it): its notes free, then its
+    /// 1-hop ghosts held off the coast facing where they sit in `at`. Returns it with the nodes.
+    fn region_part(whole: &GraphInput, at: &[Vec2], open: u8) -> (GraphInput, Vec<usize>, usize) {
+        use crate::state::map_level::{ghost_spot, region_members};
+        let map = whole.map.clone().unwrap();
+        let mut neighbours = vec![Vec::new(); whole.keys.len()];
+        for &(from, to) in &whole.edges {
+            neighbours[from].push(to);
+            neighbours[to].push(from);
+        }
+        let (nodes, own) = region_members(&whole.regions, &neighbours, &whole.center, open);
+        let mut local = vec![usize::MAX; whole.keys.len()];
+        for (index, &node) in nodes.iter().enumerate() {
+            local[node] = index;
+        }
+        let pick = |node: usize| local[node];
+        let input = GraphInput {
+            keys: nodes.iter().map(|&node| whole.keys[node].clone()).collect(),
+            edges: whole
+                .edges
+                .iter()
+                .map(|&(from, to)| (pick(from), pick(to)))
+                .filter(|&(a, b)| a != usize::MAX && b != usize::MAX && (a < own || b < own))
+                .collect(),
+            center: vec![false; nodes.len()],
+            map: Some(map.clone()),
+            regions: nodes.iter().map(|&node| whole.regions[node]).collect(),
+            spawn_rank: nodes.iter().map(|&node| whole.spawn_rank[node]).collect(),
+            fixed: nodes
+                .iter()
+                .enumerate()
+                .map(|(index, &node)| (index >= own).then(|| ghost_spot(&map, open, at[node])))
+                .collect(),
+            part: true,
+        };
+        (input, nodes, own)
+    }
+
+    #[test]
+    fn an_open_region_holds_its_ghosts_and_leaving_it_restores_every_other_note() {
+        let whole = mapped(synthetic(400, 4, 3), 4, 3);
+        let mut sim = GraphSim::new(&whole, 7, Params::for_nodes(400));
+        settle(&mut sim, 3_000);
+        let before = sim.positions().to_vec();
+        let (part, nodes, own) = region_part(&whole, &before, whole.regions[0]);
+        assert!(
+            own > 0 && nodes.len() > own,
+            "the region has notes and ghosts"
+        );
+
+        sim.set_graph(&part, true);
+        // The region's notes start where they were; the ghosts at their spots, off the land.
+        let map = whole.map.as_ref().unwrap();
+        for (index, &node) in nodes.iter().enumerate() {
+            match part.fixed[index] {
+                None => assert_eq!(sim.positions()[index], before[node]),
+                Some(spot) => {
+                    assert_eq!(sim.positions()[index], spot);
+                    assert!(!map.inside(whole.regions[0], spot), "a ghost on the land");
+                }
+            }
+        }
+        // Drag a note of the region somewhere and let the region's physics run.
+        sim.pin(0, [before[nodes[0]][0] + 40.0, before[nodes[0]][1]]);
+        for _ in 0..30 {
+            sim.step();
+        }
+        sim.release();
+        settle(&mut sim, 3_000);
+        let inside = sim.positions()[..own]
+            .iter()
+            .filter(|&&p| map.inside(whole.regions[0], p))
+            .count();
+        assert!(inside * 100 >= own * 98, "{inside} of {own} inside");
+        for (index, spot) in part.fixed.iter().enumerate() {
+            if let Some(spot) = spot {
+                assert_eq!(sim.positions()[index], *spot, "a ghost moved");
+            }
+        }
+        // A ghost cannot be held either.
+        sim.pin(own, [0.0, 0.0]);
+        assert_eq!(sim.pinned(), None);
+        let region_after = sim.positions().to_vec();
+
+        sim.set_graph(&whole, true);
+        let mut in_region = vec![None; whole.keys.len()];
+        for (index, &node) in nodes[..own].iter().enumerate() {
+            in_region[node] = Some(index);
+        }
+        for (node, &point) in sim.positions().iter().enumerate() {
+            match in_region[node] {
+                Some(index) => assert_eq!(point, region_after[index], "region note {node}"),
+                None => assert_eq!(point, before[node], "note {node} moved while away"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_graph_that_is_not_a_part_forgets_parked_notes() {
+        let whole = mapped(synthetic(120, 3, 5), 3, 5);
+        let mut sim = GraphSim::new(&whole, 7, Params::for_nodes(120));
+        settle(&mut sim, 2_000);
+        let (part, ..) = region_part(&whole, sim.positions(), whole.regions[0]);
+        sim.set_graph(&part, true);
+        assert!(!sim.parked.is_empty());
+        // A new whole graph comes back as a part's whole: nothing stays parked after it.
+        sim.set_graph(&whole, true);
+        assert!(sim.parked.is_empty());
+    }
+
+    #[test]
+    fn a_glide_ends_on_its_view_and_reports_where_it_is_heading() {
+        let mut camera = Camera {
+            viewport: [800.0, 600.0],
+            ..Camera::default()
+        };
+        camera.glide_to([300.0, -120.0], 0.4);
+        assert_eq!(camera.resting_zoom(), 0.4);
+        assert!(!camera.follow);
+        let mut frames = 0;
+        while camera.tick(1.0 / 60.0, None) {
+            frames += 1;
+            assert!(frames < 600, "the glide never ends");
+        }
+        assert_eq!(camera.center, [300.0, -120.0]);
+        assert_eq!(camera.zoom, 0.4);
+        assert_eq!(camera.resting_zoom(), 0.4);
+        // A pan takes over from a glide at once.
+        camera.glide_to([0.0, 0.0], 2.0);
+        camera.pan_by([5.0, 0.0]);
+        assert_eq!(camera.resting_zoom(), camera.zoom);
     }
 }

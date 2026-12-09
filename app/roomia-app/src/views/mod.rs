@@ -185,6 +185,8 @@ pub struct RoomiaApp {
     memory_search_focus: gpui::FocusHandle,
     memory_editor_focus: gpui::FocusHandle,
     memory_editor_focus_pending: bool,
+    /// The graph takes the focus on a press, so Escape leaves an open region.
+    graph_focus: gpui::FocusHandle,
     memory_input: MemoryInput,
     memory_cursor: usize,
     /// The Merge queue or Switch leader dropdown that is open, if any.
@@ -326,6 +328,7 @@ impl RoomiaApp {
             memory_search_focus: cx.focus_handle(),
             memory_editor_focus: cx.focus_handle(),
             memory_editor_focus_pending: false,
+            graph_focus: cx.focus_handle(),
             memory_input: MemoryInput::None,
             memory_cursor: 0,
             dropdown: Dropdown::default(),

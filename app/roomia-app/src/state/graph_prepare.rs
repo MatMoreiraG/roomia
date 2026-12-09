@@ -91,7 +91,6 @@ impl PreparedGraph {
     ) -> Self {
         let entry = entry_flags(notes);
         let edges = without_entry_edges(graph_edges(notes), &entry);
-        let mut degree = vec![0u32; notes.len()];
         let importance = importance(
             notes,
             &edges,
@@ -100,27 +99,7 @@ impl PreparedGraph {
             chrono::Utc::now().date_naive(),
             &ImportanceParams::default(),
         );
-        let mut neighbours = vec![Vec::new(); notes.len()];
-        for &(from, to) in &edges {
-            if from == to {
-                continue;
-            }
-            degree[from] += 1;
-            degree[to] += 1;
-            neighbours[from].push(to);
-            neighbours[to].push(from);
-        }
-        for list in &mut neighbours {
-            list.sort_unstable();
-            list.dedup();
-        }
-        let mut incident = vec![Vec::new(); notes.len()];
-        for (index, &(from, to)) in edges.iter().enumerate() {
-            incident[from].push(index as u32);
-            if to != from {
-                incident[to].push(index as u32);
-            }
-        }
+        let (degree, neighbours, incident) = link_lists(notes.len(), &edges);
         let info = notes
             .iter()
             .map(|note| NodeInfo {
@@ -176,6 +155,8 @@ impl PreparedGraph {
             map,
             regions,
             spawn_rank,
+            fixed: Vec::new(),
+            part: false,
         });
         Self {
             indices,
@@ -193,6 +174,37 @@ impl PreparedGraph {
             input,
         }
     }
+}
+
+/// Per node of `n`: its degree, its linked nodes (both directions, sorted, once each) and the
+/// indices of the links touching it. A link from a node to itself counts only in `incident`.
+pub(super) fn link_lists(
+    n: usize,
+    edges: &[(usize, usize)],
+) -> (Vec<u32>, Vec<Vec<usize>>, Vec<Vec<u32>>) {
+    let mut degree = vec![0u32; n];
+    let mut neighbours = vec![Vec::new(); n];
+    for &(from, to) in edges {
+        if from == to {
+            continue;
+        }
+        degree[from] += 1;
+        degree[to] += 1;
+        neighbours[from].push(to);
+        neighbours[to].push(from);
+    }
+    for list in &mut neighbours {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let mut incident = vec![Vec::new(); n];
+    for (index, &(from, to)) in edges.iter().enumerate() {
+        incident[from].push(index as u32);
+        if to != from {
+            incident[to].push(index as u32);
+        }
+    }
+    (degree, neighbours, incident)
 }
 
 type Shared = Arc<Result<Snapshot, String>>;

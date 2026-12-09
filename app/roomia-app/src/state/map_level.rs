@@ -22,13 +22,77 @@ pub const MAP_ZOOM: f32 = 0.85;
 /// The most dots a region keeps: the largest `Budget::map_dots_per_region` (density Max).
 pub const MAX_DOTS_PER_REGION: usize = 400;
 
+/// How far past its coast an open region's ghosts sit, in map cells.
+pub const GHOST_OFFSET: f32 = 1.5;
+
 /// Which picture the graph draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    /// Zoomed out: lands, region names and a few dots per region; no note hit-test.
+    /// Zoomed out: lands, region names and a few dots per region; no note hit-test. A click on
+    /// a land opens that region.
     Map,
-    /// Zoomed in: every note, its links and names.
+    /// Note by note, with links and names: an open region (its notes and its ghosts), or the
+    /// whole graph zoomed in past [`MAP_ZOOM`].
     Region,
+}
+
+/// The nodes of region `open`'s graph: its own notes in node order, then the notes of other
+/// regions linked to one of them (one hop), each once, in node order: the ghosts. Entry pages
+/// are left out, as they sit at the map's centre and not in a region. Returns the nodes and how
+/// many of them are the region's own.
+pub fn region_members(
+    regions: &[u8],
+    neighbours: &[Vec<usize>],
+    entry: &[bool],
+    open: u8,
+) -> (Vec<usize>, usize) {
+    if open == OCEAN {
+        return (Vec::new(), 0);
+    }
+    let is_entry = |node: usize| entry.get(node).copied().unwrap_or(false);
+    let mut nodes: Vec<usize> = (0..regions.len())
+        .filter(|&node| regions[node] == open && !is_entry(node))
+        .collect();
+    let own = nodes.len();
+    let mut ghost = vec![false; regions.len()];
+    for &node in &nodes {
+        for &other in neighbours.get(node).map(Vec::as_slice).unwrap_or(&[]) {
+            if other < regions.len() && regions[other] != open && !is_entry(other) {
+                ghost[other] = true;
+            }
+        }
+    }
+    nodes.extend((0..regions.len()).filter(|&node| ghost[node]));
+    (nodes, own)
+}
+
+/// Where a ghost of region `open` is held: just off its coast, on the line from the region's
+/// core toward `toward` (where the ghost's note sits in the whole graph), so each ghost faces
+/// its own region and the links to it point that way.
+pub fn ghost_spot(map: &BiomeMap, open: u8, toward: Vec2) -> Vec2 {
+    let Some(region) = map.regions.get(open as usize) else {
+        return toward;
+    };
+    let core = region.core;
+    let d = [toward[0] - core[0], toward[1] - core[1]];
+    let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    let dir = if length > 1e-3 && length.is_finite() {
+        [d[0] / length, d[1] / length]
+    } else {
+        [1.0, 0.0]
+    };
+    let (lo, hi) = region.bbox;
+    let reach = ((hi[0] - lo[0]).powi(2) + (hi[1] - lo[1]).powi(2)).sqrt() + map.cell;
+    let along = |t: f32| [core[0] + dir[0] * t, core[1] + dir[1] * t];
+    let step = map.cell * 0.5;
+    let mut t = 0.0;
+    while t < reach {
+        if !map.inside(open, along(t)) {
+            return along(t + GHOST_OFFSET * map.cell);
+        }
+        t += step;
+    }
+    along(reach)
 }
 
 /// What the Map level needs to know about one note.
@@ -318,5 +382,76 @@ pub(crate) mod tests {
         assert!(places.iter().all(|p| (0.0..=1.0).contains(p)));
         let (regions, _) = region_slots(&level.map, &["nowhere"], &[0]);
         assert_eq!(regions, [OCEAN]);
+    }
+
+    #[test]
+    fn a_region_holds_its_own_notes_then_its_one_hop_ghosts_once_each() {
+        // Regions: 0 0 1 1 2 0, plus an entry page (6) in region 1.
+        let regions = [0, 0, 1, 1, 2, 0, 1];
+        let links = [(0, 2), (1, 2), (2, 3), (3, 4), (5, 4), (0, 6), (1, 5)];
+        let mut neighbours = vec![Vec::new(); regions.len()];
+        for (a, b) in links {
+            neighbours[a].push(b);
+            neighbours[b].push(a);
+        }
+        let entry = [false, false, false, false, false, false, true];
+        // 2 is linked twice and counted once; 3 is two hops away; 6 is an entry page.
+        assert_eq!(
+            region_members(&regions, &neighbours, &entry, 0),
+            (vec![0, 1, 5, 2, 4], 3)
+        );
+        assert_eq!(
+            region_members(&regions, &neighbours, &entry, 2),
+            (vec![4, 3, 5], 1)
+        );
+        assert_eq!(
+            region_members(&regions, &neighbours, &entry, 9),
+            (vec![], 0)
+        );
+        assert_eq!(
+            region_members(&regions, &neighbours, &entry, OCEAN),
+            (vec![], 0)
+        );
+    }
+
+    #[test]
+    fn a_ghost_sits_just_off_the_coast_facing_its_note() {
+        let level = level(&notes(600, &FOLDERS));
+        let map = &level.map;
+        for (id, region) in map.regions.iter().enumerate() {
+            let id = id as u8;
+            for other in &map.regions {
+                if other.core == region.core {
+                    continue;
+                }
+                let spot = ghost_spot(map, id, other.core);
+                assert!(
+                    !map.inside(id, spot),
+                    "ghost of {} on its land",
+                    region.name
+                );
+                // Toward the other region: closer to it than the core is.
+                let d = |a: Vec2, b: Vec2| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+                assert!(d(spot, other.core) < d(region.core, other.core));
+                // Near the coast: a couple of cells back toward the core is land again.
+                let back = {
+                    let (x, y) = (region.core[0] - spot[0], region.core[1] - spot[1]);
+                    let l = (x * x + y * y).sqrt();
+                    [x / l, y / l]
+                };
+                let near = (1..=4).any(|half_cells| {
+                    let t = map.cell * (GHOST_OFFSET + half_cells as f32 * 0.5);
+                    map.inside(id, [spot[0] + back[0] * t, spot[1] + back[1] * t])
+                });
+                assert!(near, "ghost of {} far from the coast", region.name);
+            }
+        }
+        // The same input gives the same spot; a point at the core still gives one off the land.
+        let core = map.regions[0].core;
+        assert_eq!(
+            ghost_spot(map, 0, [9.0, 9.0]),
+            ghost_spot(map, 0, [9.0, 9.0])
+        );
+        assert!(!map.inside(0, ghost_spot(map, 0, core)));
     }
 }

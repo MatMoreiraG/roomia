@@ -17,11 +17,11 @@ use super::graph_importance::{Importance, WORLD_RADIUS, world_radius};
 use super::graph_density::{AutoDensity, Budget, Density, budget};
 use super::graph_lens::Lens;
 use super::graph_prepare::{
-    BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate,
+    BuiltGraph, Gate, GraphJob, PreparedGraph, PreviewJob, PreviewLayout, RebuildGate, link_lists,
 };
 use super::graph_sim::{Camera, Frame, GraphInput, Params, SimRunner, Vec2};
-use super::graph_map::BiomeMap;
-use super::map_level::{Level, MAP_ZOOM, MapLevel};
+use super::graph_map::{BiomeMap, OCEAN};
+use super::map_level::{Level, MAP_ZOOM, MapLevel, ghost_spot, region_members};
 use super::note_tree;
 
 /// Vault folders in display order, covering both the new layout and legacy folders.
@@ -148,7 +148,15 @@ pub struct GraphState {
     pub hover_region: Option<u8>,
     /// The Map level of the current layout, built by the view once per layout on the graph's
     /// own map ([`GraphState::map`]); `None` until then, and the graph stays at the Region level.
+    /// It stays the whole vault's while a region is open.
     pub map_level: Option<Rc<MapLevel>>,
+    /// The open region, if any. While it is open, every per-node field of this struct holds the
+    /// region's graph (its notes, then its ghosts) and the whole graph waits inside it.
+    region: Option<RegionView>,
+    /// Positions for the current graph worked out here, shown until the physics thread has
+    /// published its own: entering or leaving a region swaps the graph, and the picture must not
+    /// blink or jump while the thread catches up.
+    bridge: Vec<Vec2>,
     pub drag: Drag,
     pub viewport: Rc<Cell<Viewport>>,
     seen_viewport: Viewport,
@@ -188,6 +196,32 @@ pub struct GraphState {
     space_at: Option<Instant>,
 }
 
+/// An open region: the graph shows only its notes, and their links to other regions end at
+/// ghosts held still just off its coast.
+#[derive(Debug)]
+pub struct RegionView {
+    pub id: u8,
+    pub name: String,
+    /// Per node of the region's graph, its node in the whole graph: the region's own notes
+    /// first, then the ghosts.
+    pub nodes: Vec<usize>,
+    /// How many of `nodes` are the region's own notes.
+    pub own: usize,
+    /// The whole graph, set aside while the region is open.
+    whole: PreparedGraph,
+    /// The whole graph's positions when the region opened (empty if it had none yet): where
+    /// everything outside the region is drawn again on the way out.
+    whole_positions: Vec<Vec2>,
+    /// The camera's centre and zoom before the region opened, glided back to when it closes.
+    back: (Vec2, f32),
+}
+
+impl RegionView {
+    pub fn ghosts(&self) -> usize {
+        self.nodes.len() - self.own
+    }
+}
+
 /// The per-note facts the graph draws with, so a frame never touches the notes themselves.
 #[derive(Clone, Debug, Default)]
 pub struct NodeInfo {
@@ -204,6 +238,9 @@ pub struct NodeInfo {
 /// Graphs with at least this many nodes keep a grid of their positions, so a frame only looks
 /// at what is on screen. Smaller ones look at every node, as before.
 pub const GRID_MIN: usize = 2_000;
+
+/// The group of a node that counts in no folder's halo or name: an open region's ghosts.
+pub const NO_GROUP: usize = usize::MAX;
 
 /// Positions as a frame needs them, derived when they change instead of every frame.
 #[derive(Debug, Default)]
@@ -441,9 +478,14 @@ impl Space {
     fn build(points: &[Vec2], groups: &[usize], group_count: usize) -> Self {
         let mut sums = vec![[0.0f64; 3]; group_count.max(1)];
         let last = sums.len() - 1;
-        let group_of = |index: usize| groups.get(index).copied().unwrap_or(0).min(last);
+        let group_of = |index: usize| match groups.get(index).copied().unwrap_or(0) {
+            NO_GROUP => None,
+            group => Some(group.min(last)),
+        };
         for (index, p) in points.iter().enumerate() {
-            let group = group_of(index);
+            let Some(group) = group_of(index) else {
+                continue;
+            };
             sums[group][0] += f64::from(p[0]);
             sums[group][1] += f64::from(p[1]);
             sums[group][2] += 1.0;
@@ -457,7 +499,9 @@ impl Space {
             .collect();
         let mut spread = vec![0.0f64; sums.len()];
         for (index, p) in points.iter().enumerate() {
-            let group = group_of(index);
+            let Some(group) = group_of(index) else {
+                continue;
+            };
             let c = centers[group];
             spread[group] += f64::from((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2));
         }
@@ -520,9 +564,342 @@ impl GraphState {
         self.apply(PreparedGraph::build(notes, critical, indices, 0));
     }
 
-    /// Swaps a prepared graph in: a handful of pointer swaps, whatever the size. Returns what
-    /// was swapped out, so the caller can free it on another thread.
-    pub fn apply(&mut self, mut prepared: PreparedGraph) -> PreparedGraph {
+    /// Swaps a prepared whole graph in: a handful of pointer swaps, whatever the size. Returns
+    /// what was swapped out, so the caller can free it on another thread. An open region stays
+    /// open on the new graph (a vault refresh while an agent writes notes must not throw the
+    /// reader out), its notes and ghosts where they were; if its land is gone, the view goes back.
+    pub fn apply(&mut self, prepared: PreparedGraph) -> PreparedGraph {
+        let open = self.region.take();
+        let before: HashMap<String, Vec2> = match &open {
+            Some(_) => self
+                .input
+                .keys
+                .iter()
+                .cloned()
+                .zip(self.positions().iter().copied())
+                .collect(),
+            None => HashMap::new(),
+        };
+        let mut retired = self.swap_graph(prepared);
+        self.build += 1;
+        self.preview = None;
+        self.preview_busy = false;
+        if let Some(open) = open {
+            self.bridge_whole(&open, &before);
+            // What came out was the region's graph; the whole graph it stood for retires.
+            retired = open.whole;
+            self.hover = None;
+            self.drag = Drag::None;
+            let id = self.map().and_then(|map| map.region(&open.name));
+            if !id.is_some_and(|id| self.enter(id, open.back, &before)) {
+                self.camera.glide_to(open.back.0, open.back.1);
+            }
+        }
+        retired
+    }
+
+    /// Bridges a new whole graph (just swapped in while `open` was open) with where its notes
+    /// were: the old whole graph's positions by key, the region's own notes from `before`. A
+    /// note new to the vault starts at its region's core until the physics places it.
+    fn bridge_whole(&mut self, open: &RegionView, before: &HashMap<String, Vec2>) {
+        let old_keys = &open.whole.input.keys;
+        if open.whole_positions.len() != old_keys.len() {
+            return;
+        }
+        let mut fresh: Vec<Option<Vec2>> = vec![None; self.input.keys.len()];
+        let own_keys = open.nodes[..open.own]
+            .iter()
+            .filter_map(|&node| old_keys.get(node));
+        for (key, &at) in old_keys.iter().zip(&open.whole_positions) {
+            if let Some(&node) = self.by_path.get(key) {
+                fresh[node] = Some(at);
+            }
+        }
+        for key in own_keys {
+            if let (Some(&node), Some(&at)) = (self.by_path.get(key), before.get(key)) {
+                fresh[node] = Some(at);
+            }
+        }
+        let map = self.input.map.clone();
+        self.bridge = fresh
+            .into_iter()
+            .enumerate()
+            .map(|(node, at)| {
+                at.unwrap_or_else(|| {
+                    let region = self.input.regions.get(node).copied().unwrap_or(OCEAN);
+                    map.as_ref()
+                        .and_then(|map| map.regions.get(region as usize))
+                        .map_or([0.0, 0.0], |region| region.core)
+                })
+            })
+            .collect();
+    }
+
+    /// The open region, if any.
+    pub fn region(&self) -> Option<&RegionView> {
+        self.region.as_ref()
+    }
+
+    /// A click at `at` (pixels from the graph's top left): at the Map level, on a land with
+    /// notes, it opens that region. Returns whether it did.
+    pub fn click_map(&mut self, at: Vec2) -> bool {
+        self.level() == Level::Map
+            && self
+                .region_at(self.to_world(at))
+                .is_some_and(|id| self.open_region(id))
+    }
+
+    /// Opens region `id` of the map: the camera glides to it and the physics runs on its notes
+    /// alone, their links to other regions ending at ghosts held off its coast. From another
+    /// open region it switches. Returns whether it opened (a land with notes).
+    pub fn open_region(&mut self, id: u8) -> bool {
+        if self.region.as_ref().is_some_and(|open| open.id == id) {
+            return false;
+        }
+        let back = match &self.region {
+            Some(open) => open.back,
+            None => (self.camera.center, self.camera.resting_zoom()),
+        };
+        self.close_region();
+        self.hover = None;
+        self.hover_region = None;
+        self.drag = Drag::None;
+        if self.enter(id, back, &HashMap::new()) {
+            self.camera.fit();
+            true
+        } else {
+            self.camera.glide_to(back.0, back.1);
+            false
+        }
+    }
+
+    /// Closes the open region: the whole graph comes back with every note where it was (the
+    /// region's own where its physics left them), and the camera glides back to the view from
+    /// before. Returns whether a region was open.
+    pub fn leave_region(&mut self) -> bool {
+        let Some(back) = self.close_region() else {
+            return false;
+        };
+        self.hover = None;
+        self.hover_region = None;
+        self.drag = Drag::None;
+        self.camera.glide_to(back.0, back.1);
+        true
+    }
+
+    /// Swaps the whole graph back in, bridged with the positions it had plus the region's notes
+    /// where they are now. Returns the view to go back to, if a region was open.
+    fn close_region(&mut self) -> Option<(Vec2, f32)> {
+        let open = self.region.take()?;
+        let shown = self.positions();
+        let mut bridge = open.whole_positions;
+        if bridge.len() == open.whole.input.keys.len() && shown.len() == open.nodes.len() {
+            for (index, &node) in open.nodes[..open.own].iter().enumerate() {
+                bridge[node] = shown[index];
+            }
+        } else {
+            bridge.clear();
+        }
+        drop(self.swap_graph(open.whole));
+        self.bridge = bridge;
+        Some(open.back)
+    }
+
+    /// Swaps the whole graph (in `self`) for region `id`'s. Nodes take their position from
+    /// `before` by key if there, else from the whole graph; ghosts are held off the coast
+    /// facing their note. False, changing nothing, when the region has no notes.
+    fn enter(&mut self, id: u8, back: (Vec2, f32), before: &HashMap<String, Vec2>) -> bool {
+        let Some(map) = self.input.map.clone() else {
+            return false;
+        };
+        let Some(name) = map
+            .regions
+            .get(id as usize)
+            .map(|region| region.name.clone())
+        else {
+            return false;
+        };
+        let (nodes, own) = region_members(&self.input.regions, &self.neighbours, &self.entry, id);
+        if own == 0 {
+            return false;
+        }
+        let whole_positions = self.positions().to_vec();
+        let at = |node: usize| {
+            before
+                .get(&self.input.keys[node])
+                .or_else(|| whole_positions.get(node))
+                .copied()
+        };
+        let spots: Vec<Vec2> = nodes[own..]
+            .iter()
+            .map(|&node| {
+                if let Some(&spot) = before.get(&self.input.keys[node]) {
+                    return spot;
+                }
+                let toward = whole_positions.get(node).copied().unwrap_or_else(|| {
+                    let home = self.input.regions.get(node).copied().unwrap_or(OCEAN);
+                    map.regions
+                        .get(home as usize)
+                        .map_or([0.0, 0.0], |region| region.core)
+                });
+                ghost_spot(&map, id, toward)
+            })
+            .collect();
+        let bridge: Option<Vec<Vec2>> = nodes[..own]
+            .iter()
+            .map(|&node| at(node))
+            .chain(spots.iter().copied().map(Some))
+            .collect();
+        let graph = self.region_graph(&nodes, own, &spots);
+        let whole = self.swap_graph(graph);
+        self.bridge = bridge.unwrap_or_default();
+        self.region = Some(RegionView {
+            id,
+            name,
+            nodes,
+            own,
+            whole,
+            whole_positions,
+            back,
+        });
+        true
+    }
+
+    /// The graph of `nodes` (nodes of the whole graph in `self`): the first `own` free, the
+    /// rest ghosts held at `spots`. Each note keeps its vault-wide importance, so sizes and the
+    /// label order do not change on the way in. Only links touching one of the region's own
+    /// notes are kept.
+    fn region_graph(&self, nodes: &[usize], own: usize, spots: &[Vec2]) -> PreparedGraph {
+        let n = nodes.len();
+        let mut local = vec![u32::MAX; self.info.len()];
+        for (index, &node) in nodes.iter().enumerate() {
+            local[node] = index as u32;
+        }
+        let edges: Vec<(usize, usize)> = self
+            .edges
+            .iter()
+            .filter_map(|&(from, to)| {
+                let (a, b) = (*local.get(from)? as usize, *local.get(to)? as usize);
+                (a < n && b < n && (a < own || b < own)).then_some((a, b))
+            })
+            .collect();
+        let (degree, neighbours, incident) = link_lists(n, &edges);
+        let pick = |list: &[bool]| -> Vec<bool> {
+            nodes
+                .iter()
+                .map(|&node| list.get(node).copied().unwrap_or(false))
+                .collect()
+        };
+        let info: Vec<NodeInfo> = nodes.iter().map(|&node| self.info[node].clone()).collect();
+        let present: HashSet<&str> = info.iter().map(|note| note.folder.as_ref()).collect();
+        let folders = self
+            .folders
+            .iter()
+            .filter(|folder| present.contains(folder.as_str()))
+            .cloned()
+            .collect();
+        let keys: Vec<String> = nodes
+            .iter()
+            .map(|&node| self.input.keys[node].clone())
+            .collect();
+        let entry = pick(&self.entry);
+        let input = Arc::new(GraphInput {
+            keys: keys.clone(),
+            edges: edges.clone(),
+            center: entry.clone(),
+            map: self.input.map.clone(),
+            regions: nodes
+                .iter()
+                .map(|&node| self.input.regions.get(node).copied().unwrap_or(OCEAN))
+                .collect(),
+            spawn_rank: nodes
+                .iter()
+                .map(|&node| self.input.spawn_rank.get(node).copied().unwrap_or(0.5))
+                .collect(),
+            fixed: (0..n)
+                .map(|index| index.checked_sub(own).map(|ghost| spots[ghost]))
+                .collect(),
+            part: true,
+        });
+        PreparedGraph {
+            indices: Vec::new(),
+            entry,
+            edges,
+            degree,
+            importance: Arc::new(Importance {
+                score: nodes
+                    .iter()
+                    .map(|&node| self.importance.score_of(node))
+                    .collect(),
+                rank: nodes
+                    .iter()
+                    .map(|&node| self.importance.rank_of(node))
+                    .collect(),
+            }),
+            neighbours,
+            // Ghosts count in no folder's halo or name: those belong to the region's notes.
+            groups: nodes
+                .iter()
+                .enumerate()
+                .map(|(index, &node)| {
+                    if index < own {
+                        self.groups[node]
+                    } else {
+                        NO_GROUP
+                    }
+                })
+                .collect(),
+            recent: pick(&self.recent),
+            info,
+            folders,
+            incident,
+            by_path: keys
+                .into_iter()
+                .enumerate()
+                .map(|(i, key)| (key, i))
+                .collect(),
+            input,
+        }
+    }
+
+    /// The node of the whole graph that node `node` of the shown graph is.
+    pub fn whole_node(&self, node: usize) -> Option<usize> {
+        match &self.region {
+            Some(open) => open.nodes.get(node).copied(),
+            None => (node < self.info.len()).then_some(node),
+        }
+    }
+
+    /// Whether node `node` is a ghost of the open region: drawn dim, never hit or dragged.
+    pub fn is_ghost(&self, node: usize) -> bool {
+        self.region
+            .as_ref()
+            .is_some_and(|open| node >= open.own && node < open.nodes.len())
+    }
+
+    /// How many notes the whole graph has, also while a region is open.
+    pub fn whole_len(&self) -> usize {
+        self.whole_info().len()
+    }
+
+    /// The whole graph's per-note facts, also while a region is open (the sidebar card and the
+    /// Map level draw the whole vault).
+    pub fn whole_info(&self) -> &[NodeInfo] {
+        self.region
+            .as_ref()
+            .map_or(&self.info, |open| &open.whole.info)
+    }
+
+    /// The whole graph's importance, also while a region is open.
+    pub fn whole_importance(&self) -> &Importance {
+        self.region
+            .as_ref()
+            .map_or(&self.importance, |open| &open.whole.importance)
+    }
+
+    /// Swaps a prepared graph in and hands the runner its input. The rest of the bookkeeping
+    /// (build count, card, open region, bridge) is the caller's.
+    fn swap_graph(&mut self, mut prepared: PreparedGraph) -> PreparedGraph {
         use std::mem::swap;
         swap(&mut self.entry, &mut prepared.entry);
         swap(&mut self.edges, &mut prepared.edges);
@@ -540,9 +917,7 @@ impl GraphState {
         self.max_world_radius = WORLD_RADIUS.1;
         self.space_stamp = None;
         self.space_at = None;
-        self.build += 1;
-        self.preview = None;
-        self.preview_busy = false;
+        self.bridge.clear();
         let nodes = self.info.len();
         if self.hover.is_some_and(|hover| hover >= nodes) {
             self.hover = None;
@@ -592,7 +967,15 @@ impl GraphState {
 
     /// A runner exists and has not yet published positions for the current graph.
     pub fn positions_pending(&self) -> bool {
-        self.runner.is_some() && !self.info.is_empty() && self.positions().len() != self.info.len()
+        self.runner.is_some() && !self.info.is_empty() && !self.published()
+    }
+
+    /// The physics thread has published positions for the current graph.
+    fn published(&self) -> bool {
+        self.runner
+            .as_ref()
+            .is_some_and(|runner| runner.generation() == self.frame.generation)
+            && self.frame.positions.len() == self.input.keys.len()
     }
 
     /// The graph is on screen: the physics may run (starting it the first time). Calling it
@@ -683,10 +1066,13 @@ impl GraphState {
         self.build
     }
 
-    /// The level the camera's zoom asks for: the Map below [`MAP_ZOOM`] once a Map level is
-    /// built, else the Region level.
+    /// The level shown: the Region level while a region is open; else the Map below
+    /// [`MAP_ZOOM`] (or gliding there) once a Map level is built, else the Region level.
     pub fn level(&self) -> Level {
-        if self.map_level.is_some() && self.camera.zoom < MAP_ZOOM {
+        if self.region.is_some() {
+            return Level::Region;
+        }
+        if self.map_level.is_some() && self.camera.resting_zoom() < MAP_ZOOM {
             Level::Map
         } else {
             Level::Region
@@ -730,6 +1116,12 @@ impl GraphState {
         self.runner.is_some()
     }
 
+    /// What the physics was last handed.
+    #[cfg(test)]
+    pub fn input(&self) -> &GraphInput {
+        &self.input
+    }
+
     /// Takes the latest positions and advances the camera. Returns whether another frame is
     /// wanted (the physics is awake, the camera is moving or the size changed).
     pub fn advance(&mut self, now: Instant) -> bool {
@@ -764,6 +1156,10 @@ impl GraphState {
             .runner
             .as_ref()
             .is_some_and(|runner| runner.latest(&mut self.frame));
+        if !self.bridge.is_empty() && self.published() {
+            self.bridge = Vec::new();
+            self.space_stamp = None;
+        }
         let stamp = (self.frame.generation, self.frame.version);
         if self.space_stamp != Some(stamp) {
             let len = self.positions().len();
@@ -808,14 +1204,16 @@ impl GraphState {
         self.by_path.get(path).copied()
     }
 
-    /// The positions for the current notes, empty until the physics has caught up with them.
+    /// The positions for the current notes: the physics thread's, else the bridge across a
+    /// region change (see [`GraphState::open_region`]), else empty until the physics catches up.
     pub fn positions(&self) -> &[Vec2] {
-        let current = self
-            .runner
-            .as_ref()
-            .is_some_and(|runner| runner.generation() == self.frame.generation)
-            && self.frame.positions.len() == self.input.keys.len();
-        if current { &self.frame.positions } else { &[] }
+        if self.published() {
+            &self.frame.positions
+        } else if self.bridge.len() == self.input.keys.len() {
+            &self.bridge
+        } else {
+            &[]
+        }
     }
 
     #[cfg(test)]
@@ -875,8 +1273,12 @@ impl GraphState {
             .forward(self.camera.viewport, self.camera.to_screen(world))
     }
 
-    /// The node under a point of the graph (pixels from its top left), if any.
+    /// The note under a point of the graph (pixels from its top left), if any. Never one at the
+    /// Map level (a click there opens a region) and never a ghost.
     pub fn node_at(&self, at: Vec2) -> Option<usize> {
+        if self.level() == Level::Map {
+            return None;
+        }
         let slack = 4.0;
         let positions = self.positions();
         let mut best: Option<(usize, f32)> = None;
@@ -884,6 +1286,9 @@ impl GraphState {
             let Some(world) = positions.get(index) else {
                 return;
             };
+            if self.is_ghost(index) {
+                return;
+            }
             let screen = self.to_screen(*world);
             let radius = self.radius(index) + slack;
             let d2 = (screen[0] - at[0]).powi(2) + (screen[1] - at[1]).powi(2);
@@ -1360,8 +1765,9 @@ impl MemoryTab {
             .collect()
     }
 
+    /// The note of node `node` of the graph shown (an open region's, or the whole one).
     pub fn graph_note(&self, node: usize) -> Option<&MemoryNote> {
-        let index = *self.graph_indices.get(node)?;
+        let index = *self.graph_indices.get(self.graph.whole_node(node)?)?;
         self.notes().get(index)
     }
 

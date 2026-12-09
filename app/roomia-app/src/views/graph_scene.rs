@@ -38,6 +38,9 @@ const LABEL_FADE: f32 = 0.2;
 /// Label sizes snap to this step (pixels), so a zoom reuses a handful of shaped sizes and
 /// rasterized glyphs instead of making new ones every frame.
 const LABEL_SIZE_STEP: f32 = 0.5;
+/// How much of its colour an open region's ghost (a linked note of another region) and its
+/// links keep.
+pub(super) const GHOST_ALPHA: f32 = 0.3;
 
 /// One link as drawn: a curve from `from` to `to` that narrows from `start_width` to
 /// `end_width`, bowed sideways by `bow` times its length.
@@ -363,7 +366,7 @@ pub(super) fn build_scene(
 
     // Links, dimmed under a hover except the hovered node's own, which are drawn last.
     let (mut dim, mut normal, mut lit) = (Vec::new(), Vec::new(), Vec::new());
-    let mut add_link = |from: usize, a: Vec2, b: Vec2, touches: bool| {
+    let mut add_link = |from: usize, a: Vec2, b: Vec2, touches: bool, ghostly: bool| {
         let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
         let margin = length * 0.15 + 4.0;
         if a[0].max(b[0]) < -margin
@@ -391,6 +394,8 @@ pub(super) fn build_scene(
             push_edge(&mut lit, color(from).alpha(0.9), shape);
         } else if hover.is_some() {
             push_edge(&mut dim, c.line_soft.alpha(0.08), shape);
+        } else if ghostly {
+            push_edge(&mut normal, color(from).alpha(0.32 * GHOST_ALPHA), shape);
         } else {
             push_edge(&mut normal, color(from).alpha(0.32), shape);
         }
@@ -398,7 +403,8 @@ pub(super) fn build_scene(
     for edge in candidates {
         let (from, to) = graph.edges[edge];
         let touches = hover.is_some_and(|hover| hover == from || hover == to);
-        add_link(from, at(from), at(to), touches);
+        let ghostly = graph.is_ghost(from) || graph.is_ghost(to);
+        add_link(from, at(from), at(to), touches, ghostly);
     }
     if let Some((clusters, _)) = &clusters {
         let mut drawn = 0;
@@ -412,7 +418,7 @@ pub(super) fn build_scene(
                     drawn += 1;
                     let a = graph.to_screen(clusters.points[cluster].at);
                     let b = graph.to_screen(clusters.points[other].at);
-                    add_link(node as usize, a, b, false);
+                    add_link(node as usize, a, b, false, false);
                 }
             }
         }
@@ -427,12 +433,27 @@ pub(super) fn build_scene(
         let info = &graph.info[index];
         let dimmed = hover.is_some() && !graph.lit(index);
         let hovered = hover == Some(index);
+        let ghost = graph.is_ghost(index);
         let mut fill = color(index);
         if info.faded {
             fill = fill.fade(theme.opacity.missing);
         }
         if dimmed {
             fill = fill.fade(0.22);
+        }
+        if ghost {
+            // A note of another region, linked from this one: held off the coast, quiet.
+            fill = fill.fade(GHOST_ALPHA);
+            let r = radius(index);
+            return NodeDraw {
+                at: at(index),
+                radius: r,
+                fill,
+                ring: base,
+                ring_width: (r * 0.16).clamp(0.6, 1.4),
+                glow: None,
+                shadow: None,
+            };
         }
         let chosen = selected == Some(index);
         let r = radius(index) * if hovered { 1.25 } else { 1.0 };
@@ -467,7 +488,16 @@ pub(super) fn build_scene(
     // Nodes back to front: dimmed first, then by importance, so the important and the lit ones
     // sit on top. The index breaks ties, so big graphs (visible in grid order) draw the same
     // every frame.
-    let key = |index: usize| (graph.lit(index), hover == Some(index), heft(index), index);
+    // Ghosts go first, under the region's own notes.
+    let key = |index: usize| {
+        (
+            !graph.is_ghost(index),
+            graph.lit(index),
+            hover == Some(index),
+            heft(index),
+            index,
+        )
+    };
     let mut nodes = Vec::new();
     if let Some((clusters, cell)) = &clusters {
         let mut order = shown_clusters.clone();
@@ -527,7 +557,8 @@ pub(super) fn build_scene(
         .filter_map(|index| {
             let lit = graph.lit(index);
             let chosen = selected == Some(index);
-            if !(lit || all_labels) {
+            // A ghost is named only when the hovered note links to it.
+            if !(lit || all_labels) || (graph.is_ghost(index) && !lit) {
                 return None;
             }
             let class = 4 * u8::from(hover == Some(index)) + 2 * u8::from(lit) + u8::from(chosen);
@@ -1149,6 +1180,7 @@ mod tests {
     use crate::state::map_level::{self, MAP_ZOOM};
     use crate::state::memory::tests::{synthetic_notes, synthetic_notes_worded};
     use crate::state::memory::{Viewport, note_title};
+    use std::collections::BTreeSet;
     use std::time::Instant;
 
     /// Shows the graph for `notes` in an 1200 by 800 view and waits until the physics sleeps.
@@ -1454,6 +1486,152 @@ mod tests {
             }
         }
         assert!(checked >= 5, "only {checked} dots on screen");
+    }
+
+    /// Waits until the (paused) physics thread has taken every command and published, and
+    /// takes its positions.
+    fn caught_up(graph: &mut GraphState) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while (graph.awake() || graph.positions_pending()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            graph.poll();
+        }
+        graph.poll();
+        assert!(!graph.positions_pending(), "the physics never caught up");
+    }
+
+    #[test]
+    fn a_click_on_a_land_opens_its_region_with_ghosts_and_leaving_brings_everything_back() {
+        let theme = crate::theme::Theme::default();
+        let notes = synthetic_notes(300, 4);
+        let mut graph = placed(&notes);
+        caught_up(&mut graph);
+        attach_map(&mut graph);
+        graph
+            .camera
+            .zoom_at([600.0, 400.0], MAP_ZOOM * 0.5 / graph.camera.zoom);
+        settle_camera(&mut graph);
+        assert_eq!(graph.level(), Level::Map);
+        let whole = graph.positions().to_vec();
+        let n = whole.len();
+        // At the Map level no note is hit, even right on one.
+        for (node, &p) in whole.iter().enumerate().take(40) {
+            assert_eq!(graph.node_at(graph.to_screen(p)), None, "note {node} hit");
+        }
+
+        let level = graph.map_level.clone().unwrap();
+        let id = level.by_weight()[0];
+        let name = level.map.regions[id as usize].name.clone();
+        let own: Vec<usize> = (0..n)
+            .filter(|&i| *graph.info[i].folder == *name && !graph.entry[i])
+            .collect();
+        let ghosts: BTreeSet<usize> = own
+            .iter()
+            .flat_map(|&i| graph.neighbours[i].iter().copied())
+            .filter(|&j| *graph.info[j].folder != *name && !graph.entry[j])
+            .collect();
+        assert!(!own.is_empty() && !ghosts.is_empty());
+        let back = (graph.camera.center, graph.camera.zoom);
+
+        // A click on the land opens it.
+        let core = level.map.regions[id as usize].core;
+        assert!(graph.click_map(graph.to_screen(core)));
+        assert_eq!(graph.level(), Level::Region);
+        let open = graph.region().unwrap();
+        assert_eq!((open.id, open.name.as_str()), (id, name.as_str()));
+        assert_eq!(&open.nodes[..open.own], &own[..]);
+        assert_eq!(
+            open.nodes[open.own..]
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>(),
+            ghosts
+        );
+        assert_eq!(graph.len(), own.len() + ghosts.len());
+        assert_eq!(
+            graph.whole_len(),
+            n,
+            "the card and the map still see the vault"
+        );
+        // The physics gets only the region: its notes free, the ghosts held, all one hop out.
+        let input = graph.input();
+        assert!(input.part);
+        assert_eq!(input.keys.len(), graph.len());
+        for (index, fixed) in input.fixed.iter().enumerate() {
+            assert_eq!(fixed.is_some(), index >= own.len(), "node {index}");
+        }
+        for &(from, to) in &input.edges {
+            assert!(
+                from < own.len() || to < own.len(),
+                "a link between two ghosts"
+            );
+        }
+        for (index, &node) in own.iter().enumerate() {
+            assert_eq!(input.keys[index], notes[node].path);
+        }
+        // The notes are drawn where they were at once (no blank frame, no jump), the ghosts
+        // off the land; the physics thread agrees once it has caught up.
+        let bridged = graph.positions().to_vec();
+        for (index, &node) in own.iter().enumerate() {
+            assert_eq!(bridged[index], whole[node]);
+        }
+        for &spot in &bridged[own.len()..] {
+            assert!(!level.map.inside(id, spot), "a ghost on the land");
+        }
+        caught_up(&mut graph);
+        assert_eq!(graph.positions(), &bridged[..]);
+
+        // Notes can be clicked now; ghosts cannot.
+        graph.camera.center = core;
+        graph.camera.zoom = 1.0;
+        let note = graph.to_screen(bridged[0]);
+        assert_eq!(graph.node_at(note), Some(0));
+        let ghost = own.len();
+        assert_eq!(graph.node_at(graph.to_screen(bridged[ghost])), None);
+        // Ghosts are drawn dim, under the region's notes, and nameless unless lit.
+        let scene = build_scene(&graph, None, &theme, &budget(Density::High));
+        let ghost_at = graph.to_screen(bridged[ghost]);
+        let drawn = scene
+            .nodes
+            .iter()
+            .position(|node| {
+                (node.at[0] - ghost_at[0]).abs() < 0.01 && (node.at[1] - ghost_at[1]).abs() < 0.01
+            })
+            .expect("the ghost is drawn");
+        let full = theme.colors.folder_color(&graph.info[ghost].folder).a;
+        assert!(scene.nodes[drawn].fill.a <= full * GHOST_ALPHA + 1e-4);
+        assert!(scene.nodes[drawn].glow.is_none() && scene.nodes[drawn].shadow.is_none());
+        let stem = &graph.info[ghost].stem;
+        assert!(!scene.labels.iter().any(|label| &label.text == stem));
+
+        // A vault refresh keeps the region open and its notes where they are.
+        graph.set_notes(&notes, &[]);
+        assert_eq!(graph.region().map(|open| open.own), Some(own.len()));
+        assert_eq!(graph.positions(), &bridged[..]);
+        caught_up(&mut graph);
+
+        // Leaving: the whole graph comes back with every note outside the region exactly where
+        // it was, and the region's notes where the region left them.
+        let shown = graph.positions().to_vec();
+        assert!(graph.leave_region());
+        assert!(graph.region().is_none() && !graph.leave_region());
+        assert_eq!(graph.len(), n);
+        let restored = graph.positions().to_vec();
+        let mut expected = whole.clone();
+        for (index, &node) in own.iter().enumerate() {
+            expected[node] = shown[index];
+        }
+        assert_eq!(restored, expected);
+        caught_up(&mut graph);
+        assert_eq!(
+            graph.positions(),
+            &expected[..],
+            "the physics put a note elsewhere"
+        );
+        // The camera heads back to the map view it came from: the Map level, already.
+        assert_eq!(graph.level(), Level::Map);
+        settle_camera(&mut graph);
+        assert_eq!((graph.camera.center, graph.camera.zoom), back);
     }
 
     #[test]

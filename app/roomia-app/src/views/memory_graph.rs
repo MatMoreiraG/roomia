@@ -8,9 +8,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, ContentMask, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent, Styled, canvas, div,
-    fill, prelude::*, px,
+    AnyElement, ContentMask, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollEvent,
+    Styled, canvas, div, fill, prelude::*, px,
 };
 
 use super::{
@@ -111,14 +111,29 @@ impl RoomiaApp {
         .absolute()
         .size_full();
         let map_level = graph_state.level() == Level::Map;
-        let hovering = graph_state.hover.is_some() && !map_level;
+        // At the Map level a land is a button: it opens the region.
+        let hovering = if map_level {
+            graph_state.hover_region.is_some()
+        } else {
+            graph_state.hover.is_some()
+        };
         let dragging = !matches!(graph_state.drag, Drag::None);
-        let mut status = format!(
-            "{} notes · {} links · {:.0}%",
-            graph_state.len(),
-            graph_state.edges.len(),
-            graph_state.camera.zoom * 100.0
-        );
+        let open = graph_state
+            .region()
+            .map(|open| (open.name.clone(), open.own, open.ghosts()));
+        let mut status = match &open {
+            Some((_, own, ghosts)) => format!(
+                "{own} notes · {ghosts} linked from other regions · {} links · {:.0}%",
+                graph_state.edges.len(),
+                graph_state.camera.zoom * 100.0
+            ),
+            None => format!(
+                "{} notes · {} links · {:.0}%",
+                graph_state.len(),
+                graph_state.edges.len(),
+                graph_state.camera.zoom * 100.0
+            ),
+        };
         if map_level
             && let (Some(id), Some(level)) = (graph_state.hover_region, &graph_state.map_level)
             && let (Some(region), Some(notes)) = (
@@ -136,6 +151,17 @@ impl RoomiaApp {
             .gap(px(s.small))
             // A press on the buttons is theirs, not a pan.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(open.is_some(), |tools| {
+                tools.child(
+                    button(&theme, "memory-graph-back", "Back to map", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            if this.memory.graph.leave_region() {
+                                cx.notify();
+                            }
+                        }),
+                    ),
+                )
+            })
             .child(
                 button(&theme, "memory-graph-fit", "Fit all", false).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -160,6 +186,28 @@ impl RoomiaApp {
             .text_color(hsla(c.faint))
             .child(status);
         let folders = graph_state.folders.clone();
+        // In an open region the legend starts with where the reader is, `vault / name`; the
+        // "vault" part is a link back to the map, as Esc and "Back to map" are.
+        let path = open.map(|(name, ..)| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(s.tiny))
+                .child(
+                    div()
+                        .id("memory-graph-path-vault")
+                        .text_color(hsla(c.accent))
+                        .cursor_pointer()
+                        .child("vault")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.memory.graph.leave_region() {
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child("/")
+                .child(div().text_color(hsla(c.text)).child(name))
+        });
         let legend = div()
             .flex_none()
             .flex()
@@ -169,6 +217,7 @@ impl RoomiaApp {
             .pb(px(s.pad_small))
             .text_size(px(s.text_small))
             .text_color(hsla(c.faint))
+            .children(path)
             .children(folders.into_iter().map(|folder| {
                 let color = c.folder_color(&folder);
                 div()
@@ -196,9 +245,22 @@ impl RoomiaApp {
                     .child(graph)
                     .child(status)
                     .child(tools)
+                    // A press gives the graph the keys, so Escape leaves an open region.
+                    .track_focus(&self.graph_focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" && this.memory.graph.leave_region() {
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            // The keys leave the search box, so it stops looking active.
+                            this.graph_focus.focus(window, cx);
+                            if this.memory_input == super::MemoryInput::Search {
+                                this.memory_input = super::MemoryInput::None;
+                            }
                             this.graph_mouse_down(event, cx);
                         }),
                     )
@@ -269,7 +331,7 @@ impl RoomiaApp {
             .dots
             .iter()
             .map(|dot| {
-                let info = &graph.info[dot.note];
+                let info = &graph.whole_info()[dot.note];
                 let mut color = c.folder_color(&info.folder);
                 if info.faded {
                     color = color.fade(theme.opacity.missing);
@@ -332,7 +394,7 @@ impl RoomiaApp {
         let Some(map) = graph.map().cloned() else {
             return;
         };
-        if graph.len() == 0 {
+        if graph.whole_len() == 0 {
             return;
         }
         let stamp = (graph.build_id(), snapshot.map_seed);
@@ -343,7 +405,9 @@ impl RoomiaApp {
         {
             return;
         }
+        // The whole vault's notes, also while a region is open: the Map level is the vault's.
         let cards = card_notes(snapshot, graph);
+        let info = graph.whole_info();
         let notes: Vec<MapNote> = cards
             .iter()
             .enumerate()
@@ -352,7 +416,7 @@ impl RoomiaApp {
                 salt: key_hash(&note.key),
                 rank: note.rank,
                 score: note.score,
-                faded: graph.info[index].faded,
+                faded: info[index].faded,
             })
             .collect();
         let level = MapLevel::build(map, &notes, stamp);
@@ -482,8 +546,16 @@ impl RoomiaApp {
                 }
             }
             Drag::Pan {
-                at: when, velocity, ..
+                at: when,
+                velocity,
+                moved,
+                ..
             } => {
+                // A still click on a land at the Map level opens that region.
+                if moved < CLICK_SLOP && graph.click_map(at) {
+                    cx.notify();
+                    return;
+                }
                 // A pan let go while moving keeps gliding.
                 let recent = when.elapsed() < Duration::from_millis(80);
                 graph
@@ -564,23 +636,24 @@ struct CardLayout {
     bounds: (Vec2, Vec2),
 }
 
-/// The card's facts for every node of the graph. The graph's indices are the snapshot's note
-/// order; while one lags the other, the folder and file stem stand in for the path.
+/// The card's facts for every node of the whole graph (also while a region is open). The
+/// graph's indices are the snapshot's note order; while one lags the other, the folder and file
+/// stem stand in for the path.
 fn card_notes(snapshot: &Snapshot, graph: &GraphState) -> Vec<CardNote> {
-    let paths_match = snapshot.notes.len() == graph.len();
-    (0..graph.len())
-        .map(|index| {
-            let info = &graph.info[index];
-            CardNote {
-                key: if paths_match {
-                    snapshot.notes[index].path.clone()
-                } else {
-                    format!("{}/{}", info.folder, info.stem)
-                },
-                folder: info.folder.to_string(),
-                score: graph.importance.score_of(index),
-                rank: graph.importance.rank_of(index),
-            }
+    let info = graph.whole_info();
+    let importance = graph.whole_importance();
+    let paths_match = snapshot.notes.len() == info.len();
+    info.iter()
+        .enumerate()
+        .map(|(index, info)| CardNote {
+            key: if paths_match {
+                snapshot.notes[index].path.clone()
+            } else {
+                format!("{}/{}", info.folder, info.stem)
+            },
+            folder: info.folder.to_string(),
+            score: importance.score_of(index),
+            rank: importance.rank_of(index),
         })
         .collect()
 }
