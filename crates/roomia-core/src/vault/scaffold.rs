@@ -829,6 +829,11 @@ mod tests {
                 .unwrap()
                 .contains("[[Job ab12c")
         );
+        for page in ["agents/codex.md", "bulletin/2026-12-07.md"] {
+            let note = Note::parse(&fs::read_to_string(root.join(page)).unwrap());
+            assert!(!note.list("tags").contains(&"rebuild"), "{page}");
+            assert_eq!(note.writer(), Some(CODE_WRITER), "{page}");
+        }
         let again = vault.rebuild().unwrap();
         assert!(!again.committed, "{again:?}");
     }

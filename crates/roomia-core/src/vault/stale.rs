@@ -763,7 +763,13 @@ mod landing_tests {
         .expect("inventory");
         inventory::save(&fixture.room.join(INVENTORY_FILE), &found).expect("save inventory");
         assert!(!fixture.vault.scaffolded());
-        crate::scaffold::scaffold(&fixture.vault, &found, true).expect("scaffold");
+        crate::scaffold::scaffold(
+            &fixture.vault,
+            &found,
+            true,
+            crate::scaffold::Origin::Landing,
+        )
+        .expect("scaffold");
         assert!(fixture.vault.scaffolded());
         // The gardener wrote both notes.
         for rel in ["files/big.rs.md", "files/small.rs.md"] {

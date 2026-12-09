@@ -96,13 +96,9 @@ pub const FOLDERS: [&str; 20] = [
 pub const SLUG_WORDS: usize = 6;
 /// The writer id code uses for the notes it owns, such as `index.md`.
 pub const CODE_WRITER: &str = "roomia";
-/// The writer id of notes code filled retroactively on an existing project (`vault scaffold` /
-/// `vault rebuild`). Code-owned like [`CODE_WRITER`], but marked so the graph colours them apart.
-pub const REBUILD_WRITER: &str = "rebuild";
-
 /// Whether `writer` names a note that code owns and may regenerate.
 pub fn is_code_writer(writer: Option<&str>) -> bool {
-    matches!(writer, Some(CODE_WRITER | REBUILD_WRITER))
+    matches!(writer, Some(CODE_WRITER))
 }
 
 /// Statuses that keep a note out of `roomia vault notes` and the job pointers.
@@ -688,7 +684,7 @@ impl Vault {
         if fresh != saved {
             inventory::save(file, &fresh)?;
         }
-        crate::scaffold::scaffold(self, &fresh, true)
+        crate::scaffold::scaffold(self, &fresh, true, crate::scaffold::Origin::Landing)
     }
 
     /// Whether a scaffold run has committed in the vault (`Roomia-Kind: scaffold`). Before

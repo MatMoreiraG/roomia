@@ -58,7 +58,12 @@ pub fn scaffold(room: &Room, apply: bool) -> Result<String> {
         "no inventory yet: run `roomia vault inventory` first"
     );
     let found = roomia_core::vault::inventory::load(&path)?;
-    let report = roomia_core::scaffold::scaffold(&vault, &found, apply)?;
+    let report = roomia_core::scaffold::scaffold(
+        &vault,
+        &found,
+        apply,
+        roomia_core::scaffold::Origin::Command,
+    )?;
     if !apply {
         return Ok(
             "Nothing written; run `roomia vault scaffold --apply` to write the notes.\n".into(),
