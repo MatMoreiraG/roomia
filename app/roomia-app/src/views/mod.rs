@@ -41,7 +41,7 @@ use crate::{
         job_read,
         jobs::JobsTab,
         leader::{self, SwitchEvent, SwitchPhase, Switching},
-        memory::{GraphStep, MemoryTab, MemoryView},
+        memory::{GraphStep, MemoryTab, MemoryView, VaultPreview},
         merge::MergeDiffs,
         quota_refresh::Refresh,
         read,
@@ -122,6 +122,21 @@ struct TabWork {
     focus_terminal: bool,
     read_jobs: bool,
     read_memory: bool,
+}
+
+/// Whether showing the vault now needs a full read (a snapshot with every note body).
+/// The Memory tab always does. Otherwise only the sidebar card can need one: its
+/// graph mode always, its last-note mode only until a snapshot is loaded, so the
+/// card is not empty after a room change. With neither shown, nothing reads.
+fn needs_full_read(
+    memory_open: bool,
+    sidebar_open: bool,
+    preview: VaultPreview,
+    has_snapshot: bool,
+) -> bool {
+    memory_open
+        || (sidebar_open && preview == VaultPreview::Graph)
+        || (sidebar_open && !has_snapshot)
 }
 
 /// Where the current theme came from, shown in the tab bar.
@@ -606,10 +621,16 @@ impl RoomiaApp {
                 cx.background_executor().timer(every).await;
                 let Ok((selected, include_logs)) = this.read_with(cx, |app, _| {
                     (
-                        // The sidebar's vault card reads the notes too.
-                        (app.shown_tab() == Tab::Memory || app.sidebar_open)
-                            .then(|| app.shell.selected().map(Path::to_owned))
-                            .flatten(),
+                        // The sidebar's vault card reads the notes too, unless it only
+                        // shows the last note and a snapshot is already loaded.
+                        needs_full_read(
+                            app.shown_tab() == Tab::Memory,
+                            app.sidebar_open,
+                            app.memory.preview,
+                            app.memory.latest_snapshot().is_some(),
+                        )
+                        .then(|| app.shell.selected().map(Path::to_owned))
+                        .flatten(),
                         app.memory.show_logs,
                     )
                 }) else {
@@ -1074,8 +1095,14 @@ impl RoomiaApp {
         if !work.read_memory {
             self.memory_input = MemoryInput::None;
         }
-        // The sidebar's vault card shows the room's notes whatever tab is open.
-        if work.read_memory || self.sidebar_open {
+        // The sidebar's vault card shows the room's notes whatever tab is open, unless
+        // it only shows the last note and a snapshot is already loaded.
+        if needs_full_read(
+            work.read_memory,
+            self.sidebar_open,
+            self.memory.preview,
+            self.memory.latest_snapshot().is_some(),
+        ) {
             self.read_memory(cx);
         }
     }
@@ -1407,5 +1434,22 @@ mod tests {
         assert!(work(Tab::from_setting("memory")).read_memory);
         let leader = work(Tab::from_setting("leader"));
         assert!(!leader.read_jobs && !leader.read_memory);
+    }
+
+    #[test]
+    fn only_the_last_note_card_skips_the_full_read() {
+        // The Memory tab itself always reads.
+        assert!(needs_full_read(true, false, VaultPreview::LastNote, true));
+        assert!(needs_full_read(true, true, VaultPreview::LastNote, true));
+        assert!(needs_full_read(true, false, VaultPreview::Graph, true));
+        // The graph card reads whatever tab is shown, snapshot or not.
+        assert!(needs_full_read(false, true, VaultPreview::Graph, true));
+        assert!(needs_full_read(false, true, VaultPreview::Graph, false));
+        // The last-note card reads only until a snapshot fills it.
+        assert!(needs_full_read(false, true, VaultPreview::LastNote, false));
+        assert!(!needs_full_read(false, true, VaultPreview::LastNote, true));
+        // Nothing shows the vault: no read.
+        assert!(!needs_full_read(false, false, VaultPreview::Graph, false));
+        assert!(!needs_full_read(false, false, VaultPreview::LastNote, false));
     }
 }
