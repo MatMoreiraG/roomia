@@ -165,6 +165,11 @@ pub struct Cache {
     pub key: Option<String>,
     #[serde(default)]
     pub states: BTreeMap<String, Cached>,
+    /// Set by whatever changes the index after it was loaded (a scan, the cache key, a followed
+    /// rename, a new staleness), so callers save it only then instead of serializing the whole
+    /// index twice to compare. Never written to the file.
+    #[serde(skip)]
+    pub dirty: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -54,6 +54,8 @@ use std::{
     io::{self, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, PoisonError},
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -322,6 +324,13 @@ impl Vault {
         Ok(UnlockOnDrop(file))
     }
 
+    /// A lock that other readers share and that waits for (and is waited for by) a writer.
+    fn lock_shared(&self) -> Result<UnlockOnDrop> {
+        let file = File::open(&self.root)?;
+        file.lock_shared().context("could not lock the vault")?;
+        Ok(UnlockOnDrop(file))
+    }
+
     fn commit_command(&self, author: &str, message: &str, trailer: Option<&str>) -> Command {
         let mut command = self.vault_git();
         command
@@ -431,23 +440,9 @@ impl Vault {
             .with_context(|| format!("{path} is not a path inside the workspace"))?;
         let project = Project::open(&self.workspace);
         let mut index = self.load_index();
-        let before = serde_json::to_string(&index)?;
         let notes = self.scan(&mut index)?;
-
         let key = project.cache_key();
-        if index.cache.key != key {
-            index.cache.key.clone_from(&key);
-            index.cache.states.clear();
-        }
-        if key.is_some() {
-            let mut memo = Renames::new();
-            for entry in index.notes.values_mut() {
-                if !entry.anchors.is_empty() && entry.followed != key {
-                    project.follow(entry, &mut memo);
-                    entry.followed.clone_from(&key);
-                }
-            }
-        }
+        sync_cache_key(&mut index, &project, &key);
 
         let superseded = superseded_stems(&notes);
         let mut found = Vec::new();
@@ -477,7 +472,7 @@ impl Vault {
                 .then(b.note.created().cmp(&a.note.created()))
                 .then(a.path.cmp(&b.path))
         });
-        if serde_json::to_string(&index)? != before {
+        if index.cache.dirty {
             self.save_index(&index)?;
         }
         Ok(found)
@@ -485,39 +480,58 @@ impl Vault {
 
     /// Reads the visible vault notes and their indexed staleness. Log notes are included only
     /// when requested; unlike `notes`, this does not filter retired or unanchored notes.
+    ///
+    /// The app calls this every couple of seconds, almost always with nothing changed, so the
+    /// first pass holds only a shared lock (readers do not wait for each other; a writer still
+    /// does) and saves nothing. The exclusive lock is taken, and the pass repeated from a fresh
+    /// index, only when that pass found something to save.
     pub fn all_notes(&self, include_logs: bool) -> Result<Vec<Listed>> {
         if !self.exists() {
             return Ok(Vec::new());
         }
-        let _lock = self.lock()?;
+        // Neither of these touches the vault, so they stay out of the lock.
         let project = Project::open(&self.workspace);
-        let mut index = self.load_index();
-        let before = serde_json::to_string(&index)?;
-        let notes = self.scan(&mut index)?;
         let key = project.cache_key();
-        if index.cache.key != key {
-            index.cache.key.clone_from(&key);
-            index.cache.states.clear();
-        }
-        if key.is_some() {
-            let mut memo = Renames::new();
-            for entry in index.notes.values_mut() {
-                if !entry.anchors.is_empty() && entry.followed != key {
-                    project.follow(entry, &mut memo);
-                    entry.followed.clone_from(&key);
-                }
-            }
-        }
 
+        let shared = self.lock_shared()?;
+        let mut index = self.load_index();
+        let listed = self.list_all(&mut index, &project, &key)?;
+        if !index.cache.dirty {
+            return Ok(self.finish_listing(listed, include_logs));
+        }
+        drop(shared);
+
+        let _lock = self.lock()?;
+        let mut index = self.load_index();
+        let listed = self.list_all(&mut index, &project, &key)?;
+        if index.cache.dirty {
+            self.save_index(&index)?;
+        }
+        Ok(self.finish_listing(listed, include_logs))
+    }
+
+    /// Scans the vault and lists every note with its staleness, by path.
+    fn list_all(
+        &self,
+        index: &mut VaultIndex,
+        project: &Project,
+        key: &Option<String>,
+    ) -> Result<Vec<Listed>> {
+        let notes = self.scan(index)?;
+        sync_cache_key(index, project, key);
         let mut listed = Vec::with_capacity(notes.len());
         for (path, note) in notes {
             let state = index
                 .notes
                 .get(&path)
-                .map(|entry| cached_note_state(&mut index.cache, &project, &path, entry, &key))
+                .map(|entry| cached_note_state(&mut index.cache, project, &path, entry, key))
                 .unwrap_or(Staleness::Unknown);
             listed.push(Listed { path, note, state });
         }
+        Ok(listed)
+    }
+
+    fn finish_listing(&self, mut listed: Vec<Listed>, include_logs: bool) -> Vec<Listed> {
         if include_logs {
             let mut logs = Vec::new();
             list_log_notes(&self.root, &self.root.join("log"), &mut logs);
@@ -533,10 +547,7 @@ impl Vault {
             }
         }
         listed.sort_by(|a, b| a.path.cmp(&b.path));
-        if serde_json::to_string(&index)? != before {
-            self.save_index(&index)?;
-        }
-        Ok(listed)
+        listed
     }
 
     /// Keeps the vault current after a job's changes landed in the project (§2.9). Called
@@ -592,12 +603,12 @@ impl Vault {
 
         let project = Project::open(&self.workspace);
         let mut index = self.load_index();
-        let before = serde_json::to_string(&index)?;
         let notes = self.scan(&mut index)?;
         let key = project.cache_key();
         if index.cache.key != key {
             index.cache.key.clone_from(&key);
             index.cache.states.clear();
+            index.cache.dirty = true;
         }
         let mut memo = Renames::new();
         for (rel, note) in &notes {
@@ -610,6 +621,7 @@ impl Vault {
             if key.is_some() && !entry.anchors.is_empty() && entry.followed != key {
                 project.follow(entry, &mut memo);
                 entry.followed.clone_from(&key);
+                index.cache.dirty = true;
             }
             let entry = &index.notes[rel];
             let touched = landing
@@ -633,7 +645,7 @@ impl Vault {
                 landed.stale.push(rel.clone());
             }
         }
-        if serde_json::to_string(&index)? != before {
+        if index.cache.dirty {
             self.save_index(&index)?;
         }
 
@@ -719,45 +731,104 @@ impl Vault {
     }
 
     /// Reads every note outside `log/` and the dot folders, and brings the index entries up to
-    /// date with them. Returns the notes by path.
+    /// date with them. Returns the notes by path. Sets `index.cache.dirty` when the index no
+    /// longer matches what was loaded.
+    ///
+    /// A note whose file kept the same modification time and size since the last scan in this
+    /// process is not read again: its parsed note and digest come from [`NoteCache`] (see there
+    /// for when that is safe).
     fn scan(&self, index: &mut VaultIndex) -> Result<BTreeMap<String, Note>> {
         let mut files = Vec::new();
         list_notes(&self.root, &self.root, &mut files);
         files.sort();
         let head = self.head();
+        let mut dirty = false;
         let writers = if head != index.vault_head || index.notes.is_empty() {
+            dirty |= head != index.vault_head;
             index.vault_head.clone_from(&head);
             Some(self.last_writers())
         } else {
             None
         };
+        let mut seen = take_note_cache(&self.root);
+        let mut kept = NoteCache::default();
         let mut notes = BTreeMap::new();
         let mut entries = BTreeMap::new();
         for rel in files {
-            let Ok(text) = fs::read_to_string(self.root.join(&rel)) else {
+            let Some((note, digest)) = self.load_note(&rel, &mut seen, &mut kept) else {
                 continue;
             };
-            let digest = hex(&Sha256::digest(text.as_bytes()));
-            let note = Note::parse(&text);
             let old = index.notes.remove(&rel).unwrap_or_default();
             let last_writer = match &writers {
                 Some(writers) => writers.get(&rel).cloned(),
                 None => old.last_writer.clone(),
             };
             let entry = if old.digest == digest {
+                dirty |= old.last_writer != last_writer;
                 Entry { last_writer, ..old }
             } else {
+                // A new note, or one whose digest changed.
+                dirty = true;
                 Entry::build(&note, &self.workspace, old, digest, last_writer)
             };
             entries.insert(rel.clone(), entry);
             notes.insert(rel, note);
         }
+        // Entries left over belong to notes that are gone.
+        dirty |= !index.notes.is_empty();
         index.notes = entries;
+        let known = index.cache.states.len();
         index
             .cache
             .states
             .retain(|rel, _| index.notes.contains_key(rel));
+        dirty |= index.cache.states.len() != known;
+        index.cache.dirty |= dirty;
+        store_note_cache(&self.root, kept);
         Ok(notes)
+    }
+
+    /// The parsed note and SHA-256 of `rel`, from `seen` when its file is unchanged, else read
+    /// from disk. Either way the result is kept in `kept` for the next scan when it is safe to.
+    fn load_note(
+        &self,
+        rel: &str,
+        seen: &mut NoteCache,
+        kept: &mut NoteCache,
+    ) -> Option<(Note, String)> {
+        let path = self.root.join(rel);
+        // The clock is read before the stat and the stat before the read: a write that lands
+        // after either leaves a stamp that differs from the one recorded here.
+        let started = SystemTime::now();
+        let stamp = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
+        let hit = seen.files.remove(rel);
+        if let (Some(hit), Some((modified, len))) = (hit, stamp)
+            && hit.modified == modified
+            && hit.len == len
+        {
+            let loaded = (hit.note.clone(), hit.digest.clone());
+            kept.keep(rel, hit);
+            return Some(loaded);
+        }
+        let text = read_note_file(&path).ok()?;
+        let digest = hex(&Sha256::digest(text.as_bytes()));
+        let note = Note::parse(&text);
+        if let Some((modified, len)) = stamp
+            && is_settled(modified, started)
+        {
+            kept.keep(
+                rel,
+                CachedFile {
+                    modified,
+                    len,
+                    note: note.clone(),
+                    digest: digest.clone(),
+                },
+            );
+        }
+        Some((note, digest))
     }
 
     /// For projects without git: records what the note's anchors look like now, so later reads
@@ -994,6 +1065,112 @@ fn is_active_note(rel: &str, note: &Note, superseded: &BTreeSet<String>) -> bool
     is_active(note) && !stem.is_some_and(|stem| superseded.contains(stem))
 }
 
+/// How long a file's modification time must be in the past, at the moment it is read, before
+/// the scan trusts it to tell later edits apart (`modified` and `len` unchanged means the
+/// content is unchanged).
+///
+/// Timestamps are coarse: 2 s on FAT, 1 s on some network mounts, and even on ext4 a write
+/// that follows a read within one kernel clock tick gets the same stamp. An edit that keeps the
+/// size (`a.md` "alpha" to "bravo") made in the same tick as the read we cached would then look
+/// untouched forever. This is git's "racily clean" problem; like git we do not cache a file
+/// whose stamp is too close to the read (or in the future, from clock skew): it is read again by
+/// the next scan, and is cached once it has settled. So an edit is always seen at once, and a
+/// note edited a moment ago costs one extra read. What this cannot see is a writer that restores
+/// the old modification time on purpose (`touch -r`, `rsync -t`) and keeps the size.
+const MTIME_MARGIN: Duration = Duration::from_secs(2);
+/// The most note text kept between scans, per vault. Past it, notes are read every scan.
+const NOTE_CACHE_BYTES: usize = 64 << 20;
+
+/// Whether a file stamped `modified` is old enough, when read at `read_at`, to be cached.
+fn is_settled(modified: SystemTime, read_at: SystemTime) -> bool {
+    read_at
+        .checked_sub(MTIME_MARGIN)
+        .is_some_and(|limit| modified <= limit)
+}
+
+/// What the last scan of one vault read, by note path, valid while the file's modification time
+/// and size are the same. It lives in memory for the process (`NOTE_CACHES`), not in
+/// `vault-index.json`: the scan has to return the parsed notes, so the index (digests and
+/// anchors only) could save the hashing but not the read. The app scans every couple of seconds
+/// and keeps one; the CLI scans once and is not helped, nor changed.
+#[derive(Default)]
+struct NoteCache {
+    files: HashMap<String, CachedFile>,
+    bytes: usize,
+}
+
+struct CachedFile {
+    modified: SystemTime,
+    len: u64,
+    note: Note,
+    digest: String,
+}
+
+impl NoteCache {
+    fn keep(&mut self, rel: &str, file: CachedFile) {
+        let size = usize::try_from(file.len).unwrap_or(usize::MAX);
+        if self.bytes.saturating_add(size) <= NOTE_CACHE_BYTES {
+            self.bytes += size;
+            self.files.insert(rel.to_owned(), file);
+        }
+    }
+}
+
+static NOTE_CACHES: Mutex<BTreeMap<PathBuf, NoteCache>> = Mutex::new(BTreeMap::new());
+
+/// Takes the vault's cache out of the process-wide map, so no lock is held while files are
+/// read. A scan that overlaps another in the same process just starts with nothing cached.
+fn take_note_cache(root: &Path) -> NoteCache {
+    NOTE_CACHES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(root)
+        .unwrap_or_default()
+}
+
+fn store_note_cache(root: &Path, cache: NoteCache) {
+    let mut caches = NOTE_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.files.is_empty() {
+        caches.remove(root);
+    } else {
+        caches.insert(root.to_owned(), cache);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Note files read by [`read_note_file`] on this thread, for the scan tests.
+    static NOTE_READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The only place a scan reads a note's content.
+fn read_note_file(path: &Path) -> io::Result<String> {
+    #[cfg(test)]
+    NOTE_READS.with(|reads| reads.borrow_mut().push(path.to_owned()));
+    fs::read_to_string(path)
+}
+
+/// Points the staleness cache at the project's current `key` (emptying it when the key moved)
+/// and follows renames for the entries not yet followed at that key. Marks the index dirty when
+/// either changed it.
+fn sync_cache_key(index: &mut VaultIndex, project: &Project, key: &Option<String>) {
+    if index.cache.key != *key {
+        index.cache.key.clone_from(key);
+        index.cache.states.clear();
+        index.cache.dirty = true;
+    }
+    if key.is_some() {
+        let mut memo = Renames::new();
+        for entry in index.notes.values_mut() {
+            if !entry.anchors.is_empty() && entry.followed != *key {
+                project.follow(entry, &mut memo);
+                entry.followed.clone_from(key);
+                index.cache.dirty = true;
+            }
+        }
+    }
+}
+
 fn cached_note_state(
     cache: &mut index::Cache,
     project: &Project,
@@ -1002,16 +1179,19 @@ fn cached_note_state(
     key: &Option<String>,
 ) -> Staleness {
     let anchors = entry.anchors_key();
-    let cached = cache
+    if let Some(cached) = cache
         .states
         .get(rel)
         .filter(|cached| key.is_some() && cached.anchors == anchors)
-        .map(|cached| cached.state);
-    let state = cached.unwrap_or_else(|| project.note_state(entry));
+    {
+        return cached.state;
+    }
+    let state = project.note_state(entry);
     if key.is_some() {
         cache
             .states
             .insert(rel.to_owned(), index::Cached { anchors, state });
+        cache.dirty = true;
     }
     state
 }
@@ -1206,3 +1386,216 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// The scan's fast path (H10): a vault that did not change is not read again.
+#[cfg(test)]
+mod scan_cache_tests {
+    use super::*;
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        vault: Vault,
+    }
+
+    impl Setup {
+        /// A vault with `count` notes in `knowledge/`, all stamped an hour ago (settled).
+        fn with_notes(count: usize) -> Self {
+            let dir = tempfile::tempdir().expect("temporary folder");
+            let workspace = dir.path().canonicalize().expect("canonical folder");
+            let room = workspace.join(".roomia");
+            fs::create_dir_all(&room).expect("room folder");
+            let vault = Vault::init(&room, &workspace).expect("vault init");
+            let setup = Self { _dir: dir, vault };
+            for n in 0..count {
+                setup.write(&format!("note-{n}"), &format!("body of note {n}"));
+                setup.age(&format!("note-{n}"));
+            }
+            setup
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.vault
+                .root()
+                .join("knowledge")
+                .join(format!("{name}.md"))
+        }
+
+        fn write(&self, name: &str, body: &str) {
+            fs::write(
+                self.path(name),
+                format!("---\nwriter: leader\n---\n{body}\n"),
+            )
+            .expect("write note");
+        }
+
+        /// Stamps the note an hour in the past, as if it had been left alone for a while.
+        fn age(&self, name: &str) {
+            self.stamp(name, SystemTime::now() - HOUR);
+        }
+
+        fn stamp(&self, name: &str, at: SystemTime) {
+            File::options()
+                .write(true)
+                .open(self.path(name))
+                .and_then(|file| file.set_modified(at))
+                .expect("set modification time");
+        }
+
+        /// `all_notes` and the names of the note files it read, each once: a scan that finds
+        /// something to save runs twice (shared pass, then exclusive pass), and a fresh note
+        /// is read by both.
+        fn scan(&self) -> (Vec<Listed>, Vec<String>) {
+            NOTE_READS.with(|reads| reads.borrow_mut().clear());
+            let listed = self.vault.all_notes(false).expect("all notes");
+            let mut read: Vec<String> = NOTE_READS.with(|reads| {
+                reads
+                    .borrow()
+                    .iter()
+                    .filter_map(|path| path.file_stem()?.to_str().map(str::to_owned))
+                    .collect()
+            });
+            read.sort();
+            read.dedup();
+            (listed, read)
+        }
+
+        fn body(listed: &[Listed], name: &str) -> String {
+            let path = format!("knowledge/{name}.md");
+            let found = listed.iter().find(|l| l.path == path).expect("listed");
+            found.note.body.trim().to_owned()
+        }
+    }
+
+    fn notes_of(listed: &[Listed]) -> Vec<(String, Note)> {
+        listed
+            .iter()
+            .map(|l| (l.path.clone(), l.note.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn unchanged_vault_reads_no_note_on_later_scans() {
+        let setup = Setup::with_notes(40);
+        let (first, cold) = setup.scan();
+        let (second, warm) = setup.scan();
+        let (third, again) = setup.scan();
+        println!(
+            "note files read per scan: cold {}, then {}, then {}",
+            cold.len(),
+            warm.len(),
+            again.len()
+        );
+        assert_eq!(cold.len(), 40, "the first scan reads every note");
+        assert!(
+            warm.is_empty(),
+            "the second scan of an unchanged vault reads nothing"
+        );
+        assert!(again.is_empty());
+        assert_eq!(notes_of(&first), notes_of(&second));
+        assert_eq!(notes_of(&first), notes_of(&third));
+    }
+
+    #[test]
+    fn idle_scan_does_not_rewrite_the_index() {
+        let setup = Setup::with_notes(5);
+        setup.scan();
+        let index = &setup.vault.index_path;
+        let saved = fs::read(index).expect("index saved by the first scan");
+        let stamp = fs::metadata(index)
+            .and_then(|m| m.modified())
+            .expect("stamp");
+        setup.scan();
+        assert_eq!(fs::read(index).expect("index"), saved);
+        assert_eq!(
+            fs::metadata(index)
+                .and_then(|m| m.modified())
+                .expect("stamp"),
+            stamp,
+            "an unchanged vault saves nothing"
+        );
+    }
+
+    #[test]
+    fn edited_note_is_parsed_again_and_the_rest_are_not() {
+        let setup = Setup::with_notes(10);
+        setup.scan();
+        assert!(setup.scan().1.is_empty());
+
+        // A different size and a new stamp.
+        setup.write("note-3", "an edited, longer body");
+        let (listed, reads) = setup.scan();
+        assert_eq!(reads, ["note-3"], "only the edited note is read");
+        assert_eq!(Setup::body(&listed, "note-3"), "an edited, longer body");
+        assert_eq!(Setup::body(&listed, "note-4"), "body of note 4");
+
+        // The digest in the index follows the edit.
+        let index = setup.vault.load_index();
+        let digest = &index.notes["knowledge/note-3.md"].digest;
+        let text = fs::read_to_string(setup.path("note-3")).expect("note");
+        assert_eq!(digest, &hex(&Sha256::digest(text.as_bytes())));
+    }
+
+    #[test]
+    fn same_size_edit_with_a_new_stamp_is_parsed_again() {
+        let setup = Setup::with_notes(3);
+        setup.scan();
+        setup.write("note-1", "body of note 9");
+        setup.stamp("note-1", SystemTime::now() - HOUR + Duration::from_secs(60));
+        let (listed, reads) = setup.scan();
+        assert_eq!(reads, ["note-1"]);
+        assert_eq!(Setup::body(&listed, "note-1"), "body of note 9");
+    }
+
+    #[test]
+    fn same_size_edit_in_the_same_tick_is_never_missed() {
+        // The racy case: the file is written and read within the stamp's resolution, then
+        // edited to the same size. Its stamp is too fresh to trust, so every scan reads it.
+        let setup = Setup::with_notes(0);
+        setup.write("fresh", "alpha");
+        let (listed, reads) = setup.scan();
+        assert_eq!(reads, ["fresh"]);
+        assert_eq!(Setup::body(&listed, "fresh"), "alpha");
+        let before = fs::metadata(setup.path("fresh")).expect("stat");
+        setup.write("fresh", "bravo");
+        let after = fs::metadata(setup.path("fresh")).expect("stat");
+        assert_eq!(before.len(), after.len(), "same size");
+        let (listed, reads) = setup.scan();
+        assert_eq!(reads, ["fresh"], "a fresh file is read again");
+        assert_eq!(Setup::body(&listed, "fresh"), "bravo");
+
+        // Once the stamp has settled, the next scan caches it, and the one after reads nothing.
+        setup.age("fresh");
+        assert_eq!(setup.scan().1, ["fresh"]);
+        assert!(setup.scan().1.is_empty());
+    }
+
+    #[test]
+    fn stamp_in_the_future_is_not_trusted() {
+        let setup = Setup::with_notes(2);
+        setup.stamp("note-0", SystemTime::now() + HOUR);
+        assert_eq!(setup.scan().1, ["note-0", "note-1"]);
+        assert_eq!(
+            setup.scan().1,
+            ["note-0"],
+            "only the future-stamped note keeps being read"
+        );
+    }
+
+    #[test]
+    fn removed_and_new_notes_show_up_and_the_index_follows() {
+        let setup = Setup::with_notes(4);
+        setup.scan();
+        fs::remove_file(setup.path("note-2")).expect("remove");
+        setup.write("added", "a new note");
+        let (listed, reads) = setup.scan();
+        assert_eq!(reads, ["added"], "only the new note is read");
+        let paths: Vec<_> = listed.iter().map(|l| l.path.as_str()).collect();
+        assert!(!paths.contains(&"knowledge/note-2.md"));
+        assert!(paths.contains(&"knowledge/added.md"));
+        let index = setup.vault.load_index();
+        assert!(!index.notes.contains_key("knowledge/note-2.md"));
+        assert!(index.notes.contains_key("knowledge/added.md"));
+    }
+}
