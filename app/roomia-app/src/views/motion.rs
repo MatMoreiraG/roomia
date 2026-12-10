@@ -37,17 +37,18 @@ pub fn transparency_allowed(knobs: &Knobs, theme_enabled: bool) -> bool {
     theme_enabled && knobs.transparency
 }
 
-pub fn apply(
-    knobs: &Knobs,
-    reduce_motion: bool,
-    level: HardwareLevel,
-    window_active: bool,
-) {
+pub fn apply(knobs: &Knobs, reduce_motion: bool, level: HardwareLevel, window_active: bool) {
     // While the window is unfocused only the Max level's animations run (plan row 2); at High
     // only the graph keeps animating (see `graph_unfocused`).
     let focus = window_active || animate_unfocused(level);
-    MOTION.store(motion_allowed(knobs, reduce_motion) && focus, Ordering::Relaxed);
-    PULSE.store(pulse_allowed(knobs, reduce_motion) && focus, Ordering::Relaxed);
+    MOTION.store(
+        motion_allowed(knobs, reduce_motion) && focus,
+        Ordering::Relaxed,
+    );
+    PULSE.store(
+        pulse_allowed(knobs, reduce_motion) && focus,
+        Ordering::Relaxed,
+    );
     SHADOWS.store(knobs.shadows as u8, Ordering::Relaxed);
 }
 
