@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::state::hardware::{Knobs, ShadowStyle};
+use crate::state::hardware::{HardwareLevel, Knobs, ShadowStyle};
 
 static MOTION: AtomicBool = AtomicBool::new(true);
 static PULSE: AtomicBool = AtomicBool::new(true);
@@ -19,14 +19,35 @@ pub fn pulse_allowed(knobs: &Knobs, reduce_motion: bool) -> bool {
     motion_allowed(knobs, reduce_motion) && knobs.shadows == ShadowStyle::Full
 }
 
+/// Whether the frame-requesting animations other than the graph (marquee, merge pulse, globe
+/// ticker) may run while the window is unfocused, for this level (plan row 2: Light and Medium
+/// have no animation, High only the graph, Max all).
+pub fn animate_unfocused(level: HardwareLevel) -> bool {
+    matches!(level, HardwareLevel::Max)
+}
+
+/// Whether the graph may request frames while the window is unfocused, for this level (plan
+/// row 2: at High only the graph, at Max all).
+pub fn graph_unfocused(level: HardwareLevel) -> bool {
+    matches!(level, HardwareLevel::High | HardwareLevel::Max)
+}
+
 /// The window may be see-through: the theme asks for it and the level allows it.
 pub fn transparency_allowed(knobs: &Knobs, theme_enabled: bool) -> bool {
     theme_enabled && knobs.transparency
 }
 
-pub fn apply(knobs: &Knobs, reduce_motion: bool) {
-    MOTION.store(motion_allowed(knobs, reduce_motion), Ordering::Relaxed);
-    PULSE.store(pulse_allowed(knobs, reduce_motion), Ordering::Relaxed);
+pub fn apply(
+    knobs: &Knobs,
+    reduce_motion: bool,
+    level: HardwareLevel,
+    window_active: bool,
+) {
+    // While the window is unfocused only the Max level's animations run (plan row 2); at High
+    // only the graph keeps animating (see `graph_unfocused`).
+    let focus = window_active || animate_unfocused(level);
+    MOTION.store(motion_allowed(knobs, reduce_motion) && focus, Ordering::Relaxed);
+    PULSE.store(pulse_allowed(knobs, reduce_motion) && focus, Ordering::Relaxed);
     SHADOWS.store(knobs.shadows as u8, Ordering::Relaxed);
 }
 
@@ -102,5 +123,21 @@ mod tests {
         assert!(!pulse_allowed(&knobs(Preset::Medium), false));
         assert!(pulse_allowed(&knobs(Preset::High), false));
         assert!(pulse_allowed(&knobs(Preset::Max), false));
+    }
+
+    #[test]
+    fn animate_unfocused_allows_only_max() {
+        assert!(!animate_unfocused(HardwareLevel::Light));
+        assert!(!animate_unfocused(HardwareLevel::Medium));
+        assert!(!animate_unfocused(HardwareLevel::High));
+        assert!(animate_unfocused(HardwareLevel::Max));
+    }
+
+    #[test]
+    fn graph_unfocused_allows_high_and_max() {
+        assert!(!graph_unfocused(HardwareLevel::Light));
+        assert!(!graph_unfocused(HardwareLevel::Medium));
+        assert!(graph_unfocused(HardwareLevel::High));
+        assert!(graph_unfocused(HardwareLevel::Max));
     }
 }

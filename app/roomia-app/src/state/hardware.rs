@@ -105,6 +105,17 @@ impl Default for HardwareConfig {
     }
 }
 
+impl HardwareConfig {
+    /// The level the file's knobs are in effect for: the configured level, or the auto
+    /// ceiling for Auto.
+    pub fn effective_level(&self) -> HardwareLevel {
+        match self.level {
+            HardwareLevel::Auto => match_level(self.auto.ceiling),
+            level => level,
+        }
+    }
+}
+
 /// The built-in knobs for `preset`, as listed in `hardware.default.toml`. Used as the base
 /// the embedded file is read onto, so a missing key keeps a sane value instead of panicking.
 fn builtin(preset: Preset) -> Knobs {

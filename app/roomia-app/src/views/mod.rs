@@ -1419,7 +1419,8 @@ impl Render for RoomiaApp {
         let render_started = Instant::now();
         self.window_active = window.is_window_active();
         let frame_started = self.fps.is_some().then_some(render_started);
-        motion::apply(self.auto.knobs(), cx.reduce_motion());
+        let level = self.hardware.effective_level();
+        motion::apply(self.auto.knobs(), cx.reduce_motion(), level, self.window_active);
         let appearance =
             if motion::transparency_allowed(self.auto.knobs(), self.theme.transparency.enabled) {
                 WindowBackgroundAppearance::Transparent

@@ -48,6 +48,7 @@ pub(super) const CARD_LIMITS: CardLimits = CardLimits {
 impl RoomiaApp {
     pub(super) fn memory_graph_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
+        let level = self.hardware.effective_level();
         let s = &theme.sizes;
         let c = &theme.colors;
         if self.memory.graph.len() == 0 {
@@ -109,7 +110,10 @@ impl RoomiaApp {
                         ms: (built + painted).as_secs_f32() * 1000.0,
                     });
                 }
-                if (wants_frame || resized) && window.is_visible() {
+                if (wants_frame || resized)
+                    && window.is_visible()
+                    && (window.is_window_active() || super::motion::graph_unfocused(level))
+                {
                     window.request_animation_frame();
                 }
             },
