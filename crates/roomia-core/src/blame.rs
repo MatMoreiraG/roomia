@@ -1,15 +1,18 @@
 //! Who wrote each line of a file: `git blame --incremental`, parsed as it streams.
 //!
-//! - [`BlameRequest`] builds the command: `git -c core.quotePath=false blame --incremental -M -C
-//!   [-L a,b] [--ignore-revs-file .git-blame-ignore-revs] [REV] -- PATH`. The options are the
-//!   same on every machine (a moved or copied line keeps its original writer), and the ignore
-//!   file is passed only when it exists. With no `REV` git blames the working file, so
-//!   uncommitted lines come back with the all-zero sha ([`BlameCommit::is_uncommitted`]).
+//! - [`BlameRequest`] builds the command: `git -c core.quotePath=false -c blame.showRoot=false
+//!   blame --incremental -M -C [-L a,b] --ignore-revs-file= [--ignore-revs-file
+//!   .git-blame-ignore-revs] [REV] -- PATH`. The options are the same on every machine (a moved
+//!   or copied line keeps its original writer): the empty `--ignore-revs-file=` drops any file
+//!   the user's `blame.ignoreRevsFile` named, and the repository's file is passed only when it
+//!   exists. With no `REV` git blames the working file, so uncommitted lines come back with the
+//!   all-zero sha ([`BlameCommit::is_uncommitted`]).
 //! - [`BlameParser`] reads the output in chunks cut at any byte. Each hunk arrives as a header
 //!   `sha orig final count`, then key/value lines, and ends with `filename`. Git writes the
-//!   commit's details (`author`, `summary`, `boundary`, `previous`, …) only the first time it
-//!   names the commit, so the parser emits a [`BlameEvent::Commit`] before that commit's first
-//!   [`BlameEvent::Hunk`].
+//!   commit's details (`author`, `summary`, `boundary`, …) only the first time it names the
+//!   commit, so the parser emits a [`BlameEvent::Commit`] before that commit's first
+//!   [`BlameEvent::Hunk`]. `previous` and `filename` come on every hunk and stay on the hunk.
+//!   File names C-quoted by git (a `"`, a tab, a backslash) are unquoted, and kept as raw bytes.
 //! - [`BlameSource`] runs a request and streams events. [`GitBlame`] shells out to git; a
 //!   library such as gitoxide could replace it later. [`BlameCancel`] kills the child.
 //! - [`BlameMap`] collects events into something a view can look lines up in.
@@ -52,17 +55,19 @@ pub struct BlameCommit {
     /// Seconds since the epoch.
     pub author_time: i64,
     pub summary: String,
-    /// The commit is the edge of the history this clone has (shallow clone or root commit).
+    /// The commit is the edge of the history this clone has: a shallow clone's cut, where older
+    /// history is missing. [`BlameParser`] gives git's own `boundary` flag, which a root commit
+    /// also carries; [`GitBlame`] keeps it only for commits listed in the repository's `shallow`
+    /// file, so a root commit of a full clone is never "older history".
     pub boundary: bool,
-    /// The commit and path this commit's version of the file came from.
-    pub previous: Option<Previous>,
 }
 
-/// The `previous <sha> <path>` line of a commit.
+/// The `previous <sha> <path>` line of a hunk: the commit before the hunk's commit, and the
+/// path the lines had there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Previous {
     pub sha: String,
-    pub path: String,
+    pub path: PathBuf,
 }
 
 impl BlameCommit {
@@ -86,8 +91,11 @@ pub struct BlameHunk {
     /// First line in the blamed file, 1-based.
     pub final_line: u32,
     pub count: u32,
-    /// The path the lines had in that commit (differs after a rename or a `-C` copy).
-    pub filename: String,
+    /// The path the lines had in that commit (differs after a rename or a `-C` copy), unquoted
+    /// and byte for byte as git gave it.
+    pub filename: PathBuf,
+    /// Where the hunk's commit got these lines from; `None` when the commit added them.
+    pub previous: Option<Previous>,
 }
 
 impl BlameHunk {
@@ -110,6 +118,7 @@ struct Header {
     orig_line: u32,
     final_line: u32,
     count: u32,
+    previous: Option<Previous>,
 }
 
 /// Parses `git blame --incremental` output fed in pieces of any size.
@@ -162,12 +171,11 @@ impl BlameParser {
 
     fn line(&mut self, raw: &[u8], events: &mut Vec<BlameEvent>) -> Result<()> {
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-        let line = String::from_utf8_lossy(raw);
-        let Some(header) = &self.header else {
-            if line.is_empty() {
+        let Some(header) = &mut self.header else {
+            if raw.is_empty() {
                 return Ok(());
             }
-            let header = parse_header(&line)?;
+            let header = parse_header(&String::from_utf8_lossy(raw))?;
             self.pending = BlameCommit {
                 sha: header.sha.clone(),
                 ..BlameCommit::default()
@@ -175,27 +183,35 @@ impl BlameParser {
             self.header = Some(header);
             return Ok(());
         };
-        let (key, value) = line.split_once(' ').unwrap_or((&line, ""));
+        let (key, value) = match raw.iter().position(|&byte| byte == b' ') {
+            Some(at) => (&raw[..at], &raw[at + 1..]),
+            None => (raw, &b""[..]),
+        };
+        let text = || String::from_utf8_lossy(value).into_owned();
         let pending = &mut self.pending;
         match key {
-            "author" => pending.author = value.to_owned(),
-            "author-mail" => pending.author_mail = value.to_owned(),
-            "author-time" => pending.author_time = value.trim().parse().unwrap_or_default(),
-            "summary" => pending.summary = value.to_owned(),
-            "boundary" => pending.boundary = true,
-            "previous" => {
-                pending.previous = value.split_once(' ').map(|(sha, path)| Previous {
-                    sha: sha.to_owned(),
-                    path: path.to_owned(),
-                });
+            b"author" => pending.author = text(),
+            b"author-mail" => pending.author_mail = text(),
+            b"author-time" => pending.author_time = text().trim().parse().unwrap_or_default(),
+            b"summary" => pending.summary = text(),
+            b"boundary" => pending.boundary = true,
+            b"previous" => {
+                header.previous = value
+                    .iter()
+                    .position(|&byte| byte == b' ')
+                    .map(|at| Previous {
+                        sha: String::from_utf8_lossy(&value[..at]).into_owned(),
+                        path: path_of(&unquote(&value[at + 1..])),
+                    });
             }
-            "filename" => {
+            b"filename" => {
                 let hunk = BlameHunk {
                     sha: header.sha.clone(),
                     orig_line: header.orig_line,
                     final_line: header.final_line,
                     count: header.count,
-                    filename: value.to_owned(),
+                    filename: path_of(&unquote(value)),
+                    previous: header.previous.take(),
                 };
                 if self.seen.insert(hunk.sha.clone()) {
                     events.push(BlameEvent::Commit(std::mem::take(&mut self.pending)));
@@ -230,7 +246,69 @@ fn parse_header(line: &str) -> Result<Header> {
         orig_line,
         final_line,
         count,
+        previous: None,
     })
+}
+
+/// Undoes git's C-style quoting of a path (`"a\"b\tc"`, octal `\303\244`); a value that is not
+/// quoted is returned as it is.
+fn unquote(value: &[u8]) -> Vec<u8> {
+    let Some(inner) = value
+        .strip_prefix(b"\"")
+        .and_then(|rest| rest.strip_suffix(b"\""))
+    else {
+        return value.to_vec();
+    };
+    let mut out = Vec::with_capacity(inner.len());
+    let mut bytes = inner.iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        let Some(escape) = bytes.next() else {
+            out.push(b'\\');
+            break;
+        };
+        out.push(match escape {
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 0x0b,
+            b'f' => 0x0c,
+            b'r' => b'\r',
+            b'0'..=b'7' => {
+                let mut code = u32::from(escape - b'0');
+                for _ in 0..2 {
+                    match bytes.peek() {
+                        Some(&digit @ b'0'..=b'7') => {
+                            code = code * 8 + u32::from(digit - b'0');
+                            bytes.next();
+                        }
+                        _ => break,
+                    }
+                }
+                // Three octal digits can reach 0o777; git writes only bytes.
+                (code & 0xff) as u8
+            }
+            other => other,
+        });
+    }
+    out
+}
+
+/// A path from git's raw bytes: exact on Unix, even when not UTF-8.
+fn path_of(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
 }
 
 /// The events of a blame, gathered for lookup by line.
@@ -296,15 +374,24 @@ impl BlameRequest {
                 "not a revision: {rev:?}"
             );
         }
-        let mut args: Vec<OsString> = ["-c", "core.quotePath=false", "blame", "--incremental"]
-            .into_iter()
-            .map(OsString::from)
-            .collect();
+        let mut args: Vec<OsString> = [
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "blame.showRoot=false",
+            "blame",
+            "--incremental",
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         args.extend(["-M", "-C"].map(OsString::from));
         if let Some((start, end)) = self.lines {
             ensure!(start >= 1 && end >= start, "bad line range {start},{end}");
             args.extend(["-L".into(), format!("{start},{end}").into()]);
         }
+        // An empty name clears the list, including a file from the user's blame.ignoreRevsFile.
+        args.push("--ignore-revs-file=".into());
         if ignore_revs {
             args.extend(["--ignore-revs-file".into(), IGNORE_REVS_FILE.into()]);
         }
@@ -371,8 +458,42 @@ impl BlameSource for GitBlame {
         cancel: &BlameCancel,
         on_events: &mut dyn FnMut(Vec<BlameEvent>),
     ) -> Result<BlameOutcome> {
-        stream_command(request.command()?, cancel, on_events, |_| {})
+        let command = request.command()?;
+        let shallow = shallow_commits(&request.repo);
+        let mut keep_shallow_edge = |mut events: Vec<BlameEvent>| {
+            for event in &mut events {
+                if let BlameEvent::Commit(commit) = event {
+                    commit.boundary &= shallow.contains(&commit.sha);
+                }
+            }
+            on_events(events);
+        };
+        stream_command(command, cancel, &mut keep_shallow_edge, |_| {})
     }
+}
+
+/// The commits listed in the repository's `shallow` file (`git rev-parse --git-path shallow`):
+/// the cut of a shallow clone. Empty for a full clone, or when git cannot say, so no line is
+/// then called "older history".
+fn shallow_commits(repo: &std::path::Path) -> HashSet<String> {
+    let Ok(output) = workspace::git_command(repo)
+        .args(["rev-parse", "--git-path", "shallow"])
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !output.status.success() {
+        return HashSet::new();
+    }
+    let path = path_of(output.stdout.trim_ascii_end());
+    std::fs::read_to_string(repo.join(path))
+        .map(|text| {
+            text.lines()
+                .map(|line| line.trim().to_ascii_lowercase())
+                .filter(|line| !line.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Runs a blame to the end, or until cancelled, into one map.
@@ -546,26 +667,25 @@ mod tests {
         assert_eq!(first.summary, "Move the parser: «split» it");
         assert!(!first.boundary && !first.is_uncommitted());
         assert_eq!(
-            first.previous,
-            Some(Previous {
-                sha: B.into(),
-                path: "old name.rs".into()
-            })
-        );
-        assert_eq!(
             events[1],
             BlameEvent::Hunk(BlameHunk {
                 sha: A.into(),
                 orig_line: 3,
                 final_line: 1,
                 count: 2,
-                filename: "src/new name.rs".into()
+                filename: "src/new name.rs".into(),
+                previous: Some(Previous {
+                    sha: B.into(),
+                    path: "old name.rs".into()
+                }),
             })
         );
         let BlameEvent::Commit(root) = &events[2] else {
             panic!("{events:?}");
         };
-        assert!(root.boundary && root.previous.is_none());
+        // The parser gives git's flag; GitBlame keeps it only at a shallow cut.
+        assert!(root.boundary);
+        assert!(matches!(&events[3], BlameEvent::Hunk(hunk) if hunk.previous.is_none()));
         // A repeated commit has no details and no second Commit event.
         assert!(matches!(&events[4], BlameEvent::Hunk(hunk) if hunk.sha == A));
         let BlameEvent::Commit(dirty) = &events[5] else {
@@ -638,14 +758,16 @@ mod tests {
         };
         assert_eq!(
             args(&request, false)?.join(" "),
-            "-c core.quotePath=false blame --incremental -M -C -- src/a.rs"
+            "-c core.quotePath=false -c blame.showRoot=false blame --incremental -M -C \
+             --ignore-revs-file= -- src/a.rs"
         );
         request.rev = Some("HEAD~1".into());
         request.lines = Some((1, 10_000));
         assert_eq!(
             args(&request, true)?.join(" "),
-            "-c core.quotePath=false blame --incremental -M -C -L 1,10000 \
-             --ignore-revs-file .git-blame-ignore-revs HEAD~1 -- src/a.rs"
+            "-c core.quotePath=false -c blame.showRoot=false blame --incremental -M -C \
+             -L 1,10000 --ignore-revs-file= --ignore-revs-file .git-blame-ignore-revs HEAD~1 \
+             -- src/a.rs"
         );
         request.rev = Some("--output=x".into());
         assert!(request.args(false).is_err());
@@ -775,7 +897,7 @@ mod tests {
         }
         assert_eq!(sha_of(&map, 7), second);
         let (hunk, _) = map.line(1).context("line 1")?;
-        assert_eq!(hunk.filename, "a.rs", "the copy source is named");
+        assert_eq!(hunk.filename, Path::new("a.rs"), "the copy source is named");
 
         let plain = git_in(&repo.path, &["blame", "--incremental", "-M", "--", "b.rs"])?;
         let mut plain_map = BlameMap::default();
@@ -828,10 +950,10 @@ mod tests {
             let (_, commit) = map.line(line).context("line")?;
             assert!(commit.boundary, "line {line} is blamed to the shallow edge");
         }
-        // The full history has a boundary only at the root commit.
+        // The full history has no shallow edge, not even at its root commit.
         let full = repo.blame("a.txt")?;
         assert!(map.commits.values().all(|commit| commit.boundary));
-        assert!(full.line(3).is_some_and(|(_, commit)| !commit.boundary));
+        assert!(full.commits.values().all(|commit| !commit.boundary));
         Ok(())
     }
 
@@ -845,6 +967,139 @@ mod tests {
         assert_eq!(sha_of(&repo.blame("a.txt")?, 2), reformat);
         repo.write(IGNORE_REVS_FILE, &format!("{reformat}\n"))?;
         assert_eq!(sha_of(&repo.blame("a.txt")?, 2), first);
+        Ok(())
+    }
+
+    /// The root commit of a full clone is not the shallow edge, whatever git calls it.
+    #[test]
+    fn a_root_commit_is_not_the_shallow_edge() -> Result<()> {
+        let repo = Repo::new()?;
+        repo.write("a.txt", "one\n")?;
+        let root = repo.commit("root")?;
+        let map = repo.blame("a.txt")?;
+        let (_, commit) = map.line(1).context("line 1")?;
+        assert_eq!(commit.sha, root);
+        assert!(!commit.boundary, "a root commit is not 'older history'");
+        Ok(())
+    }
+
+    /// The user's `blame.ignoreRevsFile` and `blame.showRoot` do not change the answer.
+    #[test]
+    fn user_blame_config_does_not_change_the_answer() -> Result<()> {
+        let repo = Repo::new()?;
+        repo.write("a.txt", "one\ntwo\n")?;
+        repo.commit("first")?;
+        repo.write("a.txt", "one\ntwo \n")?;
+        let reformat = repo.commit("reformat")?;
+        repo.write("mine.revs", &format!("{reformat}\n"))?;
+        repo.git(&["config", "blame.ignoreRevsFile", "mine.revs"])?;
+        repo.git(&["config", "blame.showRoot", "true"])?;
+        assert_eq!(sha_of(&repo.blame("a.txt")?, 2), reformat);
+
+        // A shallow clone with showRoot on still marks its edge.
+        let url = format!("file://{}", repo.path.display());
+        let clone = repo.path.with_file_name("shallow-root");
+        git_in(
+            repo.path.parent().context("parent")?,
+            &["clone", "-q", "--depth", "1", &url, "shallow-root"],
+        )?;
+        git_in(&clone, &["config", "blame.showRoot", "true"])?;
+        let request = BlameRequest::new(&clone, "a.txt");
+        let (map, _) = blame_map(&GitBlame, &request, &BlameCancel::new())?;
+        let (_, commit) = map.line(1).context("line 1")?;
+        assert!(commit.boundary, "the shallow edge is marked");
+        Ok(())
+    }
+
+    /// Git writes `previous` on every hunk; the second hunk of a commit has its own.
+    #[test]
+    fn each_hunk_keeps_its_own_previous() -> Result<()> {
+        let text = format!(
+            "{A} 1 1 1\n\
+             author X\n\
+             summary s\n\
+             previous {B} a.rs\n\
+             filename a.rs\n\
+             {A} 1 2 1\n\
+             previous {ZERO} old-b.rs\n\
+             filename b.rs\n"
+        );
+        let events = parse_chunks(&[text.as_bytes()])?;
+        let previous: Vec<Option<Previous>> = events
+            .iter()
+            .filter_map(|event| match event {
+                BlameEvent::Hunk(hunk) => Some(hunk.previous.clone()),
+                BlameEvent::Commit(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            previous,
+            [
+                Some(Previous {
+                    sha: B.into(),
+                    path: "a.rs".into()
+                }),
+                Some(Previous {
+                    sha: ZERO.into(),
+                    path: "old-b.rs".into()
+                }),
+            ]
+        );
+        Ok(())
+    }
+
+    /// A file name that is not UTF-8 comes back byte for byte, so it can be passed to git again.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_file_name_keeps_its_bytes() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let mut text = format!("{A} 1 1 1\nauthor X\nfilename ").into_bytes();
+        text.extend_from_slice(b"caf\xe9.rs\n");
+        let events = parse_chunks(&[&text])?;
+        let Some(BlameEvent::Hunk(hunk)) = events.last() else {
+            panic!("{events:?}");
+        };
+        assert_eq!(hunk.filename.as_os_str().as_bytes(), b"caf\xe9.rs");
+        // Git's octal quoting of the same bytes gives the same name.
+        assert_eq!(unquote(br#""caf\351.rs""#), b"caf\xe9.rs");
+        Ok(())
+    }
+
+    /// C-style quoted names (a quote, a tab, a backslash) come back unquoted.
+    #[test]
+    fn quoted_file_names_are_unquoted() -> Result<()> {
+        let text = format!(
+            "{A} 1 1 1\n\
+             author X\n\
+             previous {B} \"old\\tname.rs\"\n\
+             filename \"a\\\"b\\\\c.rs\"\n\
+             {A} 2 2 1\n\
+             filename \"\\303\\244.rs\"\n"
+        );
+        let events = parse_chunks(&[text.as_bytes()])?;
+        let hunks: Vec<&BlameHunk> = events
+            .iter()
+            .filter_map(|event| match event {
+                BlameEvent::Hunk(hunk) => Some(hunk),
+                BlameEvent::Commit(_) => None,
+            })
+            .collect();
+        assert_eq!(hunks[0].filename, Path::new("a\"b\\c.rs"));
+        assert_eq!(hunks[1].filename, Path::new("ä.rs"));
+        assert_eq!(
+            hunks[0]
+                .previous
+                .as_ref()
+                .map(|previous| previous.path.as_path()),
+            Some(Path::new("old\tname.rs"))
+        );
+
+        let repo = Repo::new()?;
+        repo.write("a\"b\tc.rs", "one\n")?;
+        repo.commit("odd name")?;
+        let map = repo.blame("a\"b\tc.rs")?;
+        let (hunk, _) = map.line(1).context("line 1")?;
+        assert_eq!(hunk.filename, Path::new("a\"b\tc.rs"));
         Ok(())
     }
 

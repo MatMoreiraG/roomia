@@ -29,7 +29,7 @@ use std::{
     time::SystemTime,
 };
 
-use roomia_core::blame::{BlameCommit, BlameEvent, BlameHunk, BlameMap, Previous};
+use roomia_core::blame::{BlameCommit, BlameEvent, BlameHunk, BlameMap};
 use serde::{Deserialize, Serialize};
 
 use super::vault_index::hash64;
@@ -37,7 +37,8 @@ use super::vault_index::hash64;
 /// First bytes of every blame file.
 pub const MAGIC: &[u8; 4] = b"RBLM";
 /// The on-disk format version. Bump it when the header or body changes; the store is wiped.
-pub const FORMAT_VERSION: u32 = 1;
+/// 2: `previous` moved from the commit to each hunk, and file names became paths.
+pub const FORMAT_VERSION: u32 = 2;
 /// The folder under the roomia cache root.
 pub const DIR_NAME: &str = "blame";
 /// Marker file at the store root holding the format version.
@@ -80,7 +81,6 @@ struct DiskCommit {
     sha: String,
     author_time: i64,
     boundary: bool,
-    previous: Option<Previous>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,7 +100,6 @@ fn encode(key: &BlameKey, map: &BlameMap, version: u32) -> Option<Vec<u8>> {
             sha: commit.sha.clone(),
             author_time: commit.author_time,
             boundary: commit.boundary,
-            previous: commit.previous.clone(),
         })
         .collect();
     commits.sort_by(|a, b| a.sha.cmp(&b.sha));
@@ -145,7 +144,6 @@ fn decode(key: &BlameKey, bytes: &[u8], version: u32) -> Option<BlameMap> {
             sha: commit.sha,
             author_time: commit.author_time,
             boundary: commit.boundary,
-            previous: commit.previous,
             ..BlameCommit::default()
         }));
     }
@@ -430,6 +428,8 @@ impl BlameCache {
 mod tests {
     use std::time::Duration;
 
+    use roomia_core::blame::Previous;
+
     use super::*;
 
     const TASK_TEXT: &str = "Refactor the secret billing pipeline for ACME";
@@ -453,7 +453,6 @@ mod tests {
             author_time: 1_700_000_000,
             summary: TASK_TEXT.into(),
             boundary: false,
-            previous: None,
         }));
         map.apply(BlameEvent::Hunk(BlameHunk {
             sha,
@@ -461,6 +460,10 @@ mod tests {
             final_line: 1,
             count: lines,
             filename: "src/lib.rs".into(),
+            previous: Some(Previous {
+                sha: "c".repeat(40),
+                path: "src/old lib.rs".into(),
+            }),
         }));
         map
     }
