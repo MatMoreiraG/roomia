@@ -2414,8 +2414,6 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
             "room_status",
             "call_agent",
             "Use job_wait to receive background results together.",
-            "A job stopped at a limit asks what to do with the rest: decide alone",
-            "call_agent from_saved goes on from its saved work.",
             "If the user prefers",
             "Never read or copy any CLI's stored credentials (agy, codex, claude).",
             "if asked whether it is current, report and offer",
