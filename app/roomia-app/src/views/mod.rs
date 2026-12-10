@@ -12,6 +12,7 @@ mod marquee;
 mod memory;
 mod memory_graph;
 mod motion;
+mod project;
 mod quota;
 mod settings;
 mod sidebar;
@@ -50,6 +51,7 @@ use crate::{
     },
     theme::{Loaded, Theme, ThemeSource},
 };
+use project::{ProjectSource, ProjectView};
 use roomia_core::{
     leader_switch, leaders,
     room::Room,
@@ -67,16 +69,18 @@ enum Tab {
     Leader,
     Jobs,
     Memory,
+    Project,
 }
 
 impl Tab {
-    const ALL: [Tab; 3] = [Tab::Leader, Tab::Jobs, Tab::Memory];
+    const ALL: [Tab; 4] = [Tab::Leader, Tab::Jobs, Tab::Memory, Tab::Project];
 
     fn name(self) -> &'static str {
         match self {
             Tab::Leader => "leader",
             Tab::Jobs => "jobs",
             Tab::Memory => "memory",
+            Tab::Project => "project",
         }
     }
 
@@ -85,6 +89,7 @@ impl Tab {
         match name {
             "jobs" => Tab::Jobs,
             "memory" => Tab::Memory,
+            "project" => Tab::Project,
             _ => Tab::Leader,
         }
     }
@@ -94,6 +99,7 @@ impl Tab {
             Tab::Leader => "Leader",
             Tab::Jobs => "Jobs",
             Tab::Memory => "Memory",
+            Tab::Project => "Project",
         }
     }
 
@@ -102,6 +108,7 @@ impl Tab {
             Tab::Leader => Icon::Chat,
             Tab::Jobs => Icon::Jobs,
             Tab::Memory => Icon::Memory,
+            Tab::Project => Icon::Code,
         }
     }
 
@@ -111,6 +118,7 @@ impl Tab {
     fn on_show(self) -> TabWork {
         TabWork {
             focus_terminal: self == Tab::Leader,
+            focus_project: self == Tab::Project,
             read_jobs: self == Tab::Jobs,
             read_memory: self == Tab::Memory,
         }
@@ -120,6 +128,7 @@ impl Tab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TabWork {
     focus_terminal: bool,
+    focus_project: bool,
     read_jobs: bool,
     read_memory: bool,
 }
@@ -217,6 +226,7 @@ pub struct RoomiaApp {
     jobs_scroll: UniformListScrollHandle,
     jobs_read: Option<Task<()>>,
     jobs_read_revision: u64,
+    project: gpui::Entity<ProjectView>,
     /// The Memory tab: notes, search, graph and user-note editor.
     memory: MemoryTab,
     memory_scroll: UniformListScrollHandle,
@@ -258,7 +268,7 @@ pub struct RoomiaApp {
     takeover: Option<existing::Takeover>,
     /// Call approval requests that leaders' calls wait on (`views::approvals`).
     approvals: crate::state::approvals::Approvals,
-    /// Focus the selected room's terminal on the next frame (after a room change).
+    /// Move keyboard focus on the next frame, after a tab or room change.
     focus_pending: bool,
     /// The debug FPS overlay's numbers while it is on (`fps_overlay`); `None` costs nothing.
     fps: Option<crate::state::frame_stats::FrameStats>,
@@ -309,8 +319,8 @@ impl RoomiaApp {
                 cx.background_executor()
                     .timer(delay.saturating_sub(start.elapsed()))
                     .await;
-                let _ = this.update(cx, |app, _| {
-                    eprintln!("{}", app.summary());
+                let _ = this.update(cx, |app, cx| {
+                    eprintln!("{}", app.summary(cx));
                     app.end_leaders_now();
                 });
                 cx.update(|cx| cx.quit());
@@ -353,8 +363,10 @@ impl RoomiaApp {
             std::env::var_os("ROOMIA_FRAME_STATS").is_some(),
         );
         let auto_status = Arc::new(Mutex::new(auto.status_line()));
+        let theme = Arc::new(theme);
+        let project = cx.new(|cx| ProjectView::new(theme.clone(), cx));
         Self {
-            theme: Arc::new(theme),
+            theme,
             theme_note,
             wanted: app_settings::startup_room(options.room, &settings),
             tab: Tab::from_setting(&settings.startup.tab),
@@ -386,6 +398,7 @@ impl RoomiaApp {
             jobs_scroll: UniformListScrollHandle::new(),
             jobs_read: None,
             jobs_read_revision: 0,
+            project,
             memory: MemoryTab::with_persisted_filter(),
             memory_scroll: UniformListScrollHandle::new(),
             memory_read_revision: 0,
@@ -593,6 +606,7 @@ impl RoomiaApp {
                 changed = true;
             }
             if changed {
+                app.sync_project(cx);
                 app.read_merge_diffs(cx);
                 cx.notify();
             }
@@ -917,6 +931,7 @@ impl RoomiaApp {
                         cx.notify();
                     }
                     app.auto_tick(sample, cx);
+                    app.sync_project(cx);
                     app.poll_every(app.settings.poll.files_ms)
                 });
                 let Ok(every) = alive else {
@@ -1105,8 +1120,10 @@ impl RoomiaApp {
             self.sidebar_toggled_at = Some(Instant::now());
         }
         self.follow_theme_fps(theme.debug.fps_overlay);
+        let before = self.shown_tab();
         let terminal_changed = theme.terminal != self.theme.terminal;
         self.theme = Arc::new(theme);
+        self.focus_pending |= before != self.shown_tab();
         if terminal_changed {
             self.retheme_terminals(cx);
         }
@@ -1162,9 +1179,10 @@ impl RoomiaApp {
         let shown = self.shown_tab();
         let work = shown.on_show();
         // Clicking the tab already shown keeps the keyboard where it is (the Memory editor).
-        if shown != before || work.focus_terminal {
+        if shown != before || work.focus_terminal || work.focus_project {
             self.focus_pending = true;
         }
+        self.sync_project(cx);
         if work.read_jobs {
             self.read_jobs(cx);
             self.read_merge_diffs(cx);
@@ -1195,7 +1213,7 @@ impl RoomiaApp {
     }
 
     /// One line on what the window holds, printed by `--exit-after-ms` for start-up checks.
-    fn summary(&self) -> String {
+    fn summary(&self, cx: &gpui::App) -> String {
         let list = &self.shell.list;
         let rooms = match (self.shell.index_error(), self.shell.index_loaded()) {
             (Some(error), _) => format!("ROOMS=error {error}"),
@@ -1280,7 +1298,23 @@ impl RoomiaApp {
                 Err(error) => error.clone(),
             }
         );
-        format!("{rooms}\n{selected}\n{theme}\n{settings}\n{leaders}")
+        let project = self.project.read(cx).summary();
+        format!("{rooms}\n{selected}\n{theme}\n{settings}\n{leaders}\nPROJECT={project}")
+    }
+
+    fn sync_project(&self, cx: &mut Context<Self>) {
+        let source = match self.shell.details() {
+            Some(Details::Ready(room)) => ProjectSource::Workspace(room.workspace.clone()),
+            Some(Details::Loading) => ProjectSource::Loading,
+            Some(Details::Failed(_)) => ProjectSource::Unavailable,
+            None => ProjectSource::NoRoom,
+        };
+        let every = self.poll_every(self.settings.poll.files_ms);
+        let cap = self.auto.knobs().project_file_cap;
+        let shown = self.shown_tab() == Tab::Project;
+        self.project.update(cx, |project, cx| {
+            project.sync(source, shown, every, cap, &self.theme, cx);
+        });
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -1424,7 +1458,11 @@ fn relative_width(fraction: f32) -> gpui::DefiniteLength {
 impl Render for RoomiaApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
-        self.window_active = window.is_window_active();
+        let window_active = window.is_window_active();
+        if self.window_active != window_active {
+            self.window_active = window_active;
+            self.sync_project(cx);
+        }
         let frame_started = self.fps.is_some().then_some(render_started);
         let level = self.hardware.effective_level();
         motion::apply(
@@ -1443,9 +1481,15 @@ impl Render for RoomiaApp {
             window.set_background_appearance(appearance);
             self.applied_appearance = Some(appearance);
         }
+        let shown = self.shown_tab();
         if self.focus_pending {
             self.focus_pending = false;
-            self.focus_selected_terminal(window, cx);
+            if shown.on_show().focus_project {
+                self.project
+                    .update(cx, |project, cx| project.focus(window, cx));
+            } else {
+                self.focus_selected_terminal(window, cx);
+            }
         }
         if self.memory_editor_focus_pending {
             self.memory_editor_focus_pending = false;
@@ -1455,7 +1499,7 @@ impl Render for RoomiaApp {
         let theme = self.theme.clone();
         // The physics steps only while the Memory tab's graph is on screen: every other tab,
         // view or card leaves it paused, whatever else is repainting.
-        if self.shown_tab() != Tab::Memory || self.memory.view != MemoryView::Graph {
+        if shown != Tab::Memory || self.memory.view != MemoryView::Graph {
             self.memory.graph.hide();
         }
         let main = div()
@@ -1465,10 +1509,11 @@ impl Render for RoomiaApp {
             .flex()
             .flex_col()
             .child(self.tab_bar(cx))
-            .child(match self.shown_tab() {
+            .child(match shown {
                 Tab::Leader => self.leader_view(cx).into_any_element(),
                 Tab::Jobs => self.jobs_view(cx).into_any_element(),
                 Tab::Memory => self.memory_view(cx).into_any_element(),
+                Tab::Project => self.project.clone().into_any_element(),
             });
         if let Some(job) = self.memory.sync_preview(self.sidebar_open) {
             self.spawn_card_layout(job, cx);
@@ -1510,11 +1555,13 @@ mod tests {
     #[test]
     fn only_the_leader_tab_keeps_the_terminal_focused_and_each_list_tab_reads_its_list() {
         let work = |tab: Tab| tab.on_show();
-        assert!(work(Tab::Leader).focus_terminal);
-        assert!(!work(Tab::Jobs).focus_terminal && !work(Tab::Memory).focus_terminal);
-        // A room opened on the Jobs or Memory tab (`startup.tab`) reads that list at once.
+        for tab in Tab::ALL {
+            assert_eq!(work(tab).focus_terminal, tab == Tab::Leader);
+            assert_eq!(work(tab).focus_project, tab == Tab::Project);
+        }
         assert!(work(Tab::from_setting("jobs")).read_jobs);
         assert!(work(Tab::from_setting("memory")).read_memory);
+        assert!(work(Tab::from_setting("project")).focus_project);
         let leader = work(Tab::from_setting("leader"));
         assert!(!leader.read_jobs && !leader.read_memory);
     }

@@ -69,6 +69,8 @@ pub enum Icon {
     Chat,
     Jobs,
     Memory,
+    Code,
+    File,
     Folder,
     Close,
     Gear,
@@ -121,6 +123,25 @@ fn draw_icon(window: &mut Window, origin: Point<Pixels>, icon: Icon, color: Hsla
             poly(&mut p, &[(5.5, 4.6), (8.5, 4.8)]);
             poly(&mut p, &[(4.6, 6.), (5.9, 8.6)]);
             poly(&mut p, &[(9.3, 6.3), (7.3, 8.7)]);
+        }
+        Icon::Code => {
+            poly(&mut p, &[(4.5, 4.), (1.8, 7.), (4.5, 10.)]);
+            poly(&mut p, &[(9.5, 4.), (12.2, 7.), (9.5, 10.)]);
+            poly(&mut p, &[(8.3, 2.5), (5.7, 11.5)]);
+        }
+        Icon::File => {
+            poly(
+                &mut p,
+                &[
+                    (3., 1.8),
+                    (8., 1.8),
+                    (11., 4.8),
+                    (11., 12.2),
+                    (3., 12.2),
+                    (3., 1.8),
+                ],
+            );
+            poly(&mut p, &[(8., 1.8), (8., 4.8), (11., 4.8)]);
         }
         Icon::Folder => {
             poly(

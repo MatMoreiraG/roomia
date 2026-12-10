@@ -636,6 +636,7 @@ mod tests {
             final_line: line,
             count: 1,
             filename: "x".into(),
+            previous: None,
         })
     }
 

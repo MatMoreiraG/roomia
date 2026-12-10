@@ -173,7 +173,7 @@ pub struct Theme {
 
 pub use crate::state::agent_icon::IconStyle;
 /// The room tabs `layout.tabs` can list.
-pub const TAB_NAMES: [&str; 3] = ["leader", "jobs", "memory"];
+pub const TAB_NAMES: [&str; 4] = ["leader", "jobs", "memory", "project"];
 /// The cards above the leader `layout.top_cards` can list.
 pub const TOP_CARD_NAMES: [&str; 2] = ["merge_queue", "switch_leader"];
 /// Card names older theme files may list; they are ignored.
@@ -1262,6 +1262,19 @@ mod tests {
         ] {
             assert!(Theme::parse(bad).is_err(), "{bad} should be refused");
         }
+    }
+
+    #[test]
+    fn project_is_in_the_default_tabs_and_explicit_old_tabs_keep_their_order() {
+        let default = Theme::parse("").unwrap();
+        assert_eq!(
+            default.tabs().collect::<Vec<_>>(),
+            ["leader", "jobs", "memory", "project"]
+        );
+        let old = Theme::parse("[layout]\ntabs = [\"memory\", \"jobs\", \"leader\"]\n").unwrap();
+        assert_eq!(old.tabs().collect::<Vec<_>>(), ["memory", "jobs", "leader"]);
+        let project = Theme::parse("[layout]\ntabs = [\"project\"]\n").unwrap();
+        assert_eq!(project.tabs().collect::<Vec<_>>(), ["project"]);
     }
 
     #[test]

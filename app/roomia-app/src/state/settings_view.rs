@@ -2057,7 +2057,7 @@ mod tests {
         assert_eq!(appearance_value(&theme, "transparency.opacity"), "0.88");
         assert_eq!(
             appearance_value(&theme, "layout.tabs"),
-            "leader, jobs, memory"
+            "leader, jobs, memory, project"
         );
     }
 
