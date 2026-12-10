@@ -1,5 +1,5 @@
 //! `roomia lead` for Claude Code: the MCP server by `--mcp-config`, or, with job notices, by the
-//! `roomia-channel` plugin or the local-scope entry `job_channel::prepare` set up, and the user's
+//! `roomia` plugin or the local-scope entry `job_channel::prepare` set up, and the user's
 //! global instructions for a config dir other than the default.
 
 use std::{

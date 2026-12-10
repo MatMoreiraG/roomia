@@ -87,7 +87,7 @@ code exists but was not run against the real CLI here.
 
 | Program | Status line | Finished-job notice | Extra accounts | Leading roomia |
 | --- | --- | --- | --- | --- |
-| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config`; with job notices the local-scope plugin `roomia-channel@roomia-local` by `--channels` (2.1.341+), else a local-scope entry by `claude mcp add-json` |
+| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config`; with job notices the local-scope plugin `roomia@roomia-local` by `--channels` (2.1.341+), else a local-scope entry by `claude mcp add-json` |
 | Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; the `inbox` footer on tool replies, `inbox` and `job_wait` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: login or API key | `roomia lead`, `-c mcp_servers.roomia.*` |
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
@@ -271,17 +271,17 @@ here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.
 set `ROOMIA_LEADER=agy` in that server's `env` if posture should use the agy account.
 
 For Claude Code 2.1.341 or later, `roomia lead` loads the Roomia channel from a local plugin with
-`--channels plugin:roomia-channel@roomia-local`, which shows only the small "Channels
+`--channels plugin:roomia@roomia-local`, which shows only the small "Channels
 (experimental)" banner (checked by hand on 2.1.341; earlier versions were not tried, so they keep
 the development flag below). The plugin is `channel-plugin/` in the repository (marketplace
-`roomia-local`, plugin `roomia-channel`), embedded in roomia
+`roomia-local`, plugin `roomia` with MCP server `plugin:roomia:room`), embedded in roomia
 (`providers/claude_code/channel_plugin.rs`). Before it starts Claude Code, with the leader's
 environment (its `CLAUDE_CONFIG_DIR`) and in the folder the leader starts in, `roomia lead` runs
-`claude plugin list --json`; when `roomia-channel@roomia-local` is not enabled there in local scope
-it runs `claude plugin marketplace list --json`, writes the marketplace into
-`$XDG_DATA_HOME/roomia/channel-plugin` (default `~/.local/share/roomia/channel-plugin`) and runs
-`claude plugin marketplace add DIR` if `roomia-local` is not listed (an existing `roomia-local`
-from another folder is kept), then `claude plugin install roomia-channel@roomia-local --scope
+`claude plugin list --json` and uninstalls any legacy Roomia plugin it finds in local scope for
+that project. To install `roomia@roomia-local`, it writes the marketplace into
+`$XDG_DATA_HOME/roomia/channel-plugin` (default `~/.local/share/roomia/channel-plugin`), checks
+`claude plugin marketplace list --json`, and runs `claude plugin marketplace add DIR` if
+`roomia-local` is absent. It then runs `claude plugin install roomia@roomia-local --scope
 local` (or `claude plugin enable … --scope local` when it is installed but disabled; an "already"
 failure counts as done). Local scope, not user scope: the plugin's server is
 `roomia --room ${ROOMIA_CHANNEL_ROOM} mcp --claude-channel`, and in a session that did not set

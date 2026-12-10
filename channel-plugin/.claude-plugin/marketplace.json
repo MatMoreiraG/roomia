@@ -3,8 +3,8 @@
   "owner": { "name": "roomia" },
   "plugins": [
     {
-      "name": "roomia-channel",
-      "source": "./roomia-channel",
+      "name": "roomia",
+      "source": "./roomia",
       "description": "Roomia room events (finished jobs, handoffs) pushed into a Claude Code leader session"
     }
   ]
