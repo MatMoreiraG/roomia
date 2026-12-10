@@ -2177,36 +2177,77 @@ mod tests {
         assert_eq!(camera.center, [1000.0, 1000.0]);
     }
 
-    /// Prints the cost of one tick at 300, 5,000 and 50,000 notes. Run with
+    /// Prints, as one table, the cost of one tick and the steps until sleep at 300, 5,000,
+    /// 25,000 and 50,000 notes, on three graphs: `free` (no map) and `map` from [`synthetic`]
+    /// (about 0.58 links per note, `Params::default()`), and `realistic` from
+    /// `memory::tests::realistic_vault` as the app prepares it (folder skew, hub links, about
+    /// 2.2 links per note, `Params::for_nodes`, as `GraphJob` runs it). Run with
     /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml sim_step_cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "timing; run by hand in release"]
     fn sim_step_cost() {
-        for n in [300, 5_000, 50_000] {
+        use crate::state::graph_prepare::PreparedGraph;
+        use crate::state::memory::GraphState;
+        use crate::state::memory::tests::{print_table, realistic_vault};
+
+        let mut rows = Vec::new();
+        for n in [300, 5_000, 25_000, 50_000] {
             let free = synthetic(n, 5, 1);
             let on_map = mapped(free.clone(), 5, 1);
-            for (name, input) in [("free", free), ("map", on_map)] {
-                let mut sim = GraphSim::new(&input, 1, Params::default());
+            let notes = realistic_vault(n, 42);
+            let mut graph = GraphState::default();
+            graph.apply(PreparedGraph::build(
+                &notes,
+                &[],
+                (0..notes.len()).collect(),
+                0,
+            ));
+            let realistic = graph.input().clone();
+            drop(graph);
+            for (name, params, input) in [
+                ("free", Params::default(), free),
+                ("map", Params::default(), on_map),
+                ("realistic", Params::for_nodes(n), realistic),
+            ] {
+                let mut sim = GraphSim::new(&input, 1, params);
+                // Time up to 120 awake steps (a sim that sleeps sooner, as the big `realistic`
+                // ones do under `Params::for_nodes`, must not average in free steps).
                 let started = Instant::now();
                 let mut steps = 0;
-                while steps < 120 {
+                while steps < 120 && !sim.asleep() {
                     sim.step();
                     steps += 1;
                 }
-                let per = started.elapsed() / steps;
+                let per = started.elapsed() / steps.max(1);
                 let settled = settle(&mut sim, 5000) + steps as usize;
                 let inside = if input.map.is_some() {
-                    format!(", {:.1}% inside", share_inside(&sim, &input) * 100.0)
+                    format!("{:.1}%", share_inside(&sim, &input) * 100.0)
                 } else {
-                    String::new()
+                    "-".to_owned()
                 };
-                println!(
-                    "{name} {n} notes, {} links: {:.2} ms per step, asleep after {settled} steps{inside}",
-                    input.edges.len(),
-                    per.as_secs_f64() * 1000.0
-                );
+                rows.push(vec![
+                    n.to_string(),
+                    name.to_owned(),
+                    input.edges.len().to_string(),
+                    format!("{:.2}", per.as_secs_f64() * 1000.0),
+                    settled.to_string(),
+                    inside,
+                ]);
             }
         }
+        print_table(
+            "sim_step_cost (ms per awake step, from up to 120 timed steps; asleep after = steps until the sim sleeps)",
+            2,
+            &[
+                "notes",
+                "graph",
+                "links",
+                "ms/step",
+                "asleep after",
+                "inside",
+            ],
+            &rows,
+        );
     }
 
     /// Region `open`'s graph of `whole` (as `GraphState` builds it): its notes free, then its

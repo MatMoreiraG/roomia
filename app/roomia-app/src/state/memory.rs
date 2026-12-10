@@ -2078,6 +2078,19 @@ impl GraphState {
         }
     }
 
+    /// Rebuilds `space` for the current positions, as `poll` does when they change (and drops
+    /// the cluster levels with it). For the benches, which time `Space::build` and
+    /// `Clusters::build` (through [`GraphState::clusters`]).
+    #[cfg(test)]
+    pub fn rebuild_space(&mut self) {
+        self.space = Space::build(
+            self.positions(),
+            &self.groups,
+            FOLDERS.len() + 1,
+            &self.visible_mask,
+        );
+    }
+
     #[cfg(test)]
     pub fn awake(&self) -> bool {
         self.runner.as_ref().is_some_and(SimRunner::awake)
@@ -4505,10 +4518,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// Prints `rows` as a table under `title`: the first `left` columns left-aligned, the rest
+    /// right-aligned, each as wide as its widest cell. The benches use it so a run reads as one
+    /// table (profile by size) instead of a wall of lines.
+    pub(crate) fn print_table(title: &str, left: usize, header: &[&str], rows: &[Vec<String>]) {
+        let mut widths: Vec<usize> = header.iter().map(|cell| cell.chars().count()).collect();
+        for row in rows {
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(cell.chars().count());
+            }
+        }
+        let line = |cells: &mut dyn Iterator<Item = &str>| {
+            let mut out = String::new();
+            for (column, (cell, width)) in cells.zip(&widths).enumerate() {
+                if column > 0 {
+                    out.push_str("  ");
+                }
+                if column < left {
+                    out.push_str(&format!("{cell:<width$}"));
+                } else {
+                    out.push_str(&format!("{cell:>width$}"));
+                }
+            }
+            out
+        };
+        println!("\n== {title}");
+        println!("{}", line(&mut header.iter().copied()));
+        println!(
+            "{}",
+            "-".repeat(widths.iter().sum::<usize>() + 2 * widths.len().saturating_sub(1))
+        );
+        for row in rows {
+            println!("{}", line(&mut row.iter().map(String::as_str)));
+        }
+    }
+
     /// Timing of what the UI thread pays for a vault read and a sessions toggle (`set_snapshot`,
-    /// `apply_graph`, the toggle) next to what the background pays (`GraphJob::run`, the card's
-    /// `PreviewJob`), on 5k and 50k mixed-folder notes. Before T45 the first two columns of
-    /// each row were one O(n) call each on the UI thread (50k: 242 ms and 196 ms).
+    /// `apply_graph`, the toggle) next to what the background pays (`Snapshot::new`,
+    /// `GraphJob::run`, the card's `PreviewJob`), on 5k, 25k and 50k mixed-folder notes.
+    /// `set_snapshot` is O(1) (it swaps an `Arc`), so the snapshot is built before the timer
+    /// starts: in the app `Snapshot::new` runs on the background executor (`memory_read::refresh`).
+    /// The plan's target is `set_snapshot` <= 0.1 ms at every size.
     /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml set_snapshot_sync_graph_cost -- --ignored --nocapture`.
     #[test]
     #[ignore]
@@ -4535,7 +4585,8 @@ pub(crate) mod tests {
             "sessions",
             "sessions",
         ];
-        for n in [5_000usize, 50_000] {
+        let mut rows = Vec::new();
+        for n in [5_000usize, 25_000, 50_000] {
             let mut state = 0x1234_5678_u64;
             let mut next = move |below: usize| {
                 state = state
@@ -4558,8 +4609,13 @@ pub(crate) mod tests {
             let mut tab = MemoryTab::default();
             tab.show_room(room);
             let ms = |at: Instant| at.elapsed().as_secs_f64() * 1e3;
+            // Background work: renders and hashes every note and builds the backlinks.
             let start = Instant::now();
-            assert!(tab.set_snapshot(room, Ok(snapshot(notes))));
+            let built_snapshot = snapshot(notes);
+            let snapshot_new = ms(start);
+            // The UI thread's part: swap the new read in.
+            let start = Instant::now();
+            assert!(tab.set_snapshot(room, Ok(built_snapshot)));
             let set = ms(start);
             let GraphStep::Start(job) = tab.next_graph_step(Instant::now()) else {
                 panic!("a rebuild should start");
@@ -4582,10 +4638,35 @@ pub(crate) mod tests {
             });
             let card = ms(start);
             assert!(tab.graph.apply_preview(layout));
-            println!(
-                "set_snapshot_sync_graph_cost n={n}: UI thread: set_snapshot {set:.3} ms, apply_graph {apply:.3} ms, filter {toggle:.3} ms; background: GraphJob {prep:.1} ms, card layout {card:.1} ms"
-            );
+            rows.push(vec![
+                n.to_string(),
+                format!("{set:.3}"),
+                format!("{apply:.3}"),
+                format!("{toggle:.3}"),
+                format!("{:.3}", set + apply + toggle),
+                format!("{snapshot_new:.1}"),
+                format!("{prep:.1}"),
+                format!("{card:.1}"),
+                if set <= 0.1 { "ok" } else { "OVER" }.to_owned(),
+            ]);
         }
+        print_table(
+            "set_snapshot_sync_graph_cost (ms; UI thread = set_snapshot + apply_graph + filter, \
+             background = Snapshot::new + GraphJob + card layout; target: set_snapshot <= 0.1)",
+            1,
+            &[
+                "notes",
+                "set_snapshot",
+                "apply_graph",
+                "filter",
+                "UI total",
+                "Snapshot::new",
+                "GraphJob",
+                "card layout",
+                "set<=0.1",
+            ],
+            &rows,
+        );
     }
 
     #[test]

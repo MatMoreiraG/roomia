@@ -1297,7 +1297,8 @@ mod tests {
     };
     use crate::state::map_level::{self, MAP_ZOOM};
     use crate::state::memory::tests::{
-        REALISTIC_MIX, realistic_folders, realistic_vault, synthetic_notes, synthetic_notes_worded,
+        REALISTIC_MIX, print_table, realistic_folders, realistic_vault, synthetic_notes,
+        synthetic_notes_worded,
     };
     use crate::state::memory::{Viewport, note_title};
     use roomia_core::vault::{note::Note, stale::Staleness};
@@ -1306,8 +1307,20 @@ mod tests {
 
     /// Shows the graph for `notes` in an 1200 by 800 view and waits until the physics sleeps.
     fn settled(notes: &[MemoryNote]) -> GraphState {
+        settled_with(notes, None)
+    }
+
+    /// [`settled`] under hardware `knobs`, so the physics follows the profile's tick rate and
+    /// `graph_sim_node_cap` (a vault above the cap keeps its spawn layout).
+    fn settled_with(
+        notes: &[MemoryNote],
+        knobs: Option<crate::state::hardware::Knobs>,
+    ) -> GraphState {
         let mut graph = GraphState::default();
         graph.lens = Lens::OFF;
+        if let Some(knobs) = knobs {
+            graph.set_knobs(knobs);
+        }
         graph.set_notes(notes, &[]);
         graph.viewport.set(Viewport {
             origin: [0.0, 0.0],
@@ -2053,14 +2066,21 @@ mod tests {
         Some((text, id))
     }
 
-    /// Zooms in around the middle until no more than the High `label_limit` notes are on screen and the
-    /// zoom is past `LABEL_ZOOM`: the view where every name shows.
-    fn zoom_to_labels(graph: &mut GraphState, theme: &crate::theme::Theme) {
+    /// The four hardware profiles (Light, Medium, High, Max) with the budgets
+    /// `Budget::from_knobs` gives them, as the benches loop over them.
+    fn profiles() -> Vec<(String, crate::state::hardware::Knobs, Budget)> {
+        crate::state::hardware::presets()
+            .into_iter()
+            .map(|(preset, knobs)| (format!("{preset:?}"), knobs, Budget::from_knobs(&knobs)))
+            .collect()
+    }
+
+    /// Zooms in around the middle until no more than `budget.label_limit` notes are on screen and
+    /// the zoom is past `LABEL_ZOOM`: the view where every name shows.
+    fn zoom_to_labels(graph: &mut GraphState, theme: &crate::theme::Theme, budget: &Budget) {
         for _ in 0..80 {
-            let scene = build_scene(graph, None, theme, &budget(Density::High));
-            if graph.camera.zoom >= LABEL_ZOOM
-                && scene.nodes.len() <= budget(Density::High).label_limit
-            {
+            let scene = build_scene(graph, None, theme, budget);
+            if graph.camera.zoom >= LABEL_ZOOM && scene.nodes.len() <= budget.label_limit {
                 return;
             }
             graph.camera.zoom_at([600.0, 400.0], 1.15);
@@ -2086,11 +2106,37 @@ mod tests {
         rastered: usize,
     }
 
+    /// Builds the GPUI paths `paint_scene` builds for `scene`: the lands' fills and outlines and
+    /// every link batch (the CPU part of painting them; the GPU part is not timed).
+    fn build_paths(scene: &Scene) {
+        for land in &scene.lands {
+            if land.fill.is_some() {
+                let _ = land_path(land, Point::default());
+            }
+            if let Some(stroke) = land.stroke {
+                let _ = edge_path(&land_outline(land, stroke), Point::default());
+            }
+        }
+        for batch in &scene.edges {
+            let _ = edge_path(batch, Point::default());
+        }
+    }
+
+    /// Mean ms to build `scene`'s paths over `rounds` runs.
+    fn paths_cost(scene: &Scene, rounds: usize) -> f64 {
+        let started = Instant::now();
+        for _ in 0..rounds {
+            build_paths(scene);
+        }
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64
+    }
+
     fn frame_cost(
         graph: &mut GraphState,
         notes: &[MemoryNote],
         theme: &crate::theme::Theme,
         text: Option<&(std::sync::Arc<dyn gpui::PlatformTextSystem>, gpui::FontId)>,
+        budget: &Budget,
         zooming: bool,
     ) -> FrameCost {
         let rounds = 20;
@@ -2112,12 +2158,10 @@ mod tests {
             let selected = graph.index_of(&notes[0].path);
             cost.prep += ms(started);
             let started = Instant::now();
-            let scene = build_scene(graph, selected, theme, &budget(Density::High));
+            let scene = build_scene(graph, selected, theme, budget);
             cost.scene += ms(started);
             let started = Instant::now();
-            for batch in &scene.edges {
-                let _ = edge_path(batch, Point::default());
-            }
+            build_paths(&scene);
             cost.paths += ms(started);
             cost.nodes = scene.nodes.len();
             cost.labels = scene.labels.len() + scene.folders.len();
@@ -2194,9 +2238,13 @@ mod tests {
         cost
     }
 
-    /// Frame cost on the UI thread for 300, 5,000 and 50,000 notes, on the overview, zoomed in
-    /// until every name shows, and while zooming there. Run with
-    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml graph_frame_cost -- --ignored --nocapture`.
+    /// Frame cost on the UI thread for 300, 5,000, 25,000 and 50,000 notes under each hardware
+    /// profile (Light, Medium, High, Max: `Budget::from_knobs`, and the profile's knobs on the
+    /// graph so the physics follows its `graph_sim_node_cap`), on the overview, zoomed in until
+    /// every name shows, and while zooming there. Prints one table, a row per size, profile and
+    /// view. The plan's CPU gate: scene + paths + shape <= 6 ms at 50k, first frame <= 16 ms at
+    /// Max. Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml graph_frame_cost -- --ignored --nocapture --test-threads=1`.
     #[test]
     #[ignore = "timing; run by hand in release"]
     fn graph_frame_cost() {
@@ -2205,49 +2253,59 @@ mod tests {
         if text.is_none() {
             println!("no font found: label shaping not timed");
         }
-        for n in [300, 5_000, 50_000] {
+        let mut rows = Vec::new();
+        for n in [300, 5_000, 25_000, 50_000] {
             let notes = synthetic_notes_worded(n, 7);
-            let started = Instant::now();
-            let mut graph = settled(&notes);
-            let settle = started.elapsed();
-            let report = |what: &str, cost: FrameCost| {
+            for (profile, knobs, budget) in profiles() {
+                let started = Instant::now();
+                let mut graph = settled_with(&notes, Some(knobs));
                 println!(
-                    "  {what:<9} prep {:>6.2}  scene {:>6.2}  paths {:>6.2}  shape {:>6.2}  \
-                     raster {:>6.2}  = {:>6.2} ms, first {:>6.2} ms  ({} nodes, {} labels, \
-                     {} shaped, {} glyphs rasterized)",
-                    cost.prep,
-                    cost.scene,
-                    cost.paths,
-                    cost.shape,
-                    cost.raster,
-                    cost.prep + cost.scene + cost.paths + cost.shape + cost.raster,
-                    cost.first,
-                    cost.nodes,
-                    cost.labels,
-                    cost.shaped,
-                    cost.rastered,
+                    "{n} notes, {} links, {profile}: settled in {:.1} s",
+                    graph.edges.len(),
+                    started.elapsed().as_secs_f64()
                 );
-            };
-            println!(
-                "{n} notes, {} links: settled in {:.1} s",
-                graph.edges.len(),
-                settle.as_secs_f64()
-            );
-            report(
-                "overview",
-                frame_cost(&mut graph, &notes, &theme, text.as_ref(), false),
-            );
-            zoom_to_labels(&mut graph, &theme);
-            println!("  (zoom {:.2})", graph.camera.zoom);
-            report(
-                "zoomed",
-                frame_cost(&mut graph, &notes, &theme, text.as_ref(), false),
-            );
-            report(
-                "zooming",
-                frame_cost(&mut graph, &notes, &theme, text.as_ref(), true),
-            );
+                let mut report = |what: &str, zoom: f32, cost: FrameCost| {
+                    let work = cost.scene + cost.paths + cost.shape;
+                    rows.push(vec![
+                        n.to_string(),
+                        profile.clone(),
+                        what.to_owned(),
+                        format!("{zoom:.2}"),
+                        format!("{:.2}", cost.prep),
+                        format!("{:.2}", cost.scene),
+                        format!("{:.2}", cost.paths),
+                        format!("{:.2}", cost.shape),
+                        format!("{:.2}", cost.raster),
+                        format!("{:.2}", cost.prep + work + cost.raster),
+                        format!("{:.2}", cost.first),
+                        cost.nodes.to_string(),
+                        cost.labels.to_string(),
+                        cost.shaped.to_string(),
+                        cost.rastered.to_string(),
+                        if work <= 6.0 { "ok" } else { "OVER" }.to_owned(),
+                    ]);
+                };
+                let zoom = graph.camera.zoom;
+                let cost = frame_cost(&mut graph, &notes, &theme, text.as_ref(), &budget, false);
+                report("overview", zoom, cost);
+                zoom_to_labels(&mut graph, &theme, &budget);
+                let zoom = graph.camera.zoom;
+                let cost = frame_cost(&mut graph, &notes, &theme, text.as_ref(), &budget, false);
+                report("zoomed", zoom, cost);
+                let cost = frame_cost(&mut graph, &notes, &theme, text.as_ref(), &budget, true);
+                report("zooming", graph.camera.zoom, cost);
+            }
         }
+        print_table(
+            "graph_frame_cost (ms per frame; total = prep + scene + paths + shape + raster; \
+             first = the warm-up frame; gate: scene + paths + shape <= 6 ms)",
+            3,
+            &[
+                "notes", "profile", "view", "zoom", "prep", "scene", "paths", "shape", "raster",
+                "total", "first", "nodes", "labels", "shaped", "glyphs", "gate",
+            ],
+            &rows,
+        );
     }
 
     #[test]
@@ -2415,122 +2473,236 @@ mod tests {
         )
     }
 
+    /// What the view's `prepare_map_level` costs the UI thread on every apply: `card_notes`
+    /// (mirrored here, as it is private to `memory_graph` and needs a `Snapshot`: a path clone, the
+    /// folder name, the score and the rank per node) and the `MapLevel` built from them. Returns
+    /// the two times in ms and the level.
+    fn apply_ui_cost(graph: &GraphState, notes: &[MemoryNote]) -> (f64, f64, MapLevel) {
+        let started = Instant::now();
+        let info = graph.whole_info();
+        let importance = graph.whole_importance();
+        let cards: Vec<(String, String, f32, u32)> = info
+            .iter()
+            .enumerate()
+            .map(|(index, info)| {
+                (
+                    notes[index].path.clone(),
+                    info.folder.to_string(),
+                    importance.score_of(index),
+                    importance.rank_of(index),
+                )
+            })
+            .collect();
+        let cards_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let started = Instant::now();
+        let map = graph.map().cloned().expect("the graph has a map");
+        let map_notes: Vec<map_level::MapNote> = cards
+            .iter()
+            .enumerate()
+            .map(|(index, (key, folder, score, rank))| map_level::MapNote {
+                folder,
+                // FNV-1a over the key, as `memory_graph::key_hash`.
+                salt: key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                }),
+                rank: *rank,
+                score: *score,
+                faded: info[index].faded,
+            })
+            .collect();
+        let level = MapLevel::build_visible(
+            map,
+            &map_notes,
+            graph.whole_visible_mask(),
+            (graph.build_id(), 0),
+            graph.filter_rev(),
+        );
+        (cards_ms, started.elapsed().as_secs_f64() * 1000.0, level)
+    }
+
     /// T54 scale check on a realistic vault (the folder skew and hub links of
-    /// `memory::tests::realistic_vault`): prepare and apply, the biome map and Map level,
-    /// time to the first Region-level frame, frame cost at the Map and Region levels, and
-    /// one sim step, at 5,000 and 50,000 notes. Run with
-    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml t54_scale_check -- --ignored --nocapture`.
+    /// `memory::tests::realistic_vault`), at 5,000, 25,000 and 50,000 notes under each hardware
+    /// profile (Light, Medium, High, Max; the profile's knobs go on the graph, its
+    /// `Budget::from_knobs` builds the scenes). Per size and profile: prepare and apply, the
+    /// biome map, the per-apply UI cost (`card_notes` + `MapLevel`), `Space::build` +
+    /// `Clusters::build`, time to the first Region-level frame, and scene + paths at the Map and
+    /// Region levels. One table. The plan's CPU gate: a frame (scene + paths) <= 6 ms and the
+    /// per-apply UI cost <= 8 ms at 50k. Run with
+    /// `cargo test --release --manifest-path app/roomia-app/Cargo.toml t54_scale_check_5k_and_50k -- --ignored --nocapture --test-threads=1`.
     #[test]
     #[ignore = "timing; run by hand in release"]
     fn t54_scale_check_5k_and_50k() {
         let theme = crate::theme::Theme::default();
-        let high = budget(Density::High);
-        for n in [5_000usize, 50_000] {
+        let mut rows = Vec::new();
+        let mut sim_line = String::new();
+        for n in [5_000usize, 25_000, 50_000] {
             let notes = realistic_vault(n, 42);
-            let started = Instant::now();
-            let prepared = PreparedGraph::build(&notes, &[], (0..notes.len()).collect(), 0);
-            let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let mut graph = GraphState::default();
-            graph.lens = Lens::OFF;
-            let started = Instant::now();
-            graph.apply(prepared);
-            let apply_ms = started.elapsed().as_secs_f64() * 1000.0;
-
-            // The Map level's inputs and build, as the view's `prepare_map_level` does,
-            // plus the biome map on its own.
-            let map_notes: Vec<map_level::MapNote> = (0..graph.len())
-                .map(|i| map_level::MapNote {
-                    folder: graph.info[i].folder.as_ref(),
-                    salt: i as u64,
-                    rank: graph.importance.rank_of(i),
-                    score: graph.importance.score_of(i),
-                    faded: graph.info[i].faded,
-                })
-                .collect();
-            let started = Instant::now();
-            let input = map_level::map_input(0, &map_notes);
-            let _biome = crate::state::graph_map::build(&input);
-            let biome_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let started = Instant::now();
-            let map = graph.map().cloned().expect("the graph has a map");
-            let level = MapLevel::build(map, &map_notes, (graph.build_id(), 0));
-            let level_ms = started.elapsed().as_secs_f64() * 1000.0;
-            graph.map_level = Some(std::rc::Rc::new(level));
-
-            // Time to the first Region-level frame: physics publishes, the camera fits and
-            // zooms in, one scene builds.
-            graph.viewport.set(Viewport {
-                origin: [0.0, 0.0],
-                size: [1200.0, 800.0],
-            });
-            let started = Instant::now();
-            graph.show();
-            let deadline = started + Duration::from_secs(180);
-            while graph.positions().is_empty() {
-                assert!(Instant::now() < deadline, "{n}: physics never published");
-                graph.advance(Instant::now());
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            graph.hide();
-            graph.poll();
-            graph.camera.fit();
-            settle_camera(&mut graph);
-            graph
-                .camera
-                .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom.max(0.01));
-            settle_camera(&mut graph);
-            assert_eq!(graph.level(), Level::Region);
-            let first = build_scene(&graph, None, &theme, &high);
-            let first_frame_ms = started.elapsed().as_secs_f64() * 1000.0;
-            assert!(!first.nodes.is_empty(), "{n}: empty first frame");
-            if n >= 50_000 {
-                assert!(
-                    first_frame_ms < 1_000.0,
-                    "first Region-level frame {first_frame_ms:.1} ms at {n}"
-                );
-            }
-
-            // Steady-state frames: the whole vault at the Map level, then zoomed in.
-            graph
-                .camera
-                .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
-            settle_camera(&mut graph);
-            assert_eq!(graph.level(), Level::Map);
-            let map_level = graph.map_level.clone().unwrap();
-            let lands = map_level.regions.iter().filter(|r| r.notes > 0).count();
-            let dots: usize = map_level.regions.iter().map(|r| r.dots.len()).sum();
-            let (map_ms, map_scene) = scene_cost(&graph, &theme, &high, 10);
-            let (map_nodes, map_labels, _) = drawn_counts(&map_scene);
-            let region_labels = map_scene.region_labels.len();
-            graph
-                .camera
-                .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom);
-            settle_camera(&mut graph);
-            assert_eq!(graph.level(), Level::Region);
-            let (region_ms, region_scene) = scene_cost(&graph, &theme, &high, 10);
-            let (region_nodes, region_labels_n, region_edges) = drawn_counts(&region_scene);
-
-            println!(
-                "{n} notes, {} links: prepare {prepare_ms:.1} ms, apply {apply_ms:.1} ms, \
-                 biome map {biome_ms:.1} ms, map level {level_ms:.1} ms, first Region frame \
-                 {first_frame_ms:.1} ms; Map frame {map_ms:.2} ms ({lands} lands, {dots} dots, \
-                 {region_labels} names, {map_nodes} nodes, {map_labels} labels), Region frame \
-                 {region_ms:.2} ms ({region_nodes} nodes, {region_labels_n} labels, \
-                 {region_edges} edges)",
-                graph.edges.len(),
-            );
-            if n == 5_000 {
-                let mut sim = GraphSim::new(graph.input(), 1, Params::for_nodes(n));
+            for (profile, knobs, high) in profiles() {
                 let started = Instant::now();
-                for _ in 0..120 {
-                    sim.step();
+                let prepared = PreparedGraph::build(&notes, &[], (0..notes.len()).collect(), 0);
+                let prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let mut graph = GraphState::default();
+                graph.lens = Lens::OFF;
+                graph.set_knobs(knobs);
+                let started = Instant::now();
+                graph.apply(prepared);
+                let apply_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+                // The biome map on its own (the GraphJob builds it, off the UI thread).
+                let map_notes: Vec<map_level::MapNote> = (0..graph.len())
+                    .map(|i| map_level::MapNote {
+                        folder: graph.info[i].folder.as_ref(),
+                        salt: i as u64,
+                        rank: graph.importance.rank_of(i),
+                        score: graph.importance.score_of(i),
+                        faded: graph.info[i].faded,
+                    })
+                    .collect();
+                let started = Instant::now();
+                let input = map_level::map_input(0, &map_notes);
+                let _biome = crate::state::graph_map::build(&input);
+                let biome_ms = started.elapsed().as_secs_f64() * 1000.0;
+                drop(map_notes);
+                // What the UI thread pays per apply: `card_notes` and the Map level.
+                let (cards_ms, level_ms, level) = apply_ui_cost(&graph, &notes);
+                graph.map_level = Some(std::rc::Rc::new(level));
+
+                // Time to the first Region-level frame: physics publishes, the camera fits and
+                // zooms in, one scene builds.
+                graph.viewport.set(Viewport {
+                    origin: [0.0, 0.0],
+                    size: [1200.0, 800.0],
+                });
+                let started = Instant::now();
+                graph.show();
+                let deadline = started + Duration::from_secs(180);
+                while graph.positions().is_empty() {
+                    assert!(Instant::now() < deadline, "{n}: physics never published");
+                    graph.advance(Instant::now());
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                println!(
-                    "  sim_step {:.3} ms/step",
-                    started.elapsed().as_secs_f64() * 1000.0 / 120.0
-                );
+                graph.hide();
+                graph.poll();
+                graph.camera.fit();
+                settle_camera(&mut graph);
+                graph
+                    .camera
+                    .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom.max(0.01));
+                settle_camera(&mut graph);
+                assert_eq!(graph.level(), Level::Region);
+                let first = build_scene(&graph, None, &theme, &high);
+                let first_frame_ms = started.elapsed().as_secs_f64() * 1000.0;
+                assert!(!first.nodes.is_empty(), "{n} {profile}: empty first frame");
+                // A profile whose physics runs at this size (n within `sim_node_cap`) first waits for
+                // the thread to publish, which is no frame cost; the bound is for the skipped ones.
+                if n >= 50_000 && n > high.sim_node_cap {
+                    assert!(
+                        first_frame_ms < 1_000.0,
+                        "first Region-level frame {first_frame_ms:.1} ms at {n} ({profile})"
+                    );
+                }
+
+                // Steady-state frames: the whole vault at the Map level, then zoomed in.
+                graph
+                    .camera
+                    .zoom_at([600.0, 400.0], (MAP_ZOOM * 0.5) / graph.camera.zoom);
+                settle_camera(&mut graph);
+                assert_eq!(graph.level(), Level::Map);
+                let (map_ms, map_scene) = scene_cost(&graph, &theme, &high, 10);
+                let map_paths_ms = paths_cost(&map_scene, 10);
+                graph
+                    .camera
+                    .zoom_at([600.0, 400.0], 1.0 / graph.camera.zoom);
+                settle_camera(&mut graph);
+                assert_eq!(graph.level(), Level::Region);
+                let (region_ms, region_scene) = scene_cost(&graph, &theme, &high, 10);
+                let region_paths_ms = paths_cost(&region_scene, 10);
+                let (region_nodes, _, region_edges) = drawn_counts(&region_scene);
+
+                // What the UI thread pays when the positions change: the position index and the
+                // clusters of the level this view draws (as `scene_cost`'s scene picked it).
+                let cell = (1200.0 * 800.0 / high.point_cells).sqrt().max(3.0);
+                let cluster_level = (cell / graph.camera.zoom).log2().ceil() as i32;
+                let rounds = 5;
+                let started = Instant::now();
+                for _ in 0..rounds {
+                    graph.rebuild_space();
+                    let _ = graph.clusters(cluster_level);
+                }
+                let space_ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(rounds);
+
+                let map_total = map_ms + map_paths_ms;
+                let region_total = region_ms + region_paths_ms;
+                let ui_ms = cards_ms + level_ms;
+                rows.push(vec![
+                    n.to_string(),
+                    profile.clone(),
+                    format!("{prepare_ms:.1}"),
+                    format!("{apply_ms:.1}"),
+                    format!("{biome_ms:.1}"),
+                    format!("{cards_ms:.2}"),
+                    format!("{level_ms:.2}"),
+                    format!("{ui_ms:.2}"),
+                    format!("{space_ms:.2}"),
+                    format!("{first_frame_ms:.1}"),
+                    format!("{map_ms:.2}"),
+                    format!("{map_paths_ms:.2}"),
+                    format!("{map_total:.2}"),
+                    format!("{region_ms:.2}"),
+                    format!("{region_paths_ms:.2}"),
+                    format!("{region_total:.2}"),
+                    region_nodes.to_string(),
+                    region_edges.to_string(),
+                    if map_total.max(region_total) <= 6.0 && ui_ms <= 8.0 {
+                        "ok"
+                    } else {
+                        "OVER"
+                    }
+                    .to_owned(),
+                ]);
+                println!("{n} notes, {} links, {profile}: done", graph.edges.len());
+                if n == 5_000 && profile == "High" {
+                    let mut sim = GraphSim::new(graph.input(), 1, Params::for_nodes(n));
+                    let started = Instant::now();
+                    for _ in 0..120 {
+                        sim.step();
+                    }
+                    sim_line = format!(
+                        "sim_step at {n} notes: {:.3} ms/step (`sim_step_cost` has the other sizes)",
+                        started.elapsed().as_secs_f64() * 1000.0 / 120.0
+                    );
+                }
             }
         }
+        print_table(
+            "t54_scale_check_5k_and_50k (ms; apply UI = card_notes + MapLevel; Space+Clus = \
+             Space::build + Clusters::build; first = wall time to the first Region frame, \
+             including the wait for physics to publish; gate: frame <= 6 and apply UI <= 8)",
+            2,
+            &[
+                "notes",
+                "profile",
+                "prepare",
+                "apply",
+                "biome",
+                "card_notes",
+                "MapLevel",
+                "apply UI",
+                "Space+Clus",
+                "first",
+                "Map scene",
+                "Map paths",
+                "Map total",
+                "Reg scene",
+                "Reg paths",
+                "Reg total",
+                "Reg nodes",
+                "Reg edges",
+                "gate",
+            ],
+            &rows,
+        );
+        println!("{sim_line}");
     }
 
     /// T54 map-level scale check: one million notes as map entries only (folder, salt,
@@ -2577,19 +2749,46 @@ mod tests {
         let level = MapLevel::build(map, &notes, (1, 7));
         let level_ms = started.elapsed().as_secs_f64() * 1000.0;
         let view = map_view(&level, 1.0);
-        let started = Instant::now();
-        let scene = build_map_scene(&level, &view, None, &theme, &budget(Density::High));
-        let scene_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let dots: usize = level.regions.iter().map(|region| region.dots.len()).sum();
+        let kept: usize = level.regions.iter().map(|region| region.dots.len()).sum();
         println!(
-            "1M map entries in {entries_ms:.1} ms: biome map {map_ms:.1} ms, map level \
-             {level_ms:.1} ms, Map scene {scene_ms:.2} ms ({} lands, {dots} dots, {} names)",
-            scene.lands.len(),
-            scene.region_labels.len(),
+            "1M map entries in {entries_ms:.1} ms (UI thread, per apply), biome map {map_ms:.1} ms \
+             (background), MapLevel {level_ms:.1} ms (UI thread, per apply; {kept} dots kept)"
         );
-        assert!(
-            scene_ms < 4.0,
-            "Map-level scene {scene_ms:.2} ms at 1M notes"
+        let mut rows = Vec::new();
+        for (profile, _, budget) in profiles() {
+            let started = Instant::now();
+            let scene = build_map_scene(&level, &view, None, &theme, &budget);
+            let scene_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let paths_ms = paths_cost(&scene, 10);
+            if profile == "High" {
+                assert!(
+                    scene_ms < 4.0,
+                    "Map-level scene {scene_ms:.2} ms at 1M notes"
+                );
+            }
+            rows.push(vec![
+                profile,
+                format!("{scene_ms:.2}"),
+                format!("{paths_ms:.2}"),
+                format!("{:.2}", scene_ms + paths_ms),
+                scene.lands.len().to_string(),
+                scene.nodes.len().to_string(),
+                scene.region_labels.len().to_string(),
+            ]);
+        }
+        print_table(
+            "t54_scale_check_1m_map_level (ms; one Map scene of 1M notes per profile)",
+            1,
+            &[
+                "profile",
+                "scene",
+                "paths",
+                "total",
+                "lands",
+                "dots drawn",
+                "names",
+            ],
+            &rows,
         );
     }
 }
