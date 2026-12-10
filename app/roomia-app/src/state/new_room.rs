@@ -1,0 +1,287 @@
+//! Creates or reuses a room for a folder picked in the app.
+#![allow(dead_code)] // The sidebar will wire up room creation in a later task.
+
+use std::{
+    fmt, fs,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use chrono::Utc;
+use roomia_core::{
+    accounts::account_dir,
+    instances::Instance,
+    leaders::{self, Record},
+    profile::{self, Profile},
+    room::{Room, atomic_write},
+    route::Settings,
+    vault::Vault,
+};
+use serde_json::{Value, json};
+
+#[derive(Debug)]
+pub enum NewRoomError {
+    FolderMissing(PathBuf),
+    NotDirectory(PathBuf),
+    NotWritable(PathBuf, io::Error),
+    Initialization(PathBuf, anyhow::Error),
+    Index(PathBuf, anyhow::Error),
+}
+
+impl fmt::Display for NewRoomError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::FolderMissing(path) => write!(f, "Folder does not exist: {}", path.display()),
+            Self::NotDirectory(path) => write!(f, "Path is not a folder: {}", path.display()),
+            Self::NotWritable(path, error) => {
+                write!(f, "Folder is not writable: {} ({error})", path.display())
+            }
+            Self::Initialization(path, error) => {
+                write!(
+                    f,
+                    "Could not create the room in {}: {error:#}",
+                    path.display()
+                )
+            }
+            Self::Index(path, error) => write!(
+                f,
+                "Could not add {} to the room index: {error:#}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NewRoomError {}
+
+/// Returns the canonical room folder. Retrying also retries registration of an existing room.
+pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
+    let metadata = fs::metadata(folder).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => NewRoomError::FolderMissing(folder.to_owned()),
+        ErrorKind::NotADirectory => NewRoomError::NotDirectory(folder.to_owned()),
+        _ => initialization_error(folder, error.into()),
+    })?;
+    if !metadata.is_dir() {
+        return Err(NewRoomError::NotDirectory(folder.to_owned()));
+    }
+    let folder = folder
+        .canonicalize()
+        .map_err(|error| initialization_error(folder, error.into()))?;
+    let room = prepare_room(&folder).map_err(|error| initialization_error(&folder, error))?;
+    register_room(&room).map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
+    Ok(room.path().to_owned())
+}
+
+fn initialization_error(folder: &Path, error: anyhow::Error) -> NewRoomError {
+    match error.downcast::<io::Error>() {
+        Ok(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::PermissionDenied
+                    | ErrorKind::ReadOnlyFilesystem
+                    | ErrorKind::StorageFull
+            ) =>
+        {
+            NewRoomError::NotWritable(folder.to_owned(), error)
+        }
+        Ok(error) => NewRoomError::Initialization(folder.to_owned(), error.into()),
+        Err(error) => NewRoomError::Initialization(folder.to_owned(), error),
+    }
+}
+
+fn prepare_room(folder: &Path) -> Result<Room> {
+    let path = folder.join(".roomia");
+    for existing in [folder, &folder.join("room"), &path] {
+        if existing.join("sessions.json").is_file() {
+            return Room::open(existing);
+        }
+    }
+
+    let has_room_config = path.join("room.toml").try_exists()?;
+    let room = if has_room_config || path.join("routing.toml").try_exists()? {
+        let workspace = (!has_room_config).then_some(folder);
+        Room::init_with_workspace(&path, workspace)?
+    } else {
+        let name = profile::default_name()?;
+        let profile = Profile::load(&name)?;
+        let rendered = profile.render(&path, account_dir)?;
+        let settings = Settings::parse_at(&rendered.routing, &path)?;
+        for agent in profile.agents.iter().flatten() {
+            let instance = Instance::resolve_at(&path, &settings, agent)?;
+            ensure!(
+                !instance.logged_out(folder),
+                "Agent {agent} in profile {name} is not logged in"
+            );
+            ensure!(
+                instance.installed_in(folder),
+                "Agent {agent} in profile {name} is not installed"
+            );
+        }
+        Room::init_from_profile(&path, Some(folder), &rendered)?
+    };
+
+    // Match `roomia init`: a vault failure still leaves a usable room.
+    if let Err(error) = Vault::init(room.path(), &room.workspace()) {
+        eprintln!("Could not create the room vault: {error:#}");
+    }
+    Ok(room)
+}
+
+fn register_room(room: &Room) -> Result<()> {
+    // Core keeps its registry writer private. Leader filenames use the same canonical room key.
+    let leaders = leaders::directory()?;
+    let dir = leaders.with_file_name("rooms");
+    let record = Record {
+        room: room.path().to_owned(),
+        run: String::new(),
+        account: String::new(),
+        program: String::new(),
+        pid: 0,
+        birth: None,
+        wrapper: 0,
+        session: None,
+        transcript: None,
+        workspace: room.workspace(),
+        started: Utc::now(),
+        resumed: None,
+        fork: false,
+    };
+    let filename = leaders::record_path(&leaders, &record);
+    let key = filename
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix("-.json"))
+        .context("could not determine the room index filename")?;
+    let entry = dir.join(format!("{key}.json"));
+
+    fs::create_dir_all(&dir)?;
+    // Core locks this directory for registry updates, so a concurrent job keeps its entry.
+    let lock = fs::File::open(&dir)?;
+    lock.lock()?;
+    match fs::read(&entry) {
+        Ok(bytes) => {
+            let existing: Value = serde_json::from_slice(&bytes)?;
+            ensure!(
+                existing.get("room") == Some(&serde_json::to_value(room.path())?),
+                "Index entry belongs to another room"
+            );
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let worktrees = dir.with_file_name("worktrees");
+            let worktrees = worktrees.canonicalize().unwrap_or(worktrees);
+            let temporary =
+                room.path().starts_with(worktrees) || room.path().join(".temporary").is_file();
+            let entry_data =
+                json!({"room": serde_json::to_value(room.path())?, "temporary": temporary});
+            atomic_write(&entry, &serde_json::to_vec_pretty(&entry_data)?)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roomia_core::view::RoomsIndex;
+
+    // Isolate the default profile and the registry without changing the test process environment.
+    fn isolated(test: &str) -> bool {
+        const CHILD: &str = "ROOMIA_NEW_ROOM_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let home = tempfile::tempdir_in("/var/tmp").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", home.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
+
+    #[test]
+    fn creates_a_room_and_lists_it_in_the_index() {
+        if isolated("state::new_room::tests::creates_a_room_and_lists_it_in_the_index") {
+            return;
+        }
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let room = create_room(project.path()).unwrap();
+        assert_eq!(room, project.path().canonicalize().unwrap().join(".roomia"));
+        let opened = Room::open(&room).unwrap();
+        assert_eq!(opened.workspace(), project.path().canonicalize().unwrap());
+        assert!(
+            fs::read_to_string(room.join("room.toml"))
+                .unwrap()
+                .contains("name = \"standard\"")
+        );
+        let index = RoomsIndex::read().unwrap();
+        assert_eq!(index.rooms.len(), 1);
+        assert_eq!(index.rooms[0].room, room);
+        assert!(index.rooms[0].exists);
+    }
+
+    #[test]
+    fn reuses_an_existing_room_and_keeps_its_files() {
+        if isolated("state::new_room::tests::reuses_an_existing_room_and_keeps_its_files") {
+            return;
+        }
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let room = Room::init_with_workspace(project.path().join(".roomia"), Some(project.path()))
+            .unwrap();
+        let board = room.path().join("board.md");
+        fs::write(&board, "existing board").unwrap();
+        assert_eq!(create_room(room.path()).unwrap(), room.path());
+        assert_eq!(create_room(project.path()).unwrap(), room.path());
+        assert_eq!(fs::read_to_string(board).unwrap(), "existing board");
+        assert_eq!(RoomsIndex::read().unwrap().rooms.len(), 1);
+    }
+
+    #[test]
+    fn reports_a_missing_folder_and_a_file_path() {
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = project.path().join("picked");
+        let missing = create_room(&path).unwrap_err();
+        assert!(matches!(missing, NewRoomError::FolderMissing(_)));
+        assert_eq!(
+            missing.to_string(),
+            format!("Folder does not exist: {}", path.display())
+        );
+
+        fs::write(&path, "file").unwrap();
+        let file = create_room(&path).unwrap_err();
+        assert!(matches!(file, NewRoomError::NotDirectory(_)));
+        assert_eq!(
+            file.to_string(),
+            format!("Path is not a folder: {}", path.display())
+        );
+    }
+
+    #[test]
+    fn retries_registration_after_an_index_write_error() {
+        if isolated("state::new_room::tests::retries_registration_after_an_index_write_error") {
+            return;
+        }
+        let dir = leaders::directory().unwrap().with_file_name("rooms");
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::write(&dir, "blocks the index directory").unwrap();
+        let project = tempfile::tempdir_in("/var/tmp").unwrap();
+        let error = create_room(project.path()).unwrap_err();
+        assert!(matches!(error, NewRoomError::Index(_, _)));
+        assert!(error.to_string().contains("to the room index"));
+        let room = Room::open(project.path().join(".roomia")).unwrap();
+        fs::remove_file(dir).unwrap();
+        assert_eq!(create_room(project.path()).unwrap(), room.path());
+        assert_eq!(RoomsIndex::read().unwrap().rooms[0].room, room.path());
+    }
+}
