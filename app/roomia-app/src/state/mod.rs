@@ -43,6 +43,7 @@ pub mod note_blocks;
 pub mod note_body;
 pub mod note_tree;
 pub mod open_external;
+pub mod panes;
 pub mod plan_label;
 pub mod project;
 pub mod project_file;
