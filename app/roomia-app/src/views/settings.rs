@@ -8,7 +8,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use gpui::{
@@ -106,6 +106,7 @@ impl RoomiaApp {
             settings_problem: self.settings_problem.clone(),
             hardware: self.hardware.clone(),
             hardware_path: self.hardware_path.clone(),
+            auto_status: self.auto_status.clone(),
             theme_source: ThemeSource::new(self.theme_path.clone()),
             settings_source: SettingsSource::new(self.settings_path.clone()),
         };
@@ -149,6 +150,8 @@ pub struct SettingsWindowStart {
     /// The hardware file the Performance page reads, watches and saves (`--hardware` or the
     /// config folder's).
     pub hardware_path: Option<PathBuf>,
+    /// The main window's Auto controller status line, for the Performance page's live text.
+    pub auto_status: Arc<Mutex<String>>,
     pub theme_source: ThemeSource,
     pub settings_source: SettingsSource,
 }
@@ -175,6 +178,8 @@ pub struct SettingsWindow {
     hardware_path: Option<PathBuf>,
     /// The hardware file as text, for the Performance page's saves; `None` when it is not TOML.
     hardware_file: Option<TomlFile>,
+    /// The main window's Auto controller status line, read when the Performance page renders.
+    auto_status: Arc<Mutex<String>>,
     /// The room selected in the main window when the gear was last clicked (its project folder
     /// or room folder, as the sidebar has it).
     room: Option<PathBuf>,
@@ -230,6 +235,7 @@ impl SettingsWindow {
             theme_path,
             hardware: start.hardware,
             hardware_path,
+            auto_status: start.auto_status,
             hardware_file,
             room: start.room,
             room_page: None,
@@ -1136,6 +1142,20 @@ impl SettingsWindow {
                 list = list.child(self.settings_section_header("Advanced"));
             }
             list = list.child(self.setting_row(Page::Performance, index, *row, cx));
+        }
+        // The Auto mode's status line, under the setting rows: live, read at render.
+        let status = self
+            .auto_status
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        if !status.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(c.muted))
+                    .child(status),
+            );
         }
         div()
             .flex_1()

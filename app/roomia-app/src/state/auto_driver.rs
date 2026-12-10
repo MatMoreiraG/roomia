@@ -73,6 +73,11 @@ impl AutoDriver {
         &self.active
     }
 
+    /// The Auto controller's status line, for the Settings Performance page.
+    pub fn status_line(&self) -> String {
+        self.controller.status_line()
+    }
+
     #[cfg(test)]
     pub fn controller(&self) -> &AutoController {
         &self.controller

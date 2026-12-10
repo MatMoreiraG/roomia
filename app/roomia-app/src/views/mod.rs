@@ -21,7 +21,7 @@ mod widgets;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -187,6 +187,8 @@ pub struct RoomiaApp {
     /// Auto mode: the controller, the knobs in effect (they follow `hardware` unless the level is
     /// Auto) and the ones waiting for a gesture to end. Read the knobs from here, not `hardware`.
     auto: AutoDriver,
+    /// The Auto controller's status line, shared with the Settings window's Performance page.
+    auto_status: Arc<Mutex<String>>,
     /// Whether the window was active at the last render; unfocused polls slow down.
     window_active: bool,
     /// The graph camera at the last render or poll, to tell a pan or zoom still moving.
@@ -337,6 +339,15 @@ impl RoomiaApp {
             (None, Some(path)) => ThemeNote::File(path),
             (None, None) => ThemeNote::Default,
         };
+        // The Auto driver, and its status line in a shared cell the Settings window reads.
+        let auto = AutoDriver::new(
+            &options.hardware,
+            (options.hardware.level == crate::state::hardware::HardwareLevel::Auto)
+                .then(sysload::first_start_probe)
+                .as_ref(),
+            std::env::var_os("ROOMIA_FRAME_STATS").is_some(),
+        );
+        let auto_status = Arc::new(Mutex::new(auto.status_line()));
         Self {
             theme: Arc::new(theme),
             theme_note,
@@ -350,13 +361,8 @@ impl RoomiaApp {
             settings_window: None,
             theme_path,
             window_active: true,
-            auto: AutoDriver::new(
-                &options.hardware,
-                (options.hardware.level == crate::state::hardware::HardwareLevel::Auto)
-                    .then(sysload::first_start_probe)
-                    .as_ref(),
-                std::env::var_os("ROOMIA_FRAME_STATS").is_some(),
-            ),
+            auto,
+            auto_status,
             gesture_camera: None,
             hardware: options.hardware,
             hardware_path,
@@ -968,6 +974,7 @@ impl RoomiaApp {
             if self.auto.reload(&self.hardware).is_some() {
                 self.push_knobs(cx);
             }
+            self.publish_auto_status();
         }
     }
 
@@ -1024,6 +1031,16 @@ impl RoomiaApp {
         moved || !matches!(graph.drag, crate::state::memory::Drag::None)
     }
 
+    /// Stores the Auto controller's status line in the shared cell the Settings window reads.
+    fn publish_auto_status(&self) {
+        let line = self.auto.status_line();
+        let mut status = self
+            .auto_status
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *status = line;
+    }
+
     /// The periodic poll: feeds the system sample to Auto and applies knobs that were waiting.
     fn auto_tick(&mut self, sample: sysload::SysSample, cx: &mut Context<Self>) {
         let now = self.auto_now();
@@ -1035,6 +1052,7 @@ impl RoomiaApp {
             self.push_knobs(cx);
             cx.notify();
         }
+        self.publish_auto_status();
     }
 
     /// New effective knobs: the graph reads them at its next render, open terminals now.
@@ -1050,6 +1068,7 @@ impl RoomiaApp {
         if let Some(line) = self.auto.finish_render(ms, now, &self.hardware) {
             eprintln!("{line}");
         }
+        self.publish_auto_status();
     }
 
     fn apply_theme(&mut self, loaded: Loaded, path: Option<PathBuf>, cx: &mut Context<Self>) {
