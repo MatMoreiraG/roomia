@@ -97,7 +97,7 @@ impl Center {
         }
         self.details
             .retain(|room, _| layout.panes.iter().any(|pane| &pane.room == room));
-        if layout.panes.len() < 2 {
+        if layout.panes.is_empty() {
             self.busy_elsewhere.clear();
         }
         self.save_layout(&layout, cx);
@@ -339,10 +339,10 @@ impl RoomiaApp {
         self.select_room(room, tab, cx);
     }
 
-    fn pane_details(&self, room: &Path, split: bool) -> Option<&Details> {
+    fn pane_details(&self, room: &Path) -> Option<&Details> {
         if self.shell.selected() == Some(room) {
             let details = self.shell.details();
-            if split && details == Some(&Details::Loading) {
+            if details == Some(&Details::Loading) {
                 self.center.details.get(room).or(details)
             } else {
                 details
@@ -355,7 +355,7 @@ impl RoomiaApp {
     pub(super) async fn read_other_panes(this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
         let Ok(Some((panes, busy_rooms))) = this.read_with(cx, |app, _| {
             let layout = app.center.layout.as_ref()?;
-            if app.shown_tab() != Tab::Leader || layout.panes.len() < 2 {
+            if app.shown_tab() != Tab::Leader {
                 return None;
             }
             let panes = layout
@@ -401,13 +401,7 @@ impl RoomiaApp {
             })
             .await;
         let _ = this.update(cx, |app, cx| {
-            if app
-                .center
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.panes.len() > 1)
-                && app.center.busy_elsewhere != busy
-            {
+            if app.center.layout.is_some() && app.center.busy_elsewhere != busy {
                 app.center.busy_elsewhere = busy;
                 cx.notify();
             }
@@ -527,11 +521,9 @@ impl RoomiaApp {
                 .children(cards.into_iter().map(|card| self.top_card(card, cx)))
         });
         let layout = self.center.layout.as_ref();
-        let split = layout.is_some_and(|layout| layout.panes.len() > 1);
-        let single_room = layout
-            .filter(|_| !split)
-            .map(|layout| layout.panes[0].room.as_path());
-        let bottom = (!split).then(|| self.chairs_strip(single_room, false, cx));
+        let focused_room = layout
+            .and_then(|layout| layout.panes.get(layout.focused))
+            .map(|pane| pane.room.as_path());
 
         div()
             .flex_1()
@@ -561,7 +553,7 @@ impl RoomiaApp {
                     .bg(hsla(theme.colors.region))
                     .child(self.pane_grid(layout, cx)),
             )
-            .children(bottom)
+            .child(self.chairs_strip(focused_room, cx))
     }
 
     fn pane_grid(&self, layout: Option<&Layout>, cx: &mut Context<Self>) -> Div {
@@ -630,17 +622,16 @@ impl RoomiaApp {
                             .flex()
                             .flex_col()
                             .child(self.pane(Some(&room), true, cx))
-                            .child(self.chairs_strip(Some(&room), true, cx))
                             .capture_any_mouse_down(cx.listener(
                                 move |this, event: &gpui::MouseDownEvent, window, cx| {
                                     if !matches!(
                                         event.button,
                                         MouseButton::Left | MouseButton::Middle
-                                    ) || this.shell.selected() == Some(room.as_path())
-                                    {
+                                    ) {
                                         return;
                                     }
                                     if let Some(mut layout) = this.center.layout.clone()
+                                        && layout.panes[layout.focused].room != room
                                         && layout.focus_room(&room)
                                     {
                                         this.apply_pane_layout(layout, cx);
@@ -1184,7 +1175,7 @@ impl RoomiaApp {
                 .into_any_element();
         };
         let focused = self.shell.selected() == room;
-        let details = self.pane_details(selected, split);
+        let details = self.pane_details(selected);
         let tint = self.pane_tint(room, details);
         let lead = self.leader_state(selected);
         let row = self
@@ -1196,6 +1187,10 @@ impl RoomiaApp {
             Some(Details::Ready(details)) => Some(&**details),
             _ => None,
         };
+        let busy = ready.map_or_else(
+            || row.map_or(0, |row| row.working),
+            |details| details.chairs_busy,
+        );
         let name = ready
             .map(|details| details.name.clone())
             .or_else(|| row.map(|row| row.name.clone()))
@@ -1272,6 +1267,14 @@ impl RoomiaApp {
                     .text_size(px(s.text_label))
                     .child(name),
             )
+            .when(split && busy > 0, |el| {
+                el.child(pill(
+                    &theme,
+                    format!("{busy} busy"),
+                    c.warn,
+                    c.warn.alpha(theme.opacity.pill_soft),
+                ))
+            })
             .child(leader_control)
             .map(|el| {
                 if let Some(pane) = terminal.filter(|pane| pane.live()) {
@@ -1824,10 +1827,10 @@ impl RoomiaApp {
             )
     }
 
-    fn chairs_strip(&self, room: Option<&Path>, split: bool, cx: &mut Context<Self>) -> Div {
+    fn chairs_strip(&self, room: Option<&Path>, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
-        let details = room.and_then(|room| self.pane_details(room, split));
+        let details = room.and_then(|room| self.pane_details(room));
         let (meta, body, row_height) = match details {
             Some(Details::Ready(details)) => {
                 let mut meta = format!(
@@ -1846,7 +1849,7 @@ impl RoomiaApp {
                     .center
                     .busy_elsewhere
                     .iter()
-                    .filter(|chair| split && chair.room != details.room);
+                    .filter(|chair| chair.room != details.room);
                 let body = if details.chairs.is_empty() && foreign.clone().next().is_none() {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
@@ -1857,11 +1860,13 @@ impl RoomiaApp {
                             .flex()
                             .flex_col()
                             .h(px(row_height))
-                            .when(split, |el| el.flex_basis(px(s.chair_min_width)).min_w_0())
-                            .when(!split, |el| el.min_w(px(s.chair_min_width)))
+                            .min_w(px(s.chair_min_width))
                     };
                     div()
-                        .id("chairs")
+                        .id(SharedString::from(format!(
+                            "chairs-{}",
+                            details.room.display()
+                        )))
                         .size_full()
                         .overflow_y_scroll()
                         .child(
@@ -1902,7 +1907,6 @@ impl RoomiaApp {
         )
         .flex_none()
         .h(px(s.card_height_with_body(row_height)))
-        .when(split, |el| el.max_h(gpui::relative(0.5)))
     }
 
     fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
