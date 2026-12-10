@@ -295,14 +295,28 @@ impl ProjectTab {
 
     /// The index changed (a commit, a new file): list the same folder again. A folder that no
     /// longer exists moves up to the nearest one that does.
-    pub fn refresh(&mut self, index: &PathIndex) {
-        while !self.dir.is_empty() && index.children(&self.dir).is_empty() {
-            self.dir = parent(&self.dir).to_owned();
+    /// Returns whether the folder changed.
+    pub fn refresh(&mut self, index: &PathIndex) -> bool {
+        let mut dir = self.dir.as_str();
+        while !index.contains_dir(dir) {
+            dir = parent(dir);
         }
-        self.load_rows(index);
-        let last = self.rows.len().saturating_sub(1);
-        self.selected = self.selected.min(last);
-        self.scroll = self.scroll.min(last);
+        let rows = index.children(dir);
+        let moved = dir != self.dir;
+        if moved {
+            self.dir = dir.to_owned();
+            self.selected = 0;
+            self.scroll = 0;
+        } else {
+            let last = rows.len().saturating_sub(1);
+            self.selected = self
+                .selected_child()
+                .and_then(|child| rows.iter().position(|row| row.path == child.path))
+                .unwrap_or(self.selected.min(last));
+            self.scroll = self.scroll.min(last);
+        }
+        self.rows = rows;
+        moved
     }
 
     /// Back: from a file to the folder, else one step back in history.
@@ -659,6 +673,54 @@ mod tests {
         // Forward returns to src with its own selection.
         tab.forward(&idx);
         assert_eq!((tab.dir(), tab.selected()), ("src", 1));
+    }
+
+    #[test]
+    fn refresh_keeps_an_indexed_folder_with_no_children() {
+        let idx = PathIndex::from_ls_files(b"src/nested/\0src/nested-other/file\0", 100);
+        let mut tab = ProjectTab::new(true);
+        tab.open_dir("src/nested", &idx);
+        assert!(!tab.refresh(&idx));
+        assert_eq!(tab.dir(), "src/nested");
+        assert!(tab.rows().is_empty());
+
+        let idx = PathIndex::from_ls_files(b"src/nested-other/file\0", 100);
+        assert!(tab.refresh(&idx));
+        assert_eq!(tab.dir(), "src");
+    }
+
+    #[test]
+    fn refresh_resets_selection_and_scroll_when_the_folder_disappears() {
+        let idx = PathIndex::from_ls_files(b"src/deep/sub/a\0src/deep/sub/b\0src/a\0src/b\0", 100);
+        let mut tab = ProjectTab::new(true);
+        tab.open_dir("src/deep/sub", &idx);
+        tab.set_page(1);
+        tab.key(Key::End, &idx);
+        assert_eq!((tab.selected(), tab.scroll()), (1, 1));
+
+        let idx = PathIndex::from_ls_files(b"src/a\0src/b\0", 100);
+        assert!(tab.refresh(&idx));
+        assert_eq!(tab.dir(), "src");
+        assert_eq!((tab.selected(), tab.scroll()), (0, 0));
+    }
+
+    #[test]
+    fn refresh_keeps_the_selected_path_when_rows_move() {
+        let idx = PathIndex::from_ls_files(b"src/b\0src/d\0", 100);
+        let mut tab = ProjectTab::new(true);
+        tab.open_dir("src", &idx);
+        tab.set_page(1);
+        tab.key(Key::End, &idx);
+
+        let idx = PathIndex::from_ls_files(b"src/a\0src/b\0src/d\0", 100);
+        assert!(!tab.refresh(&idx));
+        assert_eq!((tab.selected(), tab.scroll()), (2, 1));
+        assert_eq!(tab.selected_child().unwrap().path, "src/d");
+
+        let idx = PathIndex::from_ls_files(b"src/d\0", 100);
+        assert!(!tab.refresh(&idx));
+        assert_eq!((tab.selected(), tab.scroll()), (0, 0));
+        assert_eq!(tab.selected_child().unwrap().path, "src/d");
     }
 
     #[test]

@@ -126,10 +126,13 @@ impl ProjectView {
                         let root = root.clone();
                         let git = git.clone();
                         async move {
-                            let stamp = FolderStamp::read(&root, dir, git.as_deref());
-                            let read = (previous.as_ref() != Some(&stamp))
-                                .then(|| ProjectRead::load(&root, git.as_deref(), file_cap));
-                            (stamp, read)
+                            let stamp = FolderStamp::read(&root, &dir, git.as_deref());
+                            let changed = previous.as_ref().is_none_or(|(old_dir, old_stamp)| {
+                                stamp.changed_since(old_stamp, old_dir == &dir)
+                            });
+                            let read =
+                                changed.then(|| ProjectRead::load(&root, git.as_deref(), file_cap));
+                            ((dir, stamp), read)
                         }
                     })
                     .await;
@@ -140,7 +143,14 @@ impl ProjectView {
                     {
                         if let Ok(read) = &read {
                             view.remember_scroll();
-                            view.listing.refresh(&read.index);
+                            let scroll = view.listing.scroll();
+                            let moved = view.listing.refresh(&read.index);
+                            if moved || scroll != view.listing.scroll() {
+                                view.scroll.scroll_to_item_strict(
+                                    view.listing.scroll(),
+                                    ScrollStrategy::Top,
+                                );
+                            }
                         }
                         view.read = Some(read);
                         cx.notify();
@@ -403,30 +413,48 @@ impl Render for ProjectView {
 
 // Cheap signals for the listing. Watching individual file contents and refreshing an open file
 // will use the same active tab lifecycle.
-#[derive(PartialEq, Eq)]
 struct FolderStamp {
-    dir: String,
-    times: [Option<SystemTime>; 7],
+    workspace: [Option<SystemTime>; 2],
+    folder: [Option<SystemTime>; 2],
+    git: [Option<SystemTime>; 4],
 }
 
 impl FolderStamp {
-    fn read(root: &Path, dir: String, git: Option<&GitFolder>) -> Self {
+    fn read(root: &Path, dir: &str, git: Option<&GitFolder>) -> Self {
         let mtime = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
-        let mut times = [None; 7];
-        times[0] = mtime(root);
-        times[1] = mtime(&root.join(&dir));
-        times[2] = mtime(&root.join(&dir).join(".gitignore"));
-        if let Some(git) = git {
+        let folder_times = |path: &Path| [mtime(path), mtime(&path.join(".gitignore"))];
+        let workspace = folder_times(root);
+        let folder = if dir.is_empty() {
+            workspace
+        } else {
+            folder_times(&root.join(dir))
+        };
+        let git = git.map_or([None; 4], |git| {
             let head = git.dir.join("HEAD");
-            times[3] = mtime(&head);
-            times[4] = mtime(&git.dir.join("index"));
-            times[5] = mtime(&git.common.join("packed-refs"));
-            times[6] = fs::read_to_string(head).ok().and_then(|head| {
+            let head_time = mtime(&head);
+            let ref_time = fs::read_to_string(head).ok().and_then(|head| {
                 let reference = head.trim_end().strip_prefix("ref: refs/")?;
                 mtime(&git.common.join("refs").join(reference))
             });
+            [
+                head_time,
+                mtime(&git.dir.join("index")),
+                mtime(&git.common.join("packed-refs")),
+                ref_time,
+            ]
+        });
+        Self {
+            workspace,
+            folder,
+            git,
         }
-        Self { dir, times }
+    }
+
+    fn changed_since(&self, previous: &Self, same_folder: bool) -> bool {
+        // Navigation starts a new baseline for the shown folder's timestamps.
+        self.workspace != previous.workspace
+            || self.git != previous.git
+            || (same_folder && self.folder != previous.folder)
     }
 }
 
@@ -581,6 +609,27 @@ fn git_label(status: &[u8], changes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listing_stamp_uses_folder_times_only_for_the_same_folder() {
+        let mut previous = FolderStamp {
+            workspace: [None; 2],
+            folder: [None; 2],
+            git: [None; 4],
+        };
+        let stamp = FolderStamp {
+            folder: [Some(SystemTime::UNIX_EPOCH), None],
+            ..previous
+        };
+        assert!(!stamp.changed_since(&previous, false));
+        assert!(stamp.changed_since(&previous, true));
+
+        previous.workspace[1] = Some(SystemTime::UNIX_EPOCH);
+        assert!(stamp.changed_since(&previous, false));
+        previous.workspace = stamp.workspace;
+        previous.git[0] = Some(SystemTime::UNIX_EPOCH);
+        assert!(stamp.changed_since(&previous, false));
+    }
 
     #[test]
     fn listing_uses_the_working_directory_and_workspace_relative_status() {

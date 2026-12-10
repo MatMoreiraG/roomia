@@ -221,6 +221,19 @@ impl PathIndex {
             .is_ok()
     }
 
+    /// A directory is indexed by its own slash-terminated entry or by any descendant.
+    pub fn contains_dir(&self, dir: &str) -> bool {
+        let dir = dir.trim_matches('/');
+        if dir.is_empty() {
+            return true;
+        }
+        let prefix = format!("{dir}/");
+        let start = self.paths.partition_point(|path| path < &prefix);
+        self.paths
+            .get(start)
+            .is_some_and(|path| path.starts_with(&prefix))
+    }
+
     /// The mark of a file path; a file inside an untracked folder is untracked.
     pub fn change(&self, path: &str) -> Option<Change> {
         self.changes
