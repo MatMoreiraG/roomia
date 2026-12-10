@@ -1,0 +1,781 @@
+//! The file the Project tab has open: reading and classifying it (text, binary, image, too large),
+//! its lines, their highlight, and the pure helpers the file view draws with.
+//!
+//! - [`load`] runs off the UI thread. It never reads more than the limits allow: a file above
+//!   `max_file_mb` gives only its first [`TOO_LARGE_LINES`] lines, and a binary or an image is
+//!   never read past its first [`BINARY_PROBE`] bytes here (an image is read by the renderer).
+//! - [`FileData`] keeps one `String` and the start of every line. A row borrows its slice, so the
+//!   cost of showing the file is O(visible lines), never O(file).
+//! - [`row_spans`] turns one line and its lexer tokens into the text a row shows (tabs expanded,
+//!   a very long line cut) and contiguous classed spans over that text. The view maps the classes
+//!   to colours; this module knows no colour.
+//! - [`GoTo`] is the small line-number input behind the `l` key.
+
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+use super::{
+    highlight::{Checkpoints, HandLexer, Highlighter, LangId, LexState, Token, TokenClass},
+    open_external,
+    project::OpenFile,
+};
+
+/// A line longer than this is cut when drawn, so a minified file stays cheap to shape. The full
+/// line is still there for copy and for the external editor.
+pub const MAX_LINE_CHARS: usize = 2000;
+/// Tab stops of the file view.
+pub const TAB_COLS: usize = 4;
+/// The bytes looked at for a NUL, as git does.
+pub const BINARY_PROBE: usize = 8 * 1024;
+/// Lines shown of a file above `max_file_mb`.
+pub const TOO_LARGE_LINES: usize = 10_000;
+/// What a cut line ends with.
+pub const ELLIPSIS: char = '…';
+
+/// Extensions drawn as images.
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
+
+/// The knobs of the hardware level that bound a file read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub max_bytes: u64,
+    /// Above this many lines the file is shown plain.
+    pub highlight_max_lines: usize,
+}
+
+impl Limits {
+    pub fn from_knobs(max_file_mb: usize, highlight_max_lines: usize) -> Self {
+        Self {
+            max_bytes: (max_file_mb as u64).saturating_mul(1024 * 1024),
+            highlight_max_lines,
+        }
+    }
+}
+
+/// What [`load`] found.
+#[derive(Debug)]
+pub struct Loaded {
+    pub open: OpenFile,
+    /// Lines, for text and the shown part of a huge file.
+    pub data: Option<FileData>,
+    /// The real path of an image, for the renderer.
+    pub image: Option<PathBuf>,
+    /// Width and height in pixels, when the header says (PNG).
+    pub image_size: Option<(u32, u32)>,
+}
+
+/// The pixel size in a PNG's header (`IHDR` comes first), `None` for any other bytes.
+pub fn png_size(header: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    if header.len() < 24 || header[..8] != SIGNATURE || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let word = |at: usize| {
+        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    Some((word(16), word(20)))
+}
+
+/// The lines of an open text file.
+#[derive(Debug)]
+pub struct FileData {
+    text: String,
+    /// Byte offset where each line starts.
+    starts: Vec<u32>,
+    pub lang: Option<LangId>,
+    checkpoints: Option<Checkpoints<LexState>>,
+    /// Why the file is plain although its language is known.
+    pub plain_reason: Option<&'static str>,
+    /// The file had bytes that are not UTF-8.
+    pub lossy: bool,
+    /// Columns of the widest line (tabs expanded, cut at [`MAX_LINE_CHARS`] plus the ellipsis).
+    pub max_cols: usize,
+    pub bytes: u64,
+}
+
+impl FileData {
+    /// Builds the line table and the highlight checkpoints of `text`.
+    pub fn new(
+        path: &str,
+        text: String,
+        bytes: u64,
+        lossy: bool,
+        highlight_max_lines: usize,
+    ) -> Self {
+        let mut starts = Vec::new();
+        if !text.is_empty() {
+            starts.push(0);
+            for (at, byte) in text.bytes().enumerate() {
+                if byte == b'\n' && at + 1 < text.len() {
+                    starts.push((at + 1) as u32);
+                }
+            }
+        }
+        let mut data = Self {
+            text,
+            starts,
+            lang: None,
+            checkpoints: None,
+            plain_reason: None,
+            lossy,
+            max_cols: 0,
+            bytes,
+        };
+        data.max_cols = (0..data.lines())
+            .filter_map(|n| data.line(n))
+            .map(display_cols)
+            .max()
+            .unwrap_or(0);
+        data.lang = HandLexer.language(path, data.line(0).unwrap_or(""));
+        if let Some(lang) = data.lang {
+            if data.lines() > highlight_max_lines {
+                data.plain_reason = Some("too many lines to highlight");
+            } else {
+                let lines = (0..data.lines()).filter_map(|n| data.line(n));
+                data.checkpoints = Some(Checkpoints::build(&HandLexer, lang, lines));
+            }
+        }
+        data
+    }
+
+    pub fn lines(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Line `n` (from 0) without its line ending.
+    pub fn line(&self, n: usize) -> Option<&str> {
+        let start = *self.starts.get(n)? as usize;
+        let end = self
+            .starts
+            .get(n + 1)
+            .map_or(self.text.len(), |next| *next as usize);
+        let line = &self.text[start..end];
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        Some(line.strip_suffix('\r').unwrap_or(line))
+    }
+
+    /// The tokens of lines `first..first + count`, from the nearest checkpoint. Lines are cut
+    /// before they are lexed, so a minified line costs no more than [`MAX_LINE_CHARS`] characters
+    /// per visit.
+    pub fn tokens(&self, first: usize, count: usize) -> Vec<Vec<Token>> {
+        let Some((checkpoints, lang)) = self.checkpoints.as_ref().zip(self.lang) else {
+            return Vec::new();
+        };
+        checkpoints.range(
+            &HandLexer,
+            lang,
+            |n| self.line(n).map(cut_line),
+            first,
+            count,
+        )
+    }
+
+    /// The language's name for the file header.
+    pub fn language_name(&self) -> &'static str {
+        self.lang.map_or("Plain text", lang_name)
+    }
+}
+
+fn lang_name(lang: LangId) -> &'static str {
+    match lang {
+        LangId::Rust => "Rust",
+        LangId::Toml => "TOML",
+        LangId::Markdown => "Markdown",
+        LangId::Shell => "Shell",
+        LangId::Python => "Python",
+        LangId::Json => "JSON",
+        LangId::Script => "TypeScript/JavaScript",
+        LangId::Yaml => "YAML",
+    }
+}
+
+/// The first [`MAX_LINE_CHARS`] characters of `line` (all of it when it is shorter).
+pub fn cut_line(line: &str) -> &str {
+    if line.len() <= MAX_LINE_CHARS {
+        return line;
+    }
+    match line.char_indices().nth(MAX_LINE_CHARS) {
+        Some((end, _)) => &line[..end],
+        None => line,
+    }
+}
+
+/// Columns `line` takes when drawn: tabs expanded, cut at [`MAX_LINE_CHARS`] (plus the ellipsis).
+fn display_cols(line: &str) -> usize {
+    if line.is_ascii() && !line.contains('\t') {
+        return line.len().min(MAX_LINE_CHARS + 1);
+    }
+    let mut cols = 0;
+    for (shown, ch) in line.chars().enumerate() {
+        if shown == MAX_LINE_CHARS {
+            return cols + 1;
+        }
+        cols += if ch == '\t' {
+            TAB_COLS - cols % TAB_COLS
+        } else {
+            1
+        };
+    }
+    cols
+}
+
+/// A run of one class inside a row's text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub range: Range<usize>,
+    pub class: TokenClass,
+}
+
+/// What a row shows: the text, and spans that cover it with no gap and no overlap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub text: String,
+    pub spans: Vec<Span>,
+}
+
+/// The text and classed spans of one line.
+///
+/// - `tokens` are the lexer's byte ranges into `line`, in order and not overlapping; text no token
+///   covers is [`TokenClass::Plain`]. A range outside the line or inside a character is clamped.
+/// - A tab becomes spaces up to the next multiple of [`TAB_COLS`]; they take the class of the tab.
+/// - A control character shows as `·`, so it cannot disturb the layout.
+/// - A line longer than [`MAX_LINE_CHARS`] characters is cut and ends with [`ELLIPSIS`], as a
+///   comment.
+/// - Neighbouring runs of one class are one span.
+pub fn row_spans(line: &str, tokens: &[Token]) -> Row {
+    let mut text = String::with_capacity(line.len().min(MAX_LINE_CHARS + 8));
+    let mut spans: Vec<Span> = Vec::new();
+    let mut push = |text: &mut String, piece: &str, class: TokenClass| {
+        let start = text.len();
+        text.push_str(piece);
+        match spans.last_mut() {
+            Some(last) if last.class == class => last.range.end = text.len(),
+            _ => spans.push(Span {
+                range: start..text.len(),
+                class,
+            }),
+        }
+    };
+    let mut next = 0;
+    let mut cols = 0;
+    for (shown, (at, ch)) in line.char_indices().enumerate() {
+        if shown == MAX_LINE_CHARS {
+            push(&mut text, &ELLIPSIS.to_string(), TokenClass::Comment);
+            return Row { text, spans };
+        }
+        while tokens.get(next).is_some_and(|token| token.range.end <= at) {
+            next += 1;
+        }
+        let class = tokens
+            .get(next)
+            .filter(|token| token.range.start <= at)
+            .map_or(TokenClass::Plain, |token| token.class);
+        match ch {
+            '\t' => {
+                let width = TAB_COLS - cols % TAB_COLS;
+                push(&mut text, &" ".repeat(width), class);
+                cols += width;
+            }
+            ch if ch.is_control() => {
+                push(&mut text, "·", class);
+                cols += 1;
+            }
+            ch => {
+                let mut buffer = [0; 4];
+                push(&mut text, ch.encode_utf8(&mut buffer), class);
+                cols += 1;
+            }
+        }
+    }
+    Row { text, spans }
+}
+
+/// Reads and classifies `relative` under `root`. `Err` is a sentence for the UI.
+pub fn load(root: &Path, relative: &str, limits: Limits) -> Result<Loaded, String> {
+    let real = open_external::resolve_in(root, relative)?;
+    let path = relative.to_owned();
+    let bytes = std::fs::metadata(&real)
+        .map_err(|error| format!("Could not read {relative}: {error}"))?
+        .len();
+    let extension = real
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        let mut header = [0; 24];
+        let image_size = (extension == "png")
+            .then(|| File::open(&real).and_then(|mut file| file.read_exact(&mut header)))
+            .and_then(Result::ok)
+            .and_then(|()| png_size(&header));
+        return Ok(Loaded {
+            open: OpenFile::Image { path, bytes },
+            data: None,
+            image: Some(real),
+            image_size,
+        });
+    }
+    let read_error = |error: std::io::Error| format!("Could not read {relative}: {error}");
+    let mut file = File::open(&real).map_err(read_error)?;
+    let mut probe = vec![0; BINARY_PROBE.min(bytes as usize)];
+    file.read_exact(&mut probe).map_err(read_error)?;
+    if probe.contains(&0) {
+        return Ok(Loaded {
+            open: OpenFile::Binary { path, bytes },
+            data: None,
+            image: None,
+            image_size: None,
+        });
+    }
+    let too_large = bytes > limits.max_bytes;
+    let raw = if too_large {
+        // A bounded read: at most the first lines, never more bytes than a whole file may have.
+        let mut reader = BufReader::new(probe.as_slice().chain(file)).take(limits.max_bytes);
+        let mut raw = Vec::new();
+        let mut lines = 0;
+        while lines < TOO_LARGE_LINES {
+            if reader.read_until(b'\n', &mut raw).map_err(read_error)? == 0 {
+                break;
+            }
+            lines += 1;
+        }
+        raw
+    } else {
+        let mut raw = probe;
+        file.read_to_end(&mut raw).map_err(read_error)?;
+        raw
+    };
+    let lossy = std::str::from_utf8(&raw).is_err();
+    let text = match String::from_utf8(raw) {
+        Ok(text) => text,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    let data = FileData::new(&path, text, bytes, lossy, limits.highlight_max_lines);
+    let lines = data.lines() as u32;
+    let open = if too_large {
+        OpenFile::TooLarge {
+            path,
+            bytes,
+            shown_lines: lines,
+        }
+    } else {
+        OpenFile::Text { path, lines }
+    };
+    Ok(Loaded {
+        open,
+        data: Some(data),
+        image: None,
+        image_size: None,
+    })
+}
+
+/// `34 KB`, `1.5 MB`: sizes as the file header shows them.
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 || value >= 10.0 {
+        format!("{value:.0} {}", UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// `1,234`: a count with thousands separators.
+pub fn grouped(count: usize) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The `l` key's input: digits typed, Enter to go, Esc to cancel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GoTo {
+    digits: String,
+}
+
+/// What a key did to [`GoTo`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoToKey {
+    Typing,
+    /// Enter with a number: go to this line (1-based, not yet clamped to the file).
+    Go(u32),
+    Cancel,
+    /// A key the input ignores.
+    Ignored,
+}
+
+/// Longest number typed: more digits than any file has lines.
+const GOTO_DIGITS: usize = 9;
+
+impl GoTo {
+    pub fn text(&self) -> &str {
+        &self.digits
+    }
+
+    /// `key` is the key name (`enter`, `escape`, `backspace`), `typed` the character it typed.
+    pub fn key(&mut self, key: &str, typed: Option<&str>) -> GoToKey {
+        match key {
+            "escape" => GoToKey::Cancel,
+            "enter" => match self.digits.parse::<u32>() {
+                Ok(line) => GoToKey::Go(line),
+                Err(_) => GoToKey::Cancel,
+            },
+            "backspace" => {
+                self.digits.pop();
+                GoToKey::Typing
+            }
+            _ => {
+                match typed.filter(|text| text.len() == 1 && text.as_bytes()[0].is_ascii_digit()) {
+                    Some(digit) => {
+                        if self.digits.len() < GOTO_DIGITS {
+                            self.digits.push_str(digit);
+                        }
+                        GoToKey::Typing
+                    }
+                    None => GoToKey::Ignored,
+                }
+            }
+        }
+    }
+}
+
+/// The 1-based line `line` clamped to a file of `lines` lines (at least 1).
+pub fn clamp_line(line: u32, lines: u32) -> u32 {
+    line.clamp(1, lines.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn tok(range: Range<usize>, class: TokenClass) -> Token {
+        Token { range, class }
+    }
+
+    fn span(range: Range<usize>, class: TokenClass) -> Span {
+        Span { range, class }
+    }
+
+    #[test]
+    fn row_spans_table() {
+        use TokenClass::*;
+        let long = "a".repeat(MAX_LINE_CHARS + 50);
+        let mut cut_text = "a".repeat(MAX_LINE_CHARS);
+        cut_text.push(ELLIPSIS);
+        let cut_len = MAX_LINE_CHARS;
+        // (name, line, tokens, expected text, expected spans)
+        type Case<'a> = (&'a str, &'a str, Vec<Token>, &'a str, Vec<Span>);
+        let cases: Vec<Case> = vec![
+            ("empty", "", vec![], "", vec![]),
+            (
+                "no tokens is one plain span",
+                "let x",
+                vec![],
+                "let x",
+                vec![span(0..5, Plain)],
+            ),
+            (
+                "tokens with plain gaps",
+                "let x = 1;",
+                vec![
+                    tok(0..3, Keyword),
+                    tok(8..9, Number),
+                    tok(9..10, Punctuation),
+                ],
+                "let x = 1;",
+                vec![
+                    span(0..3, Keyword),
+                    span(3..8, Plain),
+                    span(8..9, Number),
+                    span(9..10, Punctuation),
+                ],
+            ),
+            (
+                "neighbours of one class merge",
+                "ab",
+                vec![tok(0..1, String), tok(1..2, String)],
+                "ab",
+                vec![span(0..2, String)],
+            ),
+            (
+                "a tab becomes spaces to the next stop and keeps its class",
+                "a\t// c",
+                vec![tok(1..6, Comment)],
+                "a   // c",
+                vec![span(0..1, Plain), span(1..8, Comment)],
+            ),
+            (
+                "a leading tab is a full stop",
+                "\tx",
+                vec![],
+                "    x",
+                vec![span(0..5, Plain)],
+            ),
+            (
+                "a control character shows as a dot",
+                "a\u{1b}b",
+                vec![],
+                "a·b",
+                vec![span(0..4, Plain)],
+            ),
+            (
+                "multi-byte text: ranges follow bytes, spans follow the output",
+                "é = ü",
+                vec![tok(0..2, Type), tok(5..7, String)],
+                "é = ü",
+                vec![span(0..2, Type), span(2..5, Plain), span(5..7, String)],
+            ),
+            (
+                "a token past the end of the line is ignored",
+                "ab",
+                vec![tok(0..1, Keyword), tok(7..9, Comment)],
+                "ab",
+                vec![span(0..1, Keyword), span(1..2, Plain)],
+            ),
+            (
+                "a long line is cut with an ellipsis as a comment",
+                &long,
+                vec![tok(0..long.len(), String)],
+                &cut_text,
+                vec![
+                    span(0..cut_len, String),
+                    span(cut_len..cut_len + ELLIPSIS.len_utf8(), Comment),
+                ],
+            ),
+        ];
+        for (name, line, tokens, text, spans) in cases {
+            let row = row_spans(line, &tokens);
+            assert_eq!(row.text, text, "{name}: text");
+            assert_eq!(row.spans, spans, "{name}: spans");
+            // The spans always tile the text exactly.
+            let mut end = 0;
+            for span in &row.spans {
+                assert_eq!(span.range.start, end, "{name}: gap");
+                assert!(
+                    row.text.is_char_boundary(span.range.end),
+                    "{name}: boundary"
+                );
+                end = span.range.end;
+            }
+            assert_eq!(end, row.text.len(), "{name}: coverage");
+        }
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_limit_is_not_cut() {
+        let line = "b".repeat(MAX_LINE_CHARS);
+        let row = row_spans(&line, &[]);
+        assert_eq!(row.text, line);
+        assert_eq!(cut_line(&line), line);
+        let longer = format!("{line}c");
+        assert_eq!(cut_line(&longer), line);
+        assert!(row_spans(&longer, &[]).text.ends_with(ELLIPSIS));
+        let wide = "é".repeat(MAX_LINE_CHARS + 5);
+        assert_eq!(cut_line(&wide).chars().count(), MAX_LINE_CHARS);
+    }
+
+    #[test]
+    fn display_cols_counts_tabs_cuts_and_wide_text() {
+        assert_eq!(display_cols(""), 0);
+        assert_eq!(display_cols("abc"), 3);
+        assert_eq!(display_cols("\tab"), TAB_COLS + 2);
+        assert_eq!(display_cols("a\tb"), TAB_COLS + 1);
+        assert_eq!(display_cols("éé"), 2);
+        assert_eq!(display_cols(&"x".repeat(5000)), MAX_LINE_CHARS + 1);
+        assert_eq!(display_cols(&"é".repeat(5000)), MAX_LINE_CHARS + 1);
+    }
+
+    #[test]
+    fn lines_are_split_without_their_endings() {
+        let data = FileData::new("a.txt", "one\r\ntwo\n\nlast".into(), 14, false, 100);
+        assert_eq!(data.lines(), 4);
+        let lines: Vec<_> = (0..4).map(|n| data.line(n).unwrap()).collect();
+        assert_eq!(lines, ["one", "two", "", "last"]);
+        assert_eq!(data.line(4), None);
+        // A final newline does not make an extra empty line.
+        let data = FileData::new("a.txt", "x\ny\n".into(), 4, false, 100);
+        assert_eq!(data.lines(), 2);
+        assert_eq!(
+            FileData::new("a.txt", String::new(), 0, false, 100).lines(),
+            0
+        );
+        assert_eq!(data.max_cols, 1);
+    }
+
+    #[test]
+    fn highlight_follows_the_language_and_the_line_cap() {
+        let source = "/* a\nb */ fn x() {}\n".repeat(300);
+        let data = FileData::new("lib.rs", source.clone(), 1, false, 10_000);
+        assert!(data.checkpoints.is_some());
+        assert_eq!(data.language_name(), "Rust");
+        // Line 600 is the start of a block comment's second line: it needs the checkpoint state.
+        let rows = data.tokens(301, 1);
+        assert_eq!(rows[0][0].class, TokenClass::Comment);
+        assert_eq!(rows.len(), 1);
+
+        let plain = FileData::new("lib.rs", source, 1, false, 10);
+        assert!(plain.checkpoints.is_none());
+        assert_eq!(plain.plain_reason, Some("too many lines to highlight"));
+        assert!(plain.tokens(0, 5).is_empty());
+        let txt = FileData::new("notes.txt", "fn".into(), 2, false, 10);
+        assert!(txt.checkpoints.is_none() && txt.plain_reason.is_none());
+        assert_eq!(txt.language_name(), "Plain text");
+    }
+
+    #[test]
+    fn go_to_takes_digits_and_ignores_the_rest() {
+        let mut goto = GoTo::default();
+        assert_eq!(goto.key("enter", None), GoToKey::Cancel);
+        assert_eq!(goto.key("4", Some("4")), GoToKey::Typing);
+        assert_eq!(goto.key("a", Some("a")), GoToKey::Ignored);
+        assert_eq!(goto.key("2", Some("2")), GoToKey::Typing);
+        assert_eq!(goto.text(), "42");
+        assert_eq!(goto.key("backspace", None), GoToKey::Typing);
+        assert_eq!(goto.text(), "4");
+        assert_eq!(goto.key("enter", None), GoToKey::Go(4));
+        assert_eq!(goto.key("escape", None), GoToKey::Cancel);
+        for _ in 0..20 {
+            goto.key("9", Some("9"));
+        }
+        assert_eq!(goto.text().len(), GOTO_DIGITS);
+        assert_eq!(clamp_line(0, 10), 1);
+        assert_eq!(clamp_line(99, 10), 10);
+        assert_eq!(clamp_line(5, 0), 1);
+    }
+
+    #[test]
+    fn png_size_reads_the_header_only() {
+        let mut header = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        header.extend([0, 0, 0, 13]);
+        header.extend(b"IHDR");
+        header.extend(640u32.to_be_bytes());
+        header.extend(480u32.to_be_bytes());
+        assert_eq!(png_size(&header), Some((640, 480)));
+        assert_eq!(png_size(&header[..23]), None);
+        header[1] = b'X';
+        assert_eq!(png_size(&header), None);
+    }
+
+    #[test]
+    fn sizes_and_counts_read_well() {
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(34 * 1024), "34 KB");
+        assert_eq!(human_bytes(1536), "1.5 KB");
+        assert_eq!(human_bytes(48 * 1024 * 1024), "48 MB");
+        assert_eq!(grouped(7), "7");
+        assert_eq!(grouped(1234), "1,234");
+        assert_eq!(grouped(1234567), "1,234,567");
+    }
+
+    fn limits() -> Limits {
+        Limits::from_knobs(1, 1000)
+    }
+
+    #[test]
+    fn load_classifies_text_binary_image_and_too_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("a.bin"), [1u8, 0, 2]).unwrap();
+        fs::write(root.join("pic.PNG"), [0x89, b'P', b'N', b'G']).unwrap();
+        fs::write(
+            root.join("logo.svg"),
+            "<svg xmlns='http://www.w3.org/2000/svg'/>",
+        )
+        .unwrap();
+        fs::write(root.join("bad.txt"), [b'o', b'k', 0xff, b'\n']).unwrap();
+        // 40,000 short lines: above the byte limit used below, so only the line cap stops it.
+        let huge = "ab\n".repeat(40_000);
+        let small = Limits {
+            max_bytes: 64 * 1024,
+            highlight_max_lines: 1000,
+        };
+        assert!(huge.len() as u64 > small.max_bytes);
+        fs::write(root.join("huge.log"), &huge).unwrap();
+        // Long lines: the byte limit stops the read before the line cap does.
+        let wide = "x".repeat(99) + "\n";
+        fs::write(root.join("wide.log"), wide.repeat(2000)).unwrap();
+
+        let text = load(root, "a.rs", limits()).unwrap();
+        assert_eq!(
+            text.open,
+            OpenFile::Text {
+                path: "a.rs".into(),
+                lines: 1
+            }
+        );
+        assert!(text.data.unwrap().checkpoints.is_some());
+
+        let binary = load(root, "a.bin", limits()).unwrap();
+        assert_eq!(
+            binary.open,
+            OpenFile::Binary {
+                path: "a.bin".into(),
+                bytes: 3
+            }
+        );
+        assert!(binary.data.is_none());
+
+        // PNG and SVG are images by extension (case does not matter), never read as text.
+        for name in ["pic.PNG", "logo.svg"] {
+            let image = load(root, name, limits()).unwrap();
+            assert!(matches!(image.open, OpenFile::Image { .. }), "{name}");
+            assert!(image.image.is_some() && image.data.is_none(), "{name}");
+        }
+
+        let lossy = load(root, "bad.txt", limits()).unwrap();
+        assert!(lossy.data.unwrap().lossy);
+
+        let large = load(root, "huge.log", small).unwrap();
+        let OpenFile::TooLarge {
+            bytes, shown_lines, ..
+        } = large.open
+        else {
+            panic!("not too large")
+        };
+        assert_eq!(bytes, huge.len() as u64);
+        assert_eq!(shown_lines as usize, TOO_LARGE_LINES);
+        assert_eq!(large.data.unwrap().lines(), TOO_LARGE_LINES);
+
+        let capped = load(root, "wide.log", small).unwrap();
+        let OpenFile::TooLarge { shown_lines, .. } = capped.open else {
+            panic!("not too large")
+        };
+        assert_eq!(shown_lines as u64, small.max_bytes / 100 + 1);
+        let data = capped.data.unwrap();
+        assert!(data.text.len() as u64 <= small.max_bytes);
+    }
+
+    #[test]
+    fn load_refuses_a_path_outside_the_root_and_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load(dir.path(), "../x", limits()).is_err());
+        assert!(load(dir.path(), "missing.rs", limits()).is_err());
+        // An empty file is text with no lines, and a file shorter than the probe works.
+        fs::write(dir.path().join("e.txt"), "").unwrap();
+        let empty = load(dir.path(), "e.txt", limits()).unwrap();
+        assert_eq!(
+            empty.open,
+            OpenFile::Text {
+                path: "e.txt".into(),
+                lines: 0
+            }
+        );
+    }
+}

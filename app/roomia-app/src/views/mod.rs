@@ -1309,11 +1309,19 @@ impl RoomiaApp {
             Some(Details::Failed(_)) => ProjectSource::Unavailable,
             None => ProjectSource::NoRoom,
         };
-        let every = self.poll_every(self.settings.poll.files_ms);
-        let cap = self.auto.knobs().project_file_cap;
+        let knobs = self.auto.knobs();
+        let config = project::ProjectConfig {
+            every: self.poll_every(self.settings.poll.files_ms),
+            file_cap: knobs.project_file_cap,
+            editor: self.settings.editor.command.clone(),
+            limits: crate::state::project_file::Limits::from_knobs(
+                knobs.project_max_file_mb,
+                knobs.project_highlight_max_lines,
+            ),
+        };
         let shown = self.shown_tab() == Tab::Project;
         self.project.update(cx, |project, cx| {
-            project.sync(source, shown, every, cap, &self.theme, cx);
+            project.sync(source, shown, config, &self.theme, cx);
         });
     }
 
