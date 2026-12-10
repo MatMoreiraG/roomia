@@ -3,6 +3,8 @@
 //!
 //! A missing, unreadable or hand-mangled file never crashes the app: [`load`] returns `None`
 //! or a [`Layout`] repaired by [`Layout::normalise`], and the caller falls back to its default.
+// Not wired into a view yet (the centre view lands in the next task).
+#![allow(dead_code)]
 
 use std::{
     io::Write,
@@ -143,11 +145,7 @@ impl Layout {
         let to = to.min(self.panes.len());
         self.panes.insert(to, pane);
         self.ratios.insert(to.min(self.ratios.len()), ratio);
-        if let Some(index) = self
-            .panes
-            .iter()
-            .position(|pane| pane.room == focused_room)
-        {
+        if let Some(index) = self.panes.iter().position(|pane| pane.room == focused_room) {
             self.focused = index;
         }
         self.normalise();
@@ -241,7 +239,7 @@ impl Layout {
             .all(|ratio| ratio.is_finite() && *ratio >= MIN_RATIO)
             && (sum - 1.0).abs() <= 1e-5;
         if !valid {
-            if !(sum > 0.0) || !sum.is_finite() {
+            if !sum.is_finite() || sum <= 0.0 {
                 ratios = vec![share; count];
             } else {
                 for ratio in &mut ratios {
@@ -264,7 +262,7 @@ impl Layout {
                     .map(|i| ratios[i])
                     .sum();
                 let scale = (rest_sum - deficit) / rest_sum;
-                if !(rest_sum > 0.0) || !scale.is_finite() || scale < 0.0 {
+                if !rest_sum.is_finite() || rest_sum <= 0.0 || !scale.is_finite() || scale < 0.0 {
                     ratios = vec![share; count];
                     break;
                 }
