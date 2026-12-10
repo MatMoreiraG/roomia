@@ -6396,7 +6396,7 @@ case "$2" in
 esac
 printf 'probe\n' >> "$HOME/agy-probes"
 IFS= read -r reset < "$HOME/agy-reset" || exit 13
-printf '{"quotas":{"gemini-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}\n' "$reset"
+printf '{"quotas":{"claude-pro":{"quota_remaining":"94%%","quota_resets":"%s"}}}\n' "$reset"
 "#,
     )?;
     fs::set_permissions(agy, fs::Permissions::from_mode(0o700))?;
@@ -6459,23 +6459,20 @@ fn agy_paid_plan_reads_per_family_windows_forces_refresh_and_routes_by_model() -
     let agy = home.join("agy");
     let claude_reset = (Utc::now() + Duration::hours(5)).to_rfc3339();
     let gemini_reset = (Utc::now() + Duration::hours(4) + Duration::minutes(58)).to_rfc3339();
-    let payload = json!({
-        "quotas": {
-            "claude-opus-5-5-high": {"quota_remaining": "100%", "quota_resets": claude_reset},
-            "claude-sonnet-5-5-medium": {"quota_remaining": "92%", "quota_resets": claude_reset},
-            "gemini-4-carbon-high": {"quota_remaining": "99%", "quota_resets": gemini_reset},
-            "gemini-4-neon-xhigh": {"quota_remaining": "99%", "quota_resets": gemini_reset},
-            "gemini-pro-orchestrator": {"quota_remaining": "99%", "quota_resets": gemini_reset}
-        }
-    });
-    fs::write(home.join("agy-payload"), format!("{payload}\n"))?;
+    let week = (Utc::now() + Duration::days(5)).to_rfc3339();
+    // Gemini only ever comes from `/usage`; the model probe never supplies it.
+    fs::write(
+        home.join("agy-usage"),
+        format!(
+            "Claude and GPT models\tFive Hour Limit Remaining\t92%\t{claude_reset}\nClaude and GPT models\tWeekly Limit Remaining\t92%\t{week}\nGemini Models\tFive Hour Limit Remaining\t99%\t{gemini_reset}\nGemini Models\tWeekly Limit Remaining\t99%\t{week}\n"
+        ),
+    )?;
     fs::write(
         &agy,
         r#"#!/bin/sh
-test "$2" = /usage && exit 1
-printf 'probe\n' >> "$HOME/agy-probes"
-IFS= read -r payload < "$HOME/agy-payload" || exit 13
-printf '%s\n' "$payload"
+test "$#" -eq 2 && test "$1" = -p && test "$2" = /usage || exit 11
+printf 'usage\n' >> "$HOME/agy-probes"
+while IFS= read -r line; do printf '%s\n' "$line"; done < "$HOME/agy-usage"
 "#,
     )?;
     fs::set_permissions(&agy, fs::Permissions::from_mode(0o700))?;
@@ -6486,10 +6483,10 @@ printf '%s\n' "$payload"
     assert!(stdout.contains("5 h Claude 10% (read "), "{stdout}");
     assert!(stdout.contains("5 h Gemini 3% (read "), "{stdout}");
 
-    // Within 1 h, a normal quota query uses the cache; --refresh --force forces a second probe.
+    // Within 1 h, a normal quota query uses the cache; --refresh --force forces a second read.
     let output = cli(&room, home).args(["quota", "agy"]).output()?;
     assert!(output.status.success());
-    assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "probe\n");
+    assert_eq!(fs::read_to_string(home.join("agy-probes"))?, "usage\n");
 
     let output = cli(&room, home)
         .args(["quota", "agy", "--refresh", "--force"])
@@ -6497,7 +6494,7 @@ printf '%s\n' "$payload"
     assert!(output.status.success());
     assert_eq!(
         fs::read_to_string(home.join("agy-probes"))?,
-        "probe\nprobe\n"
+        "usage\nusage\n"
     );
 
     fs::write(home.join("codex"), "#!/bin/sh\nexit 0\n")?;
