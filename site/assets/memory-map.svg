@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="600" viewBox="0 0 1100 600" fill="none">
+  <!-- Decorative connections for the screenshot placeholder, not product UI. -->
+  <defs>
+    <radialGradient id="glow"><stop stop-color="#b8b9ff" stop-opacity=".10"/><stop offset="1" stop-color="#b8b9ff" stop-opacity="0"/></radialGradient>
+  </defs>
+  <ellipse cx="550" cy="310" rx="480" ry="285" fill="url(#glow)"/>
+  <g stroke="#b8b9ff" stroke-opacity=".18">
+    <path d="M550 300 350 180 180 240 280 390 550 300 440 490 280 390 350 180 530 110 550 300 750 175 530 110M550 300 760 405 920 290 750 175 550 300 660 505 760 405 930 470 920 290M180 240 125 125 350 180M280 390 130 480M530 110 670 65 750 175 915 115 920 290M440 490 660 505 930 470"/>
+    <path d="M350 180 420 315 550 300 635 210 750 175M420 315 280 390M635 210 760 405"/>
+  </g>
+  <g fill="#77789b" stroke="#b8b9ff" stroke-opacity=".2" stroke-width="8">
+    <circle cx="350" cy="180" r="6"/><circle cx="180" cy="240" r="4"/><circle cx="280" cy="390" r="6"/><circle cx="440" cy="490" r="4"/><circle cx="530" cy="110" r="4"/><circle cx="750" cy="175" r="6"/><circle cx="760" cy="405" r="6"/><circle cx="920" cy="290" r="4"/><circle cx="660" cy="505" r="4"/>
+  </g>
+  <g fill="#6d6e8b"><circle cx="125" cy="125" r="3"/><circle cx="130" cy="480" r="3"/><circle cx="670" cy="65" r="3"/><circle cx="915" cy="115" r="3"/><circle cx="930" cy="470" r="3"/><circle cx="420" cy="315" r="3"/><circle cx="635" cy="210" r="3"/></g>
+  <circle cx="550" cy="300" r="18" stroke="#b8b9ff" stroke-opacity=".15" stroke-width="18"/>
+  <circle cx="550" cy="300" r="10" fill="#b8b9ff"/>
+</svg>

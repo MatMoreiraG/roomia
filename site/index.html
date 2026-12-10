@@ -4,15 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>roomia | Room of AI Coding Agents</title>
-  <meta name="description" content="Talk to one AI coding assistant and put the rest to work on the same project in parallel, with isolated jobs and shared memory.">
+  <title data-copy="ui.title">roomia | Put your coding agents in one room.</title>
+  <meta name="description" content="Claude, Codex, Copilot, OpenCode and a model on your own machine share one project. One of them leads, and the others take the jobs.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="canonical" href="https://roomia.dev/">
   <link rel="stylesheet" href="style.css">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="roomia">
-  <meta property="og:title" content="roomia | Room of AI Coding Agents">
-  <meta property="og:description" content="One leader, parallel coding agents, and a shared project memory you can read.">
+  <meta property="og:title" content="roomia | Put your coding agents in one room.">
+  <meta property="og:description" content="Claude, Codex, Copilot, OpenCode and a model on your own machine share one project. One of them leads, and the others take the jobs.">
   <meta property="og:url" content="https://roomia.dev/">
   <meta property="og:image" content="https://roomia.dev/assets/social-preview.png">
   <meta property="og:image:width" content="1280">
@@ -20,104 +20,120 @@
   <meta property="og:image:alt" content="The roomia logo and wordmark on a dark background">
 </head>
 <body>
-  <header class="site-header">
-    <div class="wrap header-row">
-      <a class="wordmark" href="#top">
-        <img src="favicon.svg" width="24" height="24" alt="">
-        roomia
-      </a>
-      <nav aria-label="Main navigation">
-        <a href="#leader">Leader</a>
-        <a href="#jobs">Jobs</a>
-        <a href="#memory">Memory</a>
-      </nav>
-    </div>
+  <a class="skip-link" href="#top" data-copy="ui.skip">Skip to content</a>
+  <header class="site-header wrap">
+    <a class="wordmark" href="#top"><img src="favicon.svg" width="26" height="26" alt=""><span data-copy="ui.brand">roomia</span></a>
+    <nav aria-label="Main navigation">
+      <a href="#leader" data-copy="ui.leader">Leader</a>
+      <a href="#jobs" data-copy="ui.jobs">Jobs</a>
+      <a href="#memory" data-copy="ui.memory">Memory</a>
+      <a class="nav-free" href="#free-models" data-copy="free_models.heading">FREE MODELS!</a>
+    </nav>
+    <a class="header-github" href="https://github.com/MatMoreiraG/roomia" data-copy="ui.github">GitHub</a>
   </header>
 
   <main id="top">
-    <section class="hero" aria-labelledby="tagline">
-      <div class="wrap hero-content">
-        <div class="hero-mark" aria-hidden="true"><span></span></div>
-        <h1 id="tagline">Room of AI<br>
-          <span>coding agents.</span>
-        </h1>
-        <p>Talk to one AI coding assistant while it puts the others to work on your project.</p>
+    <section class="hero wrap" aria-labelledby="tagline">
+      <div class="room-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <h1 id="tagline" data-copy="hero.tagline">Put your coding agents in one room.</h1>
+      <div class="hero-bottom">
+        <p data-copy="hero.sub">Claude, Codex, Copilot, OpenCode and a model on your own machine share one project. One of them leads, and the others take the jobs.</p>
         <div class="actions">
-          <a class="button primary" href="https://github.com/MatMoreiraG/roomia/blob/main/INSTALL.md">Install</a>
-          <a class="button" href="https://github.com/MatMoreiraG/roomia">GitHub</a>
+          <a class="button primary" href="#install" data-copy="ui.install">Install</a>
+          <a class="text-link" href="https://github.com/MatMoreiraG/roomia" data-copy="ui.github">GitHub</a>
         </div>
       </div>
     </section>
 
-    <section id="leader" class="wrap feature split" aria-labelledby="leader-title">
-      <div class="feature-copy">
-        <h2 id="leader-title">Multiple AIs, one CLI.</h2>
-        <p>Put the subscriptions you already pay for to work from one place. Run Claude Code, Codex, Copilot, Cursor, Devin, Gemini via Antigravity, and free models. You keep your logins. roomia drives the CLIs without reading your credentials.</p>
-        <h3>Delegation</h3>
-        <p>Switch leaders and set caps per account and window. Calls at the cap are refused, and a lower threshold can require approval. Viewers read, contributors edit their own copy, and operators can run commands there.</p>
+    <section id="leader" class="feature leader wrap" aria-labelledby="leader-title">
+      <div class="section-index" data-index="01" aria-hidden="true"></div>
+      <div class="leader-layout">
+        <div class="feature-copy">
+          <h2 id="leader-title" data-copy="leader.headline">Multiple AIs, one CLI</h2>
+          <p class="lead" data-copy="leader.line">You talk to one leader, it hands work to the plans you already pay for, and you can swap the leader mid-project without losing the thread.</p>
+          <p class="point" data-copy="leader.point">Your credits, your call | Each account gets a spending cap, each agent a role, and an agent that only reads never gets a shell.</p>
+        </div>
+        <figure class="shot" data-shot="leader">
+          <div class="shot-frame" aria-hidden="true"></div>
+          <figcaption><span data-copy="shots.leader">Screenshot: Leader tab</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+        </figure>
       </div>
-      <figure class="shot" data-shot="leader">
-        <div class="shot-frame" aria-hidden="true"></div>
-        <figcaption>Screenshot: Leader tab <span>Placeholder</span></figcaption>
-      </figure>
     </section>
 
-    <section id="jobs" class="wrap feature" aria-labelledby="jobs-title">
-      <div class="jobs-copy">
+    <section id="jobs" class="feature jobs wrap" aria-labelledby="jobs-title">
+      <div class="section-index" data-index="02" aria-hidden="true"></div>
+      <div class="jobs-layout">
         <div>
-          <h2 id="jobs-title">All your AIs, working together.</h2>
-          <p>Run jobs in parallel, each writing in its own Git worktree. Trace a line to its commit with <code>git blame</code> and revert changes with Git. Per-line AI attribution in the Project tab is planned.</p>
+          <h2 id="jobs-title" data-copy="jobs.headline">All your AIs, working at the same time</h2>
+          <p class="lead" data-copy="jobs.line">Three agents edit three worktrees at once. Every job is its own commit, so git blame tells you which job, and so which AI, wrote the line.</p>
         </div>
-        <div class="secondary-copy">
-          <h3>Checks before merge</h3>
-          <p>Check jobs in their own copies, then send them through a merge queue. Only changes that pass the configured checks land.</p>
-        </div>
+        <p class="point" data-copy="jobs.point">Tested before it lands | Each job runs its own tests, then waits its turn in the merge queue.</p>
       </div>
-      <div class="shots">
+      <div class="jobs-shots">
         <figure class="shot" data-shot="jobs">
           <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption>Screenshot: parallel jobs <span>Placeholder</span></figcaption>
+          <figcaption><span data-copy="shots.jobs">Screenshot: parallel jobs</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
         </figure>
         <figure class="shot" data-shot="project-blame">
           <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption>Screenshot: Project tab blame (planned) <span>Placeholder</span></figcaption>
+          <figcaption><span data-copy="shots.project-blame">Screenshot: Project tab blame (planned)</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
         </figure>
       </div>
     </section>
 
-    <section id="memory" class="wrap feature memory" aria-labelledby="memory-title">
-      <div class="split">
-        <div class="feature-copy">
-          <h2 id="memory-title">Different AIs, same memory.</h2>
-          <p>From a quick review to a big rewrite, every agent can find the project's context with one command. Decisions, open questions and lessons from past jobs stay in a shared vault.</p>
-        </div>
-        <figure class="shot" data-shot="memory-graph">
-          <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption>Screenshot: memory graph <span>Placeholder</span></figcaption>
-        </figure>
+    <section id="memory" class="feature memory wrap" aria-labelledby="memory-title">
+      <div class="section-index" data-index="03" aria-hidden="true"></div>
+      <div class="memory-heading">
+        <h2 id="memory-title" data-copy="memory.headline">Different AIs, same memory</h2>
+        <p class="lead" data-copy="memory.line">Even an agent called for a two-line fix has the whole project's context one command away.</p>
       </div>
-
-      <div class="split wiki">
-        <div class="feature-copy">
-          <h3>Your repository's personal wiki.</h3>
-          <p>See what a change affects, what it could break, and why an agent chose an unusual fix. The reasoning stays in linked Markdown notes you can read in Obsidian or follow through the desktop app's graph and backlinks.</p>
-        </div>
-        <figure class="shot" data-shot="memory-note">
+      <div class="memory-stage">
+        <figure class="shot graph-shot" data-shot="memory-graph">
           <div class="shot-frame" aria-hidden="true"></div>
-          <figcaption>Screenshot: an open note with backlinks <span>Placeholder</span></figcaption>
+          <figcaption><span data-copy="shots.memory-graph">Screenshot: memory graph</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
         </figure>
+        <div class="memory-detail">
+          <p class="point" data-copy="memory.point">A wiki of your repo | What this breaks, what it touches, why it's here, why someone did it the weird way. All of it gets written down and explained to you, so you can follow what the agents decided.</p>
+          <figure class="shot note-shot" data-shot="memory-note">
+            <div class="shot-frame" aria-hidden="true"></div>
+            <figcaption><span data-copy="shots.memory-note">Screenshot: an open note with backlinks</span><span class="placeholder" data-copy="ui.placeholder">Placeholder</span></figcaption>
+          </figure>
+        </div>
       </div>
     </section>
 
-    <div class="wrap status"><p><strong>Status</strong> Early. The core works on Linux. The desktop app is in progress.</p></div>
+    <section id="free-models" class="free-models" aria-labelledby="free-title">
+      <div class="wrap">
+        <h2 id="free-title" data-copy="free_models.heading">FREE MODELS!</h2>
+        <p class="lead" data-copy="free_models.line">Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go to models that don't need a plan at all.</p>
+        <table class="model-table">
+          <thead><tr><th scope="col" data-copy="ui.source">Source</th><th scope="col" data-copy="ui.good_for">Good for</th><th scope="col" data-copy="ui.limit">Limit</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-copy="free_models.rows.1.name">OpenCode free models</th><td data-copy="free_models.rows.1.good_for">docs, tests, well-specified tasks</td><td class="limit" data-copy="free_models.rows.1.limit">{limit}</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.2.name">Antigravity (agy), free tier</th><td data-copy="free_models.rows.2.good_for">a second pair of hands for routine jobs</td><td class="limit" data-copy="free_models.rows.2.limit">{limit}</td></tr>
+            <tr><th scope="row" data-copy="free_models.rows.3.name">Local model (llama.cpp)</th><td data-copy="free_models.rows.3.good_for">backlog chores while power and temperature allow</td><td class="limit" data-copy="free_models.rows.3.limit">no quota, only your power bill</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="dry-prompts wrap" aria-label="Dry prompts">
+      <p data-copy="dry_prompts.line">The leader rereads everything, every message. Workers get a short prompt and only the notes they need.</p>
+      <div class="prompt-bars" aria-hidden="true"><span></span><span></span><span></span></div>
+    </section>
+
+    <section id="install" class="close wrap" aria-label="Install roomia">
+      <p data-copy="close.line">Linux only for now, and early. Copy the snippet below and give your agents a room.</p>
+      <div class="install-snippet"><pre><code data-copy="close.snippet">git clone https://github.com/MatMoreiraG/roomia.git
+cd roomia
+cargo install --path crates/roomia-cli</code></pre></div>
+      <a class="text-link" href="https://github.com/MatMoreiraG/roomia/blob/main/INSTALL.md" data-copy="ui.install_guide">Installation guide</a>
+    </section>
   </main>
 
-  <footer class="wrap site-footer">
-    <a class="wordmark" href="#top">
-      <img src="favicon.svg" width="24" height="24" alt="">
-      roomia
-    </a>
-    <a href="https://github.com/MatMoreiraG/roomia">GitHub</a>
+  <footer class="site-footer wrap">
+    <a class="wordmark" href="#top"><img src="favicon.svg" width="24" height="24" alt=""><span data-copy="ui.brand">roomia</span></a>
+    <a class="text-link" href="https://github.com/MatMoreiraG/roomia" data-copy="ui.github">GitHub</a>
   </footer>
 </body>
 </html>
