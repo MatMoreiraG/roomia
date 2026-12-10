@@ -3464,6 +3464,7 @@ impl Jobs {
         JobView {
             label: job.label(),
             task: Self::task_summary(&job),
+            message: stopped_message(&job),
             checkout: if job.has_seat() {
                 crate::workspace::job_checkout(room, &job.id)
             } else {
@@ -3590,11 +3591,16 @@ impl Jobs {
     }
 
     fn overview_entry(job: &Job) -> Value {
-        json!({
+        let mut entry = json!({
             "id": job.id, "chair": job.chair, "label": job.label(),
             "agent": job.agent, "status": job.status, "waiting_on": job.waiting_on,
             "task": Self::task_summary(job),
-        })
+        });
+        // C13: the ask of a job stopped at a limit is listed in full.
+        if let Some(message) = stopped_message(job) {
+            entry["message"] = message.into();
+        }
+        entry
     }
 
     fn task_summary(job: &Job) -> String {

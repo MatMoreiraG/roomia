@@ -268,6 +268,10 @@ fn seconds(elapsed: i64) -> String {
     }
 }
 
+/// The 256-colour code of a job stopped at a limit (C13), distinct from failures (203) and
+/// refusals before any work (214).
+const STOPPED_AT_LIMIT: u16 = 177;
+
 fn render(
     rooms: Vec<Room>,
     settings: &Settings,
@@ -308,8 +312,10 @@ fn render(
                 }
                 Status::Done => 107,
                 Status::Failed | Status::Timeout | Status::Blocked => 203,
-                // C13 part 2 owns the final colour of a job stopped at a limit.
-                Status::LimitHit | Status::StoppedAtLimit => 214,
+                Status::LimitHit => 214,
+                // C13: roomia stopped the job at a limit, saved its work and waits for the
+                // leader's answer; neither a failure nor a refusal before work.
+                Status::StoppedAtLimit => STOPPED_AT_LIMIT,
             };
             // A failure keeps its run time and adds how long ago it failed: `41s (5s)`.
             let failed_for = job
@@ -317,7 +323,11 @@ fn render(
                 .filter(|_| {
                     matches!(
                         job.status,
-                        Status::Failed | Status::Timeout | Status::LimitHit | Status::Blocked
+                        Status::Failed
+                            | Status::Timeout
+                            | Status::LimitHit
+                            | Status::Blocked
+                            | Status::StoppedAtLimit
                     )
                 })
                 .map(|finished| (now - finished).num_seconds().max(0));
@@ -462,6 +472,17 @@ mod tests {
         // A failure shows its run time and the time since it failed.
         assert!(line(true).contains("ll #4X 15s (5s)"));
         assert!(!line(true).contains("out"));
+        // C13: a job stopped at a limit has its own colour and, like a failure, the time since.
+        fs::write(
+            jobs.join("fail.json"),
+            serde_json::to_vec(&json!({
+                "id": "fail", "chair": 4, "agent": "local", "status": "stopped_at_limit",
+                "started": now - TimeDelta::seconds(20),
+                "finished": now - TimeDelta::seconds(5),
+            }))?,
+        )?;
+        assert!(line(true).contains("ll #4X 15s (5s)"), "{}", line(true));
+        assert!(line(false).contains(&format!("\x1b[38;5;{STOPPED_AT_LIMIT}mll\x1b[0m")));
         Ok(())
     }
 

@@ -227,6 +227,10 @@ enum Action {
         /// Resume the latest session or the session of a specific job.
         #[arg(long = "continue", num_args = 0..=1, default_missing_value = "true", value_name = "JOB|true|false")]
         continuation: Option<Continue>,
+        /// Start the job checkout from the saved work of a job stopped at a limit. Separate
+        /// from --continue, which only picks the session. Refused when the job has no saved work.
+        #[arg(long, value_name = "JOB")]
+        from_saved: Option<String>,
         /// Hours the leader expects its session to go on; kept with the job.
         #[arg(long, value_name = "HOURS", value_parser = parse_session_hours)]
         session_hours: Option<f64>,
@@ -350,6 +354,10 @@ enum Action {
         /// With several jobs: return when the first finishes, or when all have.
         #[arg(long, value_enum, value_name = "first|all")]
         until: Option<WaitUntil>,
+        /// Print the Git steps to recover the job's kept checkout by hand. They are for
+        /// people and stay out of the job's text.
+        #[arg(long, conflicts_with_all = ["target", "timeout", "until"])]
+        recover: bool,
     },
     /// Run a job in this process (internal).
     #[command(hide = true)]
@@ -1658,6 +1666,7 @@ fn run(
             timeout,
             background,
             continuation,
+            from_saved,
             session_hours,
             plan,
             reason,
@@ -1708,6 +1717,7 @@ fn run(
                     timeout,
                     background: background.then_some(true),
                     continuation,
+                    from_saved,
                     plan: Some(plan),
                     decision,
                     interactive: true,
@@ -1779,6 +1789,12 @@ fn run(
                         job["agent"].as_str().unwrap_or_default(),
                         job["task"].as_str().unwrap_or_default()
                     );
+                    // C13: the full ask of a job stopped at a limit, indented under its line.
+                    if let Some(message) = job["message"].as_str() {
+                        for line in message.lines() {
+                            println!("    {line}");
+                        }
+                    }
                 }
                 if let Some(owed) = jobs.owed() {
                     println!("owed: {owed}");
@@ -1791,9 +1807,21 @@ fn run(
             more,
             timeout,
             until,
+            recover,
         } => {
             let room = Room::open(room_path)?;
             let jobs = Jobs::new(&room);
+            if recover {
+                anyhow::ensure!(
+                    !matches!(id.as_str(), "cancel" | "wait" | "dismiss"),
+                    "--recover takes a job id: roomia job ID --recover"
+                );
+                let id = jobs.resolve_job_id(&id)?;
+                let steps = roomia_core::workspace::recovery_for(&room, &id)
+                    .with_context(|| format!("job {id} has no kept checkout to recover"))?;
+                println!("{steps}");
+                return Ok(());
+            }
             anyhow::ensure!(
                 timeout.is_none() || id == "wait",
                 "--timeout requires job wait"

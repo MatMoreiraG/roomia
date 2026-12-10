@@ -66,6 +66,10 @@ pub fn unread_entry(job: &JobView, now: DateTime<Utc>) -> Value {
     {
         entry["old"] = json!(true);
     }
+    // C13: a job stopped at a limit carries the full ask to the leader.
+    if let Some(message) = &job.message {
+        entry["message"] = json!(message);
+    }
     entry
 }
 
