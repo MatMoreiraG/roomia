@@ -282,21 +282,23 @@ impl Cache {
             let resets_at = refusal.resets_at.filter(|reset| *reset > now)?;
             Some(five_hour(refusal.read_at, resets_at))
         });
+        // Gemini is only ever the `/usage` number: local calls and unattributed cost never
+        // turn it into an estimate.
+        let gemini = family == GEMINI;
+        let (calls, extra_input, output) = if gemini {
+            (0, 0, 0)
+        } else {
+            (state.calls, state.extra_input(), state.output)
+        };
+        let unattributed_cost = if gemini { 0.0 } else { unattributed_cost };
         let build = |reading: Option<&Observation>, refusal: Option<&Refusal>, five: bool| {
             let name = if single_weekly && !five {
                 window_name(false, None)
             } else {
                 window_name(five, Some(family))
             };
-            let mut window = Self::window_from_state(
-                name,
-                reading,
-                refusal,
-                state.calls,
-                state.extra_input(),
-                state.output,
-                now,
-            );
+            let mut window =
+                Self::window_from_state(name, reading, refusal, calls, extra_input, output, now);
             if unattributed_cost > 0.0
                 && let Reading::Exact(used) | Reading::Estimate(used) = window.used
             {
@@ -863,6 +865,9 @@ fn parse_usage(bytes: &[u8]) -> Option<Vec<FamilyReading>> {
     (!readings.is_empty()).then_some(readings)
 }
 
+/// The family name `model_family` gives Gemini models.
+const GEMINI: &str = "Gemini";
+
 fn probe() -> Result<Vec<FamilyReading>> {
     let mut cmd = Command::new("agy");
     cmd.current_dir(std::env::temp_dir())
@@ -871,7 +876,15 @@ fn probe() -> Result<Vec<FamilyReading>> {
     if !output.status.success() {
         return Err(io::Error::other("agy quota command failed").into());
     }
-    parse_families(&output.stdout).context("agy did not return a quota reading")
+    let readings = parse_families(&output.stdout).context("agy did not return a quota reading")?;
+    without_gemini(readings)
+}
+
+/// `/usage` is the only source of the Gemini numbers; the probe never supplies them.
+fn without_gemini(mut readings: Vec<FamilyReading>) -> Result<Vec<FamilyReading>> {
+    readings.retain(|reading| reading.family != GEMINI);
+    anyhow::ensure!(!readings.is_empty(), "agy probe had no non-Gemini quota");
+    Ok(readings)
 }
 
 /// Group `swarm models` quota entries by model family prefix and keep the lowest remaining
@@ -969,7 +982,7 @@ mod tests {
 
     fn single(remaining: f64, resets_at: DateTime<Utc>) -> Vec<FamilyReading> {
         vec![FamilyReading {
-            family: "Gemini".into(),
+            family: "Claude".into(),
             kind: None,
             remaining,
             resets_at: Some(resets_at),
@@ -1203,7 +1216,12 @@ mod tests {
         let probes = Cell::new(0);
         let read = |_| {
             probes.set(probes.get() + 1);
-            Ok(parse_families(SAMPLE).unwrap())
+            // Claude, not Gemini: only Claude gets local call estimates.
+            let mut readings = parse_families(SAMPLE).unwrap();
+            for reading in &mut readings {
+                reading.family = "Claude".into();
+            }
+            Ok(readings)
         };
         update(&cache, room, start, None, None, None, read)?;
         let window = |now| read_agy_cached(&cache, room, now).windows.remove(0);
@@ -1467,6 +1485,41 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_never_supplies_gemini_and_local_calls_never_estimate_it() -> Result<()> {
+        let mut readings = parse_families(SAMPLE).unwrap();
+        readings.push(FamilyReading {
+            family: "Claude".into(),
+            kind: None,
+            remaining: 80.0,
+            resets_at: readings[0].resets_at,
+        });
+        let kept = without_gemini(readings)?;
+        assert!(kept.iter().all(|reading| reading.family == "Claude"));
+        assert!(without_gemini(parse_families(SAMPLE).unwrap()).is_err());
+
+        let now: DateTime<Utc> = "2026-12-01T17:20:00Z".parse()?;
+        let observation = Observation {
+            remaining: 90.0,
+            resets_at: Some(now + TimeDelta::hours(3)),
+            read_at: now,
+            kind: Some(Kind::FiveHour),
+        };
+        let state = |calls| FamilyState {
+            reading: Some(observation.clone()),
+            calls,
+            input: 40_000 * calls,
+            output: 5_000 * calls,
+            ..FamilyState::default()
+        };
+        let used = |family: &str, calls| {
+            Cache::family_windows(family, &state(calls), None, false, 4.0, now)[0].used
+        };
+        assert_eq!(used("Gemini", 3), Reading::Exact(12.0)); // 10 used + the 2-point margin
+        assert!(matches!(used("Claude", 3), Reading::Estimate(_)));
+        Ok(())
+    }
+
+    #[test]
     fn legacy_refusal_expires_without_inventing_a_new_window() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let cache = dir.path().join("cache");
@@ -1679,7 +1732,8 @@ mod tests {
         );
         let quota = read_agy_cached(&cache, room, refused_at);
         assert_eq!(quota.windows[2].name, "5 h Gemini");
-        assert_eq!(quota.windows[2].used, Reading::Estimate(17.0));
+        // Gemini is only the `/usage` number: the recorded call does not estimate it.
+        assert_eq!(quota.windows[2].used, Reading::Exact(16.0));
         assert_eq!(quota.windows[3].name, "Weekly Gemini");
         assert_eq!(quota.windows[3].used, Reading::Limited);
         assert_eq!(quota.windows[1].used, Reading::Exact(0.0));

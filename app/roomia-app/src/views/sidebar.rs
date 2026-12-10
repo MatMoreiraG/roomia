@@ -98,7 +98,7 @@ impl RoomiaApp {
             div()
                 .flex_none()
                 .flex()
-                .flex_wrap()
+                .items_center()
                 .gap_x(px(s.small))
                 .px(px(s.pad + s.small))
                 .py(px(s.pad_small))
@@ -106,8 +106,17 @@ impl RoomiaApp {
                 .border_color(hsla(c.line))
                 .text_size(px(s.text_small))
                 .text_color(hsla(c.faint))
-                .child(format!("{missing} rooms with missing folders hidden."))
-                .child(missing_action("Show"))
+                // One line at any width: the text gives way (ellipsis), "Show" keeps its size.
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(format!("{missing} rooms with missing folders hidden.")),
+                )
+                .child(missing_action("Show").flex_none().whitespace_nowrap())
         });
 
         let count = list.rows.len();
