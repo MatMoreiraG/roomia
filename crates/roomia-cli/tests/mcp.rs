@@ -2585,7 +2585,17 @@ fn waits_for_any_job_and_recovers_unread_finishes_on_a_new_connection() -> Resul
     )?;
     writeln!(input, "{}", request(8, "ping", json!({})))?;
     assert_eq!(response(&mut output)?["id"], 8);
-    jobs.cancel(&format!("id {first}"))?;
+    // Through the CLI, whose cleared environment is the leader's: an in-process `jobs.cancel`
+    // confirms itself only when the test runner is not itself a job (`ROOMIA_ROLE` unset), and
+    // the room's own check runs inside one.
+    let cancelled = cli(&room, dir.path())
+        .args(["job", "cancel", &format!("id {first}")])
+        .output()?;
+    assert!(
+        cancelled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
     drop(input);
     assert!(child.wait()?.success());
     let mut trailing = String::new();

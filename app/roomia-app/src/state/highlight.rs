@@ -9,9 +9,6 @@
 //! - Tokens are byte ranges into the line. Text no token covers is plain.
 //! - Edge cases (nested generics, interpolation, heredocs, regex literals) fall back to plain.
 
-// No caller until the file view (P9b) lands.
-#![allow(dead_code)]
-
 use std::ops::Range;
 
 use crate::theme::{Color, Theme};
@@ -197,12 +194,10 @@ pub struct Checkpoints<S> {
 
 impl<S: Clone + Default> Checkpoints<S> {
     /// How many checkpoints were saved.
+    #[cfg(test)]
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.states.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.states.is_empty()
     }
 
     /// One pass over all lines (run it off the UI thread), O(n).
