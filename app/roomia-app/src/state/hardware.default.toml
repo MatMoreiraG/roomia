@@ -92,7 +92,8 @@ label_limit = 300
 curved_edge_limit = 1500
 shadow_limit = 800
 sim_ticks_per_second = 60
-sim_node_cap = 30000
+# ~1.1 us/node/step: 20k settles in ~7 s on desktop (~14 s laptop); 50k at Max pinned a core ~33 s.
+sim_node_cap = 20000
 map_dots_per_region = 150
 
 [high.motion]
@@ -128,7 +129,7 @@ label_limit = 600
 curved_edge_limit = 4000
 shadow_limit = 2000
 sim_ticks_per_second = 60
-sim_node_cap = 80000
+sim_node_cap = 30000
 map_dots_per_region = 400
 
 [max.motion]
