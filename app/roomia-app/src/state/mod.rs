@@ -51,6 +51,7 @@ pub mod project_tree;
 pub mod quota_refresh;
 pub mod read;
 pub mod room;
+pub mod room_usage;
 pub mod rooms;
 pub mod settings;
 pub mod settings_view;
