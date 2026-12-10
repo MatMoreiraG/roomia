@@ -122,12 +122,78 @@ fn run(command: &mut Command) -> Result<std::process::Output> {
 }
 
 /// The fake `claude` answers `--version` and keeps one local-scope `roomia` entry per config dir
-/// for `claude mcp get`, `add-json` and `remove`, logging each `mcp` call with its folder and
-/// config dir to `claude.mcp`.
+/// for `claude mcp get`, `add-json` and `remove`, and the `roomia-local` marketplace and one
+/// local-scope install of `roomia-channel` (its folder and whether it is enabled) per config dir
+/// for `claude plugin`, logging each `mcp` and `plugin` call with its folder and config dir to
+/// `claude.mcp`. `FAKE_PLUGIN_FAIL=install` (or another `plugin` subcommand) makes that fail.
 const FAKE_CLAUDE: &str = r##"#!/bin/sh
 if [ "$1" = --version ]; then
     printf '%s (Claude Code)\n' "$FAKE_CLAUDE_VERSION"
     exit 0
+fi
+if [ "$1" = plugin ]; then
+    PATH=/usr/bin:/bin
+    printf '%s|%s|%s\n' "$PWD" "${CLAUDE_CONFIG_DIR-}" "$*" >> "$HOME/claude.mcp"
+    config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    market="$config/marketplace-roomia-local"
+    plugin="$config/plugin-roomia-channel"
+    if [ "$FAKE_PLUGIN_FAIL" = "$2" ]; then
+        echo 'plugin command failed' >&2
+        exit 1
+    fi
+    case "$2" in
+    marketplace)
+        case "$3" in
+        list)
+            if [ -f "$market" ]; then
+                printf '[{"name":"roomia-local","source":"directory","path":"%s"}]\n' "$(cat "$market")"
+            else
+                echo '[]'
+            fi
+            exit 0 ;;
+        add)
+            if [ ! -f "$4/.claude-plugin/marketplace.json" ] \
+                || [ ! -f "$4/roomia-channel/.claude-plugin/plugin.json" ]; then
+                echo "no marketplace at $4" >&2
+                exit 1
+            fi
+            if [ -f "$market" ]; then
+                echo 'Marketplace roomia-local is already installed' >&2
+                exit 1
+            fi
+            printf '%s' "$4" > "$market"
+            exit 0 ;;
+        esac ;;
+    list)
+        if [ -f "$plugin" ]; then
+            printf '[{"id":"roomia-channel@roomia-local","scope":"local","projectPath":"%s","enabled":%s}]\n' \
+                "$(sed -n 1p "$plugin")" "$(sed -n 2p "$plugin")"
+        else
+            echo '[]'
+        fi
+        exit 0 ;;
+    install)
+        [ "$3 $4 $5" = 'roomia-channel@roomia-local --scope local' ] || exit 2
+        if [ ! -f "$market" ]; then
+            echo 'Marketplace roomia-local not found' >&2
+            exit 1
+        fi
+        if [ -f "$plugin" ]; then
+            echo 'Plugin roomia-channel@roomia-local is already installed' >&2
+            exit 1
+        fi
+        printf '%s\ntrue\n' "$PWD" > "$plugin"
+        exit 0 ;;
+    enable|disable)
+        [ "$3 $4 $5" = 'roomia-channel@roomia-local --scope local' ] || exit 2
+        [ -f "$plugin" ] || exit 1
+        value=true
+        [ "$2" = disable ] && value=false
+        printf '%s\n%s\n' "$(sed -n 1p "$plugin")" "$value" > "$plugin.new"
+        mv "$plugin.new" "$plugin"
+        exit 0 ;;
+    esac
+    exit 2
 fi
 if [ "$1" = mcp ]; then
     PATH=/usr/bin:/bin
@@ -241,9 +307,135 @@ fn stderr(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+const PLUGIN_CHANNEL: [&str; 2] = ["--channels", "plugin:roomia-channel@roomia-local"];
+const DEV_CHANNEL: [&str; 2] = ["--dangerously-load-development-channels", "server:roomia"];
+
 #[test]
-fn claude_lead_registers_the_channel_server_in_local_scope_and_replaces_a_stale_one() -> Result<()>
-{
+fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entry() -> Result<()> {
+    let claude = Claude::new()?;
+    // An entry of ours left by an earlier roomia for another room.
+    let old = json!({"type": "stdio", "command": env!("CARGO_BIN_EXE_roomia"),
+        "args": ["--room", "/elsewhere/room", "mcp", "--claude-channel"]});
+    fs::write(claude.entry_file(), old.to_string())?;
+    let output = run(&mut claude.lead("2.1.341", &["an initial prompt"]))?;
+    assert_eq!(stderr(&output), "");
+    // No `--mcp-config`, so there is one roomia server: the plugin's. The channel option comes
+    // last, where it cannot take the prompt as a channel name.
+    let mut expected = vec!["an initial prompt"];
+    expected.extend(PLUGIN_CHANNEL);
+    assert_eq!(claude.fixture.session_args("claude"), expected);
+    let var = |key| claude.fixture.var("claude", key);
+    assert_eq!(var("ROOMIA_CHANNEL_ROOM"), Some(claude.fixture.room_path()));
+    assert_eq!(var("ROOMIA_LEADER").as_deref(), Some("claude"));
+    assert_eq!(var("ROOMIA_APP_RECORD").as_deref(), Some(""));
+    // The plugin runs `roomia` from `PATH`, so this roomia's folder comes first.
+    let exe_dir = Path::new(env!("CARGO_BIN_EXE_roomia")).parent().unwrap();
+    let path = var("PATH").unwrap();
+    assert_eq!(
+        std::env::split_paths(&path).next().as_deref(),
+        Some(exe_dir),
+        "{path}"
+    );
+    // The marketplace is the repository's `channel-plugin`, written into roomia's data dir.
+    let marketplace = claude
+        .fixture
+        .home()
+        .join(".local/share/roomia/channel-plugin");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../channel-plugin");
+    for file in [
+        ".claude-plugin/marketplace.json",
+        "roomia-channel/.claude-plugin/plugin.json",
+    ] {
+        assert_eq!(
+            fs::read_to_string(marketplace.join(file))?,
+            fs::read_to_string(source.join(file))?,
+            "{file}"
+        );
+    }
+    assert_eq!(
+        claude.mcp_calls(),
+        [
+            "plugin list --json".to_owned(),
+            "plugin marketplace list --json".to_owned(),
+            format!("plugin marketplace add {}", marketplace.display()),
+            "plugin install roomia-channel@roomia-local --scope local".to_owned(),
+            "mcp get roomia".to_owned(),
+            "mcp remove --scope local roomia".to_owned(),
+        ]
+    );
+    assert_eq!(claude.entry(), None);
+    // roomia writes nothing in the folder itself.
+    assert_eq!(fs::read_dir(&claude.work)?.count(), 0);
+
+    // Installed and enabled: one check each, and a `--` keeps its place.
+    run(&mut claude.lead("2.1.341", &["--resume", "--", "-prompt"]))?;
+    let mut expected = vec!["--resume"];
+    expected.extend(PLUGIN_CHANNEL);
+    expected.extend(["--", "-prompt"]);
+    assert_eq!(claude.fixture.args("claude"), expected);
+    assert_eq!(claude.mcp_calls(), ["plugin list --json", "mcp get roomia"]);
+
+    // Without notices the plugin is disabled in this folder, so its server does not start
+    // without a room; the next launch with notices enables it again.
+    run(claude.lead("2.1.341", &[]).arg("--no-job-notifications"))?;
+    claude.assert_plain_launch()?;
+    assert_eq!(
+        claude.mcp_calls(),
+        [
+            "mcp get roomia",
+            "plugin list --json",
+            "plugin disable roomia-channel@roomia-local --scope local"
+        ]
+    );
+    let output = run(&mut claude.lead("2.1.341", &[]))?;
+    assert_eq!(stderr(&output), "");
+    assert_eq!(claude.fixture.session_args("claude"), PLUGIN_CHANNEL);
+    assert_eq!(
+        claude.mcp_calls(),
+        [
+            "plugin list --json",
+            "plugin enable roomia-channel@roomia-local --scope local",
+            "mcp get roomia"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn claude_lead_falls_back_to_the_development_channel_when_the_plugin_fails() -> Result<()> {
+    let claude = Claude::new()?;
+    let output = run(claude
+        .lead("2.1.341", &[])
+        .env("FAKE_PLUGIN_FAIL", "install"))?;
+    let message = stderr(&output);
+    assert_eq!(message.trim().lines().count(), 1, "{message}");
+    assert!(
+        message.contains("could not set up the Roomia channel plugin")
+            && message.contains("plugin command failed")
+            && message.contains("development channel flag"),
+        "{message}"
+    );
+    assert_eq!(claude.fixture.session_args("claude"), DEV_CHANNEL);
+    assert_eq!(
+        claude.fixture.var("claude", "ROOMIA_CHANNEL_ROOM"),
+        None,
+        "only the plugin reads the room from the environment"
+    );
+    assert!(claude.entry().is_some());
+    let calls = claude.mcp_calls();
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(
+        calls[3],
+        "plugin install roomia-channel@roomia-local --scope local"
+    );
+    assert_eq!(calls[4], "mcp get roomia");
+    assert!(calls[5].starts_with("mcp add-json --scope local roomia {"));
+    Ok(())
+}
+
+#[test]
+fn claude_lead_before_2_1_341_registers_the_channel_server_in_local_scope_and_replaces_a_stale_one()
+-> Result<()> {
     let claude = Claude::new()?;
     let output = run(&mut claude.lead("2.1.337", &["an initial prompt"]))?;
     assert_eq!(stderr(&output), "");
@@ -363,9 +555,9 @@ fn claude_lead_without_notices_removes_a_leftover_channel_entry() -> Result<()> 
         claude.assert_plain_launch()?;
         assert_eq!(claude.entry(), None, "{version} {flag} {setting}");
         claude.mcp_calls();
-        // Nothing left: one check, no other change.
+        // Nothing left: one check each, no other change.
         run(claude.lead(version, &[]).arg("--no-job-notifications"))?;
-        assert_eq!(claude.mcp_calls(), ["mcp get roomia"]);
+        assert_eq!(claude.mcp_calls(), ["mcp get roomia", "plugin list --json"]);
     }
 
     // A roomia entry without the channel flag is the user's own and stays.

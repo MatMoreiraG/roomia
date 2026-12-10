@@ -29,7 +29,7 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{account, providers};
+use crate::{account, providers, providers::claude_code::job_channel::Channel};
 
 /// The CLIs `roomia lead` can start, by their built-in agent name.
 pub const LEADERS: [&str; 5] = roomia_core::accounts::LEAD_SERVICES;
@@ -182,8 +182,8 @@ pub fn session_args(
 }
 
 /// The interactive CLI command for `lead` in `room`, with `exe` as roomia's MCP server. For
-/// Claude Code, `job_notifications` means `job_channel::prepare` registered roomia's channel
-/// entry. `session` comes from [`session_args`].
+/// Claude Code, `channel` is what `job_channel::prepare` set up for the channel (`false` is
+/// none). `session` comes from [`session_args`].
 #[allow(clippy::too_many_arguments)]
 pub fn command(
     lead: &Lead,
@@ -191,7 +191,7 @@ pub fn command(
     exe: &Path,
     home: &Path,
     extra: &[String],
-    job_notifications: bool,
+    channel: impl Into<Channel>,
     session: &SessionArgs,
     run: &str,
 ) -> Result<Command> {
@@ -209,7 +209,7 @@ pub fn command(
                 lead,
                 home,
                 extra,
-                job_notifications,
+                channel.into(),
             );
             return Ok(cmd);
         }
@@ -249,25 +249,21 @@ pub fn run(
     let exe = env::current_exe()?;
     let wanted =
         !no_job_notifications && statusline::Config::load(Some(&home), &room).on_finish_channel;
-    // Claude Code finds a channel server only in its own MCP config, so the entry is set up (or a
-    // leftover one removed) before the launch; `false` falls back to a launch without notices.
-    let job_notifications = lead.service == "claude"
-        && providers::claude_code::job_channel::prepare(
+    // Claude Code finds a channel only in a plugin or its own MCP config, so the plugin or the
+    // entry is set up (or a leftover one removed) before the launch; `Off` falls back to a launch
+    // without notices.
+    let channel = if lead.service == "claude" {
+        providers::claude_code::job_channel::prepare(
             &base_command(&lead),
             &mcp_server(&lead, &room, &exe, None),
             wanted,
-        );
+            &home,
+        )
+    } else {
+        Channel::Off
+    };
     let run = leaders::new_run_id();
-    let cmd = command(
-        &lead,
-        &room,
-        &exe,
-        &home,
-        extra,
-        job_notifications,
-        &session,
-        &run,
-    )?;
+    let cmd = command(&lead, &room, &exe, &home, extra, channel, &session, &run)?;
     let store = match lead.service.as_str() {
         "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
         "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),

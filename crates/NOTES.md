@@ -87,7 +87,7 @@ code exists but was not run against the real CLI here.
 
 | Program | Status line | Finished-job notice | Extra accounts | Leading roomia |
 | --- | --- | --- | --- | --- |
-| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config`; with job notices a local-scope entry by `claude mcp add-json` |
+| Claude Code | `roomia statusline` command hook (stdin JSON, saves the leader's rate limits) | MCP channel `notifications/claude/channel` when started by `roomia lead` on 2.1.80 or later; plugin pane is a prototype, not verified | `roomia account add claude`: login, subscription token or API key | `roomia lead`, `--mcp-config`; with job notices the local-scope plugin `roomia-channel@roomia-local` by `--channels` (2.1.341+), else a local-scope entry by `claude mcp add-json` |
 | Codex | `roomia statusline --standalone` with `ROOMIA_LEADER` (Codex rollouts); not verified as a footer | no; the `inbox` footer on tool replies, `inbox` and `job_wait` only. `codex queue --message` (0.167.0) can message an existing session; not used by roomia and not verified live | `roomia account add codex`: login or API key | `roomia lead`, `-c mcp_servers.roomia.*` |
 | OpenCode | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `OPENCODE_CONFIG_CONTENT`; not verified against the real CLI |
 | Copilot | `--standalone` only; not verified | no | no (`account add` refuses) | `roomia lead`, `--additional-mcp-config`; not verified against the real CLI |
@@ -270,8 +270,34 @@ carries `ROOMIA_LEADER`, since a CLI may start MCP servers with only a few of it
 here. Gemini CLI is not a `lead` target: register roomia in `~/.gemini/settings.json` (below) and
 set `ROOMIA_LEADER=agy` in that server's `env` if posture should use the agy account.
 
-For Claude Code 2.1.80 or later, `roomia lead` requests the Roomia channel with
-`--dangerously-load-development-channels server:roomia`. Claude Code asks for confirmation at startup.
+For Claude Code 2.1.341 or later, `roomia lead` loads the Roomia channel from a local plugin with
+`--channels plugin:roomia-channel@roomia-local`, which shows only the small "Channels
+(experimental)" banner (checked by hand on 2.1.341; earlier versions were not tried, so they keep
+the development flag below). The plugin is `channel-plugin/` in the repository (marketplace
+`roomia-local`, plugin `roomia-channel`), embedded in roomia
+(`providers/claude_code/channel_plugin.rs`). Before it starts Claude Code, with the leader's
+environment (its `CLAUDE_CONFIG_DIR`) and in the folder the leader starts in, `roomia lead` runs
+`claude plugin list --json`; when `roomia-channel@roomia-local` is not enabled there in local scope
+it runs `claude plugin marketplace list --json`, writes the marketplace into
+`$XDG_DATA_HOME/roomia/channel-plugin` (default `~/.local/share/roomia/channel-plugin`) and runs
+`claude plugin marketplace add DIR` if `roomia-local` is not listed (an existing `roomia-local`
+from another folder is kept), then `claude plugin install roomia-channel@roomia-local --scope
+local` (or `claude plugin enable … --scope local` when it is installed but disabled; an "already"
+failure counts as done). Local scope, not user scope: the plugin's server is
+`roomia --room ${ROOMIA_CHANNEL_ROOM} mcp --claude-channel`, and in a session that did not set
+`ROOMIA_CHANNEL_ROOM` it fails. Claude Code's install writes `enabledPlugins` into the folder's
+`.claude/settings.local.json`. The launch sets `ROOMIA_CHANNEL_ROOM`, `ROOMIA_LEADER` and
+`ROOMIA_APP_RECORD` (empty outside the app) on Claude Code, puts roomia's own folder first on
+`PATH` when the `roomia` found there is another file, passes no `--mcp-config`, and puts
+`--channels` last (before a `--`). A local `roomia` entry of ours (below) is then removed. With
+notices off, a plugin enabled for the folder is disabled (`claude plugin disable … --scope
+local`). If any plugin step fails, `roomia lead` prints one line and goes on with the development
+flag below. The plugin's copy in Claude's plugin cache is not refreshed when roomia's embedded
+files change; `claude plugin update` would be needed (not done).
+
+For Claude Code 2.1.80 up to 2.1.340, or when the plugin fails, `roomia lead` requests the channel
+with `--dangerously-load-development-channels server:roomia`; Claude Code then shows a "WARNING:
+Loading development channels" screen and asks for confirmation at startup.
 That option finds only a server in a project `.mcp.json` or in Claude's local scope; one given
 with `--mcp-config` is reported as not configured (seen live on 2.1.337, #82). So before it
 starts Claude Code, `roomia lead` runs `claude mcp get roomia` and then
@@ -286,12 +312,16 @@ or the `roomia` entry is not roomia, `roomia lead` prints one line and starts as
 `--mcp-config` without the channel flag. With notices off (setting, flag, or a version before
 2.1.80) the same check runs, and a local entry with `--claude-channel` is removed, so a leftover
 cannot send notices or name another room. A local roomia entry without that flag is the user's
-own and stays. Only `claude mcp` commands are used; roomia does not read or write Claude's
-config files, and no project file is written. The check costs one `claude mcp get` per launch,
-which also connects to the configured server. Two leaders started in the same folder with the
-same config dir share the entry; the later launch's room wins for any restart of the server.
-Tested with a fake `claude` (`tests/lead.rs`); the `claude mcp get` output format is taken from
-2.1.x and anything it does not recognize counts as not roomia.
+own and stays. Only `claude mcp` and `claude plugin` commands are used; roomia does not read or
+write Claude's config files, and roomia itself writes no project file (the plugin install does,
+above). The check costs one `claude mcp get` per launch, which also connects to the configured
+server, plus one `claude plugin list --json` on the plugin path and with notices off. Two leaders
+started in the same folder with the same config dir share the entry; the later launch's room wins
+for any restart of the server. Tested with a fake `claude` (`tests/lead.rs`); the `claude mcp get`
+output format is taken from 2.1.x and anything it does not recognize counts as not roomia. The
+`claude plugin list --json` and `marketplace list --json` shapes (`id`, `scope`, `projectPath`,
+`enabled`; `name`) are assumed, not seen live; anything unrecognized means "not installed", so
+the install runs and an "already" failure is accepted.
 Once the MCP connection is initialized, Roomia sends one notice for unread background jobs that
 finish close together, one event line each (job ID, status, task). The channel reads the room's
 event log (`events.jsonl`) after the leader cursor (`leader-inbox.json`), as MCP `inbox` does, and

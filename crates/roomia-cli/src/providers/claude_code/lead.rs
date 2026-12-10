@@ -1,9 +1,11 @@
 //! `roomia lead` for Claude Code: the MCP server by `--mcp-config`, or, with job notices, by the
-//! local-scope entry `job_channel::prepare` registered, and the user's global instructions for a
-//! config dir other than the default.
+//! `roomia-channel` plugin or the local-scope entry `job_channel::prepare` set up, and the user's
+//! global instructions for a config dir other than the default.
 
 use std::{
-    env, fs,
+    env,
+    ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -11,8 +13,9 @@ use std::{
 use serde_json::json;
 
 use anyhow::{Result, bail, ensure};
-use roomia_core::leaders;
+use roomia_core::{instances::LEADER_VAR, leaders};
 
+use super::{channel_plugin, job_channel::Channel};
 use crate::lead::{Lead, McpServer, Resume, SessionArgs};
 
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
@@ -27,21 +30,23 @@ pub(crate) fn session_store(cmd: &Command, home: &Path) -> PathBuf {
         .join("projects")
 }
 
-/// `job_notifications` means roomia's local-scope entry is registered with the channel flag.
+/// `channel` is what `job_channel::prepare` put in place: the plugin, roomia's local-scope entry
+/// with the channel flag, or nothing.
 pub(crate) fn configure(
     cmd: &mut Command,
     server: &McpServer,
     lead: &Lead,
     home: &Path,
     extra: &[String],
-    job_notifications: bool,
+    channel: Channel,
 ) {
     if env::var_os("MCP_TOOL_TIMEOUT").is_none() {
         cmd.env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS);
     }
     // Claude Code does not find a channel server given by `--mcp-config`, and passing one there
-    // as well would make two `roomia` servers, so the registered entry is the only one.
-    if !job_notifications {
+    // as well would make two roomia servers, so the plugin's or the registered entry is the only
+    // one.
+    if channel == Channel::Off {
         let servers = json!({"mcpServers": {"roomia": {
             "type": "stdio", "command": server.exe, "args": server.args,
             "env": server.env,
@@ -55,19 +60,52 @@ pub(crate) fn configure(
     {
         cmd.arg("--append-system-prompt").arg(text);
     }
-    if !job_notifications {
-        cmd.args(extra);
-        return;
-    }
-    // The channel option takes a list of servers up to the next option, so it goes last, or
+    let flag = match channel {
+        Channel::Off => {
+            cmd.args(extra);
+            return;
+        }
+        Channel::Server => [
+            "--dangerously-load-development-channels".to_owned(),
+            "server:roomia".to_owned(),
+        ],
+        Channel::Plugin => {
+            plugin_env(cmd, server, lead);
+            [
+                "--channels".to_owned(),
+                format!("plugin:{}", channel_plugin::ID),
+            ]
+        }
+    };
+    // The channel option takes a list of channels up to the next option, so it goes last, or
     // before a `--` that ends the options, where it cannot take the user's prompt.
     let end = extra
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or(extra.len());
     cmd.args(&extra[..end]);
-    cmd.args(["--dangerously-load-development-channels", "server:roomia"]);
+    cmd.args(flag);
     cmd.args(&extra[end..]);
+}
+
+/// The plugin's server (`roomia --room ${ROOMIA_CHANNEL_ROOM} mcp --claude-channel`) takes its
+/// room, leader and app record from Claude Code's environment, and finds `roomia` on its `PATH`.
+fn plugin_env(cmd: &mut Command, server: &McpServer, lead: &Lead) {
+    cmd.env(channel_plugin::ROOM_VAR, &server.room);
+    cmd.env(LEADER_VAR, &lead.name);
+    // As for the registered entry, the app's record counts only under the app; an empty value
+    // keeps Claude Code from reporting the variable as missing.
+    let record = env::var_os("ROOMIA_APP")
+        .and(env::var_os(channel_plugin::APP_RECORD_VAR))
+        .unwrap_or_default();
+    cmd.env(channel_plugin::APP_RECORD_VAR, record);
+    let path = cmd.get_envs().find(|(key, _)| *key == "PATH").map_or_else(
+        || env::var_os("PATH"),
+        |(_, value)| value.map(OsStr::to_owned),
+    );
+    if let Some(path) = channel_plugin::path_to(Path::new(&server.exe), path) {
+        cmd.env("PATH", path);
+    }
 }
 
 /// Options of the user's extra arguments that choose the session themselves.

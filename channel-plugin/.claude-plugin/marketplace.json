@@ -1,0 +1,11 @@
+{
+  "name": "roomia-local",
+  "owner": { "name": "roomia" },
+  "plugins": [
+    {
+      "name": "roomia-channel",
+      "source": "./roomia-channel",
+      "description": "Roomia room events (finished jobs, handoffs) pushed into a Claude Code leader session"
+    }
+  ]
+}

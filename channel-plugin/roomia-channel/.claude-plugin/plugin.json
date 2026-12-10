@@ -1,0 +1,16 @@
+{
+  "name": "roomia-channel",
+  "version": "0.1.0",
+  "description": "Roomia channel for a Claude Code leader session",
+  "mcpServers": {
+    "roomia": {
+      "command": "roomia",
+      "args": ["--room", "${ROOMIA_CHANNEL_ROOM}", "mcp", "--claude-channel"],
+      "env": {
+        "ROOMIA_LEADER": "${ROOMIA_LEADER}",
+        "ROOMIA_APP_RECORD": "${ROOMIA_APP_RECORD}"
+      }
+    }
+  },
+  "channels": [{ "server": "roomia" }]
+}
