@@ -212,6 +212,7 @@ pub struct RoomiaApp {
     /// Room to select once the first registry read is in (`--room`).
     wanted: Option<PathBuf>,
     sidebar_open: bool,
+    sidebar_state: sidebar::SidebarState,
     /// Counts sidebar toggles, so each one starts its own animation.
     sidebar_moves: u64,
     /// When the sidebar last really opened or closed; the slide only plays while it is young.
@@ -308,6 +309,7 @@ impl RoomiaApp {
         let sidebar_open = theme.layout.sidebar_open;
         let mut tasks = vec![
             Self::watch_rooms(cx),
+            Self::watch_room_usage(cx),
             Self::watch_selected_room(window, cx),
             Self::watch_jobs(cx),
             Self::watch_memory(cx),
@@ -394,6 +396,7 @@ impl RoomiaApp {
             center,
             index_took: None,
             sidebar_open,
+            sidebar_state: Default::default(),
             sidebar_moves: 0,
             sidebar_toggled_at: None,
             list_scroll: UniformListScrollHandle::new(),
