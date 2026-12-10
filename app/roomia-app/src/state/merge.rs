@@ -277,6 +277,14 @@ impl Diff {
         }
     }
 
+    /// The path of each file, in the order of [`Diff::file_lines`].
+    pub fn paths(&self) -> Vec<String> {
+        match self {
+            Self::Ready(files) => files.iter().map(|file| file.path.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// One line per file: `+12 -3  src/main.rs`, `binary  img.png`.
     pub fn file_lines(&self) -> Vec<String> {
         let Self::Ready(files) = self else {
@@ -606,6 +614,7 @@ pub(crate) mod tests {
         let diff = diffs.get("head-a").unwrap();
         assert_eq!(diff.summary(), "2 files · +10 -2");
         assert_eq!(diff.file_lines(), ["+10 -2  src/a.rs", "binary  logo.png"]);
+        assert_eq!(diff.paths(), ["src/a.rs", "logo.png"]);
         assert!(diffs.start(&summary).is_empty());
         diffs.retain(&MergeSummary::default());
         assert_eq!(diffs.get("head-a"), None);

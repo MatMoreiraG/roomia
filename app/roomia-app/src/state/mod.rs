@@ -37,6 +37,7 @@ pub mod merge;
 pub mod model_menu;
 pub mod note_body;
 pub mod note_tree;
+pub mod open_external;
 pub mod plan_label;
 pub mod quota_refresh;
 pub mod read;

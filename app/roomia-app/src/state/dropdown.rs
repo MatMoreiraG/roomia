@@ -59,6 +59,8 @@ pub struct MenuRow {
     /// A line about the job's changes (`3 files · +120 -8`) and one line per file after it.
     pub changes: Option<String>,
     pub files: Vec<String>,
+    /// The path of each line of `files`, which a click opens in the editor.
+    pub paths: Vec<String>,
     /// The entry the queue works on now: its dot pulses.
     pub pulse: bool,
 }
@@ -90,6 +92,7 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                     (None, None) => Some("no sealed head yet".into()),
                 },
                 files: diff.map(Diff::file_lines).unwrap_or_default(),
+                paths: diff.map(Diff::paths).unwrap_or_default(),
                 pulse: entry.state.is_head(),
             }
         })
@@ -167,6 +170,7 @@ mod tests {
         assert_eq!(rows[0].note, None);
         assert_eq!(rows[0].changes.as_deref(), Some("1 file · +4 -1"));
         assert_eq!(rows[0].files, ["+4 -1  src/a.rs"]);
+        assert_eq!(rows[0].paths, ["src/a.rs"]);
         assert_eq!(rows[1].note.as_deref(), Some("dirty checkout"));
         assert_eq!(rows[1].color, theme.colors.warn);
         assert!(!rows[1].pulse);

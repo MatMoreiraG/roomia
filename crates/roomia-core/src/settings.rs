@@ -72,6 +72,7 @@ pub struct Settings {
     pub switch: Switch,
     pub terminal: Terminal,
     pub render: Render,
+    pub editor: Editor,
     pub profile: ProfileSettings,
     pub posture: PostureSettings,
     /// Maximum running jobs per agent across all rooms.
@@ -170,6 +171,15 @@ pub struct Render {
     /// The graphics card the app draws on: `integrated`, `discrete` or `auto` (the renderer's
     /// own choice).
     pub gpu: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Editor {
+    /// The command that opens a file from the app, as a template split into arguments without a
+    /// shell: `{file}`, `{line}` and `{col}` are replaced, and quotes group words. Empty: the
+    /// system's default app for the file.
+    pub command: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,6 +591,13 @@ pub const FIELDS: &[Field] = &[
         kind: Kind::Choice(&["integrated", "discrete", "auto"]),
         applies: Applies::Restart,
         help: "Use `integrated` to prefer the lower-power card, `discrete` for the dedicated card, or `auto` to let the renderer choose. The default is `integrated`, which can avoid waking a suspended card.",
+    },
+    Field {
+        key: "editor.command",
+        label: "Editor command",
+        kind: Kind::Text,
+        applies: Applies::Live,
+        help: "The command that opens a changed file from the Jobs tab and the merge queue, for example `code -g {file}:{line}`. It is split into arguments without a shell, so `;` and `&` are plain characters; use quotes around an argument with spaces. `{file}` is the full path, and `{line}` and `{col}` are replaced with the position (1 when unknown); a command without `{line}` gets nothing appended. Leave it empty (the default) to use the system's default app for the file.",
     },
     Field {
         key: "profile.default",
@@ -1134,10 +1151,49 @@ fn check_value(field: &Field, value: &Value) -> Result<(), String> {
             None => Err(format!("{key} must be text")),
             Some(text) if key == "startup.room" => check_room(text),
             Some(text) if key == "profile.default" => check_profile_name(text),
+            Some(text) if key == "editor.command" => check_editor_command(text),
             Some(_) => Ok(()),
         },
         Kind::Bool => Ok(()),
     }
+}
+
+/// A light check of the editor template, so a save refuses what the app could never run: an
+/// unclosed quote or an unknown `{placeholder}`. The app splits the template itself.
+fn check_editor_command(text: &str) -> Result<(), String> {
+    let mut quote = None;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (None, '"' | '\'') => quote = Some(ch),
+            (Some(open), ch) if ch == open => quote = None,
+            // Inside double quotes `\"` and `\\` are escapes.
+            (Some('"'), '\\') if matches!(chars.peek(), Some('"' | '\\')) => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return Err("editor.command has a quote that is never closed".into());
+    }
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let Some(end) = rest[start..].find('}') else {
+            return Err("editor.command has a `{` without a closing `}`".into());
+        };
+        let name = &rest[start + 1..start + end];
+        if !matches!(name, "file" | "line" | "col") {
+            return Err(format!(
+                "editor.command has an unknown placeholder {{{name}}}; use {{file}}, {{line}} or {{col}}"
+            ));
+        }
+        rest = &rest[start + end + 1..];
+    }
+    if !text.trim().is_empty() && !text.contains("{file}") {
+        return Err("editor.command needs {file}, or leave it empty for the default app".into());
+    }
+    Ok(())
 }
 
 fn is_nullable_text(key: &str) -> bool {
@@ -1263,6 +1319,31 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         fs::write(&path, text).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn editor_command_is_checked_on_read_and_on_save() {
+        assert_eq!(Settings::default().editor.command, "");
+        let (_dir, path) = file(r#"{"editor": {"command": "code -g {file}:{line}"}}"#);
+        let loaded = SettingsFile::load(&path).unwrap();
+        assert_eq!(loaded.settings().editor.command, "code -g {file}:{line}");
+        assert!(loaded.unknown().is_empty());
+        for good in ["", "ed {file}", r#"ed --t "a \" b" '{file}' ;x"#] {
+            assert_eq!(check_editor_command(good), Ok(()), "{good}");
+        }
+        for (bad, why) in [
+            (r#"ed "{file}"#, "never closed"),
+            ("ed {file", "without a closing"),
+            ("ed {path}", "unknown placeholder"),
+            ("ed --wait", "needs {file}"),
+        ] {
+            let error = check_editor_command(bad).unwrap_err();
+            assert!(error.contains(why), "{bad}: {error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = SettingsFile::load(&dir.path().join(FILE_NAME)).unwrap();
+        assert!(file.set("editor.command", json!("ed {path}")).is_err());
+        assert!(file.set("editor.command", json!("ed {file}")).is_ok());
     }
 
     #[test]
