@@ -6,9 +6,11 @@
 
 use std::{collections::HashMap, path::Path};
 
+use chrono::Utc;
 use roomia_core::{
     jobs::Status,
-    view::{ChangedFile, JobView, MergeQueueView, QueuedState},
+    room::Room,
+    view::{self, ChangedFile, JobView, MergeQueueView, QueuedState},
 };
 use serde_json::Value;
 
@@ -56,7 +58,7 @@ impl QueueState {
 pub struct MergeEntry {
     pub id: String,
     pub title: String,
-    /// Empty when the job's record was not in the room's snapshot.
+    /// Empty when the job's record is neither in the room's snapshot nor readable on disk.
     pub agent: String,
     /// The model the job ran on, when the record names one.
     pub model: Option<String>,
@@ -81,7 +83,20 @@ pub struct MergeSummary {
 }
 
 impl MergeSummary {
+    /// Builds the card's data. An entry whose job is not in `jobs` (an older job, finished long
+    /// ago, that is parked or queued) is read from the room's own record, so this blocks on disk
+    /// reads for those entries only: call it from a background read, never from a frame.
     pub fn build(queue: &Result<MergeQueueView, String>, room: &Path, jobs: &[JobView]) -> Self {
+        Self::build_with(queue, room, jobs, |id| read_job(room, id))
+    }
+
+    /// [`Self::build`] with `read` standing in for the room's job record of an id.
+    fn build_with(
+        queue: &Result<MergeQueueView, String>,
+        room: &Path,
+        jobs: &[JobView],
+        mut read: impl FnMut(&str) -> Option<JobView>,
+    ) -> Self {
         let queue = match queue {
             Ok(queue) => queue,
             Err(error) => {
@@ -93,7 +108,27 @@ impl MergeSummary {
         };
         let canonical = room.canonicalize().ok();
         let here = |other: &Path| other == room || canonical.as_deref() == Some(other);
-        let job = |id: &str| jobs.iter().find(|job| job.id == id);
+        // Jobs the list lacks, read once each from their records.
+        let mut loaded: HashMap<&str, JobView> = HashMap::new();
+        let ids = queue
+            .entries
+            .iter()
+            .filter(|queued| here(&queued.room))
+            .map(|queued| queued.id.as_str())
+            .chain(queue.parked.iter().map(|parked| parked.id.as_str()));
+        for id in ids {
+            if !jobs.iter().any(|job| job.id == id)
+                && !loaded.contains_key(id)
+                && let Some(job) = read(id)
+            {
+                loaded.insert(id, job);
+            }
+        }
+        let job = |id: &str| {
+            jobs.iter()
+                .find(|job| job.id == id)
+                .or_else(|| loaded.get(id))
+        };
         let entry = |id: &str, state: QueueState, head: Option<String>| {
             let job = job(id);
             MergeEntry {
@@ -232,6 +267,12 @@ impl MergeSummary {
             parts.join(" · ")
         }
     }
+}
+
+/// One job's record from the room's folder, read-only; `None` when it is gone or unreadable.
+fn read_job(room: &Path, id: &str) -> Option<JobView> {
+    let room = Room::open(room).ok()?;
+    view::job_view(&room, id, Utc::now()).ok()
 }
 
 fn agent(job: &JobView) -> String {
@@ -558,6 +599,59 @@ pub(crate) mod tests {
             summary.line(),
             "hidden landing \"hidden\" -> main · 1 waiting"
         );
+    }
+
+    /// Issue 122: a parked entry of an older job, absent from the loaded job list, takes its
+    /// title, agent and model from the job's own record in the room's `jobs` folder.
+    #[test]
+    fn an_entry_whose_job_is_only_on_disk_reads_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let room = dir.path().join(".roomia");
+        let jobs = room.join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        std::fs::write(room.join("sessions.json"), "{}").unwrap();
+        std::fs::write(
+            jobs.join("en3ct.json"),
+            r#"{"id":"en3ct","status":"blocked","agent":"codex","account":"work2",
+                "model":"gpt-7","task":"Fix the panel\nmore",
+                "started":"2026-12-01T10:00:00Z"}"#,
+        )
+        .unwrap();
+        let view = Ok(queue(
+            &[("queued", "/r", QueuedState::Queued)],
+            &[("en3ct", json!("branch moved")), ("nofile", Value::Null)],
+        ));
+        let summary = MergeSummary::build(&view, &room, &[job("queued", Status::Merging)]);
+        // The queue entry is in another folder than `room`, so only the parked ones are here.
+        let old = summary.entries.iter().find(|e| e.id == "en3ct").unwrap();
+        assert_eq!(old.title, "Fix the panel");
+        assert_eq!(old.agent, "work2");
+        assert_eq!(old.model.as_deref(), Some("gpt-7"));
+        assert_eq!(old.state, QueueState::Parked("branch moved".into()));
+        // No record anywhere: still the id, no agent.
+        let none = summary.entries.iter().find(|e| e.id == "nofile").unwrap();
+        assert_eq!(none.title, "nofile");
+        assert_eq!(none.agent, "");
+    }
+
+    /// A job already in the list is never read from disk, and each missing one is read once.
+    #[test]
+    fn listed_jobs_are_not_read_again() {
+        let mut asked = Vec::new();
+        let summary = MergeSummary::build_with(
+            &Ok(queue(
+                &[("a", "/r", QueuedState::Queued)],
+                &[("b", Value::Null), ("b", Value::Null)],
+            )),
+            Path::new("/r"),
+            &[job("a", Status::Merging)],
+            |id| {
+                asked.push(id.to_owned());
+                None
+            },
+        );
+        assert_eq!(asked, ["b"]);
+        assert_eq!(summary.entries.len(), 3);
     }
 
     #[test]
