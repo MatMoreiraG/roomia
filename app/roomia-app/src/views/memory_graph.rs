@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -344,7 +345,7 @@ impl RoomiaApp {
                                     cx.notify();
                                 })),
                         )
-                        .children(writers.into_iter().map(|writer| {
+                        .children(writers.iter().cloned().map(|writer| {
                             let active = filter.writers.contains(&writer);
                             let (bg, fg) = chip_style(active);
                             let name = writer.clone();
@@ -549,13 +550,8 @@ impl RoomiaApp {
                 .child(text)
                 .into_any_element();
         };
-        let notes = card_notes(snapshot, graph);
-        let map = graph.map().cloned().unwrap_or_else(|| {
-            CARD_MAPS.with(|cache| {
-                cache
-                    .borrow_mut()
-                    .get(&card_map_input(snapshot.map_seed, &notes))
-            })
+        let map = card_map(graph.map(), || {
+            card_map_input(snapshot.map_seed, &card_notes(snapshot, graph))
         });
         let lands = globe::lands_of(&map, |folder| c.folder_color(folder));
         let globe_color = c.accent;
@@ -806,13 +802,13 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(260);
 
 /// What the card needs to know about a note.
 #[derive(Clone, Debug, PartialEq)]
-struct CardNote {
+pub(crate) struct CardNote {
     /// Stable per-note text; seeds the dot's spot in its region.
-    key: String,
-    folder: String,
-    score: f32,
+    pub(crate) key: String,
+    pub(crate) folder: String,
+    pub(crate) score: f32,
     /// 0 is the most important note of the vault.
-    rank: u32,
+    pub(crate) rank: u32,
 }
 
 /// A note's dot, in map (world) units.
@@ -833,7 +829,7 @@ struct CardLayout {
 /// The card's facts for every node of the whole graph (also while a region is open). The
 /// graph's indices are the snapshot's note order; while one lags the other, the folder and file
 /// stem stand in for the path.
-fn card_notes(snapshot: &Snapshot, graph: &GraphState) -> Vec<CardNote> {
+pub(crate) fn card_notes(snapshot: &Snapshot, graph: &GraphState) -> Vec<CardNote> {
     let info = graph.whole_info();
     let importance = graph.whole_importance();
     let paths_match = snapshot.notes.len() == info.len();
@@ -850,6 +846,13 @@ fn card_notes(snapshot: &Snapshot, graph: &GraphState) -> Vec<CardNote> {
             rank: importance.rank_of(index),
         })
         .collect()
+}
+
+/// The card's map: the graph's own when it has one, else the cached map of `input`. `input` (which
+/// walks every note) runs only in the second case.
+fn card_map(own: Option<&Arc<BiomeMap>>, input: impl FnOnce() -> MapInput) -> Arc<BiomeMap> {
+    own.cloned()
+        .unwrap_or_else(|| CARD_MAPS.with(|cache| cache.borrow_mut().get(&input())))
 }
 
 /// The map's input for a vault: one category per folder, weighted by its notes' importance.
@@ -1007,6 +1010,23 @@ mod tests {
 
     fn map_of(notes: &[CardNote]) -> BiomeMap {
         build(&card_map_input(7, notes))
+    }
+
+    #[test]
+    fn card_map_walks_the_notes_only_without_a_graph_map() {
+        let notes = vault();
+        let own = Arc::new(map_of(&notes));
+        let calls = std::cell::Cell::new(0);
+        let input = || {
+            calls.set(calls.get() + 1);
+            card_map_input(7, &notes)
+        };
+        let got = card_map(Some(&own), input);
+        assert!(Arc::ptr_eq(&got, &own));
+        assert_eq!(calls.get(), 0, "the graph's map needs no card notes");
+        let built = card_map(None, input);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(*built, *own);
     }
 
     #[test]

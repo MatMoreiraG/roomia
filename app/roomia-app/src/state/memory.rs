@@ -2812,16 +2812,21 @@ impl MemoryTab {
     }
 
     /// Sorted distinct non-empty `writer` frontmatter values across the vault.
-    pub fn graph_writers(&self) -> Vec<String> {
-        self.notes()
-            .iter()
-            .filter_map(|note| note.note.field("writer"))
-            .map(str::trim)
-            .filter(|writer| !writer.is_empty())
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+    /// Cached per snapshot generation.
+    pub fn graph_writers(&self) -> Arc<Vec<String>> {
+        self.derived.borrow_mut().writers.get(&self.generation, || {
+            Arc::new(
+                self.notes()
+                    .iter()
+                    .filter_map(|note| note.note.field("writer"))
+                    .map(str::trim)
+                    .filter(|writer| !writer.is_empty())
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+            )
+        })
     }
 
     fn update_temp_revealed_for(&mut self, path: &str) {
@@ -3748,6 +3753,34 @@ pub(crate) mod tests {
             note: Note::parse(&format!("---\n{front}\n---\n{body}")),
             state: Staleness::Fresh,
         }
+    }
+
+    #[test]
+    fn graph_writers_are_memoized_per_generation() {
+        let room = Path::new("/tmp/room-writers-memo");
+        let mut tab = MemoryTab::default();
+        tab.show_room(room);
+        tab.set_snapshot(
+            room,
+            Ok(snapshot(vec![
+                note("a.md", "", "writer: zed"),
+                note("b.md", "", "writer:  amy "),
+                note("c.md", "", "writer: zed"),
+                note("d.md", "", "writer: "),
+            ])),
+        );
+        tab.settle_graph();
+        let first = tab.graph_writers();
+        assert_eq!(*first, ["amy", "zed"]);
+        assert!(
+            Arc::ptr_eq(&first, &tab.graph_writers()),
+            "same generation: the cached value"
+        );
+        tab.set_snapshot(room, Ok(snapshot(vec![note("a.md", "", "writer: bob")])));
+        tab.settle_graph();
+        let second = tab.graph_writers();
+        assert!(!Arc::ptr_eq(&first, &second), "a new generation rebuilds");
+        assert_eq!(*second, ["bob"]);
     }
 
     #[test]
