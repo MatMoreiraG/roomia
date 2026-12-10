@@ -43,9 +43,10 @@ thread_local! {
     static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
 }
 
-/// The account reached the cap while the job ran; roomia stopped the CLI.
+/// The account reached the cap while the job ran; roomia stopped the CLI. The flag is true when
+/// the watch stopped it before the cap, on the rate it saw (C13 `before_or_after`).
 #[derive(Debug)]
-pub struct ShareReached(pub String);
+pub struct ShareReached(pub String, pub bool);
 
 impl std::fmt::Display for ShareReached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,7 +124,7 @@ pub(crate) fn check() -> Result<(), ShareReached> {
         {
             quota
                 .check_caps(Default::default(), utc)
-                .map_err(|error| ShareReached(error.to_string()))?;
+                .map_err(|error| ShareReached(error.to_string(), false))?;
         }
         watch.limits = quota.limits.clone();
         reached(&quota, &watch.limits, watch.checked_at, utc)?;
@@ -175,13 +176,16 @@ fn approaching(
         let wait = (now - read_at).as_seconds_f32().max(0.0) + until_poll;
         let ahead = (rate * wait).min(MAX_AHEAD);
         if limit.reached_by(window.used, ahead) {
-            return Err(ShareReached(format!(
-                "{} is rising about {:.1} points a minute and would cross its cap before the \
-                 next reading: {}",
-                quota.agent,
-                rate * 60.0,
-                limit.display(window)
-            )));
+            return Err(ShareReached(
+                format!(
+                    "{} is rising about {:.1} points a minute and would cross its cap before \
+                     the next reading: {}",
+                    quota.agent,
+                    rate * 60.0,
+                    limit.display(window)
+                ),
+                true,
+            ));
         }
     }
     Ok(())
@@ -206,11 +210,14 @@ fn reached(
             let resets = window.resets_at.map_or_else(String::new, |reset| {
                 format!(", resets {}", reset.with_timezone(&Local).format("%H:%M"))
             });
-            return Err(ShareReached(format!(
-                "{} crossed its cap during the job: {}{resets}",
-                quota.agent,
-                limit.display(window)
-            )));
+            return Err(ShareReached(
+                format!(
+                    "{} crossed its cap during the job: {}{resets}",
+                    quota.agent,
+                    limit.display(window)
+                ),
+                false,
+            ));
         }
     }
     Ok(())

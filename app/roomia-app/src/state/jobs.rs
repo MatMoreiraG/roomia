@@ -102,6 +102,7 @@ pub fn result_label(status: Status) -> &'static str {
         Status::Done => "done",
         Status::Failed => "failed",
         Status::LimitHit => "limit hit",
+        Status::StoppedAtLimit => "stopped at limit",
         Status::Timeout => "timeout",
         Status::Blocked => "blocked",
         Status::Running => "running",
@@ -117,7 +118,7 @@ pub fn result_label(status: Status) -> &'static str {
 pub enum Dot {
     Done,
     Failed,
-    /// Limit hit or timeout.
+    /// Limit hit, stopped at a limit, or timeout.
     Stopped,
     Blocked,
     Live(JobState),
@@ -128,7 +129,7 @@ impl Dot {
         match status {
             Status::Done => Self::Done,
             Status::Failed => Self::Failed,
-            Status::LimitHit | Status::Timeout => Self::Stopped,
+            Status::LimitHit | Status::StoppedAtLimit | Status::Timeout => Self::Stopped,
             Status::Blocked => Self::Blocked,
             live => JobState::of(live).map_or(Self::Failed, Self::Live),
         }

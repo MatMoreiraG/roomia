@@ -2,7 +2,8 @@
 //!
 //! `events.jsonl` in the room state dir is append-only: one JSON line per event, each with a
 //! `seq` one above the last. A job adds one event when it ends unread (finished, blocked,
-//! failed, a finished or expired handoff) or when the leader cancels it, and the briefing adds
+//! failed, stopped at a limit with the leader's ask in `text`, a finished or expired handoff)
+//! or when the leader cancels it, and the briefing adds
 //! one for each spend without job it warns about. An event's `key` (a job's id and finish time,
 //! or a spend rise) is never logged twice, so a retried merge that ends again adds a new event.
 //!
@@ -34,6 +35,8 @@ pub enum Kind {
     Cancelled,
     Handoff,
     Spend,
+    /// Roomia stopped a job at a limit and saved its work; `text` holds the ask (C13).
+    StoppedAtLimit,
 }
 
 impl Kind {
@@ -45,6 +48,7 @@ impl Kind {
             Self::Cancelled => "cancelled",
             Self::Handoff => "handoff",
             Self::Spend => "spend",
+            Self::StoppedAtLimit => "stopped_at_limit",
         }
     }
 }
@@ -72,6 +76,9 @@ pub struct Event {
     pub status: Option<String>,
     /// One line for the leader.
     pub line: String,
+    /// The full message when one line is not enough: the ask of a job stopped at a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -227,6 +234,7 @@ pub fn spend(entries: &[&crate::spend::Unexplained], show: impl Fn(&str) -> Stri
                 entry.from.format("%H:%M"),
                 entry.to.format("%H:%M")
             ),
+            text: None,
         })
         .collect()
 }
@@ -247,6 +255,7 @@ mod tests {
             chair: None,
             status: None,
             line: key.into(),
+            text: None,
         }
     }
 

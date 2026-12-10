@@ -307,6 +307,8 @@ pub struct Config {
     pub instance: Option<String>,
     pub config_dir: Option<PathBuf>,
     pub hidden_account_dirs: Vec<PathBuf>,
+    /// The job whose saved work this call's checkout starts from (`from_saved`, C13).
+    pub from_saved: Option<String>,
 }
 
 impl Default for Config {
@@ -336,6 +338,7 @@ impl Default for Config {
             instance: None,
             config_dir: None,
             hidden_account_dirs: Vec::new(),
+            from_saved: None,
         }
     }
 }
@@ -727,6 +730,11 @@ pub(crate) fn call(
     let mut worktree = None;
     let result = run_call(adapter, room, config, prompt, run, &mut worktree);
     let (mut turn, head) = match &worktree {
+        // A job stopped at a limit was saved (C13): its text carries the ask, and the recovery
+        // steps stay with `roomia job ID --recover`.
+        Some(worktree) if result.is_err() && Jobs::new(room).stopped_at_limit(worktree.id()) => {
+            result?
+        }
         Some(worktree) => result.with_context(|| worktree.recovery())?,
         None => result?,
     };
@@ -855,6 +863,13 @@ fn run_call(
     let can_commit = capabilities.can.contains(&roles::Action::Commit);
     let writes_workspace = scope != roles::EditScope::ReadOnly || can_commit;
     let mut fallback_warning = None;
+    // `from_saved` (C13): the checkout starts from another job's saved work, or the call is
+    // refused; it never falls back to a clean checkout.
+    let saved = config
+        .from_saved
+        .as_deref()
+        .map(|parent| jobs.saved_start(room, parent))
+        .transpose()?;
     // Worktrees are on by default. Falling back to the shared checkout (no Git, submodules, a
     // detached HEAD...) is only reported when the call or room.toml asked for a worktree.
     let requested = config.worktree.or(policy.worktrees);
@@ -865,15 +880,15 @@ fn run_call(
         jobs::update_cli(|cli| *cli = Default::default());
         let unavailable = match worktree_unavailable(room)? {
             Some(reason) => Some(reason),
-            None => match Worktree::create(room, &job) {
+            None => match Worktree::create_from(room, &job, saved.as_ref()) {
                 Ok(created) => {
                     *worktree = Some(created);
                     None
                 }
                 // The leader can change the checkout between checking it and creating the worktree.
                 Err(error) => match worktree_unavailable(room)? {
-                    Some(reason) => Some(reason),
-                    None => return Err(error),
+                    Some(reason) if saved.is_none() => Some(reason),
+                    _ => return Err(error),
                 },
             },
         };
@@ -881,9 +896,40 @@ fn run_call(
             .filter(|_| requested.is_some())
             .map(|reason| format!("worktree unavailable: {reason}; used the shared checkout"));
     }
+    if let Some(saved) = &saved {
+        anyhow::ensure!(
+            worktree.is_some(),
+            "from_saved needs a job checkout, and this call runs without one; the saved work of \
+             job {} stays on its branch",
+            saved.job
+        );
+    }
     if let Some(worktree) = &worktree {
         jobs.record_workspace_warning(&job, Some(worktree.recovery()))?;
     }
+    let saved_line = match (&saved, &config.sessions.continuation) {
+        (Some(saved), _) => {
+            let work = jobs.record_from_saved(&job, &saved.job)?;
+            let mut files: Vec<&str> = work.files.iter().take(20).map(String::as_str).collect();
+            let more = work.files.len().saturating_sub(files.len());
+            let more_text = format!("{more} more");
+            if more > 0 {
+                files.push(&more_text);
+            }
+            Some(format!(
+                "Your checkout starts from the saved work of job {}: {}, {}.",
+                saved.job,
+                if files.is_empty() {
+                    "no files".to_owned()
+                } else {
+                    files.join(", ")
+                },
+                work.diff_stat
+            ))
+        }
+        (None, Continue::Job(parent)) => jobs.unused_saved_work(parent),
+        _ => None,
+    };
     let workspace = (writes_workspace && worktree.is_none())
         .then(|| {
             let access = settings.role_access(agent, &policy, &role_policy, &role);
@@ -1008,6 +1054,10 @@ fn run_call(
                 crate::workspace::OUTBOX
             ));
         }
+    }
+    if let Some(line) = &saved_line {
+        prompt.to_mut().push_str("\n\n");
+        prompt.to_mut().push_str(line);
     }
     if options.max_context > 0
         && previous()
@@ -1215,7 +1265,7 @@ fn run_call(
     if let Some(report) = &report {
         jobs.record_vault_changes(&job, &vault, &run_room.workspace(), report)?;
     }
-    let mut violation = if let (Some(before), Some(report)) = (before, &report) {
+    let violation = if let (Some(before), Some(report)) = (before, &report) {
         before.violation(&Audit::capture(&role.protection)?, &role, report)
     } else {
         None
@@ -1290,22 +1340,28 @@ fn run_call(
         .map(|turn| turn.session_id.as_str())
         .or(session.observed.as_deref())
         .or(session.resume.as_deref());
-    if let Some(measurement) = &measurement
-        && let Err(error) = role.check_usage(measurement.usage)
-    {
-        let error = match left_behind() {
-            Some(note) => format!("{error}\n{note}"),
-            None => error.to_string(),
-        };
-        violation = Some(match violation {
-            Some(previous) => format!("{previous}\n{error}"),
-            None => error,
+    // Past the role's hard token cap roomia stops the job and saves its work (C13): a stop at a
+    // limit, not a scope violation. The adapters' own mid-run check ends the run with the same
+    // error.
+    let hard_cap = measurement
+        .as_ref()
+        .and_then(|measurement| role.check_usage(measurement.usage).err())
+        .or_else(|| {
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<roles::HardCapReached>().cloned())
         });
-    }
+    let used_tokens = measurement
+        .as_ref()
+        .map_or(0, |measurement| roles::weighted_tokens(measurement.usage));
     let (unchanged, changes, warning) = match report {
         Some(report) => (report.unchanged, report.changes, report.warning),
         None => (false, None, None),
     };
+    let did_work = changes
+        .as_deref()
+        .is_some_and(|changes| !changes.trim().is_empty());
     if session_id.is_some() || changes.is_some() || warning.is_some() || violation.is_some() {
         jobs.record_call(
             &job,
@@ -1317,6 +1373,7 @@ fn run_call(
     }
     if let Some(id) = session_id {
         if cancelled.is_err()
+            || hard_cap.is_some()
             || result.as_ref().is_err_and(|err| {
                 err.is::<CallTimeout>()
                     || err.is::<crate::share_watch::ShareReached>()
@@ -1357,6 +1414,22 @@ fn run_call(
         bail!("{violation}");
     }
     cancelled?;
+    let stopped = StoppedRun {
+        room,
+        jobs: &jobs,
+        job: &job,
+        worktree,
+        account: config.account_name(adapter),
+        tokens: used_tokens,
+        seconds,
+    };
+    if let Some(cap) = hard_cap {
+        return Err(stopped.stop(anyhow::Error::new(cap), did_work));
+    }
+    let result = match result {
+        Err(error) => Err(stopped.stop(error, did_work)),
+        ok => ok,
+    };
     if let Some(error) = session.bookkeeping_error {
         return Err(error);
     }
@@ -1384,7 +1457,21 @@ fn run_call(
                 vault: &vault,
                 marker: &marker,
             };
-            (turn, head) = check_gate(&gate, &mut run, turn, head)?;
+            (turn, head) = check_gate(&gate, &mut run, turn, head).map_err(|error| {
+                // A fix round past the hard token cap stops the job like the first round.
+                if let Some(round) = error
+                    .downcast_ref::<roles::HardCapReached>()
+                    .map(|cap| cap.tokens)
+                {
+                    StoppedRun {
+                        tokens: used_tokens.saturating_add(round),
+                        ..stopped
+                    }
+                    .stop(error, true)
+                } else {
+                    error
+                }
+            })?;
         }
         jobs.save_merge_result(&job, turn.result(adapter, &config))?;
         if let Some(check) = turn
@@ -1422,6 +1509,52 @@ fn run_call(
 fn harvest_outbox(vault: &Vault, job: &str, worktree: &Worktree) {
     if let Err(error) = vault.harvest_outbox(job, &worktree.path) {
         eprintln!("Warning: could not harvest the outbox of job {job}: {error:#}");
+    }
+}
+
+/// A call that may have ended at a limit (C13): what [`StoppedRun::stop`] needs to save the
+/// work and record the stop.
+#[derive(Clone, Copy)]
+struct StoppedRun<'a> {
+    room: &'a Room,
+    jobs: &'a Jobs,
+    job: &'a str,
+    worktree: Option<&'a Worktree>,
+    account: &'a str,
+    tokens: u64,
+    seconds: f64,
+}
+
+impl StoppedRun<'_> {
+    /// When `error` is a stop at a limit (a cap guard, a provider window after work, the hard
+    /// token cap), saves the job's work in its checkout, records the `stop` and `work` records,
+    /// and makes sure no other agent is tried in its place. Returns the error either way. A
+    /// failed save is a warning: the checkout is kept, and the stop is still recorded.
+    fn stop(&self, error: anyhow::Error, did_work: bool) -> anyhow::Error {
+        let Some(stop) = jobs::Stop::from_error(&error, self.account, did_work) else {
+            return error;
+        };
+        jobs::update_cli(|cli| cli.retry_safe = false);
+        let work =
+            self.worktree
+                .and_then(|worktree| match worktree.save_stop(self.room, self.job) {
+                    Ok(mut work) => {
+                        work.tokens = self.tokens;
+                        work.seconds = self.seconds;
+                        Some(work)
+                    }
+                    Err(save) => {
+                        let _ = self.jobs.append_warning(
+                            self.job,
+                            format!("could not save the work of the stopped job: {save:#}"),
+                        );
+                        None
+                    }
+                });
+        if let Err(record) = self.jobs.record_stop(self.job, stop, work) {
+            return error.context(format!("could not record the stop: {record:#}"));
+        }
+        error
     }
 }
 
@@ -1580,7 +1713,7 @@ fn fix_round(
     let total = call.worktree.report(call.started)?;
     call.jobs
         .record_vault_changes(call.job, call.vault, &call.run_room.workspace(), &total)?;
-    let mut violation = audit.violation(&Audit::capture(&role.protection)?, role, &round);
+    let violation = audit.violation(&Audit::capture(&role.protection)?, role, &round);
     if let Ok(turn) = &mut result {
         turn.seconds = seconds;
         if let Some(now) = turn.session_totals {
@@ -1599,14 +1732,11 @@ fn fix_round(
         }),
         Err(_) => session.measured,
     };
-    if let Some(measurement) = &measurement
-        && let Err(error) = role.check_usage(measurement.usage)
-    {
-        violation = Some(match violation {
-            Some(previous) => format!("{previous}\n{error}"),
-            None => error.to_string(),
-        });
-    }
+    // Past the hard token cap the round ends the job as a stop at a limit (C13), saved by the
+    // caller; it is no violation.
+    let hard_cap = measurement
+        .as_ref()
+        .and_then(|measurement| role.check_usage(measurement.usage).err());
     let id = result
         .as_ref()
         .ok()
@@ -1621,10 +1751,12 @@ fn fix_round(
         violation.clone(),
     )?;
     if cancelled.is_err()
+        || hard_cap.is_some()
         || result.as_ref().is_err_and(|error| {
             error.is::<CallTimeout>()
                 || error.is::<crate::share_watch::ShareReached>()
                 || error.is::<crate::adapters::claude::QuotaRefused>()
+                || error.is::<roles::HardCapReached>()
         })
     {
         mark_interrupted(call.room, call.marker, &id, true)?;
@@ -1655,6 +1787,9 @@ fn fix_round(
         bail!("{violation}");
     }
     cancelled?;
+    if let Some(cap) = hard_cap {
+        return Err(cap.into());
+    }
     let turn = result.context("the check fix round failed")?;
     call.jobs.save_reply(call.job, &turn.text)?;
     if let Some(error) = session.bookkeeping_error {
@@ -2967,6 +3102,376 @@ mod tests {
             "costs.log missing session: {costs}"
         );
         assert!(costs.contains("500"), "costs.log missing usage: {costs}");
+        Ok(())
+    }
+
+    // C13: a job stopped at a limit is saved and recorded, not failed.
+
+    /// A Git project with one commit and its room, for calls that run in a job checkout.
+    fn git_room() -> Result<(tempfile::TempDir, Room, PathBuf)> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().canonicalize()?.join("project");
+        fs::create_dir(&project)?;
+        fs::write(project.join("seed"), "seed\n")?;
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "seed"],
+            &["commit", "-qm", "base"],
+        ] {
+            let output = crate::test_git(&project)
+                .current_dir(&project)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@localhost")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@localhost")
+                .args(args)
+                .output()?;
+            anyhow::ensure!(output.status.success(), "git {args:?} failed");
+        }
+        let room = Room::init(&project)?;
+        Ok((temp, room, project))
+    }
+
+    /// The record of the only job in the room, as written.
+    fn only_job(room: &Room) -> Result<Value> {
+        let mut records = fs::read_dir(room.path().join("jobs"))?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<Result<Vec<_>>>()?;
+        records.retain(|path| path.extension() == Some(OsStr::new("json")));
+        anyhow::ensure!(records.len() == 1, "jobs: {records:?}");
+        Ok(serde_json::from_slice(&fs::read(&records[0])?)?)
+    }
+
+    fn git_out(project: &Path, args: &[&str]) -> Result<String> {
+        let output = crate::test_git(project)
+            .current_dir(project)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(output.status.success(), "git {args:?} failed");
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn checkout_config(temp: &tempfile::TempDir) -> Config {
+        Config {
+            home: temp.path().to_path_buf(),
+            worktree: Some(true),
+            ..Config::default()
+        }
+    }
+
+    /// Asserts the job ended `stopped_at_limit` with `kind`, its work saved on its branch and in
+    /// its patch, and returns the record.
+    fn assert_stopped(room: &Room, project: &Path, kind: &str, files: &[&str]) -> Result<Value> {
+        let job = only_job(room)?;
+        let id = job["id"].as_str().context("id")?;
+        assert_eq!(job["status"], "stopped_at_limit", "{job:#}");
+        assert_eq!(job["stop"]["kind"], kind, "{job:#}");
+        assert!(job.get("violation").is_none(), "{job:#}");
+        let work = &job["work"];
+        assert_eq!(work["files"], json!(files), "{job:#}");
+        let branch = format!("roomia/job/{id}");
+        assert_eq!(work["branch"], branch.as_str());
+        assert_eq!(
+            git_out(project, &["rev-parse", &format!("refs/heads/{branch}")])?,
+            work["commit"].as_str().context("commit")?
+        );
+        assert!(
+            Path::new(work["patch"].as_str().context("patch")?).is_file(),
+            "{job:#}"
+        );
+        // The checkout is kept, and its recovery steps are not pasted into the job text.
+        assert!(Path::new(work["worktree"].as_str().context("worktree")?).is_dir());
+        assert!(job.get("workspace_warning").is_none(), "{job:#}");
+        assert!(
+            !job["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Job worktree retained at"),
+            "{job:#}"
+        );
+        // Never merged: the room branch did not move.
+        assert_eq!(git_out(project, &["log", "--format=%s", "-1"])?, "base");
+        Ok(job)
+    }
+
+    #[test]
+    fn hard_cap_is_a_stop_not_a_violation() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        let error = call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Do the task",
+            |run_room, _, _, _, _| {
+                for name in ["a.rs", "b.rs"] {
+                    fs::write(run_room.workspace().join(name), "work\n")?;
+                }
+                turn(
+                    Some("sess-cap"),
+                    Some("half done"),
+                    Usage {
+                        input_tokens: 900_000_000,
+                        ..Usage::default()
+                    },
+                )
+            },
+        )
+        .err()
+        .context("the call passed its hard cap")?;
+        assert!(error.is::<roles::HardCapReached>(), "{error:#}");
+        assert!(!format!("{error:#}").contains("Job worktree retained at"));
+
+        let job = assert_stopped(&room, &project, "hard_token_cap", &["a.rs", "b.rs"])?;
+        assert_eq!(job["stop"]["before_or_after"], "after");
+        assert!(
+            job["stop"]["limit"]
+                .as_str()
+                .is_some_and(|limit| limit.contains("hard token cap")),
+            "{job:#}"
+        );
+        assert!(job["work"]["tokens"].as_u64() >= Some(900_000_000));
+        assert_eq!(job["work"]["depth"], 1);
+        assert_eq!(job["partial_work"], true);
+        // The session is marked interrupted: a later `continue` does not resume it blindly.
+        let marker = fs::read_to_string(room.path().join(".codex.interrupted"))?;
+        assert!(marker.contains("sess-cap"), "{marker}");
+        // A sync call answers the leader directly. Run in the background (what the detached
+        // runner records), the stop is logged as an event that carries the leader's ask.
+        let id = job["id"].as_str().unwrap();
+        assert!(crate::events::load(room.path()).is_empty());
+        let record = room.path().join(format!("jobs/{id}.json"));
+        let mut background = job.clone();
+        background["background"] = true.into();
+        fs::write(&record, serde_json::to_vec(&background)?)?;
+        Jobs::new(&room).sync_events(true)?;
+        let event = crate::events::load(room.path())
+            .into_iter()
+            .find(|event| event.kind == crate::events::Kind::StoppedAtLimit)
+            .context("stopped_at_limit event")?;
+        assert_eq!(
+            event.line,
+            format!("{id}: stopped at limit (saved: roomia/job/{id})")
+        );
+        let text = event.text.context("event text")?;
+        assert!(text.contains("was stopped at a limit"), "{text}");
+        assert!(text.contains("Changed: 2 files, +2 -0."), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn share_reached_ends_stopped_at_limit() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        let error = call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Do the task",
+            |run_room, _, _, _, _| {
+                fs::write(run_room.workspace().join("guard.rs"), "work\n")?;
+                Err(crate::share_watch::ShareReached(
+                    "codex is rising about 9.3 points a minute and would cross its cap before \
+                     the next reading: 5h window 85% cap"
+                        .into(),
+                    true,
+                )
+                .into())
+            },
+        )
+        .err()
+        .context("the cap guard stopped the call")?;
+        assert!(error.is::<crate::share_watch::ShareReached>(), "{error:#}");
+        let job = assert_stopped(&room, &project, "cap_guard", &["guard.rs"])?;
+        assert_eq!(job["stop"]["before_or_after"], "before");
+        assert_eq!(job["stop"]["limit"], "codex 5h window 85% cap");
+        assert!(
+            job["stop"]["reading"]
+                .as_str()
+                .is_some_and(|reading| reading.starts_with("codex is rising")),
+            "{job:#}"
+        );
+        assert!(job.get("limit_hit").is_none(), "{job:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn provider_refusal_after_work_is_a_stop_and_before_work_a_limit_hit() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Do the task",
+            |run_room, _, _, _, _| {
+                fs::write(run_room.workspace().join("w.rs"), "work\n")?;
+                Err(crate::adapters::devin::QuotaRefused.into())
+            },
+        )
+        .err()
+        .context("the provider refused")?;
+        let job = assert_stopped(&room, &project, "provider_window", &["w.rs"])?;
+        assert_eq!(job["stop"]["account"], "codex");
+
+        // Refused before any work: `limit_hit`, as before C13.
+        let (temp, room, _project) = git_room()?;
+        call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Do the task",
+            |_, _, _, _, _| Err(crate::adapters::devin::QuotaRefused.into()),
+        )
+        .err()
+        .context("the provider refused")?;
+        let job = only_job(&room)?;
+        assert_eq!(job["status"], "limit_hit", "{job:#}");
+        assert!(job.get("stop").is_none() && job.get("work").is_none());
+        Ok(())
+    }
+
+    fn job_record(room: &Room, id: &str) -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            room.path().join(format!("jobs/{id}.json")),
+        )?)?)
+    }
+
+    fn checkout_files(root: &Path) -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if !name.starts_with('.') {
+                files.push(name);
+            }
+        }
+        files.sort();
+        Ok(files)
+    }
+
+    /// The vypr0 to bz62h failure: a job stopped at the hard cap after writing files, and its
+    /// continuation started from a clean checkout. With `from_saved` the next job starts from
+    /// the saved commit and sees every file.
+    #[test]
+    fn vypr0_bz62h_continuation_sees_saved_work() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        let names = ["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs"];
+        call(
+            "codex",
+            &room,
+            &checkout_config(&temp),
+            "Write five files",
+            |run_room, _, _, _, _| {
+                for name in names {
+                    fs::write(run_room.workspace().join(name), name)?;
+                }
+                turn(
+                    Some("sess-a"),
+                    Some("ran out"),
+                    Usage {
+                        input_tokens: 900_000_000,
+                        ..Usage::default()
+                    },
+                )
+            },
+        )
+        .err()
+        .context("job A passed its hard cap")?;
+        let parent = assert_stopped(&room, &project, "hard_token_cap", &names)?;
+        let parent_id = parent["id"].as_str().unwrap().to_owned();
+
+        // Job B starts from A's saved work in a fresh session.
+        let config = Config {
+            from_saved: Some(parent_id.clone()),
+            ..checkout_config(&temp)
+        };
+        let (mut seen, mut prompt_seen) = (Vec::new(), String::new());
+        call(
+            "codex",
+            &room,
+            &config,
+            "Finish it",
+            |run_room, _, _, _, prompt| {
+                seen = checkout_files(&run_room.workspace())?;
+                prompt_seen = prompt.to_owned();
+                turn(Some("sess-b"), Some("looked"), Usage::default())
+            },
+        )?;
+        assert_eq!(seen, ["f1.rs", "f2.rs", "f3.rs", "f4.rs", "f5.rs", "seed"]);
+        assert!(
+            prompt_seen.contains(&format!(
+                "Your checkout starts from the saved work of job {parent_id}: f1.rs, f2.rs, \
+                 f3.rs, f4.rs, f5.rs, +5 -0."
+            )),
+            "{prompt_seen}"
+        );
+        let child_id = fs::read_dir(room.path().join("jobs"))?
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                let id = path.file_stem()?.to_str()?.to_owned();
+                (path.extension() == Some(OsStr::new("json")) && id != parent_id).then_some(id)
+            })
+            .next()
+            .context("job B")?;
+        let child = job_record(&room, &child_id)?;
+        assert_eq!(child["from_saved"], parent_id.as_str(), "{child:#}");
+        assert_eq!(child["chain"], json!([parent_id]), "{child:#}");
+
+        // Without saved work the call is refused before the agent runs: no clean checkout.
+        let mut ran = false;
+        let config = Config {
+            from_saved: Some(child_id.clone()),
+            ..checkout_config(&temp)
+        };
+        let error = call("codex", &room, &config, "Again", |_, _, _, _, _| {
+            ran = true;
+            turn(None, Some("x"), Usage::default())
+        })
+        .err()
+        .context("from_saved without saved work")?;
+        assert!(!ran);
+        assert!(
+            format!("{error:#}").contains(&format!("job {child_id} has no saved work")),
+            "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scope_violation_still_fails() -> Result<()> {
+        let (temp, room, project) = git_room()?;
+        let config = Config {
+            role: Some("viewer".into()),
+            ..checkout_config(&temp)
+        };
+        let error = call(
+            "codex",
+            &room,
+            &config,
+            "Do the task",
+            |run_room, _, _, _, _| {
+                // A viewer writes only its report under deliverables/.
+                fs::write(run_room.workspace().join("outside.rs"), "edit\n")?;
+                turn(
+                    Some("sess-viewer"),
+                    Some("done"),
+                    Usage {
+                        input_tokens: 900_000_000,
+                        ..Usage::default()
+                    },
+                )
+            },
+        )
+        .err()
+        .context("the violation failed the call")?;
+        assert!(!error.is::<roles::HardCapReached>(), "{error:#}");
+        let job = only_job(&room)?;
+        assert_eq!(job["status"], "failed", "{job:#}");
+        assert!(job["violation"].is_string(), "{job:#}");
+        assert!(
+            job.get("stop").is_none() && job.get("work").is_none(),
+            "{job:#}"
+        );
+        assert!(!room.path().join("saved").exists());
+        let branches = git_out(&project, &["branch", "--list", "roomia/job/*"])?;
+        assert!(branches.is_empty(), "{branches}");
         Ok(())
     }
 }

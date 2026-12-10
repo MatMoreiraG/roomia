@@ -364,6 +364,27 @@ pub(crate) fn weighted_tokens(usage: crate::adapter::Usage) -> u64 {
         .saturating_add(usage.output_tokens)
 }
 
+/// The call passed its role's hard token cap. Roomia stops the job there and saves its work
+/// (C13): the job ends `stopped_at_limit`, not `failed`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardCapReached {
+    pub role: String,
+    pub tokens: u64,
+    pub cap: u64,
+}
+
+impl fmt::Display for HardCapReached {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} role hard token cap exceeded: {} > {}",
+            self.role, self.tokens, self.cap
+        )
+    }
+}
+
+impl std::error::Error for HardCapReached {}
+
 impl Resolved {
     /// Claude asks before running cargo even with an open shell; an operator that edits the
     /// workspace builds and tests without asking.
@@ -382,14 +403,21 @@ impl Resolved {
             && self.protection.isolated.is_none()
     }
 
-    pub(crate) fn check_usage(&self, usage: crate::adapter::Usage) -> Result<()> {
+    /// Errors with [`HardCapReached`] once the call's weighted tokens pass the role's hard cap:
+    /// a stop at a limit (C13), not a scope violation.
+    pub(crate) fn check_usage(
+        &self,
+        usage: crate::adapter::Usage,
+    ) -> std::result::Result<(), HardCapReached> {
         let tokens = weighted_tokens(usage);
         let cap = self.capabilities.token_cap();
-        ensure!(
-            tokens <= cap,
-            "{} role hard token cap exceeded: {tokens} > {cap}",
-            self.name,
-        );
+        if tokens > cap {
+            return Err(HardCapReached {
+                role: self.name.clone(),
+                tokens,
+                cap,
+            });
+        }
         Ok(())
     }
 

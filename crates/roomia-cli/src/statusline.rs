@@ -308,7 +308,8 @@ fn render(
                 }
                 Status::Done => 107,
                 Status::Failed | Status::Timeout | Status::Blocked => 203,
-                Status::LimitHit => 214,
+                // C13 part 2 owns the final colour of a job stopped at a limit.
+                Status::LimitHit | Status::StoppedAtLimit => 214,
             };
             // A failure keeps its run time and adds how long ago it failed: `41s (5s)`.
             let failed_for = job

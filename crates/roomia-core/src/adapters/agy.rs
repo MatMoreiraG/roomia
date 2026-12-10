@@ -280,6 +280,19 @@ pub const LEAD_SESSIONS: crate::leaders::SessionSupport = crate::leaders::Sessio
 mod tests {
     use super::*;
 
+    /// C13: an agy quota refusal is a limit like the other providers' (`limit_hit` before any
+    /// work), and a stop at the provider window once the job did work.
+    #[test]
+    fn agy_quota_refused_is_a_limit() {
+        let error = anyhow::Error::new(QuotaRefused(None)).context("the call failed");
+        assert!(crate::jobs::is_limit(&error));
+        assert!(crate::jobs::Stop::from_error(&error, "agy", false).is_none());
+        let stop = crate::jobs::Stop::from_error(&error, "agy", true).expect("a stop");
+        assert_eq!(stop.kind, crate::jobs::StopKind::ProviderWindow);
+        assert_eq!(stop.account, "agy");
+        assert_eq!(stop.reading, "agy quota exhausted (429)");
+    }
+
     #[test]
     fn checks_leader_conversation_files() -> Result<()> {
         let dir = tempfile::tempdir()?;

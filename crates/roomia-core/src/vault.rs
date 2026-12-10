@@ -20,7 +20,7 @@
 
 mod audit;
 mod config;
-mod coverage;
+pub(crate) mod coverage;
 pub mod garden;
 mod generated;
 pub mod index;

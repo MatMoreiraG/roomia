@@ -35,6 +35,7 @@ use crate::{
     state::UnlockOnDrop,
     vault::{ChangedPath, JobNote, Landing, Vault, changed_paths},
     view::{JobView, Options},
+    workspace::{SavedStart, SavedWork},
 };
 
 const RECENT_HANDOFFS: usize = 20;
@@ -71,6 +72,10 @@ pub enum Status {
     LimitHit,
     /// The merge could not land (conflict, failed tests, moved branch). Terminal.
     Blocked,
+    /// Roomia stopped the running job at a limit (a cap guard, a provider window or the hard
+    /// token cap), saved its work and asked the leader what to do with the rest (C13). Unlike
+    /// `LimitHit`, which means refused before any work was done.
+    StoppedAtLimit,
 }
 
 impl Status {
@@ -92,10 +97,12 @@ impl Status {
             (Self::Blocked, Some(chair)) => format!("chair {chair} (blocked)"),
             (Self::Blocked, None) => "blocked".into(),
             (Self::Done, Some(chair)) => format!("chair {chair} (done)"),
+            (Self::StoppedAtLimit, Some(chair)) => format!("chair {chair} (stopped at limit)"),
             (_, Some(chair)) => format!("chair {chair} (failed)"),
             (Self::Running, None) => "running".into(),
             (Self::Handoff, None) => "handoff".into(),
             (Self::Done, None) => "done".into(),
+            (Self::StoppedAtLimit, None) => "stopped at limit".into(),
             _ => "failed".into(),
         }
     }
@@ -232,6 +239,250 @@ pub(crate) struct Job {
     merge_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     merge_retried: bool,
+    /// Why roomia stopped the job at a limit (C13). Facts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop: Option<Stop>,
+    /// Where the work of a job stopped at a limit was saved (C13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work: Option<SavedWork>,
+    /// The job whose saved work this job's checkout started from (`from_saved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_saved: Option<String>,
+    /// The `from_saved` jobs before this one, oldest first; its depth is the length.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chain: Vec<String>,
+}
+
+// C13, stop at a limit and hand back. The core API the CLI half builds on; keep it stable:
+// - `Status::StoppedAtLimit` (`stopped_at_limit`): the job record has `stop` (`Stop`) and, when
+//   it ran in a job checkout, `work` (`workspace::SavedWork`). Job views and results add
+//   `stop`, `work`, the leader's ask in `message`, and `from_saved`, `chain`, `depth`; the
+//   result of a stopped job is an error whose text is that ask.
+// - `events::Kind::StoppedAtLimit`: `line` is `{id}: stopped at limit (saved: {branch})` or
+//   `(nothing saved)`, and `Event::text` holds the ask.
+// - `adapter::Config::from_saved`: the call's checkout starts from that job's saved commit;
+//   `Jobs::saved_start` refuses, before any spend, with "job {id} has no saved work".
+// - `Jobs::resolve_job_id` and `workspace::recovery_for`: the Git steps for `--recover`.
+
+/// Which limit stopped a running job (C13).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopKind {
+    /// Roomia's own quota cap (`budgets.toml`, the room's caps) through the share watch.
+    CapGuard,
+    /// The provider refused for a full usage window after the job had done work.
+    ProviderWindow,
+    /// The role's hard token cap.
+    HardTokenCap,
+}
+
+impl StopKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::CapGuard => "cap_guard",
+            Self::ProviderWindow => "provider_window",
+            Self::HardTokenCap => "hard_token_cap",
+        }
+    }
+}
+
+/// Whether the job stopped before crossing the limit or once it was crossed.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeforeOrAfter {
+    Before,
+    After,
+}
+
+/// The `stop` record of a job stopped at a limit: facts only, no option list, no ranking.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Stop {
+    pub kind: StopKind,
+    pub account: String,
+    pub limit: String,
+    /// The guard's own sentence.
+    pub reading: String,
+    pub at: DateTime<Utc>,
+    pub before_or_after: BeforeOrAfter,
+}
+
+impl Stop {
+    /// The stop a limit error stands for, or `None` for any other error. A provider refusal is
+    /// only a stop once the job did work; before that it stays `limit_hit`.
+    pub(crate) fn from_error(error: &anyhow::Error, account: &str, did_work: bool) -> Option<Self> {
+        let (kind, limit, reading, before_or_after) =
+            if let Some(cap) = error.downcast_ref::<crate::roles::HardCapReached>() {
+                (
+                    StopKind::HardTokenCap,
+                    format!(
+                        "{} hard token cap ({} role)",
+                        tokens_short(cap.cap),
+                        cap.role
+                    ),
+                    cap.to_string(),
+                    BeforeOrAfter::After,
+                )
+            } else if let Some(share) = error.downcast_ref::<crate::share_watch::ShareReached>() {
+                let limit = share
+                    .0
+                    .rsplit_once(": ")
+                    .map_or("quota cap", |(_, limit)| limit);
+                (
+                    StopKind::CapGuard,
+                    format!("{account} {limit}"),
+                    share.0.clone(),
+                    if share.1 {
+                        BeforeOrAfter::Before
+                    } else {
+                        BeforeOrAfter::After
+                    },
+                )
+            } else if did_work
+                && (error.is::<claude::QuotaRefused>()
+                    || error.is::<devin::QuotaRefused>()
+                    || error.is::<agy::QuotaRefused>()
+                    || error.is::<opencode::FreeLimit>())
+            {
+                let reading = error
+                    .chain()
+                    .find(|cause| {
+                        cause.is::<claude::QuotaRefused>()
+                            || cause.is::<devin::QuotaRefused>()
+                            || cause.is::<agy::QuotaRefused>()
+                            || cause.is::<opencode::FreeLimit>()
+                    })
+                    .map_or_else(|| format!("{error}"), ToString::to_string);
+                (
+                    StopKind::ProviderWindow,
+                    "provider usage window".to_owned(),
+                    events::first_line(&reading, 300),
+                    BeforeOrAfter::After,
+                )
+            } else {
+                return None;
+            };
+        Some(Self {
+            kind,
+            account: account.to_owned(),
+            limit,
+            reading,
+            at: Utc::now(),
+            before_or_after,
+        })
+    }
+}
+
+/// `3.0M`, `360k`, `950`.
+fn tokens_short(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// The ask to the leader for a job stopped at a limit (C13): the facts of the stop, where the
+/// work is, and the question. It names no other agent and recommends nothing.
+fn stopped_message(job: &Job) -> Option<String> {
+    let stop = job.stop.as_ref()?;
+    let stopped = match stop.before_or_after {
+        BeforeOrAfter::Before => "stopped before",
+        BeforeOrAfter::After => "was stopped at",
+    };
+    let at = stop.at.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+    let mut text = format!(
+        "Job {} ({}, {}) {stopped} a limit.\nLimit: {} on {}. Reading: \"{}\". Stopped {at}.\n",
+        job.id,
+        job.agent,
+        events::first_line(&job.task, 60),
+        stop.limit,
+        stop.account,
+        stop.reading.trim(),
+    );
+    let Some(work) = &job.work else {
+        text.push_str(
+            "Work saved: nothing; the job ran in the shared checkout, so its files stay there.\n",
+        );
+        text.push_str("What should happen to the rest of this task? You decide within the limits already configured.");
+        return Some(text);
+    };
+    let patch = work
+        .patch
+        .as_ref()
+        .map(|patch| display_patch(patch))
+        .unwrap_or_else(|| "none".into());
+    match (&work.branch, &work.commit) {
+        (Some(branch), Some(commit)) => text.push_str(&format!(
+            "Work saved: branch {branch} at {} (base {}); patch {patch}; worktree {}.\n",
+            short_sha(commit),
+            short_sha(&work.base),
+            work.worktree.display()
+        )),
+        _ if !work.blocked_by_scan.is_empty() => text.push_str(&format!(
+            "Work not committed: the scan found {}; worktree {} (base {}).\n",
+            work.blocked_by_scan.join(", "),
+            work.worktree.display(),
+            short_sha(&work.base)
+        )),
+        _ => text.push_str(&format!(
+            "Work saved: nothing to commit; worktree {} (base {}).\n",
+            work.worktree.display(),
+            short_sha(&work.base)
+        )),
+    }
+    let diff_stat = if work.diff_stat.is_empty() {
+        "+0 -0"
+    } else {
+        &work.diff_stat
+    };
+    let nested = if work.nested_git.is_empty() {
+        "none".to_owned()
+    } else {
+        work.nested_git.join(", ")
+    };
+    text.push_str(&format!(
+        "Changed: {} files, {diff_stat}. Build: {}. Not committed: {nested}.\n",
+        work.files.len(),
+        work.build.name()
+    ));
+    let minutes = (work.seconds / 60.0).round() as u64;
+    let chain = if work.chain.is_empty() {
+        String::new()
+    } else {
+        let mut ids = work.chain.clone();
+        ids.push(job.id.clone());
+        format!(
+            "\nThis is step {} of chain {}.",
+            work.depth,
+            ids.join(" > ")
+        )
+    };
+    text.push_str(&format!(
+        "Last progress: \"{}\". Used {} tokens in {minutes} min.{chain}\n",
+        work.last_progress.as_deref().unwrap_or("none"),
+        tokens_short(work.tokens),
+    ));
+    text.push_str(
+        "What should happen to the rest of this task? You decide within the limits already configured.",
+    );
+    Some(text)
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// The patch path as the leader reads it: from the project root when it is inside it.
+fn display_patch(path: &Path) -> String {
+    let shown = path
+        .ancestors()
+        .find(|dir| dir.file_name() == Some(OsStr::new(".roomia")))
+        .and_then(|room| room.parent())
+        .and_then(|project| path.strip_prefix(project).ok())
+        .unwrap_or(path);
+    shown.display().to_string()
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -354,6 +605,10 @@ impl Job {
             merge_started: None,
             merge_seconds: None,
             merge_retried: false,
+            stop: None,
+            work: None,
+            from_saved: None,
+            chain: Vec::new(),
         }
     }
 
@@ -396,6 +651,7 @@ impl Job {
             _ if cancelled => events::Kind::Cancelled,
             Status::Done => events::Kind::Finished,
             Status::Blocked => events::Kind::Blocked,
+            Status::StoppedAtLimit => events::Kind::StoppedAtLimit,
             _ => events::Kind::Failed,
         };
         let mut line = format!(
@@ -404,12 +660,26 @@ impl Job {
             self.label(),
             events::first_line(&self.task, 80)
         );
-        if self.status != Status::Done
+        let mut text = None;
+        if kind == events::Kind::StoppedAtLimit {
+            // C13: the short line for the channel batch, the full ask in `text`.
+            let saved = self
+                .work
+                .as_ref()
+                .and_then(|work| work.branch.as_deref())
+                .map_or_else(
+                    || "nothing saved".to_owned(),
+                    |branch| format!("saved: {branch}"),
+                );
+            line = format!("{}: stopped at limit ({saved})", self.id);
+            text = stopped_message(self);
+        } else if self.status != Status::Done
             && let Some(error) = &self.error
         {
             line.push_str(&format!(" ({})", events::first_line(error, 120)));
         }
         Some(events::Event {
+            text,
             seq: 0,
             at: finished,
             kind,
@@ -2109,6 +2379,10 @@ impl Jobs {
             merge_started: None,
             merge_seconds: None,
             merge_retried: false,
+            stop: None,
+            work: None,
+            from_saved: None,
+            chain: Vec::new(),
         })?;
         Ok(instruction)
     }
@@ -2432,7 +2706,7 @@ impl Jobs {
         let late_output = run
             .as_ref()
             .err()
-            .filter(|_| job.violation.is_none())
+            .filter(|_| job.violation.is_none() && job.stop.is_none())
             .filter(|error| {
                 !error.is::<crate::adapter::CallTimeout>()
                     && !error.is::<crate::adapter::WorktreeSealFailed>()
@@ -2465,23 +2739,23 @@ impl Jobs {
             (Err(error), None) => {
                 job.status = match error {
                     _ if job.violation.is_some() => Status::Failed,
+                    // C13: roomia stopped the running job at a limit and saved its work.
+                    _ if job.stop.is_some() => Status::StoppedAtLimit,
                     error if error.is::<crate::adapter::CallTimeout>() => Status::Timeout,
                     // The check gate stopped the job: its checkout and saved result stay, so
                     // the leader reads the digest and `roomia merge retry` can still land it.
                     error if error.is::<crate::adapter::CheckBlocked>() => Status::Blocked,
-                    error
-                        if error.is::<crate::adapters::opencode::FreeLimit>()
-                            || error.is::<crate::adapters::devin::QuotaRefused>()
-                            || error.is::<crate::adapters::claude::QuotaRefused>()
-                            || error.is::<crate::quota::LimitReached>() =>
-                    {
-                        Status::LimitHit
-                    }
+                    error if is_limit(error) => Status::LimitHit,
                     _ => Status::Failed,
                 };
                 job.limit_hit |= job.status == Status::LimitHit;
                 job.partial_work = job.violation.is_none()
                     && (job.changes.is_some() || has_retained_worktree(&job));
+                if job.status == Status::StoppedAtLimit {
+                    // The recovery steps stay with `roomia job ID --recover`, out of job text.
+                    job.workspace_warning
+                        .take_if(|warning| warning.starts_with(RETAINED_PREFIX));
+                }
                 job.error = Some(match error.downcast_ref::<crate::adapter::CheckBlocked>() {
                     Some(blocked) => format!(
                         "{blocked}\nThe job checkout is kept: fix it there and run `roomia merge \
@@ -2916,6 +3190,89 @@ impl Jobs {
         }
         update_cli(|cli| *cli = CliProgress::default());
         Ok(job.chair)
+    }
+
+    /// Records why roomia stopped the job at a limit and where its work was saved (C13). The
+    /// job's chain and depth go into the work record, with its last progress line.
+    pub(crate) fn record_stop(
+        &self,
+        id: &str,
+        stop: Stop,
+        mut work: Option<SavedWork>,
+    ) -> Result<()> {
+        let _lock = self.lock()?;
+        let mut job = self.read(id)?;
+        if let Some(work) = work.as_mut() {
+            work.chain.clone_from(&job.chain);
+            work.depth = job.chain.len() + 1;
+            if work.last_progress.is_none() {
+                work.last_progress = self
+                    .path(id, "log")
+                    .ok()
+                    .and_then(|log| progress_tail(&log, 64 * 1024))
+                    .map(|line| events::first_line(&line, 160));
+            }
+        }
+        job.stop = Some(stop);
+        job.work = work;
+        self.save(&job)
+    }
+
+    /// The full job ID for a chair (`3X`), `id ID`, a bare ID or an ID prefix.
+    pub fn resolve_job_id(&self, selector: &str) -> Result<String> {
+        self.resolve(selector)
+            .or_else(|_| self.resolve_id(selector))
+    }
+
+    /// Whether roomia recorded a stop at a limit for the job.
+    pub(crate) fn stopped_at_limit(&self, id: &str) -> bool {
+        self.read(id).is_ok_and(|job| job.stop.is_some())
+    }
+
+    /// Where a `from_saved` call starts: the saved commit of `selector`'s job. Refused, before
+    /// any spend, when the job has no saved work or its branch is gone.
+    pub fn saved_start(&self, room: &Room, selector: &str) -> Result<SavedStart> {
+        let id = self
+            .resolve(selector)
+            .or_else(|_| self.resolve_id(selector))
+            .with_context(|| format!("job {selector} has no saved work"))?;
+        let job = self.read(&id)?;
+        let saved = job.work.as_ref().and_then(|work| {
+            let commit = work.commit.clone()?;
+            crate::workspace::saved_branch_at(room, &id, &commit).then(|| SavedStart {
+                job: id.clone(),
+                commit,
+                base: work.base.clone(),
+            })
+        });
+        saved.with_context(|| format!("job {id} has no saved work"))
+    }
+
+    /// Records that the job's checkout starts from the saved work of `parent` (`from_saved`):
+    /// its chain is the parent's chain plus the parent.
+    pub(crate) fn record_from_saved(&self, id: &str, parent: &str) -> Result<SavedWork> {
+        let _lock = self.lock()?;
+        let parent_job = self.read(parent)?;
+        let work = parent_job
+            .work
+            .clone()
+            .with_context(|| format!("job {parent} has no saved work"))?;
+        let mut job = self.read(id)?;
+        job.from_saved = Some(parent.to_owned());
+        job.chain = parent_job.chain.clone();
+        job.chain.push(parent.to_owned());
+        self.save(&job)?;
+        Ok(work)
+    }
+
+    /// A continued job (`continue: ID`) whose earlier job has saved work it does not start
+    /// from: the fact line that says so, so the clean checkout is never silent.
+    pub(crate) fn unused_saved_work(&self, parent: &str) -> Option<String> {
+        let job = self.read(parent).ok()?;
+        let branch = job.work.as_ref()?.branch.clone()?;
+        Some(format!(
+            "Your checkout starts from a clean checkout; job {parent} has saved work on {branch}."
+        ))
     }
 
     pub(crate) fn record_limit_hit(&self, id: &str) -> Result<()> {
@@ -3655,8 +4012,13 @@ impl Jobs {
                 if let Some(salvage) = self.salvage_offer(job) {
                     result["salvage"] = salvage;
                 }
+                add_stop_facts(&mut result, job);
                 Ok(result)
             }
+            Status::StoppedAtLimit if job.stop.is_some() => Err(anyhow::anyhow!(
+                "{}",
+                stopped_message(job).unwrap_or_default()
+            )),
             _ => Err(anyhow::anyhow!(
                 "{}: {}{}",
                 job.label(),
@@ -3811,7 +4173,7 @@ impl Jobs {
         ensure!(
             matches!(
                 job.status,
-                Status::Failed | Status::Timeout | Status::LimitHit
+                Status::Failed | Status::Timeout | Status::LimitHit | Status::StoppedAtLimit
             ),
             "{} is {:?}: job_continue resumes a job that failed, timed out or hit a limit; \
              call_agent with continue set to its ID resumes any other finished job",
@@ -3856,7 +4218,10 @@ impl Jobs {
                 ensure!(
                     matches!(
                         job.status,
-                        Status::Failed | Status::Timeout | Status::LimitHit
+                        Status::Failed
+                            | Status::Timeout
+                            | Status::LimitHit
+                            | Status::StoppedAtLimit
                     ),
                     "{} is {:?}: only a job that failed, timed out or hit a limit can be \
                      salvaged",
@@ -3895,7 +4260,7 @@ impl Jobs {
     fn salvage_offer(&self, job: &Job) -> Option<Value> {
         if !matches!(
             job.status,
-            Status::Failed | Status::Timeout | Status::LimitHit
+            Status::Failed | Status::Timeout | Status::LimitHit | Status::StoppedAtLimit
         ) || job.stopping
         {
             return None;
@@ -4133,7 +4498,27 @@ impl Jobs {
         if job.partial_work {
             view["partial_work"] = true.into();
         }
+        add_stop_facts(&mut view, job);
         Ok(view)
+    }
+}
+
+/// The C13 fields of a job view or result: `stop`, `work`, the ask in `message`, and where a
+/// `from_saved` job started.
+fn add_stop_facts(view: &mut Value, job: &Job) {
+    if let Some(stop) = &job.stop {
+        view["stop"] = json!(stop);
+    }
+    if let Some(work) = &job.work {
+        view["work"] = json!(work);
+    }
+    if let Some(message) = stopped_message(job) {
+        view["message"] = message.into();
+    }
+    if let Some(parent) = &job.from_saved {
+        view["from_saved"] = parent.clone().into();
+        view["chain"] = json!(job.chain);
+        view["depth"] = (job.chain.len() + 1).into();
     }
 }
 
@@ -4224,10 +4609,27 @@ fn finish_merge_timing_at(job: &mut Job, now: DateTime<Utc>) {
     }
 }
 
+/// How `Worktree::recovery` starts; older records only say a checkout was kept this way.
+const RETAINED_PREFIX: &str = "Job worktree retained at ";
+
 fn has_retained_worktree(job: &Job) -> bool {
-    job.workspace_warning
-        .as_deref()
-        .is_some_and(|warning| warning.starts_with("Job worktree retained at "))
+    job.work.is_some()
+        || job
+            .workspace_warning
+            .as_deref()
+            .is_some_and(|warning| warning.starts_with(RETAINED_PREFIX))
+}
+
+/// The limit errors: a refusal or stop for quota, a cap or the hard token cap. Without a `stop`
+/// record (refused before any work) the job ends `limit_hit`.
+pub(crate) fn is_limit(error: &anyhow::Error) -> bool {
+    error.is::<opencode::FreeLimit>()
+        || error.is::<devin::QuotaRefused>()
+        || error.is::<claude::QuotaRefused>()
+        || error.is::<agy::QuotaRefused>()
+        || error.is::<crate::quota::LimitReached>()
+        || error.is::<crate::share_watch::ShareReached>()
+        || error.is::<crate::roles::HardCapReached>()
 }
 
 fn stop_lesson(error: &anyhow::Error) -> Option<&'static str> {
@@ -5598,7 +6000,7 @@ mod tests {
         }
         let timeout = crate::adapter::CallTimeout::Hard(Duration::from_secs(10)).into();
         jobs.finish("timeout", Err(&timeout))?;
-        let quota = crate::share_watch::ShareReached("fixture cap".into()).into();
+        let quota = crate::share_watch::ShareReached("fixture cap".into(), false).into();
         jobs.finish("quota", Err(&quota))?;
 
         let red = "test result: FAILED. 1 passed; 1 failed; 0 ignored";
@@ -6871,5 +7273,278 @@ mod tests {
         }
         job.merge = None;
         assert!(!job.merge_landed());
+    }
+
+    // C13: jobs stopped at a limit.
+
+    fn sample_stop(at: DateTime<Utc>) -> Stop {
+        Stop {
+            kind: StopKind::CapGuard,
+            account: "claude3".into(),
+            limit: "claude3 5h window cap (budgets.toml)".into(),
+            reading: "claude3 is rising about 9.3 points a minute and would cross its cap \
+                      before the next reading"
+                .into(),
+            at,
+            before_or_after: BeforeOrAfter::After,
+        }
+    }
+
+    fn sample_work(project: &Path, id: &str, files: usize) -> SavedWork {
+        SavedWork {
+            branch: Some(format!("roomia/job/{id}")),
+            commit: Some(format!("a1b2c3d{}", "0".repeat(33))),
+            base: format!("522fac7{}", "0".repeat(33)),
+            patch: Some(project.join(format!(".roomia/saved/{id}.patch"))),
+            worktree: PathBuf::from(format!("/var/roomia/worktrees/{id}")),
+            files: (1..=files).map(|n| format!("src/f{n}.rs")).collect(),
+            diff_stat: "+214 -38".into(),
+            last_progress: Some("wiring the parser into view.rs".into()),
+            tokens: 6_900_000,
+            seconds: 900.0,
+            depth: 1,
+            ..SavedWork::default()
+        }
+    }
+
+    #[test]
+    fn stopped_message_has_facts_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().canonicalize()?;
+        let room = Room::init(&project)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let at = DateTime::parse_from_rfc3339("2026-12-09T13:19:00Z")?.with_timezone(&Utc);
+        let mut job = Job::running("660de".into(), "claude3", &Config::default(), "T51", 1);
+        job.background = Some(true);
+        job.stop = Some(sample_stop(at));
+        job.work = Some(sample_work(&project, "660de", 6));
+        job.status = Status::StoppedAtLimit;
+        job.finished = Some(at);
+        job.error = Some("claude3 is rising".into());
+
+        let message = stopped_message(&job).context("message")?;
+        let local = at.with_timezone(&Local).format("%Y-%m-%d %H:%M");
+        assert_eq!(
+            message,
+            format!(
+                "Job 660de (claude3, T51) was stopped at a limit.\n\
+                 Limit: claude3 5h window cap (budgets.toml) on claude3. Reading: \"claude3 is \
+                 rising about 9.3 points a minute and would cross its cap before the next \
+                 reading\". Stopped {local}.\n\
+                 Work saved: branch roomia/job/660de at a1b2c3d (base 522fac7); patch \
+                 .roomia/saved/660de.patch; worktree /var/roomia/worktrees/660de.\n\
+                 Changed: 6 files, +214 -38. Build: unknown. Not committed: none.\n\
+                 Last progress: \"wiring the parser into view.rs\". Used 6.9M tokens in 15 min.\n\
+                 What should happen to the rest of this task? You decide within the limits \
+                 already configured."
+            )
+        );
+        // Facts only: no other agent, no advice.
+        let lower = message.to_lowercase();
+        for word in [
+            "recommend",
+            "try",
+            "should use",
+            "codex",
+            "gemini",
+            "devin",
+            "opencode",
+            "owner",
+        ] {
+            assert!(!lower.contains(word), "{word}: {message}");
+        }
+
+        // The record keeps its names on disk, and the event carries the short line and the ask.
+        jobs.save(&job)?;
+        let saved: Value = serde_json::from_slice(&fs::read(jobs.path("660de", "json")?)?)?;
+        assert_eq!(saved["status"], "stopped_at_limit");
+        assert_eq!(saved["stop"]["kind"], "cap_guard");
+        assert_eq!(saved["stop"]["before_or_after"], "after");
+        assert_eq!(saved["work"]["build"], "unknown");
+        let event = job.event().context("event")?;
+        assert_eq!(event.kind, events::Kind::StoppedAtLimit);
+        assert_eq!(
+            event.line,
+            "660de: stopped at limit (saved: roomia/job/660de)"
+        );
+        assert_eq!(event.text.as_deref(), Some(message.as_str()));
+        assert_eq!(Status::StoppedAtLimit.label(None), "stopped at limit");
+        assert_eq!(
+            Status::StoppedAtLimit.label(Some(3)),
+            "chair 3 (stopped at limit)"
+        );
+
+        // Stopped before the limit, nothing to save.
+        job.stop.as_mut().unwrap().before_or_after = BeforeOrAfter::Before;
+        job.work = Some(SavedWork {
+            files: Vec::new(),
+            diff_stat: "+0 -0".into(),
+            branch: None,
+            commit: None,
+            patch: None,
+            ..sample_work(&project, "660de", 0)
+        });
+        let message = stopped_message(&job).context("message")?;
+        assert!(message.starts_with("Job 660de (claude3, T51) stopped before a limit."));
+        assert!(
+            message.contains("Work saved: nothing to commit; worktree"),
+            "{message}"
+        );
+        assert!(message.contains("Changed: 0 files, +0 -0."), "{message}");
+        assert_eq!(
+            job.event().context("event")?.line,
+            "660de: stopped at limit (nothing saved)"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chain_depth_recorded() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().canonicalize()?;
+        let room = Room::init(&project)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let at = Utc::now();
+        for id in ["a1", "b2", "c3"] {
+            let job = Job::running(id.into(), "codex", &Config::default(), "task", 1);
+            jobs.save(&job)?;
+        }
+        jobs.record_stop("a1", sample_stop(at), Some(sample_work(&project, "a1", 2)))?;
+        assert!(jobs.stopped_at_limit("a1"));
+        assert!(!jobs.stopped_at_limit("b2"));
+        assert_eq!(jobs.read("a1")?.work.unwrap().depth, 1);
+        // `continue` alone: the clean checkout is said out loud.
+        assert_eq!(
+            jobs.unused_saved_work("a1").as_deref(),
+            Some(
+                "Your checkout starts from a clean checkout; job a1 has saved work on \
+                 roomia/job/a1."
+            )
+        );
+        assert_eq!(jobs.unused_saved_work("b2"), None);
+
+        let work = jobs.record_from_saved("b2", "a1")?;
+        assert_eq!(work.files, ["src/f1.rs", "src/f2.rs"]);
+        jobs.record_stop("b2", sample_stop(at), Some(sample_work(&project, "b2", 1)))?;
+        jobs.record_from_saved("c3", "b2")?;
+        jobs.record_stop("c3", sample_stop(at), Some(sample_work(&project, "c3", 1)))?;
+
+        let c3 = jobs.read("c3")?;
+        assert_eq!(c3.from_saved.as_deref(), Some("b2"));
+        assert_eq!(c3.chain, ["a1", "b2"]);
+        let work = c3.work.as_ref().unwrap();
+        assert_eq!(
+            (work.chain.as_slice(), work.depth),
+            (&["a1".to_owned(), "b2".to_owned()][..], 3)
+        );
+        let message = stopped_message(&c3).unwrap();
+        assert!(
+            message.contains("in 15 min.\nThis is step 3 of chain a1 > b2 > c3.\nWhat should"),
+            "{message}"
+        );
+        let mut view = json!({});
+        add_stop_facts(&mut view, &c3);
+        assert_eq!(view["depth"], 3);
+        assert_eq!(view["chain"], json!(["a1", "b2"]));
+        assert_eq!(view["message"], message.as_str());
+        Ok(())
+    }
+
+    #[test]
+    fn from_saved_without_work_refuses() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().canonicalize()?;
+        let room = Room::init(&project)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let refused = |selector: &str| {
+            jobs.saved_start(&room, selector)
+                .err()
+                .map(|error| format!("{error:#}"))
+                .unwrap_or_default()
+        };
+        assert!(refused("nosuch").contains("job nosuch has no saved work"));
+        let job = Job::running("plain".into(), "codex", &Config::default(), "task", 1);
+        jobs.save(&job)?;
+        assert!(refused("plain").contains("job plain has no saved work"));
+        assert!(jobs.record_from_saved("plain", "plain").is_err());
+        // A record that names a branch Git does not have is refused too.
+        jobs.record_stop(
+            "plain",
+            sample_stop(Utc::now()),
+            Some(sample_work(&project, "plain", 1)),
+        )?;
+        assert!(refused("plain").contains("job plain has no saved work"));
+        Ok(())
+    }
+
+    /// The leader's own account hit the cap: the stop is still saved and recorded, and the ask
+    /// waits unread in the event log for the next leader session; nothing marks it seen.
+    #[test]
+    fn leader_account_stop_still_saved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().canonicalize()?;
+        let room = Room::init(&project)?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        let mut job = Job::running("lead1".into(), "claude", &Config::default(), "task", 1);
+        job.background = Some(true);
+        jobs.save(&job)?;
+        jobs.record_workspace_warning("lead1", Some("Job worktree retained at /x\nsteps".into()))?;
+        jobs.record_stop(
+            "lead1",
+            sample_stop(Utc::now()),
+            Some(sample_work(&project, "lead1", 2)),
+        )?;
+        let cap = crate::share_watch::ShareReached(
+            "claude crossed its cap during the job: 5h".into(),
+            false,
+        )
+        .into();
+        jobs.finish("lead1", Err(&cap))?;
+
+        let job = jobs.read("lead1")?;
+        assert_eq!(job.status, Status::StoppedAtLimit);
+        assert!(!job.limit_hit && job.partial_work);
+        assert_eq!(job.workspace_warning, None);
+        assert!(job.unread_at(Utc::now()));
+        let inbox = jobs.inbox(true)?;
+        let text = serde_json::to_string(&inbox.unread)?;
+        assert!(text.contains("\"kind\":\"stopped_at_limit\""), "{text}");
+        assert!(
+            text.contains("lead1: stopped at limit (saved: roomia/job/lead1)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("What should happen to the rest of this task?"),
+            "{text}"
+        );
+        // Reading the inbox does not deliver it; only a written reply moves the cursor.
+        assert_eq!(events::cursor(room.path()), 0);
+        assert!(jobs.read("lead1")?.seen_at.is_none());
+        // The result the leader reads is the ask.
+        let error = jobs.result("lead1").unwrap_err().to_string();
+        assert!(
+            error.starts_with("Job lead1 (claude, task) was stopped at a limit."),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn share_reached_without_a_stop_record_stays_limit_hit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let room = Room::init(temp.path())?;
+        let jobs = Jobs::new(&room);
+        fs::create_dir_all(&jobs.0)?;
+        seated(&jobs, "early", 1)?;
+        let cap = crate::share_watch::ShareReached("cap".into(), true).into();
+        jobs.finish("early", Err(&cap))?;
+        let job = jobs.read("early")?;
+        assert_eq!(job.status, Status::LimitHit);
+        assert!(job.stop.is_none() && job.limit_hit);
+        Ok(())
     }
 }
