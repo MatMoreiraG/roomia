@@ -576,6 +576,7 @@ mod tests {
             excerpt: excerpt.into(),
             reason: None,
             commands: vec![TestCommandOutcome {
+                killed: false,
                 folder: PathBuf::new(),
                 command: command.into(),
                 state,

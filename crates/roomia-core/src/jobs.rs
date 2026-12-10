@@ -466,6 +466,20 @@ pub struct SessionJob {
 }
 
 // Older jobs recorded the adapter in "agent" and the account only in their plan or cost row.
+/// What the memory admission sees when seating queued jobs: `[room] min_free_mem` and the
+/// memory available now (`None` where it cannot be read, which never blocks a seat).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Memory {
+    pub(crate) min_free: Option<u64>,
+    pub(crate) available: Option<u64>,
+}
+
+impl Memory {
+    fn short(self) -> bool {
+        matches!((self.min_free, self.available), (Some(need), Some(free)) if free < need)
+    }
+}
+
 /// The user-wide caps from `chairs` in the roomia config folder's `settings.json` (or
 /// `config.toml`), `$XDG_CONFIG_HOME/roomia` or `~/.config/roomia`.
 #[cfg(not(test))]
@@ -1902,7 +1916,16 @@ impl Jobs {
     }
 
     fn schedule(&self, capacity: usize, settings: &Settings) -> Result<()> {
-        self.schedule_with(capacity, settings, &user_caps())
+        let min_free = self
+            .0
+            .parent()
+            .and_then(|room| RoomPolicy::load(room).ok())
+            .and_then(|policy| policy.min_free_mem);
+        let memory = Memory {
+            min_free,
+            available: min_free.and_then(|_| crate::platform::available_memory()),
+        };
+        self.schedule_with(capacity, settings, &user_caps(), memory)
     }
 
     fn schedule_with(
@@ -1910,6 +1933,7 @@ impl Jobs {
         capacity: usize,
         settings: &Settings,
         caps: &BTreeMap<String, usize>,
+        memory: Memory,
     ) -> Result<()> {
         // Held until the seats are saved, so another room cannot take the same last seat.
         let _chairs = if caps.is_empty() {
@@ -1940,6 +1964,10 @@ impl Jobs {
         // Older runners with no assigned chair still count against the room limit.
         let running = active_agents.values().sum::<usize>();
         let mut remaining = capacity.saturating_sub(running);
+        // Memory admission (comms C12): below `[room] min_free_mem` no further chair is taken,
+        // but a room with nothing running still starts one job, so the queue never stalls on
+        // memory something else holds.
+        let mut busy = running;
         // An agent's later jobs never pass its standing one, so a waiting `continue` call
         // is not starved by fresh calls arriving after it.
         let mut held = HashSet::new();
@@ -1947,6 +1975,9 @@ impl Jobs {
             let Some(seat) = chair.filter(|_| remaining > 0) else {
                 break;
             };
+            if busy > 0 && memory.short() {
+                break;
+            }
             if held.contains(&job.agent) {
                 continue;
             }
@@ -1961,6 +1992,7 @@ impl Jobs {
             self.save(job)?;
             *active += 1;
             remaining -= 1;
+            busy += 1;
             chair = free.next();
         }
         Ok(())
@@ -3217,6 +3249,12 @@ impl Jobs {
         unread
     }
 
+    /// The unread lock a submission would meet, checked without starting anything (`dry_run`).
+    pub fn check_unread_lock(&self, max_unread: Option<usize>) -> Result<()> {
+        let _lock = self.lock()?;
+        self.check_unread(max_unread)
+    }
+
     /// Called with the jobs lock held, before reserving a job ID.
     fn check_unread(&self, max_unread: Option<usize>) -> Result<()> {
         let Some(max_unread) = max_unread else {
@@ -3614,6 +3652,9 @@ impl Jobs {
                 if job.partial_work {
                     result["partial_work"] = true.into();
                 }
+                if let Some(salvage) = self.salvage_offer(job) {
+                    result["salvage"] = salvage;
+                }
                 Ok(result)
             }
             _ => Err(anyhow::anyhow!(
@@ -3735,14 +3776,160 @@ impl Jobs {
 
     /// Reopens a blocked merge after reattaching to its worktree. Only one retry can claim it.
     pub fn begin_merge_retry(&self, room: &Room, id: &str) -> Result<(String, PendingMerge)> {
+        self.reopen_merge(
+            room,
+            id,
+            |job| {
+                ensure!(
+                    job.status == Status::Blocked && !job.merge_landed(),
+                    "job {} has no parked or blocked merge",
+                    job.id
+                );
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// `job_salvage` (comms C12): a job that died mid-work (failed, timed out or hit a limit)
+    /// and kept its checkout seals that checkout and sends it through the gate and the merge
+    /// queue, as a finished job would, instead of leaving the leader Git commands to run. Its
+    /// partial reply, or a line saying there was none, becomes the job's reply.
+    /// `job_continue` (comms C12): the ID and the brief that resume the session of a job that
+    /// died mid-work, telling the agent where it was cut off. The call itself goes through
+    /// `call_agent` with `continue` set to the ID, so it meets every check a new call meets.
+    pub fn continuation(&self, selector: &str) -> Result<(String, String)> {
+        let job = {
+            let _lock = self.lock()?;
+            let id = self
+                .resolve(selector)
+                .or_else(|_| self.resolve_id(selector))?;
+            let mut job = self.read(&id)?;
+            self.refresh(&mut job)?;
+            job
+        };
+        ensure!(
+            matches!(
+                job.status,
+                Status::Failed | Status::Timeout | Status::LimitHit
+            ),
+            "{} is {:?}: job_continue resumes a job that failed, timed out or hit a limit; \
+             call_agent with continue set to its ID resumes any other finished job",
+            job.label(),
+            job.status
+        );
+        ensure!(
+            !job.stopping,
+            "{} was cancelled; call_agent with continue set to its ID resumes it on purpose",
+            job.label()
+        );
+        ensure!(
+            job.session.is_some(),
+            "{} kept no session to resume; job_salvage lands what its kept checkout holds",
+            job.label()
+        );
+        let cut = job
+            .error
+            .as_deref()
+            .and_then(|error| error.lines().next())
+            .map(|line| line.chars().take(300).collect::<String>())
+            .unwrap_or_else(|| "no error recorded".into());
+        let status = format!("{:?}", job.status).to_lowercase();
+        let brief = format!(
+            "You were cut off before you finished ({status}: {cut}). This resumes your session: \
+             pick up where you stopped, finish the task, and reply as it asked. Check the files \
+             first: edits from before the cut are only here if the job ran in this checkout or \
+             was salvaged."
+        );
+        Ok((job.id, brief))
+    }
+
+    pub fn begin_salvage(&self, room: &Room, selector: &str) -> Result<(String, PendingMerge)> {
+        // A chair (`3X`), `id ID` or a bare job ID, as `job_cancel` takes.
+        let id = self
+            .resolve(selector)
+            .or_else(|_| self.resolve_id(selector))?;
+        self.reopen_merge(
+            room,
+            &id,
+            |job| {
+                ensure!(
+                    matches!(
+                        job.status,
+                        Status::Failed | Status::Timeout | Status::LimitHit
+                    ),
+                    "{} is {:?}: only a job that failed, timed out or hit a limit can be \
+                     salvaged",
+                    job.label(),
+                    job.status
+                );
+                ensure!(
+                    !job.stopping,
+                    "{} was cancelled; its checkout is kept, but it is not salvaged",
+                    job.label()
+                );
+                Ok(())
+            },
+            |job| {
+                let reply = self.path(&job.id, "md")?;
+                if !reply.is_file() {
+                    let line = format!(
+                        "Salvaged: the agent stopped before its reply ({:?}: {}). Its kept \
+                         checkout went through the merge queue.\n",
+                        job.status,
+                        job.error.as_deref().unwrap_or("failed")
+                    );
+                    atomic_write(&reply, line.as_bytes())?;
+                }
+                job.result = Some(json!({
+                    "agent": job.agent,
+                    "salvaged": {"status": job.status, "error": job.error},
+                }));
+                Ok(())
+            },
+        )
+    }
+
+    /// For a job that died mid-work and kept its checkout: the two ways to keep the work
+    /// instead of losing it (comms C12), shown with its failure result.
+    fn salvage_offer(&self, job: &Job) -> Option<Value> {
+        if !matches!(
+            job.status,
+            Status::Failed | Status::Timeout | Status::LimitHit
+        ) || job.stopping
+        {
+            return None;
+        }
+        let room = Room::open(self.0.parent()?).ok()?;
+        let checkout = crate::workspace::job_checkout(&room, &job.id)?;
+        Some(json!({
+            "checkout": checkout,
+            "job_salvage": job.id,
+            "continue": job.session.is_some().then_some(&job.id),
+            "hint": "job_salvage lands the kept checkout through the test gate and merge queue. \
+                     call_agent with continue set to this job ID resumes the agent's session \
+                     instead; its new checkout starts from the room branch, so salvage first if \
+                     the agent should see its earlier edits.",
+        }))
+    }
+
+    /// Reattaches to the kept worktree of a finished job and moves the job to `Merging`, under
+    /// the jobs lock, so only one caller can claim it. `check` runs before the worktree is
+    /// sealed (committed), `prepare` after.
+    fn reopen_merge(
+        &self,
+        room: &Room,
+        id: &str,
+        check: impl FnOnce(&Job) -> Result<()>,
+        prepare: impl FnOnce(&mut Job) -> Result<()>,
+    ) -> Result<(String, PendingMerge)> {
         let _lock = self.lock()?;
         let id = self.resolve_id(id)?;
         let mut job = self.read(&id)?;
-        ensure!(
-            job.status == Status::Blocked && !job.merge_landed(),
-            "job {id} has no parked or blocked merge"
-        );
-        let pending = PendingMerge::load(room, &id)?;
+        check(&job)?;
+        let pending = PendingMerge::load(room, &id)
+            .with_context(|| format!("{} has no kept checkout to merge", job.label()))?;
+        prepare(&mut job)?;
         let now = Utc::now();
         // Like `enter_merge`: a merging job holds no chair. The chair is recorded as left at the
         // job's own start, before the shift below, so a job seated there since keeps it.
@@ -5782,6 +5969,58 @@ mod tests {
         Ok(())
     }
 
+    /// Comms C12: below `[room] min_free_mem` no second chair is taken; the first job of an idle
+    /// room still starts, and the queue moves once memory is back.
+    #[test]
+    fn low_memory_holds_further_chairs_but_never_the_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let room = Room::init(dir.path())?;
+        let jobs = Jobs::new(&room);
+        drop(jobs.lock()?);
+        let config = Config::default();
+        let settings = Settings::default();
+        let caps = BTreeMap::new();
+        let queue = |id: &str, agent: &str| {
+            jobs.save(&Job::queued(id.into(), agent, &config, "", process::id()))
+        };
+        let short = Memory {
+            min_free: Some(4 << 30),
+            available: Some(1 << 30),
+        };
+        queue("first", "codex")?;
+        queue("second", "claude")?;
+        jobs.schedule_with(4, &settings, &caps, short)?;
+        assert_eq!(jobs.read("first")?.status, Status::Running);
+        assert_eq!(jobs.read("second")?.status, Status::Queued);
+        // Unknown memory never blocks; neither does a room without the setting.
+        let unknown = Memory {
+            min_free: Some(4 << 30),
+            available: None,
+        };
+        assert!(!unknown.short() && !Memory::default().short());
+        let plenty = Memory {
+            min_free: Some(4 << 30),
+            available: Some(8 << 30),
+        };
+        jobs.schedule_with(4, &settings, &caps, plenty)?;
+        assert_eq!(jobs.read("second")?.status, Status::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn min_free_mem_reads_sizes_with_units() -> Result<()> {
+        assert_eq!(
+            RoomPolicy::parse("[room]\nmin_free_mem = \"4G\"\n")?.min_free_mem,
+            Some(4 << 30)
+        );
+        assert_eq!(crate::call_policy::parse_memory("512MiB")?, 512 << 20);
+        assert_eq!(crate::call_policy::parse_memory("1.5g")?, 3 << 29);
+        assert!(RoomPolicy::parse("[room]\nmin_free_mem = \"4\"\n").is_err());
+        assert!(RoomPolicy::parse("[room]\nmin_free_mem = 4\n").is_err());
+        assert_eq!(RoomPolicy::parse("")?.min_free_mem, None);
+        Ok(())
+    }
+
     #[test]
     fn a_global_chair_cap_keeps_the_second_rooms_job_standing_until_the_first_finishes()
     -> Result<()> {
@@ -5799,13 +6038,13 @@ mod tests {
             jobs.save(&Job::queued(id.into(), "codex", &config, "", process::id()))
         };
         queue(&one, "first")?;
-        one.schedule_with(4, &settings, &caps)?;
+        one.schedule_with(4, &settings, &caps, Memory::default())?;
         assert_eq!(one.read("first")?.status, Status::Running);
         queue(&two, "second")?;
-        two.schedule_with(4, &settings, &caps)?;
+        two.schedule_with(4, &settings, &caps, Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Queued);
         // Without the section, or for another agent, the room is not held back.
-        two.schedule_with(4, &settings, &BTreeMap::new())?;
+        two.schedule_with(4, &settings, &BTreeMap::new(), Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Running);
         let mut job = two.read("second")?;
         job.status = Status::Queued;
@@ -5815,7 +6054,7 @@ mod tests {
         done.status = Status::Done;
         done.finished = Some(Utc::now());
         one.save(&done)?;
-        two.schedule_with(4, &settings, &caps)?;
+        two.schedule_with(4, &settings, &caps, Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Running);
         Ok(())
     }
@@ -5878,7 +6117,7 @@ mod tests {
             "",
             process::id(),
         ))?;
-        two.schedule_with(4, &Settings::default(), &caps)?;
+        two.schedule_with(4, &Settings::default(), &caps, Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Queued);
         Ok(())
     }
@@ -5937,12 +6176,12 @@ mod tests {
             "",
             process::id(),
         ))?;
-        two.schedule_with(4, &settings, &caps)?;
+        two.schedule_with(4, &settings, &caps, Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Queued);
 
         one.finish("first", Err(&anyhow::anyhow!("job cancelled")))?;
         assert_eq!(one.read("first")?.status, Status::Failed);
-        two.schedule_with(4, &settings, &caps)?;
+        two.schedule_with(4, &settings, &caps, Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Running);
         Ok(())
     }
@@ -6109,7 +6348,7 @@ mod tests {
             "",
             process::id(),
         ))?;
-        two.schedule_with(4, &settings, &caps)?;
+        two.schedule_with(4, &settings, &caps, Memory::default())?;
         assert_eq!(two.read("second")?.status, Status::Running);
         Ok(())
     }

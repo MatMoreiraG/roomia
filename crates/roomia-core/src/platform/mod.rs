@@ -39,6 +39,29 @@ pub(crate) const SECRET_PATHS: &[&str] = &[
     ".password-store",
 ];
 
+/// Bytes of memory the system can give new work without swapping (`MemAvailable`), or `None`
+/// where roomia cannot read it. Used by the chair memory admission (comms C12).
+pub fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        mem_available(&text)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn mem_available(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib = line.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+    kib.checked_mul(1024)
+}
+
 /// Hand the terminal to an interactive CLI: replace this process with `cmd`, so the CLI gets the
 /// terminal's signals directly. Returns only on failure.
 pub fn exec(mut cmd: Command) -> std::io::Error {
@@ -184,6 +207,15 @@ pub(crate) fn native_state(agent: &str, home: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mem_available_reads_kibibytes_from_meminfo() {
+        let meminfo =
+            "MemTotal:       32617516 kB\nMemFree:  1000 kB\nMemAvailable:    4194304 kB\n";
+        assert_eq!(mem_available(meminfo), Some(4 << 30));
+        assert_eq!(mem_available("MemTotal: 1 kB\n"), None);
+        assert_eq!(mem_available("MemAvailable: lots\n"), None);
+    }
 
     #[test]
     fn sandbox_modes_control_setup_failure() -> Result<()> {

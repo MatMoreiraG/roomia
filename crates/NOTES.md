@@ -931,6 +931,29 @@ its `Turn` with `Turn::from_job_result`; the gardener stays unattended too. A de
 stderr. Run the CLI suite in that mode with `ROOMIA_CALLS_RUNNER=detached cargo test -p roomia-cli`;
 the test fixtures pass the variable through their cleared environment.
 
+### Before and after a call (comms revamp C12)
+
+- `roomia_core::contract::of(agent)` is each adapter's capability table (`shell_off`, `read_only`
+  native or sandbox-only, `min_role`/`max_role`, `live_quota_guard`, `finish_signal`,
+  `fixed_overhead_tokens`), each fact tagged `code`, `verified` or `assumed`. The call preflight
+  (`preflight.rs`) checks it first, for routed calls too: Cursor and Devin with a shell-less role, or
+  a prompt whose fixed overhead already reaches the role's token cap, are refused before a job
+  exists. An explicit agent is also refused when its commands are missing or its cached status says
+  logged out.
+- `call_agent {dry_run: true}` (CLI `roomia call --dry-run`) runs every check of a real call, collects
+  every refusal and every approval it would ask, reads quota from cache only, and returns the
+  preflight checks and the contract. No job, card, agent run or spend.
+- `job_salvage {id}` (CLI `roomia merge salvage ID`) lands a failed, timed-out or limit-hit job's
+  kept checkout through the gate and merge queue; its failure result offers `salvage`.
+  `job_continue {id, task?}` resumes that job's session as `call_agent` with `continue` set to the
+  job and a note saying where it was cut off; other `call_agent` arguments pass through.
+- The role git hook only refuses commits in the job's own repositories (`ROOMIA_GIT_SCOPE`, the
+  common git dirs of the call's folder and the room workspace), so a test's temporary
+  `git init && git commit` works in an operator job.
+- `[room] min_free_mem = "4G"`: a queued job takes a chair only while `MemAvailable` is at least that,
+  unless no job runs. A gate command killed by SIGKILL reads `oom:` in the merge reason, not
+  "a test command failed".
+
 Use MCP `job_status {id?}`, `job_result {id, note?, full?}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job 3`,
 and `roomia job cancel 3`. Use `3` for the current call, `3F` for the last terminal call and `3X` for
 an unsuccessful marker. Seating another job clears that marker. Use the job ID to look up older records

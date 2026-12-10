@@ -542,6 +542,31 @@ fn relative_folder(value: &str, key: &str) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// A memory size such as `"4G"`, `"512M"` or `"1.5G"` (binary units K, M, G, T; a trailing `B`
+/// or `iB` is allowed), in bytes.
+pub fn parse_memory(value: &str) -> Result<u64> {
+    let text = value.trim();
+    let upper = text.to_ascii_uppercase();
+    let number = upper
+        .strip_suffix("IB")
+        .or_else(|| upper.strip_suffix('B'))
+        .unwrap_or(&upper);
+    let (digits, scale) = match number.chars().last() {
+        Some('K') => (&number[..number.len() - 1], 1u64 << 10),
+        Some('M') => (&number[..number.len() - 1], 1 << 20),
+        Some('G') => (&number[..number.len() - 1], 1 << 30),
+        Some('T') => (&number[..number.len() - 1], 1 << 40),
+        _ => anyhow::bail!("{value:?} needs a unit: K, M, G or T, as in \"4G\""),
+    };
+    let amount = digits
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|amount| amount.is_finite() && *amount > 0.0)
+        .with_context(|| format!("{value:?} is not a positive size such as \"4G\""))?;
+    Ok((amount * scale as f64) as u64)
+}
+
 pub struct LeaderPolicy {
     pub require_model_reason: bool,
     pub max_unread: usize,
@@ -558,6 +583,9 @@ impl Default for LeaderPolicy {
 
 pub struct RoomPolicy {
     pub chairs: usize,
+    /// `[room] min_free_mem`, in bytes: a queued job takes a chair only while the system has at
+    /// least this much memory available, unless no job is running (comms C12).
+    pub min_free_mem: Option<u64>,
     pub account_failover: bool,
     pub timeout: Duration,
     pub hard_timeout: Duration,
@@ -586,6 +614,7 @@ impl Default for RoomPolicy {
     fn default() -> Self {
         Self {
             chairs: 4,
+            min_free_mem: None,
             account_failover: false,
             timeout: DEFAULT_TIMEOUT,
             hard_timeout: DEFAULT_HARD_TIMEOUT,
@@ -640,6 +669,9 @@ impl RoomPolicy {
         let mut room = field(&mut root, "room")?.unwrap_or_default();
         policy.chairs = field(&mut room, "chairs")?.unwrap_or(policy.chairs);
         ensure!(policy.chairs > 0, "[room].chairs must be positive");
+        policy.min_free_mem = field::<String>(&mut room, "min_free_mem")?
+            .map(|value| parse_memory(&value).context("[room].min_free_mem"))
+            .transpose()?;
         known_fields(&room, "room")?;
         let mut accounts = field(&mut root, "accounts")?.unwrap_or_default();
         policy.account_failover = field(&mut accounts, "failover")?.unwrap_or(false);

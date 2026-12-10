@@ -38,6 +38,7 @@ mod lesson_log;
 mod manual;
 mod mcp;
 mod plan;
+mod preflight;
 mod profiles;
 mod providers;
 mod statusline;
@@ -236,6 +237,10 @@ enum Action {
         /// `follow-up: <job id>` or `outside this goal: <goal name>`.
         #[arg(long)]
         reason: Option<String>,
+        /// Check the call without starting it and print what would happen as JSON: every
+        /// refusal, the approvals it would ask, preflight and the capability contract.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Show how long jobs take per agent and role, and the margin learned from overruns.
     Estimates {
@@ -766,6 +771,12 @@ enum MergeAction {
     /// Re-queue a parked or blocked merge.
     Retry {
         /// Job id whose merge to retry.
+        id: String,
+    },
+    /// Save the work of a job that failed, timed out or hit a limit: seal its kept checkout
+    /// and send it through the gate and the merge queue (MCP `job_salvage`).
+    Salvage {
+        /// Job id to salvage.
         id: String,
     },
 }
@@ -1650,6 +1661,7 @@ fn run(
             session_hours,
             plan,
             reason,
+            dry_run,
         } => {
             can_delegate()?;
             let plan = calls::PlanMembership::from_cli(plan.as_deref(), reason.as_deref())?;
@@ -1699,10 +1711,13 @@ fn run(
                     plan: Some(plan),
                     decision,
                     interactive: true,
+                    dry_run,
                     ..Default::default()
                 },
             )?;
-            if let Some(text) = result["text"].as_str() {
+            if dry_run {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else if let Some(text) = result["text"].as_str() {
                 if let Some(role) = result["role"].as_str() {
                     eprintln!("Role: {role}");
                 }
@@ -1844,6 +1859,9 @@ fn run(
         Action::Merge {
             action: MergeAction::Retry { id },
         } => println!("{}", calls::retry_merge(&Room::open(room_path)?, &id)?),
+        Action::Merge {
+            action: MergeAction::Salvage { id },
+        } => println!("{}", calls::salvage(&Room::open(room_path)?, &id)?),
         Action::Route {
             task,
             tier,

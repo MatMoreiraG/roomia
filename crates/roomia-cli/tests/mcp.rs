@@ -1091,6 +1091,125 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"cached_inp
     Ok(())
 }
 
+/// The job records in a room: one `<id>.json` per job.
+fn job_records(room: &Room) -> Result<usize> {
+    let dir = room.path().join("jobs");
+    if !dir.exists() {
+        return Ok(0);
+    }
+    Ok(fs::read_dir(dir)?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+        .count())
+}
+
+#[test]
+fn a_dry_run_starts_no_job_spends_nothing_and_lists_every_refusal() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let fake = dir.path().join("codex");
+    write_fixture_script(&fake, "#!/bin/sh\n: > ran\nexit 1\n")?;
+    let dry = |extra: Value| -> Result<Value> {
+        let mut args = json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Fix the parser","dry_run":true});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        Ok(transcript(&room, dir.path(), &[tool(1, "call_agent", args)], false)?.remove(0))
+    };
+
+    let ok = data(&dry(json!({}))?);
+    assert_eq!(ok["dry_run"], true);
+    assert_eq!(ok["would_start"], true, "{ok}");
+    assert_eq!(ok["refusals"], json!([]));
+    assert_eq!(ok["agent"], "codex");
+    assert_eq!(ok["contract"]["agent"], "codex");
+    assert_eq!(ok["contract"]["role"], "operator");
+    assert_eq!(ok["contract"]["shell"], true);
+    let installed = ok["preflight"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["check"] == "installed")
+        .unwrap();
+    assert_eq!(installed["ok"], true);
+
+    // An exhausted window and an effort above the role's ceiling: both come back at once.
+    let sessions = dir.path().join(".codex/sessions");
+    fs::create_dir_all(&sessions)?;
+    let now = Utc::now();
+    fs::write(
+        sessions.join("rollout-fixture.jsonl"),
+        json!({"timestamp": now, "rate_limits": {"primary": {"used_percent": 100, "resets_at": now + Duration::hours(3)}}}).to_string(),
+    )?;
+    let refused = data(&dry(json!({"role":"viewer","effort":"max"}))?);
+    assert_eq!(refused["would_start"], false);
+    let refusals = refused["refusals"].as_array().unwrap();
+    assert!(refusals.len() >= 2, "{refused}");
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.as_str().unwrap().contains("quota")),
+        "{refused}"
+    );
+    assert!(
+        refusals
+            .iter()
+            .any(|refusal| refusal.as_str().unwrap().contains("effort")),
+        "{refused}"
+    );
+
+    // Nothing ran, nothing was recorded, nothing was spent.
+    assert!(!room.path().join("ran").exists() && !dir.path().join("ran").exists());
+    assert_eq!(job_records(&room)?, 0);
+    // `Room::init` creates an empty cost log; a dry run adds nothing to it.
+    assert_eq!(
+        fs::read_to_string(room.path().join("costs.log")).unwrap_or_default(),
+        ""
+    );
+    assert!(call_approval::pending(room.path(), Utc::now()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn preflight_refuses_a_missing_agent_before_a_job_exists() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let call = |dry_run: bool| -> Result<Value> {
+        Ok(transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","task":"Fix the parser","dry_run":dry_run}),
+            )],
+            false,
+        )?
+        .remove(0))
+    };
+    let refused = call(false)?;
+    assert_eq!(refused["result"]["isError"], true);
+    let text = content(&refused);
+    assert!(
+        text.contains("codex not found on PATH") && text.contains("no job was started"),
+        "{text}"
+    );
+    assert_eq!(job_records(&room)?, 0);
+
+    let dry = data(&call(true)?);
+    assert_eq!(dry["would_start"], false);
+    let installed = dry["preflight"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["check"] == "installed")
+        .unwrap();
+    assert_eq!(installed["ok"], false);
+    assert_eq!(installed["blocking"], true);
+    assert_eq!(job_records(&room)?, 0);
+    Ok(())
+}
+
 #[test]
 fn continues_jobs_and_reports_per_call_costs() -> Result<()> {
     let dir = fixture_dir()?;
@@ -3225,7 +3344,12 @@ case "$*" in
         hold ;;
     *hold-agent*) printf 'retained\n' > retained; : > "$CODEX_HOME/holding"; hold ;;
     *probe-agent*) : > "$CODEX_HOME/probe"; printf 'probe\n' > probe ;;
+    *'You were cut off'*) printf '%s\n' "$*" > "$CODEX_HOME/continued" ;;
     *fail-agent*) printf 'partial\n' > partial; exit 9 ;;
+    *fail-late*)
+        printf '{"type":"thread.started","thread_id":"session-%s"}\n' "$name"
+        printf 'partial\n' > partial
+        exit 9 ;;
     *seal-error*) : > "$CODEX_HOME/holding"; hold; git checkout --detach ;;
     *dirty*) printf 'job change\n' > saved ;;
     *touch-leader*) printf 'job copy\n' > leader ;;
@@ -4145,6 +4269,153 @@ fn an_agent_or_seal_failure_keeps_the_worktree_and_skips_the_queue() -> Result<(
                 .exists()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_failed_job_offers_salvage_and_salvage_lands_its_kept_checkout() -> Result<()> {
+    let fixture = WorktreeFixture::new(true, "off")?;
+    let job = fixture.call(&[
+        "chair-a",
+        "fail-agent",
+        "--role",
+        "operator",
+        "--background",
+    ])?;
+    assert!(fixture.wait(&job).is_err());
+    let id = job["id"].as_str().unwrap();
+    let jobs = roomia_core::jobs::Jobs::new(&fixture.room);
+    let failure = jobs.peek_result_with_note(&format!("id {id}"), None)?;
+    assert_eq!(failure["status"], "failed");
+    assert_eq!(failure["salvage"]["job_salvage"], id, "{failure}");
+    assert!(failure["salvage"]["checkout"].is_string(), "{failure}");
+
+    let output = fixture.command().args(["merge", "salvage", id]).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let salvaged: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(salvaged["salvaged"], true);
+    assert!(
+        matches!(
+            salvaged["merge"]["state"].as_str(),
+            Some("accepted" | "accepted_unverified")
+        ),
+        "{salvaged}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.room.workspace().join("partial"))?,
+        "partial\n"
+    );
+    assert_eq!(jobs.status(Some(id))?["status"], "done");
+    let result = jobs.result(&format!("id {id}"))?;
+    assert!(
+        result["text"].as_str().unwrap().contains("Salvaged"),
+        "{result}"
+    );
+    // Only a job that died mid-work is salvaged, and only once.
+    let again = fixture.command().args(["merge", "salvage", id]).output()?;
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("can be salvaged"));
+    Ok(())
+}
+
+/// Comms C12: `job_continue` resumes the session of a job that died mid-work, through
+/// call_agent, with a note saying where it was cut off.
+#[test]
+fn job_continue_resumes_a_failed_jobs_session_with_a_cut_off_note() -> Result<()> {
+    let fixture = WorktreeFixture::new(false, "off")?;
+    let job = fixture.call(&["chair-a", "fail-late", "--role", "operator", "--background"])?;
+    assert!(fixture.wait(&job).is_err());
+    let id = job["id"].as_str().unwrap();
+    let continued = |id: &str| {
+        transcript(
+            &fixture.room,
+            fixture.root.path(),
+            &[tool(
+                1,
+                "job_continue",
+                json!({"id": id, "background": false, "task": "Then write the summary."}),
+            )],
+            false,
+        )
+        .map(|mut replies| replies.remove(0))
+    };
+    let reply = continued(id)?;
+    assert_eq!(reply["result"]["isError"], false, "{}", content(&reply));
+    let prompt = fs::read_to_string(fixture.root.path().join("chair-a/continued"))?;
+    assert!(prompt.contains("session-chair-a"), "{prompt}");
+    assert!(prompt.contains("failed:"), "{prompt}");
+    assert!(prompt.contains("Then write the summary."), "{prompt}");
+
+    // A job that died before its CLI started a session has nothing to resume.
+    let early = fixture.call(&[
+        "chair-b",
+        "fail-agent",
+        "--role",
+        "operator",
+        "--background",
+    ])?;
+    assert!(fixture.wait(&early).is_err());
+    let refused = continued(early["id"].as_str().unwrap())?;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        content(&refused).contains("kept no session"),
+        "{}",
+        content(&refused)
+    );
+    Ok(())
+}
+
+/// Comms C12: the adapter contract refuses a role the CLI cannot run before a job exists,
+/// in a dry run and in a real call alike.
+#[test]
+fn the_adapter_contract_refuses_a_shell_less_role_for_cursor_before_a_job() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let call = |dry_run: bool| -> Result<Value> {
+        Ok(transcript(
+            &room,
+            dir.path(),
+            &[tool(
+                1,
+                "call_agent",
+                json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"cursor","role":"viewer","task":"Review the parser","dry_run":dry_run}),
+            )],
+            false,
+        )?
+        .remove(0))
+    };
+    let dry = data(&call(true)?);
+    assert_eq!(dry["would_start"], false, "{dry}");
+    assert!(
+        dry["refusals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|refusal| refusal
+                .as_str()
+                .unwrap()
+                .contains("cannot turn its shell off")),
+        "{dry}"
+    );
+    let contract = dry["preflight"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["check"] == "contract")
+        .unwrap();
+    assert_eq!(contract["ok"], false);
+    let refused = call(false)?;
+    assert_eq!(refused["result"]["isError"], true);
+    let text = content(&refused);
+    assert!(
+        text.contains("cannot turn its shell off") && text.contains("no job was started"),
+        "{text}"
+    );
+    assert_eq!(job_records(&room)?, 0);
     Ok(())
 }
 
@@ -5672,6 +5943,89 @@ fn a_disabled_operator_role_is_refused_without_asking() -> Result<()> {
     assert!(refused.contains("this role is disabled"), "{refused}");
     assert!(refused.contains("No approval was asked"), "{refused}");
     assert!(!room.path().join(call_approval::DIR).exists());
+    Ok(())
+}
+
+/// Comms C12: the role hook guards only the job's own repository. An operator job's test that
+/// runs `git init && git commit` in a temporary folder passes; a commit in the room's
+/// repository is still refused.
+#[test]
+fn an_operator_job_commits_in_a_scratch_repository_but_not_in_its_own() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    trust_fixture(&room, dir.path())?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex]\nrole = 'operator'\nsandbox = 'off'\n",
+    )?;
+    fs::write(
+        room.path().join("room.toml"),
+        "[workspace]\nworktrees = false\n",
+    )?;
+    symlink("/usr/bin/git", dir.path().join("git"))?;
+    let git = |args: &[&str]| -> Result<String> {
+        let output = fixture_git(room.path()).args(args).output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().into())
+    };
+    git(&["init", "-q"])?;
+    git(&["config", "user.name", "Roomia Fixture"])?;
+    git(&["config", "user.email", "fixture@example.invalid"])?;
+    git(&["commit", "--allow-empty", "-qm", "initial"])?;
+    let before = git(&["rev-parse", "HEAD"])?;
+    let scratch = dir.path().join("scratch");
+    fs::create_dir(&scratch)?;
+    let fake = dir.path().join("codex");
+    fs::write(
+        &fake,
+        format!(
+            r#"#!/bin/sh
+here=$(pwd)
+cd '{scratch}' || exit 2
+git init -q && git -c user.name=t -c user.email=t@example.invalid commit --allow-empty -qm scratch \
+    > "$here/scratch-output" 2>&1 || exit 3
+cd "$here" || exit 4
+git commit --allow-empty -qm should-be-denied > hook-output 2>&1 && exit 5
+printf '%s\n' '{{"type":"thread.started","thread_id":"git-scope"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"done"}}}}'
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":14,"output_tokens":8}}}}'
+"#,
+            scratch = scratch.display()
+        ),
+    )?;
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700))?;
+    let replies = transcript(
+        &room,
+        dir.path(),
+        &[tool(
+            1,
+            "call_agent",
+            json!({"plan":"none","reason":OUTSIDE_REASON,"agent":"codex","role":"operator","task":"fixture"}),
+        )],
+        false,
+    )?;
+    assert_eq!(
+        replies[0]["result"]["isError"],
+        false,
+        "{}: scratch: {:?}",
+        content(&replies[0]),
+        fs::read_to_string(room.path().join("scratch-output"))
+    );
+    let scratch_head = fixture_git(&scratch)
+        .args(["log", "--format=%s", "-1"])
+        .output()?;
+    assert_eq!(String::from_utf8(scratch_head.stdout)?.trim(), "scratch");
+    assert!(
+        fs::read_to_string(room.path().join("hook-output"))?
+            .contains("role operator does not allow git commit")
+    );
+    assert_eq!(git(&["rev-parse", "HEAD"])?, before);
     Ok(())
 }
 
