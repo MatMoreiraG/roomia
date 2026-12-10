@@ -187,8 +187,9 @@ impl Template {
     }
 }
 
-/// `relative` inside `base`, as an absolute path to an existing file. Refuses an absolute path, a
-/// `..` and a symbolic link that leads out of `base`.
+/// `relative` inside `base`, as an absolute path to an existing file: the resolved path that was
+/// checked, so a link swapped after the check cannot lead out. Refuses an absolute path, a `..`
+/// and a symbolic link that leads out of `base`.
 pub fn resolve_in(base: &Path, relative: &str) -> Result<PathBuf, String> {
     let path = Path::new(relative);
     let mut clean = PathBuf::new();
@@ -218,7 +219,7 @@ pub fn resolve_in(base: &Path, relative: &str) -> Result<PathBuf, String> {
     if !real.is_file() {
         return Err(format!("{} is not a file", clean.display()));
     }
-    Ok(joined)
+    Ok(real)
 }
 
 /// What to start to open `relative` (under `base`) with `template`.
@@ -371,7 +372,10 @@ mod tests {
         let room = room_with(&["src/a.rs"]);
         let mut recorder = Recorder::default();
         open(&mut recorder, "", room.path(), "src/a.rs").unwrap();
-        assert_eq!(recorder.system, [room.path().join("src/a.rs")]);
+        assert_eq!(
+            recorder.system,
+            [room.path().canonicalize().unwrap().join("src/a.rs")]
+        );
         assert!(recorder.started.is_empty());
     }
 
@@ -386,7 +390,7 @@ mod tests {
             "src/a.rs",
         )
         .unwrap();
-        let file = room.path().join("src/a.rs");
+        let file = room.path().canonicalize().unwrap().join("src/a.rs");
         assert_eq!(
             recorder.started,
             [(
@@ -413,6 +417,8 @@ mod tests {
             args,
             &[room
                 .path()
+                .canonicalize()
+                .unwrap()
                 .join("dir with space/ação ü.rs")
                 .to_string_lossy()
                 .into_owned()]
@@ -452,6 +458,19 @@ mod tests {
         std::os::unix::fs::symlink(outer.path().join("secret"), room.join("link")).unwrap();
         let error = open(&mut Recorder::default(), "ed {file}", &room, "link").unwrap_err();
         assert!(error.contains("outside the room folder"), "{error}");
+    }
+
+    /// The path handed to the editor is the one that was checked, not the link: a link swapped
+    /// after the check cannot send the editor out of the room.
+    #[cfg(unix)]
+    #[test]
+    fn the_opened_path_is_the_checked_one() {
+        let room = room_with(&["real.txt"]);
+        std::os::unix::fs::symlink(room.path().join("real.txt"), room.path().join("link")).unwrap();
+        let mut recorder = Recorder::default();
+        open(&mut recorder, "ed {file}", room.path(), "link").unwrap();
+        let real = room.path().canonicalize().unwrap().join("real.txt");
+        assert_eq!(recorder.started[0].1, [real.to_string_lossy().into_owned()]);
     }
 
     #[test]

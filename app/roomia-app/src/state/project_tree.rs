@@ -59,6 +59,9 @@ pub struct IgnoredEntry {
 pub struct PathIndex {
     paths: Vec<String>,
     changes: HashMap<String, Change>,
+    /// Untracked folders, with their trailing `/`: `status` lists one as `? dir/` instead of
+    /// its files, so every path under it is untracked.
+    untracked_dirs: Vec<String>,
     /// True when the cap cut the list: the tab shows a banner.
     pub capped: bool,
 }
@@ -179,6 +182,7 @@ impl PathIndex {
         PathIndex {
             paths,
             changes: HashMap::new(),
+            untracked_dirs: Vec::new(),
             capped,
         }
     }
@@ -191,8 +195,16 @@ impl PathIndex {
     /// Adds the change marks from parsed status records.
     pub fn apply_status(&mut self, entries: &[StatusEntry]) {
         for e in entries {
+            if e.change == Change::Untracked && e.path.ends_with('/') {
+                self.untracked_dirs.push(e.path.clone());
+            }
             self.changes.insert(e.path.clone(), e.change);
         }
+    }
+
+    /// The untracked folder `path` (a file, or a folder with its trailing `/`) is in.
+    fn in_untracked_dir(&self, path: &str) -> bool {
+        self.untracked_dirs.iter().any(|dir| path.starts_with(dir))
     }
 
     pub fn len(&self) -> usize {
@@ -209,15 +221,18 @@ impl PathIndex {
             .is_ok()
     }
 
-    /// The mark of a file path.
+    /// The mark of a file path; a file inside an untracked folder is untracked.
     pub fn change(&self, path: &str) -> Option<Change> {
-        self.changes.get(path).copied()
+        self.changes
+            .get(path)
+            .copied()
+            .or_else(|| self.in_untracked_dir(path).then_some(Change::Untracked))
     }
 
     /// True when any file under `dir` carries a mark (the dot on a folder row).
     pub fn dir_changed(&self, dir: &str) -> bool {
         let prefix = format!("{}/", dir.trim_end_matches('/'));
-        self.changes.keys().any(|p| p.starts_with(&prefix))
+        self.changes.keys().any(|p| p.starts_with(&prefix)) || self.in_untracked_dir(&prefix)
     }
 
     /// Rows of one folder (`""` is the root): folders first, then files, each group sorted
@@ -237,6 +252,10 @@ impl PathIndex {
             let Some(rest) = p.strip_prefix(prefix.as_str()) else {
                 break;
             };
+            // `nested/` (an untracked nested repository) is the folder itself, not a row in it.
+            if rest.is_empty() {
+                continue;
+            }
             let (name, is_dir) = match rest.split_once('/') {
                 Some((first, _)) => (first, true),
                 None => (rest, false),
@@ -413,6 +432,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// `ls-files --others` lists an untracked nested repository as `nested/`: a folder with no
+    /// listed files, never a row with an empty name.
+    #[test]
+    fn a_nested_repository_is_a_folder_without_an_empty_row() {
+        let i = PathIndex::from_ls_files(b"a.rs\0nested/\0", 100);
+        assert_eq!(
+            names(&i.children("")),
+            vec![("nested", true), ("a.rs", false)]
+        );
+        assert!(
+            i.children("nested").is_empty(),
+            "{:?}",
+            i.children("nested")
+        );
+    }
+
+    /// `status` lists an untracked folder as `? dir/`: every file under it is untracked.
+    #[test]
+    fn files_in_an_untracked_folder_are_marked() {
+        let mut i = idx(&["dir/a.txt", "dir/sub/b.txt", "dirt.txt", "top.txt"]);
+        i.apply_status(&parse_status(b"? dir/\0? top.txt\0"));
+        assert_eq!(i.change("dir/a.txt"), Some(Change::Untracked));
+        assert_eq!(i.change("dir/sub/b.txt"), Some(Change::Untracked));
+        assert_eq!(i.change("top.txt"), Some(Change::Untracked));
+        assert_eq!(i.change("dirt.txt"), None);
+        assert!(i.dir_changed("dir"));
+        assert!(i.dir_changed("dir/sub"));
+        assert!(!i.dir_changed("other"));
     }
 
     #[test]

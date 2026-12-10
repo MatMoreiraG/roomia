@@ -7,9 +7,11 @@
 //! 3. the subject `Merge roomia chair job <id>`;
 //! 4. ancestry: the commit is reachable from a Roomia merge's second parent and not from its
 //!    first (`git rev-list M^2 ^M^1`), which covers commits an agent made itself, under any
-//!    author name;
+//!    author name; the walk stops at a commit with another job's own mark (rules 1–3), so
+//!    a job started from another job's saved work does not take that job's commits;
 //! 5. the trailer `Roomia-Leader: <account>`;
-//! 6. a `Co-Authored-By:` trailer naming a known AI tool: "AI outside Roomia";
+//! 6. a `Co-Authored-By:` trailer that is a known AI tool's own identity (its email, not a
+//!    word of the name): "AI outside Roomia";
 //! 7. nothing: "No Roomia mark", with the git author name. Never "you": leader commits carry
 //!    the user's identity too.
 //!
@@ -47,14 +49,16 @@ pub const MODEL_TRAILER: &str = "Roomia-Model";
 /// Trailer naming the account of the leader that made the commit (rule 5).
 pub const LEADER_TRAILER: &str = "Roomia-Leader";
 const CO_AUTHOR_TRAILER: &str = "Co-Authored-By";
-/// AI tools a `Co-Authored-By:` trailer may name outside Roomia (rule 6), as shown.
-const OUTSIDE_TOOLS: [&str; 5] = ["Claude", "Copilot", "Codex", "Gemini", "Cursor"];
 /// Commits read per `git log` call, to keep the command line short.
 const BATCH: usize = 256;
 const FIELD: char = '\x1f';
 const RECORD: char = '\x1e';
 /// `%H`, parents, author name, subject, then the unfolded trailers one per line.
 const COMMIT_FORMAT: &str = "--format=%H%x1f%P%x1f%an%x1f%s%x1f%(trailers:only,unfold)%x1e";
+/// `%H`, subject and trailers of the commits a Roomia merge brought in.
+const MARK_FORMAT: &str = "--format=%H%x1f%s%x1f%(trailers:only,unfold)%x1e";
+/// Keeps the user's `log.showSignature` from printing signature lines into the records.
+const NO_SIGNATURE: &str = "--no-show-signature";
 
 /// What the chain reads of one commit.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,25 +236,71 @@ impl OriginResolver for LeaderTrailer {
     }
 }
 
-/// Rule 6: a `Co-Authored-By:` trailer whose name has a word from [`OUTSIDE_TOOLS`].
+/// Rule 6: a `Co-Authored-By:` trailer that is a tool's own identity ([`outside_tool`]).
 pub struct OutsideAiTrailer;
 
 impl OriginResolver for OutsideAiTrailer {
     fn resolve(&self, commit: &CommitFacts) -> Option<Origin> {
         commit
             .trailer_values(CO_AUTHOR_TRAILER)
-            .find_map(|value| {
-                let name = value.split('<').next().unwrap_or_default();
-                let mut words = name.split(|c: char| !c.is_alphanumeric());
-                words.find_map(|word| {
-                    OUTSIDE_TOOLS
-                        .into_iter()
-                        .find(|tool| word.eq_ignore_ascii_case(tool))
-                })
-            })
+            .find_map(outside_tool)
             .map(|tool| Origin::OutsideAi { tool: tool.into() })
     }
 }
+
+/// The tool a `Name <email>` co-author is, matched on the whole identity, never on a word of a
+/// person's name (`Claude Martin <claude.martin@mail.example>` is a person):
+/// - an exact tool email ([`TOOL_EMAILS`]);
+/// - a name starting with the tool's name at the vendor's own domain ([`TOOL_DOMAINS`]), such as
+///   `Claude Opus 5.5 <noreply@anthropic.com>`;
+/// - a GitHub no-reply address of a known bot account ([`TOOL_LOGINS`]),
+///   `<id>+<login>@users.noreply.github.com`.
+fn outside_tool(value: &str) -> Option<&'static str> {
+    let (name, rest) = value.split_once('<')?;
+    let email = rest.split_once('>')?.0.trim().to_ascii_lowercase();
+    let name = name.trim();
+    if let Some((_, tool)) = TOOL_EMAILS.iter().find(|(known, _)| *known == email) {
+        return Some(tool);
+    }
+    let (local, domain) = email.rsplit_once('@')?;
+    let first = name.split_whitespace().next().unwrap_or_default();
+    if let Some((_, tool)) = TOOL_DOMAINS
+        .iter()
+        .find(|(known, tool)| *known == domain && first.eq_ignore_ascii_case(tool))
+    {
+        return Some(tool);
+    }
+    if domain == "users.noreply.github.com" {
+        let login = local.split_once('+').map_or(local, |(_, login)| login);
+        return TOOL_LOGINS
+            .iter()
+            .find(|(known, _)| *known == login)
+            .map(|(_, tool)| *tool);
+    }
+    None
+}
+
+/// Exact co-author emails of AI tools (lower case).
+const TOOL_EMAILS: [(&str, &str); 2] = [
+    ("noreply@anthropic.com", "Claude"),
+    ("cursoragent@cursor.com", "Cursor"),
+];
+/// A vendor's own domain, and the tool whose name the co-author name must start with.
+const TOOL_DOMAINS: [(&str, &str); 4] = [
+    ("anthropic.com", "Claude"),
+    ("openai.com", "Codex"),
+    ("cursor.com", "Cursor"),
+    ("google.com", "Gemini"),
+];
+/// GitHub bot logins (lower case) of AI tools, as in `<id>+<login>@users.noreply.github.com`.
+const TOOL_LOGINS: [(&str, &str); 6] = [
+    ("copilot", "Copilot"),
+    ("copilot-swe-agent[bot]", "Copilot"),
+    ("claude[bot]", "Claude"),
+    ("chatgpt-codex-connector[bot]", "Codex"),
+    ("gemini-code-assist[bot]", "Gemini"),
+    ("cursor[bot]", "Cursor"),
+];
 
 fn job(id: &str, mark: JobMark, merge: bool, merged_by: Option<&str>) -> Origin {
     Origin::Job {
@@ -357,6 +407,7 @@ impl Ancestry {
         let exclude = old.map(|old| format!("^{old}"));
         let mut args = vec![
             "log",
+            NO_SIGNATURE,
             "--merges",
             "--topo-order",
             "--reverse",
@@ -393,17 +444,67 @@ impl Ancestry {
                 continue;
             };
             // A parent missing from a shallow clone leaves the merge unread, not guessed.
-            let Ok(commits) = git(repo, &["rev-list", second, &format!("^{first}")]) else {
+            let Ok(commits) = brought_in(repo, id, first, second) else {
                 continue;
             };
-            for commit in commits.lines().filter(|line| !line.is_empty()) {
+            for commit in commits {
                 self.jobs
-                    .entry(commit.to_owned())
+                    .entry(commit)
                     .or_insert_with(|| (id.to_owned(), merge.to_owned()));
             }
         }
         Ok(())
     }
+}
+
+/// The commits merge `first` + `second` of job `id` brought in (`second ^first`), stopping at
+/// any commit that carries another job's own mark (rules 1–3) and everything below it. A job
+/// started from another job's saved work (`from_saved`) has that job's commits under its own;
+/// they are not this job's, and stay unattributed unless their own job is merged.
+fn brought_in(repo: &Path, id: &str, first: &str, second: &str) -> Result<Vec<String>> {
+    let exclude_first = format!("^{first}");
+    let text = git(
+        repo,
+        &["log", NO_SIGNATURE, MARK_FORMAT, second, &exclude_first],
+    )?;
+    let mut all = Vec::new();
+    let mut foreign = Vec::new();
+    for record in records(&text) {
+        let mut fields = record.split(FIELD);
+        let (Some(sha), Some(subject), trailers) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let facts = CommitFacts {
+            sha: sha.to_owned(),
+            subject: subject.to_owned(),
+            trailers: parse_trailers(trailers.unwrap_or_default()),
+            ..CommitFacts::default()
+        };
+        let other = [
+            &JobTrailer as &dyn OriginResolver,
+            &ChairSubject,
+            &MergeSubject,
+        ]
+        .iter()
+        .find_map(|rule| rule.resolve(&facts))
+        .and_then(|origin| origin.job_id().map(str::to_owned))
+        .is_some_and(|job| job != id);
+        if other {
+            foreign.push(format!("^{sha}"));
+        }
+        all.push(facts.sha);
+    }
+    if foreign.is_empty() {
+        return Ok(all);
+    }
+    let mut args = vec!["rev-list", second, &exclude_first];
+    args.extend(foreign.iter().map(String::as_str));
+    Ok(git(repo, &args)?
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 impl OriginResolver for Ancestry {
@@ -487,7 +588,7 @@ pub fn commit_facts(repo: &Path, shas: &[&str]) -> Result<Vec<CommitFacts>> {
             "not a commit id: {sha:?}"
         );
     }
-    let mut args = vec!["log", "--no-walk=unsorted", COMMIT_FORMAT];
+    let mut args = vec!["log", NO_SIGNATURE, "--no-walk=unsorted", COMMIT_FORMAT];
     args.extend(shas);
     let text = git(repo, &args)?;
     let facts: Vec<CommitFacts> = records(&text).map(parse_commit).collect();
@@ -560,8 +661,10 @@ fn is_ancestor(repo: &Path, older: &str, newer: &str) -> Result<bool> {
     Ok(status.success())
 }
 
+/// Runs git with the user's `log.showSignature` off, so no signature line reaches a record.
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
     let output = workspace::git_command(repo)
+        .args(["-c", "log.showSignature=false"])
         .args(args)
         .output()
         .context("could not run git")?;
@@ -806,6 +909,8 @@ mod tests {
 
     const ROOMIA: &str = "Roomia";
     const PERSON: &str = "Pat Person";
+    /// The email [`Fixture::git`] gives [`ROOMIA`].
+    const ROOMIA_EMAIL: &str = "roomia@example.invalid";
 
     /// A temp repository on `main` with one commit, and a room state folder beside it.
     struct Fixture {
@@ -978,13 +1083,14 @@ mod tests {
             PERSON,
             "a",
             "a\n",
-            "Add a\n\nCo-Authored-By: Claude Opus 5.5 <noreply@example.invalid>",
+            "Add a\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>",
         )?;
         let copilot = fx.commit(
             PERSON,
             "b",
             "b\n",
-            "Add b\n\nco-authored-by: copilot-swe-agent[bot] <bot@example.invalid>",
+            "Add b\n\nco-authored-by: copilot-swe-agent[bot] \
+             <198982749+Copilot@users.noreply.github.com>",
         )?;
         let person = fx.commit(
             PERSON,
@@ -997,7 +1103,7 @@ mod tests {
             PERSON,
             "d",
             "d\n",
-            "Add d\n\nCo-Authored-By: Claude <x@example.invalid>\n\nMore text after it.",
+            "Add d\n\nCo-Authored-By: Claude <noreply@anthropic.com>\n\nMore text after it.",
         )?;
         let mut attributor = Attributor::new(&fx.repo)?;
         let origin = attributor.origin(&claude)?;
@@ -1039,7 +1145,7 @@ mod tests {
             PERSON,
             "b",
             "b\n",
-            "Work\n\nRoomia-Job: ../x\nCo-Authored-By: Codex <c@example.invalid>",
+            "Work\n\nRoomia-Job: ../x\nCo-Authored-By: Codex <noreply@openai.com>",
         )?;
         let leader = fx.commit(PERSON, "c", "c\n", "Plan\n\nRoomia-Leader: claude1")?;
         // The trailer answers before the subject.
@@ -1304,6 +1410,172 @@ mod tests {
         assert_eq!(
             job_facts(&fx.room, "ab12c").agent.as_deref(),
             Some("claude3")
+        );
+        Ok(())
+    }
+
+    /// Job B starts from job A's saved work (`from_saved`, branch `roomia/job/A`), and A is
+    /// never merged. B's merge brings A's commits in, but they are not B's: the walk stops at
+    /// A's chair commit, so A's own agent commit has no Roomia mark.
+    #[test]
+    fn a_job_started_from_saved_work_does_not_take_the_saved_commits() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.git(PERSON, &["checkout", "-q", "-b", "roomia/job/ab12c"])?;
+        let a_agent = fx.commit(PERSON, "a", "a\n", "Agent A work")?;
+        let a_saved = fx.commit(ROOMIA, "a2", "a2\n", &chair_subject("ab12c", true))?;
+        fx.git(PERSON, &["checkout", "-q", "-b", "job-b"])?;
+        let b_agent = fx.commit(PERSON, "b", "b\n", "Agent B work")?;
+        let b_chair = fx.commit(ROOMIA, "b2", "b2\n", &chair_subject("cd34e", false))?;
+        fx.git(PERSON, &["checkout", "-q", "main"])?;
+        let merge = fx.merge_job("job-b", "cd34e")?;
+
+        let mut attributor = Attributor::new(&fx.repo)?;
+        let origins = attributor.origins(&[&a_agent, &a_saved, &b_agent, &b_chair])?;
+        assert_eq!(
+            origins[&b_agent],
+            job("cd34e", JobMark::Ancestry, false, Some(merge.as_str()))
+        );
+        assert_eq!(origins[&b_chair], job_origin("cd34e", JobMark::Subject));
+        assert_eq!(
+            origins[&a_saved],
+            job_origin("ab12c", JobMark::StagedSubject)
+        );
+        assert_eq!(
+            origins[&a_agent],
+            Origin::Unmarked {
+                author: PERSON.into()
+            },
+            "A's agent commit is not job B's"
+        );
+        assert_eq!(attributor.ancestry().job_of(&a_saved), None);
+        Ok(())
+    }
+
+    /// A person named Claude is a person: only a tool's own identity is "AI outside Roomia".
+    #[test]
+    fn a_person_named_like_a_tool_is_not_an_ai() -> Result<()> {
+        let fx = Fixture::new()?;
+        let mut people = Vec::new();
+        for (file, trailer) in [
+            ("a", "Claude Martin <claude.martin@mail.example>"),
+            ("b", "Claude <claude@mail.example>"),
+            ("c", "Gemini Ortiz <gemini@mail.example>"),
+            ("d", "Cursor Smith <cursor.smith@mail.example>"),
+            ("e", "Codex Team <codex@mail.example>"),
+            ("f", "Claude Martin <claude.martin@anthropic.com.example>"),
+        ] {
+            let message = format!("Add {file}\n\nCo-Authored-By: {trailer}");
+            people.push(fx.commit(PERSON, file, "x\n", &message)?);
+        }
+        let mut attributor = Attributor::new(&fx.repo)?;
+        for sha in &people {
+            assert_eq!(
+                attributor.origin(sha)?,
+                Origin::Unmarked {
+                    author: PERSON.into()
+                },
+                "{sha}"
+            );
+        }
+        let mut tools = Vec::new();
+        for (file, trailer, tool) in [
+            ("g", "Claude <noreply@anthropic.com>", "Claude"),
+            ("h", "Claude Sonnet 5.5 <noreply@Anthropic.com>", "Claude"),
+            (
+                "i",
+                "Copilot <175728472+Copilot@users.noreply.github.com>",
+                "Copilot",
+            ),
+            (
+                "j",
+                "copilot-swe-agent[bot] <198982749+Copilot@users.noreply.github.com>",
+                "Copilot",
+            ),
+            ("k", "Cursor Agent <cursoragent@cursor.com>", "Cursor"),
+            (
+                "l",
+                "gemini-code-assist[bot] <176961590+gemini-code-assist[bot]@users.noreply.github.com>",
+                "Gemini",
+            ),
+        ] {
+            let message = format!("Add {file}\n\nCo-Authored-By: {trailer}");
+            tools.push((fx.commit(PERSON, file, "x\n", &message)?, tool));
+        }
+        for (sha, tool) in tools {
+            assert_eq!(
+                attributor.origin(&sha)?,
+                Origin::OutsideAi { tool: tool.into() },
+                "{sha}"
+            );
+        }
+        Ok(())
+    }
+
+    /// `log.showSignature=true` in the user's config prints signature lines before each signed
+    /// commit; the commit records must not change.
+    #[test]
+    fn a_signed_commit_with_show_signature_on_still_parses() -> Result<()> {
+        let keygen = Path::new("/usr/bin/ssh-keygen");
+        if !keygen.is_file() {
+            eprintln!("skipped: no {}", keygen.display());
+            return Ok(());
+        }
+        let fx = Fixture::new()?;
+        let key = fx.room.join("key");
+        let status = std::process::Command::new(keygen)
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+            .arg(&key)
+            .status()?;
+        ensure!(status.success(), "ssh-keygen failed");
+        let public = fs::read_to_string(key.with_extension("pub"))?;
+        let signers = fx.room.join("allowed_signers");
+        fs::write(&signers, format!("{ROOMIA_EMAIL} {public}"))?;
+        for (name, value) in [
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.program", "/usr/bin/ssh-keygen"),
+            ("user.signingKey", &key.display().to_string()),
+            ("gpg.ssh.allowedSignersFile", &signers.display().to_string()),
+            ("log.showSignature", "true"),
+        ] {
+            fx.git(PERSON, &["config", name, value])?;
+        }
+        fx.git(PERSON, &["checkout", "-q", "-b", "job"])?;
+        let agent = fx.commit(PERSON, "a", "a\n", "Agent work")?;
+        fs::write(fx.repo.join("b"), "b\n")?;
+        fx.git(ROOMIA, &["add", "--", "b"])?;
+        fx.git(
+            ROOMIA,
+            &["commit", "-q", "-S", "-m", &chair_subject("ab12c", false)],
+        )?;
+        let chair = fx.git(ROOMIA, &["rev-parse", "HEAD"])?;
+        fx.git(PERSON, &["checkout", "-q", "main"])?;
+        fx.git(
+            ROOMIA,
+            &[
+                "merge",
+                "-q",
+                "--no-ff",
+                "-S",
+                "-m",
+                &merge_subject("ab12c"),
+                "job",
+            ],
+        )?;
+        let merge = fx.git(ROOMIA, &["rev-parse", "HEAD"])?;
+        // The setting is live: plain `git log` shows the signature.
+        let shown = fx.git(PERSON, &["log", "-1", "--format=%H", &chair])?;
+        assert_ne!(shown, chair, "git did not print a signature: {shown}");
+
+        let mut attributor = Attributor::new(&fx.repo)?;
+        let origins = attributor.origins(&[&chair, &merge, &agent])?;
+        assert_eq!(origins[&chair], job_origin("ab12c", JobMark::Subject));
+        assert_eq!(
+            origins[&merge],
+            job("ab12c", JobMark::MergeSubject, true, None)
+        );
+        assert_eq!(
+            origins[&agent],
+            job("ab12c", JobMark::Ancestry, false, Some(merge.as_str()))
         );
         Ok(())
     }
