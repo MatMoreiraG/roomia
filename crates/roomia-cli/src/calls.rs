@@ -797,6 +797,24 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             ),
         );
     }
+    // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
+    // exists, so it never shows as a failed job. The backlog worker waits for the machine instead.
+    // Checked before the preflight refusals: it is the more specific reason.
+    if !auto
+        && let Some(first) = attempts.first()
+        && first.agent == Agent::Local
+        && !roomia_core::adapters::Local(first.config.clone()).available(room)
+    {
+        let error = anyhow::Error::new(roomia_core::adapters::local::LocalPowerUnavailable)
+            .context(
+                "local model unavailable now; no job was started. Queue the task with \
+                 `roomia backlog add --agent local` and the worker runs it once the machine allows",
+            );
+        match dry.as_mut() {
+            Some(dry) => dry.refuse(&error),
+            None => return Err(error),
+        }
+    }
     for check in preflight
         .iter()
         .filter(|check| check.refuses() && (checked || check.check == "contract"))
@@ -813,22 +831,6 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let first = attempts.first().context("no agent to call")?;
     // Jobs record the instance (`claude2`), not the adapter.
     let first_name = first.instance_name().to_owned();
-    // A local call the machine cannot run now (battery, lid, heat) is refused before a job record
-    // exists, so it never shows as a failed job. The backlog worker waits for the machine instead.
-    if !auto
-        && first.agent == Agent::Local
-        && !roomia_core::adapters::Local(first.config.clone()).available(room)
-    {
-        let error = anyhow::Error::new(roomia_core::adapters::local::LocalPowerUnavailable)
-            .context(
-                "local model unavailable now; no job was started. Queue the task with \
-                 `roomia backlog add --agent local` and the worker runs it once the machine allows",
-            );
-        match dry.as_mut() {
-            Some(dry) => dry.refuse(&error),
-            None => return Err(error),
-        }
-    }
     // The room's first job checkout gets a disk estimate, shown before the job starts.
     let mut checkout_notice = attempts
         .iter()
