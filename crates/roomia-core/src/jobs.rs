@@ -551,6 +551,13 @@ impl Job {
         })
     }
 
+    /// The merge outcome says the work landed outside the queue (issue 123).
+    fn landed_outside(&self) -> Option<crate::landed_outside::OutsideLanding> {
+        self.merge
+            .as_ref()
+            .and_then(crate::landed_outside::recorded)
+    }
+
     fn merge_landed(&self) -> bool {
         self.merge.as_ref().is_some_and(|merge| {
             serde_json::from_value::<MergeState>(merge["state"].clone())
@@ -1170,7 +1177,7 @@ pub(crate) struct JobSnapshot {
     pub visible: Vec<Job>,
     pub unread: Vec<Job>,
     pub chair_results: Vec<Job>,
-    pub parked: Vec<crate::merge_queue::ParkedMerge>,
+    pub merges: crate::merge_queue::MergeRecords,
 }
 
 #[derive(Default)]
@@ -3323,10 +3330,17 @@ impl Jobs {
     }
 
     fn refresh_at(&self, job: &mut Job, now: DateTime<Utc>) -> Result<()> {
+        let outside_before = job.landed_outside().is_some();
         if project(job, &self.0, now) {
             self.save(job)?;
             self.note_vault_completion(job);
             job.stale = false;
+            if !outside_before
+                && let Some(landing) = job.landed_outside()
+                && let Some(room) = self.0.parent()
+            {
+                crate::landed_outside::note_minutes(room, &job.id, &landing);
+            }
         }
         Ok(())
     }
@@ -3384,16 +3398,17 @@ impl Jobs {
     /// Read jobs and parked merges without taking the jobs lock or saving.
     pub(crate) fn snapshot(&self, now: DateTime<Utc>) -> Result<JobSnapshot> {
         let mut jobs = self.records()?;
-        let parked = Self::parked_from(&jobs);
         for job in &mut jobs {
             project(job, &self.0, now);
         }
+        // After the projection, so a parked job the branch already holds is not parked.
+        let merges = Self::merges_from(&jobs);
         let (visible, unread, chair_results) = Self::snapshot_lists(jobs, now);
         Ok(JobSnapshot {
             visible,
             unread,
             chair_results,
-            parked,
+            merges,
         })
     }
 
@@ -3472,6 +3487,7 @@ impl Jobs {
             },
             unread: job.unread_at(options.now),
             chair_freed: job.chair_freed.is_some(),
+            landed_outside: job.landed_outside(),
             quota_attempts: job
                 .quota_attempts
                 .iter()
@@ -3552,8 +3568,69 @@ impl Jobs {
         Ok(self.listed()?.iter().map(Self::overview_entry).collect())
     }
 
-    pub(crate) fn parked_merges(&self) -> Result<Vec<crate::merge_queue::ParkedMerge>> {
-        Ok(Self::parked_from(&self.records()?))
+    /// The parked merges and the landings outside the queue of the room's jobs, read-only.
+    pub(crate) fn merge_records(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<crate::merge_queue::MergeRecords> {
+        let mut jobs = self.records()?;
+        for job in &mut jobs {
+            project(job, &self.0, now);
+        }
+        Ok(Self::merges_from(&jobs))
+    }
+
+    /// Persist blocked jobs projected by the room's read-only snapshot. The queue itself
+    /// records active entries when they reach the head of the queue.
+    pub(crate) fn reconcile_outside(
+        &self,
+        landings: &[crate::merge_queue::OutsideMerge],
+    ) -> Result<()> {
+        let mut pending = landings.iter().filter(|entry| !entry.recorded).peekable();
+        if pending.peek().is_none() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        for entry in pending {
+            if let Ok(mut job) = self.read(&entry.id)
+                && job.status == Status::Blocked
+            {
+                self.refresh(&mut job)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The job's last merge outcome, as recorded.
+    pub(crate) fn merge_value(&self, id: &str) -> Option<Value> {
+        self.read(id).ok()?.merge
+    }
+
+    fn merges_from(jobs: &[Job]) -> crate::merge_queue::MergeRecords {
+        let mut outside: Vec<_> = jobs
+            .iter()
+            .filter_map(|job| {
+                let landing = job.landed_outside()?;
+                Some((job, landing))
+            })
+            .collect();
+        outside.sort_unstable_by_key(|(job, _)| (std::cmp::Reverse(job.finished), &job.id));
+        crate::merge_queue::MergeRecords {
+            parked: Self::parked_from(jobs),
+            outside: outside
+                .into_iter()
+                .map(|(job, landing)| crate::merge_queue::OutsideMerge {
+                    id: job.id.clone(),
+                    head: job
+                        .merge
+                        .as_ref()
+                        .and_then(|merge| merge["head"].as_str())
+                        .map(str::to_owned),
+                    outside: landing,
+                    recorded: !job.stale,
+                })
+                .collect(),
+        }
     }
 
     fn parked_from(jobs: &[Job]) -> Vec<crate::merge_queue::ParkedMerge> {
@@ -4349,40 +4426,13 @@ impl Jobs {
     pub fn record_merge(&self, id: &str, merge: Value) -> Result<()> {
         let _lock = self.lock()?;
         let mut job = self.read(id)?;
+        if job.landed_outside().is_some() {
+            return Ok(());
+        }
         let mut finished_here = false;
         if let Ok(outcome) = serde_json::from_value::<MergeOutcome>(merge.clone()) {
             let landed = outcome.state.landed();
-            let warning = crate::adapter::merge_warning(&outcome);
-            let previous_warning = std::mem::replace(&mut job.workspace_warning, warning.clone());
-            if let Some(result) = &mut job.result {
-                let result = result.as_object_mut().context("missing job result")?;
-                let old_warning = result.get("warning").and_then(Value::as_str);
-                let remaining = match (old_warning, previous_warning.as_deref()) {
-                    (Some(old), Some(previous)) if old == previous => None,
-                    (Some(old), Some(previous)) => Some(
-                        old.strip_prefix(previous)
-                            .and_then(|suffix| suffix.strip_prefix('\n'))
-                            .unwrap_or(old),
-                    ),
-                    (old, _) => old,
-                };
-                let warning = match (warning, remaining) {
-                    (Some(warning), Some(remaining)) => Some(format!("{warning}\n{remaining}")),
-                    (Some(warning), None) => Some(warning),
-                    (None, remaining) => remaining.map(str::to_owned),
-                };
-                result.insert("merge".into(), merge.clone());
-                if landed {
-                    result.remove("worktree_merge_blocked");
-                } else {
-                    result.insert("worktree_merge_blocked".into(), true.into());
-                }
-                if let Some(warning) = warning {
-                    result.insert("warning".into(), warning.into());
-                } else {
-                    result.remove("warning");
-                }
-            }
+            apply_merge_result(&mut job, &outcome, &merge)?;
             // A stop can arrive after the fast-forward but before the outcome is written.
             let cancelled_after_landing = landed
                 && job.status == Status::Failed
@@ -4393,6 +4443,8 @@ impl Jobs {
             let interrupted = job.status == Status::Blocked
                 && job.error.as_deref() == Some(MERGE_INTERRUPTED_ERROR);
             if (outcome.recovered && (job.status == Status::Merging || interrupted))
+                || (outcome.outside.is_some()
+                    && matches!(job.status, Status::Merging | Status::Blocked))
                 || cancelled_after_landing
             {
                 self.complete_merge(&mut job, landed, outcome.reason);
@@ -4401,6 +4453,11 @@ impl Jobs {
         }
         job.merge = Some(merge);
         self.save(&job)?;
+        if let Some(landing) = job.landed_outside()
+            && let Some(room) = self.0.parent()
+        {
+            crate::landed_outside::note_minutes(room, &job.id, &landing);
+        }
         if finished_here {
             self.note_completion_facts(&job, None);
             self.note_vault_completion(&mut job);
@@ -4600,7 +4657,82 @@ fn project(job: &mut Job, jobs_dir: &Path, now: DateTime<Utc>) -> bool {
         job.stale = true;
         changed = true;
     }
+    changed |= project_landed_outside(job, jobs_dir);
     changed
+}
+
+/// Puts a merge outcome into the job's warning and saved result (`merge`,
+/// `worktree_merge_blocked`, the merge part of `warning`), keeping the rest of the warning.
+fn apply_merge_result(job: &mut Job, outcome: &MergeOutcome, merge: &Value) -> Result<()> {
+    let landed = outcome.state.landed();
+    let warning = crate::adapter::merge_warning(outcome);
+    let previous_warning = std::mem::replace(&mut job.workspace_warning, warning.clone());
+    if let Some(result) = &mut job.result {
+        let result = result.as_object_mut().context("missing job result")?;
+        let old_warning = result.get("warning").and_then(Value::as_str);
+        let remaining = match (old_warning, previous_warning.as_deref()) {
+            (Some(old), Some(previous)) if old == previous => None,
+            (Some(old), Some(previous)) => Some(
+                old.strip_prefix(previous)
+                    .and_then(|suffix| suffix.strip_prefix('\n'))
+                    .unwrap_or(old),
+            ),
+            (old, _) => old,
+        };
+        let warning = match (warning, remaining) {
+            (Some(warning), Some(remaining)) => Some(format!("{warning}\n{remaining}")),
+            (Some(warning), None) => Some(warning),
+            (None, remaining) => remaining.map(str::to_owned),
+        };
+        result.insert("merge".into(), merge.clone());
+        if landed {
+            result.remove("worktree_merge_blocked");
+        } else {
+            result.insert("worktree_merge_blocked".into(), true.into());
+        }
+        if let Some(warning) = warning {
+            result.insert("warning".into(), warning.into());
+        } else {
+            result.remove("warning");
+        }
+    }
+    Ok(())
+}
+
+/// Issue 123: a blocked job whose merge did not land, but whose work the room branch now holds
+/// (`landed_outside::detect`, cached by the branch head), reads as done with a
+/// `landed_outside` merge outcome. Only jobs with a recorded job head are checked.
+fn project_landed_outside(job: &mut Job, jobs_dir: &Path) -> bool {
+    if job.status != Status::Blocked || job.merge_landed() {
+        return false;
+    }
+    let Some(previous) = job.merge.clone() else {
+        return false;
+    };
+    let Some(head) = previous["head"].as_str() else {
+        return false;
+    };
+    let Some(room) = jobs_dir.parent().and_then(|dir| Room::open(dir).ok()) else {
+        return false;
+    };
+    let source = serde_json::from_value(previous["source"].clone()).ok();
+    let Some(landing) =
+        crate::landed_outside::detect(&room, &job.id, head, source.as_ref(), Some(&previous))
+    else {
+        return false;
+    };
+    let mut outcome = landing.outcome(head);
+    outcome.log = serde_json::from_value(previous["log"].clone()).ok();
+    outcome.source = source;
+    let merge = outcome.to_value();
+    if apply_merge_result(job, &outcome, &merge).is_err() {
+        return false;
+    }
+    job.merge = Some(merge);
+    job.status = Status::Done;
+    job.error = None;
+    job.stale = true;
+    true
 }
 
 /// The error of a merge whose process died; `roomia merge retry` can reopen it, and a queue

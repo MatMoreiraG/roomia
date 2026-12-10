@@ -33,12 +33,13 @@ use serde_json::json;
 use crate::{
     call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
     jobs::{self, Jobs},
+    landed_outside::{self, OutsideLanding},
     platform,
     room::{Room, atomic_write},
     state::{self, UnlockOnDrop},
     test_runner::{self, RunOpts, TestOutcome, TestState},
     trust,
-    workspace::{self, Candidate, LandError, Worktree},
+    workspace::{self, Candidate, LandError, MergeSource, Worktree},
 };
 
 /// The excerpt sent to the leader never exceeds this many characters, whatever
@@ -107,12 +108,19 @@ pub enum MergeState {
     /// Anything else that stopped the merge (Git failure, rewritten room branch, lost worktree).
     #[default]
     Blocked,
+    /// The room branch got the job's work by another route (a manual merge, a cherry-pick, a
+    /// chair commit) while the job was queued, parked or blocked (issue 123); the outcome's
+    /// `outside` says where, when and by whom.
+    LandedOutside,
 }
 
 impl MergeState {
     /// The room branch holds the job's work.
     pub fn landed(self) -> bool {
-        matches!(self, Self::Accepted | Self::AcceptedUnverified)
+        matches!(
+            self,
+            Self::Accepted | Self::AcceptedUnverified | Self::LandedOutside
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -125,6 +133,7 @@ impl MergeState {
             Self::Cancelled => "cancelled",
             Self::NotImplemented => "not_implemented",
             Self::Blocked => "blocked",
+            Self::LandedOutside => "landed_outside",
         }
     }
 }
@@ -154,9 +163,14 @@ pub struct MergeOutcome {
     /// The sealed job head.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) source: Option<MergeSource>,
     /// The candidate commit the tests ran on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tested: Option<String>,
+    /// The candidate passed the check gate in the job checkout.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gate_passed: bool,
     /// The room branch before and after landing (equal when nothing had to move).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -189,6 +203,9 @@ pub struct MergeOutcome {
     pub warning: Option<String>,
     /// Another queue process finished this merge after the job's own process died.
     pub recovered: bool,
+    /// [`MergeState::LandedOutside`]: the commit that carried the work, its time and author.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<OutsideLanding>,
 }
 
 impl MergeOutcome {
@@ -212,6 +229,9 @@ pub struct MergeQueueView {
     pub length: usize,
     pub testing: Option<QueueHead>,
     pub parked: Vec<ParkedMerge>,
+    /// This room's jobs whose work reached the branch outside the queue.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub landed_outside: Vec<OutsideMerge>,
     /// Every entry of the workspace queue, first in line first, for in-process readers (the
     /// app's Merge queue card). Not part of the JSON output.
     #[serde(skip)]
@@ -235,6 +255,26 @@ pub struct ParkedMerge {
     /// The sealed job head the merge tried to land, when the outcome recorded it.
     #[serde(skip)]
     pub head: Option<String>,
+}
+
+/// A job of this room that landed outside the merge queue (issue 123).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OutsideMerge {
+    pub id: String,
+    /// The sealed job head.
+    #[serde(skip)]
+    pub head: Option<String>,
+    pub outside: OutsideLanding,
+    /// The job's record says so; `false` while only a read found it (a read-only view, or a
+    /// queue entry the queue has not reached yet).
+    pub recorded: bool,
+}
+
+/// The merge records a job list gives the queue view.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MergeRecords {
+    pub parked: Vec<ParkedMerge>,
+    pub outside: Vec<OutsideMerge>,
 }
 
 /// One entry of the workspace merge queue as a reader sees it.
@@ -274,26 +314,56 @@ pub fn status(room: &Room) -> Result<Value> {
 }
 
 pub fn snapshot(room: &Room) -> Result<MergeQueueView> {
-    snapshot_with_parked(room, None)
+    snapshot_with_records(room, None)
 }
 
-pub(crate) fn snapshot_with_parked(
+pub(crate) fn snapshot_with_records(
     room: &Room,
-    parked: Option<Vec<ParkedMerge>>,
+    records: Option<MergeRecords>,
 ) -> Result<MergeQueueView> {
+    let records = match records {
+        Some(records) => records,
+        None => Jobs::new(room).merge_records(Utc::now())?,
+    };
     let queue = Queue {
         dir: snapshot_dir(room)?,
     };
+    let canonical = room.path().canonicalize().ok();
+    let mut outside = records.outside;
     let mut length = 0;
     let mut testing = None;
     let mut entries = Vec::new();
     for path in queue.entries()? {
         if let Some(entry) = read_entry(&path)? {
-            length += 1;
             if !valid_id(&entry.id) {
+                length += 1;
                 continue;
             }
             let alive = holder_alive(&entry);
+            let here = entry.room == room.path() || canonical.as_deref() == Some(&entry.room);
+            if here {
+                if outside.iter().any(|known| known.id == entry.id) {
+                    continue;
+                }
+                if entry.state == EntryState::Queued
+                    && let Some(landing) = landed_outside::detect(
+                        room,
+                        &entry.id,
+                        &entry.head,
+                        entry.source.as_ref(),
+                        Some(&serde_json::json!({"state": "queued"})),
+                    )
+                {
+                    outside.push(OutsideMerge {
+                        id: entry.id,
+                        head: Some(entry.head),
+                        outside: landing,
+                        recorded: false,
+                    });
+                    continue;
+                }
+            }
+            length += 1;
             if entry.state == EntryState::Testing && alive {
                 testing = Some(QueueHead {
                     id: entry.id.clone(),
@@ -316,13 +386,61 @@ pub(crate) fn snapshot_with_parked(
     Ok(MergeQueueView {
         length,
         testing,
-        parked: match parked {
-            Some(parked) => parked,
-            None => Jobs::new(room).parked_merges()?,
-        },
+        parked: records
+            .parked
+            .into_iter()
+            .filter(|parked| !outside.iter().any(|known| known.id == parked.id))
+            .collect(),
+        landed_outside: outside,
         entries,
         branch: checkout_branch(&room.workspace()),
     })
+}
+
+/// Records externally landed entries whose queue runner has exited, without running tests.
+pub(crate) fn reconcile_dead_outside(room: &Room, pending: &[OutsideMerge]) -> Result<()> {
+    if !pending.iter().any(|entry| !entry.recorded) {
+        return Ok(());
+    }
+    let queue = Queue {
+        dir: snapshot_dir(room)?,
+    };
+    if !queue.dir.is_dir() {
+        return Ok(());
+    }
+    let Some(_turn) = queue.try_turn()? else {
+        return Ok(());
+    };
+    let jobs = Jobs::new(room);
+    for path in queue.entries()? {
+        let Some(entry) = read_entry(&path)? else {
+            continue;
+        };
+        if entry.room != room.path()
+            || entry.state != EntryState::Queued
+            || holder_alive(&entry)
+            || !pending
+                .iter()
+                .any(|found| !found.recorded && found.id == entry.id)
+        {
+            continue;
+        }
+        let previous = previous_outcome(&jobs, &entry.id, entry.state.as_str());
+        if let Some(landing) = landed_outside::detect(
+            room,
+            &entry.id,
+            &entry.head,
+            entry.source.as_ref(),
+            Some(&previous),
+        ) {
+            let mut outcome = landing.outcome(&entry.head);
+            outcome.source = entry.source;
+            outcome.recovered = true;
+            jobs.record_merge(&entry.id, outcome.to_value())?;
+            queue.remove(&path)?;
+        }
+    }
+    Ok(())
 }
 
 /// The branch checked out in `workspace`, from `.git/HEAD` (or the `HEAD` of the Git directory
@@ -360,12 +478,15 @@ pub fn process(room: &Room, jobs: &Jobs, id: &str, pending: PendingMerge) -> Mer
         id,
         own: true,
     };
-    let outcome = queue_and_run(room, id, &pending, &log, &cancel);
-    finish(jobs, &log, &pending, &cancel, outcome, false)
+    match queue_and_run(room, jobs, id, &pending, &log, &cancel) {
+        Ok(outcome) => outcome,
+        Err(error) => finish(jobs, &log, &pending, &cancel, Err(error), false),
+    }
 }
 
 fn queue_and_run(
     room: &Room,
+    jobs: &Jobs,
     id: &str,
     pending: &PendingMerge,
     log: &MergeLog,
@@ -383,6 +504,7 @@ fn queue_and_run(
         candidate: None,
         tested_parent: None,
         head: pending.head.clone(),
+        source: Some(pending.worktree.merge_source()),
         recovered: 0,
     };
     let path = queue.append(room, &entry)?;
@@ -391,11 +513,23 @@ fn queue_and_run(
         path: path.clone(),
     };
     log.line(format!("queued as {}", file_name(&path)));
-    let Some(turn) = wait_turn(&queue, &path, cancel)? else {
-        return Ok(MergeOutcome::new(
-            MergeState::Cancelled,
-            "cancelled while waiting in the merge queue; nothing landed",
-        ));
+    let Some(_turn) = wait_turn(&queue, &path, cancel)? else {
+        let previous = previous_outcome(jobs, id, entry.state.as_str());
+        let outcome = landed_outside::detect(
+            room,
+            id,
+            &entry.head,
+            entry.source.as_ref(),
+            Some(&previous),
+        )
+        .map(|landing| landing.outcome(&entry.head))
+        .unwrap_or_else(|| {
+            MergeOutcome::new(
+                MergeState::Cancelled,
+                "cancelled while waiting in the merge queue; nothing landed",
+            )
+        });
+        return Ok(finish(jobs, log, pending, cancel, Ok(outcome), false));
     };
     log.line("first in the queue");
     let outcome = run_entry(Step {
@@ -406,10 +540,10 @@ fn queue_and_run(
         path: &path,
         entry,
     });
-    // Leave the queue before handing the turn on.
+    let outcome = finish(jobs, log, pending, cancel, outcome, false);
+    // Keep the entry until its outcome has been recorded.
     drop(guard);
-    drop(turn);
-    outcome
+    Ok(outcome)
 }
 
 /// Turns an error into an outcome, adds the common fields, logs and records it.
@@ -432,6 +566,7 @@ fn finish(
         }
     });
     outcome.head = Some(pending.head.clone());
+    outcome.source = Some(pending.worktree.merge_source());
     outcome.log = Some(log.path.clone());
     outcome.recovered |= recovered;
     if !outcome.state.landed() && outcome.recovery.is_none() {
@@ -523,7 +658,8 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
         entry.pid,
         entry.state.as_str()
     ));
-    let record = |outcome: MergeOutcome| {
+    let record = |mut outcome: MergeOutcome| {
+        outcome.source = entry.source.clone();
         log.line(format!(
             "recovered outcome: {}{}",
             outcome.state.as_str(),
@@ -540,9 +676,11 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
         }
     };
 
-    // The fast-forward is the only change to the room branch, so the job's head on the branch
-    // means the dead process landed it and only the record (and the cleanup) is missing.
-    if entry.state == EntryState::Landing && on_branch(&room, &entry.head).unwrap_or(false) {
+    // Check the queue candidate itself. An ancestor job head alone could be a manual merge.
+    if entry.state == EntryState::Landing
+        && let Some(candidate) = entry.candidate.as_ref().and_then(Candidate::commit)
+        && on_branch(&room, candidate).unwrap_or(false)
+    {
         let mut outcome = MergeOutcome::new(
             MergeState::Accepted,
             "landed before the queue process died; recorded by recovery",
@@ -562,6 +700,21 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
                 outcome.warning = Some(format!("could not remove the job worktree: {error:#}"))
             }
         }
+        record(outcome);
+        return Ok(());
+    }
+
+    let previous = previous_outcome(&jobs, &id, entry.state.as_str());
+    if let Some(landing) = landed_outside::detect(
+        &room,
+        &id,
+        &entry.head,
+        entry.source.as_ref(),
+        Some(&previous),
+    ) {
+        let mut outcome = landing.outcome(&entry.head);
+        outcome.recovered = true;
+        outcome.log = Some(log.path.clone());
         record(outcome);
         return Ok(());
     }
@@ -605,6 +758,7 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
     entry.candidate = None;
     entry.tested_parent = None;
     entry.head = pending.head.clone();
+    entry.source = Some(pending.worktree.merge_source());
     write_entry(path, &entry)?;
     // A cancellation signal for this process belongs to its own job, not to the adopted one.
     let cancel = Cancel {
@@ -649,6 +803,17 @@ enum Tested {
 }
 
 impl Step<'_> {
+    fn outside(&self, previous: &Value) -> Option<OutsideLanding> {
+        let source = self.pending.worktree.merge_source();
+        landed_outside::detect(
+            self.room,
+            &self.entry.id,
+            &self.pending.head,
+            Some(&source),
+            Some(previous),
+        )
+    }
+
     /// Writes the entry's state before the step it names.
     fn mark(
         &mut self,
@@ -751,6 +916,7 @@ impl Step<'_> {
         policy: &RoomPolicy,
     ) -> MergeOutcome {
         let mut outcome = MergeOutcome::new(state, reason);
+        outcome.gate_passed = matches!(tested, Tested::Checked);
         if let Tested::Ran { run, sandboxed } = tested {
             outcome.sandboxed = *sandboxed;
             outcome.tests = run
@@ -790,7 +956,17 @@ impl Step<'_> {
     }
 }
 
+fn previous_outcome(jobs: &Jobs, id: &str, state: &str) -> Value {
+    jobs.merge_value(id)
+        .unwrap_or_else(|| serde_json::json!({"state": state}))
+}
+
 fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
+    let jobs = Jobs::new(step.room);
+    let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
+    if let Some(landing) = step.outside(&previous) {
+        return Ok(landing.outcome(&step.pending.head));
+    }
     let policy = RoomPolicy::load(step.room.path())?;
     let worktree = &step.pending.worktree;
     if let Some(paths) = worktree.fixture_only_change()? {
@@ -828,6 +1004,11 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         }
         let parent = project_head(step.room)?;
         let candidate = worktree.candidate(&parent)?;
+        if candidate == Candidate::UpToDate
+            && let Some(landing) = step.outside(&previous)
+        {
+            return Ok(landing.outcome(&step.pending.head));
+        }
         step.log
             .line(format!("candidate on {parent}: {}", describe(&candidate)));
         if let Candidate::Conflict(paths) = &candidate {
@@ -873,6 +1054,21 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             },
         };
         let commit = candidate.commit().map(str::to_owned);
+        if landed_outside::branch_head(&step.room.workspace(), &worktree.merge_source().target)
+            .is_some_and(|current| current != parent)
+        {
+            let mut test_outcome = step.tested(
+                MergeState::Parked,
+                "branch moved during tests".into(),
+                &tested,
+                &policy,
+            );
+            test_outcome.tested = commit.clone();
+            if let Some(mut landing) = step.outside(&test_outcome.to_value()) {
+                landing.was = previous["state"].as_str().map(str::to_owned);
+                return Ok(landing.outcome(&step.pending.head));
+            }
+        }
         if step.cancel.requested() {
             let mut outcome = step.tested(
                 MergeState::Cancelled,
@@ -957,6 +1153,16 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                 };
                 step.log
                     .line(format!("landed {} -> {}", landed.from, landed.to));
+                if landed.from == landed.to {
+                    let mut passed = step.tested(state, reason.clone(), &tested, &policy);
+                    passed.tested = commit.clone();
+                    if let Some(landing) = step.outside(&passed.to_value()) {
+                        let mut outcome = landing.outcome(&step.pending.head);
+                        outcome.from = Some(landed.from);
+                        outcome.retests = retests;
+                        return Ok(outcome);
+                    }
+                }
                 let mut outcome = step.tested(state, reason, &tested, &policy);
                 outcome.tested = commit;
                 outcome.retests = retests;
@@ -1155,6 +1361,8 @@ struct Entry {
     tested_parent: Option<String>,
     /// The sealed job head; recovery checks whether it reached the room branch.
     head: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<MergeSource>,
     /// How often another process took this entry over after its holder died.
     #[serde(default)]
     recovered: u32,
@@ -1377,7 +1585,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::adapter::Config;
+    use crate::{adapter::Config, workspace::Holds};
 
     struct Fixture {
         _temp: tempfile::TempDir,
@@ -1457,6 +1665,7 @@ mod tests {
                 candidate: None,
                 tested_parent: None,
                 head: head.into(),
+                source: None,
                 recovered,
             }
         }
@@ -1953,6 +2162,242 @@ mod tests {
         assert!(result.get("worktree_merge_blocked").is_none());
         assert_eq!(fs::read_to_string(fx.project.join("seed"))?, "job edit\n");
         assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    /// Issue 123: a parked job stays parked while the branch lacks its work, and once someone
+    /// merges it by hand it reads as landed outside the queue (read-only first, then recorded
+    /// with the minutes by the next refresh), never as parked.
+    #[test]
+    fn a_parked_job_whose_commit_is_on_the_branch_landed_outside_the_queue() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\nland_when_dirty = \"never\"\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let (id, head) = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "feature", "one\ntwo\n")?;
+                let head = pending.head.clone();
+                jobs.save_reply(id, "reply")?;
+                jobs.save_merge_result(id, json!({"agent": "codex"}))?;
+                jobs.enter_merge(id)?;
+                fs::write(fx.project.join("seed"), "dirty\n")?;
+                let outcome = fx.process(id, pending);
+                assert_eq!(outcome.state, MergeState::Parked, "{outcome:?}");
+                jobs.finish_merge(id, false, outcome.reason)?;
+                Ok((id.to_owned(), head))
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        fs::write(fx.project.join("seed"), "seed\n")?;
+        let selector = format!("id {id}");
+
+        // Not on the branch, even after the branch moved: still parked.
+        commit(&fx.project, "unrelated", "x\n")?;
+        let view = snapshot(&fx.room)?;
+        assert_eq!(view.parked.len(), 1, "{view:?}");
+        assert!(view.landed_outside.is_empty(), "{view:?}");
+        assert_eq!(jobs.status(Some(&selector))?["status"], "blocked");
+
+        // Merging the job on another branch does not satisfy the queue's target.
+        git(&fx.project, &["switch", "-qc", "other"])?;
+        git(
+            &fx.project,
+            &["merge", "--no-ff", "-qm", "merge on another branch", &head],
+        )?;
+        assert_eq!(snapshot(&fx.room)?.parked.len(), 1);
+        git(&fx.project, &["switch", "-q", "main"])?;
+
+        // The leader merges the kept job head by hand.
+        git(
+            &fx.project,
+            &["merge", "--no-ff", "-q", "-m", "merge by hand", &head],
+        )?;
+        let merged = fx.head()?;
+        let view = snapshot(&fx.room)?;
+        assert!(view.parked.is_empty(), "{view:?}");
+        let [found] = view.landed_outside.as_slice() else {
+            panic!("{view:?}");
+        };
+        assert_eq!(found.id, id);
+        assert_eq!(found.outside.commit, merged);
+        assert_eq!(found.outside.how, Some(Holds::Commits));
+        assert!(found.outside.gate_skipped);
+        assert_eq!(found.outside.author, "Test");
+        assert!(
+            found.outside.by.starts_with("Test (no Roomia mark"),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .outside
+                .was
+                .as_deref()
+                .unwrap()
+                .starts_with("parked: ")
+        );
+        assert_eq!(
+            found.outside.files,
+            [crate::workspace::ChangedFile {
+                path: "feature".into(),
+                added: Some(2),
+                removed: Some(0),
+            }]
+        );
+        // A read-only view does not write the record.
+        assert!(!found.recorded);
+        let record: Value = serde_json::from_slice(&fs::read(
+            fx.room.path().join("jobs").join(format!("{id}.json")),
+        )?)?;
+        assert_eq!(record["status"], "blocked");
+
+        // Persist through the app refresh entry point, even after recovery removes the checkout.
+        assert_eq!(Worktree::load(&fx.room, &id)?.cleanup(), None);
+        crate::view::reconcile_outside_landings(&fx.room, &view)?;
+        assert_eq!(jobs.status(Some(&selector))?["status"], "done");
+        assert_eq!(jobs.status(Some(&selector))?["status"], "done");
+        let result = jobs.result(&selector)?;
+        assert_eq!(result["merge"]["state"], "landed_outside");
+        assert_eq!(result["merge"]["outside"]["commit"], merged.as_str());
+        assert!(result.get("worktree_merge_blocked").is_none());
+        let minutes = fs::read_to_string(fx.room.path().join("minutes.md"))?;
+        let line = format!("Job {id} landed outside the merge queue: commit {merged} by Test");
+        assert_eq!(minutes.matches(&line).count(), 1, "{minutes}");
+        assert!(minutes.contains("The gate was skipped"), "{minutes}");
+        let view = snapshot(&fx.room)?;
+        assert!(view.parked.is_empty());
+        assert!(view.landed_outside[0].recorded);
+        assert!(jobs.begin_merge_retry(&fx.room, &id).is_err());
+        Ok(())
+    }
+
+    /// Issue 123: a queued job whose same changes reached the branch as a chair commit is
+    /// recorded by the queue as landed outside, naming that commit, not landed a second time.
+    #[test]
+    fn an_unchanged_branch_head_reuses_the_detection_result() -> Result<()> {
+        let fx = Fixture::new()?;
+        let pending = fx.pending("cached", "feature", "changes\n")?;
+        let (dir, source) = workspace::sealed_git(&fx.room, "cached")?;
+        let detect = |dir: &Path, current: &str| {
+            landed_outside::detect_at(
+                dir,
+                &fx.room,
+                "cached",
+                &pending.head,
+                &source.base,
+                current,
+                None,
+            )
+        };
+        assert!(detect(&dir, &fx.base)?.is_none());
+        // A cache miss would have to run Git, which cannot start in this directory.
+        let missing = fx.dir.join("missing");
+        assert!(detect(&missing, &fx.base)?.is_none());
+        pending.worktree.candidate(&fx.base)?;
+        commit(&fx.project, "unrelated", "leader edit\n")?;
+        git(&fx.project, &["cherry-pick", &pending.head])?;
+        let current = fx.head()?;
+        assert_ne!(current, fx.base);
+        assert!(detect(&missing, &current).is_err());
+        let landing = detect(&dir, &current)?.expect("cherry-pick landed");
+        assert_eq!(landing.how, Some(Holds::Changes));
+        assert_eq!(landing.commit, current);
+        assert!(detect(&missing, &current)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_manually_landed_tested_commit_keeps_its_gate_result() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\nland_when_dirty = \"never\"\n[tests]\ncommand = 'true'\n")?;
+        let jobs = Jobs::new(&fx.room);
+        let id = jobs.run_sync(
+            "codex",
+            &Config::default(),
+            "edit",
+            |id| {
+                let pending = fx.pending(id, "feature", "one\n")?;
+                jobs.enter_merge(id)?;
+                fs::write(fx.project.join("seed"), "dirty\n")?;
+                let parked = fx.process(id, pending);
+                assert_eq!(parked.state, MergeState::Parked);
+                jobs.finish_merge(id, false, parked.reason)?;
+                fs::write(fx.project.join("seed"), "seed\n")?;
+                git(
+                    &fx.project,
+                    &["merge", "--ff-only", parked.tested.as_deref().unwrap()],
+                )?;
+                Ok(id.to_owned())
+            },
+            |_| json!({"text": "reply"}),
+        )?;
+        let queue = snapshot(&fx.room)?;
+        assert_eq!(queue.landed_outside[0].id, id);
+        assert!(!queue.landed_outside[0].outside.gate_skipped);
+        Ok(())
+    }
+
+    #[test]
+    fn the_queue_records_a_job_whose_changes_a_chair_commit_landed() -> Result<()> {
+        let fx = Fixture::new()?;
+        fx.config("[merge]\nsandbox_tests = false\n")?;
+        let pending = fx.pending("q1abc", "feature", "same\n")?;
+        let head = pending.head.clone();
+        fs::write(fx.project.join("feature"), "same\n")?;
+        git(&fx.project, &["add", "feature"])?;
+        git(&fx.project, &["commit", "-qm", "Roomia chair job q1abc"])?;
+        let chair = fx.head()?;
+        commit(&fx.project, "later", "later\n")?;
+        let after = fx.head()?;
+
+        let held = landed_outside::detect(&fx.room, "q1abc", &head, None, None).expect("landed");
+        assert_eq!(held.commit, chair);
+        assert_eq!(held.how, Some(Holds::Changes));
+        assert_eq!(held.by, "Roomia chair job q1abc (this job)");
+
+        let outcome = fx.process("q1abc", pending);
+        assert_eq!(outcome.state, MergeState::LandedOutside, "{outcome:?}");
+        assert!(outcome.state.landed());
+        let outside = outcome.outside.expect("landing");
+        assert_eq!(outside.commit, chair);
+        assert!(outside.gate_skipped);
+        assert_eq!(fx.head()?, after, "nothing landed a second time");
+        assert!(!fx.landed(&head)?);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_records_a_landed_queue_entry_after_its_runner_exits() -> Result<()> {
+        let fx = Fixture::new()?;
+        let id = "q1abc";
+        let pending = fx.pending(id, "feature", "recovered\n")?;
+        let queue = fx.queue()?;
+        let entry = fx.dead_entry(id, EntryState::Queued, &pending.head, 0);
+        queue.append(&fx.room, &entry)?;
+        let path = fx.room.path().join("jobs");
+        fs::create_dir_all(&path)?;
+        fs::write(
+            path.join(format!("{id}.json")),
+            serde_json::to_vec(&json!({
+                "id": id, "status": "merging", "agent": "codex", "task": "Recover feature",
+                "started": Utc::now(), "pid": entry.pid, "birth": entry.birth,
+            }))?,
+        )?;
+        pending.worktree.candidate(&fx.base)?;
+        git(&fx.project, &["merge", "--ff-only", &pending.head])?;
+
+        let view = snapshot(&fx.room)?;
+        assert_eq!(view.length, 0);
+        assert!(!view.landed_outside[0].recorded);
+        crate::view::reconcile_outside_landings(&fx.room, &view)?;
+        assert!(queue.entries()?.is_empty());
+        let view = snapshot(&fx.room)?;
+        assert!(view.landed_outside[0].recorded);
+        assert_eq!(view.landed_outside[0].outside.commit, pending.head);
+        assert!(view.parked.is_empty());
+        assert!(fs::read_to_string(fx.room.path().join("minutes.md"))?.contains(id));
         Ok(())
     }
 

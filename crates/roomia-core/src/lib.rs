@@ -16,6 +16,7 @@ pub mod estimates_backtest;
 pub mod events;
 pub mod instances;
 pub mod jobs;
+pub mod landed_outside;
 pub mod leader_switch;
 pub mod leaders;
 pub mod lessons;

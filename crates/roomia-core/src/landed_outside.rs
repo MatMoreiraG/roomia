@@ -1,0 +1,476 @@
+//! Detects sealed jobs whose work reached their target branch outside the merge queue.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    attribution::{self, Ancestry, Origin},
+    merge_queue::{MergeOutcome, MergeState},
+    room::Room,
+    workspace::{self, ChangedFile, Holds, MergeSource},
+};
+
+/// First-parent commits of the branch read, newest first, to find the one that carried the
+/// work when the job's own commits are not on the branch.
+const SEARCH: usize = 200;
+
+/// Where and how a job's work reached the room branch outside the merge queue.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutsideLanding {
+    /// The branch commit that carried the work, or the head that proves it is present
+    /// when the landing is older than the attribution search.
+    pub commit: String,
+    pub commit_known: bool,
+    /// The commit's committer date (RFC 3339), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Its git author name.
+    pub author: String,
+    /// Who landed it, as far as the commit says: `leader session (claude2)`, `job ab12c`,
+    /// `Roomia chair job ab12c (this job)`, `AI outside Roomia (Claude)` or the author name
+    /// with "no Roomia mark".
+    pub by: String,
+    /// The other job whose commit carried the work, when the commit names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// The leader account named by the commit's `Roomia-Leader` trailer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader: Option<String>,
+    /// `commits`: the job's own commits are on the branch; `changes`: the same file contents
+    /// are (a cherry-pick or a copy).
+    pub how: Option<Holds>,
+    /// The merge queue's gate (its tests on the candidate) never passed on what landed.
+    pub gate_skipped: bool,
+    /// What the queue had said before: `parked: dirty checkout`, `queued`...
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    /// The job's changed files with their line counts, kept so the record outlives the checkout.
+    pub files: Vec<ChangedFile>,
+}
+
+impl OutsideLanding {
+    /// `landed outside the queue in 1a2b3c4d by leader session (claude2) at 2026-12-10 11:44;
+    /// gate skipped`.
+    pub fn line(&self) -> String {
+        let short: String = self.commit.chars().take(8).collect();
+        let mut line = if self.commit_known {
+            format!("landed outside the queue in {short} by {}", self.by)
+        } else {
+            format!("landed outside the queue · work present at {short}")
+        };
+        if let Some(at) = &self.at {
+            line.push_str(&format!(" at {}", short_time(at)));
+        }
+        line.push_str(if self.gate_skipped {
+            " · gate skipped"
+        } else {
+            " · gate passed"
+        });
+        line
+    }
+
+    /// The outcome the job records: landed, with this landing.
+    pub(crate) fn outcome(&self, head: &str) -> MergeOutcome {
+        MergeOutcome {
+            state: MergeState::LandedOutside,
+            reason: Some(self.line()),
+            head: Some(head.to_owned()),
+            to: self.commit_known.then(|| self.commit.clone()),
+            outside: Some(self.clone()),
+            ..MergeOutcome::default()
+        }
+    }
+}
+
+/// `2026-12-10T11:44:15-03:00` as `2026-12-10 11:44`; anything else as written.
+fn short_time(at: &str) -> String {
+    match at.get(..16) {
+        Some(head) if at.as_bytes().get(10) == Some(&b'T') => head.replacen('T', " ", 1),
+        _ => at.to_owned(),
+    }
+}
+
+/// The minutes entry for a landing just recorded on job `id`.
+pub fn minutes_text(id: &str, landing: &OutsideLanding) -> String {
+    let mut text = if landing.commit_known {
+        format!(
+            "Job {id} landed outside the merge queue: commit {} by {}",
+            landing.commit, landing.by
+        )
+    } else {
+        format!(
+            "Job {id} landed outside the merge queue: work present at {}",
+            landing.commit
+        )
+    };
+    if let Some(at) = &landing.at {
+        text.push_str(&format!(" at {at}"));
+    }
+    text.push_str(match landing.how {
+        Some(Holds::Changes) => " (equivalent file changes)",
+        _ => "",
+    });
+    text.push_str(if landing.gate_skipped {
+        ". The gate was skipped: the merge queue's tests never passed on what landed."
+    } else {
+        ". The merge queue's tests had passed on this commit."
+    });
+    if let Some(was) = &landing.was {
+        text.push_str(&format!(" Before: {was}."));
+    }
+    if !landing.files.is_empty() {
+        let added: u64 = landing.files.iter().filter_map(|file| file.added).sum();
+        let removed: u64 = landing.files.iter().filter_map(|file| file.removed).sum();
+        text.push_str(&format!(
+            " {} file{} · +{added} -{removed}.",
+            landing.files.len(),
+            if landing.files.len() == 1 { "" } else { "s" }
+        ));
+    }
+    text
+}
+
+/// Appends [`minutes_text`] to the room's minutes; a failure is only a warning on stderr.
+pub(crate) fn note_minutes(room: &Path, id: &str, landing: &OutsideLanding) {
+    let result =
+        Room::open(room).and_then(|room| room.append_minutes("roomia", &minutes_text(id, landing)));
+    if let Err(error) = result {
+        eprintln!(
+            "warning: could not add job {id}'s landing outside the queue to the minutes: {error:#}"
+        );
+    }
+}
+
+/// The landing recorded in a job's merge outcome, if it landed outside the queue.
+pub fn recorded(merge: &Value) -> Option<OutsideLanding> {
+    (merge["state"] == MergeState::LandedOutside.as_str())
+        .then(|| serde_json::from_value(merge["outside"].clone()).ok())
+        .flatten()
+}
+
+type Key = (PathBuf, String);
+
+struct Cached {
+    job_head: String,
+    branch_head: String,
+    landing: Option<OutsideLanding>,
+}
+
+static CACHE: LazyLock<Mutex<HashMap<Key, Cached>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Checks the job's original target branch, even if the project has switched branches.
+/// The cached answer contains only Git evidence. Gate status comes from the current record.
+pub(crate) fn detect(
+    room: &Room,
+    id: &str,
+    head: &str,
+    source: Option<&MergeSource>,
+    previous: Option<&Value>,
+) -> Option<OutsideLanding> {
+    let (dir, source) = workspace::sealed_git(room, id)
+        .or_else(|error| {
+            source
+                .cloned()
+                .map(|source| (room.workspace(), source))
+                .ok_or(error)
+        })
+        .ok()?;
+    let current = branch_head(&room.workspace(), &source.target)?;
+    detect_at(&dir, room, id, head, &source.base, &current, previous)
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn detect_at(
+    dir: &Path,
+    room: &Room,
+    id: &str,
+    head: &str,
+    base: &str,
+    current: &str,
+    previous: Option<&Value>,
+) -> Result<Option<OutsideLanding>> {
+    ensure!(
+        is_sha(head) && is_sha(base) && is_sha(current),
+        "invalid commit id"
+    );
+    let key = (room.path().to_owned(), id.to_owned());
+    let cached = CACHE.lock().ok().and_then(|cache| {
+        let entry = cache.get(&key)?;
+        (entry.job_head == head && entry.branch_head == current).then(|| entry.landing.clone())
+    });
+    let evidence = match cached {
+        Some(evidence) => evidence,
+        None => {
+            let evidence = git_evidence(dir, id, head, base, current)?;
+            if let Ok(mut cache) = CACHE.lock() {
+                cache.insert(
+                    key,
+                    Cached {
+                        job_head: head.to_owned(),
+                        branch_head: current.to_owned(),
+                        landing: evidence.clone(),
+                    },
+                );
+            }
+            evidence
+        }
+    };
+    Ok(evidence.map(|mut landing| {
+        landing.gate_skipped = !landing.commit_known || !gate_passed_on(previous, &landing.commit);
+        landing.was = previous.map(was);
+        landing
+    }))
+}
+
+fn git_evidence(
+    dir: &Path,
+    id: &str,
+    head: &str,
+    base: &str,
+    current: &str,
+) -> Result<Option<OutsideLanding>> {
+    if !workspace::is_ancestor(dir, base, current)? {
+        return Ok(None);
+    }
+    let Some(how @ (Holds::Commits | Holds::Changes)) =
+        workspace::holds_job_work(dir, base, head, current)?
+    else {
+        return Ok(None);
+    };
+    let commit = carrying_commit(dir, base, head, current, how);
+    let mut landing = commit
+        .ok()
+        .flatten()
+        .and_then(|commit| describe(dir, id, &commit).ok())
+        .unwrap_or_else(|| OutsideLanding {
+            commit: current.to_owned(),
+            ..OutsideLanding::default()
+        });
+    landing.how = Some(how);
+    landing.files = workspace::merge_numstat(dir, base, head)?;
+    Ok(Some(landing))
+}
+
+/// Search the target branch's first-parent line. An ancestry match is monotonic along
+/// this line, so binary search finds the merge that brought the sealed head in.
+fn carrying_commit(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    current: &str,
+    how: Holds,
+) -> Result<Option<String>> {
+    if head == current {
+        return Ok(Some(head.to_owned()));
+    }
+    let range = format!("{base}..{current}");
+    let limit = (SEARCH + 1).to_string();
+    let list = git(dir, &["rev-list", "--first-parent", "-n", &limit, &range])?;
+    let commits: Vec<_> = list.lines().collect();
+    let (window, before) = if commits.len() > SEARCH {
+        (&commits[..SEARCH], commits[SEARCH])
+    } else {
+        (&commits[..], base)
+    };
+    match how {
+        Holds::Commits => {
+            if workspace::is_ancestor(dir, head, before)? {
+                return Ok(None);
+            }
+            let (mut first, mut end) = (0, window.len());
+            while first < end {
+                let middle = first + (end - first) / 2;
+                if workspace::is_ancestor(dir, head, window[middle])? {
+                    first = middle + 1;
+                } else {
+                    end = middle;
+                }
+            }
+            Ok(first.checked_sub(1).map(|index| window[index].to_owned()))
+        }
+        Holds::Changes => {
+            // The latest first-parent commit to change any job path is the one where
+            // the current set of job file contents became complete.
+            let names = workspace::changed_names(dir, base, head)?;
+            let window_range = format!("{before}..{current}");
+            let mut latest = None;
+            for chunk in workspace::path_chunks(&names) {
+                let output = workspace::git_command(dir)
+                    .args([
+                        "--literal-pathspecs",
+                        "log",
+                        "--first-parent",
+                        "--full-history",
+                        "--no-show-signature",
+                        "-1",
+                        "--format=%H",
+                        &window_range,
+                        "--",
+                    ])
+                    .args(chunk)
+                    .output()?;
+                ensure!(output.status.success(), "could not search landing commits");
+                let sha = std::str::from_utf8(&output.stdout)?.trim();
+                if let Some(index) = window.iter().position(|commit| *commit == sha) {
+                    latest = Some(latest.map_or(index, |known: usize| known.min(index)));
+                }
+            }
+            Ok(latest.map(|index| window[index].to_owned()))
+        }
+        Holds::Nothing => Ok(None),
+    }
+}
+
+/// The commit's author, date and who it names, through the attribution chain (rules 1-3, 5-7;
+/// the ancestry map is not built, it would walk the whole history).
+fn describe(dir: &Path, id: &str, commit: &str) -> Result<OutsideLanding> {
+    let facts = attribution::commit_facts(dir, &[commit])?
+        .pop()
+        .context("git reported no commit")?;
+    let at = git(
+        dir,
+        &["show", "-s", "--no-show-signature", "--format=%cI", commit],
+    )
+    .ok()
+    .filter(|at| !at.is_empty());
+    let mut landing = OutsideLanding {
+        commit: facts.sha.clone(),
+        commit_known: true,
+        at,
+        author: facts.author.trim().to_owned(),
+        ..OutsideLanding::default()
+    };
+    landing.by = match attribution::resolve(&facts, &Ancestry::default()) {
+        Origin::Job { id: other, .. } if other == id => {
+            format!("Roomia chair job {id} (this job)")
+        }
+        Origin::Job { id: other, .. } => {
+            let by = format!("job {other}");
+            landing.job = Some(other);
+            by
+        }
+        Origin::Leader { account } => {
+            let by = format!("leader session ({account})");
+            landing.leader = Some(account);
+            by
+        }
+        Origin::OutsideAi { tool } => format!("AI outside Roomia ({tool})"),
+        Origin::Unmarked { author } if !author.trim().is_empty() => {
+            format!("{} (no Roomia mark)", author.trim())
+        }
+        _ => "an unknown author (no Roomia mark)".into(),
+    };
+    Ok(landing)
+}
+
+/// The queue's tests passed on exactly this commit before the merge stopped (it was parked
+/// after testing, then someone moved the branch to that candidate).
+fn gate_passed_on(previous: Option<&Value>, commit: &str) -> bool {
+    let Some(outcome) =
+        previous.and_then(|value| serde_json::from_value::<MergeOutcome>(value.clone()).ok())
+    else {
+        return false;
+    };
+    outcome.tested.as_deref() == Some(commit)
+        && (outcome.gate_passed
+            || (!outcome.tests.is_empty()
+                && outcome
+                    .tests
+                    .iter()
+                    .all(|test| matches!(test.state.as_str(), "passed" | "passed_on_retry"))))
+}
+
+/// `parked: dirty checkout` from a merge outcome.
+fn was(previous: &Value) -> String {
+    let state = previous["state"].as_str().unwrap_or("blocked");
+    match previous["reason"].as_str() {
+        Some(reason) => format!("{state}: {reason}"),
+        None => state.to_owned(),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = workspace::git_command(dir).args(args).output()?;
+    ensure!(
+        output.status.success(),
+        "git {} failed: {}",
+        args.first().copied().unwrap_or_default(),
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Read the job's target ref from loose or packed refs, without starting Git.
+pub(crate) fn branch_head(workspace: &Path, name: &str) -> Option<String> {
+    let dot_git = workspace.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = fs::read_to_string(&dot_git).ok()?;
+        workspace.join(text.strip_prefix("gitdir:")?.trim())
+    };
+    let common = match fs::read_to_string(git_dir.join("commondir")) {
+        Ok(text) => git_dir.join(text.trim()),
+        Err(_) => git_dir.clone(),
+    };
+    ensure_ref_name(name)?;
+    for dir in [&git_dir, &common] {
+        if let Ok(text) = fs::read_to_string(dir.join(name)) {
+            let sha = text.trim();
+            if is_sha(sha) {
+                return Some(sha.to_owned());
+            }
+        }
+    }
+    let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
+    packed.lines().find_map(|line| {
+        let (sha, reference) = line.split_once(' ')?;
+        (reference.trim() == name && is_sha(sha)).then(|| sha.to_owned())
+    })
+}
+
+fn ensure_ref_name(name: &str) -> Option<()> {
+    (name.starts_with("refs/heads/")
+        && !name.split('/').any(|part| part.is_empty() || part == ".."))
+    .then_some(())
+}
+
+fn is_sha(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_line_names_commit_author_time_and_gate() {
+        let landing = OutsideLanding {
+            commit: "1a2b3c4d5e6f".into(),
+            commit_known: true,
+            at: Some("2026-12-10T11:44:15-03:00".into()),
+            by: "leader session (claude2)".into(),
+            gate_skipped: true,
+            ..OutsideLanding::default()
+        };
+        assert_eq!(
+            landing.line(),
+            "landed outside the queue in 1a2b3c4d by leader session (claude2) at 2026-12-10 \
+             11:44 · gate skipped"
+        );
+        let outcome = landing.outcome("feed");
+        assert!(outcome.state.landed());
+        assert_eq!(recorded(&outcome.to_value()), Some(landing));
+        assert_eq!(recorded(&serde_json::json!({"state": "parked"})), None);
+    }
+}

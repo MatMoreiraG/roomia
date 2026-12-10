@@ -796,6 +796,7 @@ mod tests {
             warnings: Vec::new(),
             message: None,
             quota_attempts: Vec::new(),
+            landed_outside: None,
         }
     }
 

@@ -21,6 +21,7 @@ use crate::theme::{Color, Theme};
 pub struct JobRow {
     pub id: String,
     pub status: Status,
+    pub landed_outside: bool,
     pub agent: String,
     /// Empty when the job ran on the agent's default model.
     pub model: String,
@@ -35,6 +36,7 @@ impl JobRow {
         Self {
             id: job.id.clone(),
             status: job.status,
+            landed_outside: job.landed_outside.is_some(),
             agent: job.agent.clone(),
             model: job.model.clone().unwrap_or_default(),
             title: title(&job.full_task),
@@ -287,7 +289,9 @@ impl JobsTab {
             Some(Loaded::Loading) => true,
             Some(Loaded::Failed(_)) => true,
             Some(Loaded::Ready(detail)) => row.is_none_or(|row| {
-                row.status == detail.job.status && row.finished == detail.job.finished
+                row.status == detail.job.status
+                    && row.finished == detail.job.finished
+                    && row.landed_outside == detail.job.landed_outside.is_some()
             }),
         };
         if current {
@@ -388,6 +392,7 @@ mod tests {
             warnings: Vec::new(),
             message: None,
             quota_attempts: Vec::new(),
+            landed_outside: None,
         }
     }
 

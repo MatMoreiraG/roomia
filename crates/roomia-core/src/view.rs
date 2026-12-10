@@ -33,8 +33,11 @@ mod plans;
 mod watch;
 
 pub use crate::{
-    merge_queue::{MergeQueueView, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes},
-    workspace::ChangedFile,
+    landed_outside::OutsideLanding,
+    merge_queue::{
+        MergeQueueView, OutsideMerge, ParkedMerge, QueueHead, QueuedMerge, QueuedState, job_changes,
+    },
+    workspace::{ChangedFile, Holds},
 };
 pub use index::{RoomEntry, RoomsIndex, RunningLeader};
 pub use plans::saved_plans;
@@ -153,6 +156,10 @@ pub struct JobView {
     /// Quota readings around each adapter attempt, for in-process readers.
     #[serde(skip)]
     pub quota_attempts: Vec<QuotaAttemptView>,
+    /// The job's work reached the branch outside the merge queue (issue 123): the commit, its
+    /// time and author, whether the gate was skipped, and the job's files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_outside: Option<OutsideLanding>,
 }
 
 /// One adapter attempt of a job with the account-wide usage read before and after it.
@@ -307,14 +314,14 @@ impl RoomView {
             .collect();
 
         let records = Jobs::new(room);
-        let (jobs, unread, chair_results, parked) = match mode {
+        let (jobs, unread, chair_results, merges) = match mode {
             Mode::ReadOnly => {
                 let snapshot = records.snapshot(now)?;
                 (
                     snapshot.visible,
                     snapshot.unread,
                     snapshot.chair_results,
-                    Some(snapshot.parked),
+                    Some(snapshot.merges),
                 )
             }
             Mode::Refresh => {
@@ -327,7 +334,7 @@ impl RoomView {
         let seats = RoomPolicy::load(path)?.chairs;
         let profile = profile_view(room, mode);
         let merge_queue =
-            merge_queue::snapshot_with_parked(room, parked).map_err(|error| format!("{error:#}"));
+            merge_queue::snapshot_with_records(room, merges).map_err(|error| format!("{error:#}"));
         let quotas = instances::quotas_at(path, &settings, &quota_agents, mode, now)
             .into_iter()
             .map(|group| AccountQuota::with_names(group, &names))
@@ -388,6 +395,12 @@ impl RoomView {
             }),
         })
     }
+}
+
+/// Saves external landings found in a read-only room view once the jobs lock is available.
+pub fn reconcile_outside_landings(room: &Room, queue: &MergeQueueView) -> Result<()> {
+    Jobs::new(room).reconcile_outside(&queue.landed_outside)?;
+    merge_queue::reconcile_dead_outside(room, &queue.landed_outside)
 }
 
 /// Read just the unread jobs, without loading room status, quota, or account state.

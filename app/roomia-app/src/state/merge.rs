@@ -26,6 +26,9 @@ pub enum QueueState {
     Waiting,
     /// Landing is not possible right now; the reason.
     Parked(String),
+    /// The job's work reached the branch by another route (issue 123): the landing's line,
+    /// `landed outside the queue in 1a2b3c4d by leader session (claude2) at ...; gate skipped`.
+    LandedOutside(String),
 }
 
 impl QueueState {
@@ -35,6 +38,7 @@ impl QueueState {
             Self::Landing => "landing",
             Self::Waiting => "waiting",
             Self::Parked(_) => "parked",
+            Self::LandedOutside(_) => "landed outside",
         }
     }
 
@@ -50,6 +54,7 @@ impl QueueState {
             Self::Testing | Self::Landing => c.accent_3,
             Self::Waiting => c.muted,
             Self::Parked(_) => c.warn,
+            Self::LandedOutside(_) => c.good,
         }
     }
 }
@@ -65,12 +70,15 @@ pub struct MergeEntry {
     pub state: QueueState,
     /// The sealed job head, when known: the key of its changed files.
     pub head: Option<String>,
+    /// The changed files core recorded with a landing outside the queue, so they show even
+    /// after the job's checkout is gone.
+    pub diff: Option<Diff>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MergeSummary {
     /// This room's jobs on their way to the branch: the one under test first, then those
-    /// waiting in queue order, then the parked ones.
+    /// waiting in queue order, then the parked ones, then those that landed outside the queue.
     pub entries: Vec<MergeEntry>,
     /// Entries of the workspace queue that belong to other rooms.
     pub other_rooms: usize,
@@ -80,6 +88,14 @@ pub struct MergeSummary {
     pub branch: Option<String>,
     /// The queue could not be read.
     pub error: Option<String>,
+}
+
+impl MergeEntry {
+    pub fn diff<'a>(&'a self, diffs: &'a MergeDiffs) -> Option<&'a Diff> {
+        self.diff
+            .as_ref()
+            .or_else(|| diffs.get(self.head.as_deref()?))
+    }
 }
 
 impl MergeSummary {
@@ -115,7 +131,13 @@ impl MergeSummary {
             .iter()
             .filter(|queued| here(&queued.room))
             .map(|queued| queued.id.as_str())
-            .chain(queue.parked.iter().map(|parked| parked.id.as_str()));
+            .chain(queue.parked.iter().map(|parked| parked.id.as_str()))
+            .chain(
+                queue
+                    .landed_outside
+                    .iter()
+                    .map(|outside| outside.id.as_str()),
+            );
         for id in ids {
             if !jobs.iter().any(|job| job.id == id) {
                 loaded.entry(id).or_insert_with(|| read(id));
@@ -135,8 +157,11 @@ impl MergeSummary {
                 model: job.and_then(|job| job.model.clone()),
                 state,
                 head,
+                diff: None,
             }
         };
+        // Issue 123: a job the branch already holds is listed once, as landed outside.
+        let outside = |id: &str| queue.landed_outside.iter().any(|landed| landed.id == id);
         let mut entries = Vec::new();
         let mut other_rooms = 0;
         let mut testing_elsewhere = false;
@@ -149,6 +174,9 @@ impl MergeSummary {
                 _ => QueueState::Waiting,
             };
             if here(&queued.room) {
+                if outside(&queued.id) {
+                    continue;
+                }
                 entries.push(entry(&queued.id, state, Some(queued.head.clone())));
             } else {
                 other_rooms += 1;
@@ -158,17 +186,31 @@ impl MergeSummary {
         // A merging job not (or no longer) in the queue: between entering the merge and its
         // queue entry, or between leaving the queue and its outcome being recorded.
         for job in jobs.iter().filter(|job| job.status == Status::Merging) {
-            if !entries.iter().any(|entry| entry.id == job.id) {
+            if !entries.iter().any(|entry| entry.id == job.id) && !outside(&job.id) {
                 entries.push(entry(&job.id, QueueState::Waiting, None));
             }
         }
         // Stable: the rest keep the queue's order.
         entries.sort_by_key(|entry| !entry.state.is_head());
-        entries.extend(queue.parked.iter().map(|parked| {
-            entry(
-                &parked.id,
-                QueueState::Parked(reason(&parked.reason)),
-                parked.head.clone(),
+        entries.extend(
+            queue
+                .parked
+                .iter()
+                .filter(|parked| !outside(&parked.id))
+                .map(|parked| {
+                    entry(
+                        &parked.id,
+                        QueueState::Parked(reason(&parked.reason)),
+                        parked.head.clone(),
+                    )
+                }),
+        );
+        entries.extend(queue.landed_outside.iter().map(|landed| MergeEntry {
+            diff: Some(Diff::Ready(landed.outside.files.clone())),
+            ..entry(
+                &landed.id,
+                QueueState::LandedOutside(landed.outside.line()),
+                landed.head.clone(),
             )
         }));
         Self {
@@ -205,6 +247,10 @@ impl MergeSummary {
         self.count(|state| matches!(state, QueueState::Parked(_)))
     }
 
+    pub fn landed_outside(&self) -> usize {
+        self.count(|state| matches!(state, QueueState::LandedOutside(_)))
+    }
+
     /// Whether the dropdown has anything to list.
     pub fn has_items(&self) -> bool {
         !self.entries.is_empty() || self.other_rooms > 0
@@ -228,8 +274,8 @@ impl MergeSummary {
         })
     }
 
-    /// The card's closed line: `codex2 testing "Fix the panel" -> main · 2 waiting · 1 parked`,
-    /// or `empty` when nothing is on its way and nothing is parked.
+    /// The card's closed line: `codex2 testing "Fix the panel" -> main · 2 waiting · 1 parked ·
+    /// 1 landed outside`, or `empty` when nothing is on its way, parked or landed outside.
     pub fn line(&self) -> String {
         if let Some(error) = &self.error {
             return format!("unreadable: {error}");
@@ -257,6 +303,10 @@ impl MergeSummary {
         let parked = self.parked();
         if parked > 0 {
             parts.push(format!("{parked} parked"));
+        }
+        let outside = self.landed_outside();
+        if outside > 0 {
+            parts.push(format!("{outside} landed outside"));
         }
         if parts.is_empty() {
             "empty".into()
@@ -397,7 +447,8 @@ impl MergeDiffs {
     pub fn start(&mut self, summary: &MergeSummary) -> Vec<(String, String)> {
         let mut wanted = Vec::new();
         for entry in &summary.entries {
-            if let Some(head) = &entry.head
+            if entry.diff.is_none()
+                && let Some(head) = &entry.head
                 && !self.by_head.contains_key(head)
             {
                 self.by_head.insert(head.clone(), Diff::Loading);
@@ -469,6 +520,7 @@ pub(crate) mod tests {
             warnings: Vec::new(),
             message: None,
             quota_attempts: Vec::new(),
+            landed_outside: None,
         }
     }
 
@@ -494,6 +546,7 @@ pub(crate) mod tests {
                     head: Some(format!("head-{id}")),
                 })
                 .collect(),
+            landed_outside: Vec::new(),
             entries: entries
                 .iter()
                 .map(|(id, room, state)| QueuedMerge {

@@ -228,7 +228,7 @@ pub(crate) fn job_checkout(room: &Room, id: &str) -> Option<PathBuf> {
 }
 
 /// One file a sealed job changes, from `git diff --numstat`. Binary files have no line counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangedFile {
     pub path: String,
     pub added: Option<u64>,
@@ -240,6 +240,32 @@ pub struct ChangedFile {
 /// lock is taken. The job's commits live in its private Git directory until it lands, so a
 /// job whose checkout was removed has nothing to read.
 pub(crate) fn sealed_numstat(room: &Room, id: &str, head: &str) -> Result<Vec<ChangedFile>> {
+    ensure!(is_commit_id(head), "invalid job head {head:?}");
+    let (git_dir, source) = sealed_git(room, id)?;
+    merge_numstat(&git_dir, &source.base, head)
+}
+
+pub(crate) fn merge_numstat(dir: &Path, base: &str, head: &str) -> Result<Vec<ChangedFile>> {
+    let range = format!("{base}..{head}");
+    let output = worktree_git(
+        dir,
+        [
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            &range,
+            "--",
+        ],
+    )?;
+    Ok(parse_numstat(&output.stdout))
+}
+
+/// The private Git directory of job `id`'s checkout and the commit the job started from,
+/// read from the worktree record without creating anything.
+pub(crate) fn sealed_git(room: &Room, id: &str) -> Result<(PathBuf, MergeSource)> {
     ensure!(
         !id.is_empty()
             && id
@@ -247,7 +273,6 @@ pub(crate) fn sealed_numstat(room: &Room, id: &str, head: &str) -> Result<Vec<Ch
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
         "invalid job id {id:?}"
     );
-    ensure!(is_commit_id(head), "invalid job head {head:?}");
     let directory = state::base_path()?
         .join("worktrees")
         .canonicalize()
@@ -262,28 +287,125 @@ pub(crate) fn sealed_numstat(room: &Room, id: &str, head: &str) -> Result<Vec<Ch
         "worktree record {} must be a regular file",
         record_path.display()
     );
-    let record: Record<serde_json::Value> = serde_json::from_slice(&fs::read(&record_path)?)
+    let record: Record<MergeSource> = serde_json::from_slice(&fs::read(&record_path)?)
         .with_context(|| format!("invalid worktree record {}", record_path.display()))?;
-    let base = record.worktree["base"].as_str().unwrap_or_default();
     ensure!(
-        record.version == RECORD_VERSION && is_commit_id(base),
-        "the worktree record of job {id} names no starting commit"
+        record.version == RECORD_VERSION,
+        "unsupported worktree record"
     );
-    let range = format!("{base}..{head}");
-    let output = worktree_git(
-        &layout.common_git_dir,
+    Ok((layout.common_git_dir, record.worktree))
+}
+
+/// Where a sealed job started and which branch it was queued for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MergeSource {
+    pub base: String,
+    pub target: String,
+}
+
+/// How the room branch already holds a sealed job's work (issue 123).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Holds {
+    /// The job changed nothing (its head is its starting commit, or the same tree).
+    Nothing,
+    /// The job head itself is on the branch (a fast-forward or a merge of it).
+    Commits,
+    /// Every file the job changed is on the branch exactly as the job left it (a cherry-pick,
+    /// a copy, a chair commit of the same changes), so merging the job would add nothing.
+    Changes,
+}
+
+/// Whether `current` already holds the work between `base` and `head`, read in the Git
+/// directory `dir` (which must reach all three commits). The test the merge queue's candidate
+/// uses for "the room branch already holds the job's work", shared with the landed-outside
+/// check so both agree.
+pub(crate) fn holds_job_work(
+    dir: &Path,
+    base: &str,
+    head: &str,
+    current: &str,
+) -> Result<Option<Holds>> {
+    if head == base {
+        return Ok(Some(Holds::Nothing));
+    }
+    let names = changed_names(dir, base, head)?;
+    if names.is_empty() {
+        return Ok(Some(Holds::Nothing));
+    }
+    if head == current || is_ancestor(dir, head, current)? {
+        return Ok(Some(Holds::Commits));
+    }
+    if same_paths(dir, head, current, &names)? {
+        return Ok(Some(Holds::Changes));
+    }
+    Ok(None)
+}
+
+pub(crate) fn changed_names(dir: &Path, base: &str, head: &str) -> Result<Vec<u8>> {
+    Ok(worktree_git(
+        dir,
         [
-            "diff",
-            "--numstat",
+            "diff-tree",
+            "-r",
             "-z",
             "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            &range,
-            "--",
+            "--name-only",
+            base,
+            head,
         ],
-    )?;
-    Ok(parse_numstat(&output.stdout))
+    )?
+    .stdout)
+}
+
+pub(crate) fn same_paths(dir: &Path, head: &str, current: &str, names: &[u8]) -> Result<bool> {
+    // Compare content and mode with literal pathspecs kept under the argument limits.
+    for chunk in path_chunks(names) {
+        let output = git_command(dir)
+            .args([
+                "--literal-pathspecs",
+                "diff",
+                "--quiet",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                head,
+                current,
+                "--",
+            ])
+            .args(chunk)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .context("could not run git")?;
+        match output.status.code() {
+            Some(0) => {}
+            Some(1) => return Ok(false),
+            _ => anyhow::bail!(
+                "git diff failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }
+    }
+    Ok(true)
+}
+
+/// NUL-separated Git paths in groups of at most 64 KiB, to pass after `--`.
+pub(crate) fn path_chunks(nul_paths: &[u8]) -> Vec<Vec<&OsStr>> {
+    const CHUNK: usize = 64 * 1024;
+    let mut chunks: Vec<Vec<&OsStr>> = Vec::new();
+    let mut size = CHUNK;
+    for path in nul_paths.split(|byte| *byte == 0).filter(|p| !p.is_empty()) {
+        if size + path.len() > CHUNK {
+            chunks.push(Vec::new());
+            size = 0;
+        }
+        size += path.len() + 1;
+        if let Some(chunk) = chunks.last_mut() {
+            chunk.push(OsStr::from_bytes(path));
+        }
+    }
+    chunks
 }
 
 /// `git diff --numstat -z --no-renames` output: `ADDED\tREMOVED\tPATH\0` per file, `-` for the
@@ -529,6 +651,13 @@ impl Worktree {
     #[allow(dead_code)] // For the merge queue (issue 72), not wired yet.
     pub(crate) fn base(&self) -> &str {
         &self.base
+    }
+
+    pub(crate) fn merge_source(&self) -> MergeSource {
+        MergeSource {
+            base: self.base.clone(),
+            target: self.target.clone(),
+        }
     }
 
     /// Writes the fields needed to reattach to this worktree. `create` already saves to
@@ -1120,7 +1249,7 @@ impl Worktree {
             return Ok(Candidate::UpToDate);
         }
         self.import_head(&head)?;
-        if is_ancestor(project, &head, &current)? {
+        if holds_job_work(project, &self.base, &head, &current)?.is_some() {
             return Ok(Candidate::UpToDate);
         }
         if is_ancestor(project, &current, &head)? {
@@ -1290,12 +1419,17 @@ impl Worktree {
             from: current.clone(),
             to: current.clone(),
         };
+        if candidate.commit() == Some(current.as_str()) {
+            return Ok(unchanged);
+        }
         let merged: &str = match candidate {
             Candidate::Conflict(_) => unreachable!("conflicts returned above"),
             Candidate::UpToDate => {
                 // Nothing moves, but the job's work must still be on the branch.
                 let head = self.branch_head()?;
-                if head == self.base || is_ancestor(project, &head, &current)? {
+                if head == current
+                    || holds_job_work(project, &self.base, &head, &current)?.is_some()
+                {
                     return Ok(unchanged);
                 }
                 return Err(LandError::HeadMoved(current));
@@ -2529,7 +2663,7 @@ fn ensure_visible_index(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn is_ancestor(path: &Path, older: &str, newer: &str) -> Result<bool> {
+pub(crate) fn is_ancestor(path: &Path, older: &str, newer: &str) -> Result<bool> {
     let output = git_command(path)
         .args(["merge-base", "--is-ancestor", older, newer])
         .output()?;

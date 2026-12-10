@@ -72,7 +72,7 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
         .entries
         .iter()
         .map(|entry| {
-            let diff = entry.head.as_deref().and_then(|head| diffs.get(head));
+            let diff = entry.diff(diffs);
             MenuRow {
                 color: entry.state.color(theme),
                 lead: entry.id.clone(),
@@ -83,7 +83,9 @@ pub fn merge_rows(queue: &MergeSummary, diffs: &MergeDiffs, theme: &Theme) -> Ve
                 },
                 label: entry.state.label(),
                 note: match &entry.state {
-                    QueueState::Parked(reason) => Some(reason.clone()),
+                    QueueState::Parked(reason) | QueueState::LandedOutside(reason) => {
+                        Some(reason.clone())
+                    }
                     _ => None,
                 },
                 changes: match (diff, &entry.head) {
@@ -105,7 +107,7 @@ mod tests {
 
     use roomia_core::{
         jobs::Status,
-        view::{ChangedFile, QueuedState},
+        view::{ChangedFile, OutsideLanding, OutsideMerge, QueuedState},
     };
     use serde_json::json;
 
@@ -139,6 +141,41 @@ mod tests {
         assert_eq!(dropdown.open(), Some(startup));
         dropdown.toggle(sidebar, true);
         assert_eq!(dropdown.open(), Some(sidebar));
+    }
+
+    #[test]
+    fn a_landing_replaces_the_parked_row_and_displays_saved_changes() {
+        let mut queue = queue(&[], &[("p", json!("dirty checkout"))]);
+        queue.landed_outside.push(OutsideMerge {
+            id: "p".into(),
+            head: Some("head-p".into()),
+            outside: OutsideLanding {
+                commit: "123456789".into(),
+                commit_known: true,
+                by: "Ada".into(),
+                gate_skipped: true,
+                files: vec![ChangedFile {
+                    path: "src/lib.rs".into(),
+                    added: Some(6),
+                    removed: Some(2),
+                }],
+                ..OutsideLanding::default()
+            },
+            recorded: true,
+        });
+        let summary = MergeSummary::build(&Ok(queue), Path::new("/r"), &[job("p", Status::Done)]);
+        assert_eq!(summary.line(), "1 landed outside");
+        let mut diffs = MergeDiffs::default();
+        assert!(diffs.start(&summary).is_empty());
+        let rows = merge_rows(&summary, &diffs, &Theme::default());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "landed outside");
+        assert_eq!(
+            rows[0].note.as_deref(),
+            Some("landed outside the queue in 12345678 by Ada · gate skipped")
+        );
+        assert_eq!(rows[0].changes.as_deref(), Some("1 file · +6 -2"));
+        assert_eq!(rows[0].files, ["+6 -2  src/lib.rs"]);
     }
 
     #[test]

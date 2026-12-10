@@ -20,7 +20,7 @@ use crate::state::{
         Dot, JobDetail, Loaded, against_estimate, cancellable, duration, local_time, quota_line,
         result_label,
     },
-    merge::Diff,
+    merge::{Diff, MergeEntry, QueueState},
     open_external::{self, ProcessSpawner},
     settings::secs,
 };
@@ -172,6 +172,18 @@ impl RoomiaApp {
                             .text_ellipsis()
                             .child(row.title.clone()),
                     )
+                    .when(
+                        row.landed_outside || self.outside_entry(&id).is_some(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(s.text_small))
+                                    .text_color(hsla(c.good))
+                                    .child("landed outside"),
+                            )
+                        },
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_job(&id, cx)))
                     .into_any_element()
             })
@@ -195,6 +207,8 @@ impl RoomiaApp {
             .find(|row| row.id == id)
             .map(|row| row.status)
             .or(detail.map(|detail| detail.job.status));
+        let landed_outside = detail.is_some_and(|detail| detail.job.landed_outside.is_some())
+            || self.outside_entry(&id).is_some();
         let head = div()
             .h(px(s.pane_head_height))
             .flex_none()
@@ -211,12 +225,20 @@ impl RoomiaApp {
                         .flex_none()
                         .size(px(s.status_dot))
                         .rounded_full()
-                        .bg(hsla(Dot::of(status).color(&theme))),
+                        .bg(hsla(if landed_outside {
+                            c.good
+                        } else {
+                            Dot::of(status).color(&theme)
+                        })),
                 )
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(result_label(status)),
+                        .child(if landed_outside {
+                            "landed outside"
+                        } else {
+                            result_label(status)
+                        }),
                 )
             })
             .child(
@@ -353,6 +375,28 @@ impl RoomiaApp {
             );
         }
 
+        let merge_entry = self.merge_entry(&id);
+        let merge_note = job
+            .landed_outside
+            .as_ref()
+            .map(|landing| landing.line())
+            .or_else(|| match &merge_entry?.state {
+                QueueState::LandedOutside(line) => Some(line.clone()),
+                _ => None,
+            });
+        let recorded_diff = job
+            .landed_outside
+            .as_ref()
+            .map(|landing| Diff::Ready(landing.files.clone()));
+        let diff = recorded_diff
+            .as_ref()
+            .or_else(|| merge_entry?.diff(&self.merge_diffs));
+        let error = if merge_note.is_some() {
+            None
+        } else {
+            job.error.clone()
+        };
+
         body.child(field("Agent", agent))
             .child(field("Model", job.model.clone().unwrap_or_else(dash)))
             .child(field(
@@ -372,8 +416,12 @@ impl RoomiaApp {
                 against_estimate(seconds, job.estimate_minutes),
             ))
             .child(actions)
-            .when_some(self.job_changed_files(&id, cx), |el, changes| {
-                el.child(section("Changes")).child(changes)
+            .when_some(merge_note, |el, note| {
+                el.child(section("Merge")).child(text(note))
+            })
+            .when_some(diff, |el, diff| {
+                el.child(section("Changes"))
+                    .child(self.job_changed_files(diff, cx))
             })
             .when_some(self.jobs.command_error(&id, now), |el, error| {
                 el.child(
@@ -383,7 +431,7 @@ impl RoomiaApp {
                         .child(error.to_owned()),
                 )
             })
-            .when_some(job.error.clone(), |el, error| {
+            .when_some(error, |el, error| {
                 el.child(section("Error"))
                     .child(text(error).text_color(hsla(c.bad)))
             })
@@ -412,40 +460,42 @@ impl RoomiaApp {
             })
     }
 
-    /// The files of the job's sealed head, one clickable line each, while the job is in the
-    /// merge queue (read with the Merge queue's `MergeDiffs`). `None` when there is nothing to
-    /// list, so a landed job shows no section.
-    fn job_changed_files(&self, id: &str, cx: &mut Context<Self>) -> Option<Div> {
+    fn merge_entry(&self, id: &str) -> Option<&MergeEntry> {
         let Some(Details::Ready(details)) = self.shell.details() else {
             return None;
         };
-        let head = details
-            .merge
-            .entries
-            .iter()
-            .find(|entry| entry.id == id)?
-            .head
-            .as_deref()?;
-        let diff = self.merge_diffs.get(head)?;
+        details.merge.entries.iter().find(|entry| entry.id == id)
+    }
+
+    fn outside_entry(&self, id: &str) -> Option<&MergeEntry> {
+        self.merge_entry(id)
+            .filter(|entry| matches!(entry.state, QueueState::LandedOutside(_)))
+    }
+
+    /// The changed files of the sealed job, one clickable line per path.
+    fn job_changed_files(&self, diff: &Diff, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let (s, c) = (&theme.sizes, &theme.colors);
         let lines = diff.file_lines();
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .text_size(px(s.text_small))
-                .child(
-                    div()
-                        .text_color(hsla(if matches!(diff, Diff::Failed(_)) {
-                            c.bad
-                        } else {
-                            c.muted
-                        }))
-                        .child(diff.summary()),
-                )
-                .children(lines.into_iter().zip(diff.paths()).enumerate().map(
-                    |(n, (line, path))| {
+        div()
+            .flex()
+            .flex_col()
+            .text_size(px(s.text_small))
+            .child(
+                div()
+                    .text_color(hsla(if matches!(diff, Diff::Failed(_)) {
+                        c.bad
+                    } else {
+                        c.muted
+                    }))
+                    .child(diff.summary()),
+            )
+            .children(
+                lines
+                    .into_iter()
+                    .zip(diff.paths())
+                    .enumerate()
+                    .map(|(n, (line, path))| {
                         div()
                             .id(ElementId::NamedInteger("job-file".into(), n as u64))
                             .overflow_hidden()
@@ -460,12 +510,11 @@ impl RoomiaApp {
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)),
                             )
-                    },
-                ))
-                .when_some(self.open_error.clone(), |el, error| {
-                    el.child(div().text_color(hsla(c.bad)).child(error))
-                }),
-        )
+                    }),
+            )
+            .when_some(self.open_error.clone(), |el, error| {
+                el.child(div().text_color(hsla(c.bad)).child(error))
+            })
     }
 
     /// A click on a changed file: opens it, resolved against the room's workspace folder, with
