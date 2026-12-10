@@ -49,6 +49,7 @@ h2 { font-size: clamp(2.3rem, 4.6vw, 4rem); }
 .lead { font-size: 1.125rem; color: var(--muted); text-wrap: pretty; }
 .feature h2 + .lead { margin-top: 1.5rem; }
 .point { color: var(--muted); font-size: .98rem; text-wrap: pretty; }
+.point strong { display: block; color: var(--text, #f2f2f4); font-weight: 600; margin-bottom: .35rem; letter-spacing: -.01em; }
 .leader-layout { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: center; gap: 5rem; }
 .leader h2 { max-width: 7em; text-wrap: wrap; }
 .leader .point { border-left: 1px solid var(--accent); padding-left: 1.25rem; margin-top: 2rem; }
