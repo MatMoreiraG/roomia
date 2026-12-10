@@ -4,6 +4,7 @@
 pub mod agent_icon;
 pub mod approvals;
 pub mod auto_driver;
+pub mod blame_cache;
 pub mod chair_x;
 pub mod closing;
 pub mod dropdown;
