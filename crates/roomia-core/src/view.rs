@@ -146,6 +146,10 @@ pub struct JobView {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The ask to the leader of a job stopped at a limit (C13): the facts of the stop, where
+    /// the work is saved, and the question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     /// Quota readings around each adapter attempt, for in-process readers.
     #[serde(skip)]
     pub quota_attempts: Vec<QuotaAttemptView>,

@@ -21,6 +21,8 @@ This card is for the leader of the room, not for an agent you can call. Read it 
 - Wait in the background: run `roomia jobs --wait-finish ID --timeout ...` in a background shell; it leaves the result unread, so read it with job_result.
 - Work on something else meanwhile: another task in different files, an issue to file, code to read, an answer to the user.
 - If the agent's chair is busy the new job is queued. A queued job is still worth sending.
+- When a job stops at a limit, roomia saves its work and asks you what to do with the rest: decide alone, within the limits the owner already configured (hand it to another agent with `from_saved`, continue it, or leave it partial); ask the owner only if there is truly no way out.
+- `from_saved: "<job id>"` on call_agent starts the new checkout from that job's saved commit; add `continue` with the same ID to resume its session. `continue` alone starts from the room branch. Without saved work the call is refused. `roomia job ID --recover` prints the Git steps for people.
 ## After the result
 - Verify the result yourself before you commit: run the tests and clippy, and read the diff. "Tests pass" in a reply is not proof.
 - Report the finished job in plain words, green or red, then dismiss it.

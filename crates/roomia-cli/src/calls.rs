@@ -205,6 +205,9 @@ pub struct Options {
     pub call_default_wait: Option<chrono::TimeDelta>,
     pub decision: Option<Value>,
     pub continuation: Option<Continue>,
+    /// The job whose saved work the call's checkout starts from (C13). Separate from
+    /// `continuation`, which only picks the session; the two can be combined.
+    pub from_saved: Option<String>,
     pub role: Option<String>,
     pub plan: Option<PlanMembership>,
     pub paths: Vec<String>,
@@ -353,6 +356,7 @@ impl Attempt {
             "account": self.config.account,
             "instance": self.config.instance,
             "config_dir": self.config.config_dir,
+            "from_saved": self.config.from_saved,
             "account_dir": self.account_dir,
             "limit_only": self.limit_only,
             "model_warning": self.model_warning,
@@ -410,6 +414,7 @@ impl Attempt {
                     .map(|options| serde_json::from_value(options.clone()))
                     .transpose()?
                     .unwrap_or_default(),
+                from_saved: value["from_saved"].as_str().map(str::to_owned),
                 ..Config::default()
             },
         })
@@ -479,6 +484,7 @@ pub fn config(
         hard_timeout,
         sessions,
         prompt,
+        from_saved: options.from_saved.clone(),
         ..Config::default()
     };
     let mode = match options.background {
@@ -559,6 +565,24 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         roomia_core::view::Mode::Refresh
     };
     let mut dry = options.dry_run.then(DryRun::default);
+    // `from_saved` (C13) is refused here, before any approval card, job or spend, when the job
+    // has no saved work or its branch is gone. There is no fallback to a clean checkout.
+    if let Some(selector) = options.from_saved.clone() {
+        let start = jobs.saved_start(room, &selector).and_then(|saved| {
+            ensure!(
+                options.worktree != Some(false),
+                "from_saved needs a job checkout; drop worktree: false (the saved work of job {} \
+                 stays on its branch)",
+                saved.job
+            );
+            Ok(saved)
+        });
+        match (start, dry.as_mut()) {
+            (Ok(saved), _) => options.from_saved = Some(saved.job),
+            (Err(error), Some(dry)) => dry.refuse(&error),
+            (Err(error), None) => return Err(error),
+        }
+    }
     let primary_quota = (checked || read_ahead(&agents[0]))
         .then(|| agents[0].quota_in(room.path(), &settings, &budgets, quota_mode));
     let quota_history = agents
@@ -1844,6 +1868,7 @@ mod tests {
             "codex",
             &Options {
                 continuation: Some(Continue::Latest(true)),
+                from_saved: Some("saved1".into()),
                 ..Options::default()
             },
             &settings,
@@ -1863,6 +1888,8 @@ mod tests {
             Continue::Latest(true)
         );
         assert_eq!(restored.config.sessions, attempt.config.sessions);
+        // A background job keeps where its checkout starts (C13).
+        assert_eq!(restored.config.from_saved.as_deref(), Some("saved1"));
         Ok(())
     }
 

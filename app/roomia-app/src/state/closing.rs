@@ -183,6 +183,7 @@ mod tests {
             progress: None,
             error: None,
             warnings: Vec::new(),
+            message: None,
             quota_attempts: Vec::new(),
         }
     }

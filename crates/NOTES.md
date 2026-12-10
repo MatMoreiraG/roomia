@@ -954,6 +954,33 @@ the test fixtures pass the variable through their cleared environment.
   unless no job runs. A gate command killed by SIGKILL reads `oom:` in the merge reason, not
   "a test command failed".
 
+### Stop at a limit and hand back (comms revamp C13)
+
+- A running job that the cap guard (`ShareReached`), a provider window after work, or the role's
+  hard token cap (`HardCapReached`) stops ends `stopped_at_limit`, not `failed`; `limit_hit` keeps
+  meaning "refused before any work". The record gets `stop` (kind, account, limit, reading, at,
+  before or after) and, for a job checkout, `work` from `Worktree::save_stop`: a local commit on the
+  project branch `roomia/job/<id>`, a patch in `<room>/saved/<id>.patch`, files, diff stat, nested
+  `.git` folders left out, build state. A secret or personal-data hit commits nothing and lists
+  `blocked_by_scan`. Nothing is pushed or merged; the worktree is kept.
+- The ask to the leader (facts only, no candidate agents, no advice) is the job's result error and
+  the `message` field of `roomia jobs` (indented under the job line, and in `--json`), room_status
+  `unread_jobs`, `job_status` and `job_result`. The channel line is `ID: stopped at limit (saved:
+  roomia/job/ID)`; the `events.jsonl` event `stopped_at_limit` carries the ask in `text` for
+  `inbox`. The notice, `inbox` and `roomia jobs --wait-finish` leave the result unread.
+- `call_agent {from_saved: ID}` (CLI `roomia call --from-saved ID`) starts the job checkout from
+  `work.commit` and adds "Your checkout starts from the saved work of job ID: files, diff stat."
+  to the prompt. It is separate from `continue` (session only) and can be combined with it;
+  `job_continue` passes it through. Without `work`, with the branch gone or with
+  `worktree: false`, `calls::call` refuses before any card, job or spend ("job ID has no saved
+  work"); a dry run lists it as a refusal. The new job records `from_saved`, `chain` (earlier
+  jobs, oldest first) and `depth`; if it stops too, its ask ends "This is step N of chain A > B".
+  `continue: ID` alone on a job with saved work says in the prompt that the checkout is clean.
+- `roomia job ID --recover` prints the Git steps to recover a kept checkout by hand. A stopped
+  job's text no longer carries them; other failures still do.
+- The status line paints a stopped job in colour 177 and shows the time since it stopped, like a
+  failure.
+
 Use MCP `job_status {id?}`, `job_result {id, note?, full?}`, and `job_cancel {id}`, or run `roomia jobs`, `roomia job 3`,
 and `roomia job cancel 3`. Use `3` for the current call, `3F` for the last terminal call and `3X` for
 an unsuccessful marker. Seating another job clears that marker. Use the job ID to look up older records

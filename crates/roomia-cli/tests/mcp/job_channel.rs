@@ -383,6 +383,107 @@ fn a_reconnected_channel_sends_a_missed_finish_once() -> Result<()> {
     third.close()
 }
 
+/// C13: a job stopped at a limit gets the short channel line; the full ask arrives through
+/// `roomia jobs`, `unread_jobs` of the briefing and the `inbox` event. Neither the notice nor
+/// `--wait-finish` marks it read; only reading its result does.
+#[test]
+fn channel_notice_for_stopped_job() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    let at = Utc::now();
+    record(
+        &room,
+        "stop1",
+        "stopped_at_limit",
+        json!({
+            "task": "T51 wire the parser", "chair": 3,
+            "stop": {"kind": "cap_guard", "account": "claude3",
+                     "limit": "claude3 5h window cap (budgets.toml)",
+                     "reading": "claude3 would cross its cap before the next reading",
+                     "at": at, "before_or_after": "before"},
+            "work": {"branch": "roomia/job/stop1", "commit": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+                     "base": "522fac7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                     "patch": room.path().join("saved/stop1.patch"),
+                     "worktree": dir.path().join("kept"), "files": ["a.rs", "b.rs"],
+                     "diff_stat": "+214 -38", "build": "unknown",
+                     "last_progress": "wiring the parser into view.rs",
+                     "tokens": 6_900_000, "seconds": 900.0, "depth": 1},
+        }),
+    )?;
+    let ask = "What should happen to the rest of this task? You decide within the limits already configured.";
+    let mut client = Client::start(&room, dir.path(), &["--claude-channel"], false)?;
+    client.initialize("claude-code")?;
+    client.initialized()?;
+    let notice = client.receive()?;
+    assert_eq!(
+        notice["params"]["content"],
+        "Background jobs finished:\nstop1: stopped at limit (saved: roomia/job/stop1)"
+    );
+    let unread =
+        |jobs: &Jobs| -> Result<bool> { Ok(jobs.status(Some("stop1"))?["seen_at"].is_null()) };
+    let jobs = Jobs::new(&room);
+    assert!(unread(&jobs)?, "the notice must not mark the job read");
+
+    let output = cli(&room, dir.path())
+        .args(["jobs", "--wait-finish", "stop1"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(unread(&jobs)?, "--wait-finish must not mark the job read");
+
+    let output = cli(&room, dir.path()).arg("jobs").output()?;
+    let listed = String::from_utf8(output.stdout)?;
+    assert!(
+        listed.contains("Job stop1 (codex, T51 wire the parser) stopped before a limit."),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("Work saved: branch roomia/job/stop1 at a1b2c3d"),
+        "{listed}"
+    );
+    assert!(listed.contains(ask), "{listed}");
+
+    client.send(tool(3, "room_status", json!({"compact": true})))?;
+    let status = client.receive()?;
+    let text = status["result"]["content"][0]["text"].as_str().unwrap();
+    let status: Value = serde_json::from_str(text)?;
+    let entry = &status["unread_jobs"][0];
+    assert_eq!(entry["id"], "stop1", "{status:#}");
+    assert!(entry["message"].as_str().unwrap().contains(ask), "{entry}");
+
+    client.send(tool(4, "inbox", json!({})))?;
+    let reply = client.receive()?;
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let inbox: Value = serde_json::from_str(text)?;
+    let event = &inbox["events"][0];
+    assert_eq!(event["kind"], "stopped_at_limit", "{inbox:#}");
+    assert_eq!(
+        event["line"],
+        "stop1: stopped at limit (saved: roomia/job/stop1)"
+    );
+    assert!(event["text"].as_str().unwrap().contains(ask), "{event}");
+    assert!(
+        unread(&jobs)?,
+        "inbox acknowledges the event, not the result"
+    );
+
+    client.send(tool(5, "job_result", json!({"id": "stop1"})))?;
+    let reply = client.receive()?;
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(ask),
+        "{reply}"
+    );
+    assert!(!unread(&jobs)?, "reading the result marks it read");
+    client.expect_quiet();
+    client.close()
+}
+
 #[test]
 fn called_agents_other_clients_and_disabled_rooms_do_not_send_notices() -> Result<()> {
     let dir = fixture_dir()?;
