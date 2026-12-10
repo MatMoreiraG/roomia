@@ -660,12 +660,13 @@ impl RoomiaApp {
         include_logs: bool,
         cx: &mut gpui::AsyncApp,
     ) {
-        let Ok((revision, previous, staleness_due)) = this.update(cx, |app, _| {
+        let Ok((revision, previous, staleness_due, level)) = this.update(cx, |app, _| {
             app.memory.show_room(&path);
             (
                 app.memory_read_revision,
                 app.memory.latest_snapshot(),
                 app.memory.take_staleness_due(Instant::now()),
+                app.hardware.level,
             )
         }) else {
             return;
@@ -720,6 +721,7 @@ impl RoomiaApp {
                     include_logs,
                     states.as_ref(),
                     stamp,
+                    level,
                 ) {
                     Ok(snapshot) => snapshot.map(Ok),
                     // The same error again changes nothing on screen.

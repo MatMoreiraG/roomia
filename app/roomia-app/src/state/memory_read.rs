@@ -20,8 +20,8 @@ use super::vault_index::{
     self, BuildMeta, Expect, IndexEntry, Invalid, NoteRef, Opened, UpdateStats, VaultIndex,
 };
 use super::vault_index_sync::{
-    DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan,
-    stat_walk, stat_walk_periodic,
+    DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
+    stat_walk_periodic,
 };
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
@@ -803,7 +803,8 @@ mod tests {
         let (room_path, _root) = indexed_vault(temp.path());
         assert_eq!(read_from_index_in(&room_path, true, &cache), Ok(None));
         let full = read(&room_path, true).unwrap();
-        let sync = sync_index_in(&room_path, &states_of(&full), &cache, HardwareLevel::Auto).unwrap();
+        let sync =
+            sync_index_in(&room_path, &states_of(&full), &cache, HardwareLevel::Auto).unwrap();
         assert!(
             matches!(
                 sync,
@@ -832,7 +833,13 @@ mod tests {
         let (room_path, root) = indexed_vault(temp.path());
         let full_with_logs = read(&room_path, true).unwrap();
         let full_without = read(&room_path, false).unwrap();
-        sync_index_in(&room_path, &states_of(&full_with_logs), &cache, HardwareLevel::Auto).unwrap();
+        sync_index_in(
+            &room_path,
+            &states_of(&full_with_logs),
+            &cache,
+            HardwareLevel::Auto,
+        )
+        .unwrap();
 
         // No `.md` is left: the snapshot can only come from the index file.
         for row in crate::state::vault_index_sync::stat_walk(&root) {
@@ -875,11 +882,11 @@ mod tests {
         let (room_path, root) = indexed_vault(temp.path());
         let states = states_of(&read(&room_path, true).unwrap());
         assert!(matches!(
-            sync_index_in(&room_path, &states, &cache),
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto),
             Ok(IndexSync::Rebuilt { .. })
         ));
         assert_eq!(
-            sync_index_in(&room_path, &states, &cache),
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto),
             Ok(IndexSync::Kept)
         );
 
@@ -889,7 +896,9 @@ mod tests {
         )
         .unwrap();
         commit(&root, "edit two");
-        let Ok(IndexSync::Updated(stats)) = sync_index_in(&room_path, &states, &cache) else {
+        let Ok(IndexSync::Updated(stats)) =
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto)
+        else {
             panic!("expected an update");
         };
         assert_eq!(
@@ -916,7 +925,9 @@ mod tests {
         // A deleted and committed note leaves the index.
         fs::remove_file(root.join("decisions/three.md")).unwrap();
         commit(&root, "drop three");
-        let Ok(IndexSync::Updated(stats)) = sync_index_in(&room_path, &states, &cache) else {
+        let Ok(IndexSync::Updated(stats)) =
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto)
+        else {
             panic!("expected an update");
         };
         assert_eq!(stats.removed, 1);
@@ -933,7 +944,7 @@ mod tests {
         let (room_path, root) = indexed_vault(temp.path());
 
         // First refresh: no index yet, so it is built from every note.
-        let first = refresh_in(&room_path, true, None, None, &cache)
+        let first = refresh_in(&room_path, true, None, None, &cache, HardwareLevel::Auto)
             .unwrap()
             .expect("a first snapshot");
         assert!(!first.has_bodies());
@@ -964,7 +975,14 @@ mod tests {
         // Nothing changed: no `.md` read, no snapshot built.
         let reads = note_body::reads();
         assert_eq!(
-            refresh_in(&room_path, true, None, Some(first.stamp), &cache),
+            refresh_in(
+                &room_path,
+                true,
+                None,
+                Some(first.stamp),
+                &cache,
+                HardwareLevel::Auto
+            ),
             Ok(None)
         );
         assert_eq!(
@@ -987,9 +1005,16 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(1800))
             .unwrap();
         let reads = note_body::reads();
-        let second = refresh_in(&room_path, true, None, Some(first.stamp), &cache)
-            .unwrap()
-            .expect("the edit shows");
+        let second = refresh_in(
+            &room_path,
+            true,
+            None,
+            Some(first.stamp),
+            &cache,
+            HardwareLevel::Auto,
+        )
+        .unwrap()
+        .expect("the edit shows");
         assert_eq!(
             note_body::reads() - reads,
             1,
@@ -1012,9 +1037,16 @@ mod tests {
         );
 
         // Without logs the same index answers, filtered.
-        let no_logs = refresh_in(&room_path, false, None, Some(second.stamp), &cache)
-            .unwrap()
-            .unwrap();
+        let no_logs = refresh_in(
+            &room_path,
+            false,
+            None,
+            Some(second.stamp),
+            &cache,
+            HardwareLevel::Auto,
+        )
+        .unwrap()
+        .unwrap();
         assert!(no_logs.notes.iter().all(|note| !is_log_path(&note.path)));
     }
 
@@ -1028,9 +1060,16 @@ mod tests {
         assert!(!states.keys().any(|path| is_log_path(path)));
         let mut changed = states.clone();
         changed.insert("knowledge/one.md".into(), Staleness::AnchorLost);
-        let snapshot = refresh_in(&room_path, true, Some(&changed), None, &cache)
-            .unwrap()
-            .unwrap();
+        let snapshot = refresh_in(
+            &room_path,
+            true,
+            Some(&changed),
+            None,
+            &cache,
+            HardwareLevel::Auto,
+        )
+        .unwrap()
+        .unwrap();
         let one = snapshot
             .notes
             .iter()
@@ -1038,7 +1077,7 @@ mod tests {
             .unwrap();
         assert_eq!(one.state, Staleness::AnchorLost);
         // The next refresh without a pass keeps the recorded staleness.
-        let again = refresh_in(&room_path, true, None, None, &cache)
+        let again = refresh_in(&room_path, true, None, None, &cache, HardwareLevel::Auto)
             .unwrap()
             .unwrap();
         assert_eq!(again.stamp, snapshot.stamp);
@@ -1053,7 +1092,7 @@ mod tests {
         let file = index_file(&room_path, &cache);
         let held = IndexLock::try_acquire(&file).unwrap().unwrap();
         assert_eq!(
-            sync_index_in(&room_path, &states, &cache),
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto),
             Ok(IndexSync::Busy)
         );
         assert!(
@@ -1062,7 +1101,7 @@ mod tests {
         );
         drop(held);
         assert!(matches!(
-            sync_index_in(&room_path, &states, &cache),
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto),
             Ok(IndexSync::Rebuilt { .. })
         ));
     }
@@ -1073,7 +1112,7 @@ mod tests {
         let cache = temp.path().join("cache");
         let (room_path, _root) = indexed_vault(temp.path());
         let states = states_of(&read(&room_path, true).unwrap());
-        sync_index_in(&room_path, &states, &cache).unwrap();
+        sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto).unwrap();
         let file = index_file(&room_path, &cache);
         let mut bytes = fs::read(&file).unwrap();
         let last = bytes.len() - 1;
@@ -1081,7 +1120,7 @@ mod tests {
         fs::write(&file, bytes).unwrap();
         assert!(read_from_index_in(&room_path, true, &cache).is_err());
         assert_eq!(
-            sync_index_in(&room_path, &states, &cache),
+            sync_index_in(&room_path, &states, &cache, HardwareLevel::Auto),
             Ok(IndexSync::Rebuilt {
                 reason: Invalid::BodyChecksum,
                 write_error: None
