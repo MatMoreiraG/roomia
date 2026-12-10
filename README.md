@@ -55,6 +55,7 @@ Each role also has a token budget per call. Tokens are counted as new input plus
 | `operator` | 300,000 | 3,000,000 | 60 min | max |
 
 A job that hits the hard stop is stopped and its work is saved, and the leader decides whether to continue it, hand it to another agent or leave it partial.
+The hard stop is enforced while a job runs only for agents whose CLIs report tokens live: Claude, Codex and OpenCode. For agy, Copilot, Cursor and Devin, the role's time limit is what bounds a job.
 
 ### Roles: what a called agent may touch
 
@@ -164,8 +165,9 @@ Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go 
 | Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. Only one agy account is allowed: Google's terms prohibit pooling. |
 | Copilot, free plan | jobs that fit its role | 200 AI credits a month, read from `gh api copilot_internal/user`. |
 | Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
+| Devin, free plan | well-scoped edits and reading when the others are busy | A daily and a weekly allowance, read from the CLI's own `/usage` screen. On the free plan only the SWE flash model (`swe-2-flash`) and the CLI default work; the other models answer that they need Pro. |
 
-Cursor and Devin also have free plans. roomia reads their usage screens, but a free Cursor plan once showed 0% while real calls were refused, so treat those readings with care. TODO: the real free-tier numbers for Cursor and Devin.
+Cursor has a free plan. roomia reads its usage screen, but a free Cursor plan once showed 0% while real calls were refused, so treat those readings with care. TODO: the real free-tier numbers for Cursor.
 
 When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor doesn't do this yet.
 

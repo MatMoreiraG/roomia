@@ -676,8 +676,9 @@ history in its own Git repository. `vault-index.json` stores the anchor index an
   `Submission`, path tokens extracted from the task text, and files changed by the previous job
   of the same plan. Up to 3 active `scope: room` rules plus up to 5 matched notes (path prefix
   matches ranked by type > exact/needle over folder > fresh over stale > newest `created`, with
-  whole-word `keys` filling remaining slots under 5) are injected before the `Draft:` line;
-  read-only calls get pointers without `Draft:`. Rooms without a vault are untouched.
+  whole-word `keys` filling remaining slots under 5) are injected. With `report: false`, pointers
+  are followed by the `Draft:` line; with `report: true`, the report suffix replaces the Draft
+  line. Read-only calls get pointers without `Draft:`. Rooms without a vault are untouched.
 - **Standing-rule cap:** `roomia note new rule "..." --scope room` sets `status: accepted` and
   refuses a 4th active room-scoped rule. Note status changes also enforce the cap of 3.
 - **Metrics and stats** (`vault/metrics.rs`): each completed job appends one JSON line to
