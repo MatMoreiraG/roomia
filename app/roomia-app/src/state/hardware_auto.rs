@@ -475,6 +475,9 @@ impl AutoController {
         if !pinned("graph.label_limit") {
             out.graph_label_limit = graph.graph_label_limit;
         }
+        if !pinned("graph.edge_limit") {
+            out.graph_edge_limit = graph.graph_edge_limit;
+        }
         if !pinned("graph.curved_edge_limit") {
             out.graph_curved_edge_limit = graph.graph_curved_edge_limit;
         }
