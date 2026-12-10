@@ -108,8 +108,8 @@ impl MergeSummary {
         };
         let canonical = room.canonicalize().ok();
         let here = |other: &Path| other == room || canonical.as_deref() == Some(other);
-        // Jobs the list lacks, read once each from their records.
-        let mut loaded: HashMap<&str, JobView> = HashMap::new();
+        // Cache failed reads too, so repeated entries never retry within this build.
+        let mut loaded: HashMap<&str, Option<JobView>> = HashMap::new();
         let ids = queue
             .entries
             .iter()
@@ -117,17 +117,14 @@ impl MergeSummary {
             .map(|queued| queued.id.as_str())
             .chain(queue.parked.iter().map(|parked| parked.id.as_str()));
         for id in ids {
-            if !jobs.iter().any(|job| job.id == id)
-                && !loaded.contains_key(id)
-                && let Some(job) = read(id)
-            {
-                loaded.insert(id, job);
+            if !jobs.iter().any(|job| job.id == id) {
+                loaded.entry(id).or_insert_with(|| read(id));
             }
         }
         let job = |id: &str| {
             jobs.iter()
                 .find(|job| job.id == id)
-                .or_else(|| loaded.get(id))
+                .or_else(|| loaded.get(id).and_then(Option::as_ref))
         };
         let entry = |id: &str, state: QueueState, head: Option<String>| {
             let job = job(id);
@@ -613,7 +610,7 @@ pub(crate) mod tests {
         std::fs::write(
             jobs.join("en3ct.json"),
             r#"{"id":"en3ct","status":"blocked","agent":"codex","account":"work2",
-                "model":"gpt-7","task":"Fix the panel\nmore",
+                "model":"gpt-7","task":"Fix the panel\nmore","pid":0,
                 "started":"2026-12-01T10:00:00Z"}"#,
         )
         .unwrap();
