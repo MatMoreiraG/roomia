@@ -83,6 +83,7 @@ impl RoomiaApp {
         let built = started.elapsed();
         let viewport = graph_state.viewport.clone();
         let frame_ms = graph_state.frame_ms.clone();
+        let frame_requested = graph_state.frame_requested.clone();
         let drawn = self.fps.is_some().then(|| graph_state.drawn.clone());
         let graph = canvas(
             move |bounds, _, _| {
@@ -115,6 +116,7 @@ impl RoomiaApp {
                     && (window.is_window_active() || super::motion::graph_unfocused(level))
                 {
                     window.request_animation_frame();
+                    frame_requested.set(true);
                 }
             },
         )

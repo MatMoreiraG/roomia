@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use super::{MemoryView, RoomiaApp, Tab, widgets::hsla};
-use crate::state::{frame_stats::FrameStats, graph_density};
+use crate::state::{frame_stats::FrameStats, hardware::level_label};
 
 /// Whether `ROOMIA_FPS` asks for the overlay at start (`1`, `true`, `on`).
 pub(super) fn env_on() -> bool {
@@ -80,7 +80,7 @@ impl RoomiaApp {
                 stats.steps_per_second(now),
                 drawn.nodes,
                 drawn.labels,
-                graph_density::name(self.memory.graph.effective_density()),
+                level_label(self.hardware.level, self.auto.graph_preset()),
             )
         } else {
             "graph not shown".to_owned()
