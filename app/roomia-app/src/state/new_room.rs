@@ -7,18 +7,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use chrono::Utc;
 use roomia_core::{
     accounts::account_dir,
     instances::Instance,
-    leaders::{self, Record},
     profile::{self, Profile},
-    room::{Room, atomic_write},
+    registry::register_room,
+    room::Room,
     route::Settings,
     vault::Vault,
 };
-use serde_json::{Value, json};
 
 #[derive(Debug)]
 pub enum NewRoomError {
@@ -69,7 +68,8 @@ pub fn create_room(folder: &Path) -> Result<PathBuf, NewRoomError> {
         .canonicalize()
         .map_err(|error| initialization_error(folder, error.into()))?;
     let room = prepare_room(&folder).map_err(|error| initialization_error(&folder, error))?;
-    register_room(&room).map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
+    register_room(room.path(), Utc::now())
+        .map_err(|error| NewRoomError::Index(room.path().to_owned(), error))?;
     Ok(room.path().to_owned())
 }
 
@@ -128,63 +128,10 @@ fn prepare_room(folder: &Path) -> Result<Room> {
     Ok(room)
 }
 
-fn register_room(room: &Room) -> Result<()> {
-    // Core keeps its registry writer private. Leader filenames use the same canonical room key.
-    let leaders = leaders::directory()?;
-    let dir = leaders.with_file_name("rooms");
-    let record = Record {
-        room: room.path().to_owned(),
-        run: String::new(),
-        account: String::new(),
-        program: String::new(),
-        pid: 0,
-        birth: None,
-        wrapper: 0,
-        session: None,
-        transcript: None,
-        workspace: room.workspace(),
-        started: Utc::now(),
-        resumed: None,
-        fork: false,
-    };
-    let filename = leaders::record_path(&leaders, &record);
-    let key = filename
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_suffix("-.json"))
-        .context("could not determine the room index filename")?;
-    let entry = dir.join(format!("{key}.json"));
-
-    fs::create_dir_all(&dir)?;
-    // Core locks this directory for registry updates, so a concurrent job keeps its entry.
-    let lock = fs::File::open(&dir)?;
-    lock.lock()?;
-    match fs::read(&entry) {
-        Ok(bytes) => {
-            let existing: Value = serde_json::from_slice(&bytes)?;
-            ensure!(
-                existing.get("room") == Some(&serde_json::to_value(room.path())?),
-                "Index entry belongs to another room"
-            );
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let worktrees = dir.with_file_name("worktrees");
-            let worktrees = worktrees.canonicalize().unwrap_or(worktrees);
-            let temporary =
-                room.path().starts_with(worktrees) || room.path().join(".temporary").is_file();
-            let entry_data =
-                json!({"room": serde_json::to_value(room.path())?, "temporary": temporary});
-            atomic_write(&entry, &serde_json::to_vec_pretty(&entry_data)?)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use roomia_core::view::RoomsIndex;
+    use roomia_core::{leaders, view::RoomsIndex};
 
     // Isolate the default profile and the registry without changing the test process environment.
     fn isolated(test: &str) -> bool {

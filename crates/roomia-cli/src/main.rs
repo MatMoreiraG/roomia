@@ -1435,6 +1435,7 @@ fn run(
             if temporary {
                 roomia_core::registry::mark_temporary(&room)?;
             }
+            let _ = roomia_core::registry::register_room(room.path(), Utc::now());
             if !trust::is_trusted(&room)? {
                 if !existing && env::var_os("ROOMIA_ROLE").is_none() && io::stdin().is_terminal() {
                     use io::Write;
