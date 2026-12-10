@@ -1,6 +1,14 @@
 # Built-in hardware presets: what the app may spend on weaker hardware.
 # Every level lists every knob; values grow (or, for poll_scale, shrink)
 # monotonically from light to max. A hardware.toml may override any subset.
+#
+# project (the Project tab): file_cap = paths kept in the index;
+# last_change_commits = commits scanned for the "last changed by" column (0 = column off);
+# max_file_mb = largest file shown in full; highlight_max_lines = above it a file is plain
+# (0 = highlight off); blame_auto_max_lines = the blame gutter fills on open up to this many
+# lines, above it on demand (0 = always on demand); blame_jobs = git blame processes at once;
+# blame_mem_files / blame_disk_mb = blame results kept in memory (files) and on disk (MB).
+# 100000000 means "no cap".
 
 [auto]
 floor = "light"
@@ -32,6 +40,16 @@ scrollback = 2000
 [light.memory]
 body_cache = 100
 
+[light.project]
+file_cap = 200000
+last_change_commits = 0
+max_file_mb = 2
+highlight_max_lines = 20000
+blame_auto_max_lines = 0
+blame_jobs = 1
+blame_mem_files = 8
+blame_disk_mb = 32
+
 [medium.graph]
 max_nodes = 1500
 label_limit = 150
@@ -57,6 +75,16 @@ scrollback = 5000
 
 [medium.memory]
 body_cache = 300
+
+[medium.project]
+file_cap = 500000
+last_change_commits = 300
+max_file_mb = 8
+highlight_max_lines = 100000
+blame_auto_max_lines = 5000
+blame_jobs = 1
+blame_mem_files = 32
+blame_disk_mb = 64
 
 [high.graph]
 max_nodes = 4000
@@ -84,6 +112,16 @@ scrollback = 10000
 [high.memory]
 body_cache = 1000
 
+[high.project]
+file_cap = 1000000
+last_change_commits = 2000
+max_file_mb = 32
+highlight_max_lines = 500000
+blame_auto_max_lines = 20000
+blame_jobs = 2
+blame_mem_files = 128
+blame_disk_mb = 256
+
 [max.graph]
 max_nodes = 10000
 label_limit = 600
@@ -109,3 +147,13 @@ scrollback = 20000
 
 [max.memory]
 body_cache = 4000
+
+[max.project]
+file_cap = 2000000
+last_change_commits = 10000
+max_file_mb = 64
+highlight_max_lines = 100000000
+blame_auto_max_lines = 100000000
+blame_jobs = 2
+blame_mem_files = 512
+blame_disk_mb = 512

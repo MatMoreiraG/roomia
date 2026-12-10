@@ -68,6 +68,14 @@ pub struct Knobs {
     pub vault_live: VaultLive,
     pub terminal_scrollback: usize,
     pub memory_body_cache: usize,
+    pub project_file_cap: usize,
+    pub project_last_change_commits: usize,
+    pub project_max_file_mb: usize,
+    pub project_highlight_max_lines: usize,
+    pub project_blame_auto_max_lines: usize,
+    pub project_blame_jobs: u32,
+    pub project_blame_mem_files: usize,
+    pub project_blame_disk_mb: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +146,14 @@ fn builtin(preset: Preset) -> Knobs {
             vault_live: VaultLive::Poll,
             terminal_scrollback: 2000,
             memory_body_cache: 100,
+            project_file_cap: 200000,
+            project_last_change_commits: 0,
+            project_max_file_mb: 2,
+            project_highlight_max_lines: 20000,
+            project_blame_auto_max_lines: 0,
+            project_blame_jobs: 1,
+            project_blame_mem_files: 8,
+            project_blame_disk_mb: 32,
         },
         Preset::Medium => Knobs {
             graph_max_nodes: 1500,
@@ -154,6 +170,14 @@ fn builtin(preset: Preset) -> Knobs {
             vault_live: VaultLive::Signal,
             terminal_scrollback: 5000,
             memory_body_cache: 300,
+            project_file_cap: 500000,
+            project_last_change_commits: 300,
+            project_max_file_mb: 8,
+            project_highlight_max_lines: 100000,
+            project_blame_auto_max_lines: 5000,
+            project_blame_jobs: 1,
+            project_blame_mem_files: 32,
+            project_blame_disk_mb: 64,
         },
         Preset::High => Knobs {
             graph_max_nodes: 4000,
@@ -170,6 +194,14 @@ fn builtin(preset: Preset) -> Knobs {
             vault_live: VaultLive::Signal,
             terminal_scrollback: 10000,
             memory_body_cache: 1000,
+            project_file_cap: 1000000,
+            project_last_change_commits: 2000,
+            project_max_file_mb: 32,
+            project_highlight_max_lines: 500000,
+            project_blame_auto_max_lines: 20000,
+            project_blame_jobs: 2,
+            project_blame_mem_files: 128,
+            project_blame_disk_mb: 256,
         },
         Preset::Max => Knobs {
             graph_max_nodes: 10000,
@@ -186,6 +218,14 @@ fn builtin(preset: Preset) -> Knobs {
             vault_live: VaultLive::Signal,
             terminal_scrollback: 20000,
             memory_body_cache: 4000,
+            project_file_cap: 2000000,
+            project_last_change_commits: 10000,
+            project_max_file_mb: 64,
+            project_highlight_max_lines: 100000000,
+            project_blame_auto_max_lines: 100000000,
+            project_blame_jobs: 2,
+            project_blame_mem_files: 512,
+            project_blame_disk_mb: 512,
         },
     }
 }
@@ -573,7 +613,7 @@ fn apply_table(
         let group_key = format!("{prefix}.{group}");
         if !matches!(
             group.as_str(),
-            "graph" | "motion" | "effects" | "live" | "terminal" | "memory"
+            "graph" | "motion" | "effects" | "live" | "terminal" | "memory" | "project"
         ) {
             warnings.push(format!("unknown key {group_key:?}"));
             continue;
@@ -728,6 +768,54 @@ fn apply_leaf(
                 insert_pin(pinned, key);
             }
         }
+        ("project", "file_cap") => {
+            if let Some(v) = int_value(value, key, 0, 10000000, warnings) {
+                knobs.project_file_cap = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "last_change_commits") => {
+            if let Some(v) = int_value(value, key, 0, 1000000, warnings) {
+                knobs.project_last_change_commits = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "max_file_mb") => {
+            if let Some(v) = int_value(value, key, 0, 4096, warnings) {
+                knobs.project_max_file_mb = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "highlight_max_lines") => {
+            if let Some(v) = int_value(value, key, 0, 100000000, warnings) {
+                knobs.project_highlight_max_lines = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "blame_auto_max_lines") => {
+            if let Some(v) = int_value(value, key, 0, 100000000, warnings) {
+                knobs.project_blame_auto_max_lines = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "blame_jobs") => {
+            if let Some(v) = int_value(value, key, 0, 16, warnings) {
+                knobs.project_blame_jobs = v as u32;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "blame_mem_files") => {
+            if let Some(v) = int_value(value, key, 0, 100000, warnings) {
+                knobs.project_blame_mem_files = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
+        ("project", "blame_disk_mb") => {
+            if let Some(v) = int_value(value, key, 0, 1000000, warnings) {
+                knobs.project_blame_disk_mb = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
         _ => warnings.push(format!("unknown key {key:?}")),
     }
 }
@@ -736,7 +824,7 @@ fn apply_leaf(
 mod tests {
     use super::*;
 
-    const KNOB_KEYS: [(&str, &str); 14] = [
+    const KNOB_KEYS: [(&str, &str); 22] = [
         ("graph", "max_nodes"),
         ("graph", "label_limit"),
         ("graph", "curved_edge_limit"),
@@ -751,6 +839,14 @@ mod tests {
         ("live", "vault"),
         ("terminal", "scrollback"),
         ("memory", "body_cache"),
+        ("project", "file_cap"),
+        ("project", "last_change_commits"),
+        ("project", "max_file_mb"),
+        ("project", "highlight_max_lines"),
+        ("project", "blame_auto_max_lines"),
+        ("project", "blame_jobs"),
+        ("project", "blame_mem_files"),
+        ("project", "blame_disk_mb"),
     ];
 
     #[test]
@@ -806,6 +902,14 @@ mod tests {
             assert!(lo.vault_live <= hi.vault_live);
             assert!(lo.terminal_scrollback <= hi.terminal_scrollback);
             assert!(lo.memory_body_cache <= hi.memory_body_cache);
+            assert!(lo.project_file_cap <= hi.project_file_cap);
+            assert!(lo.project_last_change_commits <= hi.project_last_change_commits);
+            assert!(lo.project_max_file_mb <= hi.project_max_file_mb);
+            assert!(lo.project_highlight_max_lines <= hi.project_highlight_max_lines);
+            assert!(lo.project_blame_auto_max_lines <= hi.project_blame_auto_max_lines);
+            assert!(lo.project_blame_jobs <= hi.project_blame_jobs);
+            assert!(lo.project_blame_mem_files <= hi.project_blame_mem_files);
+            assert!(lo.project_blame_disk_mb <= hi.project_blame_disk_mb);
         }
     }
 
@@ -831,6 +935,14 @@ mod tests {
                         vault_live: VaultLive::Poll,
                         terminal_scrollback: 2000,
                         memory_body_cache: 100,
+                        project_file_cap: 200000,
+                        project_last_change_commits: 0,
+                        project_max_file_mb: 2,
+                        project_highlight_max_lines: 20000,
+                        project_blame_auto_max_lines: 0,
+                        project_blame_jobs: 1,
+                        project_blame_mem_files: 8,
+                        project_blame_disk_mb: 32,
                     },
                 ),
                 (
@@ -850,6 +962,14 @@ mod tests {
                         vault_live: VaultLive::Signal,
                         terminal_scrollback: 5000,
                         memory_body_cache: 300,
+                        project_file_cap: 500000,
+                        project_last_change_commits: 300,
+                        project_max_file_mb: 8,
+                        project_highlight_max_lines: 100000,
+                        project_blame_auto_max_lines: 5000,
+                        project_blame_jobs: 1,
+                        project_blame_mem_files: 32,
+                        project_blame_disk_mb: 64,
                     },
                 ),
                 (
@@ -869,6 +989,14 @@ mod tests {
                         vault_live: VaultLive::Signal,
                         terminal_scrollback: 10000,
                         memory_body_cache: 1000,
+                        project_file_cap: 1000000,
+                        project_last_change_commits: 2000,
+                        project_max_file_mb: 32,
+                        project_highlight_max_lines: 500000,
+                        project_blame_auto_max_lines: 20000,
+                        project_blame_jobs: 2,
+                        project_blame_mem_files: 128,
+                        project_blame_disk_mb: 256,
                     },
                 ),
                 (
@@ -888,6 +1016,14 @@ mod tests {
                         vault_live: VaultLive::Signal,
                         terminal_scrollback: 20000,
                         memory_body_cache: 4000,
+                        project_file_cap: 2000000,
+                        project_last_change_commits: 10000,
+                        project_max_file_mb: 64,
+                        project_highlight_max_lines: 100000000,
+                        project_blame_auto_max_lines: 100000000,
+                        project_blame_jobs: 2,
+                        project_blame_mem_files: 512,
+                        project_blame_disk_mb: 512,
                     },
                 ),
             ]
@@ -915,6 +1051,33 @@ mod tests {
             "{:?}",
             config.warnings
         );
+    }
+
+    #[test]
+    fn project_knobs_bad_values_default_and_custom_overrides() {
+        let config = parse(
+            "level = \"high\"\n[custom.project]\nblame_disk_mb = \"lots\"\nhighlight_max_lines = false\n",
+        );
+        assert_eq!(config.knobs.project_blame_disk_mb, 256);
+        assert_eq!(config.knobs.project_highlight_max_lines, 500_000);
+        assert!(config.pinned.is_empty());
+        for key in ["project.blame_disk_mb", "project.highlight_max_lines"] {
+            assert!(
+                config.warnings.iter().any(|w| w.contains(key)),
+                "{:?}",
+                config.warnings
+            );
+        }
+        let config = parse(
+            "level = \"light\"\n[custom.project]\nfile_cap = 123\nlast_change_commits = 50\n\
+             blame_mem_files = 9\nblame_jobs = 99\n",
+        );
+        assert_eq!(config.knobs.project_file_cap, 123);
+        assert_eq!(config.knobs.project_last_change_commits, 50);
+        assert_eq!(config.knobs.project_blame_mem_files, 9);
+        assert_eq!(config.knobs.project_blame_jobs, 16);
+        assert!(config.pinned.contains("project.file_cap"));
+        assert_eq!(config.knobs.project_max_file_mb, 2);
     }
 
     #[test]
