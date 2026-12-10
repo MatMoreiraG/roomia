@@ -3,6 +3,7 @@ use std::{collections::HashMap, fs, path::Path};
 use roomia_core::vault::stale::Staleness;
 
 use super::*;
+use crate::state::hardware::HardwareLevel;
 use crate::state::vault_index::{BuildMeta, SourceNote, VaultIndex, build, critical_hash};
 
 const BUILT_AT: i64 = 1_765_000_000_000_000_000;
@@ -215,6 +216,19 @@ fn git_is_asked_only_when_both_heads_are_known_and_differ() {
     assert_eq!(needs_git_diff(Some("a"), Some("a")), None);
     assert_eq!(needs_git_diff(None, Some("b")), None);
     assert_eq!(needs_git_diff(Some("a"), None), None);
+}
+
+#[test]
+fn stat_walk_periodic_gates_the_walk_by_level() {
+    for level in [
+        HardwareLevel::Auto,
+        HardwareLevel::Medium,
+        HardwareLevel::High,
+        HardwareLevel::Max,
+    ] {
+        assert!(stat_walk_periodic(level), "{level:?}");
+    }
+    assert!(!stat_walk_periodic(HardwareLevel::Light));
 }
 
 #[test]

@@ -27,6 +27,7 @@ use std::{
 
 use roomia_core::vault::{schema::TEMPLATES_FOLDER, stale::Staleness};
 
+use super::hardware::HardwareLevel;
 use super::vault_index::{
     BuildMeta, NoteSource, SourceNote, StatRow, VaultIndex, paths_from_name_status,
     paths_from_stat_walk,
@@ -84,6 +85,12 @@ pub fn stat_walk(root: &Path) -> Vec<StatRow> {
     walk(root, root, &mut rows);
     rows.sort_by(|a, b| a.path.cmp(&b.path));
     rows
+}
+
+/// Whether the periodic sync stats the vault's files: on Light it does not, because the
+/// low-power mode has no need (an empty walk would read as "all notes deleted").
+pub fn stat_walk_periodic(level: HardwareLevel) -> bool {
+    level != HardwareLevel::Light
 }
 
 fn walk(root: &Path, dir: &Path, rows: &mut Vec<StatRow>) {

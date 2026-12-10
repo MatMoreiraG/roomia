@@ -14,12 +14,14 @@ use roomia_core::{
     vault::{NoteActor, Vault, note::Note, stale::Staleness},
 };
 
+use super::hardware::HardwareLevel;
 use super::memory::{GraphFacts, IndexedNotes, MemoryNote, Snapshot, is_log_path, stub_note};
 use super::vault_index::{
     self, BuildMeta, Expect, IndexEntry, Invalid, NoteRef, Opened, UpdateStats, VaultIndex,
 };
 use super::vault_index_sync::{
-    DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan, stat_walk,
+    DiskSource, IndexLock, Refresh, git_changed, git_head, needs_git_diff, refresh_plan,
+    stat_walk, stat_walk_periodic,
 };
 
 /// Root-level map notes `Vault::all_notes` skips, loaded so the Memory tab can open on `Start.md`.
@@ -272,14 +274,19 @@ fn stub_of(note: &NoteRef<'_>) -> MemoryNote {
 /// `Ok(None)` when the snapshot would have the stamp `previous` (nothing changed). Without a
 /// cache folder, or when the index can be neither written nor opened, it falls back to the full
 /// read ([`read`]) and keeps only its stubs.
+///
+/// On Light the periodic refresh does not stat the vault: when the index already exists, the
+/// whole sync step is skipped and nothing is read, so the refresh returns `None`. The first
+/// build (no index yet) always walks.
 pub fn refresh(
     room_path: &Path,
     include_logs: bool,
     states: Option<&HashMap<String, Staleness>>,
     previous: Option<u64>,
+    level: HardwareLevel,
 ) -> Result<Option<Snapshot>, String> {
     match vault_index::cache_root() {
-        Some(cache) => refresh_in(room_path, include_logs, states, previous, &cache),
+        Some(cache) => refresh_in(room_path, include_logs, states, previous, &cache, level),
         None => refresh_by_full_read(room_path, include_logs, previous),
     }
 }
@@ -290,6 +297,7 @@ fn refresh_in(
     states: Option<&HashMap<String, Staleness>>,
     previous: Option<u64>,
     cache_root: &Path,
+    level: HardwareLevel,
 ) -> Result<Option<Snapshot>, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
@@ -297,8 +305,14 @@ fn refresh_in(
         return refresh_by_full_read(room_path, include_logs, previous);
     }
     let key = IndexKey::of(&vault, cache_root);
+    // On Light the periodic refresh does not stat the vault: when the index already exists,
+    // the whole sync step is skipped and nothing is read, so the refresh returns `None`.
+    // The first build (no index yet) always walks.
+    if !stat_walk_periodic(level) && key.path.exists() {
+        return Ok(None);
+    }
     let empty = HashMap::new();
-    let index = match sync_locked(&vault, &key, states.unwrap_or(&empty)) {
+    let index = match sync_locked(&vault, &key, states.unwrap_or(&empty), level) {
         Ok((sync, Some(index))) => {
             if let IndexSync::Rebuilt {
                 reason,
@@ -377,6 +391,7 @@ fn sync_index_in(
     room_path: &Path,
     states: &HashMap<String, Staleness>,
     cache_root: &Path,
+    level: HardwareLevel,
 ) -> Result<IndexSync, String> {
     let room = open_room(room_path)?;
     let vault = Vault::at(room.path(), &room.workspace());
@@ -384,22 +399,30 @@ fn sync_index_in(
         return Err("no vault".into());
     }
     let key = IndexKey::of(&vault, cache_root);
-    sync_locked(&vault, &key, states).map(|(sync, _)| sync)
+    sync_locked(&vault, &key, states, level).map(|(sync, _)| sync)
 }
 
 /// Under the writer lock: open the file (missing or bad → rebuild from every note and save),
-/// else read again only what [`refresh_plan`] names and save atomically. Returns the index as
-/// it now is, or `None` with [`IndexSync::Busy`] when another writer holds the lock.
+/// else read again only what [`refresh_plan`] names and save atomically. On Light, when the
+/// index already exists, the whole sync step is skipped. Returns the index as it now is, or
+/// `None` with [`IndexSync::Busy`] when another writer holds the lock.
 fn sync_locked(
     vault: &Vault,
     key: &IndexKey,
     states: &HashMap<String, Staleness>,
+    level: HardwareLevel,
 ) -> Result<(IndexSync, Option<VaultIndex>), String> {
     let Some(_lock) = IndexLock::try_acquire(&key.path)
         .map_err(|error| format!("cannot lock the vault index: {error}"))?
     else {
         return Ok((IndexSync::Busy, None));
     };
+    // On Light the periodic refresh does not stat the vault: when the index already exists,
+    // the whole sync step is skipped. An empty stat walk would read as "all notes
+    // deleted", so the index is left alone.
+    if !stat_walk_periodic(level) && key.path.exists() {
+        return Ok((IndexSync::Kept, None));
+    }
     let root = vault.root();
     let rows = stat_walk(root);
     let folders: Vec<String> = rows
@@ -591,6 +614,8 @@ mod tests {
 
     use super::*;
 
+    use crate::state::hardware::HardwareLevel;
+
     fn test_room(base: &Path) -> (PathBuf, PathBuf) {
         let project = base.join("project");
         let room_path = project.join(".roomia");
@@ -778,7 +803,7 @@ mod tests {
         let (room_path, _root) = indexed_vault(temp.path());
         assert_eq!(read_from_index_in(&room_path, true, &cache), Ok(None));
         let full = read(&room_path, true).unwrap();
-        let sync = sync_index_in(&room_path, &states_of(&full), &cache).unwrap();
+        let sync = sync_index_in(&room_path, &states_of(&full), &cache, HardwareLevel::Auto).unwrap();
         assert!(
             matches!(
                 sync,
@@ -795,7 +820,7 @@ mod tests {
             "the index is never inside the vault"
         );
         assert_eq!(
-            sync_index_in(&room_path, &states_of(&full), &cache),
+            sync_index_in(&room_path, &states_of(&full), &cache, HardwareLevel::Auto),
             Ok(IndexSync::Kept)
         );
     }
@@ -807,7 +832,7 @@ mod tests {
         let (room_path, root) = indexed_vault(temp.path());
         let full_with_logs = read(&room_path, true).unwrap();
         let full_without = read(&room_path, false).unwrap();
-        sync_index_in(&room_path, &states_of(&full_with_logs), &cache).unwrap();
+        sync_index_in(&room_path, &states_of(&full_with_logs), &cache, HardwareLevel::Auto).unwrap();
 
         // No `.md` is left: the snapshot can only come from the index file.
         for row in crate::state::vault_index_sync::stat_walk(&root) {
