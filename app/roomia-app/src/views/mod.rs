@@ -207,6 +207,7 @@ pub struct RoomiaApp {
     fonts: Fonts,
     applied_appearance: Option<WindowBackgroundAppearance>,
     shell: Shell,
+    center: center::Center,
     index_took: Option<Duration>,
     /// Room to select once the first registry read is in (`--room`).
     wanted: Option<PathBuf>,
@@ -365,6 +366,10 @@ impl RoomiaApp {
         let auto_status = Arc::new(Mutex::new(auto.status_line()));
         let theme = Arc::new(theme);
         let project = cx.new(|cx| ProjectView::new(theme.clone(), cx));
+        let center = center::Center::new(
+            options.room.is_none() && settings.startup.room == "last",
+            cx,
+        );
         Self {
             theme,
             theme_note,
@@ -386,6 +391,7 @@ impl RoomiaApp {
             fonts,
             applied_appearance: None,
             shell,
+            center,
             index_took: None,
             sidebar_open,
             sidebar_moves: 0,
@@ -475,8 +481,8 @@ impl RoomiaApp {
                     app.index_took = Some(took);
                     let first = !app.shell.index_loaded();
                     if app.shell.set_entries(entries) || first {
-                        if first {
-                            app.select_wanted(cx);
+                        if app.shell.index_error().is_none() {
+                            app.sync_pane_rooms(cx);
                         }
                         cx.notify();
                     }
@@ -554,15 +560,18 @@ impl RoomiaApp {
                 if let Some(path) = selected {
                     Self::read_room(this.clone(), path, cx).await;
                 }
+                Self::read_other_panes(this.clone(), cx).await;
             }
         })
     }
 
     async fn read_room(this: gpui::WeakEntity<Self>, path: PathBuf, cx: &mut gpui::AsyncApp) {
-        crate::crash::set_room(&path);
-        crate::crash::event("room reload");
         let read_path = path.clone();
         let Ok((own, revision, record, settings)) = this.read_with(cx, |app, _| {
+            if app.shell.selected() == Some(path.as_path()) {
+                crate::crash::set_room(&path);
+                crate::crash::event("room reload");
+            }
             let record = app
                 .leaders
                 .get(&path)
@@ -592,7 +601,12 @@ impl RoomiaApp {
             if app.room_read_revision != revision {
                 return;
             }
-            let mut changed = app.shell.set_details(&path, details);
+            let selected = app.shell.selected() == Some(path.as_path());
+            let mut changed = if selected {
+                app.shell.set_details(&path, details)
+            } else {
+                app.center.set_details(&path, details)
+            };
             // A read started before exit or restart belongs to the previous pane.
             if let Some((record_path, started, status)) = leader_status
                 && let Some(pane) = app.leaders.get_mut(&path)
@@ -606,8 +620,10 @@ impl RoomiaApp {
                 changed = true;
             }
             if changed {
-                app.sync_project(cx);
-                app.read_merge_diffs(cx);
+                if selected {
+                    app.sync_project(cx);
+                    app.read_merge_diffs(cx);
+                }
                 cx.notify();
             }
         });
@@ -1153,7 +1169,7 @@ impl RoomiaApp {
         }
     }
 
-    fn select(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn select_room(&mut self, path: PathBuf, tab: Tab, cx: &mut Context<Self>) {
         if !self.shell.select(&path) {
             return;
         }
@@ -1171,7 +1187,7 @@ impl RoomiaApp {
         self.jobs.show_room(&path);
         self.memory.show_room(&path);
         self.focus_pending = true;
-        self.show_tab(Tab::from_setting(&self.settings.startup.tab), cx);
+        self.show_tab(tab, cx);
         self.read_selected_room(cx);
         cx.notify();
     }
@@ -1502,7 +1518,7 @@ impl Render for RoomiaApp {
                 self.project
                     .update(cx, |project, cx| project.focus(window, cx));
             } else {
-                self.focus_selected_terminal(window, cx);
+                self.focus_leader_pane(window, cx);
             }
         }
         if self.memory_editor_focus_pending {

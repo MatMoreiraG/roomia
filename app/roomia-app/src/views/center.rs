@@ -1,22 +1,25 @@
 //! The Leader tab: the dotted canvas with the operations cards around the leader region. The
-//! region holds the selected room's pane: its leader terminal when the user started one here,
-//! else the room's real state next to the Start control (`terminal.rs`).
+//! region holds the open rooms: each shows its leader terminal or the room's state and Start
+//! control (`terminal.rs`).
 
 use std::{
     cell::Cell,
-    path::Path,
+    collections::HashMap,
+    path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Window, canvas,
-    deferred, div, ease_in_out, fill, point, prelude::*, pulsating_between, px, size,
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, DragMoveEvent, ElementId,
+    FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render,
+    SharedString, Styled, Window, canvas, deferred, div, ease_in_out, fill, point, prelude::*,
+    pulsating_between, px, size,
 };
 
 use super::{
-    RoomiaApp, marquee,
+    RoomiaApp, Tab, marquee,
     widgets::{
         Icon, agent_icon as draw_agent_icon, button, card, card_head, chair_glyph, hsla, icon,
         note, pill, strip_card, tint_dot, wrapped_tip,
@@ -34,13 +37,404 @@ use crate::{
         leader::{SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
         merge::{DiffKind, diff_spans},
+        panes::{self, Layout, Split},
         plan_label,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
     },
     theme::{Color, Theme},
 };
 
+pub(super) struct Center {
+    layout: Option<Layout>,
+    prefer_saved_focus: bool,
+    layout_path: Option<PathBuf>,
+    save: Arc<Mutex<LayoutSave>>,
+    details: HashMap<PathBuf, Details>,
+    busy_elsewhere: Vec<BusyChair>,
+    focus: FocusHandle,
+    divider_origin: Rc<Cell<Pixels>>,
+}
+
+#[derive(Default)]
+struct LayoutSave {
+    pending: Option<Layout>,
+    writing: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct BusyChair {
+    room: PathBuf,
+    number: usize,
+    agent: String,
+}
+
+impl Center {
+    pub(super) fn new(prefer_saved_focus: bool, cx: &mut Context<RoomiaApp>) -> Self {
+        let layout_path = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            })
+            .map(|state| state.join("roomia/layout.toml"));
+        Self {
+            layout: layout_path.as_deref().and_then(panes::load),
+            prefer_saved_focus,
+            layout_path,
+            save: Arc::default(),
+            details: HashMap::new(),
+            busy_elsewhere: Vec::new(),
+            focus: cx.focus_handle(),
+            divider_origin: Rc::new(Cell::new(px(0.0))),
+        }
+    }
+
+    fn commit(&mut self, layout: Layout, cx: &gpui::App) -> bool {
+        if self.layout.as_ref() == Some(&layout) {
+            return false;
+        }
+        self.details
+            .retain(|room, _| layout.panes.iter().any(|pane| &pane.room == room));
+        if layout.panes.len() < 2 {
+            self.busy_elsewhere.clear();
+        }
+        self.save_layout(&layout, cx);
+        self.layout = (!layout.panes.is_empty()).then_some(layout);
+        true
+    }
+
+    fn save_layout(&self, layout: &Layout, cx: &gpui::App) {
+        let Some(path) = self.layout_path.clone() else {
+            return;
+        };
+        let mut save = self.save.lock().unwrap();
+        save.pending = Some(layout.clone());
+        if save.writing {
+            return;
+        }
+        save.writing = true;
+        drop(save);
+
+        // Keep writes ordered and coalesce queued updates during a divider drag.
+        let save = self.save.clone();
+        cx.background_executor()
+            .spawn(async move {
+                loop {
+                    let layout = {
+                        let mut save = save.lock().unwrap();
+                        let Some(layout) = save.pending.take() else {
+                            save.writing = false;
+                            break;
+                        };
+                        layout
+                    };
+                    if let Err(error) = panes::save(&path, &layout) {
+                        eprintln!("could not save {}: {error}", path.display());
+                    }
+                }
+            })
+            .detach();
+    }
+
+    pub(super) fn set_details(
+        &mut self,
+        room: &Path,
+        details: Result<RoomDetails, String>,
+    ) -> bool {
+        if !self
+            .layout
+            .as_ref()
+            .is_some_and(|layout| layout.panes.iter().any(|pane| pane.room == room))
+        {
+            return false;
+        }
+        let details = match details {
+            Ok(details) => Details::Ready(Box::new(details)),
+            Err(error) => Details::Failed(error),
+        };
+        if self.details.get(room) == Some(&details) {
+            return false;
+        }
+        self.details.insert(room.to_owned(), details);
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DropEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl DropEdge {
+    fn placement(self, split: Split, count: usize) -> Option<(Split, usize)> {
+        let (axis, index) = match self {
+            Self::Left => (Split::Horizontal, 0),
+            Self::Right => (Split::Horizontal, count),
+            Self::Top => (Split::Vertical, 0),
+            Self::Bottom => (Split::Vertical, count),
+        };
+        (count <= 1 || axis == split).then_some((axis, index))
+    }
+}
+
+fn pixel_delta_to_ratio(delta: f32, extent: f32) -> f32 {
+    if delta.is_finite() && extent.is_finite() && extent > 0.0 {
+        delta / extent
+    } else {
+        0.0
+    }
+}
+
+struct DividerDrag {
+    index: usize,
+    split: Split,
+    rooms: [PathBuf; 2],
+    initial_ratio: f32,
+    origin: Rc<Cell<Pixels>>,
+}
+
+struct DividerPreview;
+
+impl Render for DividerPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RoomPaneDrag {
+    pub(super) room: PathBuf,
+    pub(super) label: String,
+}
+
+impl Render for RoomPaneDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().child(self.label.clone())
+    }
+}
+
 impl RoomiaApp {
+    pub(super) fn select(&mut self, room: PathBuf, cx: &mut Context<Self>) {
+        let mut layout = self
+            .center
+            .layout
+            .clone()
+            .unwrap_or_else(|| Layout::single(room.clone()));
+        layout.replace_focused(room.clone());
+        if self.center.commit(layout, cx) {
+            cx.notify();
+        }
+        self.select_pane_room(room, Tab::from_setting(&self.settings.startup.tab), cx);
+    }
+
+    pub(super) fn sync_pane_rooms(&mut self, cx: &mut Context<Self>) {
+        if !self.center.prefer_saved_focus {
+            self.select_wanted(cx);
+        }
+        self.retain_pane_rooms(cx);
+        // The last-room file predates split panes. Use it when no saved pane survived.
+        if self.center.layout.is_some() {
+            self.wanted = None;
+        } else {
+            self.select_wanted(cx);
+        }
+    }
+
+    fn retain_pane_rooms(&mut self, cx: &mut Context<Self>) {
+        let Some(mut layout) = self.center.layout.clone() else {
+            return;
+        };
+        let exists = |room: &Path| {
+            self.shell
+                .entries()
+                .iter()
+                .find(|entry| entry.room == room)
+                .map_or_else(|| room.is_dir(), |entry| entry.exists)
+        };
+        let focused = layout.panes[layout.focused].room.clone();
+        layout.retain_rooms(exists);
+        // retain_rooms clamps the index, so look up the old focused room after reindexing.
+        layout.focus_room(&focused);
+        if layout.panes.is_empty()
+            && let Some(room) = self.shell.selected().filter(|room| exists(room))
+        {
+            layout = Layout::single(room.to_owned());
+        }
+        self.apply_pane_layout(layout, cx);
+    }
+
+    fn apply_pane_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        let room = layout
+            .panes
+            .get(layout.focused)
+            .map(|pane| pane.room.clone());
+        if self.center.commit(layout, cx) {
+            cx.notify();
+        }
+        if let Some(room) = room {
+            self.select_pane_room(room, self.tab, cx);
+        } else {
+            self.focus_pending = true;
+        }
+    }
+
+    fn select_pane_room(&mut self, room: PathBuf, tab: Tab, cx: &mut Context<Self>) {
+        if let Some(previous) = self.shell.selected()
+            && previous != room
+            && self
+                .center
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.panes.iter().any(|pane| pane.room == previous))
+            && let Some(details @ (Details::Ready(_) | Details::Failed(_))) = self.shell.details()
+        {
+            self.center
+                .details
+                .insert(previous.to_owned(), details.clone());
+        }
+        self.select_room(room, tab, cx);
+    }
+
+    fn pane_details(&self, room: &Path, split: bool) -> Option<&Details> {
+        if self.shell.selected() == Some(room) {
+            let details = self.shell.details();
+            if split && details == Some(&Details::Loading) {
+                self.center.details.get(room).or(details)
+            } else {
+                details
+            }
+        } else {
+            self.center.details.get(room)
+        }
+    }
+
+    pub(super) async fn read_other_panes(this: gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        let Ok(Some((panes, busy_rooms))) = this.read_with(cx, |app, _| {
+            let layout = app.center.layout.as_ref()?;
+            if app.shown_tab() != Tab::Leader || layout.panes.len() < 2 {
+                return None;
+            }
+            let panes = layout
+                .panes
+                .iter()
+                .filter(|pane| app.shell.selected() != Some(pane.room.as_path()))
+                .map(|pane| pane.room.clone())
+                .collect::<Vec<_>>();
+            let busy_rooms = app
+                .shell
+                .entries()
+                .iter()
+                .filter(|entry| entry.exists && entry.chairs_busy > 0)
+                .map(|entry| entry.room.clone())
+                .collect::<Vec<_>>();
+            Some((panes, busy_rooms))
+        }) else {
+            return;
+        };
+        for path in panes {
+            Self::read_room(this.clone(), path, cx).await;
+        }
+        let busy = cx
+            .background_executor()
+            .spawn(async move {
+                busy_rooms
+                    .into_iter()
+                    .flat_map(|room| {
+                        // Core's chair numbers are room-local. Keep a foreign seat's actual owner.
+                        roomia_core::jobs::statusline_jobs(&room)
+                            .into_iter()
+                            .filter_map(move |job| {
+                                let number = job.chair?;
+                                JobState::of(job.status).filter(|state| state.seated())?;
+                                Some(BusyChair {
+                                    room: room.clone(),
+                                    number,
+                                    agent: job.agent,
+                                })
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await;
+        let _ = this.update(cx, |app, cx| {
+            if app
+                .center
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.panes.len() > 1)
+                && app.center.busy_elsewhere != busy
+            {
+                app.center.busy_elsewhere = busy;
+                cx.notify();
+            }
+        });
+    }
+
+    pub(super) fn focus_leader_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown_tab() == Tab::Leader && self.center.layout.is_none() {
+            window.blur(cx);
+            return;
+        }
+        self.focus_selected_terminal(window, cx);
+        if self.shown_tab() == Tab::Leader
+            && self
+                .center
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.panes.len() > 1)
+            && self
+                .shell
+                .selected()
+                .is_none_or(|room| !self.leaders.contains_key(room))
+        {
+            self.center.focus.focus(window, cx);
+        }
+    }
+
+    fn pane_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        if !modifiers.control
+            || modifiers.alt
+            || modifiers.shift
+            || modifiers.platform
+            || modifiers.function
+            || event.prefer_character_input
+        {
+            return;
+        }
+        let Some(mut layout) = self
+            .center
+            .layout
+            .clone()
+            .filter(|layout| layout.panes.len() > 1)
+        else {
+            return;
+        };
+        match key.key.as_str() {
+            // Ignore repeats while there are still several panes.
+            "w" if event.is_held => {
+                cx.stop_propagation();
+                return;
+            }
+            "w" => {
+                layout.close(layout.focused);
+            }
+            "1" => layout.focus(0),
+            "2" if layout.panes.len() > 1 => layout.focus(1),
+            "3" if layout.panes.len() > 2 => layout.focus(2),
+            "4" if layout.panes.len() > 3 => layout.focus(3),
+            _ => return,
+        }
+        self.apply_pane_layout(layout, cx);
+        self.focus_pending = false;
+        self.focus_leader_pane(window, cx);
+        cx.stop_propagation();
+    }
+
     pub(super) fn leader_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let s = &theme.sizes;
@@ -91,10 +485,12 @@ impl RoomiaApp {
                 .gap(px(s.gap))
                 .children(cards.into_iter().map(|card| self.top_card(card, cx)))
         });
-        let (chairs, row_height) = self.chairs_card(cx);
-        let bottom = chairs
-            .flex_none()
-            .h(px(s.card_height_with_body(row_height)));
+        let layout = self.center.layout.as_ref();
+        let split = layout.is_some_and(|layout| layout.panes.len() > 1);
+        let single_room = layout
+            .filter(|_| !split)
+            .map(|layout| layout.panes[0].room.as_path());
+        let bottom = (!split).then(|| self.chairs_strip(single_room, false, cx));
 
         div()
             .flex_1()
@@ -107,6 +503,8 @@ impl RoomiaApp {
             .px(px(s.gap + s.tiny))
             .pb(px(s.gap + s.tiny))
             .bg(hsla(theme.backdrop(theme.colors.base)))
+            .track_focus(&self.center.focus)
+            .capture_key_down(cx.listener(Self::pane_shortcut))
             .child(grid)
             .children(top)
             .child(
@@ -120,9 +518,213 @@ impl RoomiaApp {
                     .border_1()
                     .border_color(hsla(theme.colors.line_soft))
                     .bg(hsla(theme.colors.region))
-                    .child(self.pane(cx)),
+                    .child(self.pane_grid(layout, cx)),
             )
-            .child(bottom)
+            .children(bottom)
+    }
+
+    fn pane_grid(&self, layout: Option<&Layout>, cx: &mut Context<Self>) -> Div {
+        let count = layout.map_or(0, |layout| layout.panes.len());
+        let split = layout.map_or(Split::Horizontal, |layout| layout.split);
+        let thickness = px(self.theme.sizes.small);
+        let grid = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .when(split == Split::Vertical, |el| el.flex_col());
+        let grid = match layout {
+            Some(layout) if count > 1 => {
+                let mut grid = grid.on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<DividerDrag>, _, cx| {
+                        let extent = match split {
+                            Split::Horizontal => event.bounds.size.width,
+                            Split::Vertical => event.bounds.size.height,
+                        } - thickness * (count - 1) as f32;
+                        let drag = event.drag(cx);
+                        let position = match split {
+                            Split::Horizontal => event.event.position.x,
+                            Split::Vertical => event.event.position.y,
+                        };
+                        let ratio = drag.initial_ratio
+                            + pixel_delta_to_ratio(
+                                f32::from(position - drag.origin.get()),
+                                extent.into(),
+                            );
+                        let Some(mut layout) = this.center.layout.clone() else {
+                            return;
+                        };
+                        let divider = drag.index;
+                        if drag.split == layout.split
+                            && layout.panes.get(divider..divider + 2).is_some_and(|panes| {
+                                panes
+                                    .iter()
+                                    .zip(&drag.rooms)
+                                    .all(|(pane, room)| &pane.room == room)
+                            })
+                        {
+                            layout.drag_divider(divider, ratio - layout.ratios[divider]);
+                            if this.center.commit(layout, cx) {
+                                cx.notify();
+                            }
+                        }
+                    },
+                ));
+                for (index, (pane, &ratio)) in layout.panes.iter().zip(&layout.ratios).enumerate() {
+                    if index > 0 {
+                        grid = grid.child(self.pane_divider(layout, index - 1, thickness));
+                    }
+                    let room = pane.room.clone();
+                    grid = grid.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "leader-pane-{}",
+                                room.display()
+                            )))
+                            .flex_1()
+                            .flex_grow(ratio)
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.pane(Some(&room), true, cx))
+                            .child(self.chairs_strip(Some(&room), true, cx))
+                            .capture_any_mouse_down(cx.listener(
+                                move |this, event: &gpui::MouseDownEvent, window, cx| {
+                                    if !matches!(
+                                        event.button,
+                                        MouseButton::Left | MouseButton::Middle
+                                    ) || this.shell.selected() == Some(room.as_path())
+                                    {
+                                        return;
+                                    }
+                                    if let Some(mut layout) = this.center.layout.clone()
+                                        && layout.focus_room(&room)
+                                    {
+                                        this.apply_pane_layout(layout, cx);
+                                        this.focus_pending = false;
+                                        this.focus_leader_pane(window, cx);
+                                    }
+                                },
+                            )),
+                    );
+                }
+                grid
+            }
+            _ => grid.child(self.pane(
+                layout.map(|layout| layout.panes[0].room.as_path()),
+                false,
+                cx,
+            )),
+        };
+        grid.children(
+            [
+                DropEdge::Left,
+                DropEdge::Right,
+                DropEdge::Top,
+                DropEdge::Bottom,
+            ]
+            .into_iter()
+            .filter(|edge| edge.placement(split, count).is_some())
+            .map(|edge| self.pane_drop_target(edge, cx)),
+        )
+    }
+
+    fn pane_divider(&self, layout: &Layout, index: usize, thickness: Pixels) -> impl IntoElement {
+        let split = layout.split;
+        let colors = &self.theme.colors;
+        let origin = self.center.divider_origin.clone();
+        div()
+            .id(("pane-divider", index))
+            .flex_none()
+            .map(|el| match split {
+                Split::Horizontal => el.w(thickness).h_full().cursor_col_resize(),
+                Split::Vertical => el.h(thickness).w_full().cursor_row_resize(),
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().bg(hsla(colors.line)).map(|el| match split {
+                Split::Horizontal => el.w(px(1.0)).h_full(),
+                Split::Vertical => el.h(px(1.0)).w_full(),
+            }))
+            .hover(|style| style.bg(hsla(colors.hover)))
+            .on_mouse_down(MouseButton::Left, {
+                let origin = origin.clone();
+                move |event, _, _| {
+                    origin.set(match split {
+                        Split::Horizontal => event.position.x,
+                        Split::Vertical => event.position.y,
+                    });
+                }
+            })
+            .on_drag(
+                DividerDrag {
+                    index,
+                    split,
+                    rooms: [
+                        layout.panes[index].room.clone(),
+                        layout.panes[index + 1].room.clone(),
+                    ],
+                    initial_ratio: layout.ratios[index],
+                    origin,
+                },
+                |_, _, _, cx| cx.new(|_| DividerPreview),
+            )
+    }
+
+    fn pane_drop_target(&self, edge: DropEdge, cx: &mut Context<Self>) -> Div {
+        let width = px(self.theme.sizes.pad + self.theme.sizes.pad_small);
+        let accent = hsla(
+            self.theme
+                .colors
+                .accent_2
+                .alpha(self.theme.opacity.pill_soft),
+        );
+        let app = cx.weak_entity();
+        div()
+            .absolute()
+            .map(|el| match edge {
+                DropEdge::Left => el.left_0().top_0().bottom_0().w(width),
+                DropEdge::Right => el.right_0().top_0().bottom_0().w(width),
+                DropEdge::Top => el.top_0().left_0().right_0().h(width),
+                DropEdge::Bottom => el.bottom_0().left_0().right_0().h(width),
+            })
+            .can_drop(move |value, _, cx| {
+                let Some(drag) = value.downcast_ref::<RoomPaneDrag>() else {
+                    return false;
+                };
+                app.upgrade().is_some_and(|app| {
+                    let app = app.read(cx);
+                    app.shell
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.room == drag.room && entry.exists)
+                        && app.center.layout.as_ref().is_none_or(|layout| {
+                            layout.panes.len() < panes::MAX_PANES
+                                || layout.panes.iter().any(|pane| pane.room == drag.room)
+                        })
+                })
+            })
+            .drag_over::<RoomPaneDrag>(move |style, _, _, _| style.bg(accent))
+            .on_drop(cx.listener(move |this, drag: &RoomPaneDrag, _, cx| {
+                let mut layout = this
+                    .center
+                    .layout
+                    .clone()
+                    .unwrap_or_else(|| Layout::single(drag.room.clone()));
+                let Some((split, index)) = edge.placement(layout.split, layout.panes.len()) else {
+                    return;
+                };
+                let already_open = layout.panes.iter().any(|pane| pane.room == drag.room);
+                if layout.open(drag.room.clone(), index) {
+                    if !already_open {
+                        layout.split = split;
+                    }
+                    this.apply_pane_layout(layout, cx);
+                }
+            }))
     }
 
     /// A top card: one line, and its dropdown under it while open.
@@ -476,15 +1078,11 @@ impl RoomiaApp {
             )
     }
 
-    fn pane_tint(&self) -> Color {
-        if let Some(pane) = self
-            .shell
-            .selected()
-            .and_then(|room| self.leaders.get(room))
-        {
+    fn pane_tint(&self, room: Option<&Path>, details: Option<&Details>) -> Color {
+        if let Some(pane) = room.and_then(|room| self.leaders.get(room)) {
             return self.theme.tint(&pane.program);
         }
-        match self.shell.details() {
+        match details {
             Some(Details::Ready(details)) => match &details.leader {
                 Leader::Configured { program, .. } => self.theme.tint(program),
                 _ => self.theme.colors.neutral,
@@ -493,11 +1091,11 @@ impl RoomiaApp {
         }
     }
 
-    fn pane(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn pane(&self, room: Option<&Path>, split: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
-        let Some(selected) = self.shell.selected() else {
+        let Some(selected) = room else {
             return div()
                 .flex_1()
                 .flex()
@@ -518,14 +1116,15 @@ impl RoomiaApp {
                 .child("Click a room in the sidebar to see it here.")
                 .into_any_element();
         };
-        let tint = self.pane_tint();
+        let focused = self.shell.selected() == room;
+        let details = self.pane_details(selected, split);
+        let tint = self.pane_tint(room, details);
         let lead = self.leader_state(selected);
         let row = self
             .shell
             .list
             .position(selected)
             .map(|ix| &self.shell.list.rows[ix]);
-        let details = self.shell.details();
         let ready = match details {
             Some(Details::Ready(details)) => Some(&**details),
             _ => None,
@@ -567,8 +1166,9 @@ impl RoomiaApp {
                                 details.existing.is_empty() && details.lead_choices.len() > 1
                             })
                             .and_then(|details| {
-                                active_account
-                                    .map(|current| self.leader_switch_control(details, current, cx))
+                                active_account.map(|current| {
+                                    self.leader_switch_control(details, current, focused, cx)
+                                })
                             })
                     })
             })
@@ -598,6 +1198,9 @@ impl RoomiaApp {
             .child(tint_dot(&theme, tint, running))
             .child(
                 div()
+                    .when(split, |el| {
+                        el.flex_none().max_w(gpui::relative(0.55)).truncate()
+                    })
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(s.text_label))
                     .child(name),
@@ -671,11 +1274,13 @@ impl RoomiaApp {
                 .text_color(hsla(c.bad))
                 .child(error.clone())
                 .into_any_element(),
-            (None, Some(Details::Ready(details))) => self.room_body(details, cx).into_any_element(),
+            (None, Some(Details::Ready(details))) => {
+                self.room_body(details, split, cx).into_any_element()
+            }
         };
         let body = div().flex_1().min_h_0().flex().child(body);
         // The room fade runs only while motion is allowed (not Light, not reduce motion).
-        let body: AnyElement = if super::motion::moving() {
+        let body: AnyElement = if !split && super::motion::moving() {
             body.with_animation(
                 ElementId::NamedInteger("pane".into(), self.shell.selection),
                 Animation::new(Duration::from_millis(theme.motion.select_ms))
@@ -697,7 +1302,11 @@ impl RoomiaApp {
             .rounded(px(theme.radii.pane))
             .overflow_hidden()
             .border_1()
-            .border_color(hsla(tint.alpha(style.pane_border)))
+            .border_color(hsla(if split && focused {
+                c.accent_2
+            } else {
+                tint.alpha(style.pane_border)
+            }))
             .bg(hsla(c.card_base))
             .when(super::motion::shadow(), |el| {
                 let mut shadows = Vec::with_capacity(2);
@@ -784,12 +1393,13 @@ impl RoomiaApp {
         &self,
         details: &RoomDetails,
         current: &str,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let current = current.to_owned();
-        let open = self.dropdown.open() == Some(TopCard::SwitchLeader);
+        let open = focused && self.dropdown.open() == Some(TopCard::SwitchLeader);
         let mut control = div()
             .relative()
             .flex()
@@ -954,7 +1564,12 @@ impl RoomiaApp {
 
     /// Left: the Start control in the leader terminal's place. Right: the room's facts and its
     /// unfinished jobs.
-    fn room_body(&self, details: &RoomDetails, cx: &mut Context<Self>) -> Div {
+    fn room_body(
+        &self,
+        details: &RoomDetails,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -1059,18 +1674,26 @@ impl RoomiaApp {
             );
 
         div()
+            .id("room-body")
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
-            .child(start)
+            .when(split, |el| el.flex_col().overflow_y_scroll())
+            .child(if split {
+                div().flex().flex_none().child(start).into_any_element()
+            } else {
+                start
+            })
             .child(
                 div()
                     .id("room-facts")
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .pl(px(if split { s.pad } else { 0.0 }))
+                    .when(split, |el| el.flex_none())
+                    .when(!split, |el| el.overflow_y_scroll())
                     .py(px(s.pad))
                     .pr(px(s.pad + s.tiny))
                     .child(facts)
@@ -1134,10 +1757,11 @@ impl RoomiaApp {
             )
     }
 
-    fn chairs_card(&self, cx: &mut Context<Self>) -> (Div, f32) {
+    fn chairs_strip(&self, room: Option<&Path>, split: bool, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let s = &theme.sizes;
-        let (meta, body, row_height) = match self.shell.details() {
+        let details = room.and_then(|room| self.pane_details(room, split));
+        let (meta, body, row_height) = match details {
             Some(Details::Ready(details)) => {
                 let mut meta = format!(
                     "{} · {} chairs · {} working",
@@ -1151,31 +1775,51 @@ impl RoomiaApp {
                 } else {
                     s.free_chair_height()
                 };
-                let body = if details.chairs.is_empty() {
+                let foreign = self
+                    .center
+                    .busy_elsewhere
+                    .iter()
+                    .filter(|chair| split && chair.room != details.room);
+                let body = if details.chairs.is_empty() && foreign.clone().next().is_none() {
                     self.chairs_note("This room has no chairs configured.")
                 } else {
                     let frame_requested = Rc::new(Cell::new(false));
+                    let tile = || {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .h(px(row_height))
+                            .when(split, |el| el.flex_basis(px(s.chair_min_width)).min_w_0())
+                            .when(!split, |el| el.min_w(px(s.chair_min_width)))
+                    };
                     div()
                         .id("chairs")
                         .size_full()
                         .overflow_y_scroll()
-                        .child(div().flex().flex_wrap().gap(px(s.icon_gap)).children(
-                            details.chairs.iter().map(|chair| {
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w(px(s.chair_min_width))
-                                    .h(px(row_height))
-                                    .child(self.chair(chair, frame_requested.clone(), cx))
-                            }),
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(s.icon_gap))
+                                .children(details.chairs.iter().map(|chair| {
+                                    tile().child(self.chair(
+                                        &details.room,
+                                        chair,
+                                        frame_requested.clone(),
+                                        cx,
+                                    ))
+                                }))
+                                .children(
+                                    foreign.map(|chair| tile().child(self.foreign_chair(chair))),
+                                ),
+                        )
                         .into_any_element()
                 };
                 (meta, body, row_height)
             }
             _ => {
-                let text = if self.shell.selected().is_some() {
+                let text = if room.is_some() {
                     "Reading the room..."
                 } else {
                     "Select a room to see its chairs."
@@ -1183,15 +1827,61 @@ impl RoomiaApp {
                 (String::new(), self.chairs_note(text), s.free_chair_height())
             }
         };
-        (
-            card(
-                theme,
-                self.pane_tint(),
-                card_head(theme, "Chairs", meta),
-                body,
-            ),
-            row_height,
+        card(
+            theme,
+            self.pane_tint(room, details),
+            card_head(theme, "Chairs", meta),
+            body,
         )
+        .flex_none()
+        .h(px(s.card_height_with_body(row_height)))
+        .when(split, |el| el.max_h(gpui::relative(0.5)))
+    }
+
+    fn foreign_chair(&self, chair: &BusyChair) -> impl IntoElement {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let mut name = self.room_name(&chair.room);
+        if let Some(hint) = self
+            .shell
+            .list
+            .position(&chair.room)
+            .and_then(|index| self.shell.list.rows[index].hint.as_deref())
+        {
+            name.push_str(&format!(" ({hint})"));
+        }
+        let label = format!("{name} #{} · {}", chair.number, chair.agent);
+        div()
+            .id(SharedString::from(format!(
+                "foreign-chair-{}-{}",
+                chair.room.display(),
+                chair.number
+            )))
+            .h(px(s.free_chair_height()))
+            .px(px(s.pad_small))
+            .rounded(px(theme.radii.chair))
+            .border_1()
+            .border_color(hsla(theme.colors.line))
+            .bg(hsla(theme.colors.raised))
+            .line_height(px(s.chair_line_height()))
+            .text_size(px(s.text_label))
+            .text_color(hsla(theme.colors.muted))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .tooltip(wrapped_tip(
+                format!(
+                    "{} #{} · {}",
+                    self.short(&chair.room),
+                    chair.number,
+                    chair.agent
+                )
+                .into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                s.chair_tooltip_width,
+            ))
+            .child(label)
     }
 
     fn chairs_note(&self, text: &'static str) -> AnyElement {
@@ -1204,7 +1894,13 @@ impl RoomiaApp {
             .into_any_element()
     }
 
-    fn chair(&self, chair: &Chair, frame_requested: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Div {
+    fn chair(
+        &self,
+        room: &Path,
+        chair: &Chair,
+        frame_requested: Rc<Cell<bool>>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -1284,10 +1980,14 @@ impl RoomiaApp {
             }
             detail.push_str(&format!("({role})"));
         }
-        let running = self.jobs.running.as_deref() == Some(job.id.as_str());
-        let command_error = self.jobs.command_error(&job.id, Instant::now());
+        let focused = self.shell.selected() == Some(room);
+        let running = focused && self.jobs.running.as_deref() == Some(job.id.as_str());
+        let command_error = focused
+            .then(|| self.jobs.command_error(&job.id, Instant::now()))
+            .flatten();
         let action = chair_x::action(job.state);
-        let asking = action == Some(JobCommand::Cancel) && self.chair_prompt.asks(&job.id);
+        let asking =
+            focused && action == Some(JobCommand::Cancel) && self.chair_prompt.asks(&job.id);
         if running {
             detail = match action {
                 Some(JobCommand::Dismiss) => "freeing the chair…".into(),
@@ -1299,6 +1999,7 @@ impl RoomiaApp {
         // Hidden until the pointer is over the tile; it overlays the right edge, so nothing moves.
         let x = action.filter(|_| !asking && !running).map(|action| {
             let (id, state) = (job.id.clone(), job.state);
+            let room = room.to_owned();
             let tip = match action {
                 JobCommand::Cancel => "Cancel this job",
                 JobCommand::Dismiss => "Clear this result from the chair",
@@ -1328,7 +2029,9 @@ impl RoomiaApp {
                 ))
                 .child(icon(Icon::Close, s.icon_small * 0.8, c.muted))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(command) = this.chair_prompt.press(&id, state) {
+                    if this.shell.selected() == Some(room.as_path())
+                        && let Some(command) = this.chair_prompt.press(&id, state)
+                    {
                         this.run_job_command(command, &id, cx);
                     }
                     cx.notify();
@@ -1403,7 +2106,7 @@ impl RoomiaApp {
                                     )),
                             ),
                     )
-                    .when(asking, |el| el.child(self.chair_question(job, cx)))
+                    .when(asking, |el| el.child(self.chair_question(room, job, cx)))
                     .when(!asking, |el| {
                         el.child(
                             div()
@@ -1478,7 +2181,7 @@ impl RoomiaApp {
 
 impl RoomiaApp {
     /// "Cancel this job?" with Cancel job / Keep, in the two lines under the agent's name.
-    fn chair_question(&self, job: &JobLine, cx: &mut Context<Self>) -> Div {
+    fn chair_question(&self, room: &Path, job: &JobLine, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -1499,7 +2202,7 @@ impl RoomiaApp {
                 .hover(|style| style.bg(hsla(c.hover)))
                 .child(label)
         };
-        let (id, state) = (job.id.clone(), job.state);
+        let (room, id, state) = (room.to_owned(), job.id.clone(), job.state);
         div()
             .flex_none()
             .pl(px(s.icon_small + s.icon_gap))
@@ -1519,7 +2222,9 @@ impl RoomiaApp {
                     .child(
                         small_button(format!("chair-cancel-{id}"), "Cancel job", c.bad).on_click(
                             cx.listener(move |this, _, _, cx| {
-                                if let Some(command) = this.chair_prompt.confirm(&id, state) {
+                                if this.shell.selected() == Some(room.as_path())
+                                    && let Some(command) = this.chair_prompt.confirm(&id, state)
+                                {
                                     this.run_job_command(command, &id, cx);
                                 }
                                 cx.notify();
@@ -1603,5 +2308,41 @@ fn usage_colour(theme: &Theme, usage: Usage) -> Color {
         Level::Green => c.good,
         Level::Amber => c.warn,
         Level::Red => c.leader_status_red,
+    }
+}
+
+#[cfg(test)]
+mod pane_tests {
+    use super::{DropEdge, Split, pixel_delta_to_ratio};
+
+    #[test]
+    fn divider_delta_is_relative_to_the_available_extent() {
+        assert_eq!(pixel_delta_to_ratio(20.0, 200.0), 0.1);
+        assert_eq!(pixel_delta_to_ratio(-20.0, 400.0), -0.05);
+        for extent in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(pixel_delta_to_ratio(20.0, extent), 0.0);
+        }
+        assert_eq!(pixel_delta_to_ratio(f32::NAN, 200.0), 0.0);
+    }
+
+    #[test]
+    fn drop_edges_insert_before_or_after_the_existing_panes() {
+        use DropEdge::{Bottom, Left, Right, Top};
+        use Split::{Horizontal, Vertical};
+
+        for (edge, split, index) in [
+            (Left, Horizontal, 0),
+            (Right, Horizontal, 1),
+            (Top, Vertical, 0),
+            (Bottom, Vertical, 1),
+        ] {
+            assert_eq!(edge.placement(Horizontal, 1), Some((split, index)));
+        }
+        assert_eq!(Left.placement(Horizontal, 3), Some((Horizontal, 0)));
+        assert_eq!(Right.placement(Horizontal, 3), Some((Horizontal, 3)));
+        assert_eq!(Top.placement(Vertical, 3), Some((Vertical, 0)));
+        assert_eq!(Bottom.placement(Vertical, 3), Some((Vertical, 3)));
+        assert_eq!(Top.placement(Horizontal, 3), None);
+        assert_eq!(Right.placement(Vertical, 3), None);
     }
 }
