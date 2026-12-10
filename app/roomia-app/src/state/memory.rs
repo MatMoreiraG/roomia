@@ -4392,7 +4392,7 @@ pub(crate) mod tests {
                 match i % 7 {
                     0 => front.push_str("status: done\n"),
                     1 => front.push_str("tags: [Rebuild, x]\n"),
-                    2 => front.push_str("created: 2026-12-08\n"),
+                    2 => front.push_str(&format!("created: {}\n", chrono::Utc::now().date_naive())),
                     3 => front.push_str("checked: 2020-01-01\ntype: decision\n"),
                     _ => {}
                 }
