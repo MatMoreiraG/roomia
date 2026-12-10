@@ -14,8 +14,8 @@ use std::{
 use gpui::{
     Animation, AnimationExt, AnyElement, BoxShadow, Context, Div, DragMoveEvent, ElementId,
     FocusHandle, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render,
-    SharedString, Styled, Window, canvas, deferred, div, ease_in_out, fill, point, prelude::*,
-    pulsating_between, px, size,
+    SharedString, Styled, WeakEntity, Window, canvas, deferred, div, ease_in_out, fill, point,
+    prelude::*, pulsating_between, px, relative, size,
 };
 
 use super::{
@@ -53,6 +53,7 @@ pub(super) struct Center {
     busy_elsewhere: Vec<BusyChair>,
     focus: FocusHandle,
     divider_origin: Rc<Cell<Pixels>>,
+    room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
 }
 
 #[derive(Default)]
@@ -86,6 +87,7 @@ impl Center {
             busy_elsewhere: Vec::new(),
             focus: cx.focus_handle(),
             divider_origin: Rc::new(Cell::new(px(0.0))),
+            room_drag_preview: None,
         }
     }
 
@@ -169,6 +171,18 @@ enum DropEdge {
 }
 
 impl DropEdge {
+    fn label(self, count: usize) -> &'static str {
+        if count == 0 {
+            return "Open room";
+        }
+        match self {
+            Self::Left => "Split left",
+            Self::Right => "Split right",
+            Self::Top => "Above",
+            Self::Bottom => "Below",
+        }
+    }
+
     fn placement(self, split: Split, count: usize) -> Option<(Split, usize)> {
         let (axis, index) = match self {
             Self::Left => (Split::Horizontal, 0),
@@ -211,8 +225,35 @@ pub(super) struct RoomPaneDrag {
 }
 
 impl Render for RoomPaneDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().child(self.label.clone())
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(root) = window.root::<RoomiaApp>().flatten() else {
+            return div().child(self.label.clone());
+        };
+        let app = root.read(cx);
+        let theme = app.theme.clone();
+        let font = app.fonts.ui.clone();
+        let preview = cx.weak_entity();
+        // GPUI owns the preview for the lifetime of the drag. It renders the preview
+        // after the root, so register it for the next render.
+        if app.center.room_drag_preview.as_ref() != Some(&preview) {
+            window.defer(cx, move |_, cx| {
+                root.update(cx, |app, cx| {
+                    app.center.room_drag_preview = Some(preview);
+                    cx.notify();
+                });
+            });
+        }
+        div()
+            .px(px(theme.sizes.pad_small * 0.75))
+            .py(px(theme.sizes.pad_small * 0.25))
+            .rounded(px(theme.radii.button))
+            .bg(hsla(theme.colors.raised))
+            .border_1()
+            .border_color(hsla(theme.colors.line))
+            .font(font)
+            .text_size(px(theme.sizes.text_small))
+            .text_color(hsla(theme.colors.text))
+            .child(self.label.clone())
     }
 }
 
@@ -612,12 +653,29 @@ impl RoomiaApp {
                 }
                 grid
             }
-            _ => grid.child(self.pane(
-                layout.map(|layout| layout.panes[0].room.as_path()),
-                false,
-                cx,
-            )),
+            _ => grid.child(
+                self.pane(
+                    layout
+                        .and_then(|layout| layout.panes.first())
+                        .map(|pane| pane.room.as_path()),
+                    false,
+                    cx,
+                ),
+            ),
         };
+        if !cx.has_active_drag()
+            || self
+                .center
+                .room_drag_preview
+                .as_ref()
+                .and_then(WeakEntity::upgrade)
+                .is_none()
+        {
+            return grid;
+        }
+        if count == 0 {
+            return grid.child(self.pane_drop_target(DropEdge::Left, count, cx));
+        }
         grid.children(
             [
                 DropEdge::Left,
@@ -627,7 +685,7 @@ impl RoomiaApp {
             ]
             .into_iter()
             .filter(|edge| edge.placement(split, count).is_some())
-            .map(|edge| self.pane_drop_target(edge, cx)),
+            .map(|edge| self.pane_drop_target(edge, count, cx)),
         )
     }
 
@@ -674,23 +732,32 @@ impl RoomiaApp {
             )
     }
 
-    fn pane_drop_target(&self, edge: DropEdge, cx: &mut Context<Self>) -> Div {
-        let width = px(self.theme.sizes.pad + self.theme.sizes.pad_small);
-        let accent = hsla(
-            self.theme
-                .colors
-                .accent_2
-                .alpha(self.theme.opacity.pill_soft),
-        );
+    fn pane_drop_target(&self, edge: DropEdge, count: usize, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let colors = &theme.colors;
+        let band = relative(0.35);
+        let accent = hsla(colors.accent_2.alpha(theme.opacity.pill_soft));
         let app = cx.weak_entity();
         div()
             .absolute()
-            .map(|el| match edge {
-                DropEdge::Left => el.left_0().top_0().bottom_0().w(width),
-                DropEdge::Right => el.right_0().top_0().bottom_0().w(width),
-                DropEdge::Top => el.top_0().left_0().right_0().h(width),
-                DropEdge::Bottom => el.bottom_0().left_0().right_0().h(width),
+            .map(|el| {
+                if count == 0 {
+                    return el.inset_0();
+                }
+                match edge {
+                    DropEdge::Left => el.left_0().top_0().bottom_0().w(band),
+                    DropEdge::Right => el.right_0().top_0().bottom_0().w(band),
+                    DropEdge::Top => el.top_0().left_0().right_0().h(band),
+                    DropEdge::Bottom => el.bottom_0().left_0().right_0().h(band),
+                }
             })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(pill(theme, edge.label(count), colors.text, colors.raised))
+            .occlude()
+            // GPUI consumes a rejected drop as well. Repaint to remove the zones.
+            .capture_any_mouse_up(|_, window, _| window.refresh())
             .can_drop(move |value, _, cx| {
                 let Some(drag) = value.downcast_ref::<RoomPaneDrag>() else {
                     return false;
@@ -2344,5 +2411,20 @@ mod pane_tests {
         assert_eq!(Bottom.placement(Vertical, 3), Some((Vertical, 3)));
         assert_eq!(Top.placement(Horizontal, 3), None);
         assert_eq!(Right.placement(Vertical, 3), None);
+    }
+
+    #[test]
+    fn drop_labels_describe_opening_or_splitting() {
+        use DropEdge::{Bottom, Left, Right, Top};
+
+        for (edge, label) in [
+            (Left, "Split left"),
+            (Right, "Split right"),
+            (Top, "Above"),
+            (Bottom, "Below"),
+        ] {
+            assert_eq!(edge.label(0), "Open room");
+            assert_eq!(edge.label(1), label);
+        }
     }
 }
