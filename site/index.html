@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>roomia | Room of AI Coding Agents</title>
+  <meta name="description" content="Talk to one AI coding assistant and put the rest to work on the same project in parallel, with isolated jobs and shared memory.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="canonical" href="https://roomia.dev/">
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="roomia">
+  <meta property="og:title" content="roomia | Room of AI Coding Agents">
+  <meta property="og:description" content="One leader, parallel coding agents, and a shared project memory you can read.">
+  <meta property="og:url" content="https://roomia.dev/">
+  <meta property="og:image" content="https://roomia.dev/assets/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="The roomia logo and wordmark on a dark background">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-row">
+      <a class="wordmark" href="#top">
+        <img src="favicon.svg" width="24" height="24" alt="">
+        roomia
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#leader">Leader</a>
+        <a href="#jobs">Jobs</a>
+        <a href="#memory">Memory</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero" aria-labelledby="tagline">
+      <div class="wrap hero-content">
+        <div class="hero-mark" aria-hidden="true"><span></span></div>
+        <h1 id="tagline">Room of AI<br>
+          <span>coding agents.</span>
+        </h1>
+        <p>Talk to one AI coding assistant while it puts the others to work on your project.</p>
+        <div class="actions">
+          <a class="button primary" href="https://github.com/MatMoreiraG/roomia/blob/main/INSTALL.md">Install</a>
+          <a class="button" href="https://github.com/MatMoreiraG/roomia">GitHub</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="leader" class="wrap feature split" aria-labelledby="leader-title">
+      <div class="feature-copy">
+        <h2 id="leader-title">Multiple AIs, one CLI.</h2>
+        <p>Put the subscriptions you already pay for to work from one place. Run Claude Code, Codex, Copilot, Cursor, Devin, Gemini via Antigravity, and free models. You keep your logins. roomia drives the CLIs without reading your credentials.</p>
+        <h3>Delegation</h3>
+        <p>Switch leaders and set caps per account and window. Calls at the cap are refused, and a lower threshold can require approval. Viewers read, contributors edit their own copy, and operators can run commands there.</p>
+      </div>
+      <figure class="shot" data-shot="leader">
+        <div class="shot-frame" aria-hidden="true"></div>
+        <figcaption>Screenshot: Leader tab <span>Placeholder</span></figcaption>
+      </figure>
+    </section>
+
+    <section id="jobs" class="wrap feature" aria-labelledby="jobs-title">
+      <div class="jobs-copy">
+        <div>
+          <h2 id="jobs-title">All your AIs, working together.</h2>
+          <p>Run jobs in parallel, each writing in its own Git worktree. Trace a line to its commit with <code>git blame</code> and revert changes with Git. Per-line AI attribution in the Project tab is planned.</p>
+        </div>
+        <div class="secondary-copy">
+          <h3>Checks before merge</h3>
+          <p>Check jobs in their own copies, then send them through a merge queue. Only changes that pass the configured checks land.</p>
+        </div>
+      </div>
+      <div class="shots">
+        <figure class="shot" data-shot="jobs">
+          <div class="shot-frame" aria-hidden="true"></div>
+          <figcaption>Screenshot: parallel jobs <span>Placeholder</span></figcaption>
+        </figure>
+        <figure class="shot" data-shot="project-blame">
+          <div class="shot-frame" aria-hidden="true"></div>
+          <figcaption>Screenshot: Project tab blame (planned) <span>Placeholder</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="memory" class="wrap feature memory" aria-labelledby="memory-title">
+      <div class="split">
+        <div class="feature-copy">
+          <h2 id="memory-title">Different AIs, same memory.</h2>
+          <p>From a quick review to a big rewrite, every agent can find the project's context with one command. Decisions, open questions and lessons from past jobs stay in a shared vault.</p>
+        </div>
+        <figure class="shot" data-shot="memory-graph">
+          <div class="shot-frame" aria-hidden="true"></div>
+          <figcaption>Screenshot: memory graph <span>Placeholder</span></figcaption>
+        </figure>
+      </div>
+
+      <div class="split wiki">
+        <div class="feature-copy">
+          <h3>Your repository's personal wiki.</h3>
+          <p>See what a change affects, what it could break, and why an agent chose an unusual fix. The reasoning stays in linked Markdown notes you can read in Obsidian or follow through the desktop app's graph and backlinks.</p>
+        </div>
+        <figure class="shot" data-shot="memory-note">
+          <div class="shot-frame" aria-hidden="true"></div>
+          <figcaption>Screenshot: an open note with backlinks <span>Placeholder</span></figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <div class="wrap status"><p><strong>Status</strong> Early. The core works on Linux. The desktop app is in progress.</p></div>
+  </main>
+
+  <footer class="wrap site-footer">
+    <a class="wordmark" href="#top">
+      <img src="favicon.svg" width="24" height="24" alt="">
+      roomia
+    </a>
+    <a href="https://github.com/MatMoreiraG/roomia">GitHub</a>
+  </footer>
+</body>
+</html>

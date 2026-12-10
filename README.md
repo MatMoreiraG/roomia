@@ -8,11 +8,35 @@
   </tr>
 </table>
 
-Run all your AI coding CLIs on one project at the same time. You talk to a single leader, and it hands the work to the others.
+Talk to one AI coding assistant and give it a team. Your leader splits the work into jobs, sends them to other coding CLIs and brings the results back for you to review.
 
-You probably already pay for more than one of these tools: Claude Code, Codex, Copilot, Cursor, Devin, Gemini through Antigravity, plus whatever free models you can reach. Today you use them one at a time. When a 5-hour window runs out you open the next terminal, explain the project again and carry on, while the other windows sit unused. roomia puts them all to work together. The leader (Claude Code, say) sends jobs to the other agents, several at once, each in its own copy of the project. The results come back, the leader checks them and tells you what happened.
+## Multiple AIs, one CLI
 
-The name is room + IA (Portuguese for AI).
+Put the subscriptions you already pay for to work from one place. Claude Code, Codex, Copilot, Cursor, Devin, Gemini through Antigravity and free models through OpenCode can take jobs in the same room. You keep your own accounts, logins and provider limits. roomia invokes each tool's CLI without reading its credentials. Check usage with `roomia quota` and the effective thresholds with `roomia limits` where the provider's quota is available.
+
+### Delegation
+
+Start the leader with `roomia lead ACCOUNT`. Through MCP, it can split a goal into plan tasks and call a configured agent with the task, a role and pointers to the room notes. The leader can choose an account or let roomia route by task tier and available quota. To switch leaders, the outgoing leader writes a handoff. The next one picks up from the same board, minutes and running jobs.
+
+Set a hard cap per account and quota window. roomia refuses a call that would reach the cap. An optional lower ask level pauses a leader's call for your approval in the desktop app. If you deny it or the request expires, the call is refused. A viewer reads and reports, a contributor can also edit files in its own copy, and an operator can also run shell commands such as builds and tests. Those roles apply to called agents. Writing jobs use isolated checkouts by default and go through the merge queue before landing.
+
+## All your AIs, working together at the same time
+
+One agent can fix tests while another updates the docs and you keep talking to the leader. In a supported Git workspace, each writing job gets its own worktree by default. roomia commits the job's changes separately, so you can inspect or revert them with Git. Use `git blame` to trace a line to its commit and match a job commit to the agent in the job record. The Project tab with per-line AI attribution is planned.
+
+### Checks before merge
+
+Enable the check gate to run configured tests in each job's checkout before it enters the merge queue. The queue checks the integration result and reuses a passing check when it can fast-forward to that exact commit. Only passing changes land. If the job conflicts or tests fail, roomia keeps its checkout for review or retry.
+
+## Different AIs, same memory
+
+A quick review and a long implementation both start with access to the same project context. A fresh job gets a focused prompt with pointers to the room and relevant notes. Any agent can use `roomia vault notes PATH` to find active notes attached to a file or folder, then follow links across the vault. The board and minutes carry the current work and decisions across sessions, providers and leader changes.
+
+### Your repository's personal wiki
+
+Follow the reasoning behind the diff. What does a change affect? What might it break? Why is that code there, and why does it take an unusual route? Jobs automatically leave a record of what happened. Agents file what the next person or agent would have trouble learning from the code alone: how things work, traps, decisions and open questions. Notes can point to the files they describe, and roomia can flag them as the code changes. You can keep your own notes alongside them.
+
+The vault is a Git repository of plain Markdown with wikilinks. Open it in Obsidian or explore the graph, linked notes and backlinks in the desktop app's Memory tab. You can follow how a decision led to a change even while several agents are working on the project.
 
 Status: early. The core works on Linux. The desktop app is being built and is not usable yet.
 
