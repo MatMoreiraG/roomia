@@ -1,15 +1,13 @@
 //! The room vault's notes, backlinks, search, graph and plain user-note editor.
 
-use std::{ops::Range, path::Path};
+use std::{ops::Range, path::Path, sync::Arc};
 
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, SharedString, Styled, Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, ElementId, Font, FontWeight, HighlightStyle, InteractiveElement,
+    InteractiveText, IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled,
+    StyledText, Window, div, prelude::*, px, uniform_list,
 };
-use roomia_core::vault::{
-    note::{Note, Value},
-    stale::Staleness,
-};
+use roomia_core::vault::{note::Value, stale::Staleness};
 
 use super::{
     RoomiaApp,
@@ -22,6 +20,8 @@ use crate::{
         self, BodyRequest, BodyView, BulletinEntry, MemoryNote, MemoryView, OutcomeTone,
         RecentSessions, is_proposed, is_unverified, note_title, outcome_tone, resolve_link,
     },
+    state::memory_index::Backlinks,
+    state::note_blocks::{Block, Span},
     state::note_body::{self, SearchJob},
     theme::Color,
 };
@@ -811,7 +811,7 @@ impl RoomiaApp {
         let theme = self.theme.clone();
         let s = &theme.sizes;
         let c = &theme.colors;
-        let Some(selected) = self.memory.selected() else {
+        let Some((selected, links)) = self.memory.selected().zip(self.memory.note_links()) else {
             return div()
                 .flex_1()
                 .min_w_0()
@@ -849,23 +849,11 @@ impl RoomiaApp {
                     .into_any_element();
             }
         };
-        // The list's facts (frontmatter, staleness) with the body read from disk.
-        let note = MemoryNote {
-            path: selected.path.clone(),
-            note: Note {
-                frontmatter: selected.note.frontmatter.clone(),
-                body: loaded.note.body.clone(),
-            },
-            state: selected.state,
-        };
-        let title = note_title(&note);
         let can_back = self.memory.can_go_back();
-        let backlinks = self.memory.backlinks();
-        let metadata = note_chips(&note, &theme);
-        let state_label = note.state.label();
-        let state_color = staleness_color(note.state, &theme);
-        let show_unverified = is_unverified(&note);
-        let show_proposed = is_proposed(&note);
+        let backlinks = links.to(&selected.path);
+        let status = selected.note.status();
+        let show_outdated = selected.state == Staleness::MaybeOutdated;
+        let show_unverified = is_unverified(selected);
         let mut actions = div()
             .flex()
             .flex_wrap()
@@ -874,23 +862,28 @@ impl RoomiaApp {
             .child(self.mark_outdated_button(&theme))
             .child(self.comment_button(&theme))
             .child(self.copy_to_user_button(&theme));
-        if note.path.starts_with("user/") {
-            let editable = note.clone();
+        if selected.path.starts_with("user/") {
+            let editable = Arc::clone(&loaded);
+            let path = selected.path.clone();
             actions = actions.child(button(&theme, "memory-edit", "Edit note", false).on_click(
                 cx.listener(move |this, _, window, cx| {
                     this.memory_input = super::MemoryInput::Editor;
                     this.memory_cursor = editable.note.body.chars().count();
-                    this.memory.begin_edit(
-                        editable.path.clone(),
-                        editable.note.body.clone(),
-                        false,
-                    );
+                    this.memory
+                        .begin_edit(path.clone(), editable.note.body.clone(), false);
                     this.memory_editor_focus.focus(window, cx);
                     cx.notify();
                 }),
             ));
         }
-        let body = linked_body(&note.note.body, self.memory.notes(), &theme, cx);
+        let body = linked_body(
+            &loaded.blocks,
+            links,
+            self.memory.notes(),
+            &theme,
+            &self.fonts.mono,
+            cx,
+        );
         let linked_from = if backlinks.is_empty() {
             div()
                 .text_size(px(s.text_small))
@@ -902,7 +895,7 @@ impl RoomiaApp {
                 .flex()
                 .flex_col()
                 .gap(px(s.tiny))
-                .children(backlinks.into_iter().filter_map(|index| {
+                .children(backlinks.iter().filter_map(|&index| {
                     self.memory.notes().get(index).map(|backlink| {
                         let path = backlink.path.clone();
                         div()
@@ -926,6 +919,7 @@ impl RoomiaApp {
         let mut body_el = div()
             .id("memory-note-body")
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
             .px(px(s.pad * 2.0))
@@ -954,45 +948,52 @@ impl RoomiaApp {
                             .min_w_0()
                             .text_size(px(s.text_title))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                            .child(note_title(selected)),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(s.small))
-                    .children(metadata)
-                    .child(pill(
-                        &theme,
-                        state_label,
-                        state_color,
-                        state_color.alpha(theme.opacity.pill_soft),
-                    ))
-                    .when(show_unverified, |el| {
-                        el.child(pill(
-                            &theme,
-                            "unverified",
-                            c.warn,
-                            c.warn.alpha(theme.opacity.pill_soft),
-                        ))
-                    })
-                    .when(show_proposed, |el| {
-                        el.child(pill(
-                            &theme,
-                            "proposed",
-                            c.accent,
-                            c.accent.alpha(theme.opacity.pill_soft),
-                        ))
-                    }),
-            )
+            .when(status.is_some() || show_outdated || show_unverified, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(s.small))
+                        .when_some(status, |row, status| {
+                            let (text, background) = if is_proposed(selected) {
+                                (c.accent_2, c.accent.alpha(theme.opacity.pill_soft))
+                            } else {
+                                (c.muted, c.raised)
+                            };
+                            row.child(pill(&theme, status.to_owned(), text, background))
+                        })
+                        .when(show_outdated, |row| {
+                            let color = staleness_color(selected.state, &theme);
+                            row.child(pill(
+                                &theme,
+                                selected.state.label(),
+                                color,
+                                color.alpha(theme.opacity.pill_soft),
+                            ))
+                        })
+                        .when(show_unverified, |el| {
+                            el.child(pill(
+                                &theme,
+                                "unverified",
+                                c.warn,
+                                c.warn.alpha(theme.opacity.pill_soft),
+                            ))
+                        }),
+                )
+            })
             .child(actions)
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(s.text_small))
-                    .text_color(hsla(c.faint))
-                    .child(note.path.clone()),
+                    .min_w_0()
+                    .text_size(px(s.text - 1.0))
+                    .whitespace_normal()
+                    .text_color(hsla(c.muted))
+                    .child(note_metadata(selected)),
             )
             .child(body)
             .child(
@@ -1222,7 +1223,7 @@ impl RoomiaApp {
         }
     }
 
-    /// Reads one note's body off the UI thread for the note view.
+    /// Reads and parses one note's body off the UI thread for the note view.
     fn load_note_body(request: BodyRequest, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let (root, path) = (request.root.clone(), request.path.clone());
@@ -1402,49 +1403,30 @@ impl RoomiaApp {
     }
 }
 
-fn note_chips(note: &MemoryNote, theme: &crate::theme::Theme) -> Vec<AnyElement> {
-    const FIELDS: [&str; 16] = [
-        "type",
-        "summary",
-        "status",
-        "writer",
-        "account",
-        "outcome",
-        "model",
-        "verified_by",
-        "created",
-        "checked",
-        "job",
-        "kind",
-        "scope",
-        "supersedes",
-        "paths",
-        "keys",
-    ];
-    let Some(frontmatter) = &note.note.frontmatter else {
-        return Vec::new();
-    };
-    FIELDS
-        .iter()
-        .filter_map(|field| {
-            let value = match frontmatter.get(field)? {
-                Value::Text(value) => value.clone(),
-                Value::List(items) => items.join(", "),
+fn note_metadata(note: &MemoryNote) -> String {
+    let mut fields = Vec::new();
+    for field in ["type", "writer", "created", "checked"] {
+        if let Some(value) = note.note.field(field) {
+            let value = if field == "checked"
+                && value.len() > 8
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                &value[..8]
+            } else {
+                value
             };
-            if value.is_empty() {
-                return None;
-            }
-            Some(
-                pill(
-                    theme,
-                    format!("{field}: {value}"),
-                    theme.colors.muted,
-                    theme.colors.hover,
-                )
-                .into_any_element(),
-            )
-        })
-        .collect()
+            fields.push(format!("{field}: {value}"));
+        }
+    }
+    let paths = note.note.frontmatter.as_ref().and_then(|front| {
+        match front.get("paths").or_else(|| front.get("path"))? {
+            Value::Text(path) => Some(path.clone()),
+            Value::List(paths) if !paths.is_empty() => Some(paths.join(", ")),
+            Value::List(_) => None,
+        }
+    });
+    fields.push(paths.map_or_else(|| note.path.clone(), |paths| format!("paths: {paths}")));
+    fields.join("  ·  ")
 }
 
 fn linked_inline(
@@ -1521,111 +1503,180 @@ fn linked_inline(
 }
 
 fn linked_body(
-    body: &str,
+    blocks: &[Block],
+    links: &Backlinks,
     notes: &[MemoryNote],
     theme: &crate::theme::Theme,
+    mono: &Font,
     cx: &mut Context<RoomiaApp>,
 ) -> AnyElement {
     let s = &theme.sizes;
     let c = &theme.colors;
-    let mut fenced = false;
-    let lines = body.lines().enumerate().map(|(line_idx, line)| {
-        let mut parts = Vec::new();
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            return div()
-                .flex()
-                .flex_wrap()
-                .text_size(px(s.text))
-                .text_color(hsla(c.text))
-                .child(line.to_owned());
-        }
-        if fenced {
-            return div()
-                .flex()
-                .flex_wrap()
-                .text_size(px(s.text))
-                .text_color(hsla(c.text))
-                .child(line.to_owned());
-        }
-        let mut remaining = line;
-        let mut link_idx = 0usize;
-        while let Some(start) = remaining.find("[[") {
-            if start > 0 {
-                parts.push(
-                    div()
-                        .child(remaining[..start].to_owned())
-                        .into_any_element(),
-                );
+    let body_size = s.text + 2.0;
+    let heading_color = hsla(c.accent_3);
+    let blocks = blocks.iter().enumerate().map(|(index, block)| {
+        let text = |spans: &[Span], item, cx: &mut Context<RoomiaApp>| {
+            note_spans(spans, (index, item), links, notes, theme, mono, cx)
+        };
+        let element = match block {
+            Block::Heading { level, spans } => {
+                let size = body_size + f32::from(5 - level);
+                div()
+                    .text_size(px(size))
+                    .line_height(px(size * 1.35))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(heading_color)
+                    .child(text(spans, 0, cx))
             }
-            let after = &remaining[start + 2..];
-            let Some(end) = after.find("]]") else {
-                parts.push(
-                    div()
-                        .child(remaining[start..].to_owned())
-                        .into_any_element(),
-                );
-                remaining = "";
-                break;
-            };
-            let target = &after[..end];
-            let display = target
-                .split_once('|')
-                .map(|(_, label)| label)
-                .unwrap_or_else(|| target.split('#').next().unwrap_or(target));
-            let resolved = resolve_link(notes, target).and_then(|index| notes.get(index));
-            if let Some(resolved) = resolved {
-                let path = resolved.path.clone();
-                let current_link = link_idx;
-                link_idx += 1;
-                parts.push(
-                    div()
-                        .id(SharedString::from(format!(
-                            "memory-wikilink-{line_idx}-{current_link}-{path}"
-                        )))
-                        .cursor_pointer()
-                        .text_color(hsla(c.accent_2))
-                        .hover(|style| style.text_color(hsla(c.text)))
-                        .child(display.to_owned())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.memory.open_link(&path);
-                            this.memory_input = super::MemoryInput::None;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
-            } else {
-                parts.push(
-                    div()
-                        .text_color(hsla(c.faint))
-                        .child(display.to_owned())
-                        .into_any_element(),
-                );
+            Block::Lead(spans) => div()
+                .text_size(px(body_size + 1.5))
+                .line_height(px((body_size + 1.5) * 1.5))
+                .child(text(spans, 0, cx)),
+            Block::Paragraph(spans) => div().child(text(spans, 0, cx)),
+            Block::Bullets(items) | Block::Numbered { items, .. } => {
+                let start = match block {
+                    Block::Numbered { start, .. } => Some(*start),
+                    _ => None,
+                };
+                let marker_width = start.map_or(body_size * 0.75, |start| {
+                    let last = start.saturating_add(items.len().saturating_sub(1) as u64);
+                    body_size * (1.0 + last.checked_ilog10().unwrap_or(0) as f32 * 0.65)
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(items.iter().enumerate().map(|(item, spans)| {
+                        let marker = start.map_or_else(
+                            || "•".into(),
+                            |start| format!("{}.", start.saturating_add(item as u64)),
+                        );
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .gap(px(s.small))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(marker_width))
+                                    .whitespace_nowrap()
+                                    .text_right()
+                                    .text_color(hsla(c.muted))
+                                    .child(marker),
+                            )
+                            .child(div().flex_1().min_w_0().child(text(spans, item, cx)))
+                    }))
             }
-            remaining = &after[end + 2..];
-        }
-        if !remaining.is_empty() {
-            parts.push(div().child(remaining.to_owned()).into_any_element());
-        }
+            Block::Code(code) => div()
+                .p(px(s.pad_small))
+                .rounded(px(theme.radii.row))
+                .bg(hsla(c.raised))
+                .font(mono.clone())
+                .text_size(px(body_size - 1.0))
+                .child(code.clone()),
+        };
+        let space = if index == 0 {
+            0.0
+        } else if matches!(block, Block::Heading { .. }) {
+            body_size * 0.9
+        } else if matches!(blocks[index - 1], Block::Heading { .. }) {
+            s.tiny
+        } else {
+            body_size * 0.7
+        };
         div()
-            .flex()
-            .flex_wrap()
-            .text_size(px(s.text))
-            .text_color(hsla(c.text))
-            .child(if parts.is_empty() {
-                " ".into_any_element()
-            } else {
-                div().flex().flex_wrap().children(parts).into_any_element()
-            })
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .pt(px(space))
+            .child(element.w_full().min_w_0())
     });
+    // A definite width gives GPUI a wrap constraint, including for long uninterrupted tokens.
     div()
+        .w_full()
+        .min_w_0()
+        .max_w(px(body_size * 42.0))
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(s.small))
-        .children(lines)
+        .whitespace_normal()
+        .text_left()
+        .text_size(px(body_size))
+        .line_height(px(body_size * 1.5))
+        .text_color(hsla(c.text))
+        .children(blocks)
         .into_any_element()
+}
+
+fn note_spans(
+    spans: &[Span],
+    (block, item): (usize, usize),
+    links: &Backlinks,
+    notes: &[MemoryNote],
+    theme: &crate::theme::Theme,
+    mono: &Font,
+    cx: &mut Context<RoomiaApp>,
+) -> AnyElement {
+    let c = &theme.colors;
+    let mut text = String::new();
+    let mut highlights = Vec::new();
+    let mut fonts = Vec::new();
+    let mut ranges = Vec::new();
+    let mut paths = Vec::new();
+    for span in spans {
+        let start = text.len();
+        match span {
+            Span::Text(plain) => text.push_str(plain),
+            Span::Code(code) => {
+                text.push_str(code);
+                let range = start..text.len();
+                fonts.push((range.clone(), mono.family.clone()));
+                highlights.push((
+                    range,
+                    HighlightStyle {
+                        background_color: Some(hsla(c.hover)),
+                        ..Default::default()
+                    },
+                ));
+            }
+            Span::Wikilink { target, label } => {
+                text.push_str(label);
+                let range = start..text.len();
+                let resolved = links.resolve(target).and_then(|index| notes.get(index));
+                if let Some(note) = resolved {
+                    ranges.push(range.clone());
+                    paths.push(note.path.clone());
+                }
+                highlights.push((
+                    range,
+                    HighlightStyle {
+                        color: Some(hsla(if resolved.is_some() {
+                            c.accent_2
+                        } else {
+                            c.faint
+                        })),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+    }
+    let text = StyledText::new(text)
+        .with_highlights(highlights)
+        .with_font_family_overrides(fonts);
+    if ranges.is_empty() {
+        text.into_any_element()
+    } else {
+        let id = SharedString::from(format!("memory-wikilink-{block}-{item}"));
+        let open = cx.listener(move |this, link: &usize, _, cx| {
+            this.memory.open_link(&paths[*link]);
+            this.memory_input = super::MemoryInput::None;
+            cx.notify();
+        });
+        InteractiveText::new(id, text)
+            .on_click(ranges, move |link, window, cx| open(&link, window, cx))
+            .into_any_element()
+    }
 }
 
 fn disabled_action(

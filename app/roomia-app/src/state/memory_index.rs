@@ -1,7 +1,5 @@
-//! Per-snapshot caches for the Memory tab: the note-list tree, backlinks, recent sessions and
-//! the bulletin. The UI used to recompute each of these on every render; now each is built once
-//! per snapshot (and search text / filter) and shared. The answers are the same as the plain
-//! functions in `memory.rs`, which the tests keep as the reference.
+//! Per-snapshot indexes and caches for the Memory tab. The answers match the plain functions in
+//! `memory.rs`, which the tests keep as the reference.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -58,7 +56,6 @@ pub struct Derived {
     pub tree: Memo<SearchKey, Arc<Vec<TreeNode>>>,
     /// The flattened tree: the search key and the open folders' revision.
     pub rows: Memo<(SearchKey, u64), Arc<Vec<Row>>>,
-    pub backlinks: Memo<u64, Arc<Backlinks>>,
     pub recent: Memo<u64, Arc<RecentSessions>>,
     pub all_entries: Memo<u64, Arc<Vec<BulletinEntry>>>,
     pub entries: Memo<(u64, BulletinFilter), Arc<Vec<BulletinEntry>>>,
@@ -74,25 +71,28 @@ impl std::fmt::Debug for Derived {
 
 /// `resolve_link` with the linear scans replaced by lookups. First match wins in each tier, as
 /// `position` does there.
-pub struct ResolveIndex<'a> {
-    paths: HashMap<&'a str, usize>,
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct ResolveIndex {
+    paths: HashMap<String, usize>,
     aliases: HashMap<String, usize>,
-    stems: HashMap<&'a str, usize>,
+    stems: HashMap<String, usize>,
     summaries: HashMap<String, usize>,
 }
 
-impl<'a> ResolveIndex<'a> {
-    pub fn new<N: GraphFacts>(notes: &'a [N]) -> Self {
+impl ResolveIndex {
+    pub fn new<N: GraphFacts>(notes: &[N]) -> Self {
         let mut paths = HashMap::new();
         let mut aliases = HashMap::new();
         let mut stems = HashMap::new();
         let mut summaries = HashMap::new();
         for (index, note) in notes.iter().enumerate() {
-            paths.entry(note.path()).or_insert(index);
+            paths.entry(note.path().to_owned()).or_insert(index);
             for alias in note.aliases() {
                 aliases.entry(alias.to_ascii_lowercase()).or_insert(index);
             }
-            stems.entry(md_stem(note.path())).or_insert(index);
+            stems
+                .entry(md_stem(note.path()).to_owned())
+                .or_insert(index);
             if let Some(summary) = note.summary() {
                 summaries
                     .entry(summary.to_ascii_lowercase())
@@ -123,9 +123,12 @@ impl<'a> ResolveIndex<'a> {
     }
 }
 
-/// Reverse links: note path -> indices of the notes whose links resolve to it, ascending.
+/// Per-snapshot link targets and reverse links, in note order.
 #[derive(Default, Debug, PartialEq, Eq)]
-pub struct Backlinks(HashMap<String, Vec<usize>>);
+pub struct Backlinks {
+    targets: ResolveIndex,
+    incoming: HashMap<String, Vec<usize>>,
+}
 
 impl Backlinks {
     /// From full notes (links read from the bodies) or from the index's facts of stubs: both
@@ -144,10 +147,17 @@ impl Backlinks {
                 }
             }
         }
-        Self(map)
+        Self {
+            targets: index,
+            incoming: map,
+        }
     }
 
-    pub fn to(&self, path: &str) -> Vec<usize> {
-        self.0.get(path).cloned().unwrap_or_default()
+    pub fn to(&self, path: &str) -> &[usize] {
+        self.incoming.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn resolve(&self, target: &str) -> Option<usize> {
+        self.targets.resolve(target)
     }
 }

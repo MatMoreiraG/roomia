@@ -39,6 +39,7 @@ mod memory_index_tests;
 pub mod memory_read;
 pub mod merge;
 pub mod model_menu;
+pub mod note_blocks;
 pub mod note_body;
 pub mod note_tree;
 pub mod open_external;

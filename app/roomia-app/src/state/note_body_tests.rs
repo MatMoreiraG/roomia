@@ -6,10 +6,7 @@ use super::*;
 use crate::state::memory::{MemoryNote, search};
 
 fn body(text: &str) -> BodyResult {
-    Ok(Arc::new(LoadedBody {
-        note: Note::parse(text),
-        hash: hash64(text.as_bytes()),
-    }))
+    Ok(Arc::new(LoadedBody::parse(text)))
 }
 
 #[test]
@@ -62,6 +59,17 @@ fn load_reads_exactly_one_file_and_hashes_it_like_the_index() {
     let loaded = load(dir.path(), "knowledge/one.md").unwrap();
     assert_eq!(reads() - before, 1);
     assert_eq!(loaded.note, Note::parse(text));
+    assert_eq!(
+        loaded.blocks,
+        [Block::Lead(vec![
+            note_blocks::Span::Text("Body of ".into()),
+            note_blocks::Span::Wikilink {
+                target: "two".into(),
+                label: "two".into(),
+            },
+            note_blocks::Span::Text(".".into()),
+        ])]
+    );
     assert_eq!(loaded.hash, hash64(text.as_bytes()));
     assert!(load(dir.path(), "knowledge/missing.md").is_err());
 }

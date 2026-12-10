@@ -17,6 +17,7 @@ use std::{
 use roomia_core::vault::note::Note;
 
 use super::memory::{MemoryNote, note_title};
+use super::note_blocks::{self, Block};
 use super::vault_index::hash64;
 
 /// Bodies kept when the app has not set hardware knobs yet: the Medium level's
@@ -30,6 +31,7 @@ pub const SEARCH_CHUNK: usize = 128;
 #[derive(Debug, PartialEq)]
 pub struct LoadedBody {
     pub note: Note,
+    pub blocks: Vec<Block>,
     /// [`hash64`] of the file's bytes, as the index records it (`NoteRef::content_hash`).
     pub hash: u64,
 }
@@ -61,10 +63,18 @@ pub fn load(root: &Path, path: &str) -> Result<LoadedBody, String> {
     let full = root.join(path);
     let text =
         read_text(&full).map_err(|error| format!("Could not read {}: {error}", full.display()))?;
-    Ok(LoadedBody {
-        hash: hash64(text.as_bytes()),
-        note: Note::parse(&text),
-    })
+    Ok(LoadedBody::parse(&text))
+}
+
+impl LoadedBody {
+    fn parse(text: &str) -> Self {
+        let note = Note::parse(text);
+        Self {
+            blocks: note_blocks::parse(&note.body),
+            note,
+            hash: hash64(text.as_bytes()),
+        }
+    }
 }
 
 /// Least recently used bodies by vault path, at most `capacity` of them (the hardware level's

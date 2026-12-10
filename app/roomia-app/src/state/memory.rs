@@ -251,6 +251,8 @@ pub struct Snapshot {
     /// summary, no body), and the links, backlinks and the graph come from here. `None` only on
     /// a snapshot of full notes ([`Snapshot::new`], the tests' reference).
     pub facts: Option<Arc<Vec<GraphNote>>>,
+    /// Link targets and backlinks, built with the snapshot off the UI thread.
+    links: Arc<Backlinks>,
     /// The index's content hash of each note, same order (`NoteRef::content_hash`): a body read
     /// for the note view is kept while it matches. Empty when unknown (no index).
     pub hashes: Vec<u64>,
@@ -304,6 +306,7 @@ impl Snapshot {
         critical.hash(&mut hasher);
         map_seed.hash(&mut hasher);
         Self {
+            links: Arc::new(Backlinks::build(&notes)),
             vault_root,
             notes,
             obsidian_installed,
@@ -334,6 +337,7 @@ impl Snapshot {
         debug_assert_eq!(notes.len(), facts.len());
         debug_assert_eq!(notes.len(), hashes.len());
         Self {
+            links: Arc::new(Backlinks::build(&facts)),
             vault_root,
             notes,
             obsidian_installed,
@@ -3175,19 +3179,21 @@ impl MemoryTab {
     }
 
     /// The notes linking to the selected one, from a reverse index built once per snapshot.
+    #[cfg(test)]
     pub fn backlinks(&self) -> Vec<usize> {
-        let Some(selected) = self.selected() else {
-            return Vec::new();
-        };
-        let index = self
-            .derived
-            .borrow_mut()
-            .backlinks
-            .get(&self.generation, || match self.facts() {
-                Some(facts) => Arc::new(Backlinks::build(facts)),
-                None => Arc::new(Backlinks::build(self.notes())),
-            });
-        index.to(&selected.path)
+        self.selected()
+            .zip(self.note_links())
+            .map_or_else(Vec::new, |(selected, links)| {
+                links.to(&selected.path).to_vec()
+            })
+    }
+
+    /// Shared index for link targets and incoming links in this snapshot.
+    pub fn note_links(&self) -> Option<&Backlinks> {
+        self.snapshot()?
+            .as_ref()
+            .ok()
+            .map(|snapshot| &*snapshot.links)
     }
 
     pub fn vault_root(&self) -> Option<&Path> {
