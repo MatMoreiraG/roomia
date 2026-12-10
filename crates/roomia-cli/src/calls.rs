@@ -208,6 +208,58 @@ pub struct Options {
     pub role: Option<String>,
     pub plan: Option<PlanMembership>,
     pub paths: Vec<String>,
+    /// Check the call as a real one would (role, model, effort, quota caps, preflight, paths)
+    /// and return what would happen. No job, no approval card, no agent run, no quota spent;
+    /// quota is read from cached files only.
+    pub dry_run: bool,
+}
+
+/// What a `dry_run` call collects instead of acting: every refusal (not only the first) and
+/// every approval the real call would wait for.
+#[derive(Default)]
+struct DryRun {
+    refusals: Vec<String>,
+    asks: Vec<String>,
+}
+
+impl DryRun {
+    fn refuse(&mut self, error: &anyhow::Error) {
+        let text = format!("{error:#}");
+        if !self.refusals.contains(&text) {
+            self.refusals.push(text);
+        }
+    }
+
+    fn result(
+        self,
+        attempts: &[Attempt],
+        preflight: Vec<crate::preflight::Check>,
+        contract: Option<Value>,
+        background: bool,
+        warnings: Vec<String>,
+    ) -> Value {
+        json!({
+            "dry_run": true,
+            "agent": attempts.first().map(Attempt::instance_name),
+            "would_start": self.refusals.is_empty() && !attempts.is_empty(),
+            "refusals": self.refusals,
+            "asks": self.asks,
+            "preflight": preflight,
+            "contract": contract,
+            "background": background,
+            "attempts": attempts.iter().map(|attempt| json!({
+                "agent": attempt.instance_name(),
+                "adapter": attempt.agent.name(),
+                "role": attempt.config.role,
+                "model": attempt.config.model,
+                "effort": attempt.config.effort.map(Effort::name),
+                "read_only": attempt.config.read_only,
+                "fallback_only_on_limit": attempt.limit_only,
+            })).collect::<Vec<_>>(),
+            "warnings": warnings,
+            "note": "Dry run: no job was created, no agent ran and no quota was spent.",
+        })
+    }
 }
 
 /// Normalize a `model_reason`: trim, keep at most two lines and 300 characters.
@@ -500,8 +552,15 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
     let measured = |instance: &Instance| matches!(instance.adapter(), Agent::Claude | Agent::Codex);
     let read_ahead = |instance: &Instance| reads_quota_ahead(instance.adapter());
     let budgets = Budgets::load(Some(room.path()));
+    // A dry run reads only cached quota: a refresh may run a provider CLI.
+    let quota_mode = if options.dry_run {
+        roomia_core::view::Mode::ReadOnly
+    } else {
+        roomia_core::view::Mode::Refresh
+    };
+    let mut dry = options.dry_run.then(DryRun::default);
     let primary_quota = (checked || read_ahead(&agents[0]))
-        .then(|| agents[0].quota(room.path(), &settings, &budgets));
+        .then(|| agents[0].quota_in(room.path(), &settings, &budgets, quota_mode));
     let quota_history = agents
         .iter()
         .any(measured)
@@ -539,7 +598,11 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 if index != 0 {
                     continue;
                 }
-                return Err(error);
+                let Some(dry) = dry.as_mut() else {
+                    return Err(error);
+                };
+                dry.refuse(&error);
+                None
             }
         };
         let mut prepare = || -> Result<_> {
@@ -581,7 +644,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             Ok((model_warning, grant))
         };
         let (model_warning, grant) = match prepare() {
-            Ok(prepared) => prepared,
+            Ok((model_warning, grant)) => (model_warning, Some(grant)),
             Err(error) if index == 0 => {
                 let note = options.role.as_deref().and_then(|role| {
                     review_role_note(
@@ -593,15 +656,21 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                         options.kind.as_deref(),
                     )
                 });
-                return Err(match note {
+                let error = match note {
                     Some(note) => error.context(note),
                     None => error,
-                });
+                };
+                // A dry run goes on to the quota check, to report every refusal at once.
+                let Some(dry) = dry.as_mut() else {
+                    return Err(error);
+                };
+                dry.refuse(&error);
+                (None, None)
             }
             Err(_) => continue,
         };
         let fallback_quota = (index != 0 && read_ahead(instance))
-            .then(|| instance.quota(room.path(), &settings, &budgets));
+            .then(|| instance.quota_in(room.path(), &settings, &budgets, quota_mode));
         let quota = if index == 0 {
             primary_quota.as_ref()
         } else {
@@ -630,12 +699,20 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 if let Some(warning) = quota.limits.warning() {
                     eprintln!("Warning: {warning}");
                 }
-                preflight?;
+                match (preflight, dry.as_mut()) {
+                    (Err(error), Some(dry)) => dry.refuse(&error),
+                    (preflight, _) => preflight?,
+                }
             }
             if index == 0 {
                 let forecast = forecast.for_dispatch(config.override_quota_prediction);
-                config.quota_approved =
-                    approve_at_ask(room, instance, &quota, forecast, now, task, &options)?;
+                config.quota_approved = match dry.as_mut() {
+                    Some(dry) => {
+                        dry_ask(dry, instance, &quota, forecast, now, &options);
+                        false
+                    }
+                    None => approve_at_ask(room, instance, &quota, forecast, now, task, &options)?,
+                };
             }
             quota_warnings.extend(
                 quota
@@ -650,16 +727,28 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                     }),
             );
         }
+        // Only a dry run reaches here without a grant: the primary's role check failed.
+        let Some(grant) = grant else {
+            continue;
+        };
         // Asked last, so the user is not asked about a call that something else refuses.
         if let Some(ceiling) = grant.above {
-            approve_role(room, instance, grant.role, ceiling, task, &options)?;
+            approve_role(
+                room,
+                instance,
+                grant.role,
+                ceiling,
+                task,
+                &options,
+                dry.as_mut(),
+            )?;
             config.role_approved = true;
         }
         if index == 0
             && let Some(diff) = &call_default_diff
             && let Some(reason) = model_reason.as_deref()
         {
-            approve_call_default(room, instance, diff, reason, task, &options)?;
+            approve_call_default(room, instance, diff, reason, task, &options, dry.as_mut())?;
         }
         if let Some(warning) = budgets.warning(instance.account_name())
             && !quota_warnings.iter().any(|existing| existing == warning)
@@ -682,6 +771,45 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
             model_warning,
         });
     }
+    // Preflight (comms C12): the explicit agent's commands and login, its quota reading and,
+    // for a call in its own checkout, the room checkout. An explicit call whose agent is
+    // missing or logged out is refused here, before a job record exists; auto routing already
+    // picks among installed agents.
+    let primary_worktree = attempts
+        .first()
+        .is_some_and(|attempt| uses_worktree(&roles, &policy, &attempt.config));
+    let mut preflight = crate::preflight::checks(
+        room,
+        &agents[0],
+        primary_quota.as_ref(),
+        // `git status` on every call is not worth it: a dirty checkout only parks the merge.
+        primary_worktree && options.dry_run,
+    );
+    // The adapter's contract binds routed calls too: the adapter would fail the job anyway.
+    if let Some(first) = attempts.first() {
+        preflight.insert(
+            0,
+            crate::preflight::contract_check(
+                first.agent,
+                first.config.role.as_deref(),
+                &roles,
+                task,
+            ),
+        );
+    }
+    for check in preflight
+        .iter()
+        .filter(|check| check.refuses() && (checked || check.check == "contract"))
+    {
+        let error = anyhow::anyhow!("{}; no job was started", check.detail);
+        match dry.as_mut() {
+            Some(dry) => dry.refuse(&error),
+            None => return Err(error),
+        }
+    }
+    if let Some(dry) = dry.take_if(|_| attempts.is_empty()) {
+        return Ok(dry.result(&attempts, preflight, None, false, Vec::new()));
+    }
     let first = attempts.first().context("no agent to call")?;
     // Jobs record the instance (`claude2`), not the adapter.
     let first_name = first.instance_name().to_owned();
@@ -691,12 +819,15 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         && first.agent == Agent::Local
         && !roomia_core::adapters::Local(first.config.clone()).available(room)
     {
-        return Err(
-            anyhow::Error::new(roomia_core::adapters::local::LocalPowerUnavailable).context(
+        let error = anyhow::Error::new(roomia_core::adapters::local::LocalPowerUnavailable)
+            .context(
                 "local model unavailable now; no job was started. Queue the task with \
                  `roomia backlog add --agent local` and the worker runs it once the machine allows",
-            ),
-        );
+            );
+        match dry.as_mut() {
+            Some(dry) => dry.refuse(&error),
+            None => return Err(error),
+        }
     }
     // The room's first job checkout gets a disk estimate, shown before the job starts.
     let mut checkout_notice = attempts
@@ -710,7 +841,7 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
         // A blocking call would only show the quota warning once the work is done; start it in
         // the background so the leader reads the warning first and can cancel the job.
         background |= !quota_warnings.is_empty() || checkout_notice.is_some();
-    } else if !background {
+    } else if !background && dry.is_none() {
         // The CLI prints the warning before a blocking call starts, not after it ends.
         for warning in quota_warnings.drain(..) {
             displayed_warnings.push(warning.clone());
@@ -764,6 +895,26 @@ pub fn call(room: &Room, name: &str, task: &str, mut options: Options) -> Result
                 .and_then(|attempt| output_path_note(room, attempt, task)),
         )
         .collect::<Vec<_>>();
+    if let Some(mut dry) = dry {
+        // The unread lock the submission would meet (see `leader_lock` below).
+        if (options.mcp || (detached && options.interactive))
+            && let Err(error) = jobs.check_unread_lock(Some(policy.leader.max_unread))
+        {
+            dry.refuse(&error);
+        }
+        let contract = Instance::resolve(room, &settings, &first_name)
+            .ok()
+            .map(|instance| {
+                crate::preflight::contract(
+                    &instance,
+                    &settings,
+                    &roles,
+                    &first.config,
+                    primary_worktree,
+                )
+            });
+        return Ok(dry.result(&attempts, preflight, contract, background, warnings));
+    }
     let warning = warnings
         .iter()
         .filter(|warning| !displayed_warnings.contains(warning))
@@ -920,6 +1071,35 @@ fn wait_submitted(jobs: &Jobs, started: &Value, shown: &[String]) -> Result<Valu
 /// checked first and never asked about: an explicit call at its cap was already refused, and an
 /// auto pick at its cap is left to dispatch, which moves on. A denial or no answer refuses the
 /// call; no other agent is tried in its place.
+/// What [`approve_at_ask`] would do, for a dry run: the approval it would wait for, or the
+/// refusal of an unattended call. Asks nothing.
+fn dry_ask(
+    dry: &mut DryRun,
+    instance: &Instance,
+    quota: &Quota,
+    forecast: QuotaForecast,
+    now: DateTime<Utc>,
+    options: &Options,
+) {
+    let Ok(Some(ask)) = quota.check_gate(forecast, now) else {
+        return;
+    };
+    if options.interactive {
+        dry.asks.push(format!(
+            "{} is at its quota ask level ({}): the call would wait up to {} s for approval in \
+             the Roomia app",
+            instance.name(),
+            ask.details,
+            call_approval::WAIT.num_seconds()
+        ));
+    } else {
+        dry.refuse(&anyhow::anyhow!(
+            "{}",
+            call_approval::unattended(instance.name(), &ask.details)
+        ));
+    }
+}
+
 fn approve_at_ask(
     room: &Room,
     instance: &Instance,
@@ -975,14 +1155,32 @@ fn approve_role(
     ceiling: roles::Role,
     task: &str,
     options: &Options,
+    dry: Option<&mut DryRun>,
 ) -> Result<()> {
     let detail = format!("above {}'s highest role, {ceiling}", instance.name());
-    ensure!(
-        options.interactive,
-        "{}: role {role} is {detail}. Not started: approval is asked in the Roomia app only while \
-         a leader's call waits for it.",
-        instance.name()
-    );
+    let unattended = || {
+        anyhow::anyhow!(
+            "{}: role {role} is {detail}. Not started: approval is asked in the Roomia app only \
+             while a leader's call waits for it.",
+            instance.name()
+        )
+    };
+    if let Some(dry) = dry {
+        if options.interactive {
+            dry.asks.push(format!(
+                "{}: role {role} is {detail}; the call would wait up to {} s for approval in the \
+                 Roomia app",
+                instance.name(),
+                call_approval::WAIT.num_seconds()
+            ));
+        } else {
+            dry.refuse(&unattended());
+        }
+        return Ok(());
+    }
+    if !options.interactive {
+        return Err(unattended());
+    }
     let request = call_approval::file(
         room.path(),
         call_approval::New {
@@ -1020,12 +1218,23 @@ fn approve_call_default(
     model_reason: &str,
     task: &str,
     options: &Options,
+    dry: Option<&mut DryRun>,
 ) -> Result<()> {
     if !options.interactive {
         return Ok(());
     }
     let detail = diff.detail();
     let wait = options.call_default_wait.unwrap_or(call_approval::WAIT);
+    if let Some(dry) = dry {
+        dry.asks.push(format!(
+            "{} overrides {}'s call_defaults ({detail}): the call would open an approval card \
+             for up to {} s (approved if unanswered)",
+            instance.name(),
+            instance.account_name(),
+            wait.num_seconds()
+        ));
+        return Ok(());
+    }
     let request = call_approval::file_with_wait(
         room.path(),
         call_approval::New {
@@ -1127,6 +1336,17 @@ pub fn retry_merge(room: &Room, id: &str) -> Result<Value> {
     let outcome = merge_queue::process(room, &jobs, &id, pending);
     jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
     Ok(json!({"id": id, "merge": outcome}))
+}
+
+/// `job_salvage` / `roomia merge salvage` (comms C12): land what a job that died mid-work left
+/// in its kept checkout, through the same gate and merge queue as a finished job. To let the
+/// agent finish instead, call it again with `continue` set to the job ID.
+pub fn salvage(room: &Room, id: &str) -> Result<Value> {
+    let jobs = Jobs::new(room);
+    let (id, pending) = jobs.begin_salvage(room, id)?;
+    let outcome = merge_queue::process(room, &jobs, &id, pending);
+    jobs.finish_merge(&id, outcome.state.landed(), outcome.reason.clone())?;
+    Ok(json!({"id": id, "salvaged": true, "merge": outcome}))
 }
 
 pub fn run_job(room: &Room, id: &str) -> Result<()> {
@@ -1774,6 +1994,7 @@ reply_lines = 6
             "Needs deeper reasoning",
             "Design the scheduler",
             &short_options,
+            None,
         )?;
         // Explicit deny cancels the call.
         let room_path = room.path().to_owned();
@@ -1807,6 +2028,7 @@ reply_lines = 6
             "Needs deeper reasoning",
             "Design the scheduler",
             &deny_options,
+            None,
         )
         .unwrap_err();
         denier.join().unwrap();

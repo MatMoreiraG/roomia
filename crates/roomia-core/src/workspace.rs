@@ -1854,6 +1854,15 @@ impl IntegrationCheckout {
 }
 
 /// Tracked paths with uncommitted or staged changes, from Git's own status.
+/// Tracked files with uncommitted changes in the room checkout, the same reading a job's merge
+/// makes before it lands (`Worktree::main_dirty_paths`). Used by the call preflight (comms C12).
+pub fn room_checkout_dirty(room: &Room) -> Result<Vec<String>> {
+    Ok(dirty_tracked(&room.workspace())?
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
 fn dirty_tracked(project: &Path) -> Result<BTreeSet<Vec<u8>>> {
     let output = worktree_git(
         project,
@@ -2092,6 +2101,32 @@ pub fn changed_in_checkout(dir: &Path, base: Option<&str>) -> Result<Vec<PathBuf
         }
     }
     Ok(paths)
+}
+
+/// The Git repositories a call's role hooks guard (comms C12): the common Git dir of the folder
+/// the call runs in and, for a job in its own checkout, of the room's workspace. Commits in any
+/// other repository (a test's temporary `git init`, a dependency's checkout) are not the job's
+/// and pass. Folders that are not in a Git repository add nothing.
+pub(crate) fn git_scope(room: &Room) -> Vec<PathBuf> {
+    let mut folders = vec![room.workspace()];
+    if let Ok(original) = Room::open(room.path()) {
+        folders.push(original.workspace());
+    }
+    let mut scope = Vec::new();
+    for folder in folders {
+        let Ok(dir) = git_text(
+            &folder,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ) else {
+            continue;
+        };
+        let dir = Path::new(&dir);
+        let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        if !scope.contains(&dir) {
+            scope.push(dir);
+        }
+    }
+    scope
 }
 
 fn git_text(path: &Path, args: &[&str]) -> Result<String> {

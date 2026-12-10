@@ -385,6 +385,23 @@ esac
 case ",${ROOMIA_CAN-}," in
   *,"$action",*) exit 0 ;;
 esac
+if [ -n "${ROOMIA_GIT_SCOPE+set}" ]; then
+  repo=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) &&
+    repo=$(cd "$repo" 2>/dev/null && pwd -P) || repo=
+  if [ -n "$repo" ]; then
+    in_scope=
+    set -f
+    old_ifs=$IFS
+    IFS='
+'
+    for dir in $ROOMIA_GIT_SCOPE; do
+      [ "$dir" = "$repo" ] && in_scope=1
+    done
+    IFS=$old_ifs
+    set +f
+    [ -n "$in_scope" ] || exit 0
+  fi
+fi
 printf 'roomia: role %s does not allow git %s\n' "${ROOMIA_ROLE-unknown}" "$action" >&2
 exit 1
 "#;
@@ -433,8 +450,17 @@ pub(crate) fn git_hooks(room: &Room, cmd: &mut Command, role: &super::Resolved) 
         })
         .collect::<Vec<_>>()
         .join(",");
+    // The hook guards only the job's own repositories (comms C12), so a test's temporary
+    // `git init && git commit` inside an operator job works. Set even when empty: a call outside
+    // any repository has nothing to guard.
+    let scope = crate::workspace::git_scope(room)
+        .iter()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
     cmd.env("ROOMIA_ROLE", &role.name)
         .env("ROOMIA_CAN", can)
+        .env("ROOMIA_GIT_SCOPE", scope)
         .env(
             "ROOMIA_DELEGATE",
             if role.capabilities.delegate { "1" } else { "0" },

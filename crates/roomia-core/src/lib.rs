@@ -7,6 +7,7 @@ pub mod burn;
 pub mod call_approval;
 pub mod call_policy;
 pub mod check;
+pub mod contract;
 pub mod cost_summary;
 pub mod estimates;
 pub mod estimates_backtest;

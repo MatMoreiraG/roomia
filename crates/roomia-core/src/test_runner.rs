@@ -86,6 +86,9 @@ pub struct TestCommandOutcome {
     /// Exit code, or `None` on a timeout or a spawn failure.
     pub status: Option<i32>,
     pub timed_out: bool,
+    /// The command was killed by SIGKILL (comms C12): on a busy machine that is almost always
+    /// the kernel's out-of-memory killer, not a failing test.
+    pub killed: bool,
     pub retried: bool,
     pub excerpt: String,
     pub counts: Option<TestCounts>,
@@ -116,6 +119,19 @@ impl TestOutcome {
 
     pub fn is_passed(&self) -> bool {
         matches!(self.state, TestState::Passed | TestState::PassedOnRetry)
+    }
+
+    /// A failed run whose failing commands were all killed by SIGKILL: most likely out of
+    /// memory, so the job's change is not to blame.
+    pub fn killed(&self) -> bool {
+        let failed = self
+            .commands
+            .iter()
+            .filter(|command| command.state == TestState::Failed)
+            .collect::<Vec<_>>();
+        self.state == TestState::Failed
+            && !failed.is_empty()
+            && failed.iter().all(|command| command.killed)
     }
 }
 
@@ -483,6 +499,7 @@ fn run_one(
         state,
         status: execution.status,
         timed_out: execution.timed_out,
+        killed: execution.killed,
         retried,
         excerpt,
         counts,
@@ -493,6 +510,7 @@ struct Execution {
     success: bool,
     status: Option<i32>,
     timed_out: bool,
+    killed: bool,
     tail: String,
     failures: Option<String>,
 }
@@ -538,8 +556,10 @@ fn execute(
         },
     );
 
+    let mut killed = false;
     let (success, status, timed_out, mut tail) = match result {
         Ok(output) => {
+            killed = std::os::unix::process::ExitStatusExt::signal(&output.status) == Some(9);
             // The launcher can write to stderr before the shell merges the two streams.
             for line in String::from_utf8_lossy(&output.stderr).split_inclusive('\n') {
                 if limit == 0 {
@@ -572,11 +592,20 @@ fn execute(
     if timed_out && tail.trim().is_empty() {
         tail = format!("timed out after {:.3} s\n", opts.timeout.as_secs_f64());
     }
+    if killed {
+        if !tail.is_empty() && !tail.ends_with('\n') {
+            tail.push('\n');
+        }
+        tail.push_str(
+            "killed by SIGKILL: most likely the machine ran out of memory, not a failing test\n",
+        );
+    }
 
     Execution {
         success,
         status,
         timed_out,
+        killed,
         tail,
         failures,
     }
@@ -932,6 +961,33 @@ mod tests {
         assert_eq!(outcome.state, TestState::PassedOnRetry);
         assert!(outcome.commands[0].retried);
         assert_eq!(outcome.commands[0].status, Some(0));
+        Ok(())
+    }
+
+    /// Comms C12: a gate command the kernel kills (SIGKILL, as the OOM killer does) is told
+    /// apart from a failing test.
+    #[test]
+    fn a_sigkilled_command_reads_as_out_of_memory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outcome = run(
+            dir.path(),
+            &[cmd("", "echo building; kill -9 $$")],
+            &opts(Duration::from_secs(5), false, 40),
+        );
+        assert_eq!(outcome.state, TestState::Failed);
+        assert!(outcome.commands[0].killed);
+        assert!(outcome.killed());
+        assert!(
+            outcome.excerpt.contains("ran out of memory"),
+            "{}",
+            outcome.excerpt
+        );
+        let failed = run(
+            dir.path(),
+            &[cmd("", "exit 1")],
+            &opts(Duration::from_secs(5), false, 40),
+        );
+        assert!(!failed.commands[0].killed && !failed.killed());
         Ok(())
     }
 

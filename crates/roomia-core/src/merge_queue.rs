@@ -892,6 +892,12 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                     "a test command timed out after {} s on the candidate; nothing landed",
                     policy.merge.test_timeout.as_secs()
                 )
+            } else if run.killed() {
+                "oom: a test command was killed by SIGKILL on the candidate, most likely because \
+                 the machine ran out of memory, not because a test failed; nothing landed. Run \
+                 `roomia merge retry` once memory is free; `[room] min_free_mem` keeps chairs \
+                 from filling it"
+                    .into()
             } else {
                 "a test command failed on the candidate; nothing landed".into()
             };

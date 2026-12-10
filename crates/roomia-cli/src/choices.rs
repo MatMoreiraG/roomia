@@ -50,6 +50,18 @@ impl<'a> Choices<'a> {
         }
     }
 
+    /// Where [`Self::models`] comes from: the room's `models` list, the provider's cached
+    /// catalog, or nothing (any model name is passed on unchecked).
+    pub fn model_source(&self) -> &'static str {
+        if self.configured.is_some() {
+            "room"
+        } else if self.catalog.is_some() {
+            "catalog"
+        } else {
+            "none"
+        }
+    }
+
     pub fn models(&self) -> Option<Vec<&str>> {
         if let Some(models) = self.configured {
             return Some(models.iter().map(String::as_str).collect());

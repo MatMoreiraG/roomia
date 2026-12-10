@@ -243,7 +243,7 @@ impl Capabilities {
         self.delegate = false;
     }
 
-    pub(crate) fn unrestricted_shell(&self) -> bool {
+    pub fn unrestricted_shell(&self) -> bool {
         self.shell == ["*"]
     }
 

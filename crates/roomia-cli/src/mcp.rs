@@ -699,7 +699,7 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
     let mut call = tool(
         "call_agent",
         "Delegate a task to an agent, which does the work (route only previews the pick; job_result reads a finished job). Calls start fresh by default. Set continue to true for the latest session, or pass a job ID or prefix. Set plan for every call. Use plan_dispatch to start ready tasks from a plan. Use gemini_handoff if the user prefers to run Gemini themselves.",
-        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}}),
+        json!({"agent": call_agent, "task": string, "plan": plan, "role": role, "model": string, "model_reason": model_reason, "allow_unknown_model": {"type": "boolean", "description": "Use a model missing from the provider cache. Room-configured model lists still apply."}, "effort": effort, "estimate": {"type": "number", "exclusiveMinimum": 0, "description": "Estimated job duration in minutes."}, "override_quota_prediction": {"type": "boolean", "description": "Override the 5 h sizing prediction. The cap still applies."}, "worktree": {"type": "boolean", "description": "Override the room's Git worktree setting for this call."}, "read_only": {"type": "boolean", "description": "Forbid workspace and room writes while keeping the role's shell permissions. Also applies automatically when kind is review."}, "report": {"type": "boolean", "description": "Default true: the final reply is the agent's report (Done, Left...), filed as the job's vault note. Pass false when a program parses the reply, such as 'reply with only the block'."}, "tier": tier, "kind": kind, "timeout": string, "background": {"type": "boolean"}, "continue": {"type": ["boolean", "string"]}, "session_hours": session, "reason": call_reason, "paths": {"type": "array", "items": string}, "dry_run": {"type": "boolean", "description": "Check the call without starting it: role, model, effort, quota caps, preflight (agent installed, logged in, quota readable, room checkout clean), unread lock and paths. Returns every refusal at once, the approvals it would ask, and the capability contract. No job, no approval card, no spend."}}),
         &["task", "plan"],
     );
     call["inputSchema"]["if"] = json!({"properties": {"plan": {"const": "none"}}});
@@ -779,6 +779,18 @@ pub(crate) fn tools(room: &Room) -> Vec<Value> {
             "job_cancel",
             "Cancel a queued or running job.",
             json!({"id": job}),
+            &["id"],
+        ),
+        tool(
+            "job_salvage",
+            "Leader only. Save the work of a job that failed, timed out or hit a limit: seal its kept checkout and send it through the test gate and merge queue like a finished job. Its partial reply becomes the job's reply. To let the agent finish instead, call_agent with continue set to the job ID.",
+            json!({"id": job}),
+            &["id"],
+        ),
+        tool(
+            "job_continue",
+            "Leader only. Resume the session of a job that failed, timed out or hit a limit, telling the agent where it was cut off, so it finishes instead of starting over. Runs as call_agent with continue set to the job ID (same checks, quota and chairs); other call_agent arguments such as background or effort pass through. A job in its own checkout starts from the room branch: job_salvage first if the agent should see its earlier edits.",
+            json!({"id": job, "task": {"type": "string", "description": "Extra instructions after the cut-off note."}, "background": {"type": "boolean"}, "effort": string, "plan": string, "reason": string, "dry_run": {"type": "boolean"}}),
             &["id"],
         ),
         tool(
@@ -929,6 +941,28 @@ fn call_tool(
         Ok((ask, reason))
     };
 
+    if name == "job_continue" {
+        // One door (C11): continuing is a call_agent call with `continue` set to the job.
+        let (id, brief) = Jobs::new(room).continuation(&job()?)?;
+        let mut call = args.as_object().cloned().unwrap_or_default();
+        call.remove("id");
+        let extra = call
+            .remove("task")
+            .and_then(|task| task.as_str().map(str::trim).map(str::to_owned))
+            .filter(|task| !task.is_empty());
+        let task = match extra {
+            Some(extra) => format!("{brief}\n\n{extra}"),
+            None => brief,
+        };
+        call.insert("agent".into(), "auto".into());
+        call.insert("continue".into(), id.clone().into());
+        call.insert("task".into(), task.into());
+        call.entry("plan").or_insert_with(|| "none".into());
+        call.entry("reason")
+            .or_insert_with(|| format!("follow-up: {id}").into());
+        let params = json!({"name": "call_agent", "arguments": call});
+        return call_tool(room, &params, connection, write, rpc_id, active_wait);
+    }
     match name {
         "room_status" => {
             let compact = flag("compact")?;
@@ -1007,6 +1041,11 @@ fn call_tool(
                 .map(|value| value.as_bool().context("report must be a boolean"))
                 .transpose()?
                 .unwrap_or(true);
+            let dry_run = args
+                .get("dry_run")
+                .map(|value| value.as_bool().context("dry_run must be a boolean"))
+                .transpose()?
+                .unwrap_or_default();
             let continuation = args
                 .get("continue")
                 .map(|value| {
@@ -1088,6 +1127,7 @@ fn call_tool(
                     continuation,
                     plan: Some(plan),
                     paths,
+                    dry_run,
                 },
             );
             let result = result.map(|mut result| {
@@ -1231,6 +1271,10 @@ fn call_tool(
             Ok(result)
         }
         "job_cancel" => Jobs::new(room).cancel(&job()?),
+        "job_salvage" => {
+            human_command()?;
+            calls::salvage(room, &job()?)
+        }
         "inbox" => {
             human_command()?;
             let limit = match args.get("limit") {
