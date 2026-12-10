@@ -8,39 +8,182 @@
   </tr>
 </table>
 
-Talk to one AI coding assistant and give it a team. Your leader splits the work into jobs, sends them to other coding CLIs and brings the results back for you to review.
+Put your coding agents in one room. Claude Code, Codex, Copilot, OpenCode, Antigravity, Cursor, Devin and a model on your own machine share one project. One of them leads. The others take the jobs.
+
+You talk to the leader the way you already talk to your coding CLI. When there is work to hand out, it splits the work into jobs and sends each job to another agent, running on a plan you already pay for or on a free one. Each job edits its own copy of the repository, gets tested and waits in a queue before it lands. Everything they learn goes into one shared set of notes that every agent, and you, can read.
+
+This README is the long version. It explains how each part works, what is built and what is still planned.
 
 ## Multiple AIs, one CLI
 
-Put the subscriptions you already pay for to work from one place. Claude Code, Codex, Copilot, Cursor, Devin, Gemini through Antigravity and free models through OpenCode can take jobs in the same room. You keep your own accounts, logins and provider limits. roomia invokes each tool's CLI without reading its credentials. Check usage with `roomia quota` and the effective thresholds with `roomia limits` where the provider's quota is available.
+You talk to one leader. It hands work to the plans you already pay for, and you can swap the leader mid-project without losing the thread.
 
-### Delegation
+### How delegation works
 
-Start the leader with `roomia lead ACCOUNT`. Through MCP, it can split a goal into plan tasks and call a configured agent with the task, a role and pointers to the room notes. The leader can choose an account or let roomia route by task tier and available quota. To switch leaders, the outgoing leader writes a handoff. The next one picks up from the same board, minutes and running jobs.
+1. Start a leader with `roomia lead ACCOUNT`, for example `roomia lead claude`. Any account that can lead works: a Claude or Codex account, or the primary account of OpenCode, Copilot or agy. The leader is your normal CLI session with roomia attached as an MCP server (`roomia mcp`).
+2. The leader starts by reading the room: `room_status`, the board, the minutes and a handoff if the last leader left one.
+3. For a goal with several parts, the leader proposes a plan (`roomia plan propose`). A plan is a list of tasks with separate file paths, so the tasks can run at the same time without touching each other.
+4. For each task the leader reads the agent's card (`agent_manual`), checks quota and calls the agent with `call_agent`. Every call carries the task, a model, an effort, an estimate, a reason and the plan it belongs to (`"plan": {"id": "PLAN_ID", "task": 1}`). A call outside a plan says why: `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. `plan_dispatch` starts every ready task of a plan with its saved prompt.
+5. The leader can name the account, or ask roomia to pick one with `roomia call auto` (`roomia route` shows the choice). Routing goes by task tier, `junior` or `senior` in `routing.toml`. Those two words describe how hard the task is, they are not permissions. Weights set the order, quota headroom breaks ties, and an agent at or near a known limit is skipped.
+6. The call returns at once. The job runs in the background in a free chair, and the leader keeps working or keeps talking to you. When the job ends, the leader reads the result, runs the checks it trusts and tells you what happened.
 
-Set a hard cap per account and quota window. roomia refuses a call that would reach the cap. An optional lower ask level pauses a leader's call for your approval in the desktop app. If you deny it or the request expires, the call is refused. A viewer reads and reports, a contributor can also edit files in its own copy, and an operator can also run shell commands such as builds and tests. Those roles apply to called agents. Writing jobs use isolated checkouts by default and go through the merge queue before landing.
+roomia drives each tool through its official CLI (`claude -p`, `codex exec`, `copilot -p`, `opencode run`, `agent -p`, `devin -p`) with your own login. It does not call model APIs and it does not read the CLIs' credential files.
 
-## All your AIs, working together at the same time
+### Your credits, your call
 
-One agent can fix tests while another updates the docs and you keep talking to the leader. In a supported Git workspace, each writing job gets its own worktree by default. roomia commits the job's changes separately, so you can inspect or revert them with Git. Use `git blame` to trace a line to its commit and match a job commit to the agent in the job record. The Project tab with per-line AI attribution is planned.
+The first question everyone asks is whether this eats their credits. You decide how much each account may spend.
 
-### Checks before merge
+Every account has two quota windows where the provider has them: 5 hours and weekly. For each one you set a cap in percent:
 
-Enable the check gate to run configured tests in each job's checkout before it enters the merge queue. The queue checks the integration result and reuses a passing check when it can fast-forward to that exact commit. Only passing changes land. If the job conflicts or tests fail, roomia keeps its checkout for review or retry.
+```bash
+roomia limits set claude --five-hour 60 --weekly 80 --five-hour-ask 40 --weekly-ask 60
+```
+
+- The cap is a hard stop. If the account's reading is at or past the cap, roomia refuses the call. There is no button to approve it anyway.
+- The ask level is optional and sits below the cap. Past it, a leader's call waits for you to press Approve or Deny in the desktop app. The wait is 60 seconds and is fixed on purpose. No answer, or a closed app, means the call is refused.
+- `roomia quota` shows one reading per account, `roomia limits` shows the caps and ask levels in force, and `roomia cost` prints tokens per call, job or agent.
+- `roomia limits set ACCOUNT ... --room --until DATETIME` writes a cap for one room only, with an expiry.
+
+The 5-hour check decides whether a task starts. A job already running may end a little above it.
+
+Each role also has a token budget per call. Tokens are counted as new input plus output, with cache reads at a tenth, because cache reads are most of what agents report and cost little.
+
+| Role | Warning at | Hard stop at | Time limit | Highest effort |
+| --- | --- | --- | --- | --- |
+| `viewer` | 120,000 | 360,000 | 15 min | medium |
+| `contributor` | 300,000 | 3,000,000 | 60 min | max |
+| `operator` | 300,000 | 3,000,000 | 60 min | max |
+
+A job that hits the hard stop is stopped and its work is saved, and the leader decides whether to continue it, hand it to another agent or leave it partial.
+
+### Roles: what a called agent may touch
+
+The second question is whether a cheap model gets to run commands on your machine. Every agent roomia calls gets one of three roles, lowest first:
+
+- `viewer` reads the workspace and writes its own report under `deliverables/`. It edits nothing else and has no shell.
+- `contributor` can also edit files in its own disposable copy of the repository. It has no shell, so it runs no tests. The check gate and the merge queue run them.
+- `operator` is a contributor with a shell. It builds and tests inside its copy.
+
+No called role commits, pushes or lands anything. roomia commits the job's diff, the merge queue tests it and lands it, and the leader reviews it.
+
+Each agent has one setting, its highest role (`role` in `routing.toml`). The defaults:
+
+| Agent | Highest role by default |
+| --- | --- |
+| Claude Code, Codex, agy | `operator` |
+| Cursor, Devin | `operator`, because their CLIs cannot turn the shell off in a headless call |
+| OpenCode, Copilot | `contributor` |
+| Local model | `viewer` |
+
+A call can ask for a role above the agent's highest one. That call waits for your approval in the app, the same dialog and the same 60 seconds as the quota ask level. roomia never quietly picks a lower role or another agent instead.
+
+`[roles] operator = false` in `room.toml` turns the operator role off for every agent in the room. It is on by default on Linux, where roomia has a real sandbox, and off elsewhere. Only you change it. The leader can't.
+
+The leader itself is not one of these roles. It keeps the permissions of the CLI you run it in, because you watch it live.
+
+### Switching leaders
+
+The leader does not keep the project in its own session. The state lives in plain files in the room: the board, the minutes, the jobs, the vault. So you can change leaders, change terminals or change model families halfway through.
+
+Before you switch, the outgoing leader writes a handoff to the room: your last messages, what to verify first, running jobs, mistakes not to repeat, open decisions and next steps. The next leader reads the handoff, then the board, the minutes and `room_status`, checks that each rule still holds and carries on. A Claude session, a Codex session and a second Claude account all start from the same place.
+
+`roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone.
+
+## All your AIs, working at the same time
+
+Three agents edit three worktrees at once. Every job is its own commit, so `git blame` tells you which job, and so which AI, wrote the line.
+
+### Chairs and worktrees
+
+A room has chairs, four by default (`chairs` under `[room]` in `room.toml`). A headless job takes the lowest free chair. If the room is full or the agent is busy, the job waits in the queue. You can also cap one agent with `chairs` in its `routing.toml` table. `roomia jobs` lists chairs and queued jobs, and `roomia job 3` shows the job in chair 3.
+
+In a Git workspace, each writing job gets its own worktree by default. Agents can't step on each other's files, and nothing they do touches your checkout until it lands. The first time, roomia tells you how much disk one checkout takes. Set `worktrees = false` under `[workspace]` or pass `--worktree=false` for one call to share your checkout instead. Calls then take locks on it.
+
+### Every job is a commit
+
+When a job ends, roomia commits its diff in the job's worktree as `Roomia chair job <id>` and lands it with a merge named `Merge roomia chair job <id>`. The job record keeps the agent, model and task for that id. So any change is reversible with plain Git, and `git blame` on a line leads to a job id and from there to the AI that wrote it. You can check this on this repository: its history is mostly those two kinds of commit.
+
+The Project tab of the desktop app, in progress, does that lookup for you. It shows the repository as a file browser, like GitHub's, and opens a file with blame in the gutter, naming the agent, model and job for every line, or saying when the line has no roomia mark. The pieces underneath are merged: the file tree, a streaming `git blame --incremental -M -C`, the attribution chain that reads job subjects, trailers and merge ancestry, a blame cache and syntax highlighting. The tab itself is not built yet.
+
+### Tested before it lands
+
+Two things test a job, and they can run one after the other.
+
+The check gate is off until you set `enabled = true` under `[check]` in `room.toml`. When an agent finishes, roomia runs the `[tests]` commands for the folders the job touched, inside the job's own checkout and outside the agent's sandbox.
+
+1. A failing command gets a second run, so one flaky failure does not count.
+2. If it fails twice, roomia resumes the same agent session with a short digest: the test names and the first lines of each error. Then it checks again.
+3. It stops and returns the job blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the job runs past its token budget.
+
+`roomia check` runs the same check by hand and prints the digest.
+
+Then the merge queue. There is one queue per workspace, first in, first out.
+
+1. The job's sealed head joins the queue and waits until it is first.
+2. roomia builds the merge commit in an integration checkout and runs the tests there. If the check gate already passed on exactly that commit, it is not tested again.
+3. Your branch is fast-forwarded only when the tests pass and the branch has not moved since the candidate was built. If it moved, the job is retested, up to `max_retests` times (default 2), then parked.
+4. A job that conflicts or fails keeps its worktree, so you or the leader can look at it. `[merge] on_conflict` says who handles a conflict: the leader (`ask_leader`, the default), the same agent, or a resolver agent you name. `roomia merge retry ID` tries again.
 
 ## Different AIs, same memory
 
-A quick review and a long implementation both start with access to the same project context. A fresh job gets a focused prompt with pointers to the room and relevant notes. Any agent can use `roomia vault notes PATH` to find active notes attached to a file or folder, then follow links across the vault. The board and minutes carry the current work and decisions across sessions, providers and leader changes.
+Even an agent called for a two-line fix has the whole project's context one command away.
 
-### Your repository's personal wiki
+### The vault
 
-Follow the reasoning behind the diff. What does a change affect? What might it break? Why is that code there, and why does it take an unusual route? Jobs automatically leave a record of what happened. Agents file what the next person or agent would have trouble learning from the code alone: how things work, traps, decisions and open questions. Notes can point to the files they describe, and roomia can flag them as the code changes. You can keep your own notes alongside them.
+Each room has a vault: a small Git repository of plain Markdown notes with wikilinks. `roomia init` creates it, or `roomia vault init` on an existing room. Every agent in the room reads it and writes to it, whatever provider it runs on. You can open it in Obsidian, or browse the graph, the linked notes and the backlinks in the desktop app's Memory tab.
 
-The vault is a Git repository of plain Markdown with wikilinks. Open it in Obsidian or explore the graph, linked notes and backlinks in the desktop app's Memory tab. You can follow how a decision led to a change even while several agents are working on the project.
+A new job does not get the vault pasted into its prompt. It gets a pointer, and two commands:
 
-Status: early. The core works on Linux. The desktop app is being built and is not usable yet.
+- `roomia vault notes PATH` lists the active notes attached to a file or folder. Agents run it before they edit a file.
+- `roomia vault find TERM` finds the notes a term names or contains (a note, a path, an alias or a word) and answers in at most 600 bytes of pointers. The agent then opens only the notes it needs and follows their links.
 
-Tested on: Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, Cursor, Devin, Gemini) and other distributions should work, but they have had much less use, so expect rough edges and please report them. macOS and Windows are not supported yet.
+The board and the minutes carry the current goal and the decisions across sessions, providers and leader changes.
+
+### A wiki of your repo
+
+What does this break? What does it touch? Why is it here? Why did someone do it the weird way? All of it gets written down and explained to you, so you can follow what the agents decided.
+
+How it fills up:
+
+- Every job leaves a session note: what was asked, what was done, what went wrong, what was learned, which decision was taken and which alternative was rejected, and what is left. roomia adds the job id, the dates and the links.
+- Agents file a note only when they learn something the next reader could not get from the code: how a part works, a trap, a decision, an open problem. A job that learns nothing leaves nothing, which is fine.
+- Notes are typed and sorted into folders: `files/`, `modules/`, `commands/`, `settings/`, `screens/`, `programs/`, `agents/`, `concepts/`, `decisions/`, `problems/`, `sessions/` and a daily `bulletin/`. `roomia note new TYPE "summary"` files one by hand. `user/` is yours, and nothing writes there for you.
+- A note can be anchored to a file, a folder or a passage in a file (`file#needle`). When the code under the anchor changes enough, the note shows as `maybe outdated`, and as `anchor lost` when the file or passage is gone. Renames are followed.
+
+Notes are English only for now.
+
+## FREE MODELS!
+
+Use millions of tokens of free AI in a single project.
+
+Your paid plan keeps the hard problems. Docs, tests and well-specified fixes go to models that don't need a plan at all. In our small benchmark a free DeepSeek model through OpenCode passed every well-specified task, 1.5 to 3 times slower than the paid CLIs (see Benchmarks below).
+
+| Source | Good for | Limit |
+| --- | --- | --- |
+| OpenCode free models | code review, docs, tests, small well-specified edits | A daily free allowance with no published number. One heavy day ran out after about 6 hours. roomia learns the allowance from the tokens used before each limit hit, shows an estimate in `roomia quota` and moves automatic calls elsewhere until it resets. |
+| Antigravity (agy), free tier | large reviews and long-context reading | A weekly quota, read from the CLI's own `/usage`. Each call costs about 1% of the week in fixed overhead (about 10k tokens), so a few big calls beat many small ones. Only one agy account is allowed: Google's terms prohibit pooling. |
+| Copilot, free plan | jobs that fit its role | 200 AI credits a month, read from `gh api copilot_internal/user`. |
+| Local model (llama.cpp) | backlog chores, summaries, classification overnight | No quota, only your power bill. A 32k context window and slow. |
+
+Cursor and Devin also have free plans. roomia reads their usage screens, but a free Cursor plan once showed 0% while real calls were refused, so treat those readings with care. TODO: the real free-tier numbers for Cursor and Devin.
+
+When OpenCode, agy or Devin answers that it hit a usage limit, roomia counts that as a limit and not as a failure, and an automatic call moves to the next agent. Cursor doesn't do this yet.
+
+The local model runs from the backlog. `roomia backlog add "task" --agent local --repeat` queues a task, and a background worker feeds approved tasks to the model one at a time. Before every job roomia asks your control command (`llm-local ok`) whether the machine may run it, and that is where your power and temperature checks live. Attach a verify command (`backlog add --verify`): a local model on a narrow task is fine most of the time, and once it wrote the wrong output file.
+
+## Dry prompts
+
+The leader rereads everything, every message. That is how a chat CLI works: each turn sends the whole conversation again, and it gets more expensive as the session grows.
+
+Workers don't. A called agent starts a fresh session with a short prompt: the task, the files and lines to read, and pointers to the room's notes. It fetches only the notes it needs. There is no long history to drag along and no old context competing for attention. A short prompt on a new session costs far less than one more turn on a very long one.
+
+The settings behind this live under `[calls]` in `room.toml`: `session = "fresh"`, `notes = "pointer"`, a bounded `reply_lines`, and `max_context` with `on_max_context` for a session that grows too large anyway.
+
+## Status
+
+Early. The core and the CLI work on Linux. The desktop app is being built: the leader terminal, the Jobs and Memory tabs and the approval dialog exist, the Project tab is in progress, and it is not ready for everyday use yet.
+
+Tested on Arch Linux with Hyprland, and about 90% of the testing has been done with Claude Code as the leader. Other leaders (Codex, Copilot, OpenCode, agy) and other distributions should work, but they have had much less use, so expect rough edges and please report them. macOS and Windows are not supported yet.
 
 ## Install
 
@@ -50,13 +193,13 @@ See [INSTALL.md](INSTALL.md) for requirements, building the CLI and the app, and
 
 Faster, because the work runs in parallel. Four jobs at once by default, each on the window of its own subscription. Tests go to one agent, docs to another, a review to a third, and the leader keeps working while they run.
 
-Cleaner, because every job starts from nothing. A called agent gets a fresh session: the task, a pointer to the room's notes and nothing else. There is no long chat history to drag along, no side conversation, no old context competing for attention. It is the prompt every model would like to receive. That is also cheaper, since a short prompt on a new session costs far less than one more turn on a very long session.
+Cleaner, because every job starts from nothing. A called agent gets a fresh session: the task, a pointer to the room's notes and nothing else. It is the prompt every model would like to receive, and it is cheaper too.
 
-Cheaper, because the right job goes to the right quota. Simple and well specified work goes to a free or small model. The hard parts go to the strong one. roomia shows every agent's quota and you decide how much of each window it may spend. Past the ask level you set, a leader's call waits up to a minute for your Approve or Deny in the Roomia app, and with no answer it is refused. It stops a call that would cross the cap you set, with no way to approve it.
+Cheaper, because the right job goes to the right quota. Simple and well specified work goes to a free or small model. The hard parts go to the strong one. roomia shows every agent's quota and you decide how much of each window it may spend.
 
-Safer to trust, because someone checks. The leader reads each result, runs the tests and merges only what passed. A job that conflicts or fails its tests keeps its copy for you to look at.
+Safer to trust, because someone checks. The leader reads each result, the tests run before anything lands, and a job that conflicts or fails keeps its copy for you to look at.
 
-Not tied to one session, because the state lives in plain files. Minutes, a board, deliverables, a cost log. Any agent starts by reading them, including a new leader after you switch.
+Not tied to one session, because the state lives in plain files. Minutes, a board, deliverables, a cost log, the vault. Any agent starts by reading them, including a new leader after you switch.
 
 Limits are respected, not dodged. roomia drives the official CLIs with your own logins. It does not call model APIs and it never reads your credentials.
 
@@ -64,7 +207,7 @@ Limits are respected, not dodged. roomia drives the official CLIs with your own 
 
 You tell the leader: "the parser tests are flaky and the docs are out of date, fix both."
 
-The leader splits it. A senior agent takes the tests. A free model takes the docs. Each one gets its own Git worktree, so they cannot step on each other. They work at the same time, and you can keep talking to the leader or check `roomia jobs`.
+The leader splits it. Codex takes the tests as an `operator`, because it has to run them. A free OpenCode model takes the docs as a `contributor`. Each one gets its own Git worktree, so they cannot step on each other. They work at the same time, and you can keep talking to the leader or check `roomia jobs`.
 
 When a job ends, roomia commits its changes and queues the merge. The queue runs the project's tests and fast-forwards your branch only if they pass. The leader reads each result and tells you what happened, including what it did not trust.
 
@@ -75,13 +218,13 @@ When a job ends, roomia commits its changes and queues the merge. The queue runs
 | Claude Code | `claude -p`, one or several accounts | read from its logs and rate-limit events |
 | Codex | `codex exec`, one or several accounts | read from its logs and rate-limit events |
 | Antigravity (agy) | headless, one account | weekly quota on free or Plus, 5-hour per-family pools on paid plans, estimated between readings |
-| Copilot | `copilot -p` | premium credits, or a ledger when it cannot read them |
-| OpenCode | `opencode run`, including its free models | free-tier cooldowns and local stats |
-| Cursor | `agent -p` | none shown, so it stays unknown and ranks last on a tie |
-| Devin | `devin -p` | none shown, same as Cursor |
+| Copilot | `copilot -p` | AI credits from `gh api`, or a local ledger when it cannot read them |
+| OpenCode | `opencode run`, including its free models | learned free allowance and local stats |
+| Cursor | `agent -p` | `agent usage`; unknown until read, and an unknown agent ranks last on a tie |
+| Devin | `devin -p` | its `/usage` screen; unknown until read |
 | Local model | llama.cpp on your machine | free |
 
-`roomia route` and `roomia call auto` choose by task tier. Weights in `routing.toml` set the order and quota headroom breaks ties. An agent at or near a known limit is not picked. For OpenCode, agy and Devin, a reply that says the agent hit its usage limit counts as a limit and not as a failure, so an automatic call moves to the next one. Cursor does not do this yet.
+`roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
 
 Every `roomia call` and MCP `call_agent` specifies plan membership. Use `--plan PLAN_ID:TASK` on the CLI or `"plan": {"id": "PLAN_ID", "task": 1}` in MCP. The task number comes from the plan. A linked call updates the Plan card and Jobs tab and records the plan ID in the job's vault note. Use `roomia plan dispatch PLAN_ID` or MCP `plan_dispatch` to start ready tasks with their saved prompts.
 
@@ -89,15 +232,10 @@ For standalone work, use `--plan none --reason "standalone: investigate a separa
 
 ## What else it does
 
-- Isolated copies. In a Git workspace, a writing job gets its own worktree by default. Before the first one roomia shows how much disk a checkout takes. Set `worktrees = false` under `[workspace]` in `room.toml`, or pass `--worktree=false` for one call, to share the checkout instead. Without worktrees, calls lock the shared checkout.
-- A merge queue that tests. A merge that conflicts or fails its tests keeps the job's worktree, and `roomia merge retry ID` tries again.
-- A check gate, off until you set `enabled = true` under `[check]` in `room.toml`. When an agent finishes, roomia runs the `[tests]` commands for the files the job touched in the job's own checkout, outside the agent's sandbox. A failing command gets a second run, so one flaky failure does not count. If it fails twice, roomia resumes the same agent session with a short digest of the failures (test names and the first lines of each error) and checks again. The job is returned blocked, with the digest, when the agent cannot resume a session, when a round leaves exactly the same failures, after `max_resumes` rounds (default 2), or when the job runs past its token budget. A job that passes goes to the merge queue, which does not test the same commit again. `roomia check` runs the same check by hand and prints the digest.
-- One leader, over MCP. `roomia mcp` serves tools with concurrent calls, so status and quota answer while a delegation runs. `roomia lead ACCOUNT` starts a leader attached to the room, and `roomia statusline` shows running jobs in Claude Code's status line.
-- Visible limits. `roomia quota` shows one reading per account. `roomia cost` prints tokens per call, job or agent. `roomia limits` shows the per-account ask levels and caps for delegated calls.
-- Roles for called agents (`intern`, `junior`, `senior`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
+- One leader, over MCP. `roomia mcp` serves tools with concurrent calls, so status and quota answer while a delegation runs. `roomia statusline` shows running jobs in Claude Code's status line.
+- Roles for called agents (`viewer`, `contributor`, `operator`), a folder trust prompt, protected paths and a bubblewrap sandbox. See "Safety" below.
 - Profiles. A profile is one file with every room setting except quota. `roomia init NAME` builds a room from it, and the room checks the profile before it starts. A profile can mark settings the leader may change, and each change is logged.
-- A background worker that feeds approved backlog tasks to the local model while power and temperature allow.
-- Plans. `roomia plan propose` splits a goal into tasks with separate paths so they can run together.
+- A background worker that feeds approved backlog tasks to the local model while your control command allows it.
 
 ## Try it
 
@@ -134,6 +272,7 @@ room/
   board.md        current goal and who is doing what
   deliverables/   what the agents produced
   backlog/        queued tasks for the worker
+  vault/          the shared notes
   costs.log       tokens and time per call
   sessions.json   one session id per agent
   room.toml       workspace, roles, protected paths, call and sandbox settings
@@ -142,45 +281,31 @@ room/
 
 Workers don't listen in real time. Before a task they read the minutes and the board, do the work and leave the result in `deliverables/`. The leader reads it and moves on. The state lives in the room and not in the leader's head, so you can change leaders and the new one picks up from the files.
 
-Calls keep context small: a short prompt that points at the notes, bounded status replies, an optional `max_context` with `on_max_context`, and per-call usage in `roomia cost`.
-
-Headless jobs take the lowest free chair. Set `chairs` under `[room]` in `room.toml` to change capacity, or under an agent in `routing.toml` to cap that agent. A call waits in the queue if the room is full or its agent is busy. `roomia jobs` lists chairs and queued jobs, and `roomia job 3` shows the call in chair 3. `roomia agents --manual [agent]` prints the bundled cards that tell the leader what each agent is good at. Put what you learn about an agent in `~/.config/roomia/agents/<name>.md` and every room shows it.
-
-## Leader continuity
-
-`roomia lead ACCOUNT` opens an interactive session on any account that can lead: a Claude or Codex account, or the primary of opencode, copilot and agy. The leader can move between terminals and between model families without losing the thread, because it does not keep the thread in its own session. Before you switch, the outgoing leader writes a handoff to the room: open work, rules, messages, quota and the files in play. The next leader reads that first, then the board, the minutes and `room_status`, checks that each rule still holds and carries on. A handoff file lives in the room, so a Claude session, a Codex session and the next Claude account all start from the same place.
-
-The same command can pick a session back up. `roomia lead claude --resume` continues the last session that account led, `--resume ID` names one, and `--fork` resumes a copy under a new id and leaves the original alone. Where the CLI has a session list, you can also choose from it.
-
-## Room memory (the vault)
-
-The vault is shared memory for the room: a small git repository of notes that every agent in the room reads and writes, one per room. It is also a way for you to follow a codebase through linked notes of your own. `roomia vault init` creates it (a plain `roomia init` already does) and `roomia vault init --no-instructions` skips touching your instruction files.
-
-Its folders: `knowledge/` for how and traps, `decisions/` for decisions and rules, `open/` for issues, `log/` for the day-by-day record and job history, and `user/` for your free notes. Notes are anchored to the files they are about, and `roomia vault notes PATH` lists the active ones before you edit a file. Jobs write their facts automatically, and an agent adds a short note only when it learns something the next one cannot see in the code; a job that learns nothing leaves an empty draft, which is fine. `roomia note new TYPE "summary"` files one by hand. Anything you write in `user/` is yours. Notes are English only for now.
-
 ## Safety
 
 The leader and the user are not restricted. Everything below applies to agents roomia calls.
 
-Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, wider sandbox or role settings and removed protections. `roomia agents` and MCP `room_status` list what was ignored.
+Folder trust. `roomia init` asks whether to trust the workspace. Existing rooms start untrusted. Use `roomia trust PATH`, `roomia untrust PATH` or `roomia trust --list`. An untrusted folder gets safe defaults, and roomia ignores extra CLI args, a `role` in `routing.toml` above the agent's built-in one, wider sandbox settings and removed protections. It may turn `[roles] operator` off, never on. You can still approve a single call above an agent's role in the app. `roomia agents` and MCP `room_status` list what was ignored.
 
 Roles are separate from routing tiers:
 
-| Role | What it can do | Default for |
+| Role | What it can do | Highest role by default for |
 | --- | --- | --- |
-| `senior` | Edit, make local commits, change refs | Claude, Codex, agy |
-| `junior` | Edit the workspace | OpenCode, Cursor, Devin |
-| `intern` | Read the workspace and write deliverables; no shell, no Git writes, no session continuation | local |
+| `operator` | Edit its own copy of the workspace and run a shell to build and test | Claude, Codex, agy, Cursor, Devin |
+| `contributor` | Edit its own copy of the workspace, including dependency files; no shell | OpenCode, Copilot |
+| `viewer` | Read the workspace and write its report under `deliverables/`; no shell, no room writes, no session continuation | local |
 
-Customize them under `[roles.NAME]` in `room.toml`. Per agent in `routing.toml`, set a fixed `role`, or `role = "auto"` with `default_role` and `max_role` so the leader can choose. A request above the ceiling needs a human to approve it. `[protect].paths` lists globs no called agent may change; `.env*` is protected by default.
+No role commits, pushes or lands. Set an agent's highest role with `role` in `routing.toml`. A call above it needs your approval in the app. `[protect].paths` in `room.toml` lists globs no called agent may change; `.env*` is protected by default.
+
+Room files from before the rename still load. `intern`, `junior` and `senior` read as `viewer`, `contributor` and `operator`. The old `default_role`, `max_role` and `roles` keys give the highest role, and old `[roles.NAME]` tables are ignored and reported as obsolete. A junior used to have a shell. A contributor doesn't, since the check gate runs the tests now.
 
 What enforces this, and how strongly:
 
-- Prevention with bubblewrap. Headless calls need it by default. It mounts protected paths, the room and routing configs and the approvals state read-only, makes Git metadata read-only for roles that cannot commit, and gives interns a read-only workspace with writable `deliverables/`. Paid CLIs keep their own permission system. Network stays on, because the models are remote.
+- Prevention with bubblewrap. Headless calls need it by default. It mounts protected paths, the room and routing configs and the approvals state read-only. Git metadata is read-only for every called agent, since no role commits. A viewer gets a read-only workspace with a writable `deliverables/`. Paid CLIs keep their own permission system on top. Network stays on, because the models are remote.
 - Prevention with Git hooks. Calls set `core.hooksPath` so `pre-commit`, `pre-rebase` and `pre-push` check the role. `--no-verify` bypasses hooks, and these replace project hooks for the call.
 - Detection. roomia compares HEAD, refs and protected file hashes before and after each call. A violation fails the job and shows the Git commands to review before undoing. Nothing is reverted for you.
 
-`[sandbox] home` in `room.toml` is `hide-secrets` (default; hides SSH, GPG, cloud and CLI credential folders), `private` or `real`. `backlog add` approves the exact task text, and a task edited by hand must be approved again. This is a guard against mistakes and prompt injection from a model, not a security boundary against a hostile program running as you.
+`[sandbox] home` in `room.toml` is `hide-secrets` (default; hides SSH, GPG, cloud and CLI credential folders), `private` or `real`. `backlog add` approves the exact task text, and a task edited by hand must be approved again. This is a guard against mistakes and prompt injection from a model. It is not a security boundary against a hostile program running as you.
 
 ## More than one account
 
@@ -194,7 +319,7 @@ A small suite compared agents on tasks with a hidden check. The results are narr
 
 ## Plans
 
-- The desktop app: the leader's terminal in the middle, the rooms on one side, the queue, quota and chairs a glance away. A prototype is in `spikes/gpui-term`.
+- The desktop app: the leader's terminal in the middle, the rooms on one side, the queue, quota and chairs a glance away. Next is the Project tab described above.
 - Windows once Linux is solid.
 
 Platform-specific code lives behind `crates/roomia-core/src/platform/`.
