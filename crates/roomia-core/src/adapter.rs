@@ -101,6 +101,7 @@ pub struct Turn {
     pub metrics: CallMetrics,
     pub(crate) session_totals: Option<Usage>,
     pub(crate) warning: Option<TurnReport>,
+    pub(crate) verification_denials: Vec<String>,
     pub(crate) worktree_merge_blocked: bool,
     pub(crate) cost_note: Option<String>,
     /// How the check gate ended for a job checkout (issue 88).
@@ -156,6 +157,8 @@ impl Turn {
                 warning,
                 merge: (!result["merge"].is_null()).then(|| result["merge"].clone()),
             }),
+            verification_denials: serde_json::from_value(result["verification_denials"].clone())
+                .unwrap_or_default(),
             worktree_merge_blocked: blocked || result["worktree_merge_blocked"] == true,
             cost_note: None,
             check: None,
@@ -164,6 +167,23 @@ impl Turn {
 
     pub fn merge(&self) -> Option<&Value> {
         self.warning.as_ref()?.merge.as_ref()
+    }
+
+    pub(crate) fn add_verification_denials(&mut self, denied: impl IntoIterator<Item = String>) {
+        let previous = self.verification_denials.len();
+        for command in denied {
+            if !self.verification_denials.contains(&command) {
+                self.verification_denials.push(command);
+            }
+        }
+        let added = &self.verification_denials[previous..];
+        if !added.is_empty() {
+            self.text = format!(
+                "Claude denied permission for {}.\n{}",
+                added.join(", "),
+                self.text
+            );
+        }
     }
 
     pub fn result(&self, agent: &str, config: &Config) -> Value {
@@ -196,6 +216,9 @@ impl Turn {
         if let Some(merge) = self.merge() {
             result["merge"] = merge.clone();
         }
+        if !self.verification_denials.is_empty() {
+            result["verification_denials"] = json!(self.verification_denials);
+        }
         if self.worktree_merge_blocked {
             result["worktree_merge_blocked"] = true.into();
         }
@@ -203,13 +226,6 @@ impl Turn {
             result["check"] = check.to_value();
         }
         result
-    }
-
-    /// The check gate passed on the sealed head, so the merge queue may skip a fast-forward.
-    pub(crate) fn check_passed(&self) -> bool {
-        self.check
-            .as_ref()
-            .is_some_and(|check| check.state == crate::check::GateState::Passed)
     }
 }
 
@@ -745,7 +761,8 @@ pub(crate) fn call(
             jobs::check_cancelled().with_context(|| worktree.recovery())?;
         }
         jobs.enter_merge(&id).with_context(|| worktree.recovery())?;
-        let pending = PendingMerge::new(worktree, head).checked(turn.check_passed());
+        let checked = turn.check.as_mut().and_then(|check| check.passed.take());
+        let pending = PendingMerge::new(worktree, head).checked(checked);
         let outcome = merge_queue::process(room, &jobs, &id, pending);
         let landed = outcome.state.landed();
         turn.worktree_merge_blocked = !landed;
@@ -1623,7 +1640,8 @@ fn check_gate(
         .saturating_add(first.usage.output_tokens);
     let state = std::cell::RefCell::new((first, head));
     let cancelled = || jobs::cancellable() && jobs::check_cancelled().is_err();
-    let outcome = crate::check::gate(
+    let mut passed = None;
+    let mut outcome = crate::check::gate(
         &limits,
         cannot_resume.as_deref(),
         tokens,
@@ -1633,18 +1651,26 @@ fn check_gate(
                 Ok(changed) => changed,
                 Err(error) => return crate::check::CheckRun::Skipped(format!("{error:#}")),
             };
-            let run = crate::check::run(
+            let run = crate::check::run_outcome(
                 call.room,
                 call.policy,
                 &call.worktree.path,
                 &changed,
-                policy.error_lines,
                 cancelled,
             );
             // The checkout was sealed before the check, so whatever is dirty now is the
             // check's own output; it must not be committed with the job.
             match call.worktree.discard_check_leftovers() {
-                Ok(_) => run,
+                Ok(_) => {
+                    let check = crate::check::from_outcome(&run, policy.error_lines);
+                    if run.is_passed() {
+                        passed = Some(crate::check::PassedCheck {
+                            run,
+                            sandboxed: call.policy.merge.sandbox_tests,
+                        });
+                    }
+                    check
+                }
                 Err(error) => crate::check::CheckRun::Skipped(format!(
                     "could not clean the checkout after the check: {error:#}"
                 )),
@@ -1655,7 +1681,7 @@ fn check_gate(
                 let state = state.borrow();
                 (state.0.session_id.clone(), state.0.session_totals)
             };
-            let next = fix_round(call, run, &session, totals, prompt)?;
+            let mut next = fix_round(call, run, &session, totals, prompt)?;
             let paths = call.jobs.declared_paths(call.job);
             harvest_outbox(call.vault, call.job, call.worktree);
             let head = call
@@ -1668,6 +1694,7 @@ fn check_gate(
                 .saturating_add(next.usage.output_tokens);
             let mut state = state.borrow_mut();
             let (previous, _) = &mut *state;
+            next.add_verification_denials(previous.verification_denials.drain(..));
             let mut usage = previous.usage;
             usage.add(next.usage);
             let merged = Turn {
@@ -1681,6 +1708,7 @@ fn check_gate(
             Ok(tokens)
         },
     )?;
+    outcome.passed = passed;
     let (mut turn, head) = state.into_inner();
     turn.check = Some(outcome);
     Ok((turn, head))
@@ -1826,6 +1854,7 @@ pub(crate) fn turn(session: Option<&str>, text: Option<&str>, usage: Usage) -> R
         metrics: CallMetrics::default(),
         session_totals: None,
         warning: None,
+        verification_denials: Vec::new(),
         worktree_merge_blocked: false,
         cost_note: None,
         check: None,

@@ -4,7 +4,7 @@
 //! into room configuration.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
@@ -17,6 +17,7 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, value};
 
 use crate::{
     adapter::{CallTimeout, spawn_checked},
+    call_policy::TestPolicy,
     room::{Room, atomic_write},
 };
 
@@ -133,6 +134,75 @@ impl TestOutcome {
             && !failed.is_empty()
             && failed.iter().all(|command| command.killed)
     }
+}
+
+/// Plan both gates from the checkout being tested. A configured Cargo workspace run also
+/// covers changed nested Cargo workspaces, with `[tests.folders]` overriding their defaults.
+pub(crate) fn plan_for_checkout(
+    room: &Room,
+    policy: &TestPolicy,
+    checkout: &Path,
+    changed: &[PathBuf],
+) -> Vec<TestCmd> {
+    let steps = policy.command.split(['\n', ';', '&']);
+    let root_workspace_test = steps.clone().any(|step| {
+        let mut words = step.split_whitespace();
+        words.next() == Some("cargo")
+            && words.next() == Some("test")
+            && words
+                .take_while(|word| *word != "--")
+                .any(|word| word == "--workspace")
+    });
+    if !root_workspace_test {
+        return plan(
+            &policy.command,
+            &policy.always,
+            &policy.folders,
+            &[],
+            changed,
+        );
+    }
+
+    let workspace = room.workspace();
+    let ancestors: BTreeSet<_> = changed
+        .iter()
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .collect();
+    let nested = ancestors.into_iter().filter(|folder| {
+        let candidate = checkout.join(folder);
+        // Check the room workspace too so a broken or deleted manifest is still tested.
+        candidate.is_dir()
+            && [candidate, workspace.join(folder)].into_iter().any(|dir| {
+                fs::read_to_string(dir.join("Cargo.toml"))
+                    .is_ok_and(|manifest| cargo_workspace(&manifest))
+            })
+    });
+    let clippy = steps.into_iter().any(|step| {
+        let mut words = step.split_whitespace();
+        words.next() == Some("cargo") && words.next() == Some("clippy")
+    });
+    let command = if clippy {
+        "cargo clippy --manifest-path Cargo.toml --workspace --all-targets -- -D warnings \
+         && cargo test --manifest-path Cargo.toml --workspace"
+    } else {
+        "cargo test --manifest-path Cargo.toml --workspace"
+    };
+    let detected: Vec<_> = nested
+        .map(|folder| (folder.to_owned(), command.to_owned()))
+        .collect();
+    let mut always = policy.always.clone();
+    if !detected.is_empty() {
+        always.push(PathBuf::new());
+        always.extend(detected.iter().map(|(folder, _)| folder.clone()));
+    }
+    plan(
+        &policy.command,
+        &always,
+        &policy.folders,
+        &detected,
+        changed,
+    )
 }
 
 /// Choose the commands to run for the paths a job changed.

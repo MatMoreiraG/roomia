@@ -64,6 +64,7 @@ impl Claude {
         role: Option<&crate::roles::Resolved>,
     ) -> Command {
         let mut cmd = claude_command(room);
+        let mut prompt = prompt.to_owned();
         if let Some(id) = &session.resume {
             cmd.args(["--resume", id]);
         }
@@ -79,6 +80,15 @@ impl Claude {
                 let allowed =
                     CARGO_VERIFICATION_COMMANDS.map(|command| format!("Bash({command} *)"));
                 cmd.args(["--allowedTools", &allowed.join(",")]);
+                prompt.push_str(&format!(
+                    "\n\nIn Claude print mode, run {} as plain Bash commands, one per tool call. \
+                     The working directory is already the checkout root. Use Cargo's \
+                     `--manifest-path` option for nested workspaces. \
+                     Use no `cd`, environment-variable prefix, or `&&`.",
+                    CARGO_VERIFICATION_COMMANDS
+                        .map(|command| format!("`{command}`"))
+                        .join(", "),
+                ));
             }
             let mut denied = vec![];
             if role.capabilities.scope() == EditScope::ReadOnly {
@@ -95,7 +105,7 @@ impl Claude {
                 cmd.args(["--disallowedTools", &denied.join(",")]);
             }
         }
-        cmd.args(["--output-format", "stream-json", "--verbose", "-p", prompt]);
+        cmd.args(["--output-format", "stream-json", "--verbose", "-p", &prompt]);
         cmd
     }
 }
@@ -365,14 +375,7 @@ fn parse(bytes: &[u8]) -> Result<Turn> {
         result_text(&result),
         requests.result.unwrap_or(requests.assistant),
     )?;
-    let denied = denied_verification(&result);
-    if !denied.is_empty() {
-        reply.text = format!(
-            "Claude denied permission for {}.\n{}",
-            denied.join(", "),
-            reply.text
-        );
-    }
+    reply.add_verification_denials(denied_verification(&result).into_iter().map(str::to_owned));
     reply.metrics = requests.metrics;
     Ok(reply)
 }
@@ -385,15 +388,24 @@ fn denied_verification(result: &Value) -> Vec<&'static str> {
     let commands: Vec<_> = denials
         .filter(|denial| denial["tool_name"] == "Bash")
         .filter_map(|denial| denial["tool_input"]["command"].as_str())
-        .map(str::trim_start)
+        .flat_map(|command| command.split(['\n', ';', '&', '|']))
         .collect();
     CARGO_VERIFICATION_COMMANDS
         .into_iter()
         .filter(|prefix| {
+            let mut expected = prefix.split_whitespace();
+            let cargo = expected.next();
+            let subcommand = expected.next();
             commands.iter().any(|command| {
-                command
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+                let mut words = command.split_whitespace().skip_while(|word| {
+                    word.split_once('=').is_some_and(|(name, _)| {
+                        !name.is_empty()
+                            && name
+                                .bytes()
+                                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    })
+                });
+                words.next() == cargo && words.next() == subcommand
             })
         })
         .collect()
@@ -719,6 +731,10 @@ mod tests {
             assert!(args.windows(2).any(|pair| {
                 pair == ["--disallowedTools", "Agent,Task,mcp__roomia__call_agent"]
             }));
+            let prompt = args.last().unwrap();
+            assert!(prompt.contains("one per tool call"));
+            assert!(prompt.contains("Use no `cd`, environment-variable prefix, or `&&`."));
+            assert_eq!(cmd.get_current_dir(), Some(room.workspace().as_path()));
         }
         Ok(())
     }
@@ -790,7 +806,7 @@ mod tests {
             "permission_denials": [
                 {"tool_name": "Bash", "tool_input": {"command": "cargo test --workspace"}},
                 {"tool_name": "Bash", "tool_input": {"command": "cargo test -p project"}},
-                {"tool_name": "Bash", "tool_input": {"command": "cargo clippy"}},
+                {"tool_name": "Bash", "tool_input": {"command": "cd app && TMPDIR=/var/tmp cargo clippy --all-targets -- -D warnings && cargo fmt"}},
                 {"tool_name": "Bash", "tool_input": {"command": "cargo build-other"}},
                 {"tool_name": "Bash", "tool_input": {"command": "git init"}},
                 {"tool_name": "Write", "tool_input": {"command": "cargo fmt"}},
@@ -800,7 +816,12 @@ mod tests {
         let reply = parse(&serde_json::to_vec(&result)?)?;
         assert_eq!(
             reply.text,
-            "Claude denied permission for cargo test, cargo clippy.\nEdited the source."
+            "Claude denied permission for cargo test, cargo clippy, cargo fmt.\nEdited the source."
+        );
+        let result = reply.result("claude", &Config::default());
+        assert_eq!(
+            result["verification_denials"],
+            json!(["cargo test", "cargo clippy", "cargo fmt"])
         );
         Ok(())
     }

@@ -710,6 +710,7 @@ mod tests {
                 metrics: Default::default(),
                 session_totals: None,
                 warning: None,
+                verification_denials: Vec::new(),
                 worktree_merge_blocked: false,
                 cost_note: None,
                 check: None,

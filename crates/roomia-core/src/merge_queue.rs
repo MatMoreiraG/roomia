@@ -32,6 +32,7 @@ use serde_json::json;
 
 use crate::{
     call_policy::{LandWhenDirty, OnConflict, RoomPolicy},
+    check::PassedCheck,
     jobs::{self, Jobs},
     landed_outside::{self, OutsideLanding},
     platform,
@@ -59,7 +60,7 @@ pub struct PendingMerge {
     /// The check gate passed on `head` in the job checkout (issue 88), with the same `[tests]`
     /// commands the queue would run, so a fast-forward to `head` lands without running them
     /// again.
-    pub(crate) checked: bool,
+    checked: Option<PassedCheck>,
 }
 
 impl PendingMerge {
@@ -67,11 +68,11 @@ impl PendingMerge {
         Self {
             worktree,
             head,
-            checked: false,
+            checked: None,
         }
     }
 
-    pub(crate) fn checked(mut self, checked: bool) -> Self {
+    pub(crate) fn checked(mut self, checked: Option<PassedCheck>) -> Self {
         self.checked = checked;
         self
     }
@@ -503,6 +504,7 @@ fn queue_and_run(
         state: EntryState::Queued,
         candidate: None,
         tested_parent: None,
+        unverified: None,
         head: pending.head.clone(),
         source: Some(pending.worktree.merge_source()),
         recovered: 0,
@@ -681,10 +683,16 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
         && let Some(candidate) = entry.candidate.as_ref().and_then(Candidate::commit)
         && on_branch(&room, candidate).unwrap_or(false)
     {
-        let mut outcome = MergeOutcome::new(
-            MergeState::Accepted,
-            "landed before the queue process died; recorded by recovery",
-        );
+        let mut outcome = match &entry.unverified {
+            Some(reason) => MergeOutcome::new(
+                MergeState::AcceptedUnverified,
+                format!("Landed before the queue process died. {reason}"),
+            ),
+            None => MergeOutcome::new(
+                MergeState::Accepted,
+                "landed before the queue process died; recorded by recovery",
+            ),
+        };
         outcome.recovered = true;
         outcome.head = Some(entry.head.clone());
         outcome.from = entry.tested_parent.clone();
@@ -757,6 +765,7 @@ fn recover(queue: &Queue, path: &Path, mut entry: Entry) -> Result<()> {
     entry.state = EntryState::Queued;
     entry.candidate = None;
     entry.tested_parent = None;
+    entry.unverified = None;
     entry.head = pending.head.clone();
     entry.source = Some(pending.worktree.merge_source());
     write_entry(path, &entry)?;
@@ -795,7 +804,7 @@ enum Tested {
     /// Tests were not run; the reason says why.
     Unverified(String),
     /// The candidate is the job head the check gate already passed on; nothing ran again.
-    Checked,
+    Checked(PassedCheck),
     Ran {
         run: TestOutcome,
         sandboxed: bool,
@@ -828,18 +837,7 @@ impl Step<'_> {
     }
 
     fn test(&self, policy: &RoomPolicy, sha: &str) -> Result<Tested> {
-        let worktree = &self.pending.worktree;
-        let changed = worktree.changed_paths(&self.pending.head)?;
-        // Only configured commands run. `test_runner::detect` proposes a `[tests]` block for
-        // `roomia tests detect --write` (J7); it never picks commands here.
-        let cmds = test_runner::plan(
-            &policy.tests.command,
-            &policy.tests.always,
-            &policy.tests.folders,
-            &[],
-            &changed,
-        );
-        if cmds.is_empty() {
+        if policy.tests.command.trim().is_empty() && policy.tests.folders.is_empty() {
             return Ok(Tested::Unverified(
                 "no test command is configured in [tests]; landed without tests".into(),
             ));
@@ -853,6 +851,14 @@ impl Step<'_> {
         }
         let checkout = workspace::integration_checkout(self.room)?;
         checkout.checkout(sha)?;
+        let changed = self.pending.worktree.changed_paths(&self.pending.head)?;
+        let cmds =
+            test_runner::plan_for_checkout(self.room, &policy.tests, checkout.path(), &changed);
+        if cmds.is_empty() {
+            return Ok(Tested::Unverified(
+                "no test command is configured in [tests] for the changed paths; landed without tests".into(),
+            ));
+        }
         let sandbox = if policy.merge.sandbox_tests {
             match platform::test_sandbox(self.room, checkout.path()) {
                 Ok(sandbox) => Some(sandbox),
@@ -916,8 +922,10 @@ impl Step<'_> {
         policy: &RoomPolicy,
     ) -> MergeOutcome {
         let mut outcome = MergeOutcome::new(state, reason);
-        outcome.gate_passed = matches!(tested, Tested::Checked);
-        if let Tested::Ran { run, sandboxed } = tested {
+        outcome.gate_passed = matches!(tested, Tested::Checked(_));
+        if let Tested::Ran { run, sandboxed } | Tested::Checked(PassedCheck { run, sandboxed }) =
+            tested
+        {
             outcome.sandboxed = *sandboxed;
             outcome.tests = run
                 .commands
@@ -962,13 +970,14 @@ fn previous_outcome(jobs: &Jobs, id: &str, state: &str) -> Value {
 }
 
 fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
+    let worktree = &step.pending.worktree;
+    worktree.ensure_no_untracked_files()?;
     let jobs = Jobs::new(step.room);
     let previous = previous_outcome(&jobs, &step.entry.id, step.entry.state.as_str());
     if let Some(landing) = step.outside(&previous) {
         return Ok(landing.outcome(&step.pending.head));
     }
     let policy = RoomPolicy::load(step.room.path())?;
-    let worktree = &step.pending.worktree;
     if let Some(paths) = worktree.fixture_only_change()? {
         // A job that changed no source but left test fixtures behind would land them as its
         // only commit, as in 954f75c. Refuse; the leader can delete them and retry.
@@ -1040,13 +1049,21 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
         }
 
         step.mark(EntryState::Testing, Some(&candidate), Some(&parent))?;
-        let tested = match &candidate {
-            Candidate::FastForward(sha) if step.pending.checked && *sha == step.pending.head => {
-                step.log.line(format!(
-                    "the check gate passed on {sha} in the job checkout; not running the tests \
-                     again"
-                ));
-                Tested::Checked
+        let tested = match (&candidate, &step.pending.checked) {
+            (Candidate::FastForward(sha), Some(checked)) if *sha == step.pending.head => {
+                if checked.run.commands.is_empty()
+                    && worktree
+                        .sealed_paths(sha)?
+                        .iter()
+                        .any(|path| path.extension().is_some_and(|extension| extension == "rs"))
+                {
+                    Tested::Unverified("the check gate ran no tests for the Rust changes".into())
+                } else {
+                    step.log.line(format!(
+                        "the check gate passed on {sha} in the job checkout; not running the tests again"
+                    ));
+                    Tested::Checked(checked.clone())
+                }
             }
             _ => match candidate.commit() {
                 None => Tested::Nothing,
@@ -1121,6 +1138,10 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
             }
         }
 
+        step.entry.unverified = match &tested {
+            Tested::Unverified(reason) => Some(reason.clone()),
+            _ => None,
+        };
         step.mark(EntryState::Landing, Some(&candidate), Some(&parent))?;
         let parked = |reason: String| {
             let mut outcome = step.tested(MergeState::Parked, reason, &tested, &policy);
@@ -1136,7 +1157,7 @@ fn run_entry(mut step: Step<'_>) -> Result<MergeOutcome> {
                         "the room branch already holds the job's work".to_owned(),
                     ),
                     Tested::Unverified(reason) => (MergeState::AcceptedUnverified, reason.clone()),
-                    Tested::Checked => (
+                    Tested::Checked(_) => (
                         MergeState::Accepted,
                         "the check gate passed on this commit; landed without running the \
                          tests again"
@@ -1359,6 +1380,9 @@ struct Entry {
     /// The room branch head the candidate was built on.
     #[serde(default)]
     tested_parent: Option<String>,
+    /// Retain the verification status if the process dies after moving the branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unverified: Option<String>,
     /// The sealed job head; recovery checks whether it reached the room branch.
     head: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1664,6 +1688,7 @@ mod tests {
                 state,
                 candidate: None,
                 tested_parent: None,
+                unverified: None,
                 head: head.into(),
                 source: None,
                 recovered,
@@ -1950,7 +1975,7 @@ mod tests {
     }
 
     #[test]
-    fn a_holder_killed_after_landing_is_recorded_accepted() -> Result<()> {
+    fn a_holder_killed_after_landing_unverified_keeps_that_status() -> Result<()> {
         let fx = Fixture::new()?;
         let a = fx.pending("a", "a", "a\n")?;
         let b = fx.pending("b", "b", "b\n")?;
@@ -1961,6 +1986,7 @@ mod tests {
         let mut entry = fx.dead_entry("a", EntryState::Landing, &a.head, 0);
         entry.candidate = Some(candidate);
         entry.tested_parent = Some(fx.base.clone());
+        entry.unverified = Some("no test command is configured".into());
         let queue = fx.queue()?;
         queue.append(&fx.room, &entry)?;
 
@@ -1968,9 +1994,12 @@ mod tests {
         assert_eq!(second.state, MergeState::AcceptedUnverified, "{second:?}");
         assert!(fx.landed(&a.head)? && fx.landed(&b_head)?);
         let log = fx.log("a")?;
-        assert!(log.contains("recovered outcome: accepted"), "{log}");
         assert!(
-            log.contains("landed before the queue process died"),
+            log.contains("recovered outcome: accepted_unverified"),
+            "{log}"
+        );
+        assert!(
+            log.contains("Landed before the queue process died. no test command is configured"),
             "{log}"
         );
         assert!(Worktree::load(&fx.room, "a").is_err(), "recovery cleans up");
@@ -2445,6 +2474,94 @@ mod tests {
         assert!(!fx.landed(&c_head)?);
         assert!(Worktree::load(&fx.room, "c").is_ok());
         assert!(fx.queue()?.entries()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rust_change_without_check_commands_lands_unverified() -> Result<()> {
+        let fx = Fixture::new()?;
+        let pending = fx.pending("a", "source.rs", "pub fn a() {}\n")?;
+        let head = pending.head.clone();
+        let checked = PassedCheck {
+            run: TestOutcome {
+                state: TestState::Passed,
+                ..TestOutcome::unverified("no test commands ran")
+            },
+            sandboxed: false,
+        };
+        let outcome = fx.process("a", pending.checked(Some(checked)));
+        assert_eq!(outcome.state, MergeState::AcceptedUnverified, "{outcome:?}");
+        assert_eq!(fx.head()?, head);
+        assert!(outcome.tests.is_empty());
+        assert!(!outcome.gate_passed);
+        let reason = outcome.reason.as_deref().unwrap();
+        assert!(
+            reason.contains("ran no tests for the Rust changes"),
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_workspaces_run_from_their_own_folders_in_both_gates() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = Fixture::new()?;
+        let bin = fx.dir.join("bin");
+        fs::create_dir(&bin)?;
+        let cargo = bin.join("cargo");
+        let runs = fx.dir.join("runs");
+        fs::write(
+            &cargo,
+            "#!/bin/sh\nprintf '%s %s\\n' \"${PWD##*/}\" \"$*\" >> \"$RUNS\"\n",
+        )?;
+        fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+        fx.config(&format!(
+            "[merge]\nsandbox_tests = false\n[tests]\ncommand = 'cargo clippy --all-targets -- -D warnings && cargo test --workspace'\n\
+             [tests.env]\nPATH = {:?}\nRUNS = {:?}\n",
+            bin, runs,
+        ))?;
+        fs::create_dir(fx.project.join("app"))?;
+        commit(&fx.project, "app/Cargo.toml", "[workspace]\n")?;
+        let pending = fx.pending("app", "app/source.rs", "pub fn a() {}\n")?;
+        let policy = RoomPolicy::load(fx.room.path())?;
+        let changed = pending.worktree.sealed_paths(&pending.head)?;
+        let checked =
+            crate::check::run_outcome(&fx.room, &policy, &pending.worktree.path, &changed, || {
+                false
+            });
+        assert!(checked.is_passed(), "{checked:?}");
+        assert_eq!(checked.commands.len(), 2);
+        let app_checks = "app clippy --manifest-path Cargo.toml --workspace --all-targets -- -D warnings\n\
+                          app test --manifest-path Cargo.toml --workspace\n";
+        assert!(fs::read_to_string(&runs)?.contains(app_checks));
+        fs::remove_file(&runs)?;
+
+        let outcome = fx.process(
+            "app",
+            pending.checked(Some(PassedCheck {
+                run: checked,
+                sandboxed: false,
+            })),
+        );
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert!(outcome.gate_passed);
+        assert_eq!(outcome.tests.len(), 2);
+        assert!(!runs.exists());
+
+        // Even a malformed workspace manifest must be sent to Cargo for verification.
+        let pending = fx.pending("queue-app", "app/Cargo.toml", "[workspace\n")?;
+        let outcome = fx.process("queue-app", pending);
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.tests.len(), 2);
+        assert!(fs::read_to_string(&runs)?.contains(app_checks));
+
+        fs::remove_file(&runs)?;
+        let pending = fx.pending("root", "source.rs", "pub fn c() {}\n")?;
+        let outcome = fx.process("root", pending);
+        assert_eq!(outcome.state, MergeState::Accepted, "{outcome:?}");
+        assert_eq!(outcome.tests.len(), 1);
+        assert!(!fs::read_to_string(&runs)?.contains("app "));
         Ok(())
     }
 

@@ -66,31 +66,38 @@ pub fn run(
     error_lines: usize,
     cancelled: impl Fn() -> bool,
 ) -> CheckRun {
-    let cmds = test_runner::plan(
-        &policy.tests.command,
-        &policy.tests.always,
-        &policy.tests.folders,
-        &[],
-        changed,
-    );
+    from_outcome(
+        &run_outcome(room, policy, checkout, changed, cancelled),
+        error_lines,
+    )
+}
+
+pub(crate) fn run_outcome(
+    room: &Room,
+    policy: &RoomPolicy,
+    checkout: &Path,
+    changed: &[PathBuf],
+    cancelled: impl Fn() -> bool,
+) -> TestOutcome {
+    let cmds = test_runner::plan_for_checkout(room, &policy.tests, checkout, changed);
     if cmds.is_empty() {
-        return CheckRun::Skipped("no test command is configured in [tests]".into());
+        return TestOutcome::unverified("no test command is configured in [tests]");
     }
     match trust::is_trusted(room) {
         Ok(true) => {}
         Ok(false) => {
-            return CheckRun::Skipped(format!(
+            return TestOutcome::unverified(format!(
                 "the workspace is not trusted, so the check did not run. {}",
                 trust::notice(room)
             ));
         }
-        Err(error) => return CheckRun::Skipped(format!("{error:#}")),
+        Err(error) => return TestOutcome::unverified(format!("{error:#}")),
     }
     let sandbox = if policy.merge.sandbox_tests {
         match platform::test_sandbox(room, checkout) {
             Ok(sandbox) => Some(sandbox),
             Err(error) => {
-                return CheckRun::Skipped(format!(
+                return TestOutcome::unverified(format!(
                     "test sandbox unavailable ({error:#}); the check did not run"
                 ));
             }
@@ -104,7 +111,7 @@ pub fn run(
         env: policy.tests.env.clone(),
         tail_lines: PARSE_LINES,
     };
-    let outcome = test_runner::run_cancellable(
+    let mut outcome = test_runner::run_cancellable(
         checkout,
         &cmds,
         &opts,
@@ -114,9 +121,10 @@ pub fn run(
         &cancelled,
     );
     if cancelled() {
-        return CheckRun::Skipped("cancelled during the check".into());
+        outcome.state = TestState::Unverified;
+        outcome.reason = Some("cancelled during the check".into());
     }
-    from_outcome(&outcome, error_lines)
+    outcome
 }
 
 /// `roomia check`: runs the room's check in `dir` (default: the room's workspace) for the paths
@@ -404,6 +412,13 @@ pub enum GateState {
     Blocked,
 }
 
+/// The test results the merge queue can reuse on the same commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PassedCheck {
+    pub run: TestOutcome,
+    pub sandboxed: bool,
+}
+
 /// How the gate ended, stored on the job result as `check`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GateOutcome {
@@ -420,6 +435,8 @@ pub struct GateOutcome {
     pub tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub budget: Option<u64>,
+    #[serde(skip)]
+    pub(crate) passed: Option<PassedCheck>,
 }
 
 impl GateOutcome {
@@ -456,6 +473,7 @@ pub fn gate(
         passed_on_retry: false,
         tokens,
         budget: limits.budget,
+        passed: None,
     };
     let mut previous: Option<String> = None;
     loop {

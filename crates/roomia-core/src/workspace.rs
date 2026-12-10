@@ -1174,11 +1174,13 @@ impl Worktree {
     /// One line naming the untracked files still in the checkout, or nothing when there are
     /// none or they cannot be listed.
     fn review_note(&self) -> String {
-        let Ok(files) = self.untracked_files() else {
-            return String::new();
-        };
+        self.untracked_review_note().unwrap_or_default()
+    }
+
+    fn untracked_review_note(&self) -> Result<String> {
+        let files = self.untracked_files()?;
         if files.is_empty() {
-            return String::new();
+            return Ok(String::new());
         }
         let shown: Vec<String> = files
             .iter()
@@ -1190,10 +1192,20 @@ impl Worktree {
         } else {
             String::new()
         };
-        format!(
+        Ok(format!(
             "Untracked files kept in the worktree for review: {}{more}.\n",
             shown.join(", ")
-        )
+        ))
+    }
+
+    pub(crate) fn ensure_no_untracked_files(&self) -> Result<()> {
+        let note = self.untracked_review_note()?;
+        ensure!(
+            note.is_empty(),
+            "Commit the remaining job files before landing. {}",
+            note.trim_end()
+        );
+        Ok(())
     }
 
     /// Every tamper check on the job worktree. Returns its HEAD.
@@ -1413,6 +1425,7 @@ impl Worktree {
         if cancelled() {
             return Err(LandError::Cancelled);
         }
+        self.ensure_no_untracked_files()?;
         let project = &self.project;
         let current = self.target_head()?;
         let unchanged = Landed {
@@ -4386,7 +4399,7 @@ mod tests {
         fs::create_dir(job.path.join("src"))?;
         fs::write(job.path.join("src/new.rs"), "pub fn f() {}\n")?;
         // Undeclared leftovers stay untracked.
-        fs::write(job.path.join("stray.toml"), "[x]\n")?;
+        fs::write(job.path.join("stray.rs"), "pub fn stray() {}\n")?;
         fs::create_dir(job.path.join("other"))?;
         fs::write(job.path.join("other/skip"), "skip\n")?;
         // A staged addition outside the declared paths is unstaged and kept too.
@@ -4411,11 +4424,22 @@ mod tests {
             [
                 PathBuf::from("other/skip"),
                 PathBuf::from("staged-out"),
-                PathBuf::from("stray.toml"),
+                PathBuf::from("stray.rs"),
             ]
         );
         assert!(only_untracked(&job.path)?);
 
+        let candidate = job.candidate(&room_head(&project)?)?;
+        let error = job.land(&room, &candidate).unwrap_err().to_string();
+        assert!(error.contains("Commit the remaining job files"), "{error}");
+        assert!(error.contains("stray.rs"), "{error}");
+        assert!(!project.join("src/new.rs").exists());
+
+        worktree_git(
+            &job.path,
+            ["add", "--", "stray.rs", "other/skip", "staged-out"],
+        )?;
+        job.commit_index(&chair_subject("scoped", true))?;
         let candidate = job.candidate(&room_head(&project)?)?;
         job.land(&room, &candidate)?;
         assert_eq!(fs::read_to_string(project.join("seed"))?, "job edit\n");
@@ -4423,18 +4447,13 @@ mod tests {
             fs::read_to_string(project.join("src/new.rs"))?,
             "pub fn f() {}\n"
         );
-        assert!(!project.join("stray.toml").exists());
-        assert!(!project.join("other").exists());
-        assert!(!project.join("staged-out").exists());
-
-        // The leftovers stay in the worktree, which cleanup keeps and lists.
-        let warning = job.cleanup().expect("leftovers keep the worktree");
-        assert!(warning.contains("stray.toml"), "{warning}");
-        assert!(warning.contains("other/skip"), "{warning}");
-        assert!(warning.contains("staged-out"), "{warning}");
-        assert_eq!(fs::read_to_string(job.path.join("stray.toml"))?, "[x]\n");
-        assert_eq!(fs::read_to_string(job.path.join("staged-out"))?, "staged\n");
-        assert_eq!(fs::read_to_string(job.path.join("other/skip"))?, "skip\n");
+        assert_eq!(
+            fs::read_to_string(project.join("stray.rs"))?,
+            "pub fn stray() {}\n"
+        );
+        assert_eq!(fs::read_to_string(project.join("staged-out"))?, "staged\n");
+        assert_eq!(fs::read_to_string(project.join("other/skip"))?, "skip\n");
+        assert!(job.cleanup().is_none());
         Ok(())
     }
 
