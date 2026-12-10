@@ -4,6 +4,7 @@ mod activity;
 pub mod adapter;
 pub mod adapters;
 pub mod attribution;
+pub mod blame;
 pub mod burn;
 pub mod call_approval;
 pub mod call_policy;
