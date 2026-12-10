@@ -233,6 +233,10 @@ pub struct RoomiaApp {
     dropdown: Dropdown,
     /// The changed files of the jobs the open Merge queue list shows, per sealed head.
     merge_diffs: MergeDiffs,
+    /// Why the last click on a changed file did not open it (bad `editor.command`, a path
+    /// outside the room, a program that would not start). Cleared by the next open, a closed
+    /// list and another job.
+    open_error: Option<String>,
     /// Takes the keys while a dropdown is open, so Escape closes it.
     menu_focus: gpui::FocusHandle,
     quota_refresh: Refresh,
@@ -394,6 +398,7 @@ impl RoomiaApp {
             memory_cursor: 0,
             dropdown: Dropdown::default(),
             merge_diffs: MergeDiffs::default(),
+            open_error: None,
             menu_focus: cx.focus_handle(),
             quota_refresh: Refresh::default(),
             quota_refresh_task: None,
@@ -1162,6 +1167,7 @@ impl RoomiaApp {
         }
         if work.read_jobs {
             self.read_jobs(cx);
+            self.read_merge_diffs(cx);
         }
         if !work.read_memory {
             self.memory_input = MemoryInput::None;

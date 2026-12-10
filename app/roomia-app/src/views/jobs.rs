@@ -14,11 +14,14 @@ use super::{
     widgets::{Icon, button, hsla, note},
 };
 use crate::state::{
+    Details,
     job_read::{self, JobCommand},
     jobs::{
         Dot, JobDetail, Loaded, against_estimate, cancellable, duration, local_time, quota_line,
         result_label,
     },
+    merge::Diff,
+    open_external::{self, ProcessSpawner},
     settings::secs,
 };
 use crate::theme::Side;
@@ -369,6 +372,9 @@ impl RoomiaApp {
                 against_estimate(seconds, job.estimate_minutes),
             ))
             .child(actions)
+            .when_some(self.job_changed_files(&id, cx), |el, changes| {
+                el.child(section("Changes")).child(changes)
+            })
             .when_some(self.jobs.command_error(&id, now), |el, error| {
                 el.child(
                     div()
@@ -406,10 +412,84 @@ impl RoomiaApp {
             })
     }
 
+    /// The files of the job's sealed head, one clickable line each, while the job is in the
+    /// merge queue (read with the Merge queue's `MergeDiffs`). `None` when there is nothing to
+    /// list, so a landed job shows no section.
+    fn job_changed_files(&self, id: &str, cx: &mut Context<Self>) -> Option<Div> {
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return None;
+        };
+        let head = details
+            .merge
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)?
+            .head
+            .as_deref()?;
+        let diff = self.merge_diffs.get(head)?;
+        let theme = &self.theme;
+        let (s, c) = (&theme.sizes, &theme.colors);
+        let lines = diff.file_lines();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .text_size(px(s.text_small))
+                .child(
+                    div()
+                        .text_color(hsla(if matches!(diff, Diff::Failed(_)) {
+                            c.bad
+                        } else {
+                            c.muted
+                        }))
+                        .child(diff.summary()),
+                )
+                .children(lines.into_iter().zip(diff.paths()).enumerate().map(
+                    |(n, (line, path))| {
+                        div()
+                            .id(ElementId::NamedInteger("job-file".into(), n as u64))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font(self.fonts.mono.clone())
+                            .text_color(hsla(c.text))
+                            .cursor_pointer()
+                            .rounded(px(theme.radii.row))
+                            .hover(|style| style.bg(hsla(c.hover)))
+                            .child(line)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)),
+                            )
+                    },
+                ))
+                .when_some(self.open_error.clone(), |el, error| {
+                    el.child(div().text_color(hsla(c.bad)).child(error))
+                }),
+        )
+    }
+
+    /// A click on a changed file: opens it, resolved against the room's workspace folder, with
+    /// `editor.command` (the system's default app when it is empty). A failure shows under the
+    /// file list.
+    pub(super) fn open_in_editor(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(Details::Ready(details)) = self.shell.details() else {
+            return;
+        };
+        let base = details.workspace.clone();
+        let template = self.settings.editor.command.clone();
+        let mut spawner = ProcessSpawner {
+            system: |path: &Path| cx.open_with_system(path),
+        };
+        self.open_error = open_external::open(&mut spawner, &template, &base, path).err();
+        cx.notify();
+    }
+
     pub(super) fn toggle_job(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.open_error = None;
         if let Some(id) = self.jobs.toggle(id) {
             self.read_job_detail(id, cx);
         }
+        self.read_merge_diffs(cx);
         cx.notify();
     }
 

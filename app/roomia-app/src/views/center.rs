@@ -199,7 +199,7 @@ impl RoomiaApp {
             .flex()
             .child(card)
             .when_some(details.filter(|_| open), |el, details| {
-                el.child(deferred(self.top_menu(which, details)).with_priority(1))
+                el.child(deferred(self.top_menu(which, details, cx)).with_priority(1))
             })
             .into_any_element()
     }
@@ -223,7 +223,9 @@ impl RoomiaApp {
     /// While the Merge queue list is open: reads the changed files of each listed job not read
     /// yet, off the UI thread, once per sealed head (`MergeDiffs`).
     pub(super) fn read_merge_diffs(&mut self, cx: &mut Context<Self>) {
-        if self.dropdown.open() != Some(TopCard::MergeQueue) {
+        // The Jobs panel lists the changed files of its open job too.
+        let jobs_panel = self.shown_tab() == super::Tab::Jobs && self.jobs.open().is_some();
+        if self.dropdown.open() != Some(TopCard::MergeQueue) && !jobs_panel {
             return;
         }
         crate::crash::event("merge queue refresh");
@@ -265,6 +267,7 @@ impl RoomiaApp {
     }
 
     pub(super) fn close_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.open_error = None;
         if self.dropdown.close() {
             self.focus_pending = true;
             cx.notify();
@@ -296,7 +299,12 @@ impl RoomiaApp {
     }
 
     /// The open dropdown, under its card and as wide as it.
-    fn top_menu(&self, which: TopCard, details: &RoomDetails) -> AnyElement {
+    fn top_menu(
+        &self,
+        which: TopCard,
+        details: &RoomDetails,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -349,8 +357,11 @@ impl RoomiaApp {
             .children(
                 rows.iter()
                     .enumerate()
-                    .map(|(index, row)| self.menu_row(index, row)),
+                    .map(|(index, row)| self.menu_row(index, row, cx)),
             )
+            .when_some(self.open_error.clone(), |el, error| {
+                el.child(caption(error).text_color(hsla(c.bad)))
+            })
             .when_some(foot, |el, foot| el.child(caption(foot)))
             .into_any_element()
     }
@@ -358,7 +369,7 @@ impl RoomiaApp {
     /// A queue entry: dot, id, title, agent and model, state, then a note line (why it is
     /// parked), its changes and one line per changed file. The dot of the entry under test
     /// pulses.
-    fn menu_row(&self, index: usize, row: &MenuRow) -> Div {
+    fn menu_row(&self, index: usize, row: &MenuRow, cx: &mut Context<Self>) -> Div {
         let theme = &self.theme;
         let c = &theme.colors;
         let s = &theme.sizes;
@@ -445,11 +456,24 @@ impl RoomiaApp {
             .when_some(row.changes.as_deref(), |el, changes| {
                 el.child(detail_diff(changes))
             })
-            .children(row.files.iter().map(|file| {
-                detail_diff(file)
-                    .font(self.fonts.mono.clone())
-                    .text_color(hsla(c.muted))
-            }))
+            .children(
+                row.files
+                    .iter()
+                    .zip(&row.paths)
+                    .enumerate()
+                    .map(|(n, (file, path))| {
+                        let path = path.clone();
+                        detail_diff(file)
+                            .font(self.fonts.mono.clone())
+                            .text_color(hsla(c.muted))
+                            .id(SharedString::from(format!("merge-file-{index}-{n}")))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(hsla(c.hover)))
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open_in_editor(&path, cx)),
+                            )
+                    }),
+            )
     }
 
     fn pane_tint(&self) -> Color {
