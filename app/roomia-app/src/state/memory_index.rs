@@ -61,6 +61,8 @@ pub struct Derived {
     pub entries: Memo<(u64, BulletinFilter), Arc<Vec<BulletinEntry>>>,
     pub agents: Memo<u64, Arc<Vec<String>>>,
     pub outcomes: Memo<u64, Arc<Vec<String>>>,
+    /// The graph filter's `writer` values (`MemoryTab::graph_writers`).
+    pub writers: Memo<u64, Arc<Vec<String>>>,
 }
 
 impl std::fmt::Debug for Derived {

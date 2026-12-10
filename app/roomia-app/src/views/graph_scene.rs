@@ -624,7 +624,7 @@ pub(super) fn build_scene(
         let quiet = hover.is_some() && !lit_here;
         let p = at(index);
         let text: SharedString = if hovered {
-            let hidden = hidden_neighbors(index, &graph.edges, &graph.visible_mask);
+            let hidden = hidden_neighbors(index, &graph.neighbours, &graph.visible_mask);
             if hidden > 0 {
                 format!("{} (+{hidden} hidden)", info.title).into()
             } else {
@@ -1300,7 +1300,8 @@ mod tests {
         REALISTIC_MIX, print_table, realistic_folders, realistic_vault, synthetic_notes,
         synthetic_notes_worded,
     };
-    use crate::state::memory::{Viewport, note_title};
+    use crate::state::memory::{Snapshot, Viewport, note_title};
+    use crate::views::memory_graph::card_notes;
     use roomia_core::vault::{note::Note, stale::Staleness};
     use std::collections::BTreeSet;
     use std::time::Instant;
@@ -2473,40 +2474,27 @@ mod tests {
         )
     }
 
-    /// What the view's `prepare_map_level` costs the UI thread on every apply: `card_notes`
-    /// (mirrored here, as it is private to `memory_graph` and needs a `Snapshot`: a path clone, the
-    /// folder name, the score and the rank per node) and the `MapLevel` built from them. Returns
-    /// the two times in ms and the level.
-    fn apply_ui_cost(graph: &GraphState, notes: &[MemoryNote]) -> (f64, f64, MapLevel) {
+    /// What the view's `prepare_map_level` costs the UI thread on every apply: the real
+    /// `memory_graph::card_notes` and the `MapLevel` built from them. Returns the two times in
+    /// ms and the level.
+    fn apply_ui_cost(graph: &GraphState, snapshot: &Snapshot) -> (f64, f64, MapLevel) {
         let started = Instant::now();
-        let info = graph.whole_info();
-        let importance = graph.whole_importance();
-        let cards: Vec<(String, String, f32, u32)> = info
-            .iter()
-            .enumerate()
-            .map(|(index, info)| {
-                (
-                    notes[index].path.clone(),
-                    info.folder.to_string(),
-                    importance.score_of(index),
-                    importance.rank_of(index),
-                )
-            })
-            .collect();
+        let cards = card_notes(snapshot, graph);
         let cards_ms = started.elapsed().as_secs_f64() * 1000.0;
         let started = Instant::now();
+        let info = graph.whole_info();
         let map = graph.map().cloned().expect("the graph has a map");
         let map_notes: Vec<map_level::MapNote> = cards
             .iter()
             .enumerate()
-            .map(|(index, (key, folder, score, rank))| map_level::MapNote {
-                folder,
+            .map(|(index, note)| map_level::MapNote {
+                folder: &note.folder,
                 // FNV-1a over the key, as `memory_graph::key_hash`.
-                salt: key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                salt: note.key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
                     (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
                 }),
-                rank: *rank,
-                score: *score,
+                rank: note.rank,
+                score: note.score,
                 faded: info[index].faded,
             })
             .collect();
@@ -2537,6 +2525,13 @@ mod tests {
         let mut sim_line = String::new();
         for n in [5_000usize, 25_000, 50_000] {
             let notes = realistic_vault(n, 42);
+            let snapshot = Snapshot::new(
+                std::path::PathBuf::from("/tmp/vault"),
+                notes.clone(),
+                false,
+                Vec::new(),
+                0,
+            );
             for (profile, knobs, high) in profiles() {
                 let started = Instant::now();
                 let prepared = PreparedGraph::build(&notes, &[], (0..notes.len()).collect(), 0);
@@ -2564,7 +2559,7 @@ mod tests {
                 let biome_ms = started.elapsed().as_secs_f64() * 1000.0;
                 drop(map_notes);
                 // What the UI thread pays per apply: `card_notes` and the Map level.
-                let (cards_ms, level_ms, level) = apply_ui_cost(&graph, &notes);
+                let (cards_ms, level_ms, level) = apply_ui_cost(&graph, &snapshot);
                 graph.map_level = Some(std::rc::Rc::new(level));
 
                 // Time to the first Region-level frame: physics publishes, the camera fits and

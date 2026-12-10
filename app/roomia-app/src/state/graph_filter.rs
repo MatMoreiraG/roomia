@@ -274,25 +274,15 @@ pub fn visible_counts(mask: &[bool]) -> (usize, usize) {
     (mask.iter().filter(|&&visible| visible).count(), mask.len())
 }
 
-/// How many distinct nodes next to `node` are hidden by `mask`. Duplicate edges count once.
-pub fn hidden_neighbors(node: usize, edges: &[(usize, usize)], mask: &[bool]) -> usize {
-    let mut hidden = BTreeSet::new();
-    for &(from, to) in edges {
-        let other = if from == node {
-            Some(to)
-        } else if to == node {
-            Some(from)
-        } else {
-            None
-        };
-        if let Some(other) = other
-            && other != node
-            && mask.get(other).is_some_and(|&visible| !visible)
-        {
-            hidden.insert(other);
-        }
-    }
-    hidden.len()
+/// How many distinct nodes next to `node` are hidden by `mask`. `neighbours` is the graph's
+/// adjacency (`GraphState::neighbours`: sorted, each node once, no self-links).
+pub fn hidden_neighbors(node: usize, neighbours: &[Vec<usize>], mask: &[bool]) -> usize {
+    neighbours.get(node).map_or(0, |linked| {
+        linked
+            .iter()
+            .filter(|&&other| other != node && mask.get(other).is_some_and(|&visible| !visible))
+            .count()
+    })
 }
 
 /// Whether the note's `status` marks it inactive.
@@ -505,10 +495,57 @@ mod tests {
         let mask = [true, false, false, true];
         assert_eq!(visible_counts(&mask), (2, 4));
         let edges = [(0, 1), (0, 2), (0, 2), (2, 3), (1, 2)];
+        let (_, neighbours, _) = crate::state::graph_prepare::link_lists(4, &edges);
         // Node 0 touches hidden 1 and 2 (deduplicated); 3 is not adjacent to 0.
-        assert_eq!(hidden_neighbors(0, &edges, &mask), 2);
-        assert_eq!(hidden_neighbors(3, &edges, &mask), 1);
-        assert_eq!(hidden_neighbors(1, &edges, &mask), 1);
+        assert_eq!(hidden_neighbors(0, &neighbours, &mask), 2);
+        assert_eq!(hidden_neighbors(3, &neighbours, &mask), 1);
+        assert_eq!(hidden_neighbors(1, &neighbours, &mask), 1);
+    }
+
+    /// The edge scan `hidden_neighbors` replaced.
+    fn hidden_neighbors_by_edges(node: usize, edges: &[(usize, usize)], mask: &[bool]) -> usize {
+        let mut hidden = BTreeSet::new();
+        for &(from, to) in edges {
+            let other = if from == node {
+                Some(to)
+            } else if to == node {
+                Some(from)
+            } else {
+                None
+            };
+            if let Some(other) = other
+                && other != node
+                && mask.get(other).is_some_and(|&visible| !visible)
+            {
+                hidden.insert(other);
+            }
+        }
+        hidden.len()
+    }
+
+    #[test]
+    fn hidden_neighbors_match_the_edge_scan() {
+        // Duplicates, both directions, a self-link and a short mask.
+        let edges = [
+            (0, 1),
+            (1, 0),
+            (0, 2),
+            (0, 2),
+            (2, 2),
+            (2, 3),
+            (4, 0),
+            (1, 2),
+            (3, 5),
+        ];
+        let mask = [true, false, false, true, false];
+        let (_, neighbours, _) = crate::state::graph_prepare::link_lists(6, &edges);
+        for node in 0..8 {
+            assert_eq!(
+                hidden_neighbors(node, &neighbours, &mask),
+                hidden_neighbors_by_edges(node, &edges, &mask),
+                "node {node}"
+            );
+        }
     }
 
     #[test]
