@@ -1355,6 +1355,10 @@ fn run_call(
     let used_tokens = measurement
         .as_ref()
         .map_or(0, |measurement| roles::weighted_tokens(measurement.usage));
+    // A turn that finished past the cap has no failure note yet: name the files it wrote too.
+    let cap_note = failure_note
+        .clone()
+        .or_else(|| hard_cap.as_ref().and_then(|_| left_behind()));
     let (unchanged, changes, warning) = match report {
         Some(report) => (report.unchanged, report.changes, report.warning),
         None => (false, None, None),
@@ -1424,7 +1428,12 @@ fn run_call(
         seconds,
     };
     if let Some(cap) = hard_cap {
-        return Err(stopped.stop(anyhow::Error::new(cap), did_work));
+        let error = anyhow::Error::new(cap);
+        let error = match cap_note {
+            Some(note) => error.context(note),
+            None => error,
+        };
+        return Err(stopped.stop(error, did_work));
     }
     let result = match result {
         Err(error) => Err(stopped.stop(error, did_work)),
