@@ -5,7 +5,7 @@
 //! Claude Code loads a channel only from a plugin (`--channels plugin:…`) or, behind a
 //! confirmation screen, from a server in its own MCP config (a project `.mcp.json` or its local
 //! scope; `--dangerously-load-development-channels server:…`), not from `--mcp-config`. So
-//! `roomia lead` installs the local `roomia-channel` plugin (`channel_plugin`) or, on a version
+//! `roomia lead` installs the local `roomia` plugin (`channel_plugin`) or, on a version
 //! before [`PLUGIN_VERSION`] or when that fails, registers `roomia` in local scope with
 //! `claude mcp`. Both run with the leader's config dir and in the folder the leader starts in.
 
@@ -65,7 +65,7 @@ const PLUGIN_VERSION: (u32, u32, u32) = (2, 1, 341);
 pub(crate) enum Channel {
     /// No job notices: roomia's server comes by `--mcp-config`.
     Off,
-    /// The `roomia-channel` plugin, by `--channels`.
+    /// The `roomia` plugin, by `--channels`.
     Plugin,
     /// The local-scope `roomia` entry, by `--dangerously-load-development-channels`.
     Server,

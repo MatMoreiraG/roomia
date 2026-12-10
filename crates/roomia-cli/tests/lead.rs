@@ -123,7 +123,7 @@ fn run(command: &mut Command) -> Result<std::process::Output> {
 
 /// The fake `claude` answers `--version` and keeps one local-scope `roomia` entry per config dir
 /// for `claude mcp get`, `add-json` and `remove`, and the `roomia-local` marketplace and one
-/// local-scope install of `roomia-channel` (its folder and whether it is enabled) per config dir
+/// local-scope installs (the folder and whether each is enabled) per config dir
 /// for `claude plugin`, logging each `mcp` and `plugin` call with its folder and config dir to
 /// `claude.mcp`. `FAKE_PLUGIN_FAIL=install` (or another `plugin` subcommand) makes that fail.
 const FAKE_CLAUDE: &str = r##"#!/bin/sh
@@ -136,7 +136,7 @@ if [ "$1" = plugin ]; then
     printf '%s|%s|%s\n' "$PWD" "${CLAUDE_CONFIG_DIR-}" "$*" >> "$HOME/claude.mcp"
     config="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
     market="$config/marketplace-roomia-local"
-    plugin="$config/plugin-roomia-channel"
+    plugin="$config/plugin-roomia"
     if [ "$FAKE_PLUGIN_FAIL" = "$2" ]; then
         echo 'plugin command failed' >&2
         exit 1
@@ -153,7 +153,7 @@ if [ "$1" = plugin ]; then
             exit 0 ;;
         add)
             if [ ! -f "$4/.claude-plugin/marketplace.json" ] \
-                || [ ! -f "$4/roomia-channel/.claude-plugin/plugin.json" ]; then
+                || [ ! -f "$4/roomia/.claude-plugin/plugin.json" ]; then
                 echo "no marketplace at $4" >&2
                 exit 1
             fi
@@ -165,33 +165,54 @@ if [ "$1" = plugin ]; then
             exit 0 ;;
         esac ;;
     list)
-        if [ -f "$plugin" ]; then
-            printf '[{"id":"roomia-channel@roomia-local","scope":"local","projectPath":"%s","enabled":%s}]\n' \
-                "$(sed -n 1p "$plugin")" "$(sed -n 2p "$plugin")"
-        else
-            echo '[]'
-        fi
+        printf '['
+        separator=
+        for name in roomia roomia-channel; do
+            entry="$config/plugin-$name"
+            [ -f "$entry" ] || continue
+            printf '%s{"id":"%s@roomia-local","scope":"local","projectPath":"%s","enabled":%s}' \
+                "$separator" "$name" "$(sed -n 1p "$entry")" "$(sed -n 2p "$entry")"
+            separator=,
+        done
+        printf ']\n'
         exit 0 ;;
     install)
-        [ "$3 $4 $5" = 'roomia-channel@roomia-local --scope local' ] || exit 2
+        [ "$3 $4 $5" = 'roomia@roomia-local --scope local' ] || exit 2
         if [ ! -f "$market" ]; then
             echo 'Marketplace roomia-local not found' >&2
             exit 1
         fi
+        dir="$(cat "$market")"
+        if [ ! -f "$dir/roomia/.claude-plugin/plugin.json" ] \
+            || ! grep -q '"source": "./roomia"' "$dir/.claude-plugin/marketplace.json"; then
+            echo 'Plugin roomia@roomia-local not found' >&2
+            exit 1
+        fi
         if [ -f "$plugin" ]; then
-            echo 'Plugin roomia-channel@roomia-local is already installed' >&2
+            echo 'Plugin roomia@roomia-local is already installed' >&2
             exit 1
         fi
         printf '%s\ntrue\n' "$PWD" > "$plugin"
         exit 0 ;;
     enable|disable)
-        [ "$3 $4 $5" = 'roomia-channel@roomia-local --scope local' ] || exit 2
+        [ "$4 $5" = '--scope local' ] || exit 2
+        case "$3" in
+        roomia@roomia-local) ;;
+        roomia-channel@roomia-local) plugin="$config/plugin-roomia-channel" ;;
+        *) exit 2 ;;
+        esac
         [ -f "$plugin" ] || exit 1
         value=true
         [ "$2" = disable ] && value=false
         printf '%s\n%s\n' "$(sed -n 1p "$plugin")" "$value" > "$plugin.new"
         mv "$plugin.new" "$plugin"
         exit 0 ;;
+    uninstall)
+        [ "$3 $4 $5" = 'roomia-channel@roomia-local --scope local' ] || exit 2
+        legacy="$config/plugin-roomia-channel"
+        [ "$(sed -n 1p "$legacy")" = "$PWD" ] || exit 1
+        rm "$legacy"
+        exit $? ;;
     esac
     exit 2
 fi
@@ -307,7 +328,7 @@ fn stderr(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-const PLUGIN_CHANNEL: [&str; 2] = ["--channels", "plugin:roomia-channel@roomia-local"];
+const PLUGIN_CHANNEL: [&str; 2] = ["--channels", "plugin:roomia@roomia-local"];
 const DEV_CHANNEL: [&str; 2] = ["--dangerously-load-development-channels", "server:roomia"];
 
 #[test]
@@ -344,7 +365,7 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../channel-plugin");
     for file in [
         ".claude-plugin/marketplace.json",
-        "roomia-channel/.claude-plugin/plugin.json",
+        "roomia/.claude-plugin/plugin.json",
     ] {
         assert_eq!(
             fs::read_to_string(marketplace.join(file))?,
@@ -358,7 +379,7 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
             "plugin list --json".to_owned(),
             "plugin marketplace list --json".to_owned(),
             format!("plugin marketplace add {}", marketplace.display()),
-            "plugin install roomia-channel@roomia-local --scope local".to_owned(),
+            "plugin install roomia@roomia-local --scope local".to_owned(),
             "mcp get roomia".to_owned(),
             "mcp remove --scope local roomia".to_owned(),
         ]
@@ -384,7 +405,7 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
         [
             "mcp get roomia",
             "plugin list --json",
-            "plugin disable roomia-channel@roomia-local --scope local"
+            "plugin disable roomia@roomia-local --scope local"
         ]
     );
     let output = run(&mut claude.lead("2.1.341", &[]))?;
@@ -394,10 +415,71 @@ fn claude_lead_installs_the_channel_plugin_in_local_scope_and_drops_the_old_entr
         claude.mcp_calls(),
         [
             "plugin list --json",
-            "plugin enable roomia-channel@roomia-local --scope local",
+            "plugin enable roomia@roomia-local --scope local",
             "mcp get roomia"
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn claude_lead_migrates_the_legacy_channel_plugin_in_local_scope() -> Result<()> {
+    let claude = Claude::new()?;
+    let marketplace = claude
+        .fixture
+        .home()
+        .join(".local/share/roomia/channel-plugin");
+    fs::create_dir_all(marketplace.join(".claude-plugin"))?;
+    fs::write(
+        marketplace.join(".claude-plugin/marketplace.json"),
+        r#"{"name":"roomia-local","plugins":[{"name":"roomia-channel","source":"./roomia-channel"}]}"#,
+    )?;
+    fs::write(
+        claude.config.join("marketplace-roomia-local"),
+        marketplace.to_str().unwrap(),
+    )?;
+    let legacy = claude.config.join("plugin-roomia-channel");
+    let current = claude.config.join("plugin-roomia");
+    let enabled = format!("{}\ntrue\n", claude.work.display());
+    fs::write(&legacy, &enabled)?;
+
+    let output = run(claude
+        .lead("2.1.341", &[])
+        .env("FAKE_PLUGIN_FAIL", "uninstall"))?;
+    let message = stderr(&output);
+    assert!(
+        message.contains("plugin uninstall roomia-channel@roomia-local"),
+        "{message}"
+    );
+    assert!(message.contains("development channel flag"), "{message}");
+    assert_eq!(claude.fixture.session_args("claude"), DEV_CHANNEL);
+    assert!(legacy.is_file());
+    assert!(!current.exists());
+    let calls = claude.mcp_calls();
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.starts_with("plugin install ")),
+        "{calls:?}"
+    );
+
+    let output = run(&mut claude.lead("2.1.341", &[]))?;
+    assert_eq!(stderr(&output), "");
+    assert_eq!(claude.fixture.session_args("claude"), PLUGIN_CHANNEL);
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(current)?, enabled);
+    assert_eq!(
+        claude.mcp_calls(),
+        [
+            "plugin list --json",
+            "plugin uninstall roomia-channel@roomia-local --scope local",
+            "plugin marketplace list --json",
+            "plugin install roomia@roomia-local --scope local",
+            "mcp get roomia",
+            "mcp remove --scope local roomia",
+        ]
+    );
+    assert_eq!(claude.entry(), None);
     Ok(())
 }
 
@@ -424,10 +506,7 @@ fn claude_lead_falls_back_to_the_development_channel_when_the_plugin_fails() -> 
     assert!(claude.entry().is_some());
     let calls = claude.mcp_calls();
     assert_eq!(calls.len(), 6, "{calls:?}");
-    assert_eq!(
-        calls[3],
-        "plugin install roomia-channel@roomia-local --scope local"
-    );
+    assert_eq!(calls[3], "plugin install roomia@roomia-local --scope local");
     assert_eq!(calls[4], "mcp get roomia");
     assert!(calls[5].starts_with("mcp add-json --scope local roomia {"));
     Ok(())

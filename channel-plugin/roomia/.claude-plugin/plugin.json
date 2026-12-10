@@ -1,9 +1,9 @@
 {
-  "name": "roomia-channel",
+  "name": "roomia",
   "version": "0.1.0",
   "description": "Roomia channel for a Claude Code leader session",
   "mcpServers": {
-    "roomia": {
+    "room": {
       "command": "roomia",
       "args": ["--room", "${ROOMIA_CHANNEL_ROOM}", "mcp", "--claude-channel"],
       "env": {
@@ -12,5 +12,5 @@
       }
     }
   },
-  "channels": [{ "server": "roomia" }]
+  "channels": [{ "server": "room" }]
 }

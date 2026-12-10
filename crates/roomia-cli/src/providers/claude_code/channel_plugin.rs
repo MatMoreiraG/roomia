@@ -1,5 +1,5 @@
 //! The local plugin that loads Roomia's channel into a Claude Code leader without the
-//! development-channels confirmation screen: `roomia-channel` in the marketplace `roomia-local`
+//! development-channels confirmation screen: `roomia` in the marketplace `roomia-local`
 //! (`channel-plugin/` in the repository, embedded here). `roomia lead` writes the marketplace into
 //! roomia's data dir, adds it with `claude plugin marketplace add`, and installs the plugin in
 //! local scope in the folder the leader starts in, all with the leader's program, environment
@@ -19,13 +19,14 @@ use serde_json::Value;
 use super::job_channel::{first_line, run_claude};
 
 /// `--channels plugin:ID` loads the channel from the installed plugin.
-pub(crate) const ID: &str = "roomia-channel@roomia-local";
+pub(crate) const ID: &str = "roomia@roomia-local";
+const LEGACY_ID: &str = "roomia-channel@roomia-local";
 const MARKETPLACE: &str = "roomia-local";
 
 const MARKETPLACE_JSON: &str =
     include_str!("../../../../../channel-plugin/.claude-plugin/marketplace.json");
 const PLUGIN_JSON: &str =
-    include_str!("../../../../../channel-plugin/roomia-channel/.claude-plugin/plugin.json");
+    include_str!("../../../../../channel-plugin/roomia/.claude-plugin/plugin.json");
 
 /// The variables the plugin's server reads (`plugin.json`); `roomia lead` sets them on Claude Code.
 pub(crate) const ROOM_VAR: &str = "ROOMIA_CHANNEL_ROOM";
@@ -44,8 +45,8 @@ pub(crate) fn directory(home: &Path) -> PathBuf {
 /// Writes the marketplace files into `dir`, leaving files that are already current alone.
 fn materialize(dir: &Path) -> Result<(), String> {
     for (path, text) in [
+        ("roomia/.claude-plugin/plugin.json", PLUGIN_JSON),
         (".claude-plugin/marketplace.json", MARKETPLACE_JSON),
-        ("roomia-channel/.claude-plugin/plugin.json", PLUGIN_JSON),
     ] {
         let path = dir.join(path);
         if fs::read_to_string(&path).is_ok_and(|current| current == text) {
@@ -68,18 +69,27 @@ enum Installed {
     Unknown,
 }
 
-/// Makes the plugin installed and enabled in local scope for the leader's folder: adds the
-/// marketplace when Claude Code does not list it, then installs (or enables) the plugin. Does
-/// nothing when the plugin is already enabled there.
+/// Removes the legacy local install and makes the current plugin available and enabled in the
+/// leader's folder.
 pub(crate) fn ensure(base: &Command, home: &Path) -> Result<(), String> {
-    match installed(base) {
+    let plugins = list(base, &["plugin", "list", "--json"]).unwrap_or(Value::Null);
+    let folder = leader_folder(base);
+    let local = || local_installations(&plugins, folder.as_deref());
+    if local().any(|entry| entry["id"].as_str() == Some(LEGACY_ID)) {
+        run(
+            base,
+            &["plugin", "uninstall", LEGACY_ID, "--scope", "local"],
+        )?;
+    }
+    match installed(local(), ID) {
         Installed::Enabled => return Ok(()),
         Installed::Disabled => return enable(base),
         Installed::Unknown => {}
     }
+    let dir = directory(home);
+    // An existing registration reads the marketplace manifest from this directory.
+    materialize(&dir)?;
     if !marketplace_added(base) {
-        let dir = directory(home);
-        materialize(&dir)?;
         let dir = dir.display().to_string();
         tolerating_already(run(base, &["plugin", "marketplace", "add", &dir]))?;
     }
@@ -89,15 +99,19 @@ pub(crate) fn ensure(base: &Command, home: &Path) -> Result<(), String> {
     }
 }
 
-/// With job notices off, disables the plugin where it is enabled for the leader's folder, so a
-/// launch without `ROOMIA_CHANNEL_ROOM` does not start its server. Says nothing when Claude Code
-/// cannot list plugins.
+/// With job notices off, disables either version of the plugin in the leader's folder, so a
+/// launch without `ROOMIA_CHANNEL_ROOM` does not start its server.
 pub(crate) fn disable_leftover(base: &Command) {
-    if installed(base) != Installed::Enabled {
+    let Some(plugins) = list(base, &["plugin", "list", "--json"]) else {
         return;
-    }
-    if let Err(reason) = run(base, &["plugin", "disable", ID, "--scope", "local"]) {
-        eprintln!("roomia: could not disable the Roomia channel plugin: {reason}");
+    };
+    let folder = leader_folder(base);
+    for id in [ID, LEGACY_ID] {
+        if installed(local_installations(&plugins, folder.as_deref()), id) == Installed::Enabled
+            && let Err(reason) = run(base, &["plugin", "disable", id, "--scope", "local"])
+        {
+            eprintln!("roomia: could not disable the Roomia channel plugin: {reason}");
+        }
     }
 }
 
@@ -113,23 +127,9 @@ fn tolerating_already(result: Result<(), String>) -> Result<(), String> {
     }
 }
 
-fn installed(base: &Command) -> Installed {
-    let Some(list) = list(base, &["plugin", "list", "--json"]) else {
-        return Installed::Unknown;
-    };
-    let folder = leader_folder(base);
-    parse_installed(&list, folder.as_deref())
-}
-
-/// Reads the `claude plugin list --json` entry for [`ID`] in local scope. An entry with a
-/// `projectPath` counts only for that folder; anything not recognized is `Unknown`, so the
-/// install runs and Claude Code decides.
-fn parse_installed(list: &Value, folder: Option<&Path>) -> Installed {
-    let same_folder = |path: &str| folder.is_some_and(|folder| same_path(Path::new(path), folder));
-    entries(list)
-        .filter(|entry| entry["id"].as_str() == Some(ID))
-        .filter(|entry| entry["scope"].as_str() == Some("local"))
-        .filter(|entry| entry["projectPath"].as_str().is_none_or(same_folder))
+fn installed<'a>(local: impl Iterator<Item = &'a Value>, id: &str) -> Installed {
+    local
+        .filter(|entry| entry["id"].as_str() == Some(id))
         .find_map(|entry| entry["enabled"].as_bool())
         .map_or(Installed::Unknown, |enabled| {
             if enabled {
@@ -138,6 +138,18 @@ fn parse_installed(list: &Value, folder: Option<&Path>) -> Installed {
                 Installed::Disabled
             }
         })
+}
+
+/// An entry with a `projectPath` belongs only to that folder.
+fn local_installations<'a>(
+    list: &'a Value,
+    folder: Option<&Path>,
+) -> impl Iterator<Item = &'a Value> {
+    let same_folder =
+        move |path: &str| folder.is_some_and(|folder| same_path(Path::new(path), folder));
+    entries(list)
+        .filter(|entry| entry["scope"].as_str() == Some("local"))
+        .filter(move |entry| entry["projectPath"].as_str().is_none_or(same_folder))
 }
 
 fn marketplace_added(base: &Command) -> bool {
@@ -233,8 +245,8 @@ mod tests {
             ID
         );
         assert_eq!(plugin["name"], marketplace["plugins"][0]["name"]);
-        assert_eq!(plugin["channels"], json!([{"server": "roomia"}]));
-        let server = &plugin["mcpServers"]["roomia"];
+        assert_eq!(plugin["channels"], json!([{"server": "room"}]));
+        let server = &plugin["mcpServers"]["room"];
         assert!(server["args"].to_string().contains(ROOM_VAR));
         assert!(server["env"].to_string().contains(APP_RECORD_VAR));
         assert_eq!(server["args"][3], super::super::job_channel::FLAG);
@@ -244,7 +256,7 @@ mod tests {
     fn materializes_the_marketplace_once() {
         let dir = tempfile::tempdir().unwrap();
         materialize(dir.path()).unwrap();
-        let plugin = dir.path().join("roomia-channel/.claude-plugin/plugin.json");
+        let plugin = dir.path().join("roomia/.claude-plugin/plugin.json");
         assert_eq!(fs::read_to_string(&plugin).unwrap(), PLUGIN_JSON);
         fs::write(&plugin, "old").unwrap();
         materialize(dir.path()).unwrap();
@@ -261,7 +273,7 @@ mod tests {
             }
             entry
         };
-        let read = |list: Value| parse_installed(&list, Some(folder));
+        let read = |list: Value| installed(local_installations(&list, Some(folder)), ID);
         assert_eq!(
             read(json!([entry("local", Some("/work"), true)])),
             Installed::Enabled
