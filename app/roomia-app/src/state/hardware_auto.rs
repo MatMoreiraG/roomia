@@ -68,6 +68,15 @@ impl Dial {
     }
 }
 
+/// The three dials on their own: what Auto remembers between launches
+/// (`hardware_auto_store`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AutoDials {
+    pub graph: Preset,
+    pub motion: Preset,
+    pub live: Preset,
+}
+
 /// The Auto controller: current preset per dial plus the hysteresis, probe back-off and
 /// system-load streak state. `now_s` arguments are seconds on any monotonic clock the
 /// caller chooses; only differences between calls matter.
@@ -258,6 +267,25 @@ impl AutoController {
             Dial::Motion => self.motion,
             Dial::Live => self.live,
         }
+    }
+
+    /// The three dials as they stand now.
+    pub fn dials(&self) -> AutoDials {
+        AutoDials {
+            graph: self.graph,
+            motion: self.motion,
+            live: self.live,
+        }
+    }
+
+    /// Starts from remembered dials instead of the probe: each one is capped at `High` (a start
+    /// is never `Max`, as in [`AutoController::new`]) and clamped into `bounds`. The first-start
+    /// probe counts as done, so a later [`AutoController::first_start_probe`] changes nothing.
+    pub fn set_dials(&mut self, dials: AutoDials) {
+        self.set_preset(Dial::Graph, dials.graph.min(Preset::High));
+        self.set_preset(Dial::Motion, dials.motion.min(Preset::High));
+        self.set_preset(Dial::Live, dials.live.min(Preset::High));
+        self.probe_applied = true;
     }
 
     /// Sets `dial` to `preset`, clamped into `bounds` so the invariant always holds.
@@ -616,6 +644,44 @@ mod tests {
         assert_eq!(swapped.graph, Preset::High);
         swapped.set_preset(Dial::Graph, Preset::Light);
         assert_eq!(swapped.graph, Preset::Light);
+    }
+
+    #[test]
+    fn remembered_dials_are_clamped_into_the_bounds_and_never_start_at_max() {
+        let bounds = AutoBounds {
+            floor: Preset::Medium,
+            ceiling: Preset::Max,
+        };
+        let mut controller = AutoController::new(bounds);
+        controller.set_dials(AutoDials {
+            graph: Preset::Max,
+            motion: Preset::Light,
+            live: Preset::Medium,
+        });
+        assert_eq!(
+            controller.dials(),
+            AutoDials {
+                graph: Preset::High,
+                motion: Preset::Medium,
+                live: Preset::Medium,
+            }
+        );
+        // Remembered dials replace the probe: a weak-machine sample changes nothing after.
+        assert!(!controller.first_start_probe(&sample(Some(64), Some(9.0))));
+        assert_eq!(controller.graph, Preset::High);
+
+        let mut low = AutoController::new(AutoBounds {
+            floor: Preset::Light,
+            ceiling: Preset::Medium,
+        });
+        low.set_dials(AutoDials {
+            graph: Preset::High,
+            motion: Preset::Max,
+            live: Preset::Light,
+        });
+        assert_eq!(low.graph, Preset::Medium);
+        assert_eq!(low.motion, Preset::Medium);
+        assert_eq!(low.live, Preset::Light);
     }
 
     #[test]

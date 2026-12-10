@@ -339,12 +339,13 @@ impl RoomiaApp {
             (None, Some(path)) => ThemeNote::File(path),
             (None, None) => ThemeNote::Default,
         };
-        // The Auto driver, and its status line in a shared cell the Settings window reads.
+        // The Auto driver, and its status line in a shared cell the Settings window reads. Auto
+        // starts from the dials it remembered in the cache folder, else from the probe.
         let auto = AutoDriver::new(
             &options.hardware,
-            (options.hardware.level == crate::state::hardware::HardwareLevel::Auto)
-                .then(sysload::first_start_probe)
-                .as_ref(),
+            crate::state::hardware_auto_store::default_path()
+                .map(crate::state::hardware_auto_store::AutoStore::open),
+            || Some(sysload::first_start_probe()),
             std::env::var_os("ROOMIA_FRAME_STATS").is_some(),
         );
         let auto_status = Arc::new(Mutex::new(auto.status_line()));

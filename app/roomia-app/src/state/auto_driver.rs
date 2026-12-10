@@ -1,11 +1,17 @@
 //! The running app's side of Auto mode (H4b): owns the [`AutoController`], the knobs in effect and
 //! the knobs waiting for a gesture to end, and the once-a-second frame statistics line.
 //!
-//! Pure: no GPUI and no clock of its own. The caller passes `now_s` (seconds on any monotonic
+//! No GPUI and no clock of its own. The caller passes `now_s` (seconds on any monotonic
 //! clock) and says whether a drag, pan or zoom is running.
+//!
+//! Persistence: with an [`AutoStore`], Auto starts from the dials it remembered last time
+//! (`hardware-auto.toml` in the cache folder), or from the first-start probe when none are
+//! remembered, and [`AutoDriver::take_pending`] (the periodic poll, never the render path) writes
+//! the dials back when they changed. Nothing here ever writes `hardware.toml`.
 
 use super::hardware::{HardwareConfig, HardwareLevel, Knobs};
 use super::hardware_auto::{AutoController, Dial};
+use super::hardware_auto_store::AutoStore;
 use super::sysload::SysSample;
 
 /// Seconds between two statistics lines.
@@ -35,17 +41,34 @@ pub struct AutoDriver {
     stats_at: f64,
     /// Whether to return a statistics line (`ROOMIA_FRAME_STATS`).
     stats_on: bool,
+    /// Where the dials are remembered between launches; `None` remembers nothing.
+    store: Option<AutoStore>,
+    /// The latest `now_s` seen by [`AutoDriver::finish_render`] or [`AutoDriver::sys`].
+    now_s: f64,
 }
 
 impl AutoDriver {
-    /// Starts from the file's config. `probe` is the first-start system sample, applied to the
-    /// starting level when Auto is on.
-    pub fn new(config: &HardwareConfig, probe: Option<&SysSample>, stats_on: bool) -> Self {
-        let mut controller = AutoController::from_config(config);
-        if let Some(sample) = probe {
-            controller.first_start_probe(sample);
-        }
+    /// Starts from the file's config. When Auto is on, the dials start from the ones `store`
+    /// remembers (clamped into `[auto]`); only when it remembers none is `probe` called for the
+    /// first-start system sample. `[custom]` pins win over either.
+    pub fn new(
+        config: &HardwareConfig,
+        store: Option<AutoStore>,
+        probe: impl FnOnce() -> Option<SysSample>,
+        stats_on: bool,
+    ) -> Self {
         let auto = config.level == HardwareLevel::Auto;
+        let mut controller = AutoController::from_config(config);
+        if auto {
+            match store.as_ref().and_then(AutoStore::stored) {
+                Some(dials) => controller.set_dials(dials),
+                None => {
+                    if let Some(sample) = probe() {
+                        controller.first_start_probe(&sample);
+                    }
+                }
+            }
+        }
         let mut driver = Self {
             controller,
             auto,
@@ -55,6 +78,8 @@ impl AutoDriver {
             window: Window::default(),
             stats_at: 0.0,
             stats_on,
+            store,
+            now_s: 0.0,
         };
         driver.active = driver.effective(config);
         driver
@@ -90,7 +115,7 @@ impl AutoDriver {
     /// When Auto was on and still is, the dials keep the presets Auto had reached (clamped into
     /// the new bounds), no first-start probe runs again, and the new knobs wait for the gesture
     /// hold like any other Auto change (`None` is returned; [`AutoDriver::take_pending`] hands
-    /// them over).
+    /// them over). When the file turns Auto on, the dials start from the remembered ones, if any.
     pub fn reload(&mut self, config: &HardwareConfig) -> Option<Knobs> {
         let keep = self.auto && config.level == HardwareLevel::Auto;
         let mut controller = AutoController::from_config(config);
@@ -98,6 +123,10 @@ impl AutoDriver {
             for dial in Dial::ALL {
                 controller.set_preset(dial, self.controller.preset(dial));
             }
+        } else if config.level == HardwareLevel::Auto
+            && let Some(dials) = self.store.as_ref().and_then(AutoStore::stored)
+        {
+            controller.set_dials(dials);
         }
         self.controller = controller;
         self.auto = config.level == HardwareLevel::Auto;
@@ -128,6 +157,7 @@ impl AutoDriver {
         now_s: f64,
         config: &HardwareConfig,
     ) -> Option<String> {
+        self.now_s = now_s;
         let ms = root_ms.max(std::mem::take(&mut self.graph_ms));
         self.window.frames += 1;
         self.window.sum_ms += ms;
@@ -145,6 +175,7 @@ impl AutoDriver {
         now_s: f64,
         config: &HardwareConfig,
     ) -> Option<String> {
+        self.now_s = now_s;
         if self.auto && self.controller.record_sys(sample, now_s) {
             self.stage(config);
         }
@@ -158,13 +189,28 @@ impl AutoDriver {
 
     /// Takes the knobs waiting to apply, unless a drag, pan or zoom is running: they wait for the
     /// gesture to end so labels and limits do not change under the hand.
+    ///
+    /// Called from the periodic poll, it also remembers Auto's dials in the store when they
+    /// changed (at most once per `MIN_SAVE_GAP_S`, gesture or not).
     pub fn take_pending(&mut self, gesture: bool) -> Option<Knobs> {
+        self.persist();
         if gesture {
             return None;
         }
         let knobs = self.pending.take()?;
         self.active = knobs;
         Some(knobs)
+    }
+
+    /// Writes the dials to the store when Auto is on and they changed; failures are ignored.
+    fn persist(&mut self) {
+        if !self.auto {
+            return;
+        }
+        let dials = self.controller.dials();
+        if let Some(store) = self.store.as_mut() {
+            store.save_if_changed(dials, self.now_s);
+        }
     }
 
     fn stats_line(&mut self, now_s: f64) -> Option<String> {
@@ -189,8 +235,11 @@ impl AutoDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::hardware::Preset;
-    use crate::state::hardware_auto::{SLOW_FRAME_MS, SLOW_STREAK_FRAMES};
+    use std::path::Path;
+
+    use crate::state::hardware::{AutoBounds, Preset};
+    use crate::state::hardware_auto::{AutoDials, SLOW_FRAME_MS, SLOW_STREAK_FRAMES};
+    use crate::state::hardware_auto_store as store;
 
     fn slow_trace(driver: &mut AutoDriver, config: &HardwareConfig, from: f64) -> f64 {
         let mut now = from;
@@ -205,7 +254,7 @@ mod tests {
     #[test]
     fn a_forced_slow_frame_trace_lowers_the_graph_dial_and_the_knobs_follow() {
         let config = HardwareConfig::default();
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         let before = *driver.knobs();
         assert_eq!(driver.controller().preset(Dial::Graph), Preset::High);
         slow_trace(&mut driver, &config, 0.0);
@@ -219,7 +268,7 @@ mod tests {
     #[test]
     fn a_change_waits_for_the_gesture_to_end() {
         let config = HardwareConfig::default();
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         slow_trace(&mut driver, &config, 0.0);
         let before = *driver.knobs();
         assert_eq!(driver.take_pending(true), None);
@@ -230,7 +279,7 @@ mod tests {
     #[test]
     fn fast_renders_change_nothing() {
         let config = HardwareConfig::default();
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         for i in 0..200 {
             driver.finish_render(3.0, f64::from(i) * 0.05, &config);
         }
@@ -243,7 +292,7 @@ mod tests {
             level: HardwareLevel::High,
             ..HardwareConfig::default()
         };
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         slow_trace(&mut driver, &config, 0.0);
         assert_eq!(driver.take_pending(false), None);
         assert_eq!(*driver.knobs(), config.knobs);
@@ -252,7 +301,7 @@ mod tests {
     #[test]
     fn a_reload_applies_at_once_and_restarts_the_controller() {
         let config = HardwareConfig::default();
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         slow_trace(&mut driver, &config, 0.0);
         let mut next = config.clone();
         next.level = HardwareLevel::Light;
@@ -265,7 +314,7 @@ mod tests {
     #[test]
     fn an_unrelated_reload_keeps_the_dial_down_and_waits_for_the_gesture() {
         let config = HardwareConfig::default();
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         slow_trace(&mut driver, &config, 0.0);
         assert!(driver.take_pending(false).is_some());
         let lowered = *driver.knobs();
@@ -286,16 +335,255 @@ mod tests {
     #[test]
     fn a_reload_does_not_probe_again() {
         let config = HardwareConfig::default();
-        let mut driver = AutoDriver::new(&config, None, false);
+        let mut driver = AutoDriver::new(&config, None, || None, false);
         driver.reload(&config.clone());
         assert_eq!(driver.controller().preset(Dial::Graph), Preset::High);
+    }
+
+    fn remembered(graph: Preset, motion: Preset, live: Preset) -> AutoDials {
+        AutoDials {
+            graph,
+            motion,
+            live,
+        }
+    }
+
+    fn weak_machine() -> Option<SysSample> {
+        Some(SysSample {
+            mem_available_mb: Some(128),
+            ..SysSample::default()
+        })
+    }
+
+    /// A store at `dir/hardware-auto.toml`, holding `dials` when given.
+    fn store_in(dir: &Path, dials: Option<AutoDials>) -> AutoStore {
+        let path = dir.join(store::FILE_NAME);
+        if let Some(dials) = dials {
+            store::save(&path, &dials).unwrap();
+        }
+        AutoStore::open(path)
+    }
+
+    #[test]
+    fn auto_starts_from_the_remembered_dials_without_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = remembered(Preset::Light, Preset::Medium, Preset::Light);
+        let config = HardwareConfig::default();
+        let driver = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), Some(saved))),
+            || panic!("no probe when dials are remembered"),
+            false,
+        );
+        assert_eq!(driver.controller().dials(), saved);
+        let mut expected = AutoController::from_config(&config);
+        expected.set_dials(saved);
+        assert_eq!(*driver.knobs(), expected.effective_knobs(&config));
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_file_falls_back_to_the_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HardwareConfig::default();
+        let missing = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), None)),
+            weak_machine,
+            false,
+        );
+        assert_eq!(missing.controller().preset(Dial::Graph), Preset::Light);
+
+        std::fs::write(dir.path().join(store::FILE_NAME), "graph = \"warp\"\n[[[").unwrap();
+        let corrupt = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), None)),
+            weak_machine,
+            false,
+        );
+        assert_eq!(corrupt.controller().preset(Dial::Graph), Preset::Light);
+        assert!(corrupt.status_line().contains("first-start probe"));
+
+        // No store at all: the probe as before.
+        let none = AutoDriver::new(&config, None, weak_machine, false);
+        assert_eq!(none.controller().preset(Dial::Live), Preset::Light);
+    }
+
+    #[test]
+    fn remembered_dials_outside_the_bounds_are_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HardwareConfig {
+            auto: AutoBounds {
+                floor: Preset::Medium,
+                ceiling: Preset::Max,
+            },
+            ..HardwareConfig::default()
+        };
+        let saved = remembered(Preset::Max, Preset::Light, Preset::High);
+        let driver = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), Some(saved))),
+            || None,
+            false,
+        );
+        assert_eq!(
+            driver.controller().dials(),
+            remembered(Preset::High, Preset::Medium, Preset::High)
+        );
+    }
+
+    #[test]
+    fn custom_pins_win_over_remembered_dials() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = HardwareConfig::default();
+        config.knobs.graph_label_limit = 42;
+        config.pinned.insert("graph.label_limit".to_owned());
+        let saved = remembered(Preset::Light, Preset::Light, Preset::Light);
+        let driver = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), Some(saved))),
+            || None,
+            false,
+        );
+        assert_eq!(driver.knobs().graph_label_limit, 42);
+        let light = crate::state::hardware::presets()[0].1;
+        assert_eq!(driver.knobs().graph_max_nodes, light.graph_max_nodes);
+    }
+
+    #[test]
+    fn changed_dials_are_written_at_the_poll_not_from_the_render_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(store::FILE_NAME);
+        let config = HardwareConfig::default();
+        let mut driver = AutoDriver::new(
+            &config,
+            Some(store_in(
+                dir.path(),
+                Some(remembered(Preset::High, Preset::High, Preset::High)),
+            )),
+            || None,
+            false,
+        );
+        let now = slow_trace(&mut driver, &config, 10.0);
+        // The render path lowered the dial but wrote nothing.
+        assert_eq!(driver.controller().preset(Dial::Graph), Preset::Medium);
+        assert_eq!(
+            store::load(&path),
+            Some(remembered(Preset::High, Preset::High, Preset::High))
+        );
+        // The poll writes, even while a gesture holds the knobs back.
+        driver.sys(SysSample::default(), now, &config);
+        assert_eq!(driver.take_pending(true), None);
+        assert_eq!(
+            store::load(&path),
+            Some(remembered(Preset::Medium, Preset::High, Preset::High))
+        );
+        // The next launch starts there.
+        let next = AutoDriver::new(&config, Some(store_in(dir.path(), None)), || None, false);
+        assert_eq!(next.controller().preset(Dial::Graph), Preset::Medium);
+    }
+
+    #[test]
+    fn unchanged_dials_are_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(store::FILE_NAME);
+        let saved = remembered(Preset::Medium, Preset::High, Preset::Light);
+        // A hand-made file with a marker comment that any rewrite would drop.
+        std::fs::write(
+            &path,
+            "# marker\ngraph = \"medium\"\nmotion = \"high\"\nlive = \"light\"\n",
+        )
+        .unwrap();
+        let config = HardwareConfig::default();
+        let mut driver =
+            AutoDriver::new(&config, Some(AutoStore::open(path.clone())), || None, false);
+        assert_eq!(driver.controller().dials(), saved);
+        for i in 0..50 {
+            let now = f64::from(i);
+            driver.finish_render(12.0, now, &config);
+            driver.sys(SysSample::default(), now, &config);
+            driver.take_pending(false);
+        }
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("# marker")
+        );
+    }
+
+    #[test]
+    fn auto_never_writes_hardware_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let hardware_path = dir.path().join("hardware.toml");
+        let text = "level = \"auto\"\n\n[auto]\nfloor = \"light\"\nceiling = \"high\"\n";
+        std::fs::write(&hardware_path, text).unwrap();
+        let config = crate::state::hardware::load(&hardware_path);
+        assert_eq!(config.level, HardwareLevel::Auto);
+        let mut driver = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), None)),
+            weak_machine,
+            false,
+        );
+        let mut now = 0.0;
+        for _ in 0..3 {
+            now = slow_trace(&mut driver, &config, now) + store::MIN_SAVE_GAP_S;
+            driver.sys(SysSample::default(), now, &config);
+            driver.take_pending(false);
+        }
+        driver.reload(&config);
+        driver.take_pending(false);
+        assert_eq!(std::fs::read_to_string(&hardware_path).unwrap(), text);
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["hardware-auto.toml", "hardware.toml"]);
+    }
+
+    #[test]
+    fn a_fixed_level_neither_reads_nor_writes_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(store::FILE_NAME);
+        let config = HardwareConfig {
+            level: HardwareLevel::High,
+            ..HardwareConfig::default()
+        };
+        let mut driver = AutoDriver::new(
+            &config,
+            Some(store_in(dir.path(), None)),
+            || panic!("no probe on a fixed level"),
+            false,
+        );
+        driver.sys(SysSample::default(), 100.0, &config);
+        driver.take_pending(false);
+        assert!(!path.exists());
+        assert_eq!(*driver.knobs(), config.knobs);
+    }
+
+    #[test]
+    fn turning_auto_on_by_reload_starts_from_the_remembered_dials() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = remembered(Preset::Light, Preset::Medium, Preset::Medium);
+        let fixed = HardwareConfig {
+            level: HardwareLevel::High,
+            ..HardwareConfig::default()
+        };
+        let mut driver = AutoDriver::new(
+            &fixed,
+            Some(store_in(dir.path(), Some(saved))),
+            || None,
+            false,
+        );
+        driver.reload(&HardwareConfig::default());
+        assert_eq!(driver.controller().dials(), saved);
     }
 
     #[test]
     fn a_stats_line_comes_about_once_a_second_and_only_when_on() {
         let config = HardwareConfig::default();
-        let mut on = AutoDriver::new(&config, None, true);
-        let mut off = AutoDriver::new(&config, None, false);
+        let mut on = AutoDriver::new(&config, None, || None, true);
+        let mut off = AutoDriver::new(&config, None, || None, false);
         let mut lines = 0;
         for i in 1..=30 {
             let now = f64::from(i) * 0.1;

@@ -20,6 +20,7 @@ pub mod graph_prepare;
 pub mod graph_sim;
 pub mod hardware;
 pub mod hardware_auto;
+pub mod hardware_auto_store;
 pub mod icon_style;
 pub mod job_read;
 pub mod jobs;
