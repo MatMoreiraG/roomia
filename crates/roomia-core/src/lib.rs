@@ -3,6 +3,7 @@ pub mod action_cost;
 mod activity;
 pub mod adapter;
 pub mod adapters;
+pub mod attribution;
 pub mod burn;
 pub mod call_approval;
 pub mod call_policy;

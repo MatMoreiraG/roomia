@@ -47,14 +47,21 @@ const CANCELLED_ERROR: &str = "cancelled";
 pub(crate) const HANDOFF_TTL: chrono::Duration = chrono::Duration::hours(24);
 const HANDOFF_EXPIRED_ERROR: &str = "handoff expired: no result file within 24 hours";
 
+/// The digits of a job id, in order: [`short_id`] writes five of them.
+const ID_ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
 fn short_id(mut number: u32) -> String {
-    let alphabet = b"0123456789abcdefghjkmnpqrstvwxyz";
     let mut id = ['0'; 5];
     for digit in id.iter_mut().rev() {
-        *digit = alphabet[(number % 32) as usize] as char;
+        *digit = ID_ALPHABET[(number % 32) as usize] as char;
         number /= 32;
     }
     id.into_iter().collect()
+}
+
+/// Whether `text` has the shape of an id [`short_id`] writes: five of its digits.
+pub(crate) fn is_job_id(text: &str) -> bool {
+    text.len() == 5 && text.bytes().all(|byte| ID_ALPHABET.contains(&byte))
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
