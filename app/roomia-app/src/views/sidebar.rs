@@ -1,24 +1,10 @@
 //! The retractable sidebar: rooms, account quotas and a shortcut to the vault.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     time::Duration,
-};
-
-use chrono::{DateTime, TimeDelta, Utc};
-use gpui::{
-    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
-    ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, div, ease_in_out,
-    prelude::*, px, uniform_list,
-};
-use roomia_core::{
-    instances,
-    names::Names,
-    quota::{Budgets, Window as QuotaWindow},
-    route::Settings,
-    view::Mode,
 };
 
 use super::{
@@ -28,9 +14,17 @@ use super::{
 };
 use crate::{
     state::{
-        free_tokens::format_tokens, memory::VaultPreview, new_room, room_usage::usage_by_room,
+        memory::VaultPreview,
+        new_room,
+        room_usage::{usage_by_room, usage_line},
     },
     theme::Side,
+};
+use chrono::{TimeDelta, Utc};
+use gpui::{
+    Animation, AnimationExt, AnyElement, Context, ElementId, FontWeight, IntoElement,
+    ParentElement, PathPromptOptions, SharedString, Styled, Task, Window, div, ease_in_out,
+    prelude::*, px, uniform_list,
 };
 
 #[derive(Default)]
@@ -560,12 +554,13 @@ impl RoomiaApp {
                     .when_some(usage, |el, usage| {
                         el.child(
                             div()
-                                .id("room-quota")
+                                .id("room-usage")
                                 .h(px(usage_height))
                                 .ml(px(s.pad + s.status_dot + s.pad_small))
                                 .mr(px(s.pad_small))
-                                .overflow_x_scroll()
+                                .overflow_hidden()
                                 .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(s.text_small))
                                 .text_color(hsla(c.faint))
                                 .child(usage.clone()),
@@ -636,78 +631,10 @@ impl RoomiaApp {
 }
 
 fn room_usage_label(room: &Path) -> Option<SharedString> {
-    let settings = Settings::load(room).ok()?;
-    let accounts = instances::quota_instances_or_skip(room, &settings, &mut Vec::new());
-    let budgets = Budgets::load(Some(room));
-    let names = Names::load();
-    let now = Utc::now();
-    let mut seen = HashSet::new();
-    let mut labels = Vec::new();
-    for account in accounts {
-        if !seen.insert(account.quota_key()) {
-            continue;
-        }
-        let quota = account.quota_in(room, &settings, &budgets, Mode::ReadOnly);
-        let windows = &quota.windows;
-        if !windows
-            .iter()
-            .any(|window| window.is_five_hour() || window.is_weekly())
-        {
-            continue;
-        }
-        let five_hour = window_start(
-            windows.iter().filter(|window| window.is_five_hour()),
-            TimeDelta::hours(5),
-            now,
-        );
-        let weekly = window_start(
-            windows.iter().filter(|window| window.is_weekly()),
-            TimeDelta::weeks(1),
-            now,
-        );
-        let account = names.show(&quota.agent);
-        let (five_hour_tokens, weekly_tokens) = if five_hour.is_some() || weekly.is_some() {
-            let usage = usage_by_room(
-                &[room.to_owned()],
-                account,
-                five_hour.unwrap_or(DateTime::<Utc>::MAX_UTC),
-                weekly.unwrap_or(DateTime::<Utc>::MAX_UTC),
-            );
-            (
-                five_hour.map(|_| usage[0].five_hour_tokens),
-                weekly.map(|_| usage[0].weekly_tokens),
-            )
-        } else {
-            (None, None)
-        };
-        labels.push(format_usage(account, five_hour_tokens, weekly_tokens));
-    }
-    (!labels.is_empty()).then(|| labels.join("  ·  ").into())
-}
-
-/// An account-wide figure needs one start, even when the provider has separate model windows.
-fn window_start<'a>(
-    windows: impl Iterator<Item = &'a QuotaWindow>,
-    duration: TimeDelta,
-    now: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
-    let mut reset_at = None;
-    for window in windows {
-        let reset = window.resets_at.filter(|reset| *reset > now)?;
-        if reset_at.is_some_and(|previous| previous != reset) {
-            return None;
-        }
-        reset_at = Some(reset);
-    }
-    reset_at?
-        .checked_sub_signed(duration)
-        .filter(|start| *start <= now)
-}
-
-fn format_usage(account: &str, five_hour: Option<u64>, weekly: Option<u64>) -> String {
-    let five_hour = five_hour.map_or_else(|| "—".to_owned(), format_tokens);
-    let weekly = weekly.map_or_else(|| "—".to_owned(), format_tokens);
-    format!("{account}  5 h {five_hour} / week {weekly} tok")
+    let day_start = Utc::now() - TimeDelta::hours(24);
+    let usage = usage_by_room(&[room.to_owned()], day_start);
+    let usage = usage.first()?;
+    (usage.total_tokens > 0).then(|| usage_line(usage).into())
 }
 
 /// Whether the sidebar slide plays this frame: motion is on and the sidebar really opened or
@@ -728,44 +655,5 @@ mod tests {
         assert!(!slide_plays(None, 180, true));
         assert!(!slide_plays(Some(5_000), 180, true));
         assert!(!slide_plays(Some(0), 180, false));
-    }
-
-    #[test]
-    fn usage_labels_name_the_account_and_distinguish_zero_from_an_unknown_window() {
-        assert_eq!(
-            format_usage("work", Some(1_200), Some(2_000_000)),
-            "work  5 h 1.2k / week 2.0M tok"
-        );
-        assert_eq!(
-            format_usage("work", None, Some(0)),
-            "work  5 h — / week 0 tok"
-        );
-    }
-
-    #[test]
-    fn only_a_current_shared_reset_defines_the_account_window() {
-        let now = "2026-12-10T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let duration = TimeDelta::hours(5);
-        let window = |resets_at| QuotaWindow {
-            name: "5 h".into(),
-            used: roomia_core::quota::Reading::Unknown,
-            resets_at,
-            read_at: None,
-            credits: None,
-        };
-        let current = window(Some(now + TimeDelta::hours(3)));
-        let other = window(Some(now + TimeDelta::hours(4)));
-        let expired = window(Some(now));
-        let unknown = window(None);
-        assert_eq!(
-            window_start([&current, &current].into_iter(), duration, now),
-            Some(now - TimeDelta::hours(2))
-        );
-        assert_eq!(
-            window_start([&current, &other].into_iter(), duration, now),
-            None
-        );
-        assert_eq!(window_start([&expired].into_iter(), duration, now), None);
-        assert_eq!(window_start([&unknown].into_iter(), duration, now), None);
     }
 }

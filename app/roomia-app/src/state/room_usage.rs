@@ -1,57 +1,39 @@
-//! Per-room token use inside an account's quota windows, so the sidebar can show how much of
-//! each account's 5 h and weekly quota each room consumed. Reads go through core's job history
-//! and cost log; a missing or unreadable room, job record or cost line counts as zero, never a
-//! panic. Pure state — no GPUI — not wired into a view yet (the sidebar lands in a later task).
-#![allow(dead_code)]
+//! Per-room token use over all agents, so the sidebar can show one short line per room: the
+//! last 24 hours and all time. Reads go through core's job history and cost log; a missing or
+//! unreadable room, job record or cost line counts as zero, never a panic. Pure state — no GPUI.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
 use chrono::{DateTime, Utc};
-use roomia_core::{names::Names, room::Room, view};
+use roomia_core::{room::Room, view};
 
-/// One room's token use on one account inside its current quota windows.
+/// One room's token use over every account and agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomUsage {
     /// The room path, as passed to [`usage_by_room`].
     pub room: PathBuf,
-    /// `input + output` tokens — the same sum `free_tokens` reports — of the room's jobs on the
-    /// account whose start or finish is at or after `five_hour_start`.
-    pub five_hour_tokens: u64,
-    /// The same for `week_start`.
-    pub weekly_tokens: u64,
+    /// `input + output` tokens of the room's jobs whose start or finish is at or after
+    /// `day_start`.
+    pub day_tokens: u64,
+    /// The same for every job the room ever ran.
+    pub total_tokens: u64,
 }
 
-/// The tokens each of `rooms` spent on `account` (the shown name the quota rows use) inside the
-/// windows that start at `five_hour_start` and `week_start`. One entry per room, in order. A job
-/// counts when its account matches and its start or finish falls at or after the window start;
-/// a job record without an account falls back to the account its cost entries name.
-pub fn usage_by_room(
-    rooms: &[PathBuf],
-    account: &str,
-    five_hour_start: DateTime<Utc>,
-    week_start: DateTime<Utc>,
-) -> Vec<RoomUsage> {
-    let names = Names::load();
-    rooms
-        .iter()
-        .map(|room| usage_of(room, account, five_hour_start, week_start, &names))
-        .collect()
+/// The tokens each of `rooms` spent on all accounts: all time, and inside the window that starts
+/// at `day_start`. One entry per room, in order. A job counts for the window when its start or
+/// finish falls at or after `day_start`.
+pub fn usage_by_room(rooms: &[PathBuf], day_start: DateTime<Utc>) -> Vec<RoomUsage> {
+    rooms.iter().map(|room| usage_of(room, day_start)).collect()
 }
 
-fn usage_of(
-    room_path: &Path,
-    account: &str,
-    five_hour_start: DateTime<Utc>,
-    week_start: DateTime<Utc>,
-    names: &Names,
-) -> RoomUsage {
+fn usage_of(room_path: &Path, day_start: DateTime<Utc>) -> RoomUsage {
     let mut usage = RoomUsage {
         room: room_path.to_owned(),
-        five_hour_tokens: 0,
-        weekly_tokens: 0,
+        day_tokens: 0,
+        total_tokens: 0,
     };
     let Ok(room) = Room::open(room_path) else {
         return usage;
@@ -59,38 +41,22 @@ fn usage_of(
     let Ok(jobs) = view::job_history(&room, Utc::now()) else {
         return usage;
     };
-    // Tokens per job id, with the account names its cost entries carry for records that have
-    // none. An entry belongs to its account when it has one, else to its agent, as `free_tokens`.
-    let mut by_job: HashMap<&str, (u64, BTreeSet<String>)> = HashMap::new();
+    let mut by_job: HashMap<&str, u64> = HashMap::new();
     let costs = room.cost_history().unwrap_or_default();
     for entry in &costs {
         let Some(id) = entry.job.as_deref() else {
             continue;
         };
-        let (tokens, accounts) = by_job.entry(id).or_default();
+        let tokens = by_job.entry(id).or_default();
         *tokens = tokens.saturating_add(entry.input_tokens.saturating_add(entry.output_tokens));
-        accounts.insert(
-            names
-                .show(entry.account.as_deref().unwrap_or(entry.agent.as_str()))
-                .to_owned(),
-        );
     }
     for job in &jobs {
-        let Some((tokens, accounts)) = by_job.get(job.id.as_str()) else {
+        let Some(tokens) = by_job.get(job.id.as_str()) else {
             continue;
         };
-        let matches = match job.account.as_deref() {
-            Some(name) => name == account,
-            None => accounts.iter().any(|name| name.as_str() == account),
-        };
-        if !matches {
-            continue;
-        }
-        if in_window(job, five_hour_start) {
-            usage.five_hour_tokens = usage.five_hour_tokens.saturating_add(*tokens);
-        }
-        if in_window(job, week_start) {
-            usage.weekly_tokens = usage.weekly_tokens.saturating_add(*tokens);
+        usage.total_tokens = usage.total_tokens.saturating_add(*tokens);
+        if in_window(job, day_start) {
+            usage.day_tokens = usage.day_tokens.saturating_add(*tokens);
         }
     }
     usage
@@ -99,6 +65,36 @@ fn usage_of(
 /// A job counts for a window when its start or its finish is at or after the window's start.
 fn in_window(job: &view::JobView, start: DateTime<Utc>) -> bool {
     job.started >= start || job.finished.is_some_and(|finished| finished >= start)
+}
+
+/// `950`, `950K`, `1.2M`, `48M`, `1.3B`: K/M/B steps, one decimal under 10.
+pub fn abbreviate_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    let units = [(1e3, 'K'), (1e6, 'M'), (1e9, 'B')];
+    for (ix, (size, suffix)) in units.iter().enumerate() {
+        let value = tokens as f64 / size;
+        let text = if value < 9.95 {
+            format!("{value:.1}")
+        } else {
+            format!("{value:.0}")
+        };
+        // Three digits at most: 999_999 (1000K) and 1_200_000 (1200K) step up to the next unit.
+        if ix + 1 == units.len() || value < 999.5 {
+            return format!("{text}{suffix}");
+        }
+    }
+    unreachable!("the last unit always returns")
+}
+
+/// `24h 1.2M · total 48M`.
+pub fn usage_line(usage: &RoomUsage) -> String {
+    format!(
+        "24h {} · total {}",
+        abbreviate_tokens(usage.day_tokens),
+        abbreviate_tokens(usage.total_tokens)
+    )
 }
 
 #[cfg(test)]
@@ -168,29 +164,17 @@ mod tests {
     }
 
     #[test]
-    fn counts_each_rooms_jobs_on_the_account_inside_both_windows() {
+    fn sums_every_account_per_room_for_the_day_and_all_time() {
         let (_dir, a) = room("a");
         let (_dir2, b) = room("b");
-        // On "work", finished inside the 5 h window.
         job(&a, "w1", Some("work"), "done", at(0), Some(at(30)));
         cost(&a, "w1", Some("work"), 100, 50);
-        // On "work", started inside the week but before the 5 h window, finished inside it.
-        job(&a, "w2", Some("work"), "done", at(-600), Some(at(10)));
-        cost(&a, "w2", Some("work"), 200, 100);
-        // On "work", started before the week and finished inside it: weekly only.
-        job(&a, "old", Some("work"), "done", at(-800), Some(at(-100)));
-        cost(&a, "old", Some("work"), 999, 999);
-        // Another account in the same room.
+        // Another account in the same room counts too.
         job(&a, "o1", Some("other"), "done", at(0), Some(at(30)));
         cost(&a, "o1", Some("other"), 5_000, 5_000);
-        // No account on the record: the cost entry's account decides.
+        // No account on the record still counts.
         job(&a, "w3", None, "done", at(0), Some(at(30)));
         cost(&a, "w3", Some("work"), 10, 5);
-        // A running job counts by its start: in the week, before the 5 h window. Its fresh
-        // `.run` file keeps the projection from calling the runner dead.
-        job(&a, "run", Some("work"), "running", at(-100), None);
-        fs::write(a.join("jobs").join("run.run"), "").unwrap();
-        cost(&a, "run", Some("work"), 7, 3);
         // Unparseable and unrelated files never panic.
         fs::write(a.join("jobs").join("bad.json"), "not json").unwrap();
         fs::write(a.join("jobs").join("bad.md"), "x").unwrap();
@@ -200,37 +184,44 @@ mod tests {
             .open(a.join("costs.log"))
             .unwrap();
         writeln!(costs, "torn line").unwrap();
-
-        // Same shape in a second room: only its own jobs count there.
         job(&b, "x1", Some("work"), "done", at(0), Some(at(30)));
         cost(&b, "x1", Some("work"), 1_000, 0);
 
-        let usage = usage_by_room(
-            &[a.clone(), b.clone(), a.join("gone")],
-            "work",
-            at(0),
-            at(-700),
-        );
+        let usage = usage_by_room(&[a.clone(), b.clone(), a.join("gone")], at(-60));
         assert_eq!(usage.len(), 3);
-        // 150 + 300 + 15; "old" finished before the 5 h window, "run" started before it,
-        // "o1" is another account.
-        assert_eq!(usage[0].five_hour_tokens, 465);
-        // The week also holds "old" (1998) and the still-running job (10).
-        assert_eq!(usage[0].weekly_tokens, 465 + 1_998 + 10);
         assert_eq!(usage[0].room, a);
-        assert_eq!(usage[1].five_hour_tokens, 1_000);
-        assert_eq!(usage[1].weekly_tokens, 1_000);
+        assert_eq!(usage[0].day_tokens, 150 + 10_000 + 15);
+        assert_eq!(usage[0].total_tokens, 150 + 10_000 + 15);
+        assert_eq!(usage[1].day_tokens, 1_000);
+        assert_eq!(usage[1].total_tokens, 1_000);
         assert_eq!(
             usage[2],
             RoomUsage {
                 room: a.join("gone"),
-                five_hour_tokens: 0,
-                weekly_tokens: 0,
+                day_tokens: 0,
+                total_tokens: 0,
             }
         );
-        // Cached tokens are not part of the sum (free_tokens counts input + output only).
-        let _ = _dir;
-        let _ = _dir2;
+    }
+
+    #[test]
+    fn the_day_window_cuts_off_old_jobs_but_all_time_keeps_them() {
+        let (_dir, a) = room("a");
+        let start = at(0);
+        // Started before the cut-off, finished after: in the day.
+        job(&a, "span", Some("work"), "done", at(-10), Some(at(5)));
+        cost(&a, "span", Some("work"), 10, 0);
+        // Started exactly at the cut-off: in the day.
+        job(&a, "edge", Some("work"), "done", at(0), Some(at(1)));
+        cost(&a, "edge", Some("work"), 20, 0);
+        // Finished before the cut-off: all time only.
+        job(&a, "old", Some("work"), "done", at(-100), Some(at(-1)));
+        cost(&a, "old", Some("work"), 400, 0);
+        // A cost entry with no job record is skipped.
+        cost(&a, "ghost", Some("work"), 9_999, 0);
+        let usage = usage_by_room(&[a], start);
+        assert_eq!(usage[0].day_tokens, 30);
+        assert_eq!(usage[0].total_tokens, 430);
     }
 
     #[test]
@@ -241,22 +232,41 @@ mod tests {
         fs::create_dir_all(bare.join("jobs")).unwrap();
         // An initialized room with no jobs directory contents.
         let (_keep, empty) = room("empty");
-        let usage = usage_by_room(
-            &[bare, empty.clone(), dir.path().join("missing")],
-            "work",
-            at(0),
-            at(-700),
-        );
+        let usage = usage_by_room(&[bare, empty.clone(), dir.path().join("missing")], at(0));
         for entry in &usage {
-            assert_eq!(entry.five_hour_tokens, 0);
-            assert_eq!(entry.weekly_tokens, 0);
+            assert_eq!(entry.day_tokens, 0);
+            assert_eq!(entry.total_tokens, 0);
         }
         assert_eq!(usage[1].room, empty);
         // A room whose only job record is corrupt still answers zero.
         let (_keep2, corrupt) = room("corrupt");
         fs::write(corrupt.join("jobs").join("bad.json"), "{").unwrap();
-        let usage = usage_by_room(&[corrupt], "work", at(0), at(-700));
-        assert_eq!(usage[0].five_hour_tokens, 0);
-        assert_eq!(usage[0].weekly_tokens, 0);
+        let usage = usage_by_room(&[corrupt], at(0));
+        assert_eq!(usage[0].day_tokens, 0);
+        assert_eq!(usage[0].total_tokens, 0);
+    }
+
+    #[test]
+    fn tokens_abbreviate_to_k_m_b() {
+        assert_eq!(abbreviate_tokens(0), "0");
+        assert_eq!(abbreviate_tokens(999), "999");
+        assert_eq!(abbreviate_tokens(1_000), "1.0K");
+        assert_eq!(abbreviate_tokens(9_400), "9.4K");
+        assert_eq!(abbreviate_tokens(950_000), "950K");
+        assert_eq!(abbreviate_tokens(999_999), "1.0M");
+        assert_eq!(abbreviate_tokens(1_200_000), "1.2M");
+        assert_eq!(abbreviate_tokens(48_000_000), "48M");
+        assert_eq!(abbreviate_tokens(1_300_000_000), "1.3B");
+        assert_eq!(abbreviate_tokens(u64::MAX), "18446744074B");
+    }
+
+    #[test]
+    fn the_line_shows_both_windows() {
+        let usage = RoomUsage {
+            room: PathBuf::new(),
+            day_tokens: 1_200_000,
+            total_tokens: 48_000_000,
+        };
+        assert_eq!(usage_line(&usage), "24h 1.2M · total 48M");
     }
 }
