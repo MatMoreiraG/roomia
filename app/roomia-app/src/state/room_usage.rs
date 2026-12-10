@@ -68,11 +68,7 @@ fn usage_of(
             continue;
         };
         let (tokens, accounts) = by_job.entry(id).or_default();
-        *tokens = tokens.saturating_add(
-            entry
-                .input_tokens
-                .saturating_add(entry.output_tokens),
-        );
+        *tokens = tokens.saturating_add(entry.input_tokens.saturating_add(entry.output_tokens));
         accounts.insert(
             names
                 .show(entry.account.as_deref().unwrap_or(entry.agent.as_str()))
@@ -112,7 +108,8 @@ mod tests {
     use super::*;
 
     fn at(minute: i64) -> DateTime<Utc> {
-        "2026-12-09T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + chrono::TimeDelta::minutes(minute)
+        "2026-12-09T10:00:00Z".parse::<DateTime<Utc>>().unwrap()
+            + chrono::TimeDelta::minutes(minute)
     }
 
     fn iso(time: DateTime<Utc>) -> String {
@@ -137,7 +134,9 @@ mod tests {
         started: DateTime<Utc>,
         finished: Option<DateTime<Utc>>,
     ) {
-        let account = account.map_or(String::new(), |account| format!(r#""account":"{account}","#));
+        let account = account.map_or(String::new(), |account| {
+            format!(r#""account":"{account}","#)
+        });
         fs::write(
             room.join("jobs").join(format!("{id}.json")),
             format!(
@@ -152,11 +151,11 @@ mod tests {
     }
 
     fn cost(room: &Path, id: &str, account: Option<&str>, input: u64, output: u64) {
-        let account = account.map_or(String::new(), |account| format!(r#","account":"{account}""#));
+        let account = account.map_or(String::new(), |account| {
+            format!(r#","account":"{account}""#)
+        });
         let line = format!(
-            r#"{{"time":"{}","agent":"claude"{account},"model":null,"effort":null,
-               "input_tokens":{input},"cached_tokens":7,"output_tokens":{output},
-               "seconds":1.0,"session":"s","job":"{id}"}}"#,
+            r#"{{"time":"{}","agent":"claude"{account},"model":null,"effort":null,"input_tokens":{input},"cached_tokens":7,"output_tokens":{output},"seconds":1.0,"session":"s","job":"{id}"}}"#,
             iso(at(0)),
         );
         use std::io::Write;
