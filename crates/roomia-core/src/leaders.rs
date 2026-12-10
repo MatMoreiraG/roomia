@@ -873,9 +873,11 @@ mod tests {
     }
 
     /// A child this test starts, with the run id in its environment.
-    fn sleeper(run: &str, script: &str) -> std::process::Child {
-        let child = Command::new("/bin/sh")
-            .args(["-c", script])
+    /// Spawn the final executable directly when possible: a shell's later `exec` can briefly
+    /// empty `/proc/PID/environ` after this helper has already verified the shell's run id.
+    fn marked_child(run: &str, program: &str, args: &[&str]) -> std::process::Child {
+        let child = Command::new(program)
+            .args(args)
             .env(RUN_VAR, run)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -930,7 +932,7 @@ mod tests {
     fn a_record_is_running_only_with_its_start_time_and_run_id() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut child = sleeper(&run, "exec sleep 30");
+        let mut child = marked_child(&run, "sleep", &["30"]);
         let pid = child.id();
         let rec = record(dir.path(), pid, &run);
         let path = write(dir.path(), &rec).unwrap();
@@ -973,12 +975,16 @@ mod tests {
         let run = new_run_id();
         // The leader ignores SIGHUP, so SIGTERM is needed; its helper exits soon after it.
         let ready = dir.path().join("ready");
-        let mut child = sleeper(
+        let mut child = marked_child(
             &run,
-            &format!(
-                "trap '' HUP; (trap '' HUP TERM; sleep 0.3) & : > '{}'; exec sleep 30",
-                ready.display()
-            ),
+            "/bin/sh",
+            &[
+                "-c",
+                &format!(
+                    "trap '' HUP; (trap '' HUP TERM; sleep 0.3) & : > '{}'; exec sleep 30",
+                    ready.display()
+                ),
+            ],
         );
         assert!(wait_until(Duration::from_secs(5), || ready.exists()));
         let rec = record(dir.path(), child.id(), &run);
@@ -1167,7 +1173,7 @@ mod tests {
     fn activity_sees_processor_use_and_a_fresh_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut idle = sleeper(&run, "exec sleep 30");
+        let mut idle = marked_child(&run, "sleep", &["30"]);
         let mut rec = record(dir.path(), idle.id(), &run);
         assert!(matches!(
             activity(&rec, Duration::from_millis(300)),
@@ -1184,7 +1190,7 @@ mod tests {
         idle.wait().unwrap();
 
         let busy_run = new_run_id();
-        let mut busy = sleeper(&busy_run, "while :; do :; done");
+        let mut busy = marked_child(&busy_run, "/bin/sh", &["-c", "while :; do :; done"]);
         let rec = record(dir.path(), busy.id(), &busy_run);
         let seen = activity(&rec, Duration::from_secs(1));
         busy.kill().unwrap();
@@ -1202,7 +1208,7 @@ mod tests {
         let room = fixture.path().to_owned();
         let dir = root.path().join("leaders");
         let run = new_run_id();
-        let mut child = sleeper(&run, "exec sleep 30");
+        let mut child = marked_child(&run, "sleep", &["30"]);
         write(&dir, &record(&room, child.id(), &run)).unwrap();
         // A stale record of the same room is left out.
         write(&dir, &record(&room, u32::MAX - 1, &new_run_id())).unwrap();
@@ -1227,7 +1233,7 @@ mod tests {
     fn a_status_line_report_updates_the_ancestor_leader() {
         let dir = tempfile::tempdir().unwrap();
         let run = new_run_id();
-        let mut child = sleeper(&run, "exec sleep 30");
+        let mut child = marked_child(&run, "sleep", &["30"]);
         let rec = record(dir.path(), child.id(), &run);
         // A running record made by an older binary has no saved session yet.
         let path = write(dir.path(), &rec).unwrap();
