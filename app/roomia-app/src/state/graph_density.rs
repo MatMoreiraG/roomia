@@ -34,6 +34,9 @@ pub struct Budget {
     pub point_cells: f32,
     pub point_edges: usize,
     pub label_limit: usize,
+    /// Most edges drawn in a Region frame (lit first, then by importance).
+    pub edge_limit: usize,
+    /// How many of those (in drawing order) are curved; the rest are straight.
     pub curved_edge_limit: usize,
     pub shadow_limit: usize,
     pub sim_ticks_per_second: u32,
@@ -59,6 +62,7 @@ impl Budget {
             point_cells: (nodes as f32 * 3.0).max(1000.0),
             point_edges: nodes * 3,
             label_limit: knobs.graph_label_limit,
+            edge_limit: knobs.graph_edge_limit,
             curved_edge_limit: knobs.graph_curved_edge_limit,
             shadow_limit: knobs.graph_shadow_limit,
             sim_ticks_per_second: knobs.graph_sim_ticks_per_second,
@@ -110,6 +114,7 @@ pub fn budget(d: Density) -> Budget {
             point_cells: 3000.0,
             point_edges: 3000,
             label_limit: 60,
+            edge_limit: 1500,
             curved_edge_limit: 0,
             shadow_limit: 0,
             sim_ticks_per_second: 20,
@@ -124,6 +129,7 @@ pub fn budget(d: Density) -> Budget {
             point_cells: 6000.0,
             point_edges: 6000,
             label_limit: 150,
+            edge_limit: 4000,
             curved_edge_limit: 500,
             shadow_limit: 200,
             sim_ticks_per_second: 30,
@@ -138,6 +144,7 @@ pub fn budget(d: Density) -> Budget {
             point_cells: 12000.0,
             point_edges: 12000,
             label_limit: 300,
+            edge_limit: 12000,
             curved_edge_limit: 1500,
             shadow_limit: 800,
             sim_ticks_per_second: 60,
@@ -152,6 +159,7 @@ pub fn budget(d: Density) -> Budget {
             point_cells: 20000.0,
             point_edges: 20000,
             label_limit: 600,
+            edge_limit: 20000,
             curved_edge_limit: 4000,
             shadow_limit: 2000,
             sim_ticks_per_second: 60,
@@ -285,6 +293,7 @@ mod tests {
             assert!(lo.point_cells < hi.point_cells);
             assert!(lo.point_edges < hi.point_edges);
             assert!(lo.label_limit < hi.label_limit);
+            assert!(lo.edge_limit < hi.edge_limit);
             assert!(lo.curved_edge_limit < hi.curved_edge_limit);
             assert!(lo.shadow_limit < hi.shadow_limit);
             assert!(lo.sim_ticks_per_second <= hi.sim_ticks_per_second);

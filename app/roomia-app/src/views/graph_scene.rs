@@ -308,7 +308,9 @@ pub(super) fn build_scene(
     }
     let shown = |index: usize| mask.get(index).copied().unwrap_or(false);
     let visible_count = visible.len();
-    let curved = !points && visible_count <= budget.curved_edge_limit && zoom >= 0.2;
+    // Curves only once zoomed in; `curved_edge_limit` then says how many edges (in drawing
+    // order: lit first, then by importance) are curved.
+    let curve_ok = !points && zoom >= 0.2;
     let color = |index: usize| c.folder_color(&graph.info[index].folder);
     let base = theme.backdrop(c.base);
 
@@ -386,48 +388,80 @@ pub(super) fn build_scene(
 
     // Links, dimmed under a hover except the hovered node's own, which are drawn last.
     let (mut dim, mut normal, mut lit) = (Vec::new(), Vec::new(), Vec::new());
-    let mut add_link = |from: usize, a: Vec2, b: Vec2, touches: bool, ghostly: bool| {
+    let on_screen = |a: Vec2, b: Vec2| {
         let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
         let margin = length * 0.15 + 4.0;
-        if a[0].max(b[0]) < -margin
+        !(a[0].max(b[0]) < -margin
             || a[1].max(b[1]) < -margin
             || a[0].min(b[0]) > size[0] + margin
-            || a[1].min(b[1]) > size[1] + margin
-        {
-            return;
-        }
-        if !curved && length < 1.5 {
-            return;
-        }
-        // A link is as thick as the lens makes things where it is: `a` and `b` are already
-        // through the lens, so look at where its middle was before.
-        let middle = lens.inverse(size, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
-        let width = (1.1 * zoom * lens.scale(size, middle)).clamp(0.6, 3.2);
-        let shape = EdgeShape {
-            from: a,
-            to: b,
-            start_width: if curved { width * 1.7 } else { width },
-            end_width: if curved { width * 0.45 } else { width },
-            bow: if curved { 0.12 } else { 0.0 },
-        };
-        if touches {
-            push_edge(&mut lit, color(from).alpha(0.9), shape);
-        } else if hover.is_some() {
-            push_edge(&mut dim, c.line_soft.alpha(0.08), shape);
-        } else if ghostly {
-            push_edge(&mut normal, color(from).alpha(0.32 * GHOST_ALPHA), shape);
-        } else {
-            push_edge(&mut normal, color(from).alpha(0.32), shape);
-        }
+            || a[1].min(b[1]) > size[1] + margin)
     };
+    let mut add_link =
+        |from: usize, a: Vec2, b: Vec2, touches: bool, ghostly: bool, curved: bool| {
+            // A link is as thick as the lens makes things where it is: `a` and `b` are already
+            // through the lens, so look at where its middle was before.
+            let middle = lens.inverse(size, [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+            let width = (1.1 * zoom * lens.scale(size, middle)).clamp(0.6, 3.2);
+            let shape = EdgeShape {
+                from: a,
+                to: b,
+                start_width: if curved { width * 1.7 } else { width },
+                end_width: if curved { width * 0.45 } else { width },
+                bow: if curved { 0.12 } else { 0.0 },
+            };
+            if touches {
+                push_edge(&mut lit, color(from).alpha(0.9), shape);
+            } else if hover.is_some() {
+                push_edge(&mut dim, c.line_soft.alpha(0.08), shape);
+            } else if ghostly {
+                push_edge(&mut normal, color(from).alpha(0.32 * GHOST_ALPHA), shape);
+            } else {
+                push_edge(&mut normal, color(from).alpha(0.32), shape);
+            }
+        };
+    // The region's links, at most `budget.edge_limit`: those touching the hovered or the
+    // selected note first, then the most important endpoints; the faintest are dropped.
+    // `pending` holds (lit, importance, edge, from, to) for the ones on screen.
+    let mut pending: Vec<(bool, f32, usize, usize, usize)> = Vec::new();
     for edge in candidates {
         let (from, to) = graph.edges[edge];
         if !graph.is_visible(from) || !graph.is_visible(to) {
             continue;
         }
+        if !on_screen(at(from), at(to)) {
+            continue;
+        }
+        let lit = [hover, selected]
+            .into_iter()
+            .flatten()
+            .any(|node| node == from || node == to);
+        let weight = graph.importance.score_of(from) + graph.importance.score_of(to);
+        pending.push((lit, weight, edge, from, to));
+    }
+    // Lit first, then heavier, then the lower edge index (stable across frames).
+    let order = |a: &(bool, f32, usize, usize, usize), b: &(bool, f32, usize, usize, usize)| {
+        b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2))
+    };
+    let limit = budget.edge_limit;
+    if limit == 0 {
+        pending.clear();
+    } else if pending.len() > limit {
+        pending.select_nth_unstable_by(limit - 1, order);
+        pending.truncate(limit);
+    }
+    pending.sort_unstable_by(order);
+    let mut curved_drawn = 0;
+    for (_, _, _, from, to) in pending {
+        let (a, b) = (at(from), at(to));
+        let length = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+        let curved = curve_ok && curved_drawn < budget.curved_edge_limit;
+        if !curved && length < 1.5 {
+            continue;
+        }
+        curved_drawn += usize::from(curved);
         let touches = hover.is_some_and(|hover| hover == from || hover == to);
         let ghostly = graph.is_ghost(from) || graph.is_ghost(to);
-        add_link(from, at(from), at(to), touches, ghostly);
+        add_link(from, a, b, touches, ghostly, curved);
     }
     if let Some((clusters, _)) = &clusters {
         let mut drawn = 0;
@@ -441,7 +475,9 @@ pub(super) fn build_scene(
                     drawn += 1;
                     let a = graph.to_screen(clusters.points[cluster].at);
                     let b = graph.to_screen(clusters.points[other].at);
-                    add_link(node as usize, a, b, false, false);
+                    if on_screen(a, b) && ((b[0] - a[0]).hypot(b[1] - a[1])) >= 1.5 {
+                        add_link(node as usize, a, b, false, false, false);
+                    }
                 }
             }
         }

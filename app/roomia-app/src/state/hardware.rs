@@ -57,6 +57,8 @@ pub struct Knobs {
     pub graph_max_nodes: usize,
     pub graph_label_limit: usize,
     pub graph_curved_edge_limit: usize,
+    /// Edges drawn per Region frame; lit ones first, then by endpoint importance.
+    pub graph_edge_limit: usize,
     pub graph_shadow_limit: usize,
     pub graph_sim_ticks_per_second: u32,
     pub graph_sim_node_cap: usize,
@@ -156,6 +158,7 @@ fn builtin(preset: Preset) -> Knobs {
             graph_max_nodes: 600,
             graph_label_limit: 60,
             graph_curved_edge_limit: 0,
+            graph_edge_limit: 1500,
             graph_shadow_limit: 0,
             graph_sim_ticks_per_second: 20,
             graph_sim_node_cap: 3000,
@@ -180,6 +183,7 @@ fn builtin(preset: Preset) -> Knobs {
             graph_max_nodes: 1500,
             graph_label_limit: 150,
             graph_curved_edge_limit: 500,
+            graph_edge_limit: 4000,
             graph_shadow_limit: 200,
             graph_sim_ticks_per_second: 30,
             graph_sim_node_cap: 10000,
@@ -204,6 +208,7 @@ fn builtin(preset: Preset) -> Knobs {
             graph_max_nodes: 4000,
             graph_label_limit: 300,
             graph_curved_edge_limit: 1500,
+            graph_edge_limit: 12000,
             graph_shadow_limit: 800,
             graph_sim_ticks_per_second: 60,
             // ~1.1 us/node/step: 20k settles in ~7 s on desktop (~14 s laptop); 50k at Max pinned a core ~33 s.
@@ -229,6 +234,7 @@ fn builtin(preset: Preset) -> Knobs {
             graph_max_nodes: 10000,
             graph_label_limit: 600,
             graph_curved_edge_limit: 4000,
+            graph_edge_limit: 20000,
             graph_shadow_limit: 2000,
             graph_sim_ticks_per_second: 60,
             graph_sim_node_cap: 30000,
@@ -676,6 +682,12 @@ fn apply_leaf(
                 insert_pin(pinned, key);
             }
         }
+        ("graph", "edge_limit") => {
+            if let Some(v) = int_value(value, key, 0, 1_000_000, warnings) {
+                knobs.graph_edge_limit = v as usize;
+                insert_pin(pinned, key);
+            }
+        }
         ("graph", "curved_edge_limit") => {
             if let Some(v) = int_value(value, key, 0, 1_000_000, warnings) {
                 knobs.graph_curved_edge_limit = v as usize;
@@ -858,10 +870,11 @@ mod tests {
         );
     }
 
-    const KNOB_KEYS: [(&str, &str); 22] = [
+    const KNOB_KEYS: [(&str, &str); 23] = [
         ("graph", "max_nodes"),
         ("graph", "label_limit"),
         ("graph", "curved_edge_limit"),
+        ("graph", "edge_limit"),
         ("graph", "shadow_limit"),
         ("graph", "sim_ticks_per_second"),
         ("graph", "sim_node_cap"),
@@ -925,6 +938,7 @@ mod tests {
             assert!(lo.graph_max_nodes <= hi.graph_max_nodes);
             assert!(lo.graph_label_limit <= hi.graph_label_limit);
             assert!(lo.graph_curved_edge_limit <= hi.graph_curved_edge_limit);
+            assert!(lo.graph_edge_limit <= hi.graph_edge_limit);
             assert!(lo.graph_shadow_limit <= hi.graph_shadow_limit);
             assert!(lo.graph_sim_ticks_per_second <= hi.graph_sim_ticks_per_second);
             assert!(lo.graph_sim_node_cap <= hi.graph_sim_node_cap);
@@ -958,6 +972,7 @@ mod tests {
                         graph_max_nodes: 600,
                         graph_label_limit: 60,
                         graph_curved_edge_limit: 0,
+                        graph_edge_limit: 1500,
                         graph_shadow_limit: 0,
                         graph_sim_ticks_per_second: 20,
                         graph_sim_node_cap: 3000,
@@ -985,6 +1000,7 @@ mod tests {
                         graph_max_nodes: 1500,
                         graph_label_limit: 150,
                         graph_curved_edge_limit: 500,
+                        graph_edge_limit: 4000,
                         graph_shadow_limit: 200,
                         graph_sim_ticks_per_second: 30,
                         graph_sim_node_cap: 10000,
@@ -1012,6 +1028,7 @@ mod tests {
                         graph_max_nodes: 4000,
                         graph_label_limit: 300,
                         graph_curved_edge_limit: 1500,
+                        graph_edge_limit: 12000,
                         graph_shadow_limit: 800,
                         graph_sim_ticks_per_second: 60,
                         graph_sim_node_cap: 20000,
@@ -1039,6 +1056,7 @@ mod tests {
                         graph_max_nodes: 10000,
                         graph_label_limit: 600,
                         graph_curved_edge_limit: 4000,
+                        graph_edge_limit: 20000,
                         graph_shadow_limit: 2000,
                         graph_sim_ticks_per_second: 60,
                         graph_sim_node_cap: 30000,
@@ -1112,6 +1130,26 @@ mod tests {
         assert_eq!(config.knobs.project_blame_jobs, 16);
         assert!(config.pinned.contains("project.file_cap"));
         assert_eq!(config.knobs.project_max_file_mb, 2);
+    }
+
+    #[test]
+    fn an_old_file_without_edge_limit_loads_with_the_preset_default() {
+        for (name, expected) in [
+            ("light", 1500),
+            ("medium", 4000),
+            ("high", 12000),
+            ("max", 20000),
+        ] {
+            let config = parse(&format!(
+                "level = \"{name}\"\n[custom]\ngraph.curved_edge_limit = 7\n"
+            ));
+            assert_eq!(config.knobs.graph_edge_limit, expected, "{name}");
+            assert!(config.warnings.is_empty(), "{:?}", config.warnings);
+            assert!(!config.pinned.contains("graph.edge_limit"));
+        }
+        let config = parse("level = \"max\"\n[custom]\ngraph.edge_limit = 99\n");
+        assert_eq!(config.knobs.graph_edge_limit, 99);
+        assert!(config.pinned.contains("graph.edge_limit"));
     }
 
     #[test]
