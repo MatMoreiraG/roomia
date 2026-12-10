@@ -224,6 +224,11 @@ fn prune_missing_in(dir: &Path, confirm: bool) -> Result<Vec<PathBuf>> {
     Ok(missing)
 }
 
+/// Adds a canonical room path to the user-wide registry, keeping an unchanged entry as-is.
+pub fn register_room(room: &Path, now: DateTime<Utc>) -> Result<()> {
+    record(room, &[], now)
+}
+
 /// Records job events of `room`. Reads the entry and writes it only when something changed.
 pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Result<()> {
     let dir = directory()?;
@@ -461,6 +466,32 @@ mod tests {
             "id": id, "agent": agent, "status": status, "started": now(),
             "task": "", "pid": process.pid, "birth": process.birth,
         })
+    }
+
+    #[test]
+    fn register_room_writes_the_registry_entry_format() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let room = room(root.path(), "new")?;
+        register_room(&room, now())?;
+
+        let path = entry_path(&directory()?, &room);
+        let entry: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            entry,
+            serde_json::json!({
+                "room": room,
+                "updated": now(),
+                "temporary": false,
+                "jobs": {},
+                "seated": {},
+            })
+        );
+        register_room(&room, now() + TimeDelta::seconds(1))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(path)?)?,
+            entry
+        );
+        Ok(())
     }
 
     #[test]
