@@ -1086,6 +1086,12 @@ impl RoomiaApp {
     fn finish_frame(&mut self, started: Instant) {
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         let now = self.auto_now();
+        // This render follows the last paint's own frame request, or a drag in progress: the
+        // interval since the previous render is then real frame time, not the app sitting idle.
+        let graph = &self.memory.graph;
+        let requested = graph.frame_requested.take();
+        let dragging = !matches!(graph.drag, crate::state::memory::Drag::None);
+        self.auto.note_continuing(requested || dragging);
         if let Some(line) = self.auto.finish_render(ms, now, &self.hardware) {
             eprintln!("{line}");
         }

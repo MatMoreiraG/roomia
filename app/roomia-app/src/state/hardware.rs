@@ -116,6 +116,27 @@ impl Default for HardwareConfig {
     }
 }
 
+/// The level as the Settings Performance page names it: `Light`, `Medium`, `High`, `Max`, or
+/// `Auto → High` with the preset Auto's graph dial stands at. The FPS overlay shows the same.
+pub fn level_label(level: HardwareLevel, auto_graph: Preset) -> String {
+    match level {
+        HardwareLevel::Auto => format!("Auto → {}", preset_label(auto_graph)),
+        HardwareLevel::Light => preset_label(Preset::Light).to_owned(),
+        HardwareLevel::Medium => preset_label(Preset::Medium).to_owned(),
+        HardwareLevel::High => preset_label(Preset::High).to_owned(),
+        HardwareLevel::Max => preset_label(Preset::Max).to_owned(),
+    }
+}
+
+fn preset_label(preset: Preset) -> &'static str {
+    match preset {
+        Preset::Light => "Light",
+        Preset::Medium => "Medium",
+        Preset::High => "High",
+        Preset::Max => "Max",
+    }
+}
+
 impl HardwareConfig {
     /// The level the file's knobs are in effect for: the configured level, or the auto
     /// ceiling for Auto.
@@ -823,6 +844,18 @@ fn apply_leaf(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_level_label_names_the_level_and_what_auto_stands_at() {
+        assert_eq!(level_label(HardwareLevel::Light, Preset::Max), "Light");
+        assert_eq!(level_label(HardwareLevel::Medium, Preset::Max), "Medium");
+        assert_eq!(level_label(HardwareLevel::High, Preset::Light), "High");
+        assert_eq!(level_label(HardwareLevel::Max, Preset::Light), "Max");
+        assert_eq!(
+            level_label(HardwareLevel::Auto, Preset::Medium),
+            "Auto → Medium"
+        );
+    }
 
     const KNOB_KEYS: [(&str, &str); 22] = [
         ("graph", "max_nodes"),

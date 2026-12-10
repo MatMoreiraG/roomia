@@ -501,6 +501,9 @@ pub struct GraphState {
     pub frame_ms: Rc<Cell<f32>>,
     /// What the last paint drew, for the FPS overlay. Written only while the overlay is on.
     pub drawn: Rc<Cell<super::frame_stats::Drawn>>,
+    /// Set by the paint closure when it asked for another frame (`request_animation_frame`), taken
+    /// by the next render: the `ROOMIA_FRAME_STATS` interval counts only after such a frame.
+    pub frame_requested: Rc<Cell<bool>>,
     /// How many points `space` was built for, and when.
     space_len: usize,
     space_at: Option<Instant>,
@@ -4278,6 +4281,46 @@ pub(crate) mod tests {
                 note(&path, &links.join(" "), front.trim_end())
             })
             .collect()
+    }
+
+    /// Writes `realistic_vault(n, 11)` as markdown files under
+    /// `/var/tmp/roomia-bench-vaults/<n>/` (replacing what an earlier run left there) and prints
+    /// the path, so the vault can be opened in the app by hand.
+    fn write_bench_vault(n: usize) {
+        let root = std::path::Path::new("/var/tmp/roomia-bench-vaults").join(n.to_string());
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        for memory_note in realistic_vault(n, 11) {
+            let file = root.join(&memory_note.path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, memory_note.note.render()).unwrap();
+        }
+        println!("bench vault, {n} notes: {}", root.display());
+    }
+
+    #[test]
+    #[ignore = "writes /var/tmp/roomia-bench-vaults/5000; run by hand with --ignored"]
+    fn write_bench_vault_5k() {
+        write_bench_vault(5_000);
+    }
+
+    #[test]
+    #[ignore = "writes /var/tmp/roomia-bench-vaults/25000; run by hand with --ignored"]
+    fn write_bench_vault_25k() {
+        write_bench_vault(25_000);
+    }
+
+    #[test]
+    #[ignore = "writes /var/tmp/roomia-bench-vaults/50000; run by hand with --ignored"]
+    fn write_bench_vault_50k() {
+        write_bench_vault(50_000);
+    }
+
+    #[test]
+    #[ignore = "writes /var/tmp/roomia-bench-vaults/100000; run by hand with --ignored"]
+    fn write_bench_vault_100k() {
+        write_bench_vault(100_000);
     }
 
     #[test]

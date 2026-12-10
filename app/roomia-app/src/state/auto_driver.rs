@@ -18,11 +18,36 @@ use super::sysload::SysSample;
 pub const STATS_EVERY_S: f64 = 1.0;
 
 /// Frames seen since the last statistics line.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// An interval between two renders above this many milliseconds is a slow frame (30 fps).
+pub const SLOW_INTERVAL_MS: f32 = 33.3;
+
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Window {
     frames: u32,
     sum_ms: f32,
     worst_ms: f32,
+    /// Wall-clock milliseconds between consecutive renders that were part of a run of requested
+    /// frames (see [`AutoDriver::note_continuing`]).
+    intervals: Vec<f32>,
+}
+
+impl Window {
+    /// `(p95, worst, count over SLOW_INTERVAL_MS, total)` of the intervals; `None` with none.
+    fn interval_stats(&self) -> Option<(f32, f32, usize, usize)> {
+        if self.intervals.is_empty() {
+            return None;
+        }
+        let mut sorted = self.intervals.clone();
+        sorted.sort_by(f32::total_cmp);
+        let rank = (sorted.len() * 95).div_ceil(100).max(1);
+        let slow = sorted.iter().filter(|&&ms| ms > SLOW_INTERVAL_MS).count();
+        Some((
+            sorted[rank - 1],
+            sorted[sorted.len() - 1],
+            slow,
+            sorted.len(),
+        ))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +63,9 @@ pub struct AutoDriver {
     /// [`AutoDriver::finish_render`].
     graph_ms: f32,
     window: Window,
+    /// When the previous render ended, and whether a frame was asked for after it.
+    last_render_at: Option<f64>,
+    continuing: bool,
     stats_at: f64,
     /// Whether to return a statistics line (`ROOMIA_FRAME_STATS`).
     stats_on: bool,
@@ -76,6 +104,8 @@ impl AutoDriver {
             pending: None,
             graph_ms: 0.0,
             window: Window::default(),
+            last_render_at: None,
+            continuing: false,
             stats_at: 0.0,
             stats_on,
             store,
@@ -96,6 +126,11 @@ impl AutoDriver {
     /// The knobs in effect.
     pub fn knobs(&self) -> &Knobs {
         &self.active
+    }
+
+    /// The preset Auto's graph dial stands at now (what the graph draws with under Auto).
+    pub fn graph_preset(&self) -> super::hardware::Preset {
+        self.controller.preset(Dial::Graph)
     }
 
     /// The Auto controller's status line, for the Settings Performance page.
@@ -149,6 +184,13 @@ impl AutoDriver {
         }
     }
 
+    /// Says whether the render about to finish follows a frame that asked for another one (or a
+    /// drag in progress). Only then is the time since the previous render a frame interval; after
+    /// a frame that asked for nothing the app went idle, and the gap is not a slow frame.
+    pub fn note_continuing(&mut self, continuing: bool) {
+        self.continuing = continuing;
+    }
+
     /// One render took `root_ms`; the frame cost is the larger of it and the graph's last frame.
     /// Returns a statistics line when one is due.
     pub fn finish_render(
@@ -162,6 +204,14 @@ impl AutoDriver {
         self.window.frames += 1;
         self.window.sum_ms += ms;
         self.window.worst_ms = self.window.worst_ms.max(ms);
+        let continuing = std::mem::take(&mut self.continuing);
+        if let Some(previous) = self.last_render_at.replace(now_s)
+            && continuing
+        {
+            self.window
+                .intervals
+                .push(((now_s - previous) * 1000.0) as f32);
+        }
         if self.auto && self.controller.record_frame(ms, now_s) {
             self.stage(config);
         }
@@ -222,8 +272,14 @@ impl AutoDriver {
         if !self.stats_on || window.frames == 0 {
             return None;
         }
+        let interval = match window.interval_stats() {
+            Some((p95, worst, slow, total)) => format!(
+                "interval p95 {p95:.1} ms, worst {worst:.1} ms, {slow} over {SLOW_INTERVAL_MS:.1} ms of {total}"
+            ),
+            None => "interval none".to_owned(),
+        };
         Some(format!(
-            "frames: {} in last second, mean {:.1} ms, worst {:.1} ms; auto {}",
+            "frames: {} in last second, mean {:.1} ms, worst {:.1} ms; {interval}; auto {}",
             window.frames,
             window.sum_ms / window.frames as f32,
             window.worst_ms,
@@ -593,5 +649,27 @@ mod tests {
         assert_eq!(lines, 3);
         let line = on.finish_render(4.0, 4.0, &config).unwrap();
         assert!(line.contains("worst 4.0 ms"), "{line}");
+        // No frame asked for another, so no interval was counted.
+        assert!(line.contains("interval none"), "{line}");
+    }
+
+    #[test]
+    fn intervals_count_only_after_a_frame_that_asked_for_another() {
+        let config = HardwareConfig::default();
+        let mut driver = AutoDriver::new(&config, None, || None, true);
+        // Run of requested frames: 16 ms, 16 ms, then one 50 ms hitch.
+        driver.finish_render(2.0, 0.100, &config);
+        for at in [0.116, 0.132, 0.182] {
+            driver.note_continuing(true);
+            driver.finish_render(2.0, at, &config);
+        }
+        // The app goes idle for 5 s (the last frame asked for nothing), then wakes on an event:
+        // that 5 s gap is not an interval.
+        let line = driver.finish_render(2.0, 5.2, &config).unwrap();
+        assert!(
+            line.contains("interval p95 50.0 ms, worst 50.0 ms, 1 over 33.3 ms of 3"),
+            "{line}"
+        );
+        assert!(line.contains("worst 2.0 ms"), "{line}");
     }
 }
