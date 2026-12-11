@@ -1,5 +1,8 @@
 //! The retractable sidebar: rooms, account quotas and a shortcut to the vault.
 
+#[path = "logo.rs"]
+mod logo;
+
 use std::{
     collections::HashMap,
     ops::Range,
@@ -135,21 +138,7 @@ impl RoomiaApp {
             .gap(px(s.pad_small))
             .pl(px(s.pad + s.tiny))
             .pr(px(s.pad_small))
-            .child(
-                div()
-                    .size(px(s.icon + s.tiny))
-                    .rounded(px(theme.radii.logo))
-                    .bg(hsla(c.accent))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .size(px(s.status_dot))
-                            .rounded(px(theme.radii.logo * 0.4))
-                            .bg(hsla(c.accent_3)),
-                    ),
-            )
+            .child(logo::logo(s.icon + s.tiny, theme.icon_colors()))
             .child(
                 div()
                     .flex_1()

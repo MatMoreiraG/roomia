@@ -809,7 +809,7 @@ impl Default for Colors {
             hover: Color::rgb(0x343b58),
             text: Color::rgb(0xc0caf5),
             muted: Color::rgb(0xa9b1d6),
-            faint: Color::rgb(0x565f89),
+            faint: Color::rgb(0x7982a9),
             line: Color::rgba(0xc0caf5, 0.10),
             line_soft: Color::rgba(0xc0caf5, 0.06),
             accent: Color::rgb(0x3446f0),
@@ -1343,6 +1343,11 @@ mod tests {
         assert_eq!(theme.tint("codex"), Theme::default().tint("codex"));
         assert_eq!(theme.tint("unknown-program"), theme.colors.neutral);
         assert_eq!(theme.sizes, Sizes::default());
+    }
+
+    #[test]
+    fn default_faint_text_colour() {
+        assert_eq!(Colors::default().faint, Color::rgb(0x7982a9));
     }
 
     #[test]
