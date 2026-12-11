@@ -474,6 +474,10 @@ enum ProfileAction {
     List,
     /// Print a profile (the default without NAME) and check it.
     Show { name: Option<String> },
+    /// Check profile NAME read only: "file valid" (it parses and passes the schema) and "ready
+    /// here" (its accounts exist, its agents are installed and logged in on this machine).
+    /// Exits 0 only when both hold.
+    Check { name: String },
     /// Show how this room differs from its profile: "profile X" or "profile X (custom)".
     Diff,
     /// Put the profile's values back in this room's room.toml and routing.toml.
@@ -1355,6 +1359,7 @@ fn run(
         Action::Profile { action } => match action {
             ProfileAction::List => profiles::list()?,
             ProfileAction::Show { name } => profiles::show(name.as_deref())?,
+            ProfileAction::Check { name } => profiles::check(&name, &cwd)?,
             ProfileAction::Diff => profiles::diff(&Room::open(room_path)?)?,
             ProfileAction::Reset => {
                 human_command()?;

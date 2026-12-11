@@ -216,6 +216,11 @@ pub struct Entry {
 
 /// The standard profile, then the user's profiles by name, each checked.
 pub fn list() -> Result<Vec<Entry>> {
+    list_in(&dir()?)
+}
+
+/// [`list`] for the profiles folder `dir`.
+pub fn list_in(dir: &Path) -> Result<Vec<Entry>> {
     let entry = |name: String, source: Source, checked: Result<Option<String>>| {
         let (description, error) = match checked {
             Ok(description) => (description, None),
@@ -236,8 +241,7 @@ pub fn list() -> Result<Vec<Entry>> {
         Source::Builtin,
         describe(STANDARD, Source::Builtin, STANDARD_TEXT),
     )];
-    let dir = dir()?;
-    let mut files = match fs::read_dir(&dir) {
+    let mut files = match fs::read_dir(dir) {
         Ok(files) => files
             .map(|file| Ok(file?.path()))
             .collect::<io::Result<Vec<_>>>()?,
@@ -268,6 +272,41 @@ pub fn list() -> Result<Vec<Entry>> {
         entries.push(entry(name, source, checked));
     }
     Ok(entries)
+}
+
+impl Entry {
+    /// Whether the profile file is valid: it parses and every setting passes its check.
+    pub fn valid(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// One profile in the folder and whether its file is valid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub name: String,
+    pub valid: bool,
+    /// Why the file is invalid (a parse error keeps its line and column); `None` when valid.
+    pub reason: Option<String>,
+}
+
+/// The name, valid flag and reason of every profile, in [`list`] order (standard, then the
+/// user's by name), so a caller can show invalid profiles with their reason instead of leaving
+/// them out. It only reads files; "ready here" (accounts, installed agents) is not part of it.
+pub fn states() -> Result<Vec<State>> {
+    states_in(&dir()?)
+}
+
+/// [`states`] for the profiles folder `dir`.
+pub fn states_in(dir: &Path) -> Result<Vec<State>> {
+    Ok(list_in(dir)?
+        .into_iter()
+        .map(|entry| State {
+            valid: entry.valid(),
+            name: entry.name,
+            reason: entry.error,
+        })
+        .collect())
 }
 
 /// A checked profile.
@@ -686,6 +725,44 @@ mod tests {
 
     fn parse(text: &str) -> Result<Profile> {
         Profile::parse("test", Source::Builtin, text)
+    }
+
+    #[test]
+    fn states_give_each_profile_its_valid_flag_and_reason() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("good.toml"), "description = \"ok\"\n")?;
+        fs::write(
+            dir.path().join("typo.toml"),
+            "description = \"ok\"\nbogus = 1\n",
+        )?;
+        fs::write(
+            dir.path().join("syntax.toml"),
+            "description = \"ok\"\nagents = [\n",
+        )?;
+        fs::write(dir.path().join("Bad Name.toml"), "")?;
+        fs::write(dir.path().join("notes.txt"), "not a profile")?;
+        let states = states_in(dir.path())?;
+        let state = |name: &str| {
+            states
+                .iter()
+                .find(|state| state.name == name)
+                .unwrap_or_else(|| panic!("{name} missing from {states:?}"))
+        };
+        assert!(state(STANDARD).valid && state(STANDARD).reason.is_none());
+        assert!(state("good").valid && state("good").reason.is_none());
+        for name in ["typo", "syntax", "Bad Name"] {
+            assert!(!state(name).valid, "{name} should be invalid");
+            assert!(state(name).reason.is_some(), "{name} has no reason");
+        }
+        // The parse error keeps its line.
+        let reason = state("syntax").reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("line 3") || reason.contains("line 2"),
+            "{reason}"
+        );
+        assert!(reason.starts_with("profile syntax"), "{reason}");
+        assert_eq!(states.len(), 5, "{states:?}");
+        Ok(())
     }
 
     fn no_accounts(_: &str) -> Result<Option<AccountDir>> {

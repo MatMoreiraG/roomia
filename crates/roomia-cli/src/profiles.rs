@@ -22,12 +22,15 @@ use roomia_core::{
     route::Settings,
 };
 
-/// One line per agent of `profile` that cannot run here.
+/// One line per agent of `profile` that cannot run here. With `readonly`, the login of Cursor and
+/// Devin is probed every time and nothing is written (`profile check`); otherwise the answer may
+/// come from, and go to, the agent status cache.
 fn missing_agents(
     profile: &Profile,
     room: &Path,
     workspace: &Path,
     settings: &Settings,
+    readonly: bool,
 ) -> Vec<String> {
     let Some(agents) = &profile.agents else {
         return Vec::new();
@@ -35,25 +38,41 @@ fn missing_agents(
     let name = &profile.name;
     agents
         .iter()
-        .filter_map(|agent| match Instance::resolve_at(room, settings, agent) {
-            Err(error) => Some(format!("profile {name} names agent {agent}: {error:#}")),
-            Ok(instance) if instance.logged_out(workspace) => Some(format!(
-                "profile {name} names agent {agent}, which is not logged in: `agent status` \
-                 failed. Log in with `agent login`, or remove {agent} from the profile's agents"
-            )),
-            Ok(instance) if !instance.installed_in(workspace) => {
+        .filter_map(|agent| {
+            let instance = match Instance::resolve_at(room, settings, agent) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    return Some(format!("profile {name} names agent {agent}: {error:#}"));
+                }
+            };
+            let logged_out = if readonly {
+                instance.logged_out_readonly(workspace)
+            } else {
+                instance.logged_out(workspace)
+            };
+            if logged_out {
+                return Some(format!(
+                    "profile {name} names agent {agent}, which is not logged in: `agent status` \
+                     failed. Log in with `agent login`, or remove {agent} from the profile's agents"
+                ));
+            }
+            let installed = if readonly {
+                instance.commands_found(workspace)
+            } else {
+                instance.installed_in(workspace)
+            };
+            (!installed).then(|| {
                 let commands = instance
                     .commands()
                     .iter()
                     .map(|command| format!("`{}`", command.to_string_lossy()))
                     .collect::<Vec<_>>()
                     .join(" and ");
-                Some(format!(
+                format!(
                     "profile {name} names agent {agent}, which is not installed: {commands} not \
                      found on PATH. Install it, or remove {agent} from the profile's agents"
-                ))
-            }
-            Ok(_) => None,
+                )
+            })
         })
         .collect()
 }
@@ -84,11 +103,13 @@ pub fn ensure_room_valid(room: &Room) -> Result<()> {
             room.path(),
             &room.workspace(),
             settings,
+            false,
         ));
     }
     refuse(
         format!(
-            "the room at {} cannot start until its configuration is fixed",
+            "the room at {} cannot start until its configuration is fixed (roomia did not start \
+             it and did not fall back to another profile or to defaults)",
             room.path().display()
         ),
         &problems,
@@ -167,9 +188,13 @@ pub fn diff(room: &Room) -> Result<()> {
 
 /// `roomia profile reset`: the profile's values back in the room files.
 pub fn reset(room: &Room) -> Result<()> {
-    let profile = leader::room_profile_of(room.path())?
+    let untouched = "room.toml and routing.toml were not changed, and roomia did not fall back \
+                     to another profile";
+    let profile = leader::room_profile_of(room.path())
+        .with_context(|| format!("the room's profile cannot be applied: {untouched}"))?
         .context("this room has no profile: room.toml has no [profile] name")?;
-    let restored = custom::reset(room.path(), &profile, account_dir, "user")?;
+    let restored = custom::reset(room.path(), &profile, account_dir, "user")
+        .with_context(|| format!("profile {} was not applied: {untouched}", profile.name))?;
     if restored.is_empty() {
         println!("the room already matches profile {}", profile.name);
     }
@@ -414,12 +439,19 @@ pub fn setup(
 
 /// The files of a new room at `room` from profile `name`, checked before anything is written.
 pub fn render_for_init(name: &str, room: &Path, workspace: &Path) -> Result<Rendered> {
-    let profile = Profile::load(name)?;
-    let rendered = profile.render(room, account_dir)?;
-    let settings = Settings::parse_at(&rendered.routing, room)?;
+    let did = "no room was created, no file was written, and roomia did not fall back to \
+               another profile";
+    let nothing = || {
+        format!(
+            "profile {name} was not applied: {did}; `roomia profile check {name}` says what to fix"
+        )
+    };
+    let profile = Profile::load(name).with_context(nothing)?;
+    let rendered = profile.render(room, account_dir).with_context(nothing)?;
+    let settings = Settings::parse_at(&rendered.routing, room).with_context(nothing)?;
     refuse(
-        format!("profile {name} cannot make a room here"),
-        &missing_agents(&profile, room, workspace, &settings),
+        format!("profile {name} cannot make a room here ({did})"),
+        &missing_agents(&profile, room, workspace, &settings, false),
     )?;
     Ok(rendered)
 }
@@ -463,6 +495,86 @@ pub fn show(name: Option<&str>) -> Result<()> {
     if !text.ends_with('\n') {
         println!();
     }
-    Profile::parse(name, source, &text)?;
+    Profile::parse(name, source, &text).with_context(|| {
+        format!(
+            "profile {name} is invalid; the file is shown above as written, roomia did not \
+             change it or fall back to another profile, and no room uses it until it is \
+             fixed (`roomia profile check {name}`)"
+        )
+    })?;
     Ok(())
+}
+
+/// Indents every line of `text` by four spaces (a TOML error spans several lines).
+fn indented(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("    {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `roomia profile check NAME`: two separate answers, read only. "File valid": the profile
+/// parses and passes every schema check (a TOML error keeps its line and column). "Ready here":
+/// the accounts it names exist and its agents are installed and logged in on this machine,
+/// probed without writing the agent status cache or any file. Relative account folders and
+/// commands are resolved from `base`. Fails unless both hold, after printing which one failed
+/// and what to do.
+pub fn check(name: &str, base: &Path) -> Result<()> {
+    let default = profile::default_name().unwrap_or_default();
+    let note = if name == default { ", the default" } else { "" };
+    let loaded = Profile::load(name);
+    match &loaded {
+        Ok(profile) => println!("profile {name} ({}{note})", profile.source),
+        Err(_) => println!("profile {name}{note}"),
+    }
+    let mut failed = Vec::new();
+    match &loaded {
+        Ok(_) => println!("file valid: yes"),
+        Err(error) => {
+            failed.push("file valid");
+            println!("file valid: NO\n{}", indented(&format!("{error:#}")));
+            let fix = match profile::dir() {
+                Ok(dir) if profile::valid_name(name) => {
+                    format!(
+                        "create or edit {}",
+                        dir.join(format!("{name}.toml")).display()
+                    )
+                }
+                _ => "fix the profile name or its file".to_owned(),
+            };
+            println!("  what to do: {fix}, then run `roomia profile check {name}` again");
+        }
+    }
+    match &loaded {
+        Err(_) => println!("ready here: not checked, the file is not valid yet"),
+        Ok(profile) => {
+            let mut problems = Vec::new();
+            match profile
+                .render(base, account_dir)
+                .and_then(|rendered| Settings::parse_at(&rendered.routing, base))
+            {
+                Ok(settings) => {
+                    problems.extend(missing_agents(profile, base, base, &settings, true));
+                }
+                Err(error) => problems.push(format!("{error:#}")),
+            }
+            if problems.is_empty() {
+                println!("ready here: yes (accounts exist, agents installed and logged in)");
+            } else {
+                failed.push("ready here");
+                println!("ready here: NO");
+                for problem in &problems {
+                    println!("  - {}", problem.replace('\n', "\n    "));
+                }
+            }
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "profile {name} is not usable: {} failed; nothing was written and roomia did not fall \
+         back to another profile",
+        failed.join(" and ")
+    )
 }

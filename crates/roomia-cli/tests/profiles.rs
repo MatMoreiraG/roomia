@@ -707,3 +707,159 @@ fn mcp_profile_change_and_room_status() -> Result<()> {
     assert_eq!(status["chairs"], 3);
     Ok(())
 }
+
+/// Every file and folder under `root` with its size, to prove a command wrote nothing.
+fn tree(root: &Path) -> Result<Vec<(PathBuf, u64)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                pending.push(path.clone());
+            }
+            found.push((path, meta.len()));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+#[test]
+fn profile_check_answers_file_valid_and_ready_here_separately() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.install("codex")?;
+    fixture.profile("solo", "agents = [\"codex\"]\n")?;
+    let before = tree(fixture.home())?;
+    let output = fixture.roomia(&["profile", "check", "solo"])?;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("file valid: yes"), "{text}");
+    assert!(text.contains("ready here: yes"), "{text}");
+    assert_eq!(before, tree(fixture.home())?, "check wrote a file");
+
+    // The built-in standard needs no installed agent.
+    let standard = fixture.roomia(&["profile", "check", "standard"])?;
+    assert!(standard.status.success(), "{}", stderr(&standard));
+
+    // Valid file, agent missing: only "ready here" fails, with what to do.
+    fixture.profile("needs-claude", "agents = [\"claude\"]\n")?;
+    let output = fixture.roomia(&["profile", "check", "needs-claude"])?;
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("file valid: yes"), "{text}");
+    assert!(text.contains("ready here: NO"), "{text}");
+    assert!(text.contains("claude, which is not installed"), "{text}");
+    assert!(text.contains("Install it, or remove claude"), "{text}");
+    let error = stderr(&output);
+    assert!(error.contains("ready here failed"), "{error}");
+    assert!(!error.contains("file valid failed"), "{error}");
+
+    // An account that does not exist is also "ready here", not "file valid".
+    fixture.profile("acct", "agents = [\"claude7\"]\n")?;
+    let output = fixture.roomia(&["profile", "check", "acct"])?;
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("file valid: yes"), "{text}");
+    assert!(
+        text.contains("ready here: NO") && text.contains("roomia account add"),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn profile_check_reports_a_bad_file_with_its_line_and_does_not_check_readiness() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.profile("syntax", "description = \"ok\"\nagents = [\n")?;
+    fixture.profile("typo", "description = \"ok\"\nbogus = 1\n")?;
+    let before = tree(fixture.home())?;
+    let output = fixture.roomia(&["profile", "check", "syntax"])?;
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("file valid: NO"), "{text}");
+    assert!(text.contains("line 3") || text.contains("line 2"), "{text}");
+    assert!(text.contains("ready here: not checked"), "{text}");
+    let error = stderr(&output);
+    assert!(error.contains("file valid failed"), "{error}");
+    assert!(error.contains("did not fall back"), "{error}");
+
+    let output = fixture.roomia(&["profile", "check", "typo"])?;
+    assert!(!output.status.success());
+    assert!(stdout(&output).contains("bogus"), "{}", stdout(&output));
+
+    let output = fixture.roomia(&["profile", "check", "nope"])?;
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("no profile named nope"), "{text}");
+    assert!(text.contains("create or edit"), "{text}");
+    assert_eq!(before, tree(fixture.home())?, "check wrote a file");
+    Ok(())
+}
+
+#[test]
+fn profile_check_probes_a_login_without_writing_the_status_cache() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.profile("cursor-room", "agents = [\"cursor\"]\n")?;
+    let bin = fixture.home().join("bin/agent");
+    // `agent status` exits 1: installed but logged out.
+    fs::write(&bin, "#!/bin/sh\nexit 1\n")?;
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+    let before = tree(fixture.home())?;
+    let output = fixture.roomia(&["profile", "check", "cursor-room"])?;
+    assert!(!output.status.success());
+    let text = stdout(&output);
+    assert!(text.contains("file valid: yes"), "{text}");
+    assert!(text.contains("not logged in"), "{text}");
+    assert_eq!(
+        before,
+        tree(fixture.home())?,
+        "check wrote the status cache"
+    );
+
+    // Logged in now: the probe runs again instead of reusing an answer.
+    fs::write(&bin, "#!/bin/sh\nexit 0\n")?;
+    let output = fixture.roomia(&["profile", "check", "cursor-room"])?;
+    assert!(output.status.success(), "{}", stdout(&output));
+    assert_eq!(
+        before,
+        tree(fixture.home())?,
+        "check wrote the status cache"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_broken_profile_never_falls_back_and_the_cli_says_what_it_did() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fixture.profile("broken", "[limits.claude]\nweekly_cap = 200\n")?;
+    let init = fixture.roomia(&["init", "broken"])?;
+    assert!(!init.status.success());
+    let error = stderr(&init);
+    assert!(error.contains("1 to 100"), "{error}");
+    assert!(error.contains("no room was created"), "{error}");
+    assert!(error.contains("did not fall back"), "{error}");
+    assert!(error.contains("roomia profile check broken"), "{error}");
+    assert!(!fixture.room().exists());
+
+    let show = fixture.roomia(&["profile", "show", "broken"])?;
+    assert!(!show.status.success());
+    let error = stderr(&show);
+    assert!(error.contains("1 to 100"), "{error}");
+    assert!(error.contains("did not change it or fall back"), "{error}");
+
+    // A room whose profile later breaks refuses, with the reason and what roomia did.
+    fixture.profile("fine", "description = \"ok\"\n")?;
+    let created = fixture.roomia(&["init", "fine"])?;
+    assert!(created.status.success(), "{}", stderr(&created));
+    fixture.profile("fine", "description = \"ok\"\nbogus = 1\n")?;
+    for command in [&["mcp"][..], &["profile", "reset"]] {
+        let output = fixture.roomia(command)?;
+        assert!(!output.status.success(), "{command:?} went on");
+        let error = stderr(&output);
+        assert!(error.contains("bogus"), "{command:?}: {error}");
+        assert!(error.contains("did not fall back"), "{command:?}: {error}");
+    }
+    Ok(())
+}

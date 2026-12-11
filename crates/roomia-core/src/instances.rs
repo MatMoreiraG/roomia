@@ -275,7 +275,8 @@ impl Instance {
         }
     }
 
-    fn commands_found(&self, workspace: &Path) -> bool {
+    /// Whether every command the agent runs is found from `workspace`.
+    pub fn commands_found(&self, workspace: &Path) -> bool {
         self.commands()
             .iter()
             .all(|command| executable(workspace, command.as_ref()))
@@ -294,6 +295,22 @@ impl Instance {
         match self.adapter {
             Agent::Cursor => !cursor::logged_in(&Config::default().home),
             Agent::Devin => !devin::logged_in(&Config::default().home),
+            _ => false,
+        }
+    }
+
+    /// Like [`Self::logged_out`], but runs the status command every time and never writes the
+    /// status cache or any other file, for checks that must leave the machine untouched.
+    pub fn logged_out_readonly(&self, workspace: &Path) -> bool {
+        if !matches!(self.adapter, Agent::Cursor | Agent::Devin)
+            || !self.commands_found(workspace)
+            || cfg!(test)
+        {
+            return false;
+        }
+        match self.adapter {
+            Agent::Cursor => !cursor::probe(),
+            Agent::Devin => !devin::probe(),
             _ => false,
         }
     }

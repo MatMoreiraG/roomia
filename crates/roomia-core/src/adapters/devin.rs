@@ -425,14 +425,17 @@ struct Status {
 /// Whether `devin auth status` exits 0 (logged in), reusing the answer for a few minutes. Only
 /// the exit status is kept; the CLI's output and credentials are never read.
 pub fn logged_in(home: &Path) -> bool {
-    logged_in_with(&cache_dir(home).join(STATUS_FILE), Utc::now(), || {
-        let mut cmd = Command::new(CLI);
-        cmd.arg("auth")
-            .arg("status")
-            .env("NO_COLOR", "1")
-            .env_remove("DEVIN_SANDBOX");
-        adapter::capture(cmd, PROBE_TIMEOUT).is_ok_and(|output| output.status.success())
-    })
+    logged_in_with(&cache_dir(home).join(STATUS_FILE), Utc::now(), probe)
+}
+
+/// Runs `devin auth status` now, without reading or writing the status cache.
+pub fn probe() -> bool {
+    let mut cmd = Command::new(CLI);
+    cmd.arg("auth")
+        .arg("status")
+        .env("NO_COLOR", "1")
+        .env_remove("DEVIN_SANDBOX");
+    adapter::capture(cmd, PROBE_TIMEOUT).is_ok_and(|output| output.status.success())
 }
 
 /// The last known login status, regardless of the refresh interval.
