@@ -567,7 +567,9 @@ mod tests {
         fixture.enroll().unwrap();
         let now = Utc::now();
         roomia_core::registry::register_room(fixture.path(), now).unwrap();
-        let middle = roomia_core::room_locator::rename(&fixture, "middle").unwrap();
+        let middle = roomia_core::room_locator::rename(&fixture, "middle")
+            .unwrap()
+            .workspace;
         settings::remember_room(&middle).unwrap();
         let layout_path = temp.path().join("layout.toml");
         panes::save(&layout_path, &panes::Layout::single(middle.clone())).unwrap();
@@ -577,7 +579,9 @@ mod tests {
             panes::resolve_open_rooms(pane_rooms, &RoomPaths::read(), &mut pane_ids).is_empty()
         );
         let new =
-            roomia_core::room_locator::rename(&Room::open(&middle).unwrap(), "final").unwrap();
+            roomia_core::room_locator::rename(&Room::open(&middle).unwrap(), "final")
+                .unwrap()
+                .workspace;
         fs::create_dir(&middle).unwrap();
         fs::write(middle.join("sessions.json"), "{}\n").unwrap();
         let moved = panes::resolve_open_rooms(pane_rooms, &RoomPaths::read(), &mut pane_ids);
