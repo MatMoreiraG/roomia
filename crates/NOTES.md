@@ -283,7 +283,11 @@ that project. To install `roomia@roomia-local`, it writes the marketplace into
 `claude plugin marketplace list --json`, and runs `claude plugin marketplace add DIR` if
 `roomia-local` is absent. It then runs `claude plugin install roomia@roomia-local --scope
 local` (or `claude plugin enable … --scope local` when it is installed but disabled; an "already"
-failure counts as done). Local scope, not user scope: the plugin's server is
+failure counts as done). If the machine or the organization restricts channels with
+`allowedChannelPlugins` in Claude Code's managed settings, add `{ "plugin": "roomia",
+"marketplace": "roomia-local" }` to it; otherwise Claude Code prints "plugin roomia@roomia-local is
+not on your org's approved…" and does not deliver the channel's job notices (the plugin's tools
+still load). Local scope, not user scope: the plugin's server is
 `roomia --room ${ROOMIA_CHANNEL_ROOM} mcp --claude-channel`, and in a session that did not set
 `ROOMIA_CHANNEL_ROOM` it fails. Claude Code's install writes `enabledPlugins` into the folder's
 `.claude/settings.local.json`. The launch sets `ROOMIA_CHANNEL_ROOM`, `ROOMIA_LEADER` and
