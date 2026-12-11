@@ -20,6 +20,9 @@ use crate::lead::{Lead, McpServer, Resume, SessionArgs};
 
 /// Long enough for a blocking roomia call (11 min), as the MCP notes advise.
 const MCP_TOOL_TIMEOUT_MS: &str = "660000";
+const MCP_DESCRIPTION_LIMIT: &str = "CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH";
+// The cards can use 64 KiB before the reporting rule and briefing are appended.
+const MIN_MCP_DESCRIPTION_LIMIT: usize = 128 * 1024;
 
 pub(crate) fn session_store(cmd: &Command, home: &Path) -> PathBuf {
     cmd.get_envs()
@@ -42,6 +45,14 @@ pub(crate) fn configure(
 ) {
     if env::var_os("MCP_TOOL_TIMEOUT").is_none() {
         cmd.env("MCP_TOOL_TIMEOUT", MCP_TOOL_TIMEOUT_MS);
+    }
+    if env::var(MCP_DESCRIPTION_LIMIT)
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_default()
+        < MIN_MCP_DESCRIPTION_LIMIT
+    {
+        cmd.env(MCP_DESCRIPTION_LIMIT, MIN_MCP_DESCRIPTION_LIMIT.to_string());
     }
     // Claude Code does not find a channel server given by `--mcp-config`, and passing one there
     // as well would make two roomia servers, so the plugin's or the registered entry is the only

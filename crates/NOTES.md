@@ -750,7 +750,7 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
 - `profile_change {setting, value, reason}` changes a setting the room's profile marks 'leader may change' and logs it; see Profiles above.
 - `append_minutes {author, text}` takes a single-line author. `write_board {text}` replaces the board. `open_command {agent}` returns a command to run in the workspace.
 
-- Prompts (capability `prompts`): `prompts/list` returns `lead` and `handoff`. `prompts/get lead` returns the same text as the initialize `instructions` (one constant in `mcp.rs`), so a raw CLI can load the playbook from the client's prompt picker. `prompts/get handoff {task?}` returns the instruction to call `gemini_handoff` with the task and show its message verbatim; it has no side effect and creates no job. You can omit the handoff arguments or omit `task` from the arguments object. An unknown prompt name, a non-object handoff arguments value, or a supplied task that is non-string or blank gives JSON-RPC error -32602. The tool descriptions of `call_agent`, `route` and `job_result` each say in one line when to use it versus the others; the always-loaded instructions did not grow.
+- Prompts (capability `prompts`): `prompts/list` returns `lead` and `handoff`. `prompts/get lead` returns the same text as the initialize `instructions`. `prompts/get handoff {task?}` returns the instruction to call `gemini_handoff` with the task and show its message verbatim; it has no side effect and creates no job. You can omit the handoff arguments or omit `task` from the arguments object. An unknown prompt name, a non-object handoff arguments value, or a supplied task that is non-string or blank gives JSON-RPC error -32602. The tool descriptions of `call_agent`, `route` and `job_result` each say in one line when to use it versus the others.
 
 - Leader briefing and posture: the initialize `instructions`, `prompts/get lead`, `room_status` (`briefing`) and `roomia briefing [--leader CLI]` end with a short live briefing (about 7 lines, under 100 words). Roomia gathers the setup (`briefing.rs`): every installed account, whether it is free (local, a free plan, an OpenCode `-free` model), each window with usage, cap and reset, and the leader's own account. The leader's adapter comes from the MCP `clientInfo.name` (Claude Code, Codex, Gemini...) and its config dir from the environment the client started roomia with, so the leader is found even when the room never calls it. All rules live in `roomia-core/src/posture.rs` (`assess`): the leader's mode is `conserve` when any of its windows reaches `tight_used` (80% of its cap) or a long window is `ahead_of_pace` (20 points ahead of an even pace), `spend` when a window ends within `spare_within` (15% of its length) with `spare_left` (30%) unused, `unknown` without a reading, else `balanced`. Other accounts go to "Use first" when free or holding spare quota that resets soon, and to "Avoid" at `avoid_used` (90% for 5 h, 95% for longer windows) or a reached cap. Each mode carries a one-line advice; the closing line says a token costs the same on every provider. `posture` in `~/.config/roomia/settings.json` (falling back to `[posture]` in `config.toml`) or `room.toml` (room wins per field) sets those thresholds, `stale_minutes` (30), `mode = "auto" | "conserve" | "balanced" | "spend"`, `leader = "ACCOUNT"` when detection picks the wrong account, and replaces any advice with `conserve = "..."` and so on. The briefing is computed when the leader connects or asks; `assess` and `briefing` are pure.
 
@@ -766,13 +766,27 @@ Run `roomia --room <dir> init`, then register `roomia --room <dir> mcp` with abs
 
 Names are `codex`, `claude`, `agy`, `opencode` and `local`. Data is JSON inside MCP text content. Commands and errors are plain text.
 
+Roomia sends the leader card followed by each configured agent’s current manual card in the MCP
+initialize response. The order matches the manual index: built-in agents in their usual order and
+named instances alphabetically. Each card includes available promoted notes and keeps the manual’s
+existing note limits. The 64 KiB startup card budget keeps whole cards and reports an omission if
+it fills. The instructions are a startup snapshot. Use `agent_manual` for refreshed notes and call
+options. `roomia mcp --print-instructions` prints the same standing rules and cards for launchers
+and startup hooks. The MCP response also includes the connection’s reporting rules and live briefing.
+
 ### Claude Code
 
 ```sh
 claude mcp add roomia -- <abs path>/roomia --room <dir> mcp
 ```
 
-Replace placeholders and quote paths with spaces. Set `MCP_TOOL_TIMEOUT=660000` for 11 min. [Environment variables](https://code.claude.com/docs/en/env-vars)
+Replace placeholders and quote paths with spaces. Set `MCP_TOOL_TIMEOUT=660000` for 11 min. Claude
+Code loads MCP server instructions on connect, including for channels. The default
+4,096-character limit would cut Roomia’s cards, so `roomia lead claude` raises
+`CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH` to at least `131072` for the Claude process. Set the same
+variable when starting a manually registered server through Claude. The setting requires Claude Code
+2.1.280 or later and applies to the MCP descriptions of all servers in that session.
+[Claude Code MCP instruction limits](https://code.claude.com/docs/en/mcp#change-the-description-length-limits)
 
 ### Codex
 
@@ -785,7 +799,23 @@ args = ["--room", "/absolute/path/to/room", "mcp"]
 tool_timeout_sec = 660
 ```
 
-[Codex MCP configuration](https://developers.openai.com/codex/mcp)
+[Codex MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+
+Codex also uses MCP instructions in tool namespace metadata. To inject the cards as developer
+context at startup, resume and after compaction, add a `SessionStart` hook to the project’s
+Codex configuration and review it in `/hooks`. Use absolute paths to the executable and the room.
+The hook prints Roomia’s bounded standing instructions directly into context.
+[Codex SessionStart hooks](https://learn.chatgpt.com/docs/hooks#sessionstart)
+
+```toml
+[[hooks.SessionStart]]
+matcher = "startup|resume|clear|compact|fork"
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "'/absolute/path/to/roomia' --room '/absolute/path/to/room' mcp --print-instructions"
+additionalContextLimit = 0
+```
 
 ### Gemini CLI and Antigravity
 
@@ -807,11 +837,29 @@ In `~/.gemini/settings.json`, set `timeout` in milliseconds.
 }
 ```
 
-For agy, `roomia lead agy` writes this structure to `~/.gemini/config/mcp_config.json` on every launch, with `"timeoutSeconds": 660`. [Gemini CLI configuration](https://geminicli.com/docs/reference/configuration/#mcpservers), [Antigravity MCP configuration](https://antigravity.google/docs/mcp#antigravity-cli)
+Gemini CLI appends MCP server instructions to its system instructions.
+[Gemini CLI MCP instructions](https://geminicli.com/docs/tools/mcp-server/#instructions)
+
+`roomia lead agy` registers the server in `~/.gemini/config/mcp_config.json` with
+`"timeoutSeconds": 660`. Antigravity’s default MCP mode caches the instructions on disk and puts the
+cache directory in the model’s prompt. Roomia passes a private session directory through `--add-dir`
+with one `always_on` rule per instruction section. Antigravity injects those rules on each turn,
+including after compaction, subject to its shared budget for all active rules. Roomia removes the
+directory when the CLI exits.
+[Antigravity MCP loading](https://antigravity.google/docs/mcp/#lazy-loading-default),
+[Antigravity rule limits](https://antigravity.google/docs/rules/#size-limits-and-token-budgets)
 
 On 2026-12-01, `codex exec -m gpt-6-luna` with `-c mcp_servers.roomia.*` ran `room_status`, `call_agent` and `append_minutes` in 29 s. The worker wrote `deliverables/hello.md` and both minutes entries landed. Headless Codex needs `mcp_servers.roomia.default_tools_approval_mode="approve"` (options `auto`, `prompt`, `writes`, `approve`) to avoid "MCP tool call requires approval, but approval policy is never". Set `tool_timeout_sec` for slow calls.
 
 `claude -p --mcp-config … --allowedTools mcp__roomia__room_status mcp__roomia__quota` read both successfully. Claude still needs to check for a background session before headless resume.
+
+OpenCode 2 includes MCP server instructions in the system prompt when the agent can use the
+server’s tools. `roomia lead copilot` adds a private session directory containing an `AGENTS.md`
+via `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` and preserves existing instruction directories. This loads
+Roomia’s cards up front while Copilot applies its usual MCP server allowlist. Roomia removes the
+directory when Copilot exits.
+[OpenCode MCP instructions](https://opencode.ai/docs/mcp-servers/#server-instructions),
+[Copilot custom instructions](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-custom-instructions)
 
 #### Status line
 

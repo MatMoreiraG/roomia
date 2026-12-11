@@ -1,7 +1,7 @@
 //! `roomia lead` for Copilot: the MCP server by `--additional-mcp-config`.
 
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -40,6 +40,19 @@ pub(crate) fn configure(cmd: &mut Command, server: &McpServer) {
         "tools": ["*"],
     }}});
     cmd.arg("--additional-mcp-config").arg(servers.to_string());
+}
+
+/// Add a rule directory for this process only, preserving the user's existing directories.
+pub(crate) fn startup_context(cmd: &mut Command, dir: &Path, text: &str) -> Result<()> {
+    const DIRS: &str = "COPILOT_CUSTOM_INSTRUCTIONS_DIRS";
+    fs::write(dir.join("AGENTS.md"), text)?;
+    let mut dirs = env::var_os(DIRS).unwrap_or_default();
+    if !dirs.is_empty() {
+        dirs.push(",");
+    }
+    dirs.push(dir);
+    cmd.env(DIRS, dirs);
+    Ok(())
 }
 
 /// Options of the user's extra arguments that choose the session themselves.

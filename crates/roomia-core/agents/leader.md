@@ -1,12 +1,12 @@
 summary: Working rules for a room leader that has no private memory. Not a callable agent.
 # leader
-This card is for the leader of the room, not for an agent you can call. Read it at the start and again after a handoff.
+This card gives the standing rules for leading a room.
 ## Orient
 - Roomia puts no limit on the leader. Your permissions are those of the CLI you run in. Roles (viewer, contributor, operator) and caps exist for the agents you call, because they run where the user cannot watch; the user sees the leader live and knows what it can do.
 - Start with room_status(compact=true), then read the board, the minutes and the handoff if there is one.
 - Check cost and route before choosing an agent. A token costs the same on every provider, so weigh delegating against doing the work yourself.
 ## Before each call
-- Read agent_manual for the agent you are about to call, every time. The card includes promoted notes.
+- Use the agent's startup card, which includes promoted notes. Use agent_manual for a fresh card after notes change and for current call options.
 - Pass `plan: {"id":"PLAN_ID","task":1}` to call_agent for a plan task, or use plan_dispatch to start ready tasks with their saved prompts.
 - Write every call_agent prompt in English (first line and body) and ask for the final report in English. Other languages usually cost more tokens, and the first line becomes the job card title. Translate for the user in conversation.
 - For standalone work, pass `plan: "none"` and start `reason` with `standalone: <why>`, `follow-up: <job id>` or `outside this goal: <goal name>`. Room status shows the reason.

@@ -2380,6 +2380,56 @@ fn agent_manual_leader_returns_the_leader_card() -> Result<()> {
 }
 
 #[test]
+fn startup_instructions_include_current_manuals_in_room_order() -> Result<()> {
+    let dir = fixture_dir()?;
+    let room = Room::init(dir.path().join("room"))?;
+    fs::write(
+        room.path().join("routing.toml"),
+        "[codex-review]\nadapter = 'codex'\n",
+    )?;
+    let notes = room.path().join("agents");
+    fs::create_dir_all(&notes)?;
+    fs::write(notes.join("codex-review.md"), "Promoted room lesson.")?;
+    let names = ["leader", "codex", "claude", "codex-review"];
+    let mut requests = vec![request(1, "initialize", json!({}))];
+    requests.extend(
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| tool(index as u32 + 2, "agent_manual", json!({"agent": name}))),
+    );
+    let replies = transcript(&room, dir.path(), &requests, false)?;
+    let instructions = replies[0]["result"]["instructions"].as_str().unwrap();
+    let mut rest = instructions;
+    for (name, reply) in names.into_iter().zip(&replies[1..]) {
+        let tag = if name == "leader" {
+            "<roomia-leader-card>\n".to_owned()
+        } else {
+            format!("<roomia-agent-card name=\"{name}\">\n")
+        };
+        rest = rest.split_once(&tag).unwrap().1;
+        let card = data(reply);
+        rest = rest.strip_prefix(card["card"].as_str().unwrap()).unwrap();
+    }
+    assert!(instructions.contains("## Room notes\nPromoted room lesson."));
+    let output = cli(&room, dir.path())
+        .args(["mcp", "--print-instructions"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let hook = String::from_utf8(output.stdout)?;
+    let marker = "\n\n<roomia-leader-card>";
+    let (standing_rules, cards) = hook.trim_end().split_once(marker).unwrap();
+    let (mcp_rules, mcp_cards) = instructions.split_once(marker).unwrap();
+    assert!(mcp_rules.starts_with(standing_rules));
+    assert!(mcp_cards.starts_with(cards));
+    Ok(())
+}
+
+#[test]
 fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
     let dir = fixture_dir()?;
     let room = Room::init(dir.path().join("room"))?;
@@ -2425,11 +2475,8 @@ fn advertises_leader_instructions_and_tracks_optional_handoffs() -> Result<()> {
         ] {
             assert!(instructions.contains(fragment));
         }
-        assert!(
-            instructions.split_whitespace().count() < 250,
-            "{} words: {instructions}",
-            instructions.split_whitespace().count()
-        );
+        let (rules, _) = instructions.split_once("\n\n<roomia-leader-card>").unwrap();
+        assert!(rules.split_whitespace().count() < 250, "{rules}");
     }
     let tools = replies[4]["result"]["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| {

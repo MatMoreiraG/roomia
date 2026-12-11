@@ -28,12 +28,16 @@ impl Fixture {
 
     /// A fake `cli` that writes its arguments (one per line) and environment next to it.
     fn fake(&self, cli: &str) -> Result<()> {
+        self.fake_with(cli, "")
+    }
+
+    fn fake_with(&self, cli: &str, script: &str) -> Result<()> {
         let path = self.home().join(cli);
         fs::write(
             &path,
             format!(
                 "#!/bin/sh\nfor arg do printf '%s\\n' \"$arg\"; done > \"$HOME/{cli}.args\"\n\
-                 /usr/bin/env > \"$HOME/{cli}.env\"\n"
+                 /usr/bin/env > \"$HOME/{cli}.env\"\n{script}\n"
             ),
         )?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
@@ -697,8 +701,14 @@ fn opencode_leads_with_roomia_in_its_config_content_and_keeps_its_own_environmen
 #[test]
 fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.fake("copilot")?;
-    run(&mut fixture.lead("copilot", &["--resume"]))?;
+    fixture.fake_with(
+        "copilot",
+        r#"/bin/cat "${COPILOT_CUSTOM_INSTRUCTIONS_DIRS##*,}/AGENTS.md" > "$HOME/startup.md""#,
+    )?;
+    let local_instructions = fixture.home().join("local-instructions");
+    run(fixture
+        .lead("copilot", &["--resume"])
+        .env("COPILOT_CUSTOM_INSTRUCTIONS_DIRS", &local_instructions))?;
     let args = fixture.args("copilot");
     assert_eq!(args[0], "--additional-mcp-config");
     assert_eq!(&args[2..], ["--resume"]);
@@ -718,13 +728,25 @@ fn copilot_leads_with_an_additional_mcp_config() -> Result<()> {
         Some("copilot")
     );
     assert_eq!(fixture.var("copilot", "CLAUDE_CONFIG_DIR"), None);
+    let dirs = fixture
+        .var("copilot", "COPILOT_CUSTOM_INSTRUCTIONS_DIRS")
+        .unwrap();
+    let (existing, temporary) = dirs.split_once(',').unwrap();
+    assert_eq!(Path::new(existing), local_instructions);
+    assert!(!Path::new(temporary).exists());
+    let startup = fs::read_to_string(fixture.home().join("startup.md"))?;
+    assert!(startup.contains("<roomia-leader-card>"));
+    assert!(startup.contains("<roomia-agent-card name=\"codex\">"));
     Ok(())
 }
 
 #[test]
 fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.fake("agy")?;
+    fixture.fake_with(
+        "agy",
+        r#"/bin/cat "$2"/.agents/rules/*.md > "$HOME/startup.md""#,
+    )?;
     let file = fixture.home().join(".gemini/config/mcp_config.json");
     fs::create_dir_all(file.parent().unwrap())?;
     fs::write(&file, b"")?;
@@ -757,7 +779,14 @@ fn agy_registers_roomia_before_starting_and_preserves_other_servers() -> Result<
     let output = run(&mut fixture.lead("agy", &["--conversation", "c1"]))?;
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("different room"), "{stderr}");
-    assert_eq!(fixture.args("agy"), ["--conversation", "c1"]);
+    let args = fixture.args("agy");
+    assert_eq!(args[0], "--add-dir");
+    assert!(!Path::new(&args[1]).exists());
+    assert_eq!(args[2..], ["--conversation", "c1"]);
+    let startup = fs::read_to_string(fixture.home().join("startup.md"))?;
+    assert!(startup.contains("trigger: always_on"));
+    assert!(startup.contains("<roomia-leader-card>"));
+    assert!(startup.contains("<roomia-agent-card name=\"codex\">"));
     assert_eq!(fixture.var("agy", "ROOMIA_LEADER").as_deref(), Some("agy"));
     assert_eq!(fixture.var("agy", "CLAUDE_CONFIG_DIR"), None);
     let config: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;

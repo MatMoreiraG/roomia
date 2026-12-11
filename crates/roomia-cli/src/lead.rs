@@ -29,7 +29,7 @@ use roomia_core::{
 };
 use serde_json::{Value, json};
 
-use crate::{account, providers, providers::claude_code::job_channel::Channel};
+use crate::{account, mcp, providers, providers::claude_code::job_channel::Channel};
 
 /// The CLIs `roomia lead` can start, by their built-in agent name.
 pub const LEADERS: [&str; 5] = roomia_core::accounts::LEAD_SERVICES;
@@ -224,7 +224,7 @@ pub fn command(
 }
 
 pub fn run(
-    room: &Path,
+    room: &Room,
     name: &str,
     extra: &[String],
     no_job_notifications: bool,
@@ -243,19 +243,16 @@ pub fn run(
     if let Some(note) = providers::codex::lead::instructions_note(&lead, &home) {
         eprintln!("{note}");
     }
-    let room = room
-        .canonicalize()
-        .with_context(|| format!("no room at {}", room.display()))?;
     let exe = env::current_exe()?;
-    let wanted =
-        !no_job_notifications && statusline::Config::load(Some(&home), &room).on_finish_channel;
+    let wanted = !no_job_notifications
+        && statusline::Config::load(Some(&home), room.path()).on_finish_channel;
     // Claude Code finds a channel only in a plugin or its own MCP config, so the plugin or the
     // entry is set up (or a leftover one removed) before the launch; `Off` falls back to a launch
     // without notices.
     let channel = if lead.service == "claude" {
         providers::claude_code::job_channel::prepare(
             &base_command(&lead),
-            &mcp_server(&lead, &room, &exe, None),
+            &mcp_server(&lead, room.path(), &exe, None),
             wanted,
             &home,
         )
@@ -263,14 +260,46 @@ pub fn run(
         Channel::Off
     };
     let run = leaders::new_run_id();
-    let cmd = command(&lead, &room, &exe, &home, extra, channel, &session, &run)?;
+    let context = matches!(lead.service.as_str(), "agy" | "copilot")
+        .then(|| tempfile::Builder::new().prefix("roomia-leader-").tempdir())
+        .transpose()
+        .context("could not create the leader's startup context directory")?;
+    let mut agy_extra = Vec::new();
+    let extra = if let Some(dir) = context.as_ref().filter(|_| lead.service == "agy") {
+        providers::agy::lead::write_startup_rules(dir.path(), &mcp::startup_sections(room))
+            .context("could not write Antigravity startup rules")?;
+        agy_extra.extend(["--add-dir".to_owned(), dir.path().display().to_string()]);
+        agy_extra.extend_from_slice(extra);
+        &agy_extra
+    } else {
+        extra
+    };
+    let mut cmd = command(
+        &lead,
+        room.path(),
+        &exe,
+        &home,
+        extra,
+        channel,
+        &session,
+        &run,
+    )?;
+    if let Some(dir) = context.as_ref().filter(|_| lead.service == "copilot") {
+        providers::copilot::lead::startup_context(
+            &mut cmd,
+            dir.path(),
+            &mcp::startup_sections(room).concat(),
+        )
+        .context("could not write Copilot startup instructions")?;
+    }
     let store = match lead.service.as_str() {
         "claude" => Some(providers::claude_code::lead::session_store(&cmd, &home)),
         "copilot" => Some(providers::copilot::lead::session_store(&home, extra)),
         "agy" => Some(providers::agy::lead::session_store(&home)),
         _ => None,
     };
-    let code = run_recorded(cmd, &lead, &room, &session, resume, store, &run)?;
+    let code = run_recorded(cmd, &lead, room.path(), &session, resume, store, &run)?;
+    drop(context);
     std::process::exit(code)
 }
 

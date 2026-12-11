@@ -412,14 +412,16 @@ enum Action {
     },
     /// Serve the room's MCP tools on stdin and stdout.
     Mcp {
+        /// Print the standing leader instructions for a client startup hook.
+        #[arg(long, conflicts_with = "claude_channel")]
+        print_instructions: bool,
         #[command(flatten)]
         channel: providers::claude_code::job_channel::Flags,
     },
     /// Open an interactive leader session on ACCOUNT (claude, codex, opencode, copilot, agy or an
     /// extra account such as claude2) with roomia's MCP server for this room. A Claude or Codex
     /// account runs in its interactive config dir (`~/.SERVICE-NAME` or its first alias), not the
-    /// one jobs use. agy takes MCP servers only from a file: until roomia is there, this prints the
-    /// block to add.
+    /// one jobs use. For agy, Roomia registers its MCP server before starting the session.
     Lead {
         /// Account to start the leader session for (claude, codex, opencode, copilot, agy or an extra account).
         account: String,
@@ -1543,7 +1545,7 @@ fn run(
                 fork,
             });
             lead::run(
-                room.path(),
+                &room,
                 &account,
                 &args,
                 no_job_notifications,
@@ -2328,8 +2330,16 @@ fn run(
             eprintln!("Interactive sessions do not take workspace locks.");
             println!("{command}");
         }
-        Action::Mcp { channel } => {
+        Action::Mcp {
+            channel,
+            print_instructions,
+        } => {
             let room = Room::open(room_path)?;
+            if print_instructions {
+                human_command()?;
+                println!("{}", mcp::startup_sections(&room).concat());
+                return Ok(());
+            }
             profiles::ensure_room_valid(&room)?;
             mcp::serve(
                 &room,

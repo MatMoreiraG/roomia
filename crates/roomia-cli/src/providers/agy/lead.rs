@@ -50,6 +50,19 @@ pub(crate) fn snapshot_conversations(store: &Path) -> BTreeMap<String, SystemTim
     conversations
 }
 
+/// Each card has its own always-on rule so it fits within agy's per-file limit.
+pub(crate) fn write_startup_rules(dir: &Path, sections: &[String]) -> Result<()> {
+    let rules = dir.join(".agents/rules");
+    fs::create_dir_all(&rules)?;
+    for (index, section) in sections.iter().enumerate() {
+        let contents = format!(
+            "---\ntrigger: always_on\ndescription: Roomia startup instructions\n---\n{section}\n"
+        );
+        fs::write(rules.join(format!("roomia-{index:03}.md")), contents)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn detect_session_id(
     store: &Path,
     before: &BTreeMap<String, SystemTime>,
@@ -154,6 +167,22 @@ pub(crate) fn session(resume: Option<&Resume>) -> anyhow::Result<SessionArgs> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_each_startup_section_as_an_always_on_rule() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        write_startup_rules(dir.path(), &["Leader rules".into(), "Agent rules".into()])?;
+        let rules = dir.path().join(".agents/rules");
+        for (file, text) in [
+            ("roomia-000.md", "Leader rules"),
+            ("roomia-001.md", "Agent rules"),
+        ] {
+            let contents = fs::read_to_string(rules.join(file))?;
+            assert!(contents.starts_with("---\ntrigger: always_on\n"));
+            assert!(contents.ends_with(&format!("---\n{text}\n")));
+        }
+        Ok(())
+    }
 
     #[test]
     fn detects_new_conversations() -> Result<()> {

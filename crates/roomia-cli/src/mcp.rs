@@ -50,7 +50,7 @@ use crate::{
 mod elicitation;
 use elicitation::Elicitation;
 
-const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nRead agent_manual before delegating non-trivial work. Log fit and quality with agent_lesson.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read the handoff, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
+const INSTRUCTIONS: &str = "You lead this room. Start with room_status(compact=true). Delegate with call_agent. Write prompts and ask for reports in English. If the user prefers to run Gemini themselves, use gemini_handoff and show its message verbatim.\nReport jobs by chair. Add job IDs only to disambiguate. Say 'queued' for jobs waiting for a chair.\nUse the agent cards when delegating. Log fit and quality with agent_lesson.\nRequest only roles listed for the agent; called agents commit or push only if the room allows. The leader commits after review.\nUse job_wait to receive background results together.\nWrite the handoff when the user changes leader, in the shape leader.md gives; if asked whether it is current, report and offer.\nAfter writing the requested handoff, call handoff_done.\nTaking over: read the handoff, verify its state, then read your own account's memory; move what the project needs to board, issues or code.\nNever read or copy any CLI's stored credentials (agy, codex, claude).";
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_MINUTES: usize = 20;
 const DEFAULT_WAIT_SECONDS: u64 = 30;
@@ -430,12 +430,23 @@ fn instructions(room: &Room, connection: &Connection) -> String {
     if config.on_finish_report {
         text.push_str(ON_FINISH);
     }
+    if !connection.called_agent {
+        for card in manual::startup_cards(room) {
+            text.push_str(&card);
+        }
+    }
     // A setup that cannot be read must not keep the leader from connecting.
     if let Some(briefing) = connection.brief(room) {
         text.push_str("\n\n");
         text.push_str(&briefing);
     }
     text
+}
+
+pub(crate) fn startup_sections(room: &Room) -> Vec<String> {
+    let mut sections = vec![INSTRUCTIONS.to_owned()];
+    sections.extend(manual::startup_cards(room));
+    sections
 }
 
 /// A tool reply as MCP text, with the posture reminder when one is due: a `posture` field on an

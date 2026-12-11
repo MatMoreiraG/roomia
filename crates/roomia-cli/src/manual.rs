@@ -23,8 +23,11 @@ use crate::choices::Choices;
 const CARD_LINES: usize = 22;
 /// The bundled card plus the notes; user and room notes share what the card leaves.
 const MAX_LINES: usize = 40;
+/// Total card text sent at startup, including delimiters.
+const STARTUP_CARD_BYTES: usize = 64 * 1024;
 /// Pseudo agent name whose manual is the leader's own card; it is never callable.
 const LEADER: &str = "leader";
+const LEADER_CARD: &str = include_str!("../../roomia-core/agents/leader.md");
 const OWN_ACCOUNTS: &str =
     "Use accounts you own. Each instance with a separate login is for one of your own accounts.";
 const TEST_COUNTS: &str = "\"Tests pass\" is not a result: a sandbox can skip tests. Ask for passed, \
@@ -124,9 +127,51 @@ fn compose(card: &str, user: Option<&Path>, room: &Path, name: &str) -> String {
 }
 
 pub(crate) fn current_card(room: &Room, agent: &Instance) -> String {
-    let bundled = card(agent.adapter().name()).unwrap_or_default();
+    card_with_notes(
+        room,
+        agent.name(),
+        card(agent.adapter().name()).unwrap_or_default(),
+    )
+}
+
+fn card_with_notes(room: &Room, name: &str, bundled: &str) -> String {
     let user = roomia_core::quota::config_root();
-    compose(bundled, user.as_deref(), room.path(), agent.name())
+    compose(bundled, user.as_deref(), room.path(), name)
+}
+
+pub(crate) fn startup_cards(room: &Room) -> Vec<String> {
+    let settings = Settings::load(room.path()).ok();
+    let agents = settings.iter().flat_map(|settings| {
+        instances::names(settings)
+            .filter_map(|name| settings.adapter(name).map(|adapter| (name, adapter)))
+    });
+    startup_sections(room, agents)
+}
+
+fn startup_sections<'a>(
+    room: &Room,
+    agents: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
+    let leader = format!("\n\n<roomia-leader-card>\n{LEADER_CARD}</roomia-leader-card>");
+    let mut bytes = leader.len();
+    let mut sections = vec![leader];
+    const OMITTED: &str =
+        "\n\nThe startup limit omitted additional agent cards. Use agent_manual for those cards.";
+    for (name, adapter) in agents {
+        let Some(bundled) = card(adapter) else {
+            continue;
+        };
+        let card = card_with_notes(room, name, bundled);
+        let section =
+            format!("\n\n<roomia-agent-card name=\"{name}\">\n{card}\n</roomia-agent-card>");
+        if bytes + section.len() + OMITTED.len() > STARTUP_CARD_BYTES {
+            sections.push(OMITTED.to_owned());
+            break;
+        }
+        bytes += section.len();
+        sections.push(section);
+    }
+    sections
 }
 
 pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
@@ -156,9 +201,7 @@ pub fn read(room: &Room, name: Option<&str>) -> Result<Value> {
         return Ok(json!({"agents": entries}));
     };
     if name == LEADER {
-        return Ok(
-            json!({"agent": LEADER, "card": include_str!("../../roomia-core/agents/leader.md")}),
-        );
+        return Ok(json!({"agent": LEADER, "card": LEADER_CARD}));
     }
     let agent = valid_agent_name(name)
         .then(|| Instance::resolve(room, &settings, name).ok())
@@ -205,6 +248,27 @@ mod tests {
     fn write_notes(dir: &Path, name: &str, text: &str) {
         fs::create_dir_all(dir.join("agents")).unwrap();
         fs::write(dir.join("agents").join(format!("{name}.md")), text).unwrap();
+    }
+
+    #[test]
+    fn startup_cards_skip_a_missing_bundle_and_keep_later_cards() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("sessions.json"), "{}").unwrap();
+        let room = Room::open(root.path()).unwrap();
+        let text = startup_sections(
+            &room,
+            [
+                ("claude", "claude"),
+                ("missing", "missing"),
+                ("codex", "codex"),
+            ]
+            .into_iter(),
+        )
+        .concat();
+        assert!(text.contains(LEADER_CARD));
+        assert!(text.contains("<roomia-agent-card name=\"claude\">"));
+        assert!(text.contains("<roomia-agent-card name=\"codex\">"));
+        assert!(!text.contains("<roomia-agent-card name=\"missing\">"));
     }
 
     #[test]

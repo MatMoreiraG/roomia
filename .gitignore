@@ -48,6 +48,7 @@ codex-out*.txt
 !/deliverables/t25-garden-report.md
 !/deliverables/room-rename-plan.md
 !/deliverables/room-rename-job-2.mbox
+!/deliverables/leader-startup-instructions.md
 
 # python caches
 __pycache__/

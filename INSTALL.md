@@ -141,7 +141,7 @@ The shortest path, using Claude Code as the leader. Run everything from your pro
    tool_timeout_sec = 660
    ```
 
-   For agy (Antigravity), `roomia lead agy` prints the `mcp_config.json` block to add under `~/.gemini/config/mcp_config.json` until roomia is registered there. Full per-CLI snippets are in `crates/NOTES.md` under "MCP".
+   For Antigravity and Copilot, `roomia lead agy` and `roomia lead copilot` register the MCP server and load the room’s startup cards through session-local rules. The [MCP notes](crates/NOTES.md#mcp) cover Claude Code’s instruction length setting and the Codex startup and compaction hook.
 
 4. Make a first call. From your shell:
 
