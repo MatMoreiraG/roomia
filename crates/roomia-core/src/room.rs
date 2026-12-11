@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::adapter::{CallMetrics, Effort, Usage};
 pub use crate::room_identity::RoomId;
 
+pub(crate) mod writes;
+
 /// One line of `costs.log`: what a call used and where it ran.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CostEntry {
@@ -334,21 +336,23 @@ impl Room {
         use std::io::{Seek, SeekFrom};
 
         let line = serde_json::to_string(&entry)?;
-        let mut file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(self.path.join("costs.log"))?;
+        let path = self.path.join("costs.log");
+        let mut file = OpenOptions::new().read(true).append(true).open(&path)?;
         file.lock()?;
+        let mut record = String::new();
         if file.metadata()?.len() > 0 {
             file.seek(SeekFrom::End(-1))?;
             let mut last = [0];
             file.read_exact(&mut last)?;
             if last != *b"\n" {
-                file.write_all(b"\n")?;
+                record.push('\n');
             }
         }
-        writeln!(file, "{line}")?;
-        Ok(())
+        record.push_str(&line);
+        record.push('\n');
+        writes::append(&path, record.as_bytes(), || {
+            Ok(file.write_all(record.as_bytes())?)
+        })
     }
 
     pub(crate) fn costs(&self) -> Result<Vec<CostEntry>> {
@@ -416,10 +420,12 @@ impl Room {
     }
 
     pub(crate) fn append(&self, name: &str, text: &str) -> Result<()> {
-        let mut file = OpenOptions::new().append(true).open(self.path.join(name))?;
+        let path = self.path.join(name);
+        let mut file = OpenOptions::new().append(true).open(&path)?;
         file.lock()?;
-        file.write_all(text.as_bytes())?;
-        Ok(())
+        writes::append(&path, text.as_bytes(), || {
+            Ok(file.write_all(text.as_bytes())?)
+        })
     }
 }
 
@@ -616,8 +622,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let result = (|| {
         file.write_all(data)?;
         file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
+        writes::replace(path, data, &file, || Ok(fs::rename(&temporary, path)?))?;
         Ok(())
     })();
     if result.is_err() {

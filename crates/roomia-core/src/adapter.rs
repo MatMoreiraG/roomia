@@ -1117,9 +1117,6 @@ fn run_call(
     } else {
         prompt
     };
-    let before = writes_workspace
-        .then(|| Audit::capture(&role.protection))
-        .transpose()?;
     let worktree_before = worktree.map(Worktree::snapshot).transpose()?;
     let forecast = if measured && !limits.is_empty() {
         jobs.quota_history()?.forecast(adapter, &config)
@@ -1200,6 +1197,10 @@ fn run_call(
             .push_str(&form.suffix(config.prompt.reply_lines));
     }
     jobs::update_cli(|cli| *cli = Default::default());
+    let before = Audit::capture(&role)?;
+    let read_only_call = (!writes_workspace)
+        .then(|| workspace::ReadOnlyCall::start(room))
+        .transpose()?;
     let started = Instant::now();
     let started_at = SystemTime::now();
     session.save_to = Some((Jobs::new(room), job.clone()));
@@ -1248,6 +1249,8 @@ fn run_call(
         worktree.report(before)
     } else if let Some(call) = workspace_call {
         call.finish()
+    } else if let Some(call) = read_only_call {
+        call.finish()
     } else {
         Ok(workspace::Report::read_only())
     }
@@ -1275,18 +1278,25 @@ fn run_call(
             });
         }
     }
-    let (report, report_error) = match report {
+    let (mut report, report_error) = match report {
         Ok(report) => (Some(report), None),
         Err(error) => (None, Some(error)),
     };
-    if let Some(report) = &report {
-        jobs.record_vault_changes(&job, &vault, &run_room.workspace(), report)?;
-    }
-    let violation = if let (Some(before), Some(report)) = (before, &report) {
-        before.violation(&Audit::capture(&role.protection)?, &role, report)
+    let violation = if let Some(report) = &mut report {
+        let after = Audit::capture(&role)?;
+        before.exclude_room_writes(&after, &role, report);
+        before.violation(&after, &role, report)
     } else {
         None
     };
+    if let Some(report) = &mut report {
+        if !writes_workspace {
+            // Viewers use the comparison for the audit. Their results and retries
+            // have always excluded workspace changes observed during the call.
+            *report = workspace::Report::read_only();
+        }
+        jobs.record_vault_changes(&job, &vault, &run_room.workspace(), report)?;
+    }
     if let Some(warning) = report.as_ref().and_then(|report| report.warning.as_ref()) {
         jobs.append_warning(&job, warning.clone())?;
     }
@@ -1727,7 +1737,7 @@ fn fix_round(
         jobs::check_cancelled()?;
     }
     let role = call.role;
-    let audit = Audit::capture(&role.protection)?;
+    let audit = Audit::capture(role)?;
     let snapshot = call.worktree.snapshot()?;
     let mut session = SessionRun {
         resume: Some(session_id.to_owned()),
@@ -1750,7 +1760,7 @@ fn fix_round(
     let total = call.worktree.report(call.started)?;
     call.jobs
         .record_vault_changes(call.job, call.vault, &call.run_room.workspace(), &total)?;
-    let violation = audit.violation(&Audit::capture(&role.protection)?, role, &round);
+    let violation = audit.violation(&Audit::capture(role)?, role, &round);
     if let Ok(turn) = &mut result {
         turn.seconds = seconds;
         if let Some(now) = turn.session_totals {
@@ -3473,6 +3483,85 @@ mod tests {
     }
 
     #[test]
+    fn roomia_bookkeeping_during_a_viewer_job_keeps_it_done() -> Result<()> {
+        for read_only in [false, true] {
+            let (temp, _, project) = git_room()?;
+            let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+            let config = Config {
+                role: Some("viewer".into()),
+                read_only,
+                ..checkout_config(&temp)
+            };
+            call(
+                "codex",
+                &room,
+                &config,
+                "Review the project",
+                |room, _, _, _, _| {
+                    room.append_minutes("roomia", "A different job finished")?;
+                    room.write_board("Updated by the leader")?;
+                    room.set_session("claude", "other-session")?;
+                    crate::events::append(
+                        room.path(),
+                        [serde_json::from_value(json!({
+                            "at": Utc::now(),
+                            "kind": "finished",
+                            "key": "job:other-job",
+                            "line": "A different job finished",
+                        }))?],
+                    )?;
+                    crate::vault::metrics::record_lookup(
+                        room.path(),
+                        "other-job",
+                        "related note",
+                        true,
+                    )?;
+                    crate::room::atomic_write(&room.path().join("vault-index.json"), b"{}\n")?;
+                    turn(Some("sess-viewer"), Some("done"), Usage::default())
+                },
+            )?;
+            assert!(room.recent_minutes(1)?.contains("A different job finished"));
+            let job = only_job(&room)?;
+            assert_eq!(job["status"], "done", "{job:#}");
+            assert!(job.get("violation").is_none(), "{job:#}");
+            assert!(job.get("changes").is_none(), "{job:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_edit_to_minutes_still_fails_after_a_roomia_append() -> Result<()> {
+        let (temp, _, project) = git_room()?;
+        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
+        let config = Config {
+            role: Some("viewer".into()),
+            read_only: true,
+            ..checkout_config(&temp)
+        };
+        let result = call(
+            "codex",
+            &room,
+            &config,
+            "Review the project",
+            |room, _, _, _, _| {
+                fs::write(room.path().join("minutes.md"), "unauthorized edit")?;
+                room.append_minutes("roomia", "A different job finished")?;
+                turn(Some("sess-viewer"), Some("done"), Usage::default())
+            },
+        );
+        assert!(result.is_err());
+        let job = only_job(&room)?;
+        assert_eq!(job["status"], "failed", "{job:#}");
+        assert!(
+            job["violation"]
+                .as_str()
+                .is_some_and(|text| text.contains(".roomia/minutes.md")),
+            "{job:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn scope_violation_still_fails() -> Result<()> {
         let (temp, room, project) = git_room()?;
         let config = Config {
@@ -3485,7 +3574,7 @@ mod tests {
             &config,
             "Do the task",
             |run_room, _, _, _, _| {
-                // A viewer writes only its report under deliverables/.
+                // A viewer writes an ordinary source file.
                 fs::write(run_room.workspace().join("outside.rs"), "edit\n")?;
                 turn(
                     Some("sess-viewer"),
@@ -3502,7 +3591,12 @@ mod tests {
         assert!(!error.is::<roles::HardCapReached>(), "{error:#}");
         let job = only_job(&room)?;
         assert_eq!(job["status"], "failed", "{job:#}");
-        assert!(job["violation"].is_string(), "{job:#}");
+        assert!(
+            job["violation"]
+                .as_str()
+                .is_some_and(|text| text.contains("outside.rs")),
+            "{job:#}"
+        );
         assert!(
             job.get("stop").is_none() && job.get("work").is_none(),
             "{job:#}"

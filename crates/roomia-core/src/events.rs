@@ -21,7 +21,10 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{room::atomic_write, state::UnlockOnDrop};
+use crate::{
+    room::{atomic_write, writes},
+    state::UnlockOnDrop,
+};
 
 pub const LOG: &str = "events.jsonl";
 pub const CURSOR: &str = "leader-inbox.json";
@@ -118,7 +121,11 @@ fn locked(room: &Path) -> Result<(File, UnlockOnDrop)> {
             .create(true)
             .open(&path)
     };
-    let lock = open()?;
+    let lock = if path.try_exists()? {
+        open()?
+    } else {
+        writes::append(&path, &[], || Ok(open()?))?
+    };
     lock.lock()?;
     Ok((open()?, UnlockOnDrop(lock)))
 }
@@ -160,8 +167,10 @@ pub fn append(room: &Path, events: impl IntoIterator<Item = Event>) -> Result<Ve
         out.push_str(&serde_json::to_string(event)?);
         out.push('\n');
     }
-    file.write_all(out.as_bytes())?;
-    file.sync_data()?;
+    writes::append(&log_path(room), out.as_bytes(), || {
+        file.write_all(out.as_bytes())?;
+        Ok(file.sync_data()?)
+    })?;
     Ok(added)
 }
 

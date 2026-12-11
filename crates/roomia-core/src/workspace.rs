@@ -2967,12 +2967,7 @@ impl Workspace {
             .workspace()
             .canonicalize()
             .context("could not resolve workspace")?;
-        let directory = state::directory("workspaces")?;
-        anyhow::ensure!(
-            !directory.starts_with(room.path()),
-            "workspace locks must be outside the room"
-        );
-        let state = directory.join(state::path_digest(&root));
+        let state = workspace_state(room, &root)?;
         let file = open_lock(&state.with_extension("lock"))?;
         let lock = if let Some((jobs, id)) = job {
             Self::acquire_for_job(file, &state, room, access, jobs, id)?
@@ -2983,6 +2978,15 @@ impl Workspace {
                 holder: None,
             }
         };
+        state::edit_json(
+            &state.with_extension("writer-generation"),
+            |generation: &mut u64| {
+                *generation = generation
+                    .checked_add(1)
+                    .context("workspace writer counter overflow")?;
+                Ok(())
+            },
+        )?;
         Ok(Self {
             root,
             state,
@@ -3128,6 +3132,64 @@ impl Workspace {
         }
         atomic_write(&path, &serde_json::to_vec(&ledger)?)?;
         Ok(result)
+    }
+}
+
+fn workspace_state(room: &Room, root: &Path) -> Result<PathBuf> {
+    let directory = state::directory("workspaces")?;
+    anyhow::ensure!(
+        !directory.starts_with(room.path()),
+        "workspace locks must be outside the room"
+    );
+    Ok(directory.join(state::path_digest(root)))
+}
+
+/// Viewers can run alongside a writer. Take snapshots only when no writer holds the lock
+/// and compare them only if no writer acquired the lock between the two.
+pub(crate) struct ReadOnlyCall {
+    root: PathBuf,
+    state: PathBuf,
+    before: Option<(u64, WorkspaceDiff)>,
+}
+
+impl ReadOnlyCall {
+    pub(crate) fn start(room: &Room) -> Result<Self> {
+        let root = room.workspace().canonicalize()?;
+        let state = workspace_state(room, &root)?;
+        let mut call = Self {
+            root,
+            state,
+            before: None,
+        };
+        call.before = call.capture()?;
+        Ok(call)
+    }
+
+    fn capture(&self) -> Result<Option<(u64, WorkspaceDiff)>> {
+        let file = open_lock(&self.state.with_extension("lock"))?;
+        match try_acquire(&file, Access::Exclusive) {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let _lock = UnlockOnDrop(file);
+        let generation = state::read_json(&self.state.with_extension("writer-generation"))?;
+        let directory = self.state.parent().expect("workspace state directory");
+        Ok(
+            WorkspaceDiff::capture(&self.root, directory.strip_prefix(&self.root).ok())
+                .ok()
+                .map(|snapshot| (generation, snapshot)),
+        )
+    }
+
+    pub(crate) fn finish(self) -> Result<Report> {
+        if let Some((generation, before)) = &self.before
+            && let Some((after_generation, after)) = self.capture()?
+            && *generation == after_generation
+        {
+            return Ok(Report::exclusive(before.changes(&after, &self.root), false));
+        }
+        Ok(Report::read_only())
     }
 }
 
