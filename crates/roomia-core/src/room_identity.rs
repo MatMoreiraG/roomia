@@ -23,13 +23,22 @@ const MARKER: &str = "room-id";
 const VERSION: u32 = 1;
 
 /// The UUID carried by an enrolled room directory.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct RoomId(String);
 
 impl fmt::Display for RoomId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for RoomId {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("invalid room UUID"))
     }
 }
 
@@ -71,13 +80,13 @@ impl RoomId {
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
-struct DirectoryId {
+pub(crate) struct DirectoryId {
     device: u64,
     inode: u64,
 }
 
 impl DirectoryId {
-    fn of(metadata: &fs::Metadata) -> Result<Self> {
+    pub(crate) fn of(metadata: &fs::Metadata) -> Result<Self> {
         ensure!(metadata.is_dir(), "expected a room or workspace directory");
         Ok(Self {
             device: metadata.dev(),
@@ -87,19 +96,19 @@ impl DirectoryId {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct Binding {
+pub(crate) struct Binding {
     version: u32,
-    id: RoomId,
-    room: PathBuf,
-    workspace: PathBuf,
-    room_directory: DirectoryId,
-    workspace_directory: DirectoryId,
-    room_key: String,
-    workspace_key: String,
+    pub(crate) id: RoomId,
+    pub(crate) room: PathBuf,
+    pub(crate) workspace: PathBuf,
+    pub(crate) room_directory: DirectoryId,
+    pub(crate) workspace_directory: DirectoryId,
+    pub(crate) room_key: String,
+    pub(crate) workspace_key: String,
 }
 
 impl Binding {
-    fn read(dir: &Path, id: &RoomId) -> Result<Option<Self>> {
+    pub(crate) fn read(dir: &Path, id: &RoomId) -> Result<Option<Self>> {
         let path = id.binding_path(dir);
         let Some(bytes) = read_regular(&path, 64 * 1024)? else {
             return Ok(None);
@@ -107,7 +116,18 @@ impl Binding {
         let binding: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid room identity binding {}", path.display()))?;
         ensure!(
-            binding.version == VERSION && binding.id == *id,
+            binding.version == VERSION
+                && binding.id == *id
+                && binding.room.is_absolute()
+                && binding.workspace.is_absolute()
+                && [&binding.room_key, &binding.workspace_key]
+                    .into_iter()
+                    .all(|key| {
+                        key.len() == 64
+                            && key
+                                .bytes()
+                                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    }),
             "invalid room identity binding {}",
             path.display()
         );
@@ -172,7 +192,7 @@ pub(crate) fn read_marker(room: &Path) -> Result<Option<RoomId>> {
 }
 
 pub(crate) fn enroll(room: &Path) -> Result<RoomId> {
-    enroll_in(room, &crate::registry::directory()?.join("by-id"))
+    enroll_in(room, &crate::registry::identity_directory()?)
 }
 
 /// Legacy rooms and read-only state remain usable. An ownership conflict must not overwrite the
@@ -394,6 +414,11 @@ fn keep_out_of_git(room: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_room_ids_must_be_valid_uuids() {
+        assert!(serde_json::from_str::<RoomId>(r#""../other""#).is_err());
+    }
 
     fn legacy_room(path: &Path) -> Result<()> {
         fs::create_dir_all(path)?;
