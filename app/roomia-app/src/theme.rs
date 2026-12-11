@@ -171,6 +171,9 @@ pub struct Theme {
     /// is an account name (`claude2`) or a program (`claude`); the account wins. An agent not
     /// listed gets the default of `state::agent_icon`.
     pub icons: BTreeMap<String, IconStyle>,
+    /// The file this theme was loaded from, for layout controls that save their settings.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 pub use crate::state::agent_icon::IconStyle;
@@ -221,6 +224,8 @@ pub struct Layout {
     pub jobs_panel: Side,
     /// The Memory tab's list of notes is shown. The list button there saves this key.
     pub memory_list_open: bool,
+    /// The Project tab opens text files in Blame mode.
+    pub project_blame: bool,
 }
 
 impl Default for Layout {
@@ -234,6 +239,7 @@ impl Default for Layout {
             quota_card: true,
             jobs_panel: Side::Right,
             memory_list_open: true,
+            project_blame: false,
         }
     }
 }
@@ -795,6 +801,7 @@ impl Default for Theme {
             layout: Layout::default(),
             icon: IconTheme::default(),
             icons: BTreeMap::new(),
+            source_path: None,
         }
     }
 }
@@ -1268,7 +1275,10 @@ impl Loaded {
     pub fn read(path: &Path) -> Self {
         match fs::read_to_string(path) {
             Ok(text) => match Theme::parse(&text) {
-                Ok(theme) => Loaded::File(Box::new(theme)),
+                Ok(mut theme) => {
+                    theme.source_path = Some(path.to_owned());
+                    Loaded::File(Box::new(theme))
+                }
                 Err(error) => Loaded::Error(format!("{}: {error}", path.display())),
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Loaded::Default,

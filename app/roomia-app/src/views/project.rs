@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     ops::Range,
     path::{Path, PathBuf},
@@ -12,11 +12,19 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use chrono::{DateTime, Utc};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, FocusHandle, Font, HighlightStyle, Hsla,
     IntoElement, ListHorizontalSizingBehavior, ObjectFit, ParentElement, Render, ScrollStrategy,
     SharedString, Styled, StyledImage, StyledText, Task, UniformListScrollHandle, Window, canvas,
     div, img, point, prelude::*, px, uniform_list,
+};
+use roomia_core::{
+    attribution::{Attributor, JobFactsCache, Origin},
+    blame::{
+        BlameCancel, BlameCommit, BlameHunk, BlameMap, BlameOutcome, BlameRequest, GitBlame,
+        blame_map,
+    },
 };
 use roomia_term::element::{CellMetrics, terminal_font};
 
@@ -25,7 +33,7 @@ use crate::{
     state::{
         highlight::{Token, TokenClass, class_color},
         open_external::{Launch, ProcessSpawner, Spawner},
-        project::{Action, Key, OpenFile, ProjectTab, editor_launch},
+        project::{Action, BlameState, Key, OpenFile, ProjectTab, editor_launch},
         project_file::{self, FileData, GoTo, GoToKey, Limits, Loaded},
         project_tree::{self, Change, PathIndex},
     },
@@ -144,6 +152,140 @@ pub(super) enum ProjectSource {
     Workspace(PathBuf),
 }
 
+struct BlameWork {
+    cancel: BlameCancel,
+    _task: Task<()>,
+}
+
+impl Drop for BlameWork {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct CommitAttribution {
+    origin: Origin,
+    agent: Option<String>,
+}
+
+type BlameAttribution = HashMap<String, CommitAttribution>;
+
+fn prepare_blame(listing: &mut ProjectTab, root: &Path) -> Option<(u64, BlameRequest)> {
+    if !listing.blame_on() {
+        return None;
+    }
+    let file = listing.file()?;
+    let mut request = BlameRequest::new(root, file.path());
+    if let OpenFile::TooLarge { shown_lines, .. } = file {
+        request.lines = Some((1, *shown_lines));
+    }
+    Some((listing.start_blame()?, request))
+}
+
+fn read_blame(
+    request: &BlameRequest,
+    room: &Path,
+    cancel: &BlameCancel,
+) -> Result<Option<(BlameMap, BlameAttribution)>, String> {
+    let (map, outcome) =
+        blame_map(&GitBlame, request, cancel).map_err(|error| format!("{error:#}"))?;
+    if outcome == BlameOutcome::Cancelled || cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let shas: Vec<_> = map
+        .commits
+        .values()
+        .filter(|commit| !commit.is_uncommitted())
+        .map(|commit| commit.sha.as_str())
+        .collect();
+    let mut attribution = HashMap::new();
+    if !shas.is_empty() {
+        let origins = Attributor::new(&request.repo)
+            .and_then(|mut source| source.origins(&shas))
+            .map_err(|error| format!("Could not attribute commits: {error:#}"))?;
+        let mut jobs = JobFactsCache::new(room);
+        for (sha, origin) in origins {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let agent = match &origin {
+                Origin::Job { id, agent, .. } => {
+                    let facts = jobs.get(id);
+                    facts.agent.or(facts.account).or_else(|| agent.clone())
+                }
+                _ => None,
+            };
+            attribution.insert(sha, CommitAttribution { origin, agent });
+        }
+    }
+    Ok(Some((map, attribution)))
+}
+
+fn save_blame_preference(path: &Path, on: bool) -> Result<(), String> {
+    let mut file =
+        roomia_core::settings::TomlFile::load(path).map_err(|error| format!("{error:#}"))?;
+    file.set("layout.project_blame", toml_edit::Value::from(on), |text| {
+        Theme::parse(text).map(drop)
+    })
+    .map_err(|error| format!("{error:?}"))
+}
+
+fn blame_label(commit: &BlameCommit, attribution: Option<&CommitAttribution>) -> String {
+    if commit.is_uncommitted() {
+        return "Uncommitted".into();
+    }
+    let author = commit.author.trim();
+    match attribution {
+        Some(CommitAttribution {
+            origin: Origin::Job { id, .. },
+            agent: Some(agent),
+        }) => {
+            format!("{agent} · {id}")
+        }
+        Some(CommitAttribution {
+            origin: Origin::Unmarked { .. },
+            ..
+        })
+        | None
+            if !author.is_empty() =>
+        {
+            author.into()
+        }
+        Some(attribution) => attribution.origin.label(),
+        None => "Unknown author".into(),
+    }
+}
+
+const DAY: i64 = 24 * 60 * 60;
+
+fn relative_age(seconds: i64) -> String {
+    for (unit, length) in [
+        ("year", 365 * DAY),
+        ("month", 30 * DAY),
+        ("day", DAY),
+        ("hour", 3600),
+        ("minute", 60),
+    ] {
+        let count = seconds / length;
+        if count > 0 {
+            let plural = if count == 1 { "" } else { "s" };
+            return format!("{count} {unit}{plural} ago");
+        }
+    }
+    "just now".into()
+}
+
+fn heat_bucket(seconds: i64) -> usize {
+    [365 * DAY, 90 * DAY, 30 * DAY, 7 * DAY]
+        .into_iter()
+        .filter(|age| seconds < *age)
+        .count()
+}
+
+fn hunk_starts_at(hunk: &BlameHunk, line: u32) -> bool {
+    hunk.final_line == line
+}
+
 pub(super) struct ProjectView {
     source: ProjectSource,
     theme: Arc<Theme>,
@@ -167,6 +309,9 @@ pub(super) struct ProjectView {
     tokens: TokenWindow,
     /// A file is being read off-thread. Dropping the task cancels it.
     loading: Option<Task<()>>,
+    blame_work: Option<BlameWork>,
+    attribution: BlameAttribution,
+    blame_save: Option<Task<()>>,
     /// Why the last file could not be opened, or what the last `o` / `c` did.
     notice: Option<String>,
     goto: Option<GoTo>,
@@ -177,7 +322,7 @@ impl ProjectView {
     pub(super) fn new(theme: Arc<Theme>, cx: &mut Context<Self>) -> Self {
         Self {
             source: ProjectSource::NoRoom,
-            listing: ProjectTab::new(true),
+            listing: ProjectTab::new(theme.layout.project_blame),
             read: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -194,6 +339,9 @@ impl ProjectView {
             file_scroll: UniformListScrollHandle::new(),
             tokens: TokenWindow::default(),
             loading: None,
+            blame_work: None,
+            attribution: HashMap::new(),
+            blame_save: None,
             notice: None,
             goto: None,
             frames: std::env::var_os("ROOMIA_FRAME_STATS")
@@ -216,6 +364,7 @@ impl ProjectView {
             editor,
             limits,
         } = config;
+        let layout_changed = theme.layout.project_blame != self.theme.layout.project_blame;
         self.theme = theme.clone();
         self.every = every;
         self.editor = editor;
@@ -225,7 +374,7 @@ impl ProjectView {
         }
         if self.source != source {
             self.source = source;
-            self.listing = ProjectTab::new(true);
+            self.listing = ProjectTab::new(self.listing.blame_on());
             self.read = None;
             self.scroll = UniformListScrollHandle::new();
             self.watch = None;
@@ -236,6 +385,15 @@ impl ProjectView {
         if self.file_cap != file_cap {
             self.file_cap = file_cap;
             self.watch = None;
+        }
+        if layout_changed && self.blame_save.is_none() {
+            self.listing
+                .set_blame_preference(theme.layout.project_blame);
+            self.blame_work = None;
+            self.attribution.clear();
+            if self.listing.blame_on() {
+                self.start_blame(cx);
+            }
         }
         if !shown {
             // Dropping the task stops its timer and prevents an in-flight read from publishing.
@@ -351,6 +509,8 @@ impl ProjectView {
         self.image_size = None;
         self.tokens = TokenWindow::default();
         self.goto = None;
+        self.blame_work = None;
+        self.attribution.clear();
     }
 
     /// Reads `path` off the UI thread; the file shows when it is ready. A newer request or any
@@ -372,7 +532,7 @@ impl ProjectView {
             this.update(cx, |view, cx| {
                 view.loading = None;
                 match result {
-                    Ok(loaded) => view.file_loaded(loaded),
+                    Ok(loaded) => view.file_loaded(loaded, cx),
                     Err(error) => view.notice = Some(error),
                 }
                 cx.notify();
@@ -381,7 +541,7 @@ impl ProjectView {
         }));
     }
 
-    fn file_loaded(&mut self, loaded: Loaded) {
+    fn file_loaded(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
         self.remember_scroll();
         self.drop_file();
         self.listing.show_file(loaded.open);
@@ -389,6 +549,72 @@ impl ProjectView {
         self.image = loaded.image;
         self.image_size = loaded.image_size;
         self.file_scroll = UniformListScrollHandle::new();
+        if self.listing.blame_on() {
+            self.start_blame(cx);
+        }
+    }
+
+    fn start_blame(&mut self, cx: &mut Context<Self>) {
+        let ProjectSource::Workspace(root) = &self.source else {
+            return;
+        };
+        let Some((generation, request)) = prepare_blame(&mut self.listing, root) else {
+            return;
+        };
+        let room = root.join(".roomia");
+        let cancel = BlameCancel::new();
+        let token = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { read_blame(&request, &room, &token) })
+                .await;
+            this.update(cx, |view, cx| {
+                if view.listing.blame_gen() != generation {
+                    return;
+                }
+                match result {
+                    Ok(Some((map, attribution))) => {
+                        if view.listing.blame_cached(generation, map) {
+                            view.attribution = attribution;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(reason) => {
+                        view.listing.blame_done(generation, Err(reason));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.blame_work = Some(BlameWork {
+            cancel,
+            _task: task,
+        });
+    }
+
+    fn apply_blame(&mut self, on: bool, cx: &mut Context<Self>) {
+        if let Some(path) = self
+            .theme
+            .source_path
+            .clone()
+            .or_else(crate::theme::default_path)
+        {
+            let previous = self.blame_save.take();
+            self.blame_save = Some(cx.background_executor().spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                if let Err(error) = save_blame_preference(&path, on) {
+                    eprintln!("theme: could not save layout.project_blame: {error}");
+                }
+            }));
+        }
+        self.blame_work = None;
+        self.attribution.clear();
+        if on {
+            self.start_blame(cx);
+        }
     }
 
     /// The file view's scroll position and page, taken from the list before a key moves the cursor.
@@ -472,7 +698,7 @@ impl ProjectView {
             ("escape", false, false) => Key::Esc,
             // Shift alone is allowed: `C` is Copy path:line.
             _ => match typed {
-                Some(ch @ ('o' | 'c' | 'C' | 'l')) => Key::Char(ch),
+                Some(ch @ ('o' | 'c' | 'C' | 'l' | 'b')) => Key::Char(ch),
                 _ => return,
             },
         };
@@ -533,7 +759,8 @@ impl ProjectView {
                 cx.write_to_clipboard(ClipboardItem::new_string(format!("{path}:{line}")));
                 self.notice = Some(format!("Copied {path}:{line}"));
             }
-            Action::SetBlame(_) | Action::GoToFile => {}
+            Action::SetBlame(on) => self.apply_blame(on, cx),
+            Action::GoToFile => {}
         }
         cx.notify();
         cx.stop_propagation();
@@ -690,7 +917,58 @@ impl ProjectView {
         lines.to_string().len().max(3)
     }
 
-    /// The rows of lines `range` (0-based): number, then the highlighted text. Only these lines
+    fn blame_gutter(&self, line: u32, width: f32, now: i64) -> Div {
+        let s = &self.theme.sizes;
+        let c = &self.theme.colors;
+        let gutter = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .w(px(width))
+            .h_full()
+            .gap(px(s.pad_small))
+            .text_size(px(s.text_small));
+        let Some((hunk, commit)) = self.listing.blame().map().and_then(|map| map.line(line)) else {
+            return gutter;
+        };
+        let age = now.saturating_sub(commit.author_time);
+        let uncommitted = commit.is_uncommitted();
+        let color = if uncommitted {
+            c.warn
+        } else {
+            c.accent
+                .fade([0.18, 0.32, 0.50, 0.72, 1.0][heat_bucket(age)])
+        };
+        gutter
+            .child(div().flex_none().w(px(s.tiny)).h_full().bg(hsla(color)))
+            .when(hunk_starts_at(hunk, line), |el| {
+                el.child(
+                    div()
+                        .max_w(px(width * 0.45))
+                        .truncate()
+                        .text_color(hsla(c.text))
+                        .child(blame_label(commit, self.attribution.get(&commit.sha))),
+                )
+                .when(!uncommitted, |el| {
+                    el.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(c.muted))
+                            .child(commit.summary.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(hsla(c.faint))
+                            .child(relative_age(age)),
+                    )
+                })
+            })
+    }
+
+    /// The rows of lines `range` (0-based): blame gutter, number, and highlighted text. Only these lines
     /// are lexed and shaped, so the cost does not depend on the size of the file.
     fn code_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(data) = &self.data else {
@@ -711,7 +989,16 @@ impl ProjectView {
         let c = &theme.colors;
         let cell = self.code.cell;
         let number_w = Self::number_cols(data.lines()) as f32 * cell.width;
-        let row_w = s.pad + number_w + s.pad + data.max_cols as f32 * cell.width + s.pad;
+        let blame_on = self.listing.blame_on();
+        let gutter_w = s.jobs_agent_width + s.jobs_model_width + s.jobs_duration_width;
+        let row_w = s.pad
+            + number_w
+            + s.pad
+            + data.max_cols as f32 * cell.width
+            + s.pad
+            + if blame_on { gutter_w + s.pad } else { 0. };
+        let pinned = self.listing.pinned_job();
+        let now = Utc::now().timestamp();
         let colors: [Hsla; 8] = [
             TokenClass::Plain,
             TokenClass::Keyword,
@@ -750,6 +1037,16 @@ impl ProjectView {
                     })
                     .collect::<Vec<_>>();
                 let here = ix == cursor;
+                let number = ix as u32 + 1;
+                let pinned = pinned.is_some_and(|job| {
+                    self.listing
+                        .blame()
+                        .map()
+                        .and_then(|map| map.line(number))
+                        .and_then(|(_, commit)| self.attribution.get(&commit.sha))
+                        .and_then(|attribution| attribution.origin.job_id())
+                        == Some(job)
+                });
                 div()
                     .id(("project-line", ix))
                     .flex()
@@ -761,24 +1058,68 @@ impl ProjectView {
                     .gap(px(s.pad))
                     .whitespace_nowrap()
                     .when(here, |el| el.bg(hsla(c.raised)))
+                    .when(pinned, |el| {
+                        el.bg(hsla(c.accent.fade(if here { 0.22 } else { 0.12 })))
+                    })
+                    .when(blame_on, |el| {
+                        el.child(self.blame_gutter(number, gutter_w, now))
+                    })
                     .child(
                         div()
                             .flex_none()
                             .w(px(number_w))
                             .text_right()
                             .text_color(hsla(if here { c.text } else { c.faint }))
-                            .child(SharedString::from((ix + 1).to_string())),
+                            .child(SharedString::from(number.to_string())),
                     )
                     .child(StyledText::new(row.text).with_highlights(highlights))
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.focus(window, cx);
                         view.remember_file_scroll();
-                        view.listing.set_cursor(ix as u32 + 1);
+                        view.listing.set_cursor(number);
+                        if view.listing.blame_on() {
+                            view.listing.show_card(number);
+                        }
                         cx.notify();
                     }))
                     .into_any_element()
             })
             .collect()
+    }
+
+    fn blame_toggle(&self, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        div()
+            .flex()
+            .flex_none()
+            .h(px(s.button))
+            .rounded(px(theme.radii.button))
+            .overflow_hidden()
+            .border_1()
+            .border_color(hsla(c.line))
+            .children([(false, "Code"), (true, "Blame")].map(|(on, label)| {
+                let active = self.listing.blame_on() == on;
+                div()
+                    .id(("project-blame-mode", usize::from(on)))
+                    .flex()
+                    .items_center()
+                    .px(px(s.pad_small))
+                    .cursor_pointer()
+                    .text_color(hsla(if active { c.text } else { c.muted }))
+                    .bg(hsla(if active { c.raised } else { c.bar }))
+                    .when(on, |el| el.border_l_1().border_color(hsla(c.line)))
+                    .hover(|el| el.bg(hsla(c.hover)))
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.focus(window, cx);
+                        if let Action::SetBlame(on) = view.listing.set_blame(on) {
+                            view.apply_blame(on, cx);
+                            cx.notify();
+                        }
+                    }))
+            }))
     }
 
     /// The line under the breadcrumb of an open file: what it is, and the buttons.
@@ -851,6 +1192,9 @@ impl ProjectView {
                             .text_color(hsla(c.warn))
                             .child(notice)
                     }))
+                    .when(file.can_blame() && !self.listing.removed(), |el| {
+                        el.child(self.blame_toggle(cx))
+                    })
                     .child(
                         button(theme, "project-open-editor", "Open in editor", false).on_click(
                             cx.listener(move |view, _, _, cx| {
@@ -860,6 +1204,69 @@ impl ProjectView {
                         ),
                     ),
             )
+    }
+
+    fn blame_card(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let line = self.listing.card()?;
+        let (_, commit) = self.listing.blame().map()?.line(line)?;
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        let c = &theme.colors;
+        let attribution = self.attribution.get(&commit.sha);
+        let title = blame_label(commit, attribution);
+        let card = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(s.pad))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_t_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.raised))
+            .text_size(px(s.text_small));
+        if commit.is_uncommitted() {
+            return Some(card.child(title));
+        }
+        let date = DateTime::from_timestamp(commit.author_time, 0).map_or_else(
+            || "Unknown date".to_owned(),
+            |date| date.format("%Y-%m-%d %H:%M UTC").to_string(),
+        );
+        let pin = attribution
+            .and_then(|attribution| attribution.origin.job_id())
+            .map(|job| {
+                let pinned = self.listing.pinned_job() == Some(job);
+                let job = (!pinned).then(|| job.to_owned());
+                button(
+                    theme,
+                    "project-pin-job",
+                    if pinned { "Unpin job" } else { "Pin job" },
+                    pinned,
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.focus(window, cx);
+                    view.listing.pin_job(job.clone());
+                    cx.notify();
+                }))
+            });
+        Some(
+            card.child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().truncate().child(title))
+                    .child(div().truncate().child(commit.summary.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(hsla(c.muted))
+                            .child(format!("{} · {date}", commit.sha)),
+                    ),
+            )
+            .children(pin),
+        )
     }
 
     fn file_body(&mut self, file: &OpenFile, cx: &mut Context<Self>) -> AnyElement {
@@ -887,6 +1294,13 @@ impl ProjectView {
                     .text_size(px(cell.font_size))
                     .line_height(px(cell.height))
                     .text_color(hsla(c.text))
+                    .children(match self.listing.blame() {
+                        BlameState::Loading(_) => Some(self.message("Blaming...")),
+                        BlameState::Failed(reason) => {
+                            Some(self.message(reason.clone()).text_color(hsla(c.warn)))
+                        }
+                        _ => None,
+                    })
                     .child(
                         uniform_list(
                             "project-lines",
@@ -922,6 +1336,7 @@ impl ProjectView {
                                     .child(format!("{}▏", goto.text())),
                             )
                     }))
+                    .children(self.blame_card(cx))
                     .into_any_element()
             }
             OpenFile::Binary { bytes, path } => {
@@ -1302,6 +1717,122 @@ fn git_label(status: &[u8], changes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blame_label_names_the_origin() {
+        let mut commit = BlameCommit {
+            sha: "abc".into(),
+            author: " Outside Author ".into(),
+            ..BlameCommit::default()
+        };
+        let mut attribution = CommitAttribution {
+            origin: Origin::Job {
+                id: "abc12".into(),
+                mark: roomia_core::attribution::JobMark::Trailer,
+                merge: false,
+                merged_by: None,
+                agent: None,
+                model: None,
+            },
+            agent: Some("codex".into()),
+        };
+        assert_eq!(blame_label(&commit, Some(&attribution)), "codex · abc12");
+        attribution.agent = None;
+        assert_eq!(blame_label(&commit, Some(&attribution)), "Roomia job abc12");
+        attribution.origin = Origin::Leader {
+            account: "leader".into(),
+        };
+        assert_eq!(
+            blame_label(&commit, Some(&attribution)),
+            "Roomia leader (leader)"
+        );
+        attribution.origin = Origin::Unmarked {
+            author: commit.author.clone(),
+        };
+        assert_eq!(blame_label(&commit, Some(&attribution)), "Outside Author");
+        commit.sha = "0".repeat(40);
+        assert_eq!(blame_label(&commit, None), "Uncommitted");
+    }
+
+    #[test]
+    fn relative_blame_age_uses_whole_units() {
+        assert_eq!(relative_age(-1), "just now");
+        assert_eq!(relative_age(59), "just now");
+        assert_eq!(relative_age(60), "1 minute ago");
+        assert_eq!(relative_age(3600), "1 hour ago");
+        assert_eq!(relative_age(2 * DAY + 17), "2 days ago");
+        assert_eq!(relative_age(30 * DAY), "1 month ago");
+        assert_eq!(relative_age(730 * DAY), "2 years ago");
+    }
+
+    #[test]
+    fn heat_increases_for_newer_commits() {
+        for (age, bucket) in [(365 * DAY, 0), (90 * DAY, 1), (30 * DAY, 2), (7 * DAY, 3)] {
+            assert_eq!(heat_bucket(age), bucket);
+            assert_eq!(heat_bucket(age - 1), bucket + 1);
+        }
+    }
+
+    #[test]
+    fn blame_heading_belongs_to_the_first_displayed_line_of_each_hunk() {
+        let hunk = BlameHunk {
+            sha: "abc".into(),
+            orig_line: 1,
+            final_line: 3,
+            count: 2,
+            filename: "file.txt".into(),
+            previous: None,
+        };
+        assert!(!hunk_starts_at(&hunk, 1));
+        assert!(hunk_starts_at(&hunk, 3));
+        assert!(!hunk_starts_at(&hunk, 4));
+        assert!(hunk_starts_at(
+            &BlameHunk {
+                final_line: 5,
+                ..hunk
+            },
+            5
+        ));
+    }
+
+    #[test]
+    fn toggle_starts_blame_and_drops_the_cancelled_generation() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut listing = ProjectTab::new(false);
+        listing.show_file(OpenFile::TooLarge {
+            path: "file.txt".into(),
+            bytes: 100,
+            shown_lines: 2,
+        });
+        assert!(prepare_blame(&mut listing, workspace.path()).is_none());
+        assert_eq!(listing.set_blame(true), Action::SetBlame(true));
+        let (old, request) = prepare_blame(&mut listing, workspace.path()).unwrap();
+        assert_eq!(request.repo, workspace.path());
+        assert_eq!(request.path, Path::new("file.txt"));
+        assert_eq!(request.lines, Some((1, 2)));
+        assert!(matches!(listing.blame(), BlameState::Loading(_)));
+        assert_eq!(listing.set_blame(false), Action::SetBlame(false));
+        assert_eq!(listing.set_blame(true), Action::SetBlame(true));
+        let (current, _) = prepare_blame(&mut listing, workspace.path()).unwrap();
+        assert!(!listing.blame_cached(old, BlameMap::default()));
+        assert!(!listing.blame_done(old, Err("stale error".into())));
+        assert!(matches!(listing.blame(), BlameState::Loading(_)));
+        assert!(listing.blame_cached(current, BlameMap::default()));
+        assert!(matches!(listing.blame(), BlameState::Ready(_)));
+    }
+
+    #[test]
+    fn saves_blame_in_the_existing_theme() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("theme.toml");
+        fs::write(&path, "[layout]\nmemory_list_open = false\n").unwrap();
+        for on in [true, false] {
+            save_blame_preference(&path, on).unwrap();
+            let theme = Theme::parse(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(theme.layout.project_blame, on);
+            assert!(!theme.layout.memory_list_open);
+        }
+    }
 
     #[test]
     fn frame_log_prints_one_line_a_second_with_mean_and_worst() {

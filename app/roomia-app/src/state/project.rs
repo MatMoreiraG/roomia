@@ -447,6 +447,8 @@ impl ProjectTab {
     /// Cancels the running blame; its late results are dropped.
     pub fn cancel_blame(&mut self) {
         self.bump_blame();
+        self.card = None;
+        self.pinned_job = None;
     }
 
     /// A parsed event from git. Returns false when `generation` is stale and the event was dropped.
@@ -475,7 +477,7 @@ impl ProjectTab {
         true
     }
 
-    /// A blame read from the cache, for the current generation.
+    /// A complete blame map, for the current generation.
     pub fn blame_cached(&mut self, generation: u64, map: BlameMap) -> bool {
         if generation != self.blame_gen {
             return false;
@@ -484,13 +486,20 @@ impl ProjectTab {
         true
     }
 
-    /// Flips the toggle. The view saves `layout.project_blame` and starts or cancels blame.
-    fn toggle_blame(&mut self) -> Action {
-        self.blame_on = !self.blame_on;
-        if !self.blame_on {
-            self.bump_blame();
+    /// The view saves `layout.project_blame` and starts or cancels the worker.
+    pub fn set_blame(&mut self, on: bool) -> Action {
+        if on == self.blame_on || self.removed || !self.file().is_some_and(OpenFile::can_blame) {
+            return Action::None;
         }
-        Action::SetBlame(self.blame_on)
+        self.set_blame_preference(on);
+        Action::SetBlame(on)
+    }
+
+    pub fn set_blame_preference(&mut self, on: bool) {
+        self.blame_on = on;
+        if !on {
+            self.cancel_blame();
+        }
     }
 
     // ---- card and pinned job ----
@@ -499,7 +508,7 @@ impl ProjectTab {
         self.card = Some(line);
     }
 
-    /// A click on a gutter cell pins the job: its lines are tinted. `None` clears.
+    /// The pinned job's lines are tinted. `None` clears.
     pub fn pin_job(&mut self, job: Option<String>) {
         self.pinned_job = job;
     }
@@ -513,7 +522,7 @@ impl ProjectTab {
             Key::AltRight => return self.forward(index),
             Key::Backspace | Key::AltUp => return self.up(index),
             Key::Char('t') => return Action::GoToFile,
-            Key::Char('b') if self.file.is_some() => return self.toggle_blame(),
+            Key::Char('b') => return self.set_blame(!self.blame_on),
             _ => {}
         }
         if self.file.is_some() {
@@ -593,10 +602,10 @@ impl ProjectTab {
             Key::Home => 1,
             Key::End => lines,
             Key::Enter => {
-                if lines == 0 {
+                if lines == 0 || !self.blame_on || self.removed {
                     return Action::None;
                 }
-                self.card = Some(line);
+                self.show_card(line);
                 return Action::Redraw;
             }
             Key::Char('o') => {
