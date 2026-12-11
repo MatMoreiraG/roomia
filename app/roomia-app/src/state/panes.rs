@@ -3,9 +3,6 @@
 //!
 //! A missing, unreadable or hand-mangled file never crashes the app: [`load`] returns `None`
 //! or a [`Layout`] repaired by [`Layout::normalise`], and the caller falls back to its default.
-// Not wired into a view yet (the centre view lands in the next task).
-#![allow(dead_code)]
-
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -24,16 +21,27 @@ pub struct Pane {
     pub room: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MinimizedPane {
+    pub room: PathBuf,
+    /// Position in the order that includes both visible and minimized panes.
+    slot: usize,
+    ratio: f32,
+}
+
 /// The whole centre region: the panes, their shares of the space and the focused one.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Layout {
     pub split: Split,
-    /// 1..=MAX_PANES panes, each room at most once.
+    /// Visible panes, up to MAX_PANES. Each room appears at most once across both lists.
     pub panes: Vec<Pane>,
     /// Same length as `panes`, each >= MIN_RATIO, summing to 1.0.
     pub ratios: Vec<f32>,
     /// Index into `panes`.
     pub focused: usize,
+    /// Hidden panes, ordered by their saved slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimized: Vec<MinimizedPane>,
 }
 
 /// The most panes the centre region shows.
@@ -49,20 +57,27 @@ impl Layout {
             panes: vec![Pane { room }],
             ratios: vec![1.0],
             focused: 0,
+            minimized: Vec::new(),
         }
     }
 
-    /// Opens `room` in a new pane at `at` and focuses it. A room that is already open is only
-    /// focused. Returns false when MAX_PANES panes are already open. Ratios are equalised.
+    /// Opens a new pane at `at` with equal shares, restores a minimized room in its saved slot,
+    /// or focuses an already visible room. Returns false when another visible pane cannot fit.
     pub fn open(&mut self, room: PathBuf, at: usize) -> bool {
-        if let Some(index) = self.panes.iter().position(|pane| pane.room == room) {
-            self.focused = index;
+        if self.focus_room(&room) {
             return true;
+        }
+        if self.is_minimized(&room) {
+            return self.restore(&room);
         }
         if self.panes.len() >= MAX_PANES {
             return false;
         }
         let at = at.min(self.panes.len());
+        let slot = self.visible_slot(at);
+        for pane in self.minimized.iter_mut().filter(|pane| pane.slot >= slot) {
+            pane.slot += 1;
+        }
         self.panes.insert(at, Pane { room });
         let share = 1.0 / self.panes.len() as f32;
         self.ratios = vec![share; self.panes.len()];
@@ -73,35 +88,111 @@ impl Layout {
     /// Closes the pane at `index`, giving its share to its neighbours. Never closes the last
     /// pane. Returns false for a bad index or the last pane.
     pub fn close(&mut self, index: usize) -> bool {
-        if self.panes.len() <= 1 || index >= self.panes.len() {
+        let slot = self.visible_slot(index);
+        let Some((_, share)) = self.take_visible_pane(index) else {
             return false;
+        };
+        self.forget_slot(slot);
+        // The closed pane's share goes half to each neighbour; a lone neighbour takes it all.
+        let left = index.checked_sub(1);
+        let right = (index < self.panes.len()).then_some(index);
+        let each = if left.is_some() && right.is_some() {
+            share * 0.5
+        } else {
+            share
+        };
+        for neighbour in [left, right].into_iter().flatten() {
+            if let Some(ratio) = self.ratios.get_mut(neighbour) {
+                *ratio += each;
+            }
+        }
+        self.normalise();
+        true
+    }
+
+    pub fn is_minimized(&self, room: &Path) -> bool {
+        self.minimized.iter().any(|pane| pane.room == room)
+    }
+
+    /// Hides a pane and grows those left in the grid in proportion to their shares.
+    pub fn minimize(&mut self, index: usize) -> bool {
+        let slot = self.visible_slot(index);
+        let Some((pane, ratio)) = self.take_visible_pane(index) else {
+            return false;
+        };
+        self.minimized.push(MinimizedPane {
+            room: pane.room,
+            slot,
+            ratio,
+        });
+        self.normalise();
+        true
+    }
+
+    /// Restores a room to its saved slot and focuses it if the visible grid has room.
+    pub fn restore(&mut self, room: &Path) -> bool {
+        if self.panes.len() >= MAX_PANES {
+            return false;
+        }
+        let Some(index) = self.minimized.iter().position(|pane| pane.room == room) else {
+            return false;
+        };
+        let pane = self.minimized.remove(index);
+        let at = pane.slot - index;
+        let minimum = MIN_RATIO * self.panes.len() as f32;
+        let ratio = pane.ratio.min(1.0 - minimum);
+        let remaining = 1.0 - ratio;
+        // Keep the restored share while enforcing the floor on the other panes.
+        let extra = |share: f32| (share * remaining - MIN_RATIO).max(0.0);
+        let extra_total: f32 = self.ratios.iter().copied().map(extra).sum();
+        let available = (remaining - minimum).max(0.0);
+        let scale = if extra_total > available {
+            available / extra_total
+        } else {
+            1.0
+        };
+        for share in &mut self.ratios {
+            *share = MIN_RATIO + extra(*share) * scale;
+        }
+        self.panes.insert(at, Pane { room: pane.room });
+        self.ratios.insert(at, ratio);
+        self.focused = at;
+        self.normalise();
+        true
+    }
+
+    fn visible_slot(&self, index: usize) -> usize {
+        let mut slot = index;
+        for pane in &self.minimized {
+            if pane.slot > slot {
+                break;
+            }
+            slot = slot.saturating_add(1);
+        }
+        slot
+    }
+
+    fn forget_slot(&mut self, slot: usize) {
+        for pane in self.minimized.iter_mut().filter(|pane| pane.slot > slot) {
+            pane.slot -= 1;
+        }
+    }
+
+    fn take_visible_pane(&mut self, index: usize) -> Option<(Pane, f32)> {
+        if self.panes.len() <= 1 || index >= self.panes.len() {
+            return None;
         }
         let share = self.ratios.get(index).copied().unwrap_or(0.0);
         if index < self.ratios.len() {
             self.ratios.remove(index);
         }
-        self.panes.remove(index);
-        // The closed pane's share goes half to each neighbour; a lone neighbour takes it all.
-        let mut neighbours = Vec::new();
-        if index > 0 {
-            neighbours.push(index - 1);
-        }
-        if index < self.panes.len() {
-            neighbours.push(index);
-        }
-        let each = share / neighbours.len().max(1) as f32;
-        for neighbour in neighbours {
-            if let Some(ratio) = self.ratios.get_mut(neighbour) {
-                *ratio += each;
-            }
-        }
+        let pane = self.panes.remove(index);
         self.focused = match self.focused.cmp(&index) {
             std::cmp::Ordering::Less => self.focused,
             std::cmp::Ordering::Equal => index.min(self.panes.len().saturating_sub(1)),
             std::cmp::Ordering::Greater => self.focused - 1,
         };
-        self.normalise();
-        true
+        Some((pane, share))
     }
 
     /// Focuses the pane at `index`, clamped into range.
@@ -126,6 +217,7 @@ impl Layout {
 
     /// Moves the pane at `from` to `to`, keeping the ratios paired with their panes. The focus
     /// stays on the same room, so it follows the pane when the focused one moves.
+    #[allow(dead_code)]
     pub fn move_pane(&mut self, from: usize, to: usize) {
         if self.panes.len() < 2 || from >= self.panes.len() {
             return;
@@ -176,21 +268,24 @@ impl Layout {
         self.ratios[divider + 1] = right - delta;
     }
 
-    /// Shows `room` in the focused pane — what clicking a room in the sidebar does. A room that
-    /// is already open in another pane is only focused there instead.
-    pub fn replace_focused(&mut self, room: PathBuf) {
-        if let Some(index) = self.panes.iter().position(|pane| pane.room == room) {
-            self.focused = index;
-            return;
+    /// Shows a room selected in the sidebar, restoring it if minimized or focusing it if visible.
+    /// Returns false when restoring would exceed MAX_PANES.
+    pub fn replace_focused(&mut self, room: PathBuf) -> bool {
+        if self.focus_room(&room) {
+            return true;
+        }
+        if self.is_minimized(&room) {
+            return self.restore(&room);
         }
         if self.panes.is_empty() {
             self.panes.push(Pane { room });
             self.ratios = vec![1.0];
             self.focused = 0;
-            return;
+            return true;
         }
         let index = self.focused.min(self.panes.len() - 1);
         self.panes[index].room = room;
+        true
     }
 
     /// Drops the panes whose room no longer exists. When none are left the layout is empty and
@@ -199,10 +294,18 @@ impl Layout {
         let old_ratios = std::mem::take(&mut self.ratios);
         let mut panes = Vec::new();
         let mut ratios = Vec::new();
-        for (index, pane) in self.panes.drain(..).enumerate() {
+        for (index, pane) in std::mem::take(&mut self.panes).into_iter().enumerate() {
             if exists(&pane.room) {
                 panes.push(pane);
                 ratios.push(old_ratios.get(index).copied().unwrap_or(f32::NAN));
+            } else {
+                self.forget_slot(self.visible_slot(panes.len()));
+            }
+        }
+        for index in (0..self.minimized.len()).rev() {
+            if !exists(&self.minimized[index].room) {
+                let pane = self.minimized.remove(index);
+                self.forget_slot(pane.slot);
             }
         }
         self.panes = panes;
@@ -216,7 +319,25 @@ impl Layout {
         self.panes.truncate(MAX_PANES);
         let mut seen = std::collections::HashSet::new();
         self.panes.retain(|pane| seen.insert(pane.room.clone()));
+        self.minimized.sort_by_key(|pane| pane.slot);
+        self.minimized.retain(|pane| seen.insert(pane.room.clone()));
+        if self.panes.is_empty() && !self.minimized.is_empty() {
+            let pane = self.minimized.remove(0);
+            self.forget_slot(pane.slot);
+            self.panes.push(Pane { room: pane.room });
+            self.ratios = vec![1.0];
+        }
         let count = self.panes.len();
+        let mut next_slot = 0;
+        for (index, pane) in self.minimized.iter_mut().enumerate() {
+            pane.slot = pane.slot.clamp(next_slot, count + index);
+            next_slot = pane.slot + 1;
+            pane.ratio = if pane.ratio.is_finite() {
+                pane.ratio.clamp(MIN_RATIO, 1.0)
+            } else {
+                MIN_RATIO
+            };
+        }
         if count == 0 {
             self.ratios.clear();
             self.focused = 0;
@@ -403,6 +524,81 @@ mod tests {
     }
 
     #[test]
+    fn minimize_and_restore_keep_slot_and_share() {
+        let mut layout = layout_of(&["a", "b", "c"]);
+        layout.drag_divider(0, 0.1);
+        layout.focus(1);
+        let before = layout.clone();
+        assert!(layout.minimize(1));
+        assert_eq!(layout.panes[layout.focused].room, room("c"));
+        assert!(ratios_ok(&layout));
+        assert!(layout.restore(&room("b")));
+        assert_eq!(layout.panes, before.panes);
+        assert_eq!(layout.focused, 1);
+        assert!(layout.minimized.is_empty());
+        for (current, original) in layout.ratios.iter().zip(before.ratios) {
+            assert!((current - original).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn minimized_slots_survive_multiple_minimizations_and_restores() {
+        let mut layout = layout_of(&["a", "b", "c", "d"]);
+        assert!(layout.minimize(1));
+        assert!(layout.minimize(1));
+        assert!(layout.restore(&room("c")));
+        assert!(layout.restore(&room("b")));
+        assert_eq!(layout.panes, layout_of(&["a", "b", "c", "d"]).panes);
+    }
+
+    #[test]
+    fn minimized_panes_do_not_count_towards_the_visible_cap() {
+        let mut layout = layout_of(&["a", "b", "c", "d"]);
+        layout.drag_divider(0, -1.0);
+        let saved_share = layout.ratios[1];
+        assert!(layout.minimize(1));
+        assert!(layout.open(room("e"), 0));
+        assert_eq!(layout.panes.len(), MAX_PANES);
+        let full = layout.clone();
+        assert!(!layout.restore(&room("b")));
+        assert!(!layout.replace_focused(room("b")));
+        assert!(!layout.open(room("b"), 0));
+        assert_eq!(layout, full);
+        assert!(layout.close(1));
+        layout.drag_divider(0, -1.0);
+        assert!(layout.restore(&room("b")));
+        assert_eq!(layout.panes, layout_of(&["e", "b", "c", "d"]).panes);
+        assert!((layout.ratios[1] - saved_share).abs() < 1e-6);
+        assert!(ratios_ok(&layout));
+    }
+
+    #[test]
+    fn minimizing_the_last_visible_pane_is_refused() {
+        let mut layout = layout_of(&["a", "b"]);
+        assert!(layout.minimize(1));
+        let before = layout.clone();
+        assert!(!layout.minimize(0));
+        assert_eq!(layout, before);
+    }
+
+    #[test]
+    fn opening_a_minimized_room_restores_it_in_its_saved_slot() {
+        let initial = layout_of(&["a", "b", "c"]);
+        let mut layout = initial.clone();
+        assert!(layout.minimize(1));
+        assert!(layout.open(room("b"), 0));
+        assert_eq!(layout.panes, initial.panes);
+        assert_eq!(layout.focused, 1);
+        assert!(layout.minimized.is_empty());
+
+        assert!(layout.minimize(1));
+        assert!(layout.replace_focused(room("b")));
+        assert_eq!(layout.panes, initial.panes);
+        assert_eq!(layout.focused, 1);
+        assert!(layout.minimized.is_empty());
+    }
+
+    #[test]
     fn drag_divider_clamps_at_min_ratio_on_both_sides() {
         let mut layout = layout_of(&["a", "b", "c"]);
         // Drag hard left: the left pane may not shrink below MIN_RATIO.
@@ -490,6 +686,7 @@ mod tests {
             ],
             ratios: vec![f32::NAN, -1.0, 0.5, 0.0],
             focused: 99,
+            minimized: Vec::new(),
         };
         layout.normalise();
         // The duplicate "/rooms/a" is dropped and the sixth pane truncated away.
@@ -525,7 +722,8 @@ mod tests {
         let mut layout = layout_of(&["a", "b", "c"]);
         layout.split = Split::Vertical;
         layout.drag_divider(0, 0.1);
-        layout.focus(2);
+        assert!(layout.minimize(1));
+        layout.focus(1);
         save(&path, &layout).unwrap();
         let loaded = load(&path).unwrap();
         assert_eq!(loaded, layout);
@@ -538,6 +736,46 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("layout.toml")]);
+    }
+
+    #[test]
+    fn load_an_old_layout_without_minimized_panes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.toml");
+        std::fs::write(
+            &path,
+            r#"split = "Vertical"
+ratios = [0.6, 0.4]
+focused = 1
+[[panes]]
+room = "/rooms/a"
+[[panes]]
+room = "/rooms/b"
+"#,
+        )
+        .unwrap();
+        let layout = load(&path).unwrap();
+        assert_eq!(layout.split, Split::Vertical);
+        assert_eq!(layout.panes, layout_of(&["a", "b"]).panes);
+        assert_eq!(layout.ratios, vec![0.6, 0.4]);
+        assert_eq!(layout.focused, 1);
+        assert!(layout.minimized.is_empty());
+    }
+
+    #[test]
+    fn retain_rooms_drops_a_missing_minimized_room_after_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layout.toml");
+        let mut layout = layout_of(&["a", "b", "c", "d"]);
+        assert!(layout.minimize(1));
+        assert!(layout.minimize(1));
+        save(&path, &layout).unwrap();
+        let mut loaded = load(&path).unwrap();
+        loaded.retain_rooms(|path| path != room("b"));
+        assert_eq!(loaded.minimized.len(), 1);
+        assert!(!loaded.restore(&room("b")));
+        assert!(loaded.restore(&room("c")));
+        assert_eq!(loaded.panes, layout_of(&["a", "c", "d"]).panes);
     }
 
     #[test]

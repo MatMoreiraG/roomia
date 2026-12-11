@@ -264,7 +264,9 @@ impl RoomiaApp {
             .layout
             .clone()
             .unwrap_or_else(|| Layout::single(room.clone()));
-        layout.replace_focused(room.clone());
+        if !layout.replace_focused(room.clone()) {
+            return;
+        }
         if self.center.commit(layout, cx) {
             cx.notify();
         }
@@ -319,6 +321,35 @@ impl RoomiaApp {
             self.select_pane_room(room, self.tab, cx);
         } else {
             self.focus_pending = true;
+        }
+    }
+
+    fn activate_pane_layout(
+        &mut self,
+        layout: Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_pane_layout(layout, cx);
+        self.focus_pending = false;
+        self.focus_leader_pane(window, cx);
+    }
+
+    fn close_pane(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut layout) = self.center.layout.clone()
+            && let Some(index) = layout.panes.iter().position(|pane| pane.room == room)
+            && layout.close(index)
+        {
+            self.activate_pane_layout(layout, window, cx);
+        }
+    }
+
+    fn minimize_pane(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut layout) = self.center.layout.clone()
+            && let Some(index) = layout.panes.iter().position(|pane| pane.room == room)
+            && layout.minimize(index)
+        {
+            self.activate_pane_layout(layout, window, cx);
         }
     }
 
@@ -450,13 +481,13 @@ impl RoomiaApp {
             return;
         };
         match key.key.as_str() {
-            // Ignore repeats while there are still several panes.
-            "w" if event.is_held => {
+            "w" => {
+                // Ignore repeats while there are still several panes.
+                if !event.is_held {
+                    self.close_pane(&layout.panes[layout.focused].room, window, cx);
+                }
                 cx.stop_propagation();
                 return;
-            }
-            "w" => {
-                layout.close(layout.focused);
             }
             "1" => layout.focus(0),
             "2" if layout.panes.len() > 1 => layout.focus(1),
@@ -464,9 +495,7 @@ impl RoomiaApp {
             "4" if layout.panes.len() > 3 => layout.focus(3),
             _ => return,
         }
-        self.apply_pane_layout(layout, cx);
-        self.focus_pending = false;
-        self.focus_leader_pane(window, cx);
+        self.activate_pane_layout(layout, window, cx);
         cx.stop_propagation();
     }
 
@@ -539,6 +568,11 @@ impl RoomiaApp {
             .track_focus(&self.center.focus)
             .capture_key_down(cx.listener(Self::pane_shortcut))
             .child(grid)
+            .children(
+                layout
+                    .filter(|layout| !layout.minimized.is_empty())
+                    .map(|layout| self.minimized_tabs(layout, cx)),
+            )
             .children(top)
             .child(
                 div()
@@ -554,6 +588,80 @@ impl RoomiaApp {
                     .child(self.pane_grid(layout, cx)),
             )
             .child(self.chairs_strip(focused_room, cx))
+    }
+
+    fn minimized_tabs(&self, layout: &Layout, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let can_restore = layout.panes.len() < panes::MAX_PANES;
+        div()
+            .id("minimized-panes")
+            .flex()
+            .flex_none()
+            .min_w_0()
+            .gap(px(s.tiny))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .overflow_hidden()
+            .overflow_x_scroll()
+            .children(layout.minimized.iter().map(|pane| {
+                let room = pane.room.clone();
+                let name = self.room_name(&room);
+                let busy = self
+                    .shell
+                    .list
+                    .position(&room)
+                    .is_some_and(|index| self.shell.list.rows[index].working > 0);
+                let tip = if can_restore {
+                    format!("Restore {name}")
+                } else {
+                    format!("Close or minimize a pane to restore {name}")
+                };
+                div()
+                    .id(SharedString::from(format!("minimized-{}", room.display())))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(s.icon_gap))
+                    .px(px(s.pad_small))
+                    .py(px(s.tiny))
+                    .rounded_t(px(theme.radii.button))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(hsla(c.line))
+                    .bg(hsla(c.raised))
+                    .text_size(px(s.text_small))
+                    .text_color(hsla(if can_restore { c.text } else { c.muted }))
+                    .whitespace_nowrap()
+                    .tooltip(wrapped_tip(
+                        tip.into(),
+                        theme.clone(),
+                        self.fonts.ui.clone(),
+                        s.chair_tooltip_width,
+                    ))
+                    .when(can_restore, |el| {
+                        el.cursor_pointer().hover(|style| style.bg(hsla(c.hover)))
+                    })
+                    .child(name)
+                    .when(busy, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .size(px(s.status_dot))
+                                .rounded_full()
+                                .bg(hsla(c.warn)),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(mut layout) = this.center.layout.clone()
+                            && layout.restore(&room)
+                        {
+                            this.activate_pane_layout(layout, window, cx);
+                        }
+                    }))
+            }))
     }
 
     fn pane_grid(&self, layout: Option<&Layout>, cx: &mut Context<Self>) -> Div {
@@ -621,25 +729,7 @@ impl RoomiaApp {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .child(self.pane(Some(&room), true, cx))
-                            .capture_any_mouse_down(cx.listener(
-                                move |this, event: &gpui::MouseDownEvent, window, cx| {
-                                    if !matches!(
-                                        event.button,
-                                        MouseButton::Left | MouseButton::Middle
-                                    ) {
-                                        return;
-                                    }
-                                    if let Some(mut layout) = this.center.layout.clone()
-                                        && layout.panes[layout.focused].room != room
-                                        && layout.focus_room(&room)
-                                    {
-                                        this.apply_pane_layout(layout, cx);
-                                        this.focus_pending = false;
-                                        this.focus_leader_pane(window, cx);
-                                    }
-                                },
-                            )),
+                            .child(self.pane(Some(&room), true, cx)),
                     );
                 }
                 grid
@@ -775,7 +865,8 @@ impl RoomiaApp {
                 let Some((split, index)) = edge.placement(layout.split, layout.panes.len()) else {
                     return;
                 };
-                let already_open = layout.panes.iter().any(|pane| pane.room == drag.room);
+                let already_open = layout.panes.iter().any(|pane| pane.room == drag.room)
+                    || layout.is_minimized(&drag.room);
                 if layout.open(drag.room.clone(), index) {
                     if !already_open {
                         layout.split = split;
@@ -1149,6 +1240,37 @@ impl RoomiaApp {
         }
     }
 
+    fn pane_header_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        glyph: impl IntoElement,
+        enabled: bool,
+    ) -> gpui::Stateful<Div> {
+        let theme = &self.theme;
+        let s = &theme.sizes;
+        div()
+            .id(id)
+            .flex()
+            .flex_none()
+            .size(px(s.chair_line_height()))
+            .items_center()
+            .justify_center()
+            .rounded(px(theme.radii.button))
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.bg(hsla(theme.colors.hover)))
+            })
+            .when(!enabled, |el| el.opacity(theme.opacity.free_chair))
+            .tooltip(wrapped_tip(
+                label.into(),
+                theme.clone(),
+                self.fonts.ui.clone(),
+                s.chair_tooltip_width,
+            ))
+            .child(glyph)
+    }
+
     fn pane(&self, room: Option<&Path>, split: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme.clone();
         let c = &theme.colors;
@@ -1244,19 +1366,26 @@ impl RoomiaApp {
             .map(|details| self.short(&details.workspace))
             .unwrap_or_else(|| self.short(selected));
 
-        let style = &theme.card;
-        let head = div()
-            .h(px(s.pane_head_height))
-            .flex_none()
+        let focus_pane = || {
+            let room = selected.to_owned();
+            cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                if matches!(event.button, MouseButton::Left | MouseButton::Middle)
+                    && this.shell.selected() != Some(room.as_path())
+                    && let Some(mut layout) = this.center.layout.clone()
+                    && layout.focus_room(&room)
+                {
+                    this.activate_pane_layout(layout, window, cx);
+                }
+            })
+        };
+        let (focus_header, focus_body) = (focus_pane(), focus_pane());
+        let head_content = div()
             .flex()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap(px(s.icon_gap))
-            .pl(px(s.pad))
-            .pr(px(s.pad_small))
-            .bg(hsla(tint.alpha(style.pane_head)))
-            .border_b_1()
-            .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
-            .text_size(px(s.text_small))
+            .when(split, |el| el.capture_any_mouse_down(focus_header))
             .child(tint_dot(&theme, tint, running))
             .child(
                 div()
@@ -1321,6 +1450,54 @@ impl RoomiaApp {
                     .child(icon(Icon::Folder, s.icon_small, c.faint))
                     .child(folder),
             );
+        let style = &theme.card;
+        let close_room = selected.to_owned();
+        let minimize_room = selected.to_owned();
+        let head = div()
+            .h(px(s.pane_head_height))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(s.tiny))
+            .pl(px(s.pad))
+            .pr(px(s.pad_small))
+            .bg(hsla(tint.alpha(style.pane_head)))
+            .border_b_1()
+            .border_color(hsla(tint.alpha(style.pane_border * 0.75)))
+            .text_size(px(s.text_small))
+            .child(head_content)
+            .when(split, |el| {
+                el.child(
+                    self.pane_header_button(
+                        "minimize-pane",
+                        "Minimize pane",
+                        div()
+                            .w(px(s.icon_small * 0.6))
+                            .h(px(s.card_border_width))
+                            .rounded_full()
+                            .bg(hsla(c.faint)),
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.minimize_pane(&minimize_room, window, cx);
+                    })),
+                )
+            })
+            .child(
+                self.pane_header_button(
+                    "close-pane",
+                    if split {
+                        "Close pane"
+                    } else {
+                        "The last pane stays open"
+                    },
+                    icon(Icon::Close, s.icon_small, c.faint),
+                    split,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.close_pane(&close_room, window, cx);
+                })),
+            );
 
         let mut last_session = None;
         let mut show_terminal = true;
@@ -1348,7 +1525,12 @@ impl RoomiaApp {
                 self.room_body(details, split, cx).into_any_element()
             }
         };
-        let body = div().flex_1().min_h_0().flex().child(body);
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .when(split, |el| el.capture_any_mouse_down(focus_body))
+            .child(body);
         // The room fade runs only while motion is allowed (not Light, not reduce motion).
         let body: AnyElement = if !split && super::motion::moving() {
             body.with_animation(
