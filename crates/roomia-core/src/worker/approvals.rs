@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    registry,
     room::{Room, warn_corrupt},
     state,
 };
@@ -36,7 +37,8 @@ impl Approval {
 pub(super) fn path(room: &Room) -> Result<PathBuf> {
     let dir = state::directory("approved")?;
     state::external(&dir, room)?;
-    Ok(dir.join(format!("{}.jsonl", state::path_digest(room.path()))))
+    let key = registry::storage_key(&registry::directory()?, room)?;
+    Ok(dir.join(format!("{key}.jsonl")))
 }
 
 pub(super) fn read(path: &Path) -> Result<HashSet<Approval>> {

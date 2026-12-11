@@ -120,8 +120,14 @@ The managed move slice adds the core rename journal and hidden `roomia rooms ren
 
 The crash tests use `SIGKILL` after intent, after marking, immediately after the rename syscall, after the binding replacement, and after commit. They cover recovery through each checkpoint, empty-directory and dangling-symlink collisions created after preflight, and fencing when the journal is unavailable. A disposable Git fixture exercised both CLI commands and verified the room ID, project contents, Git exclusion and `roomia status` at the destination. The commands remain hidden while active writers and dependent stores lack rename support.
 
+The next managed-rename slice reserves the room's original registry and backlog approval key before the move. The registry publishes the new room path at that key and carries forward the activity time, temporary flag, job PIDs and birth values, and seats. Verified trust is revoked at the source before the move and restored at the verified destination. Recovery replays these steps after `SIGKILL`. A legacy replacement room at the original name gets a separate registry and approval key and starts untrusted.
+
+`cargo fmt --all` and `cargo clippy --workspace --all-targets -- -D warnings` passed. `cargo test --workspace` finished with 1,184 passed, 0 failed, and 5 ignored across all suites. The tests used temporary home and XDG directories.
+
 ### Left in Job 3
 
+- Rebind cold leader records and saved sessions, `app-last-room`, and `layout.toml`. Repair retained worktrees, workspace files, queues and Git metadata together. Preflight still refuses dependent leader records, saved sessions, worktrees, workspace files, and Roomia worktree pin refs.
+- Allocate a fresh binding when initializing a replacement at the original name. The existing enrollment lookup still finds the binding for the moved room and refuses to initialize a replacement there.
 - Bring externally observed moves into the journal and complete managed rollback and platform support. Accept external moves with verified evidence and recover them forward. Test a rollback that verifies both sides and refuses an occupied original name. Record and replay a reserved intermediate name where a case-insensitive filesystem requires it, and verify atomic no-replace on supported platforms.
 - Apply `room.toml` and `routing.toml` edits under verified directory handles. Test rejecting a third value, accepting an already-applied value, preserving Git exclusion of `room-id`, and replaying after interruption between either edit and its checkpoint.
 - Stage locator generations for shared workspaces under the stable lease and all room guards in UUID order. Test the commit boundary with readers and writers, including existing room handles and legacy processes, so they can observe only one published workspace location. Exercise replay of that shared publication and defer moves until incompatible dependent stores and writers can be fenced.

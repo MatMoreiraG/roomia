@@ -7,16 +7,18 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{self, Read},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     jobs::{JobSummary, Jobs, Status, runner_alive},
+    room::Room,
+    room_identity::{Binding, DirectoryId, RoomId},
     state,
 };
 
@@ -108,8 +110,163 @@ pub(crate) fn identity_directory() -> Result<PathBuf> {
     Ok(directory()?.join("by-id"))
 }
 
+#[cfg(test)]
 fn entry_path(dir: &Path, room: &Path) -> PathBuf {
-    dir.join(format!("{}.json", &state::path_digest(room)[..32]))
+    keyed_entry(dir, &state::path_digest(room))
+}
+
+fn keyed_entry(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{}.json", &key[..32]))
+}
+
+pub(crate) fn key_owner_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join("key-owners").join(key)
+}
+
+fn key_owner(dir: &Path, key: &str) -> Result<Option<String>> {
+    let path = key_owner_path(dir, key);
+    match fs::read_to_string(&path) {
+        Ok(id) => Ok(Some(id)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+pub(crate) fn binding_key(dir: &Path, key: &str, id: &RoomId) -> Result<String> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid room storage key"
+    );
+    let owner = key_owner(dir, key)?;
+    if owner.is_none_or(|owner| owner == id.to_string()) {
+        return Ok(key.to_owned());
+    }
+    // The old spelling has been reused. Give the new room a separate key that also survives moves.
+    let separate = state::digest(format!("roomia room {id}").as_bytes());
+    ensure!(
+        key_owner(dir, &separate)?.is_none_or(|owner| owner == id.to_string()),
+        "room storage key belongs to another room"
+    );
+    Ok(separate)
+}
+
+fn key_for_path(dir: &Path, room: &Path) -> Result<String> {
+    if dir.join("key-owners").try_exists()? {
+        return storage_key(dir, &Room::open(room)?);
+    }
+    Ok(state::path_digest(room))
+}
+
+pub(crate) fn storage_key(dir: &Path, room: &Room) -> Result<String> {
+    let legacy = state::path_digest(room.path());
+    if !dir.join("key-owners").try_exists()? {
+        return Ok(legacy);
+    }
+    let Some(id) = room.id()? else {
+        if key_owner(dir, &legacy)?.is_some() {
+            // Legacy enrollment looks up the key this spelling used before the rename.
+            // An unbound replacement uses its own directory identity for these stores.
+            let directory = DirectoryId::of(&fs::metadata(room.path())?)?;
+            return Ok(state::digest(&serde_json::to_vec(&(
+                "unbound room",
+                legacy,
+                directory,
+            ))?));
+        }
+        return Ok(legacy);
+    };
+    let binding = Binding::read(&dir.join("by-id"), &id)?.context("room binding is missing")?;
+    ensure!(
+        binding.room == room.path()
+            && DirectoryId::of(&fs::metadata(room.path())?)? == binding.room_directory,
+        "room binding path changed"
+    );
+    let key = binding_key(dir, &binding.room_key, &id)?;
+    if key != binding.room_key || key_owner(dir, &key)?.is_some() {
+        return Ok(key);
+    }
+    Ok(legacy)
+}
+
+pub(crate) fn update_lock_path(dir: &Path) -> PathBuf {
+    dir.join(".registry-update.lock")
+}
+
+fn lock_updates(dir: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(update_lock_path(dir))?;
+    file.lock()?;
+    Ok(file)
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn check_target(dir: &Path, key: &str, target: &Path) -> Result<()> {
+    let path = keyed_entry(dir, &state::path_digest(target));
+    if path == keyed_entry(dir, key) {
+        return Ok(());
+    }
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("inspecting {}", path.display())),
+        Ok(_) => anyhow::bail!(
+            "rename target already has a room registry entry at {}",
+            path.display()
+        ),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn prepare_rename(
+    dir: &Path,
+    key: &str,
+    source: &Path,
+    target: &Path,
+    moved: bool,
+) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let path = keyed_entry(dir, key);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if !moved {
+                return Ok(None);
+            }
+            let entry = Entry {
+                room: target.to_owned(),
+                temporary: is_temporary(dir, target),
+                ..Entry::default()
+            };
+            return Ok(Some((path, serde_json::to_vec(&entry)?)));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(
+        metadata.is_file() && metadata.len() <= MAX_ENTRY_BYTES,
+        "invalid room registry entry {}",
+        path.display()
+    );
+    let bytes = fs::read(&path)?;
+    let entry: Entry = serde_json::from_slice(&bytes)
+        .with_context(|| format!("reading room registry entry {}", path.display()))?;
+    ensure!(
+        entry.room == source || (moved && entry.room == target),
+        "room registry entry {} belongs to {}",
+        path.display(),
+        entry.room.display()
+    );
+    if !moved {
+        for (id, process) in entry.jobs {
+            ensure!(!process.alive(source, &id), "rename job {id} is still live");
+        }
+    }
+    if entry.room == target {
+        return Ok(None);
+    }
+    let mut entry: serde_json::Value = serde_json::from_slice(&bytes)?;
+    entry["room"] = serde_json::to_value(target)?;
+    Ok(Some((path, serde_json::to_vec(&entry)?)))
 }
 
 const TEMPORARY_MARKER: &str = ".temporary";
@@ -123,6 +280,9 @@ pub(crate) fn is_temporary(dir: &Path, room: &Path) -> bool {
 /// Mark a room as temporary so room listings hide it by default.
 pub fn mark_temporary(room: &crate::room::Room) -> Result<()> {
     let dir = directory()?;
+    fs::create_dir_all(&dir)?;
+    let _lock = lock_updates(&dir)?;
+    let path = keyed_entry(&dir, &storage_key(&dir, room)?);
     let room = room.path();
     let marker = room.join(TEMPORARY_MARKER);
     match fs::File::create_new(&marker) {
@@ -132,7 +292,6 @@ pub fn mark_temporary(room: &crate::room::Room) -> Result<()> {
             return Err(error).with_context(|| format!("mark {} temporary", room.display()));
         }
     }
-    let path = entry_path(&dir, room);
     if read_entry(&path).is_some_and(|entry| entry.room == room && !entry.temporary) {
         state::edit_json(&path, |entry: &mut Entry| {
             if entry.room == room {
@@ -235,9 +394,13 @@ pub fn register_room(room: &Path, now: DateTime<Utc>) -> Result<()> {
 
 /// Records job events of `room`. Reads the entry and writes it only when something changed.
 pub(crate) fn record(room: &Path, events: &[Event], now: DateTime<Utc>) -> Result<()> {
-    crate::room_identity::enroll_if_possible(room)?;
     let dir = directory()?;
-    let path = entry_path(&dir, room);
+    if key_owner(&dir, &state::path_digest(room))?.is_none() || Room::open(room)?.id()?.is_some() {
+        crate::room_identity::enroll_if_possible(room)?;
+    }
+    fs::create_dir_all(&dir)?;
+    let _lock = lock_updates(&dir)?;
+    let path = keyed_entry(&dir, &key_for_path(&dir, room)?);
     let changed = |entry: &Entry, temporary| {
         entry.room != room
             || entry.temporary != temporary
