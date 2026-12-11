@@ -185,7 +185,7 @@ pub enum LocalBackend {
     Lmstudio,
 }
 
-pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements and its staff say orchestrating several Pro accounts is a violation that can suspend the accounts.";
+pub const AGY_INSTANCE_NOTICE: &str = "Only one agy instance is allowed as a conservative choice: Google's Antigravity terms forbid sharing or pooling entitlements across people, and Google staff have said that orchestrating several Pro accounts can get accounts suspended.";
 pub const NO_AGENTS_INSTALLED: &str = "No agent is installed; no eligible installed agent CLI was found. Roomia looked for these agent CLIs: claude, codex, agy, opencode, copilot, cursor, devin. See the README for installation instructions.";
 
 #[derive(Clone, Debug, PartialEq)]

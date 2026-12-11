@@ -313,7 +313,7 @@ What enforces this, and how strongly:
 
 If you have more than one account of a service, say a work and a personal Claude login, roomia can run each as its own agent. `roomia account add claude` makes `claude2`. It creates a private config directory, asks how to sign in and registers the name. Then `roomia call claude2 "task" --plan none --reason "standalone: separate request"` runs on that account. `codex` works the same way. Only the child process sees the account, and roomia does not read the CLIs' own credential files.
 
-By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Only one agy instance is allowed: Google's Antigravity terms prohibit pooling entitlements.
+By default a retry never moves to another account of the same service. Setting `failover = true` under `[accounts]` in `room.toml` allows it and shows a warning about provider terms. Use only accounts you own, and read your provider's terms. Only one agy instance is allowed as a conservative choice: Google's Antigravity terms forbid sharing or pooling entitlements across people, and Google staff have said that orchestrating several Pro accounts can get accounts suspended.
 
 ## Benchmarks
 
