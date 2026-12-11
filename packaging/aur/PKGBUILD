@@ -1,0 +1,103 @@
+# Draft PKGBUILD for roomia-git. Test with makepkg before publishing anything
+# to the AUR. No maintainer line on purpose: add one before uploading.
+
+_pkgname=roomia
+pkgname=roomia-git
+# One leader CLI delegates jobs to the other agent CLIs (README.md, opening lines).
+pkgdesc="Run several AI coding CLIs in parallel from one leader CLI"
+# Placeholder only; pkgver() replaces it on every build.
+pkgver=r0.0000000
+pkgrel=1
+arch=('x86_64')
+url="https://github.com/MatMoreiraG/roomia"
+# GPL version 3 text in LICENSE; same license as the SPDX id in Cargo.toml.
+license=('GPL-3.0-only')
+
+# Build tools, from Cargo.toml, crates/*/Cargo.toml and INSTALL.md:
+# - cargo/rust: the workspace needs Rust 1.89 or newer, edition 2024 (Cargo.toml).
+# - git: crates/roomia-cli/build.rs runs git to stamp the binary version, and
+#   the source below is a git clone.
+# - a C toolchain (gcc, make) is needed to build the dependencies (INSTALL.md,
+#   "Required"); makepkg already requires base-devel, so it is not listed here.
+# - no pkg-config, openssl or cmake: no such crate or -sys build dependency in
+#   the workspace manifests or Cargo.lock for the Linux build. The only build
+#   script in the workspace is the git one in crates/roomia-cli/build.rs.
+makedepends=('cargo' 'git' 'rust')
+
+# Runtime needs, from INSTALL.md ("Required") and the code:
+# - git: job checkouts are git worktrees, and the core shells out to git all
+#   over (for example crates/roomia-core/src/vault.rs and merge_queue.rs).
+# - bubblewrap: roomia uses it at the fixed path /usr/bin/bwrap
+#   (crates/roomia-core/src/platform/linux.rs, const BWRAP) and wraps headless
+#   calls in it by default (INSTALL.md, "Required").
+depends=('bubblewrap' 'git')
+
+# Agent CLIs are found on PATH by name and run with the user's own login
+# (INSTALL.md, "Optional: the agent CLIs"), so none of them is a hard
+# dependency: a user installs at least one leader CLI, and only the ones they
+# have accounts with. The AUR package names below still need checking (see
+# NOTES.md in this folder) -- what matters is the executable each provides.
+# - github-cli: `gh api copilot_internal/user` reads the Copilot quota
+#   (crates/roomia-core/src/quota/copilot.rs); without it roomia falls back
+#   to a local ledger (README.md, Agents table).
+# - wl-clipboard / xclip: copy the handoff text (crates/roomia-cli/src/handoff.rs
+#   tries wl-copy, then xclip).
+optdepends=('agy: Antigravity CLI (agy) for the agy agent'
+            'claude-code: Claude Code CLI (claude) for the claude agent'
+            'codex: Codex CLI (codex) for the codex agent'
+            'copilot: GitHub Copilot CLI (copilot) for the copilot agent'
+            'cursor-agent: Cursor CLI (agent) for the cursor agent'
+            'devin: Devin CLI (devin) for the devin agent'
+            'github-cli: gh, to read the Copilot quota'
+            'opencode: OpenCode CLI (opencode) for the opencode and local agents'
+            'wl-clipboard: wl-copy, to copy the handoff text on Wayland'
+            'xclip: xclip, to copy the handoff text on X11')
+
+provides=('roomia')
+conflicts=('roomia')
+source=("${_pkgname}::git+https://github.com/MatMoreiraG/roomia.git#branch=main")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/$_pkgname"
+  # Tags are prototype tags (V2p.x.y), so the version is the commit count and hash.
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$srcdir/$_pkgname"
+  cargo fetch --locked
+}
+
+build() {
+  cd "$srcdir/$_pkgname"
+  # The root workspace only: Cargo.toml lists crates/* as members and excludes
+  # app/ (the separate graphical app, intentionally not built here).
+  cargo build --frozen --release
+}
+
+# No check() on purpose: `cargo test --all` runs in CI
+# (.github/workflows/ci.yml) and roughly doubles the compile time, and parts
+# of the suite probe for bubblewrap user namespaces and skip or run depending
+# on the host kernel and container settings (INSTALL.md, "Tests"). It needs
+# no network after the fetch above and no agent logins (the tests use fake
+# CLIs), so add a check() calling `cargo test --frozen --release --all` by
+# hand if the extra build time is wanted.
+
+package() {
+  cd "$srcdir/$_pkgname"
+  # The CLI binary: [[bin]] roomia in crates/roomia-cli/Cargo.toml; INSTALL.md
+  # installs target/release/roomia the same way.
+  install -Dm755 target/release/roomia "$pkgdir/usr/bin/roomia"
+
+  # The channel plugin directory (channel-plugin/.claude-plugin/marketplace.json
+  # and channel-plugin/roomia/.claude-plugin/plugin.json). Note the binary also
+  # embeds these two files and writes its own copy under
+  # ~/.local/share/roomia/channel-plugin at run time
+  # (crates/roomia-cli/src/providers/claude_code/channel_plugin.rs); the copy
+  # installed here is the shipped one, for reference or manual installation.
+  install -d "$pkgdir/usr/share/roomia"
+  cp -a channel-plugin "$pkgdir/usr/share/roomia/channel-plugin"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
