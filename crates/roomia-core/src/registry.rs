@@ -104,6 +104,10 @@ pub(crate) fn directory() -> Result<PathBuf> {
     Ok(state::base_path()?.join("rooms"))
 }
 
+pub(crate) fn identity_directory() -> Result<PathBuf> {
+    Ok(directory()?.join("by-id"))
+}
+
 fn entry_path(dir: &Path, room: &Path) -> PathBuf {
     dir.join(format!("{}.json", &state::path_digest(room)[..32]))
 }

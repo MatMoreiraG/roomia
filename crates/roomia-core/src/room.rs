@@ -170,7 +170,7 @@ impl Room {
     /// Finds the room directory: `explicit` (or a project directory holding `.roomia`), else the
     /// nearest `.roomia` from `start` upward, else `./room`.
     pub fn locate(explicit: Option<&Path>, start: &Path) -> PathBuf {
-        let initialized = |dir: &Path| dir.join("sessions.json").is_file();
+        let initialized = Self::is_initialized;
         if let Some(path) = explicit {
             let inner = path.join(".roomia");
             return if !initialized(path) && initialized(&inner) {
@@ -197,10 +197,7 @@ impl Room {
             .canonicalize()
             .context("could not open room")?;
         anyhow::ensure!(path.is_dir(), "room path is not a directory");
-        anyhow::ensure!(
-            path.join("sessions.json").is_file(),
-            "room is not initialized"
-        );
+        anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
         let workspace = match fs::read_to_string(path.join("room.toml")) {
             Ok(text) => parse_workspace(&text).context("could not parse room.toml")?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -214,6 +211,10 @@ impl Room {
             workspace,
             isolated: false,
         })
+    }
+
+    pub(crate) fn is_initialized(path: &Path) -> bool {
+        path.join("sessions.json").is_file()
     }
 
     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {

@@ -1,0 +1,664 @@
+From 79ac716e1f3ed3c93e446ac94fee667bfbbc37c3 Mon Sep 17 00:00:00 2001
+From: Roomia <roomia@localhost>
+Date: Thu, 10 Dec 2026 22:41:40 -0300
+Subject: [PATCH] Discover room moves by recorded directory identity
+
+---
+ .gitignore                              |   1 +
+ crates/roomia-core/src/lib.rs           |   1 +
+ crates/roomia-core/src/registry.rs      |   4 +
+ crates/roomia-core/src/room.rs          |  11 +-
+ crates/roomia-core/src/room_identity.rs |  53 +++-
+ crates/roomia-core/src/room_locator.rs  | 391 ++++++++++++++++++++++++
+ deliverables/room-rename-plan.md        |  32 +-
+ 7 files changed, 462 insertions(+), 31 deletions(-)
+ create mode 100644 crates/roomia-core/src/room_locator.rs
+
+diff --git a/.gitignore b/.gitignore
+index 9f275e0..512fe2e 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -47,6 +47,7 @@ codex-out*.txt
+ !/deliverables/first-contact-report.md
+ !/deliverables/t25-garden-report.md
+ !/deliverables/room-rename-plan.md
++!/deliverables/room-rename-job-2.mbox
+ 
+ # python caches
+ __pycache__/
+diff --git a/crates/roomia-core/src/lib.rs b/crates/roomia-core/src/lib.rs
+index f1c1deb..a207c17 100644
+--- a/crates/roomia-core/src/lib.rs
++++ b/crates/roomia-core/src/lib.rs
+@@ -33,6 +33,7 @@ pub mod registry;
+ pub mod roles;
+ pub mod room;
+ mod room_identity;
++pub mod room_locator;
+ pub mod route;
+ pub mod scaffold;
+ pub mod settings;
+diff --git a/crates/roomia-core/src/registry.rs b/crates/roomia-core/src/registry.rs
+index 8636fdb..78461e8 100644
+--- a/crates/roomia-core/src/registry.rs
++++ b/crates/roomia-core/src/registry.rs
+@@ -104,6 +104,10 @@ pub(crate) fn directory() -> Result<PathBuf> {
+     Ok(state::base_path()?.join("rooms"))
+ }
+ 
++pub(crate) fn identity_directory() -> Result<PathBuf> {
++    Ok(directory()?.join("by-id"))
++}
++
+ fn entry_path(dir: &Path, room: &Path) -> PathBuf {
+     dir.join(format!("{}.json", &state::path_digest(room)[..32]))
+ }
+diff --git a/crates/roomia-core/src/room.rs b/crates/roomia-core/src/room.rs
+index 2e848a3..f572754 100644
+--- a/crates/roomia-core/src/room.rs
++++ b/crates/roomia-core/src/room.rs
+@@ -170,7 +170,7 @@ impl Room {
+     /// Finds the room directory: `explicit` (or a project directory holding `.roomia`), else the
+     /// nearest `.roomia` from `start` upward, else `./room`.
+     pub fn locate(explicit: Option<&Path>, start: &Path) -> PathBuf {
+-        let initialized = |dir: &Path| dir.join("sessions.json").is_file();
++        let initialized = Self::is_initialized;
+         if let Some(path) = explicit {
+             let inner = path.join(".roomia");
+             return if !initialized(path) && initialized(&inner) {
+@@ -197,10 +197,7 @@ impl Room {
+             .canonicalize()
+             .context("could not open room")?;
+         anyhow::ensure!(path.is_dir(), "room path is not a directory");
+-        anyhow::ensure!(
+-            path.join("sessions.json").is_file(),
+-            "room is not initialized"
+-        );
++        anyhow::ensure!(Self::is_initialized(&path), "room is not initialized");
+         let workspace = match fs::read_to_string(path.join("room.toml")) {
+             Ok(text) => parse_workspace(&text).context("could not parse room.toml")?,
+             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+@@ -216,6 +213,10 @@ impl Room {
+         })
+     }
+ 
++    pub(crate) fn is_initialized(path: &Path) -> bool {
++        path.join("sessions.json").is_file()
++    }
++
+     pub(crate) fn ensure_routing_config(&self) -> Result<PathBuf> {
+         let lock = File::open(&self.path)?;
+         lock.lock()?;
+diff --git a/crates/roomia-core/src/room_identity.rs b/crates/roomia-core/src/room_identity.rs
+index 386f7f2..a5963d0 100644
+--- a/crates/roomia-core/src/room_identity.rs
++++ b/crates/roomia-core/src/room_identity.rs
+@@ -23,7 +23,7 @@ const MARKER: &str = "room-id";
+ const VERSION: u32 = 1;
+ 
+ /// The UUID carried by an enrolled room directory.
+-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
++#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
+ #[serde(transparent)]
+ pub struct RoomId(String);
+ 
+@@ -33,6 +33,15 @@ impl fmt::Display for RoomId {
+     }
+ }
+ 
++impl<'de> Deserialize<'de> for RoomId {
++    fn deserialize<D: serde::Deserializer<'de>>(
++        deserializer: D,
++    ) -> std::result::Result<Self, D::Error> {
++        let text = String::deserialize(deserializer)?;
++        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("invalid room UUID"))
++    }
++}
++
+ impl RoomId {
+     fn new() -> Result<Self> {
+         let mut bytes = [0_u8; 16];
+@@ -71,13 +80,13 @@ impl RoomId {
+ }
+ 
+ #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+-struct DirectoryId {
++pub(crate) struct DirectoryId {
+     device: u64,
+     inode: u64,
+ }
+ 
+ impl DirectoryId {
+-    fn of(metadata: &fs::Metadata) -> Result<Self> {
++    pub(crate) fn of(metadata: &fs::Metadata) -> Result<Self> {
+         ensure!(metadata.is_dir(), "expected a room or workspace directory");
+         Ok(Self {
+             device: metadata.dev(),
+@@ -87,19 +96,19 @@ impl DirectoryId {
+ }
+ 
+ #[derive(Debug, Serialize, Deserialize)]
+-struct Binding {
++pub(crate) struct Binding {
+     version: u32,
+-    id: RoomId,
+-    room: PathBuf,
+-    workspace: PathBuf,
+-    room_directory: DirectoryId,
+-    workspace_directory: DirectoryId,
+-    room_key: String,
+-    workspace_key: String,
++    pub(crate) id: RoomId,
++    pub(crate) room: PathBuf,
++    pub(crate) workspace: PathBuf,
++    pub(crate) room_directory: DirectoryId,
++    pub(crate) workspace_directory: DirectoryId,
++    pub(crate) room_key: String,
++    pub(crate) workspace_key: String,
+ }
+ 
+ impl Binding {
+-    fn read(dir: &Path, id: &RoomId) -> Result<Option<Self>> {
++    pub(crate) fn read(dir: &Path, id: &RoomId) -> Result<Option<Self>> {
+         let path = id.binding_path(dir);
+         let Some(bytes) = read_regular(&path, 64 * 1024)? else {
+             return Ok(None);
+@@ -107,7 +116,18 @@ impl Binding {
+         let binding: Self = serde_json::from_slice(&bytes)
+             .with_context(|| format!("invalid room identity binding {}", path.display()))?;
+         ensure!(
+-            binding.version == VERSION && binding.id == *id,
++            binding.version == VERSION
++                && binding.id == *id
++                && binding.room.is_absolute()
++                && binding.workspace.is_absolute()
++                && [&binding.room_key, &binding.workspace_key]
++                    .into_iter()
++                    .all(|key| {
++                        key.len() == 64
++                            && key
++                                .bytes()
++                                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
++                    }),
+             "invalid room identity binding {}",
+             path.display()
+         );
+@@ -172,7 +192,7 @@ pub(crate) fn read_marker(room: &Path) -> Result<Option<RoomId>> {
+ }
+ 
+ pub(crate) fn enroll(room: &Path) -> Result<RoomId> {
+-    enroll_in(room, &crate::registry::directory()?.join("by-id"))
++    enroll_in(room, &crate::registry::identity_directory()?)
+ }
+ 
+ /// Legacy rooms and read-only state remain usable. An ownership conflict must not overwrite the
+@@ -395,6 +415,11 @@ fn keep_out_of_git(room: &Path) -> Result<()> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn json_room_ids_must_be_valid_uuids() {
++        assert!(serde_json::from_str::<RoomId>(r#""../other""#).is_err());
++    }
++
+     fn legacy_room(path: &Path) -> Result<()> {
+         fs::create_dir_all(path)?;
+         fs::write(path.join("sessions.json"), "{}\n")?;
+diff --git a/crates/roomia-core/src/room_locator.rs b/crates/roomia-core/src/room_locator.rs
+new file mode 100644
+index 0000000..5a350a9
+--- /dev/null
++++ b/crates/roomia-core/src/room_locator.rs
+@@ -0,0 +1,391 @@
++//! Read-only discovery for enrolled rooms. A changed path is evidence for a repair transaction.
++
++use std::{
++    fs, io,
++    path::{Path, PathBuf},
++};
++
++use anyhow::{Context, Result, bail};
++
++use crate::{
++    registry,
++    room::Room,
++    room_identity::{Binding, DirectoryId, RoomId, read_marker},
++};
++
++/// Maximum number of immediate children inspected per search parent, including non-directories.
++pub const MAX_SIBLINGS: usize = 256;
++
++/// Optional paths supplied by a caller that knows where one or both directories went.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Candidates<'a> {
++    pub room: Option<&'a Path>,
++    pub workspace: Option<&'a Path>,
++}
++
++/// The recorded and observed canonical paths, with the original storage keys. Reverify both
++/// directories when preparing a repair. The filesystem can change after discovery returns.
++#[derive(Debug, PartialEq, Eq)]
++pub struct RoomLocation {
++    pub id: RoomId,
++    pub recorded_room: PathBuf,
++    pub recorded_workspace: PathBuf,
++    pub room: PathBuf,
++    pub workspace: PathBuf,
++    pub room_key: String,
++    pub workspace_key: String,
++}
++
++impl RoomLocation {
++    pub fn moved(&self) -> bool {
++        self.room != self.recorded_room || self.workspace != self.recorded_workspace
++    }
++}
++
++/// Locate an enrolled room and workspace by the directory identities recorded at enrollment.
++/// The room must also carry its UUID marker. A supplied path is verified even when the recorded
++/// path still exists. Automatic discovery checks the recorded paths first and then searches
++/// immediate siblings, including the recorded room subpath inside a moved workspace.
++pub fn locate(id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
++    locate_in(&registry::identity_directory()?, id, candidates)
++}
++
++fn locate_in(dir: &Path, id: &RoomId, candidates: Candidates<'_>) -> Result<RoomLocation> {
++    let binding =
++        Binding::read(dir, id)?.with_context(|| format!("room {id} is not registered"))?;
++    let workspace = match candidates.workspace {
++        Some(path) => Some(workspace_at(path, &binding, true)?.with_context(|| {
++            format!(
++                "{} is not the registered workspace for {id}",
++                path.display()
++            )
++        })?),
++        None => workspace_at(&binding.workspace, &binding, true)?,
++    };
++    let room = match candidates.room {
++        Some(path) => room_at(path, &binding, RoomProbe::Supplied)?
++            .with_context(|| format!("{} is not the registered room {id}", path.display()))?,
++        None => discover_room(&binding, workspace.as_deref())?,
++    };
++    let workspace = match workspace {
++        Some(path) => path,
++        None => discover_workspace(&binding, &room)?,
++    };
++    Ok(RoomLocation {
++        id: binding.id,
++        recorded_room: binding.room,
++        recorded_workspace: binding.workspace,
++        room,
++        workspace,
++        room_key: binding.room_key,
++        workspace_key: binding.workspace_key,
++    })
++}
++
++fn discover_room(binding: &Binding, workspace: Option<&Path>) -> Result<PathBuf> {
++    if let Some(path) = room_at(&binding.room, binding, RoomProbe::Recorded)? {
++        return Ok(path);
++    }
++    let probe = |path: &Path| room_at(path, binding, RoomProbe::Scanned);
++    if let Ok(relative) = binding.room.strip_prefix(&binding.workspace)
++        && !relative.as_os_str().is_empty()
++    {
++        if let Some(workspace) = workspace {
++            if workspace != binding.workspace
++                && let Some(path) = probe(&workspace.join(relative))?
++            {
++                return Ok(path);
++            }
++        } else if let Some(path) = scan_siblings(&binding.workspace, relative, probe)? {
++            return Ok(path);
++        }
++    }
++    scan_siblings(&binding.room, Path::new(""), probe)?.with_context(|| {
++        format!(
++            "room {} was not found near {}; supply its new directory",
++            binding.id,
++            binding.room.display()
++        )
++    })
++}
++
++fn discover_workspace(binding: &Binding, room: &Path) -> Result<PathBuf> {
++    // When one directory was nested inside the other, try their recorded relationship first.
++    // This also covers a standalone room that is its own workspace.
++    let related = if let Ok(relative) = binding.workspace.strip_prefix(&binding.room) {
++        Some(room.join(relative))
++    } else if let Ok(relative) = binding.room.strip_prefix(&binding.workspace) {
++        room.ends_with(relative)
++            .then(|| room.ancestors().nth(relative.components().count()))
++            .flatten()
++            .map(Path::to_path_buf)
++    } else {
++        None
++    };
++    let probe = |path: &Path| workspace_at(path, binding, false);
++    if let Some(related) = related
++        && let Some(path) = probe(&related)?
++    {
++        return Ok(path);
++    }
++    scan_siblings(&binding.workspace, Path::new(""), probe)?.with_context(|| {
++        format!(
++            "workspace for room {} was not found near {}; supply its new directory",
++            binding.id,
++            binding.workspace.display()
++        )
++    })
++}
++
++fn scan_siblings(
++    recorded: &Path,
++    relative: &Path,
++    probe: impl Fn(&Path) -> Result<Option<PathBuf>>,
++) -> Result<Option<PathBuf>> {
++    let Some(parent) = recorded.parent() else {
++        return Ok(None);
++    };
++    if canonical_path(parent)?.is_none_or(|canonical| canonical != parent) {
++        return Ok(None);
++    }
++    let mut found = None;
++    for (index, entry) in fs::read_dir(parent)?.enumerate() {
++        if index == MAX_SIBLINGS {
++            bail!(
++                "room discovery exceeded {MAX_SIBLINGS} entries in {}; supply the new directory",
++                parent.display()
++            );
++        }
++        let entry = entry?;
++        if entry.file_type()?.is_dir()
++            && let Some(path) = probe(&entry.path().join(relative))?
++        {
++            if found.is_some() {
++                bail!("multiple matching directories in {}", parent.display());
++            }
++            found = Some(path);
++        }
++    }
++    Ok(found)
++}
++
++#[derive(Clone, Copy)]
++enum RoomProbe {
++    Recorded,
++    Supplied,
++    Scanned,
++}
++
++fn room_at(path: &Path, binding: &Binding, probe: RoomProbe) -> Result<Option<PathBuf>> {
++    let Some((path, directory)) = directory_at(path, !matches!(probe, RoomProbe::Scanned))? else {
++        return Ok(None);
++    };
++    if directory != binding.room_directory {
++        if !matches!(probe, RoomProbe::Recorded)
++            && read_marker(&path).ok().flatten().as_ref() == Some(&binding.id)
++        {
++            bail!(
++                "{} carries a copy of room marker {}",
++                path.display(),
++                binding.id
++            );
++        }
++        return Ok(None);
++    }
++    Ok(
++        (read_marker(&path)?.as_ref() == Some(&binding.id) && Room::is_initialized(&path))
++            .then_some(path),
++    )
++}
++
++fn workspace_at(path: &Path, binding: &Binding, follow_alias: bool) -> Result<Option<PathBuf>> {
++    Ok(directory_at(path, follow_alias)?
++        .and_then(|(path, directory)| (directory == binding.workspace_directory).then_some(path)))
++}
++
++fn directory_at(path: &Path, follow_alias: bool) -> Result<Option<(PathBuf, DirectoryId)>> {
++    let Some(canonical) = canonical_path(path)? else {
++        return Ok(None);
++    };
++    if !follow_alias && canonical != path {
++        return Ok(None);
++    }
++    match fs::symlink_metadata(&canonical) {
++        Ok(metadata) if metadata.is_dir() => Ok(Some((canonical, DirectoryId::of(&metadata)?))),
++        Ok(_) => Ok(None),
++        Err(error) if absent(&error) => Ok(None),
++        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
++    }
++}
++
++fn canonical_path(path: &Path) -> Result<Option<PathBuf>> {
++    match path.canonicalize() {
++        Ok(path) => Ok(Some(path)),
++        Err(error) if absent(&error) => Ok(None),
++        Err(error) => Err(error).with_context(|| format!("resolve {}", path.display())),
++    }
++}
++
++fn absent(error: &io::Error) -> bool {
++    matches!(
++        error.kind(),
++        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::unix::fs::symlink;
++
++    use super::*;
++
++    #[test]
++    fn discovers_nested_and_standalone_moves_without_changing_bindings() -> Result<()> {
++        for (subpath, separate_workspace) in [(".roomia", true), ("room", true), ("", false)] {
++            let root = tempfile::tempdir()?;
++            let project = root.path().join("project");
++            fs::create_dir(&project)?;
++            let old_room = project.join(subpath);
++            let room = Room::init_with_workspace(
++                &old_room,
++                separate_workspace.then_some(project.as_path()),
++            )?;
++            let id = room.enroll()?;
++            let dir = registry::identity_directory()?;
++            let binding = dir.join(format!("{id}.json"));
++            let before = fs::read(&binding)?;
++            let original = locate(&id, Candidates::default())?;
++            assert!(!original.moved());
++
++            let moved = root.path().join("renamed");
++            fs::rename(&project, &moved)?;
++            let found = locate(&id, Candidates::default())?;
++            assert!(found.moved());
++            assert_eq!(found.room, moved.join(subpath));
++            assert_eq!(found.workspace, moved);
++            assert_eq!(found.recorded_room, old_room);
++            assert_eq!(found.recorded_workspace, project);
++            assert_eq!(found.room_key, original.room_key);
++            assert_eq!(found.workspace_key, original.workspace_key);
++            assert_eq!(fs::read(binding)?, before);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn detached_workspace_and_room_can_move_independently() -> Result<()> {
++        let root = tempfile::tempdir()?;
++        let project = root.path().join("project");
++        fs::create_dir(&project)?;
++        let room = Room::init_with_workspace(root.path().join("room"), Some(&project))?;
++        let id = room.enroll()?;
++        let moved = root.path().join("moved");
++        fs::rename(&project, &moved)?;
++        // A replacement still satisfies the old room.toml path, but fails the inode check.
++        fs::create_dir(&project)?;
++        let found = locate(&id, Candidates::default())?;
++        assert_eq!(found.room, room.path());
++        assert_eq!(found.workspace, moved);
++        let new_room = root.path().join("new-room");
++        fs::rename(room.path(), &new_room)?;
++        let found = locate(&id, Candidates::default())?;
++        assert_eq!(found.room, new_room);
++        assert_eq!(found.workspace, moved);
++        Ok(())
++    }
++
++    #[test]
++    fn distinguishes_old_name_reuse_from_a_duplicate_marker() -> Result<()> {
++        let root = tempfile::tempdir()?;
++        let project = root.path().join("project");
++        fs::create_dir(&project)?;
++        let room = Room::init_with_workspace(project.join(".roomia"), Some(&project))?;
++        let id = room.enroll()?;
++        let new_room = project.join("new-room");
++        fs::rename(room.path(), &new_room)?;
++        fs::create_dir(room.path())?;
++        fs::write(room.path().join("sessions.json"), "{}")?;
++        let found = locate(&id, Candidates::default())?;
++        assert_eq!(found.room, new_room);
++        assert_eq!(found.workspace, project);
++
++        fs::copy(new_room.join("room-id"), room.path().join("room-id"))?;
++        let error = locate(&id, Candidates::default()).unwrap_err();
++        assert!(error.to_string().contains("carries a copy of room marker"));
++        let error = locate(
++            &id,
++            Candidates {
++                room: Some(room.path()),
++                workspace: None,
++            },
++        )
++        .unwrap_err();
++        assert!(error.to_string().contains("carries a copy of room marker"));
++        Ok(())
++    }
++
++    #[test]
++    fn supplied_alias_relinks_a_cross_parent_move() -> Result<()> {
++        let root = tempfile::tempdir()?;
++        let project = root.path().join("project");
++        fs::create_dir(&project)?;
++        let room = Room::init_with_workspace(project.join("nested/.roomia"), Some(&project))?;
++        let id = room.enroll()?;
++        let alias = root.path().join("alias");
++        symlink(room.path(), &alias)?;
++        let candidates = Candidates {
++            room: Some(&alias),
++            workspace: None,
++        };
++        assert!(!locate(&id, candidates)?.moved());
++
++        let elsewhere = root.path().join("elsewhere");
++        fs::create_dir(&elsewhere)?;
++        let moved = elsewhere.join("project");
++        fs::rename(&project, &moved)?;
++        symlink(&moved, root.path().join("project-alias"))?;
++        assert!(!alias.exists());
++        let error = locate(&id, Candidates::default()).unwrap_err();
++        assert!(error.to_string().contains("was not found near"));
++        fs::remove_file(&alias)?;
++        let new_room = moved.join("nested/.roomia");
++        symlink(&new_room, &alias)?;
++        for candidates in [
++            candidates,
++            Candidates {
++                room: None,
++                workspace: Some(&moved),
++            },
++        ] {
++            let found = locate(&id, candidates)?;
++            assert_eq!(found.room, new_room);
++            assert_eq!(found.workspace, moved);
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn search_above_the_bound_requires_a_candidate_even_if_a_match_exists() -> Result<()> {
++        let root = tempfile::tempdir()?;
++        let room = Room::init(root.path().join("room"))?;
++        let id = room.enroll()?;
++        for n in 0..MAX_SIBLINGS {
++            fs::write(root.path().join(format!("other-{n}")), "")?;
++        }
++        assert!(!locate(&id, Candidates::default())?.moved());
++        let moved = root.path().join("renamed");
++        fs::rename(room.path(), &moved)?;
++        let error = locate(&id, Candidates::default()).unwrap_err();
++        assert!(error.to_string().contains("exceeded 256 entries"));
++        let found = locate(
++            &id,
++            Candidates {
++                room: Some(&moved),
++                workspace: None,
++            },
++        )?;
++        assert_eq!(found.room, moved);
++        assert_eq!(found.workspace, moved);
++        Ok(())
++    }
++}
+diff --git a/deliverables/room-rename-plan.md b/deliverables/room-rename-plan.md
+index f5600d7..ca39cb7 100644
+--- a/deliverables/room-rename-plan.md
++++ b/deliverables/room-rename-plan.md
+@@ -51,7 +51,7 @@ Durably record intent before moving the folder. Put the operation ID in `S/renam
+ 
+ Hold existing `.run` locks and keep log handles. Managed rename defers while a legacy runner, shared-checkout writer, active landing, or leader depends on the old location. Keep its chair and show which process blocks the move. A pending FIFO can remain intact without a landing in progress. For external moves, keep live ownership while the runner is verifiable and repair at the first safe boundary. Preserve the checkout, history and sessions for retry or salvage if a process uses an old absolute path and fails. A separate experiment can allow live isolated work after measuring object storage and proving that Git and the runtime can work independently of the project path. Keep the existing checked alternates layout until that proof.
+ 
+-Test duplicate markers while both owners exist and after the first disappears, a real move while an old name is reused, dangling aliases, standalone and legacy rooms, detached workspaces, shared workspaces, case-only rename, a linked project worktree, and read-only room or state. If only the room directory moved within its project, verify the workspace independently and rebase relative config if the resolution base changed. A deliberately reconfigured workspace needs a new verified workspace binding before it can inherit any lease or trust. Compare job IDs, token totals, live chairs, FIFO sequence, vault history, dirty and untracked files, merge retry and salvage across cold and managed moves.
++Test duplicate markers while both owners exist and after the first disappears, a real move while an old name is reused, dangling aliases, standalone and legacy rooms, detached workspaces, shared workspaces, case-only rename, a linked project worktree, and read-only room or state. If only the room directory moved within its project, verify the workspace independently and rebase relative config if the resolution base changed. Verify Git still excludes `room-id` at its new location before publishing the move. An exact `info/exclude` rule inside an enclosing repository can still point at the old path. A deliberately reconfigured workspace needs a new verified workspace binding before it can inherit any lease or trust. Compare job IDs, token totals, live chairs, FIFO sequence, vault history, dirty and untracked files, merge retry and salvage across cold and managed moves.
+ 
+ ## Landing order
+ 
+@@ -60,7 +60,7 @@ Core and CLI paths below are relative to `crates/`. App paths are relative to `a
+ | Job | Files to touch | Acceptance | Agent, model, effort |
+ |---|---|---|---|
+ | 1. Identity and enrollment | `roomia-core/src/{room_identity,room,registry,lib}.rs`, `roomia-core/tests/view.rs` | Legacy registry reads while enrollment freezes both keys. Init and existing activity enroll. Concurrent enrollment gives one ID; duplicate claims cannot overwrite the owner. Verify the marker stays out of Git. | Codex, `gpt-6.2-sol`, high |
+-| 2. Locator and discovery | `room_identity.rs`, `registry.rs`, new core locator module, `room.rs` | Cold same-parent moves and detached workspaces resolve; capped scan, supplied relink candidate, symlink aliases and old-name reuse get distinct outcomes. | Codex, `gpt-6.2-sol`, high |
++| 2. Locator and discovery | `room_locator.rs`, `room_identity.rs`, `registry.rs`, `room.rs`, `lib.rs` | Cold same-parent moves and detached workspaces resolve; capped scan, supplied relink candidate, symlink aliases and old-name reuse get distinct outcomes. | Codex, `gpt-6.2-sol`, high |
+ | 3. Journal and path config | Core journal module, `room.rs`, `route.rs` | Crash and replay at each phase, incomplete journal, collisions, case-only rename and config rebasing are exercised. Keep entry points internal. | Codex, `gpt-6.2-astra`, high |
+ | 4. Private checkout repair | `workspace.rs`, `jobs.rs` recovery links | Real Git verifies pointers, alternates bytes, `Worktree::load`, `verify_admin`, pins, dirty files, retry and salvage, including a moved linked project. | Codex, `gpt-6.2-astra`, high |
+ | 5. Workspace binding and locks | `workspace.rs`, core locator, `trust.rs`, `worker/approvals.rs` | Two rooms share the same lock inode before and after repair. Holders and ledger survive. A reused name cannot inherit trust or votes. | Codex, `gpt-6.2-sol`, high |
+@@ -76,15 +76,17 @@ Core and CLI paths below are relative to `crates/`. App paths are relative to `a
+ 
+ Probes used disposable project directories under `/var/tmp` and separate XDG state, config, cache and data roots. Inventory of existing stores used filenames and directory structure only. CLI output stayed in the probe process and was checked for fixed signals. The project directories were renamed after the initial attempts. A successful initial turn is required before concluding anything about resume. No turn completed here, so no provider migration is enabled by this slice.
+ 
+-| Provider | Observed on disk or in the probe | Resume and migration decision |
+-|---|---|---|
+-| Claude Code | The selected account had no `projects/` entries visible. An unauthenticated Haiku attempt still created a `projects/-var-tmp-…-old-project/` directory under the isolated config. Claude documents `projects/<project>/memory/` for automatic memory. | The isolated CLI required login. Test explicit resume and the documented namespace controls with a logged-in disposable account. Keep existing project folders intact until both transcript and memory lookup work. [Claude memory docs](https://code.claude.com/docs/en/memory) |
+-| Codex | `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl` contains date/session filenames. The names do not encode cwd. | The `gpt-5.4-mini` attempt failed with a transport error. Verify explicit resume and directory-scoped listing separately. Roomia should keep the session ID and rollout path unless a native test shows they must change. |
+-| OpenCode | The default XDG data store contains `opencode/opencode.db`. No entries from the older `opencode/storage/session` hierarchy were visible. | The `opencode/deepseek-v4.1-flash-free` probe exited before a model turn in three launches, including one without the extra read-only mount. Verify the CLI's `--session` lookup after changing `PWD` before considering a DB change. |
+-| Copilot | `~/.copilot/session-state/<uuid>/` contains `workspace.yaml`, `events.jsonl` and `checkpoints/`. The isolated `gpt-5-mini` invocation created `workspace.yaml` before requiring login. Directory names are opaque IDs. | Test explicit resume and CWD-scoped discovery with a logged-in account. Filename structure alone gives no basis for editing `workspace.yaml`. |
+-| agy | The Roomia adapter points to `~/.gemini/antigravity-cli/conversations`. That store was absent on the tested default home. The installed CLI reported 1.5.28. | The `gemini-4-hydrogen-low` probe hit a permission error even with separate temp storage. Check the active account's native conversation root, then test lookup and explicit resume. |
+-| Devin | The expected state roots `~/.local/share/devin` and `~/.config/devin` existed. A `sessions/` child was absent. | `devin` was absent from PATH. Test native session lookup after install. The Roomia export and CLI `--resume` use a session ID. |
+-| Cursor | `~/.cursor`, `~/.config/cursor` and `~/.local/share/cursor-agent` existed. No `~/.cursor/projects` entries were visible in this account. | The isolated `gpt-5-mini` attempt required login. Verify the actual account's project namespace and `--resume` before writing a migration. |
++The real-login preflight in slice 2 checked executable presence and write access to the effective home and state roots. This checkout cannot write to those roots, so the installed CLIs were skipped before sending a prompt. No provider-store entries were created or removed. Run the create, rename, resume and cleanup sequence from a host session with access to the provider stores.
++
++| Provider | Observed on disk or in the isolated probe | Real-login preflight | Resume and migration decision |
++|---|---|---|---|
++| Claude Code | The selected account had no `projects/` entries visible. An unauthenticated Haiku attempt still created a `projects/-var-tmp-…-old-project/` directory under the isolated config. Claude documents `projects/<project>/memory/` for automatic memory. | `claude` installed. Effective `CLAUDE_CONFIG_DIR` is read-only. | The isolated CLI required login. Test explicit resume and the documented namespace controls with a logged-in account. Keep existing project folders intact until both transcript and memory lookup work. [Claude memory docs](https://code.claude.com/docs/en/memory) |
++| Codex | `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl` contains date/session filenames. The names do not encode cwd. | `codex` installed. `~/.codex` is read-only. | The `gpt-5.4-mini` attempt failed with a transport error. Verify explicit resume and directory-scoped listing separately. Roomia should keep the session ID and rollout path unless a native test shows they must change. |
++| OpenCode | The default XDG data store contains `opencode/opencode.db`. No entries from the older `opencode/storage/session` hierarchy were visible. | `opencode` installed. Effective XDG data and state roots are read-only. | The `opencode/deepseek-v4.1-flash-free` probe exited before a model turn in three launches, including one without the extra read-only mount. Verify the CLI's `--session` lookup after changing `PWD` before considering a DB change. |
++| Copilot | `~/.copilot/session-state/<uuid>/` contains `workspace.yaml`, `events.jsonl` and `checkpoints/`. The isolated `gpt-5-mini` invocation created `workspace.yaml` before requiring login. Directory names are opaque IDs. | `copilot` installed. `~/.copilot` is read-only. | Test explicit resume and CWD-scoped discovery with a logged-in account. Filename structure alone gives no basis for editing `workspace.yaml`. |
++| agy | The Roomia adapter points to `~/.gemini/antigravity-cli/conversations`. That store was absent on the tested default home. The installed CLI reported 1.5.28. | `agy` installed. The home directory and effective XDG roots are read-only. | The `gemini-4-hydrogen-low` probe hit a permission error even with separate temp storage. Check the active account's native conversation root, then test lookup and explicit resume. |
++| Devin | The expected state roots `~/.local/share/devin` and `~/.config/devin` existed. A `sessions/` child was absent. | `devin` absent from `PATH`. | Test native session lookup after install. The Roomia export and CLI `--resume` use a session ID. |
++| Cursor | `~/.cursor`, `~/.config/cursor` and `~/.local/share/cursor-agent` existed. No `~/.cursor/projects` entries were visible in this account. | `cursor-agent` installed. Cursor's home and XDG state locations are read-only. | The isolated `gpt-5-mini` attempt required login. Verify the actual account's project namespace and `--resume` before writing a migration. |
+ 
+ ## Git and filesystem findings
+ 
+@@ -100,4 +102,10 @@ The temporary Git spike tests are evidence for the later repair job. The release
+ 
+ `roomia-core/src/room_identity.rs` implements UUID reservations, Git exclusion and conflict detection. `room.rs`, `registry.rs` and `lib.rs` wire enrollment and retain read-only opening and legacy activity JSON. `roomia-core/tests/view.rs` uses a pre-enrollment room to keep testing snapshots with an absent state directory. The workspace tests passed with 1,167 passed and 4 ignored. `cargo clippy --offline --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` passed.
+ 
+-Job 2 is next. Discovery, the rename journal, store repair, runner changes and app/CLI commands belong to the later jobs above. Native provider resume remains unverified for the reasons in the provider table.
++## Slice 2 status
++
++Job 2 adds read-only core discovery in `room_locator.rs`. It verifies the room marker and both directory identities, reports the recorded and observed paths with the original storage keys, and accepts verified candidates for moves outside the scan. Job 10 will call discovery before pruning and deal with unresolved entries that may need relink.
++
++The serial root workspace run passed with 1,173 passed and 4 ignored. `cargo clippy --offline --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` passed. The checkout Git index is read-only, so `deliverables/room-rename-job-2.mbox` carries the Job 2 commit.
++
++Job 3 is next. Journaled writes, config rebasing, store repair and app/CLI wiring are still pending. Native provider resume remains unverified for the reasons in the provider table.
