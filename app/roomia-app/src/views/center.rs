@@ -34,12 +34,13 @@ use crate::{
         icon_style,
         job_read::JobCommand,
         jobs::{duration, state_colors},
-        leader::{SwitchEvent, SwitchPhase},
+        leader::{self, SwitchEvent, SwitchPhase},
         leader_status::{LeaderStatus, Level, Usage},
         merge::{DiffKind, diff_spans},
         panes::{self, Layout, Split},
         plan_label,
         room::{Chair, JobLine, JobState, Leader, RoomDetails, chair_job_text, clock},
+        settings::ms,
     },
     theme::{Color, Theme},
 };
@@ -54,6 +55,29 @@ pub(super) struct Center {
     focus: FocusHandle,
     divider_origin: Rc<Cell<Pixels>>,
     room_drag_preview: Option<WeakEntity<RoomPaneDrag>>,
+    close_prompt: Option<PaneClosePrompt>,
+}
+
+struct PaneClosePrompt {
+    room: PathBuf,
+    choices: [&'static str; 2],
+    ending: bool,
+    error: Option<String>,
+}
+
+fn pane_close_choices(has_session: bool) -> Option<[&'static str; 2]> {
+    has_session.then_some(["Remove from layout", "End session"])
+}
+
+fn pane_close_warning(busy: usize) -> Option<String> {
+    let chairs = match busy {
+        0 => return None,
+        1 => "1 chair is working".to_owned(),
+        _ => format!("{busy} chairs are working"),
+    };
+    Some(format!(
+        "{chairs}. Ending the session can interrupt inline jobs. Detached jobs keep running."
+    ))
 }
 
 #[derive(Default)]
@@ -88,6 +112,7 @@ impl Center {
             focus: cx.focus_handle(),
             divider_origin: Rc::new(Cell::new(px(0.0))),
             room_drag_preview: None,
+            close_prompt: None,
         }
     }
 
@@ -99,6 +124,11 @@ impl Center {
             .retain(|room, _| layout.panes.iter().any(|pane| &pane.room == room));
         if layout.panes.is_empty() {
             self.busy_elsewhere.clear();
+        }
+        if self.close_prompt.as_ref().is_some_and(|prompt| {
+            layout.panes.len() < 2 || !layout.panes.iter().any(|pane| pane.room == prompt.room)
+        }) {
+            self.close_prompt = None;
         }
         self.save_layout(&layout, cx);
         self.layout = (!layout.panes.is_empty()).then_some(layout);
@@ -335,6 +365,114 @@ impl RoomiaApp {
         self.focus_leader_pane(window, cx);
     }
 
+    fn request_close_pane(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if self.center.close_prompt.is_some()
+            || self.center.layout.as_ref().is_none_or(|layout| {
+                layout.panes.len() < 2 || !layout.panes.iter().any(|pane| pane.room == room)
+            })
+        {
+            return;
+        }
+        let has_session = self.leader_state(room) == Some(true)
+            || matches!(self.pane_details(room), Some(Details::Ready(details)) if !details.existing.is_empty())
+            || self
+                .shell
+                .entries()
+                .iter()
+                .any(|entry| entry.room == room && !entry.leaders.is_empty());
+        if let Some(choices) = pane_close_choices(has_session) {
+            self.center.close_prompt = Some(PaneClosePrompt {
+                room: room.to_owned(),
+                choices,
+                ending: false,
+                error: None,
+            });
+            self.focus_pending = false;
+            self.center.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.close_pane(room, window, cx);
+        }
+    }
+
+    fn dismiss_pane_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .center
+            .close_prompt
+            .as_ref()
+            .is_some_and(|prompt| !prompt.ending)
+        {
+            self.center.close_prompt = None;
+            self.focus_leader_pane(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn confirm_pane_close(
+        &mut self,
+        end_session: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self
+            .center
+            .close_prompt
+            .as_mut()
+            .filter(|prompt| !prompt.ending)
+        else {
+            return;
+        };
+        let room = prompt.room.clone();
+        if !end_session {
+            self.center.close_prompt = None;
+            self.close_pane(&room, window, cx);
+            return;
+        }
+
+        let pid = match self.leaders.get(&room).filter(|pane| pane.live()) {
+            Some(pane) if pane.pid.is_none() => {
+                prompt.error = Some("The leader’s terminal process is unknown.".into());
+                cx.notify();
+                return;
+            }
+            pane => pane.and_then(|pane| pane.pid),
+        };
+        prompt.ending = true;
+        prompt.error = None;
+        // An in-progress handoff must not launch a replacement after this session ends.
+        let handoff = self.switching.remove(&room).map(|switch| switch.id);
+        let grace = ms(self.settings.leader.end_grace_ms);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let path = room.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { leader::end_room_session(&path, pid, handoff.as_deref(), grace) },
+                )
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(prompt) = this.center.close_prompt.as_mut()
+                    && prompt.room == room
+                    && prompt.ending
+                {
+                    match result {
+                        Ok(()) => {
+                            this.center.close_prompt = None;
+                            this.close_pane(&room, window, cx);
+                        }
+                        Err(error) => {
+                            prompt.ending = false;
+                            prompt.error = Some(error);
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn close_pane(&mut self, room: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut layout) = self.center.layout.clone()
             && let Some(index) = layout.panes.iter().position(|pane| pane.room == room)
@@ -462,6 +600,13 @@ impl RoomiaApp {
 
     fn pane_shortcut(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if self.center.close_prompt.is_some() {
+            if key.key == "escape" {
+                self.dismiss_pane_close(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = key.modifiers;
         if !modifiers.control
             || modifiers.alt
@@ -484,7 +629,7 @@ impl RoomiaApp {
             "w" => {
                 // Ignore repeats while there are still several panes.
                 if !event.is_held {
-                    self.close_pane(&layout.panes[layout.focused].room, window, cx);
+                    self.request_close_pane(&layout.panes[layout.focused].room, window, cx);
                 }
                 cx.stop_propagation();
                 return;
@@ -1370,6 +1515,7 @@ impl RoomiaApp {
             let room = selected.to_owned();
             cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                 if matches!(event.button, MouseButton::Left | MouseButton::Middle)
+                    && this.center.close_prompt.is_none()
                     && this.shell.selected() != Some(room.as_path())
                     && let Some(mut layout) = this.center.layout.clone()
                     && layout.focus_room(&room)
@@ -1495,7 +1641,7 @@ impl RoomiaApp {
                     split,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.close_pane(&close_room, window, cx);
+                    this.request_close_pane(&close_room, window, cx);
                 })),
             );
 
@@ -1597,8 +1743,67 @@ impl RoomiaApp {
                     ))),
             )
             .child(head.relative())
+            .children(
+                self.center
+                    .close_prompt
+                    .as_ref()
+                    .filter(|prompt| prompt.room == selected)
+                    .map(|prompt| self.pane_close_bar(prompt, busy, cx)),
+            )
             .child(body)
             .into_any_element()
+    }
+
+    fn pane_close_bar(&self, prompt: &PaneClosePrompt, busy: usize, cx: &mut Context<Self>) -> Div {
+        let theme = &self.theme;
+        let c = &theme.colors;
+        let s = &theme.sizes;
+        let [remove, end] = prompt.choices;
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(s.small))
+            .px(px(s.pad))
+            .py(px(s.pad_small))
+            .border_b_1()
+            .border_color(hsla(c.line))
+            .bg(hsla(c.card_base))
+            .text_size(px(s.text_small))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.dismiss_pane_close(window, cx);
+                cx.stop_propagation();
+            }))
+            .when_some(pane_close_warning(busy), |el, warning| {
+                el.child(div().text_color(hsla(c.warn)).child(warning))
+            })
+            .when_some(prompt.error.clone(), |el, error| {
+                el.child(div().text_color(hsla(c.bad)).child(error))
+            })
+            .map(|el| {
+                if prompt.ending {
+                    el.child("Ending session…")
+                } else {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(s.small))
+                            .child(button(theme, "remove-pane", remove, false).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.confirm_pane_close(false, window, cx);
+                                }),
+                            ))
+                            .child(
+                                button(theme, "end-pane-session", end, false)
+                                    .text_color(hsla(c.bad))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_pane_close(true, window, cx);
+                                    })),
+                            ),
+                    )
+                }
+            })
     }
 
     fn switching_control(
@@ -2566,7 +2771,33 @@ fn usage_colour(theme: &Theme, usage: Usage) -> Color {
 
 #[cfg(test)]
 mod pane_tests {
-    use super::{DropEdge, Split, pixel_delta_to_ratio};
+    use super::{DropEdge, Split, pane_close_choices, pane_close_warning, pixel_delta_to_ratio};
+
+    #[test]
+    fn pane_close_choices_require_a_live_session() {
+        assert_eq!(pane_close_choices(false), None);
+        assert_eq!(
+            pane_close_choices(true),
+            Some(["Remove from layout", "End session"])
+        );
+    }
+
+    #[test]
+    fn pane_close_warning_counts_busy_chairs_and_explains_job_survival() {
+        assert_eq!(pane_close_warning(0), None);
+        assert_eq!(
+            pane_close_warning(1).as_deref(),
+            Some(
+                "1 chair is working. Ending the session can interrupt inline jobs. Detached jobs keep running."
+            )
+        );
+        assert_eq!(
+            pane_close_warning(2).as_deref(),
+            Some(
+                "2 chairs are working. Ending the session can interrupt inline jobs. Detached jobs keep running."
+            )
+        );
+    }
 
     #[test]
     fn divider_delta_is_relative_to_the_available_extent() {

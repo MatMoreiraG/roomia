@@ -399,6 +399,47 @@ pub fn end_all(leaders: &[u32], grace: Duration) -> BTreeSet<u32> {
     roomia_term::reap::end(leaders, grace)
 }
 
+/// Stop this room's app terminal, or the oldest recorded leader shown in its pane header.
+pub fn end_room_session(
+    room: &Path,
+    terminal: Option<u32>,
+    handoff: Option<&str>,
+    hangup: Duration,
+) -> Result<(), String> {
+    if let Some(id) = handoff
+        && let Err(error) =
+            Room::open(room).and_then(|room| leader_switch::cancel_if_current(&room, id))
+    {
+        eprintln!(
+            "Could not clear the handoff request for {}: {error:#}",
+            room.display()
+        );
+    }
+
+    if let Some(pid) = terminal {
+        let left = end_all(&[pid], hangup);
+        return if left.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("Leader processes are still running: {left:?}"))
+        };
+    }
+
+    let dir = leaders::directory()
+        .map_err(|error| format!("Could not find leader records: {error:#}"))?;
+    if let Some(other) = leaders::running_for(&dir, room).first() {
+        leaders::end(
+            &other.record,
+            Grace {
+                hangup,
+                ..Grace::default()
+            },
+        )
+        .map_err(|error| format!("Could not end the leader: {error:#}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
