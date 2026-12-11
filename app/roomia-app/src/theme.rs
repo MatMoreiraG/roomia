@@ -534,6 +534,16 @@ fn off_unless_true<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
     ))
 }
 
+/// The terminal cursor shape in the theme file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorShape {
+    Block,
+    #[default]
+    Beam,
+    Underline,
+}
+
 /// The leader terminal's look. Colours are opaque: their alpha is ignored, except for
 /// `selection`, which is laid over `background`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -542,6 +552,8 @@ pub struct TerminalTheme {
     pub background: Color,
     pub foreground: Color,
     pub cursor: Color,
+    /// Cursor shape while a program has not asked for one: `beam`, `block` or `underline`.
+    pub cursor_shape: CursorShape,
     pub selection: Color,
     /// The 16 ANSI colours: black, red, green, yellow, blue, magenta, cyan, white, then the
     /// bright ones in the same order.
@@ -562,6 +574,7 @@ impl Default for TerminalTheme {
             background: Color::rgb(0x161719),
             foreground: c.text,
             cursor: c.accent_2,
+            cursor_shape: CursorShape::Beam,
             // 115/255 survives the two hex digits of the file form exactly.
             selection: c.accent.alpha(115.0 / 255.0),
             ansi: [
@@ -1203,6 +1216,10 @@ mod tests {
         assert_eq!(Color::rgba(0x102030, 0.2).rgb_u32(), 0x102030);
         assert!(Theme::parse("[terminal]\nfont = []\n").is_err());
         assert!(Theme::parse("[terminal]\nfont_size = 0\n").is_err());
+        assert_eq!(Theme::default().terminal.cursor_shape, CursorShape::Beam);
+        let block = Theme::parse("[terminal]\ncursor_shape = \"block\"\n").unwrap();
+        assert_eq!(block.terminal.cursor_shape, CursorShape::Block);
+        assert!(Theme::parse("[terminal]\ncursor_shape = \"star\"\n").is_err());
         assert!(Theme::parse("[terminal]\nline_height = 9\n").is_err());
         assert!(Theme::parse("[terminal]\nansi = [\"#000000\"]\n").is_err());
     }

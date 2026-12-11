@@ -11,7 +11,7 @@ use alacritty_terminal::{
     event::{Event, EventListener, WindowSize},
     grid::Dimensions,
     term::{Config, Osc52},
-    vte::ansi::Processor,
+    vte::ansi::{CursorShape, CursorStyle, Processor},
 };
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -78,6 +78,14 @@ pub fn term_config(settings: &TermSettings) -> Config {
         kitty_keyboard: true,
         osc52: Osc52::OnlyCopy,
         scrolling_history: settings.history(),
+        default_cursor_style: CursorStyle {
+            shape: match settings.cursor_shape {
+                crate::settings::CursorShape::Block => CursorShape::Block,
+                crate::settings::CursorShape::Beam => CursorShape::Beam,
+                crate::settings::CursorShape::Underline => CursorShape::Underline,
+            },
+            blinking: false,
+        },
         ..Config::default()
     }
 }

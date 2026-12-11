@@ -22,7 +22,7 @@ use roomia_term::{
     Exit,
     element::{CellMetrics, TerminalConfig, TerminalEvent, TerminalView, terminal_font},
     palette::Palette,
-    settings::TermSettings,
+    settings::{CursorShape as TermCursorShape, TermSettings},
 };
 
 use super::{
@@ -37,7 +37,7 @@ use crate::{
         room::{Leader, RoomDetails},
         settings::ms,
     },
-    theme::{Color, Theme},
+    theme::{Color, CursorShape, Theme},
 };
 
 /// A room's leader terminal.
@@ -107,8 +107,13 @@ pub fn redraws_per_second(knobs: &Knobs) -> u32 {
 
 /// The terminal's tunables from the hardware knobs. Light (no animations) ticks every 100 ms
 /// and never blinks the cursor; the redraw cap is [`redraws_per_second`].
-pub fn term_settings(knobs: &Knobs) -> TermSettings {
+pub fn term_settings(knobs: &Knobs, cursor: CursorShape) -> TermSettings {
     TermSettings {
+        cursor_shape: match cursor {
+            CursorShape::Block => TermCursorShape::Block,
+            CursorShape::Beam => TermCursorShape::Beam,
+            CursorShape::Underline => TermCursorShape::Underline,
+        },
         scrollback: knobs.terminal_scrollback,
         cursor_blink: knobs.animations,
         max_redraws_per_second: redraws_per_second(knobs),
@@ -132,7 +137,7 @@ pub fn terminal_config(theme: &Theme, knobs: &Knobs, cx: &App) -> TerminalConfig
         .unwrap_or(&t.font[0]);
     let font = terminal_font(family, cx);
     TerminalConfig {
-        settings: term_settings(knobs),
+        settings: term_settings(knobs, t.cursor_shape),
         metrics: CellMetrics::measure(&font, t.font_size, t.line_height, cx),
         font,
         palette: palette(theme),
@@ -933,6 +938,6 @@ mod tests {
         assert_eq!((REDRAWS_LIGHT, REDRAWS_MEDIUM), (30, 60));
         let mut pinned = knobs(Preset::High);
         pinned.graph_sim_ticks_per_second = 5;
-        assert_eq!(term_settings(&pinned).max_redraws_per_second, 0);
+        assert_eq!(term_settings(&pinned, CursorShape::Beam).max_redraws_per_second, 0);
     }
 }

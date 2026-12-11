@@ -251,7 +251,7 @@ mod tests {
             f.rows[0].cursor,
             Some(RowCursor {
                 column: 2,
-                kind: CursorKind::Block
+                kind: CursorKind::Beam
             })
         );
         assert!(f.frame(FOCUSED).0.is_empty(), "nothing changed");

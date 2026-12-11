@@ -226,6 +226,12 @@ pub const APPEARANCE: &[Row] = &[
         RowKind::Decimal,
         "4 to 72.",
     ),
+    row(
+        "terminal.cursor_shape",
+        "Terminal cursor shape",
+        RowKind::Choice(&["beam", "block", "underline"]),
+        "Used while the program has not set its own.",
+    ),
     Row {
         key: "sizes.window_width",
         label: "Window width",
