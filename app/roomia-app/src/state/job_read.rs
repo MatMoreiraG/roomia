@@ -11,18 +11,12 @@ use std::{
 };
 
 use chrono::Utc;
-use roomia_core::{adapter::capture, room::Room, view};
+use roomia_core::{adapter::capture, registry::RoomPaths, room::Room, view};
 
 use super::jobs::{JobDetail, JobRow};
 
 fn open(path: &Path) -> Result<Room, String> {
-    if !path.exists() {
-        return Err(format!(
-            "The room folder {} no longer exists.",
-            path.display()
-        ));
-    }
-    Room::open(path).map_err(|error| format!("{error:#}"))
+    super::read::open_room(path, &RoomPaths::read())
 }
 
 /// Every job of the room, newest first.

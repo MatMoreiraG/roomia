@@ -4,9 +4,12 @@
 //! A missing, unreadable or hand-mangled file never crashes the app: [`load`] returns `None`
 //! or a [`Layout`] repaired by [`Layout::normalise`], and the caller falls back to its default.
 use std::{
+    collections::{BTreeMap, HashMap},
     io::Write,
     path::{Path, PathBuf},
 };
+
+use roomia_core::{registry::RoomPaths, room::RoomId};
 
 /// Which way the panes split. `Horizontal` puts them side by side, `Vertical` stacks them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -50,6 +53,12 @@ pub const MAX_PANES: usize = 4;
 pub const MIN_RATIO: f32 = 0.15;
 
 impl Layout {
+    pub fn room_paths(&self) -> impl Iterator<Item = &Path> {
+        self.panes
+            .iter()
+            .map(|pane| pane.room.as_path())
+            .chain(self.minimized.iter().map(|pane| pane.room.as_path()))
+    }
     /// A layout with the one room filling the region.
     pub fn single(room: PathBuf) -> Self {
         Self {
@@ -290,7 +299,7 @@ impl Layout {
 
     /// Drops the panes whose room no longer exists. When none are left the layout is empty and
     /// the caller falls back to [`Layout::single`].
-    pub fn retain_rooms(&mut self, exists: impl Fn(&Path) -> bool) {
+    pub fn retain_rooms(&mut self, mut exists: impl FnMut(&Path) -> bool) {
         let old_ratios = std::mem::take(&mut self.ratios);
         let mut panes = Vec::new();
         let mut ratios = Vec::new();
@@ -311,6 +320,32 @@ impl Layout {
         self.panes = panes;
         self.ratios = ratios;
         self.normalise();
+    }
+
+    /// Update the paths of both visible and minimized panes before checking for missing rooms.
+    pub fn resolve_rooms(&mut self, resolve: impl Fn(&Path) -> Option<PathBuf>) {
+        let mut changed = false;
+        for room in self
+            .panes
+            .iter_mut()
+            .map(|pane| &mut pane.room)
+            .chain(self.minimized.iter_mut().map(|pane| &mut pane.room))
+        {
+            if let Some(path) = resolve(room)
+                && path != *room
+            {
+                *room = path;
+                changed = true;
+            }
+        }
+        if changed {
+            let focused = self.panes.get(self.focused).map(|pane| pane.room.clone());
+            let mut seen = std::collections::HashSet::new();
+            self.retain_rooms(|room| seen.insert(room.to_owned()));
+            if let Some(room) = focused {
+                self.focus_room(&room);
+            }
+        }
     }
 
     /// Repairs the layout in place: truncates to MAX_PANES, drops duplicate rooms, fixes the
@@ -409,12 +444,72 @@ impl Layout {
     }
 }
 
+/// Resolve open panes from the same bindings across registry polls. Keep an unresolved pane
+/// while its binding is fenced or awaiting relink so the next poll can restore it.
+pub fn resolve_open_rooms(
+    rooms: &[PathBuf],
+    paths: &RoomPaths,
+    ids: &mut HashMap<PathBuf, RoomId>,
+) -> HashMap<PathBuf, Option<PathBuf>> {
+    ids.retain(|room, _| rooms.contains(room));
+    let mut moved = HashMap::new();
+    for room in rooms {
+        let location = if let Some(id) = ids.get(room) {
+            paths.locate(id).map(Some)
+        } else if room.join("sessions.json").is_file() {
+            Ok(paths.current(room))
+        } else {
+            paths.saved(room)
+        };
+        match location {
+            Ok(Some(location)) => {
+                ids.insert(location.room.clone(), location.id);
+                if location.room != *room {
+                    moved.insert(room.clone(), Some(location.room));
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                moved.insert(room.clone(), None);
+            }
+        }
+    }
+    moved
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LayoutFile {
+    #[serde(flatten)]
+    layout: Layout,
+    #[serde(default)]
+    room_ids: Option<BTreeMap<PathBuf, RoomId>>,
+}
+
 /// Reads `layout.toml` and repairs whatever it holds. `None` when the file is missing,
 /// unreadable or not a layout at all — the caller uses its default.
 pub fn load(path: &Path) -> Option<Layout> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut layout: Layout = toml::from_str(&text).ok()?;
+    let LayoutFile {
+        mut layout,
+        room_ids,
+    } = toml::from_str(&text).ok()?;
     layout.normalise();
+    let paths = RoomPaths::read();
+    layout.resolve_rooms(|room| {
+        if let Some(ids) = &room_ids {
+            if let Some(id) = ids.get(room) {
+                return paths.locate(id).ok().map(|location| location.room);
+            }
+            if room.join("sessions.json").is_file() {
+                return None;
+            }
+        }
+        paths
+            .saved(room)
+            .ok()
+            .flatten()
+            .map(|location| location.room)
+    });
     (!layout.panes.is_empty()).then_some(layout)
 }
 
@@ -425,7 +520,16 @@ pub fn save(path: &Path, layout: &Layout) -> std::io::Result<()> {
         _ => Path::new("."),
     };
     std::fs::create_dir_all(dir)?;
-    let body = toml::to_string(layout).map_err(std::io::Error::other)?;
+    let paths = RoomPaths::read();
+    let room_ids = layout
+        .room_paths()
+        .filter_map(|room| Some((room.to_owned(), paths.current(room)?.id)))
+        .collect();
+    let saved = LayoutFile {
+        layout: layout.clone(),
+        room_ids: Some(room_ids),
+    };
+    let body = toml::to_string(&saved).map_err(std::io::Error::other)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".layout-")
         .suffix(".tmp")

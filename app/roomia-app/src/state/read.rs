@@ -13,6 +13,7 @@ use chrono::Utc;
 use roomia_core::{
     accounts, leaders,
     names::Names,
+    registry::RoomPaths,
     room::Room,
     view::{self, Mode, Options, RoomEntry, RoomView, RoomsIndex},
 };
@@ -21,8 +22,15 @@ use super::{existing, leader, leader_status::LeaderStatus, room::RoomDetails, se
 
 /// Read the rooms index and measure how long it took.
 pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Duration) {
+    rooms_with_paths(include_temporary, &RoomPaths::read())
+}
+
+pub fn rooms_with_paths(
+    include_temporary: bool,
+    paths: &RoomPaths,
+) -> (Result<Vec<RoomEntry>, String>, Duration) {
     let start = Instant::now();
-    let rooms = RoomsIndex::read_with_temporary(include_temporary)
+    let rooms = RoomsIndex::read_located(include_temporary, paths)
         .map(|index| index.rooms)
         .map_err(|error| format!("could not read the rooms registry: {error:#}"));
     (rooms, start.elapsed())
@@ -31,13 +39,8 @@ pub fn rooms(include_temporary: bool) -> (Result<Vec<RoomEntry>, String>, Durati
 /// One room's details from a read-only `RoomView`, with the leaders that run for it outside this
 /// window (`own` are the shells of this window's leader terminals).
 pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails, String> {
-    if !path.exists() {
-        return Err(format!(
-            "The room folder {} no longer exists.",
-            path.display()
-        ));
-    }
-    let room = Room::open(path).map_err(|error| format!("{error:#}"))?;
+    let paths = RoomPaths::read();
+    let (room, moved) = open_room_with_location(path, &paths)?;
     let now = Utc::now();
     let options = Options {
         mode: Mode::ReadOnly,
@@ -45,7 +48,8 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
         progress_bytes: settings.progress_bytes,
     };
     let mut view = RoomView::build(&room, &options).map_err(|error| format!("{error:#}"))?;
-    if let Ok(queue) = &view.merge_queue
+    if !moved
+        && let Ok(queue) = &view.merge_queue
         && let Err(error) = view::reconcile_outside_landings(&room, queue)
     {
         eprintln!("could not record landings outside the merge queue: {error:#}");
@@ -77,12 +81,39 @@ pub fn room(path: &Path, own: &[u32], settings: RoomRead) -> Result<RoomDetails,
             .map(str::to_owned);
     }
     if let Ok(dir) = leaders::directory() {
-        details.existing = existing::read(&dir, &view.room, &existing::own_processes(own));
+        details.existing = existing::read(&dir, &view.room, &existing::own_processes(own), &paths);
         if details.existing.is_empty() {
-            details.last_session = leaders::last_session(&dir, &view.room);
+            details.last_session = leaders::last_session_located(&dir, &view.room, &paths);
         }
     }
     Ok(details)
+}
+
+/// Open a current selection, or follow its saved path if the directory moved between reads.
+pub fn open_room(path: &Path, paths: &RoomPaths) -> Result<Room, String> {
+    open_room_with_location(path, paths).map(|(room, _)| room)
+}
+
+fn open_room_with_location(path: &Path, paths: &RoomPaths) -> Result<(Room, bool), String> {
+    let location = if path.join("sessions.json").is_file() {
+        paths.current(path)
+    } else {
+        paths.saved(path).map_err(|error| format!("{error:#}"))?
+    };
+    if let Some(location) = location {
+        return Room::open_located(&location)
+            .map(|room| (room, location.moved()))
+            .map_err(|error| format!("{error:#}"));
+    }
+    if !path.exists() {
+        return Err(format!(
+            "The room folder {} no longer exists.",
+            path.display()
+        ));
+    }
+    Room::open(path)
+        .map(|room| (room, false))
+        .map_err(|error| format!("{error:#}"))
 }
 
 /// Read the same file whose modification time we checked, even if a hook replaces its path.
@@ -162,6 +193,7 @@ mod tests {
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("PATH", dir.join("bin"))
             .output()
             .unwrap();
@@ -172,6 +204,20 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    fn isolated_rename(test: &str, dir: &Path) -> bool {
+        if std::env::var_os("ROOMIA_APP_ISOLATED").is_some() {
+            return false;
+        }
+        let path = std::env::var_os("PATH").unwrap();
+        let git = std::env::split_paths(&path)
+            .map(|path| path.join("git"))
+            .find(|path| path.is_file())
+            .expect("rename fixtures need Git to check the room marker");
+        fs::create_dir(dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink(git.canonicalize().unwrap(), dir.join("bin/git")).unwrap();
+        isolated(test, dir)
     }
 
     #[test]
@@ -387,6 +433,167 @@ mod tests {
         let error = room(&gone, &[], RoomRead::default()).unwrap_err();
         assert!(error.contains("no longer exists"), "{error}");
         assert!(!dir.path().join("gone").exists());
+    }
+
+    #[test]
+    fn external_rename_keeps_the_room_and_its_app_state() {
+        use crate::state::{job_read, panes, settings};
+
+        let temp = tempfile::tempdir().unwrap();
+        if isolated_rename(
+            "state::read::tests::external_rename_keeps_the_room_and_its_app_state",
+            temp.path(),
+        ) {
+            return;
+        }
+        let old_project = temp.path().join("old-project");
+        fs::create_dir(&old_project).unwrap();
+        let fixture =
+            Room::init_with_workspace(old_project.join(".roomia"), Some(&old_project)).unwrap();
+        fixture.enroll().unwrap();
+        let old = fixture.path().to_owned();
+        let now = Utc::now();
+        roomia_core::registry::register_room(&old, now).unwrap();
+        fs::create_dir(old.join("jobs")).unwrap();
+        fs::write(
+            old.join("jobs/done1.json"),
+            serde_json::json!({
+                "id": "done1", "agent": "codex", "status": "done", "task": "Before rename",
+                "started": now, "finished": now, "pid": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let state = leaders::directory().unwrap().parent().unwrap().to_owned();
+        fs::write(state.join("app-last-room"), format!("{}\n", old.display())).unwrap();
+        let mut settings = roomia_core::settings::Settings::default();
+        settings.startup.room = "last".to_owned();
+        let layout_path = state.join("layout.toml");
+        let other = Room::init(temp.path().join("other")).unwrap();
+        let hidden = Room::init(temp.path().join("hidden")).unwrap();
+        let mut layout = panes::Layout::single(other.path().to_owned());
+        assert!(layout.open(hidden.path().to_owned(), 1));
+        assert!(layout.minimize(1));
+        assert!(layout.open(old.clone(), 1));
+        assert!(layout.focus_room(&old));
+        layout.ratios = vec![0.65, 0.35];
+        fs::write(&layout_path, toml::to_string(&layout).unwrap()).unwrap();
+
+        let leaders_dir = leaders::directory().unwrap();
+        let record = leaders::Record {
+            room: old.clone(),
+            account: "codex".into(),
+            program: "codex".into(),
+            pid: 0,
+            birth: None,
+            wrapper: 0,
+            run: leaders::new_run_id(),
+            session: Some("session-before-move".into()),
+            transcript: None,
+            workspace: old_project.clone(),
+            started: now,
+            resumed: None,
+            fork: false,
+        };
+        leaders::remember_start(&leaders_dir, &record, None).unwrap();
+        let project = temp.path().join("renamed-project");
+        fs::rename(&old_project, &project).unwrap();
+        let new = project.join(".roomia");
+        let (entries, _) = rooms(false);
+        let entries = entries.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].room, new);
+        assert!(entries[0].exists);
+        assert_eq!(entries[0].project.as_deref(), Some("renamed-project"));
+        assert_eq!(entries[0].last_event, Some(now));
+        assert_eq!(settings::startup_room(None, &settings), Some(new.clone()));
+        let loaded = panes::load(&layout_path).unwrap();
+        assert_eq!(loaded.panes[loaded.focused].room, new);
+        assert_eq!(loaded.ratios, layout.ratios);
+        assert_eq!(loaded.minimized, layout.minimized);
+        let jobs = job_read::history(&old).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].title, "Before rename");
+        let details = room_details_or_panic(&old);
+        assert_eq!(details.workspace, project);
+        let saved = details.last_session.unwrap();
+        assert_eq!(saved.room, new);
+        assert_eq!(saved.workspace, project);
+        assert_eq!(saved.session, record.session);
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .env(leaders::RUN_VAR, &record.run)
+                .spawn()
+                .unwrap();
+            let mut record = record;
+            record.pid = child.id();
+            record.birth = leaders::birth(record.pid);
+            leaders::write(&leaders_dir, &record).unwrap();
+            assert!(leaders::wait_started(
+                record.pid,
+                record.birth,
+                &record.run,
+                Duration::from_secs(1)
+            ));
+            let (entries, _) = rooms(false);
+            let details = room_details_or_panic(&new);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            let entries = entries.unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].leaders[0].pid, record.pid);
+            assert_eq!(details.existing[0].record.room, new);
+            assert_eq!(details.existing[0].record.workspace, project);
+            assert!(details.last_session.is_none());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn saved_room_ids_follow_a_second_managed_rename() {
+        use crate::state::{panes, settings};
+
+        let temp = tempfile::tempdir().unwrap();
+        if isolated_rename(
+            "state::read::tests::saved_room_ids_follow_a_second_managed_rename",
+            temp.path(),
+        ) {
+            return;
+        }
+        let fixture = Room::init(temp.path().join("first")).unwrap();
+        fixture.enroll().unwrap();
+        let now = Utc::now();
+        roomia_core::registry::register_room(fixture.path(), now).unwrap();
+        let middle = roomia_core::room_locator::rename(&fixture, "middle")
+            .unwrap()
+            .workspace;
+        settings::remember_room(&middle).unwrap();
+        let layout_path = temp.path().join("layout.toml");
+        panes::save(&layout_path, &panes::Layout::single(middle.clone())).unwrap();
+        let pane_rooms = std::slice::from_ref(&middle);
+        let mut pane_ids = std::collections::HashMap::new();
+        assert!(
+            panes::resolve_open_rooms(pane_rooms, &RoomPaths::read(), &mut pane_ids).is_empty()
+        );
+        let new =
+            roomia_core::room_locator::rename(&Room::open(&middle).unwrap(), "final")
+                .unwrap()
+                .workspace;
+        fs::create_dir(&middle).unwrap();
+        fs::write(middle.join("sessions.json"), "{}\n").unwrap();
+        let moved = panes::resolve_open_rooms(pane_rooms, &RoomPaths::read(), &mut pane_ids);
+        assert_eq!(moved.get(&middle), Some(&Some(new.clone())));
+        let mut settings = roomia_core::settings::Settings::default();
+        settings.startup.room = "last".to_owned();
+        assert_eq!(settings::startup_room(None, &settings), Some(new.clone()));
+        assert_eq!(panes::load(&layout_path).unwrap().panes[0].room, new);
+        let entries = rooms(false).0.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].room, new);
+        assert_eq!(entries[0].last_event, Some(now));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use roomia_core::{room::Room, view};
+use roomia_core::{registry::RoomPaths, view};
 
 /// One room's token use over every account and agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,16 +26,20 @@ pub struct RoomUsage {
 /// at `day_start`. One entry per room, in order. A job counts for the window when its start or
 /// finish falls at or after `day_start`.
 pub fn usage_by_room(rooms: &[PathBuf], day_start: DateTime<Utc>) -> Vec<RoomUsage> {
-    rooms.iter().map(|room| usage_of(room, day_start)).collect()
+    let paths = RoomPaths::read();
+    rooms
+        .iter()
+        .map(|room| usage_of(room, day_start, &paths))
+        .collect()
 }
 
-fn usage_of(room_path: &Path, day_start: DateTime<Utc>) -> RoomUsage {
+fn usage_of(room_path: &Path, day_start: DateTime<Utc>, paths: &RoomPaths) -> RoomUsage {
     let mut usage = RoomUsage {
         room: room_path.to_owned(),
         day_tokens: 0,
         total_tokens: 0,
     };
-    let Ok(room) = Room::open(room_path) else {
+    let Ok(room) = super::read::open_room(room_path, paths) else {
         return usage;
     };
     let Ok(jobs) = view::job_history(&room, Utc::now()) else {

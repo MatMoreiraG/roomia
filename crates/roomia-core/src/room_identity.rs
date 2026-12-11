@@ -59,7 +59,7 @@ impl RoomId {
         )))
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let bytes = text.as_bytes();
         (bytes.len() == 36
             && bytes[14] == b'4'

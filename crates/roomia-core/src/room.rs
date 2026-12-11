@@ -219,6 +219,20 @@ impl Room {
         })
     }
 
+    /// Open a verified room for reading, following its workspace if the on-disk setting still
+    /// points to the recorded location of a moved workspace.
+    pub fn open_located(location: &crate::room_locator::RoomLocation) -> Result<Self> {
+        let mut room = Self::open(&location.room)?;
+        anyhow::ensure!(
+            room.path == location.room && room.id()?.as_ref() == Some(&location.id),
+            "room identity changed"
+        );
+        if room.workspace == location.recorded_workspace {
+            room.workspace.clone_from(&location.workspace);
+        }
+        Ok(room)
+    }
+
     pub(crate) fn is_initialized(path: &Path) -> bool {
         path.join("sessions.json").is_file()
     }

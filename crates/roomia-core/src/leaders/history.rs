@@ -10,6 +10,8 @@ use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::registry::RoomPaths;
+
 use super::{Found, Record, TakeOver, canonical, private_dir, read_json, room_key, running_in};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -34,7 +36,7 @@ impl LastSession {
     /// Recheck the session before launching from a view that may have been drawn earlier.
     pub fn check_resume(&self, dir: &Path) -> Result<()> {
         ensure!(
-            !self.is_running(&running_in(dir)),
+            !self.is_running(&super::running_located(dir, &RoomPaths::read())),
             "A leader is already running. Use the take-over choices when it runs elsewhere."
         );
         ensure!(
@@ -98,13 +100,22 @@ pub fn sessions_for(dir: &Path, room: &Path) -> Vec<LastSession> {
 
 /// Rooms with saved leader sessions, including rooms that have never had a job.
 pub fn saved_rooms(dir: &Path) -> BTreeSet<PathBuf> {
+    saved_in(dir).map(|saved| saved.room).collect()
+}
+
+/// Saved leader rooms mapped to their verified current paths.
+pub fn saved_rooms_located(dir: &Path, paths: &RoomPaths) -> BTreeSet<PathBuf> {
+    saved_in(dir)
+        .filter_map(|saved| located(saved, paths).map(|saved| saved.room))
+        .collect()
+}
+
+fn saved_in(dir: &Path) -> impl Iterator<Item = LastSession> + use<> {
     fs::read_dir(dir.join("last"))
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .flat_map(|entry| read_sessions(&entry.path()))
-        .map(|saved| saved.room)
-        .collect()
 }
 
 fn read_sessions(directory: &Path) -> impl Iterator<Item = LastSession> + use<> {
@@ -122,6 +133,36 @@ pub fn last_session(dir: &Path, room: &Path) -> Option<LastSession> {
     let saved = sessions_for(dir, room).into_iter().next()?;
     (!matches!(saved.resume_choice(), TakeOver::No(_)) && !saved.is_running(&running_in(dir)))
         .then_some(saved)
+}
+
+/// Read saved sessions at the current and historical keys. Return the most recent session
+/// with verified room and workspace paths for resuming it from the app.
+pub fn last_session_located(dir: &Path, room: &Path, paths: &RoomPaths) -> Option<LastSession> {
+    let room = canonical(room);
+    let mut keys = BTreeSet::from([room_key(&room)]);
+    if let Some(location) = paths.current(&room) {
+        keys.insert(location.room_key[..32].to_owned());
+        keys.insert(room_key(&location.recorded_room));
+    }
+    let saved = keys
+        .into_iter()
+        .flat_map(|key| read_sessions(&dir.join("last").join(key)))
+        .filter_map(|saved| located(saved, paths))
+        .filter(|saved| saved.room == room)
+        .max_by(|a, b| (a.last_used, &a.run).cmp(&(b.last_used, &b.run)))?;
+    (!matches!(saved.resume_choice(), TakeOver::No(_))
+        && !saved.is_running(&super::running_located(dir, paths)))
+    .then_some(saved)
+}
+
+fn located(mut saved: LastSession, paths: &RoomPaths) -> Option<LastSession> {
+    if let Some(location) = paths.saved(&saved.room).ok()? {
+        saved.workspace = location.remap_path(&saved.workspace);
+        saved.transcript = saved.transcript.map(|path| location.remap_path(&path));
+        saved.session_store = saved.session_store.map(|path| location.remap_path(&path));
+        saved.room = location.room;
+    }
+    Some(saved)
 }
 
 /// Serialize changes for this account. The lock has its own file so an atomic rename of the

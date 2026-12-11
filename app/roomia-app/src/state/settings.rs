@@ -96,7 +96,7 @@ pub fn startup_room(flag: Option<PathBuf>, settings: &Settings) -> Option<PathBu
 }
 
 /// The app's own state file, `$XDG_STATE_HOME/roomia/app-last-room` (default
-/// `~/.local/state/roomia`). It holds one path and nothing else reads it.
+/// `~/.local/state/roomia`). Legacy files hold a path, and enrolled rooms also save their ID.
 fn last_room_file() -> Option<PathBuf> {
     env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -106,21 +106,57 @@ fn last_room_file() -> Option<PathBuf> {
 }
 
 fn last_room() -> Option<PathBuf> {
+    let (saved, legacy) = stored_last_room()?;
+    let paths = roomia_core::registry::RoomPaths::read();
+    let location = match saved.id {
+        Some(id) => Some(paths.locate(&id).ok()?),
+        None if legacy || !saved.room.join("sessions.json").is_file() => {
+            paths.saved(&saved.room).ok()?
+        }
+        None => None,
+    };
+    Some(location.map_or(saved.room, |location| location.room))
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+struct LastRoom {
+    room: PathBuf,
+    id: Option<roomia_core::room::RoomId>,
+}
+
+fn stored_last_room() -> Option<(LastRoom, bool)> {
     let text = fs::read_to_string(last_room_file()?).ok()?;
-    let path = PathBuf::from(text.trim_end_matches('\n'));
-    path.is_absolute().then_some(path)
+    let legacy = || {
+        (
+            LastRoom {
+                room: PathBuf::from(text.trim_end_matches('\n')),
+                id: None,
+            },
+            true,
+        )
+    };
+    let (saved, legacy) = serde_json::from_str::<LastRoom>(&text)
+        .map(|saved| (saved, false))
+        .unwrap_or_else(|_| legacy());
+    saved.room.is_absolute().then_some((saved, legacy))
 }
 
 /// Remembers the selected room for `startup.room = "last"`. Blocking; run off the UI thread.
 pub fn remember_room(room: &Path) -> Result<(), String> {
     let file = last_room_file().ok_or("HOME or XDG_STATE_HOME is required")?;
-    if last_room().as_deref() == Some(room) {
+    let saved = LastRoom {
+        room: room.to_owned(),
+        id: roomia_core::registry::RoomPaths::read()
+            .current(room)
+            .map(|location| location.id),
+    };
+    if stored_last_room().is_some_and(|(previous, legacy)| !legacy && previous == saved) {
         return Ok(());
     }
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let mut text = room.as_os_str().to_string_lossy().into_owned();
+    let mut text = serde_json::to_string(&saved).map_err(|error| error.to_string())?;
     text.push('\n');
     roomia_core::room::atomic_write(&file, text.as_bytes()).map_err(|error| format!("{error:#}"))
 }

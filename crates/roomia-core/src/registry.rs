@@ -19,6 +19,7 @@ use crate::{
     jobs::{JobSummary, Jobs, Status, runner_alive},
     room::Room,
     room_identity::{Binding, DirectoryId, RoomId},
+    room_locator::{self, Candidates, RoomLocation},
     state,
 };
 
@@ -108,6 +109,80 @@ pub(crate) fn directory() -> Result<PathBuf> {
 
 pub(crate) fn identity_directory() -> Result<PathBuf> {
     Ok(directory()?.join("by-id"))
+}
+
+/// The bindings used by readers of saved room paths. Resolution delegates to the locator,
+/// which verifies both directory identities and honors the rename journal.
+#[derive(Default)]
+pub struct RoomPaths {
+    identities: Option<PathBuf>,
+    by_path: BTreeMap<PathBuf, RoomId>,
+    by_key: BTreeMap<String, RoomId>,
+    by_entry: BTreeMap<String, RoomId>,
+}
+
+impl RoomPaths {
+    pub fn read() -> Self {
+        directory().map_or_else(|_| Self::default(), |dir| Self::read_in(&dir))
+    }
+
+    pub(crate) fn read_in(dir: &Path) -> Self {
+        let identities = dir.join("by-id");
+        let mut paths = Self::default();
+        for file in fs::read_dir(&identities).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .and_then(RoomId::parse)
+            else {
+                continue;
+            };
+            if let Ok(Some(binding)) = Binding::read(&identities, &id) {
+                paths.by_path.insert(binding.room, id.clone());
+                if let Ok(key) = binding_key(dir, &binding.room_key, &id) {
+                    paths.by_entry.insert(key[..32].to_owned(), id.clone());
+                }
+                paths.by_key.insert(binding.room_key, id);
+            }
+        }
+        paths.identities = Some(identities);
+        paths
+    }
+
+    /// Resolve a saved room identity without relying on a previous spelling of its path.
+    pub fn locate(&self, id: &RoomId) -> Result<RoomLocation> {
+        let identities = self
+            .identities
+            .as_ref()
+            .context("room registry is unavailable")?;
+        room_locator::locate_in(identities, id, Candidates::default())
+    }
+
+    /// Locates a persisted path by its recorded spelling or the original path's frozen key.
+    /// The key still identifies that room after a managed rename updates its recorded spelling.
+    pub fn saved(&self, path: &Path) -> Result<Option<RoomLocation>> {
+        self.by_path
+            .get(path)
+            .or_else(|| self.by_key.get(&state::path_digest(path)))
+            .map(|id| self.locate(id))
+            .transpose()
+    }
+
+    /// Locates the room at a current path. A marker is only accepted at the verified directory.
+    pub fn current(&self, path: &Path) -> Option<RoomLocation> {
+        let path = path.canonicalize().ok()?;
+        let id = crate::room_identity::read_marker(&path).ok()??;
+        let location = self.locate(&id).ok()?;
+        (location.room == path).then_some(location)
+    }
+
+    pub(crate) fn entry(&self, path: &Path, key: &str) -> Result<Option<RoomLocation>> {
+        if let Some(id) = self.by_entry.get(key) {
+            return self.locate(id).map(Some);
+        }
+        Ok(self.current(path))
+    }
 }
 
 #[cfg(test)]
@@ -311,13 +386,25 @@ fn read_entry(path: &Path) -> Option<Entry> {
 }
 
 pub(crate) fn entries(dir: &Path) -> impl Iterator<Item = Entry> {
+    entry_files(dir).filter_map(|path| read_entry(&path))
+}
+
+pub(crate) fn keyed_entries(dir: &Path) -> impl Iterator<Item = (String, Entry)> {
+    entry_files(dir).filter_map(|path| {
+        Some((
+            path.file_stem()?.to_string_lossy().into_owned(),
+            read_entry(&path)?,
+        ))
+    })
+}
+
+fn entry_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
     fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .map(|file| file.path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .filter_map(|path| read_entry(&path))
 }
 
 /// Every registered room folder that had a job event at or after `since`, temporary ones too
